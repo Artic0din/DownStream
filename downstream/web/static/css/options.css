@@ -1,0 +1,4 @@
+/* Download Options (#/settings/options): global defaults and per-service overrides. */
+.opt-svc { margin-bottom: var(--s4); }
+.opt-hints { padding: var(--s3) var(--s4); font-size: var(--t-foot); color: var(--label-2); border-top: 0.5px solid var(--sep); }
+.opt-hints code { font-family: var(--mono); font-size: 0.92em; color: var(--label); }

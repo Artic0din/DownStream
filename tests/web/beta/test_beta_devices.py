@@ -88,8 +88,8 @@ def test_core_path_devices(downstream, tmp_path, screen: Page):
 
     # Which device a service uses; a device in use is not deleted
     show(page, "In Use")
-    page.get_by_label("Device for Apple TV+").select_option(REVOKED)
-    expect(page.get_by_label("Device for Apple TV+")).to_have_value(REVOKED)
+    page.get_by_label("Widevine for Apple TV+").select_option(REVOKED)
+    expect(page.get_by_label("Widevine for Apple TV+")).to_have_value(REVOKED)
     wait_until(lambda: f"ATVP: {REVOKED}" in (tmp_path / YAML).read_text())
     show(page, "Devices")
     card(page, REVOKED).get_by_role("button", name=f"Delete {REVOKED}").click()
@@ -98,8 +98,8 @@ def test_core_path_devices(downstream, tmp_path, screen: Page):
         f"{REVOKED} is used by ATVP: pick another device for them first"
     )
     show(page, "In Use")
-    page.get_by_label("Device for Apple TV+").select_option("")
-    expect(page.get_by_label("Device for Apple TV+")).to_have_value("")
+    page.get_by_label("Widevine for Apple TV+").select_option("")
+    expect(page.get_by_label("Widevine for Apple TV+")).to_have_value("")
     wait_until(lambda: "ATVP" not in (tmp_path / YAML).read_text())
     show(page, "Devices")
     card(page, REVOKED).get_by_role("button", name=f"Delete {REVOKED}").click()
@@ -233,12 +233,12 @@ def test_read_only_and_not_described(downstream, tmp_path, screen: Page):
     expect(page.get_by_role("button", name="Add Remote")).to_be_disabled()
     expect(card(page, WIDEVINE).get_by_role("button", name=f"Delete {WIDEVINE}")).to_be_disabled()
     show(page, "In Use")
-    expect(page.get_by_label("Device for Apple TV+")).to_be_disabled()
+    expect(page.get_by_label("Widevine for Apple TV+")).to_be_disabled()
     assert_accessible(page)
 
 
 def test_routes_as_downloader_yaml_writes_them(downstream, tmp_path, screen: Page):
-    """No default yet, a service's key in another case, and a choice by DRM, which only downstream.yaml changes."""
+    """No default yet, a service's key in another case, a dual-DRM route editable in GUI, and an advanced nested dict read-only."""
     page = screen
 
     def routes(server):
@@ -252,14 +252,14 @@ def test_routes_as_downloader_yaml_writes_them(downstream, tmp_path, screen: Pag
 
     visit(downstream, tmp_path, page, before=routes)
     show(page, "In Use")
-    expect(page.get_by_label("Device for Apple TV+")).to_have_value(PLAYREADY)
-    expect(page.get_by_label("Device for Apple TV+").locator('option[value="none"]')).to_have_text("No Device")
-    expect(page.get_by_label("Device for Apple TV+").locator('option[value="Café"]')).to_have_count(1)
+    expect(page.get_by_label("PlayReady for Apple TV+")).to_have_value(PLAYREADY)
+    expect(page.get_by_label("No CDM for Apple TV+")).not_to_be_checked()
+    expect(page.get_by_label("Widevine for Apple TV+").locator('option[value="Café"]')).to_have_count(1)
     show(page, "Devices")
     expect(card(page, PLAYREADY)).to_contain_text("Apple TV+")  # used by, as its name
     show(page, "In Use")
-    expect(page.get_by_role("link", name=re.compile(r"^Disney\+.*In downstream\.yaml"))).to_be_visible()
-    default = page.get_by_label("Device for Default")
+    expect(page.get_by_label("Widevine for Disney+")).to_have_value(WIDEVINE)
+    default = page.get_by_label("Widevine for Default")
     expect(default).to_have_value("")
     default.select_option(WIDEVINE)
     wait_until(lambda: f"default: {WIDEVINE}" in (tmp_path / YAML).read_text())

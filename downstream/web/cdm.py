@@ -1130,7 +1130,11 @@ def _render_flow_route(
             key = keys.get(drm, drm)
             slots.append(f"{key}: {raw}" if raw else f"{key}:")
         return header.render("{" + ", ".join(slots) + "}")
-    return header.render(_yaml_string(value, children.get(sole_slot) if sole_slot else None))
+    return (
+        header.comment()
+        if value is None
+        else header.render(_yaml_string(value, children.get(sole_slot) if sole_slot else None))
+    )
 
 
 def _edit_route(
@@ -1327,7 +1331,7 @@ def choose(yaml_file: Path, wvds: Path, prds: Path, service: str, device: str | 
             raise CdmError("The default CDM cannot be removed, only changed")
         routes = _configured_routes(config, section, kinds, secrets=secrets)
         current = routes.get(existing_name, CdmRoute(existing_name))
-        if current.advanced or not isinstance(mapping.get(existing_name), (str, type(None))):
+        if current.advanced or (device is not None and not isinstance(mapping.get(existing_name), (str, type(None)))):
             raise CdmError(f"{service} has a rule by profile, quality or DRM: change it in downstream.yaml")
         edited = _edit_route(text, section, current, device, None)
         _, _, before = _write_route(yaml_file, text, edited, config, current.service, device, kinds)

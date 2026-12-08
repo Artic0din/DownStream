@@ -6,9 +6,7 @@
 .hero .art { position: relative; z-index: -1; margin: 0 calc(-1 * var(--hr)) 0 calc(-1 * var(--hl)); aspect-ratio: 16 / 10; max-height: min(320px, 44dvh); overflow: hidden; }
 .hero .art img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 30%; mask-image: linear-gradient(to bottom, #000 55%, transparent); }
 .hero .art::before { content: ""; position: absolute; inset: 0 0 auto; height: 96px; z-index: 1; background: linear-gradient(oklch(0 0 0 / 0.45), transparent); }
-.hero .veil { position: absolute; inset: 0; pointer-events: none; -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
-  mask-image: linear-gradient(to top, #000 8%, transparent 52%); }
-@media (prefers-reduced-transparency: reduce) { .hero .veil { display: none; } }
+.hero .art::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, oklch(0 0 0 / 0.72), oklch(0 0 0 / 0.2) 55%, transparent); }
 .hero .copy { padding: 0; margin: 0; } .hero .logo { margin-top: -56px; min-height: 56px; } .hero .in:not(:has(.art)) { padding-top: 76px; }
 .hero .in:not(:has(.art)) .logo { margin-top: 0; } .hero .logo img { max-width: min(78%, 360px); max-height: 104px; }
 .hero .tt { font-size: var(--t-title1); line-height: 1.1; letter-spacing: -0.02em; } .hero .tt.long { font-size: var(--t-title2); }
@@ -25,8 +23,8 @@
   .hero .art { position: absolute; inset: 0; margin: 0; aspect-ratio: auto; max-height: none; }
   .hero .art img { object-position: 50% 20%; mask-image: linear-gradient(#000 62%, transparent 98%); }
   .hero .art::after { content: ""; position: absolute; inset: 0;
-    background: linear-gradient(to right, oklch(0 0 0 / 0.84), oklch(0 0 0 / 0.7) 36%, oklch(0 0 0 / 0.25) 60%, transparent 78%), linear-gradient(to top, oklch(0 0 0 / 0.45), transparent 50%); }
-  .hero .veil { mask-image: linear-gradient(to right, #000 24%, transparent 56%); } .hero .in:not(:has(.art)) { min-height: 320px; padding-top: var(--s8); } .hero .copy { max-width: 520px; }
+    background: linear-gradient(to right, oklch(0 0 0 / 0.84), oklch(0 0 0 / 0.6) 38%, oklch(0 0 0 / 0.2) 62%, transparent 80%), linear-gradient(to top, oklch(0 0 0 / 0.55), transparent 55%); }
+  .hero .in:not(:has(.art)) { min-height: 320px; padding-top: var(--s8); } .hero .copy { max-width: 520px; }
   .hero .logo { margin-top: 0; min-height: 0; } .hero .logo img { max-width: 420px; max-height: 136px; } .hero .tt { font-size: 3rem; line-height: 1.05; letter-spacing: -0.025em; }
   .hero .tt.long { font-size: var(--t-title1); } .hero .meta { font-size: var(--t-sub); } .hero .acts .btn { flex: none; }
 }
@@ -38,7 +36,15 @@
 .ep.dim .t, .ep.disk .t { color: var(--label-2); font-weight: 500; } .ep .trail { display: flex; align-items: center; gap: var(--s2); font-size: var(--t-foot); color: var(--label-2); }
 .ring { width: 24px; height: 24px; border-radius: 50%; background: conic-gradient(var(--label) calc(var(--p) * 1%), var(--control-2) 0);
   mask: radial-gradient(circle, transparent 8.5px, #000 9px); }
-.cols .stack { margin-top: var(--s5); } .eplist, .eptop { max-width: 860px; } .eptop { position: sticky; top: 0; z-index: 3; margin-bottom: var(--s2); }
+.cols .stack { margin-top: var(--s5); } .eptop { position: sticky; top: 0; z-index: 3; margin-bottom: var(--s2); }
+.svc-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.s-head { width: 100%; text-align: start; } .s-head .chev { transition: rotate var(--d1) var(--ease); }
+.s-head[aria-expanded="true"] .chev { rotate: 90deg; }
+.s-panel { padding: var(--s3) var(--s4) var(--s4); border-top: 0.5px solid var(--sep); display: grid; gap: var(--s3); }
+.s-panel .eps { gap: var(--s3); } .s-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--s2); }
+.qpill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: var(--control-2); color: var(--label-2); font: 600 var(--t-cap)/1.3 var(--font); }
+.ep .qmeta { margin-top: 3px; font-size: var(--t-cap); color: var(--label-2); }
+.sheet .adv-sec { margin-top: var(--s4); } .sheet .adv-sec h3 { margin: 0 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
 /* blurred by a layer of its own: a backdrop filter on .eptop would pin the phone's selection bar to it, not to the screen */
 .eptop::before { content: ""; position: absolute; inset: 0; z-index: -1; background: color-mix(in oklch, var(--bg) 86%, transparent); -webkit-backdrop-filter: blur(24px);
   backdrop-filter: blur(24px); }

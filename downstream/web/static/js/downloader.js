@@ -1,5 +1,5 @@
 // Downloader: its version, jobs, upkeep, log, tools and features (GET /api/status?full=1); view "yaml", its downstream.yaml
-import { LATE, S, api, banner, busy, confirmed, empty, esc, failed, glyph, ic, paint, say, sheet, size, skeleton, state, svc, time, when, withPassword } from 'app';
+import { LATE, S, api, banner, busy, confirmed, empty, esc, failed, field, glyph, ic, paint, say, sheet, size, skeleton, state, svc, time, when, withPassword } from 'app';
 
 const back = (href, label) => `<div class="navrow"><a class="back" href="${href}">${ic('back')}${label}</a></div>`;
 const head = (title, acts = '') => `<div class="titlebar pg"><h1 class="large" id="view-h">${title}</h1>${acts && `<div class="tb-acts">${acts}</div>`}</div>`;
@@ -16,7 +16,7 @@ export function render(root, { view }) {
 }
 
 function tools(root) {
-  let U, log = '', logErr = '', used = [], restarting = false, restartErr = '', alive = true;
+  let U, DS = null, dsNote = null, log = '', logErr = '', used = [], restarting = false, restartErr = '', alive = true;
   root.innerHTML = `${back('#/settings', 'Settings')}${head('Downloader')}<div class="two flush"><div>${skeleton(4)}${sec('', 'Jobs')}${skeleton(2)}</div>
     <div>${sec('', 'Log')}<div class="group sk ulog-sk" aria-hidden="true"></div></div></div><span class="sr" role="status">Checking Downloader</span>`;
 
@@ -40,6 +40,31 @@ function tools(root) {
     <a class="cell go" href="#/settings/downloader/yaml"><span>Open downstream.yaml</span><span class="trail">${ic('chev', 'chev')}</span></a></div>`
     : `<div class="group"><pre class="log ulog" role="log" aria-label="Downloader log" tabindex="0">${esc(log)}</pre></div>`;
 
+  const settingsForm = () => {
+    if (!DS || !DS.exists || DS.read_only) return '';
+    const s = DS.settings || {}, sv = DS.serve || {}, adv = new Set(DS.advanced || []);
+    const tog = (k, lbl) => `<label class="cell"><span>${lbl}</span><input class="switch" type="checkbox" role="switch" name="${k}" ${s[k] ? 'checked' : ''}></label>`;
+    const sel = (k, lbl, opts) => `<div class="fcell"><label for="ds-${k}">${lbl}</label><select class="field" id="ds-${k}" name="${k}">${opts.map(([v, l]) =>
+      `<option value="${esc(v)}" ${v === String(s[k] ?? '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>`;
+    const dec = adv.has('decryption') ? `<a class="cell go" href="#/settings/downloader/yaml"><div><div class="t">Decryption</div>
+      <div class="s">Per-service map in downstream.yaml</div></div><span class="trail">Edit YAML${ic('chev', 'chev')}</span></a>`
+      : sel('decryption', 'Decryption', [['shaka', 'Shaka Packager'], ['mp4decrypt', 'mp4decrypt']]);
+    const note = dsNote ? `<p class="fnote ${dsNote.bad ? 'bad' : ''}" role="${dsNote.bad ? 'alert' : 'status'}">${dsNote.bad ? ic('alert') : ''}${esc(dsNote.text)}</p>` : '';
+    return `<section aria-labelledby="un-s">${sec('un-s', 'Downloader Settings')}<form id="f-dlset" class="group" novalidate>
+      ${field('tag', 'Group Tag', { value: s.tag || '', attrs: 'autocomplete="off" spellcheck="false"' })}
+      ${tog('tag_group_name', 'Include Group Tag in Name')}${tog('tag_imdb_tmdb', 'Tag IMDb / TMDB IDs')}${dec}
+      ${sel('existing_file_policy', 'Existing File Policy', [['replace', 'Replace'], ['skip', 'Skip'], ['keep_both', 'Keep Both']])}
+      ${sel('tvdb_order', 'Default TVDB Order', [['', 'Default'], ['official', 'Official'], ['dvd', 'DVD'], ['absolute', 'Absolute'], ['alternate', 'Alternate'], ['regional', 'Regional']])}
+      ${tog('decrypt_segments', 'Decrypt Segments')}${tog('merge_segments', 'Merge Segments')}${tog('verify_keys_before_download', 'Verify Keys Before Download')}
+      ${tog('continue_downloads', 'Continue Interrupted Downloads')}${tog('title_cache_enabled', 'Title Cache Enabled')}
+      ${field('title_cache_time', 'Title Cache TTL (seconds)', { type: 'number', value: String(s.title_cache_time ?? 1800), attrs: 'min="0" max="604800"' })}
+      ${field('serve_max_concurrent_downloads', 'Max Concurrent Downloads', { type: 'number', value: String(sv.max_concurrent_downloads ?? 1), attrs: 'min="1" max="16"' })}
+      ${field('serve_job_retention_hours', 'Job Retention (hours)', { type: 'number', value: String(sv.job_retention_hours ?? 24), attrs: 'min="1" max="720"' })}
+      ${field('serve_history_limit', 'Serve History Limit', { type: 'number', value: String(sv.history_limit ?? 100), attrs: 'min="10" max="5000"' })}
+      ${tog('update_checks', 'Update Checks')}${tog('debug', 'Downloader Debug')}${tog('debug_keys', 'Debug Keys')}${tog('debug_requests', 'Debug Requests')}
+      <div class="cell"><span></span><button class="btn primary sm" type="submit">Save Settings</button></div></form>${note}</section>`;
+  };
+
   function draw() {
     const local = U.mode === 'local';
     const top = `${back('#/settings', 'Settings')}${head('Downloader', local ? `<button type="button" class="btn" data-restart ${restarting ? 'disabled' : ''}>${restarting
@@ -53,6 +78,7 @@ function tools(root) {
         ${row('Runs', local ? 'Local' : `Remote · ${esc(String(U.address).replace(/^https?:\/\//, ''))}`, 'ell')}
         ${local && U.since ? row('Running Since', when(U.since), 'num') : ''}${row('Services', U.services, 'num')}
         <a class="cell go" href="#/settings/downloader/yaml"><span>downstream.yaml</span><span class="trail">${ic('chev', 'chev')}</span></a></div>
+      ${settingsForm()}
       <section aria-labelledby="un-j">${sec('un-j', 'Jobs', U.jobs.length)}<div class="group">${U.jobs.map(job).join('')
         || '<div class="cell"><span class="quiet">No Jobs</span></div>'}</div></section>
       <section aria-labelledby="un-m">${sec('un-m', 'Maintenance')}<div class="group">${UPKEEP.map(([k, l, verb]) => act(l, `data-upkeep="${k}"`, verb, `${verb} ${l}`)).join('')}</div></section>
@@ -67,12 +93,13 @@ function tools(root) {
 
   async function load() {
     const ask = restartNext;
-    restartNext = false;  // asked once, even if this screen is left before it answers
-    const [status, logs, cookies] = await Promise.all([api('/api/status?full=1'), api('/api/downloader/log').catch(e => e),
-      api('/api/cookies').catch(() => ({ used: [] })), S || state().catch(() => {})]).catch(e => [e]);
+    restartNext = false;
+    const [status, logs, cookies, dlset] = await Promise.all([api('/api/status?full=1'), api('/api/downloader/log').catch(e => e),
+      api('/api/cookies').catch(() => ({ used: [] })), api('/api/downloader/settings').catch(() => null), S || state().catch(() => {})]).catch(e => [e]);
     if (!alive) return;
     if (status instanceof Error) return paint(root, failed('Downloader', 'Can’t Load Downloader', status.message));
     U = status.downloader;
+    DS = dlset;
     [log, logErr] = logs instanceof Error ? ['', logs.message] : [logs.log, ''];
     used = [...cookies.used].sort((a, b) => svc(a).localeCompare(svc(b)));
     draw();
@@ -108,6 +135,31 @@ function tools(root) {
     say(text);
   }
 
+  root.addEventListener('submit', e => {
+    const form = e.target.closest('#f-dlset');
+    if (!form) return;
+    e.preventDefault();
+    const btn = form.querySelector('[type="submit"]');
+    busy(btn, 'Saving', async () => {
+      const settings = {}, serve = {}, prevS = DS?.settings || {}, prevSv = DS?.serve || {};
+      for (const el of form.elements) {
+        if (!el.name) continue;
+        if (el.name.startsWith('serve_')) {
+          const k = el.name.slice(6), v = Number(el.value);
+          if (v !== Number(prevSv[k])) serve[k] = v;
+        } else {
+          const v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value;
+          if (v !== prevS[el.name]) settings[el.name] = v;
+        }
+      }
+      const res = await api('/api/downloader/settings', { settings, serve, ...(DS?.base ? { base: DS.base } : {}) }, 'PUT').catch(err => err);
+      if (!alive) return LATE;
+      if (res instanceof Error) dsNote = { bad: true, text: res.message }, say(res.message);
+      else DS = res, dsNote = { bad: false, text: res.restart ? 'Saved. Restart Downloader to apply serve changes.' : 'Saved and applied.' }, say('Downloader settings saved');
+      draw();
+      return LATE;
+    });
+  });
   root.addEventListener('click', async e => {
     const b = e.target.closest('button');
     if (!b) return;

@@ -1,8 +1,12 @@
 // Settings: the connections to Sonarr and Downloader and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, values } from 'app';
+import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, values, withPassword } from 'app';
 
-const KEYS = ['sonarr_api_key', 'downloader_api_key'];  // saved, never shown: sent only when typed
+const KEYS = ['sonarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
+const BOOLS = ['release_learn', 'download_window_bursts', 'download_only', 'debug'];
+const NUMS = ['sync_every_hours', 'auto_days', 'burst_every_seconds', 'burst_minutes', 'late_warning_hours', 'downloads_at_once',
+  'min_free_gb', 'leftovers_days', 'history_days', 'history_keep'];
 const TESTED = { sonarr: ['sonarr_url', 'sonarr_api_key'], downloader: ['downloader_mode', 'downloader_url', 'downloader_api_key', 'downloader_command'] };
+const TEST_URL = { sonarr: '/api/sonarr/test', downloader: '/api/downloader/test' };
 const MASK = '••••••••••';
 const password = (label = 'Password') => field('password', label, { type: 'password', attrs: 'autocomplete="current-password"' });
 const title = '<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Settings</h1></div>';
@@ -17,10 +21,19 @@ function modes(form) {
   for (const [mode, names] of Object.entries(MODES)) names.forEach(name => { form[name].closest('.fcell').hidden = form.downloader_mode.value !== mode; });
 }
 
-// What Save sends: each field that differs from the config the server last answered, of the chosen mode only, and a key when typed
 function edits(form, C) {
-  const v = values(form), hidden = MODES[v.downloader_mode === 'local' ? 'remote' : 'local'];
-  return Object.fromEntries(Object.entries(v).filter(([k, x]) => !hidden.includes(k) && (KEYS.includes(k) ? x : x !== String(C[k] ?? ''))));
+  const v = values(form), hidden = MODES[v.downloader_mode === 'local' ? 'remote' : 'local'], out = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (hidden.includes(k) || BOOLS.includes(k)) continue;
+    if (KEYS.includes(k)) { if (x) out[k] = x; }
+    else if (NUMS.includes(k)) { const n = Number(x); if (x !== '' && n !== Number(C[k] ?? 0)) out[k] = n; }
+    else if (x !== String(C[k] ?? '')) out[k] = x;
+  }
+  for (const k of BOOLS) {
+    const el = form.elements[k];
+    if (el && el.checked !== !!C[k]) out[k] = el.checked;
+  }
+  return out;
 }
 
 // A sheet's action stays off until each password in it is typed, and what else it needs: every refused try counts toward the lockout
@@ -60,16 +73,22 @@ export function render(root) {
 
   function draw(health) {
     const C = config.settings;
-    // of: the section, which names a field whose label another section repeats
     const put = (name, label, { of = '', attrs = '', ...o } = {}) => field(name, label,
       { value: C[name] ?? '', attrs: `autocomplete="off" spellcheck="false" ${of ? `aria-label="${of} ${label}"` : ''} ${attrs}`, ...o });
-    const key = (name, of) => put(name, 'API Key', { of, type: 'password', attrs: C[`${name}_set`] ? `placeholder="${MASK}"` : '' });
+    const key = (name, of, label = 'API Key') => put(name, label, { of, type: 'password', attrs: C[`${name}_set`] ? `placeholder="${MASK}"` : '' });
+    const tog = (name, label) => `<label class="cell"><span>${label}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${
+      C[name] ? 'checked' : ''}></label>`;
     const test = (what, name) => `<div class="cell"><div data-tested>${health[what].ok === false ? `<div class="s bad">${esc(health[what].error)}</div>`
       : '<span class="quiet">Connection</span>'}</div><div class="trail"><button class="btn sm" type="button" data-test="${what}" aria-label="Test ${name}">Test</button></div></div>`;
     const ok = what => health[what].ok ? passed(health[what]) : '';
+    const extraSonarrs = (C.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div><div class="t">${esc(inst.name)}</div>
+      <div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
     paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>
       <section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
-        ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}${test('sonarr', 'Sonarr')}</div></section>
+        ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
+        ${put('sonarr_name', 'Instance Name', { of: 'Sonarr' })}${put('sonarr_public_url', 'Browser Address', { type: 'url', of: 'Sonarr' })}
+        ${test('sonarr', 'Sonarr')}${extraSonarrs}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
+        <span class="trail">${ic('plus')}</span></button></div></section>
       <section aria-labelledby="set-downloader">${sec('set-downloader', 'Downloader', ok('downloader'))}<div class="group"><fieldset class="fcell"><legend>Runs</legend>
         <div class="seg">${['Remote', 'Local'].map(l => `<label><input type="radio" name="downloader_mode" value="${l.toLowerCase()}"
           ${C.downloader_mode === l.toLowerCase() ? 'checked' : ''}>${l}</label>`).join('')}</div></fieldset>
@@ -78,14 +97,39 @@ export function render(root) {
         ${put('downloader_command', 'Command', { attrs: 'placeholder="downloader"' })}
         ${put('cookies_dir', 'Cookies Folder')}${put('cache_dir', 'Cache Folder')}${put('downloader_config_dir', 'Config Folder')}
         ${test('downloader', 'Downloader')}${goRow('#/settings/downloader', 'Tools and Log')}</div></section>
-      <section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}</div></section>
+      <section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}
+        ${key('tmdb_api_key', '', 'TMDB API Key')}${put('country', 'Country', { attrs: 'maxlength="2" placeholder="AU"' })}
+        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}</div></section>
       <section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
         ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off')}</span>`)}
-        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', '))}</span>`)}</div></section>
+        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', '))}</span>`)}
+        ${goRow('#/settings/options', 'Download Options', Object.keys(config.defaults || {}).length ? `${Object.keys(config.defaults).length} flags` : '')}</div></section>
     </div><div>
+      <section aria-labelledby="set-auto">${sec('set-auto', 'Automation')}<div class="group">
+        ${put('sync_every_hours', 'Sync Every (hours)', { type: 'number', attrs: 'min="1" max="24"' })}
+        ${put('auto_days', 'Auto-Download Window (days)', { type: 'number', attrs: 'min="1" max="90"' })}
+        ${put('burst_every_seconds', 'Burst Check (seconds)', { type: 'number', attrs: 'min="10" max="600"' })}
+        ${put('burst_minutes', 'Burst Duration (minutes)', { type: 'number', attrs: 'min="1" max="120"' })}
+        ${put('late_warning_hours', 'Late Warning (hours)', { type: 'number', attrs: 'min="0" max="720"' })}
+        ${put('downloads_at_once', 'Downloads at Once', { type: 'number', attrs: 'min="0" max="10"' })}
+        ${put('min_free_gb', 'Minimum Free Disk (GB)', { type: 'number', attrs: 'min="0" max="100000"' })}
+        ${put('leftovers_days', 'Keep Leftovers (days)', { type: 'number', attrs: 'min="0" max="365"' })}
+        ${tog('release_learn', 'Learn Release Times')}
+        ${put('download_from', 'Download Window Start', { attrs: 'placeholder="01:00"' })}
+        ${put('download_to', 'Download Window End', { attrs: 'placeholder="06:00"' })}
+        ${tog('download_window_bursts', 'Run Bursts Inside Window Only')}
+        ${tog('download_only', 'Download Only (Skip Sonarr Import)')}
+        ${put('after_download_url', 'After-Download Webhook', { type: 'url', attrs: 'placeholder="https://"' })}</div></section>
+      <section aria-labelledby="set-hist">${sec('set-hist', 'History & Proxy Auth')}<div class="group">
+        ${put('history_days', 'History Days', { type: 'number', attrs: 'min="1" max="3650"' })}
+        ${put('history_keep', 'History Keep', { type: 'number', attrs: 'min="10" max="5000"' })}
+        ${tog('debug', 'Debug Mode')}
+        ${put('proxy_auth_header', 'Reverse-Proxy Auth Header', { attrs: 'placeholder="Remote-User"' })}
+        ${put('proxy_auth_from', 'Trusted Proxy CIDRs', { attrs: 'placeholder="127.0.0.1/32"' })}</div></section>
       <section aria-labelledby="set-acct">${sec('set-acct', 'Account')}<div class="group" data-account>${account()}</div></section>
       <section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}
         ${goRow('#/settings/backups', 'Automatic Backups', C.backup_every_days ? `Every ${C.backup_every_days} ${C.backup_every_days === 1 ? 'Day' : 'Days'}` : 'Off')}</div></section>
+      <section aria-labelledby="set-about">${sec('set-about', 'About')}<div class="group">${row('news', 'What’s New')}</div></section>
       <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div>
     </div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
     modes(root.querySelector('form'));
@@ -114,7 +158,7 @@ export function render(root) {
     untested(what);
     row.innerHTML = '<span class="status"><span class="spin" aria-hidden="true"></span>Testing</span>';
     button.setAttribute('aria-disabled', 'true');
-    const answer = await api(`/api/${what}/test`, Object.fromEntries(TESTED[what].map(k => [k, v[k] ?? '']))).catch(e => e);
+    const answer = await api(TEST_URL[what], Object.fromEntries(TESTED[what].map(k => [k, v[k] ?? '']))).catch(e => e);
     if (!alive) return;  // left meanwhile: nothing is said on the screen now shown
     button.removeAttribute('aria-disabled');
     if (TESTED[what].some(k => values(form)[k] !== v[k])) return;  // edited meanwhile: the answer is about values no longer there
@@ -127,15 +171,71 @@ export function render(root) {
     say(connected(answer));
   }
 
-  // The form as the server answered it, but for what was edited while it answered: that is still to save
   function drawn(form, asked) {
     const C = config.settings, now = values(form);
     for (const name in asked) {
-      if (now[name] === asked[name]) form[name].value = KEYS.includes(name) ? '' : C[name] ?? '';
+      if (BOOLS.includes(name)) continue;
+      if (form[name] && now[name] === asked[name]) form[name].value = KEYS.includes(name) ? '' : C[name] ?? '';
     }
-    for (const name of KEYS) form[name].placeholder = C[`${name}_set`] ? MASK : '';
+    for (const name of BOOLS) if (form[name] && form[name].checked === Boolean(asked[name])) form[name].checked = !!C[name];
+    for (const name of KEYS) if (form[name]) form[name].placeholder = C[`${name}_set`] ? MASK : '';
     form.downloader_downloads.placeholder = C.downloads ?? '';
     modes(form);
+  }
+
+  function sonarrSheet(idx) {
+    const list = config.settings.sonarrs || [], cur = idx >= 0 ? list[idx] : {};
+    const ladders = [['', 'Not Chosen (Paused)'], ['off', 'Off'], ['series', 'Same as Each Series'], ...(config.quality_ladders || []).map(l => [l.name, l.name])];
+    const d = sheet(idx >= 0 ? `Sonarr: ${cur.name}` : 'Add Sonarr Instance', `<div class="group">
+      ${field('name', 'Name', { value: cur.name || '', attrs: 'placeholder="sonarr-4k" autocomplete="off"' })}
+      ${field('url', 'URL', { value: cur.url || '', type: 'url', attrs: 'placeholder="http://sonarr:8989"' })}
+      ${field('api_key', 'API Key', { type: 'password', attrs: cur.api_key_set ? `placeholder="${MASK}"` : '' })}
+      ${field('downloads', 'Downloads Folder', { value: cur.downloads || '' })}
+      <div class="fcell"><label for="sn-lad">Quality Ladder</label><select class="field" id="sn-lad" name="quality_ladder">${ladders.map(([v, l]) =>
+        `<option value="${esc(v)}" ${v === (cur.quality_ladder || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>
+      ${field('library_sonarr_root', 'Library Folder (Sonarr)', { value: cur.library_sonarr_root || '' })}
+      ${field('library_local_root', 'Library Folder (DownStream)', { value: cur.library_local_root || '' })}</div>
+      ${idx >= 0 ? '<div class="stack"><button class="btn danger block" type="button" data-sonarr-del>Remove Instance</button></div>' : ''}`, {
+      action: 'Save',
+      submit: async form => {
+        const v = values(form);
+        const item = { name: v.name.trim(), url: v.url.trim(), downloads: v.downloads.trim(), quality_ladder: v.quality_ladder,
+          library_sonarr_root: v.library_sonarr_root.trim(), library_local_root: v.library_local_root.trim(), ...(v.api_key.trim() ? { api_key: v.api_key.trim() } : {}) };
+        const next = idx >= 0 ? list.map((x, j) => j === idx ? { ...x, ...item } : x) : [...list, item];
+        config = await save(config, 'settings', { sonarrs: next });
+        say('Sonarr saved');
+        await load();
+      },
+    });
+    d.querySelector('[data-sonarr-del]')?.addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      if (!await confirmed(`Remove ${cur.name || 'this Sonarr instance'}?`, 'Remove')) return;
+      busy(btn, 'Removing', async () => {
+        try {
+          config = await save(config, 'settings', { sonarrs: list.filter((_, j) => j !== idx) });
+          d.close('ok');
+          say('Sonarr removed');
+          await load();
+        } catch (err) {
+          d.querySelector('#sn-del-err')?.remove();
+          btn.insertAdjacentHTML('afterend', `<p class="fnote bad" id="sn-del-err">${ic('alert')}${esc(err.message)}</p>`);
+          say(err.message);
+        }
+        return LATE;
+      });
+    });
+  }
+
+  async function newsSheet() {
+    const data = await api('/api/changelog').catch(e => e);
+    if (!alive) return;
+    if (data instanceof Error) return oops(data);
+    const rels = (data.releases || []).slice(0, 8);
+    if (rels[0]?.version) api('/api/news/seen', { ids: [rels[0].version] }).catch(() => {});
+    const body = rels.length ? rels.map(r => `<div class="group"><div class="cell"><div><div class="t">v${esc(r.version)}</div>
+      <div class="s">${esc(r.date || '')}</div></div></div>${(r.changes || []).slice(0, 6).map(it => `<div class="cell"><div class="s">${esc(it.text || it)}</div></div>`).join('')}</div>`).join('')
+      : '<div class="group"><div class="cell"><span class="quiet">No release notes found.</span></div></div>';
+    sheet(`What’s New · v${data.installed || ''}`, body, { cancel: '', action: 'Done' });
   }
 
   function restore() {
@@ -212,10 +312,12 @@ export function render(root) {
       },
     })),
     restore,
+    news: newsSheet,
   };
 
   root.addEventListener('click', async e => {
     const button = e.target.closest('button');
+    if (button?.dataset.sonarrEdit != null) return sonarrSheet(+button.dataset.sonarrEdit);
     if (button?.dataset.test) test(button.dataset.test, button);
     if (SHEETS[button?.dataset.act]) SHEETS[button.dataset.act]();
     if (button?.dataset.act === 'unkey' && await confirmed('Delete the API key?', 'Delete')) {
@@ -257,19 +359,26 @@ export function render(root) {
   });
   root.addEventListener('submit', e => {
     e.preventDefault();
-    const form = e.target, button = form.querySelector('.savebar .btn');
+    const form = e.target, button = form.querySelector('.savebar .btn'), changed = edits(form, config.settings), asked = values(form);
+    const finish = async (extra = {}) => {
+      config = await save(config, 'settings', changed, extra);
+      drawn(form, asked);
+      button.disabled = !Object.keys(edits(form, config.settings)).length;
+      if (alive) say('Saved');
+    };
+    if ('proxy_auth_header' in changed || 'proxy_auth_from' in changed) {
+      return withPassword('Confirm Password', 'Save', pw => finish({ password: pw }),
+        '<p class="quiet">Type your password to change signing in through a reverse proxy.</p>');
+    }
     busy(button, 'Saving', async () => {
-      const asked = values(form);
       try {
-        config = await save(config, 'settings', edits(form, config.settings));
+        await finish();
       } catch (error) {
         form.querySelector('#settings-err')?.remove();
         form.querySelector('.savebar').insertAdjacentHTML('beforebegin', `<p class="fnote bad" id="settings-err">${ic('alert')}${esc(error.message)}</p>`);
-        if (alive) say(error.message);  // left meanwhile: nothing is said on the screen now shown
+        if (alive) say(error.message);
         return LATE;
       }
-      drawn(form, asked);
-      if (alive) say('Saved');
       return LATE;
     }).then(() => { button.disabled = !Object.keys(edits(form, config.settings)).length; });
   });

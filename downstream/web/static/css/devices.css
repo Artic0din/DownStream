@@ -8,6 +8,15 @@ label.btn:has(input:focus-visible) { outline: 2px solid var(--focus); outline-of
 .svc.dev .ck .trail { font-size: var(--t-foot); }
 .svc.dev .acts { align-items: center; }
 .svc.dev .acts .trash { margin-left: auto; }
+.dv-find { margin-bottom: var(--s4); }
+.rrow { display: grid; gap: var(--s2); padding: var(--s3) var(--s4); position: relative; }
+.rrow + .rrow::before, .group > .cell + .rrow::before, .group > .rrow + .cell::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px; background: var(--sep); }
+.rrow-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2); }
+.rrow-h .t { font-weight: 600; }
+.rrow-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: var(--s2); }
+.rrow-f { display: grid; gap: 4px; } .rrow-f label { font: 600 var(--t-cap)/1.2 var(--font); color: var(--label-2); }
+.rrow-nocdm { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-foot); color: var(--label-2); cursor: pointer; }
+.rrow-nocdm .tick { width: 18px; height: 18px; }
 /* Each service's device: a pill-shaped select whose caret, drawn in --label-2, follows the theme */
 select.field { appearance: none; padding-right: var(--s8); cursor: pointer; background-repeat: no-repeat; background-size: 5px 5px;
   background-image: linear-gradient(45deg, transparent 50%, var(--label-2) 50%), linear-gradient(135deg, var(--label-2) 50%, transparent 50%);

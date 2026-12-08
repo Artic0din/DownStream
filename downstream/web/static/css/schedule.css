@@ -16,6 +16,8 @@
 .atext .s { margin-top: 2px; font-size: var(--t-foot); color: var(--label-2); } .ast { margin-top: var(--s1); }
 .air.dim img { opacity: 0.55; } .air.dim .t { color: var(--label-2); }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) { .air img { transition: scale var(--d2) var(--ease); } .air:hover img { scale: 1.04; } }
+.cell.late { grid-template-columns: minmax(0, 1fr) auto; }
+.late-go { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s3); align-items: center; min-width: 0; }
 .late .thumb { width: 72px; } .late .when { white-space: nowrap; }
 .late .s.warn { color: var(--warn); font-weight: 600; }
 @container main (min-width: 680px) {

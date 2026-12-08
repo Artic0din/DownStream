@@ -1288,10 +1288,100 @@ def tmdb_key() -> str:
 CONFIG_LOCK = CONFIG_STORE.lock  # a Save and the sync's own writes (a learned release time) read and write it whole
 
 
+def _yaml11_safe_str(val: str):
+    """Quote strings that PyYAML 1.1 would implicitly parse as non-str (e.g. 'off', '21:00', '2026-10-01')."""
+    if not val or "\n" in val or "\r" in val:
+        return val
+    if yaml.SafeLoader("").resolve(yaml.ScalarNode, val, (True, False)) != "tag:yaml.org,2002:str":
+        from ruamel.yaml.scalarstring import SingleQuotedScalarString
+
+        return SingleQuotedScalarString(val)
+    return val
+
+
+def _dump_config_preserving_comments(path: Path, config: dict) -> str:
+    """Serialize config.yaml while keeping existing YAML comments and unrelated top-level keys."""
+    if path.is_file():
+        try:
+            from io import StringIO
+
+            from ruamel.yaml import YAML
+
+            def _safe_key(k):
+                return _yaml11_safe_str(k) if isinstance(k, str) else k
+
+            def _safe_val(val):
+                if isinstance(val, str):
+                    return _yaml11_safe_str(val)
+                if isinstance(val, dict):
+                    return {_safe_key(k): _safe_val(v) for k, v in val.items()}
+                if isinstance(val, list):
+                    return [_safe_val(v) for v in val]
+                return val
+
+            rt = YAML(typ="rt")
+            rt.preserve_quotes = True
+            rt.allow_unicode = True
+            existing = rt.load(path.read_text(encoding="utf8"))
+            if isinstance(existing, dict):
+                seen_maps: set[int] = {id(existing)}
+                owned_sections = {
+                    "settings",
+                    "auth",
+                    "defaults",
+                    "service_defaults",
+                    "series",
+                    "notifications",
+                    "tmdb_countries",
+                    "hidden_series",
+                    "quality_ladders",
+                }
+
+                def _set_key(target: dict, key, value) -> None:
+                    safe_k = _safe_key(key)
+                    if key in target and safe_k is not key:
+                        del target[key]
+                    target[safe_k] = value
+
+                def _merge_mapping(target: dict, source: dict) -> None:
+                    for key in list(target.keys()):
+                        if key not in source:
+                            del target[key]
+                    for key, val in source.items():
+                        sub = target.get(key)
+                        if isinstance(val, dict) and isinstance(sub, dict) and id(sub) not in seen_maps:
+                            seen_maps.add(id(sub))
+                            _merge_mapping(sub, val)
+                            safe_k = _safe_key(key)
+                            if safe_k is not key:
+                                existing_sub = target.pop(key)
+                                target[safe_k] = existing_sub
+                        else:
+                            _set_key(target, key, _safe_val(val))
+
+                # Drop owned sections omitted by a partial restore, while preserving unowned hand-edited top-level keys
+                for key in list(existing.keys()):
+                    if key in owned_sections and key not in config:
+                        del existing[key]
+                for key, val in config.items():
+                    sub = existing.get(key)
+                    if isinstance(val, dict) and isinstance(sub, dict) and id(sub) not in seen_maps:
+                        seen_maps.add(id(sub))
+                        _merge_mapping(sub, val)
+                    else:
+                        _set_key(existing, key, _safe_val(val))
+                buf = StringIO()
+                rt.dump(existing, buf)
+                return buf.getvalue()
+        except Exception:
+            pass
+    return yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
+
+
 def write_config(config: dict) -> None:
     clear_unwritable_cache()
     # the session secret, the password hash and the API keys: its owner only, whatever it was before
-    CONFIG_STORE.write(config, writer=write_atomic)
+    CONFIG_STORE.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
 
 
 def _apply_config_settings(config: dict) -> None:
@@ -4612,19 +4702,27 @@ async def cdm_action(request):
                         f"Could not keep downstream.yaml in its history: {no_credentials(e)}",
                         flush=True,
                     )
-            return saved
+            reloaded = True
+            eng = _engine(request)
+            if hasattr(eng, "reload_config"):
+                reloaded = bool(eng.reload_config(conf, loop=loop))
+                if not reloaded:
+                    print(f"In-process reload skipped or failed for {conf}", flush=True)
+            elif hasattr(eng, "invalidate_caches"):
+                eng.invalidate_caches()
+            return saved, reloaded
 
     try:
-        saved = await asyncio.to_thread(mutate)
+        loop = asyncio.get_running_loop()
+        saved, reloaded = await asyncio.to_thread(mutate)
         if action == "delete" and not folder:
             await asyncio.to_thread(note_cdm_test, f"{body.get('kind')}:{body.get('name')}", None)
-        eng = _engine(request)
-        if hasattr(eng, "invalidate_caches"):
-            eng.invalidate_caches()
         if saved is not None:
             saved_route, saved_state = saved
             routes = await asyncio.to_thread(cdm_routes_payload, saved_state, include_map=True)
-            return web.json_response({**routes, "route": saved_route.to_dict()})
+            return web.json_response(
+                {**routes, "route": saved_route.to_dict(), **({"restart": True} if not reloaded else {})}
+            )
     except (cdm.CdmError, EngineError) as e:
         raise web.HTTPBadRequest(text=no_credentials(e))
     except OSError as e:
@@ -5143,7 +5241,7 @@ def keep_downloader_yaml(old: str) -> None:
         extra.unlink(missing_ok=True)
 
 
-def save_downloader_yaml(path: Path, old: str, new: str) -> dict:
+def save_downloader_yaml(path: Path, old: str, new: str, *, loop=None) -> dict:
     """Keep the file as it was, then write the new one (non-destructively migrating legacy engine YAML)."""
     write_path = _writable_downloader_yaml(path)
     keep_downloader_yaml(old)
@@ -5154,15 +5252,189 @@ def save_downloader_yaml(path: Path, old: str, new: str) -> dict:
         {} if broken else yaml.safe_load(old) or {},
         yaml.safe_load(new) or {},
     )
+    reloaded = True
     eng = sonarr_sync.async_engine()
-    if hasattr(eng, "invalidate_caches"):
+    if hasattr(eng, "reload_config"):
+        reloaded = bool(eng.reload_config(write_path, loop=loop))
+        if not reloaded:
+            print(f"In-process reload skipped or failed for {write_path}", flush=True)
+    elif hasattr(eng, "invalidate_caches"):
         eng.invalidate_caches()
     return {
         "saved": True,
         "base": fingerprint(new),
         "versions": config_versions(),
-        "restart": bool(broken) or before.get("serve") != after.get("serve"),
+        "reloaded": reloaded,
+        "restart": (
+            bool(broken)
+            or not reloaded
+            or before.get("serve") != after.get("serve")
+            or before.get("directories") != after.get("directories")
+        ),
     }  # what serve runs with is unknown then
+
+
+DOWNLOADER_SETTINGS_SCALARS: dict[str, tuple[str, object]] = {
+    "tag": ("str", ""),
+    "tag_group_name": ("bool", True),
+    "tag_imdb_tmdb": ("bool", True),
+    "decryption": ("str", "shaka"),
+    "decrypt_segments": ("bool", False),
+    "merge_segments": ("bool", False),
+    "verify_keys_before_download": ("bool", False),
+    "continue_downloads": ("bool", False),
+    "existing_file_policy": ("str", "replace"),
+    "tvdb_order": ("str", ""),
+    "title_cache_enabled": ("bool", True),
+    "title_cache_time": ("int", 1800),
+    "debug": ("bool", False),
+    "debug_keys": ("bool", False),
+    "debug_requests": ("bool", False),
+    "update_checks": ("bool", True),
+}
+DOWNLOADER_SERVE_INTS: dict[str, tuple[int, int, int]] = {
+    "max_concurrent_downloads": (1, 16, 2),
+    "job_retention_hours": (1, 720, 24),
+    "history_limit": (10, 5000, 100),
+}
+
+
+def _read_downloader_settings(path: Path) -> dict:
+    if not path.is_file():
+        return {"exists": False, "read_only": True, "settings": {}, "serve": {}, "advanced": []}
+    text = cdm.regular(path).read_text(encoding="utf8")
+    if problem := yaml_problem(text):
+        return {"exists": True, "read_only": True, "error": problem, "settings": {}, "serve": {}, "advanced": []}
+    raw = yaml.safe_load(text) or {}
+    if not isinstance(raw, dict):
+        return {"exists": True, "read_only": True, "settings": {}, "serve": {}, "advanced": []}
+    out: dict[str, object] = {}
+    advanced: list[str] = []
+    for key, (kind, default) in DOWNLOADER_SETTINGS_SCALARS.items():
+        val = raw.get(key, default)
+        if key == "decryption" and isinstance(val, dict):
+            advanced.append("decryption")
+            out[key] = ""
+        elif kind == "bool":
+            out[key] = bool(val)
+        elif kind == "int":
+            out[key] = int(val) if isinstance(val, int) and not isinstance(val, bool) else default
+        else:
+            out[key] = "" if val is None else str(val)
+    raw_serve = raw.get("serve") if isinstance(raw.get("serve"), dict) else {}
+    serve_out: dict[str, int] = {}
+    for key, (_, _, default) in DOWNLOADER_SERVE_INTS.items():
+        val = raw_serve.get(key, default)
+        serve_out[key] = int(val) if isinstance(val, int) and not isinstance(val, bool) else default
+    return {
+        "exists": True,
+        "read_only": False,
+        "path": str(path),
+        "base": fingerprint(text),
+        "settings": out,
+        "serve": serve_out,
+        "advanced": advanced,
+    }
+
+
+async def downloader_settings(request):
+    try:
+        path = (await asyncio.to_thread(cdm_paths))[0]
+    except (yaml.YAMLError, cdm.BrokenYaml):
+        raw_dir = sonarr_sync.SETTINGS.get("downloader_config_dir")
+        path = _configured_downloader_yaml(str(raw_dir)) if raw_dir else _engine(request).system.paths().config
+    except (EngineError, cdm.CdmError) as e:
+        raise web.HTTPBadRequest(text=no_credentials(e))
+
+    if request.method == "GET":
+        try:
+            return web.json_response(await asyncio.to_thread(_read_downloader_settings, path))
+        except cdm.CdmError as e:
+            raise web.HTTPBadRequest(text=no_credentials(e))
+
+    body = await json_object(request)
+    edits = body.get("settings") if isinstance(body.get("settings"), dict) else {}
+    serve_edits = body.get("serve") if isinstance(body.get("serve"), dict) else {}
+
+    loop = asyncio.get_running_loop()
+
+    def apply_settings() -> dict:
+        from io import StringIO
+
+        from ruamel.yaml import YAML
+
+        with cdm.ROUTE_LOCK:
+            if not path.is_file():
+                raise web.HTTPNotFound(text=f"No downstream.yaml in {path.parent}")
+            old_text = cdm.regular(path).read_text(encoding="utf8")
+            if body.get("base") and body["base"] != fingerprint(old_text):
+                raise web.HTTPConflict(
+                    text="downstream.yaml changed since you opened Downloader: reload the page and try again"
+                )
+            if problem := yaml_problem(old_text):
+                raise web.HTTPBadRequest(text=problem)
+            rt = YAML(typ="rt")
+            rt.preserve_quotes = True
+            rt.allow_unicode = True
+            doc = rt.load(old_text)
+            if not isinstance(doc, dict):
+                raise web.HTTPBadRequest(text="downstream.yaml must hold settings (key: value)")
+            for key, raw_val in edits.items():
+                if key not in DOWNLOADER_SETTINGS_SCALARS:
+                    continue
+                if key == "decryption" and isinstance(doc.get("decryption"), dict):
+                    continue  # advanced per-service decryption map stays read-only
+                kind, default = DOWNLOADER_SETTINGS_SCALARS[key]
+                if kind == "bool":
+                    doc[key] = bool(raw_val)
+                elif kind == "int":
+                    try:
+                        val = int(raw_val)
+                    except (TypeError, ValueError):
+                        raise web.HTTPBadRequest(text=f"{key} must be a whole number") from None
+                    if val < 0:
+                        raise web.HTTPBadRequest(text=f"{key} cannot be negative")
+                    doc[key] = val
+                else:
+                    sval = str(raw_val or "").strip()
+                    if key == "decryption" and sval not in ("shaka", "mp4decrypt"):
+                        raise web.HTTPBadRequest(text="decryption must be shaka or mp4decrypt")
+                    if key == "existing_file_policy" and sval not in ("replace", "skip", "keep_both"):
+                        raise web.HTTPBadRequest(text="existing_file_policy must be replace, skip, or keep_both")
+                    if key == "tvdb_order" and sval not in ("", "official", "dvd", "absolute", "alternate", "regional"):
+                        raise web.HTTPBadRequest(text=f"Unknown tvdb_order {sval!r}")
+                    doc[key] = _yaml11_safe_str(sval)
+            if serve_edits:
+                serve_map = doc.get("serve") if isinstance(doc.get("serve"), dict) else {}
+                serve_changed = False
+                for key, raw_val in serve_edits.items():
+                    if key not in DOWNLOADER_SERVE_INTS:
+                        continue
+                    low, high, default = DOWNLOADER_SERVE_INTS[key]
+                    try:
+                        val = int(raw_val)
+                    except (TypeError, ValueError):
+                        raise web.HTTPBadRequest(text=f"serve.{key} must be a whole number") from None
+                    if not low <= val <= high:
+                        raise web.HTTPBadRequest(text=f"serve.{key} must be between {low} and {high}")
+                    if key not in serve_map and val == default:
+                        continue
+                    serve_map[key] = val
+                    serve_changed = True
+                if serve_changed and not isinstance(doc.get("serve"), dict):
+                    doc["serve"] = serve_map
+            buf = StringIO()
+            rt.dump(doc, buf)
+            new_text = buf.getvalue()
+            res = (
+                save_downloader_yaml(path, old_text, new_text, loop=loop)
+                if new_text != old_text
+                else {"saved": False, "restart": False}
+            )
+            read_path = _writable_downloader_yaml(path) if res.get("saved") else path
+            return {**_read_downloader_settings(read_path), **res}
+
+    return web.json_response(await asyncio.to_thread(apply_settings))
 
 
 async def downloader_yaml(request):
@@ -5207,6 +5479,8 @@ async def downloader_yaml(request):
     if len(new) > 1_000_000:
         raise web.HTTPBadRequest(text="That is too large for downstream.yaml")
 
+    loop = asyncio.get_running_loop()
+
     def save():
         with cdm.ROUTE_LOCK:
             conflict = (
@@ -5223,7 +5497,7 @@ async def downloader_yaml(request):
             if problem := yaml_problem(new):
                 raise web.HTTPBadRequest(text=problem)
             if new != text:
-                return save_downloader_yaml(path, text, new)
+                return save_downloader_yaml(path, text, new, loop=loop)
             return {
                 "saved": False,
                 "base": fingerprint(text),
@@ -6672,6 +6946,7 @@ async def episodes(request):
                         "title",
                         "airDateUtc",
                         "hasFile",
+                        "episodeFileId",
                         "monitored",
                         "runtime",
                     )
@@ -12506,6 +12781,8 @@ UI_ROUTES = [
     web.post("/api/cookies", save_cookies),
     web.post("/api/cookies/delete", delete_cookies),
     web.post(r"/api/downloader/config-file/{action:open|version|save}", downloader_yaml),
+    web.get("/api/downloader/settings", downloader_settings),
+    web.put("/api/downloader/settings", downloader_settings),
     web.get("/api/cdm", list_cdm),
     web.get("/api/cdm/routes", list_cdm_routes),
     web.post(

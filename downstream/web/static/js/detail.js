@@ -30,7 +30,7 @@ function hero(s, acts, back = ['#/series', 'Series']) {
   const meta = [esc(s.year), s.certification && `<span class="cert">${esc(s.certification)}</span>`, esc((s.genres || []).slice(0, 2).join(', ')),
     s.seasonCount && plural(s.seasonCount, 'Season', 'Seasons')].filter(Boolean).join('<span aria-hidden="true">·</span>');
   return `<div class="navrow wide-only"><a class="back" href="${back[0]}">${ic('back')}${esc(back[1])}</a></div>
-    <section class="stage hero" aria-labelledby="view-h"><div class="in">${amb(s)}${s.fanart ? `<div class="art">${img(s.fanart)}<div class="veil"></div></div>` : ''}
+    <section class="stage hero" aria-labelledby="view-h"><div class="in">${amb(s)}${s.fanart ? `<div class="art">${img(s.fanart)}</div>` : ''}
     <a class="icon-btn glass backbtn narrow-only" href="${back[0]}" aria-label="Back to ${esc(back[1])}">${ic('back')}</a><div class="copy">${logo(s, 'h1')}
     <div class="meta">${meta}</div>${s.overview ? `<p class="over clamp3" id="over">${esc(s.overview)}</p>
     <button class="more" type="button" aria-expanded="false" aria-controls="over">More</button>` : ''}
@@ -45,6 +45,24 @@ function more(root) {
 const still = (e, s) => e.still ? `<div class="thumb">${img(e.still)}</div>` : s.fanart ? `<div class="thumb alt">${img(s.fanart)}</div>`
   : `<div class="thumb none" aria-hidden="true">${ic('series')}</div>`;
 const epMeta = e => `${code(e)}${e.airDateUtc ? ` · ${day(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
+function fullFile(f) {
+  if (!f) return 'On disk';
+  const hdr = f.track?.range && f.track.range !== 'SDR' ? f.track.range : '';
+  const br = f.videoBitrate || f.averageBitrate;
+  const mbps = br ? `${(br / 1e6).toFixed(1)} Mbps` : '';
+  const aud = [f.audio, f.channels].filter(Boolean).join(' ');
+  const al = f.audioLanguages?.length ? f.audioLanguages.join('/') : '';
+  const sl = f.subtitles?.length ? `Subs: ${f.subtitles.slice(0, 3).join('/')}` : '';
+  const gb = f.size ? `${(f.size / 1e9).toFixed(1)} GB` : '';
+  const parts = [f.height && `${f.height}p`, f.video, hdr, mbps, aud, al, sl, gb, f.releaseGroup].filter(Boolean);
+  return parts.length ? parts.join(' · ') : 'On disk';
+}
+const seasonQual = (probe, n) => {
+  const q = probe?.qualities?.[String(n)];
+  if (!q) return '';
+  const txt = [q.video, q.audio].filter(Boolean).join(' · ');
+  return txt ? `<span class="qpill">${esc(txt)}</span>` : '';
+};
 // A download going on for an episode, or sent from this screen: what its row says instead of offering it
 function trail(e, cards, sent) {
   const c = cards.find(c => c.episodeId === e.id);
@@ -188,11 +206,173 @@ function remoteAsks(slot, s, services, waiting) {
   return () => { on = false; clearTimeout(timer); slot.removeEventListener('submit', submit); fill(slot, ''); };
 }
 
-/* ---------- Detail: what is missing, and where it comes from ---------- */
+/* ---------- Per-series GUI settings: Timing, Broadcast, Quality, Numbering, Options, Hide ---------- */
+const parseKV = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean)
+  .map(l => { const i = l.search(/[:=]/); return i > 0 ? [l.slice(0, i).trim(), l.slice(i + 1).trim()] : null; }).filter(Boolean));
+const fmtKV = obj => Object.entries(obj || {}).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n');
+const parseOpts = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean).map(l => {
+  const [k, ...rest] = l.split(/\s+/), v = rest.join(' ').trim();
+  return k.startsWith('-') ? [k, v === '' ? true : v] : null;
+}).filter(Boolean));
+const fmtOpts = obj => Object.entries(obj || {}).map(([k, v]) => v === true ? k : `${k} ${v}`).join('\n');
+
+async function seriesSettingsSheet(s, u, onSaved) {
+  const [rel, profs, svcOpts] = await Promise.all([
+    api(`/api/series/${s.tvdbId}/release`).catch(() => null),
+    u.service ? api(`/api/profiles/${encodeURIComponent(u.service)}`).catch(() => ({ profiles: [] })) : { profiles: [] },
+    u.service ? api(`/api/services/${encodeURIComponent(u.service)}`).catch(() => []) : [],
+  ]);
+  const hidden = (S.config.hidden_series || []).includes(s.tvdbId);
+  const ladders = [['', 'Same as Service / Default'], ['off', 'Off'], ...(S.config.quality_ladders || []).map(l => [l.name, l.name])];
+  const svcs = [['', 'None'], ...[...(S.services || [])].sort((a, b) => svc(a).localeCompare(svc(b))).map(t => [t, svc(t)])];
+  const sel = (name, label, choices, cur) => `<div class="fcell"><label for="ss-${name}">${label}</label><select class="field" id="ss-${name}" name="${name}">${
+    choices.map(([v, l]) => `<option value="${esc(v)}" ${v === (cur || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>`;
+  const tog = (name, label, checked) => `<label class="cell"><span>${label}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${checked ? 'checked' : ''}></label>`;
+  const bc = u.broadcast || {}, fb = u.fallback || {};
+  const sug = rel?.suggestion ? `<div class="cell"><div><div class="t">Learned Release Time</div><div class="s">${esc(rel.suggestion.time)} (day ${
+    esc(rel.suggestion.day ?? 0)}, ${rel.seen} seen)</div></div><button class="btn sm" type="button" data-apply-rel="${esc(rel.suggestion.time)}" data-apply-day="${
+    esc(rel.suggestion.day ?? 0)}">Apply</button></div>` : '';
+  const profNote = profs.profiles?.length ? `Known: ${profs.profiles.join(', ')}` : '';
+  const svcOptNote = Array.isArray(svcOpts) && svcOpts.length ? `Flags: ${svcOpts.slice(0, 6).map(o => o.flag).join(', ')}` : '';
+  const origSince = (u.since || '').slice(0, 10), dayNames = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+  const bcDaysVal = Array.isArray(bc.days) ? bc.days.map(x => dayNames[x] ?? x).join(', ') : '';
+  const dlOnlyVal = u.download_only === true ? 'true' : u.download_only === false ? 'false' : '';
+  const body = `<div class="adv-sec"><h3>Schedule & Timing</h3><div class="group">${tog('hide_schedule', 'Hide from Schedule', hidden)}
+    ${field('since', 'Download Since', { value: origSince, attrs: 'placeholder="YYYY-MM-DD"' })}
+    ${field('release_time', 'Release Time', { value: u.release_time || '', attrs: 'placeholder="23:30"' })}
+    ${field('release_day', 'Release Day Offset', { value: String(u.release_day ?? 0), type: 'number', attrs: 'min="-14" max="1"' })}
+    ${field('release_gap', 'Gap Between Episodes (min)', { value: String(u.release_gap ?? 0), type: 'number', attrs: 'min="0" max="600"' })}${sug}</div></div>
+    <div class="adv-sec"><h3>Broadcast</h3><div class="group">
+    ${field('bc_start', 'First Episode Date', { value: bc.start || '', attrs: 'placeholder="YYYY-MM-DD"' })}
+    ${field('bc_from', 'First Episode Code', { value: bc.from || '', attrs: 'placeholder="S01E01"' })}
+    ${field('bc_time', 'Broadcast Time', { value: bc.time || '', attrs: 'placeholder="20:00"' })}
+    ${sel('bc_every', 'Cadence', [['weekly', 'Weekly'], ['daily', 'Daily']], bc.every || 'weekly')}
+    ${field('bc_days', 'Days (mon, tue...)', { value: bcDaysVal, attrs: 'placeholder="mon, thu"' })}
+    ${field('bc_per', 'Episodes per Evening', { value: bc.per_evening ? String(bc.per_evening) : '', type: 'number', attrs: 'min="1" max="9"' })}
+    ${field('bc_gap', 'Minutes Between Episodes', { value: bc.gap ? String(bc.gap) : '', type: 'number', attrs: 'min="0" max="600"' })}</div></div>
+    <div class="adv-sec"><h3>Quality & Audio</h3><div class="group">${sel('ladder', 'Quality Ladder', ladders, u.ladder)}
+    ${tog('skip_upgrades', 'Skip Quality Upgrades', !!u.skip_upgrades)}
+    ${sel('download_only', 'Download Only', [['', 'Inherit Global'], ['true', 'Download Only'], ['false', 'Import to Sonarr']], dlOnlyVal)}
+    ${field('audio_accept', 'Accepted Audio Languages', { value: u.audio_accept || '', attrs: 'placeholder="en, fr"' })}
+    ${field('audio_prefer', 'Preferred Audio Language', { value: u.audio_prefer || '', attrs: 'placeholder="en"' })}
+    ${field('subs_accept', 'Accepted Subtitles', { value: u.subs_accept || '', attrs: 'placeholder="en"' })}</div></div>
+    <div class="adv-sec"><h3>Numbering & Naming</h3><div class="group">
+    ${field('season_offset', 'Season Offset', { value: String(u.season_offset ?? 0), type: 'number' })}
+    ${field('season_offset_from', 'Season Offset From', { value: String(u.season_offset_from ?? 1), type: 'number', attrs: 'min="1"' })}
+    ${field('episode_offset', 'Episode Offset', { value: String(u.episode_offset ?? 0), type: 'number' })}
+    ${field('season_map', 'Season Map (sonarr: service)', { type: 'textarea', value: fmtKV(u.season_map) })}
+    ${field('episode_map', 'Episode Map (S01E01: S01E02)', { type: 'textarea', value: fmtKV(u.episode_map) })}
+    ${field('parts', 'Parts per Episode', { value: u.parts ? String(u.parts) : '', type: 'number', attrs: 'min="0" max="4"' })}
+    ${tog('join_parts', 'Join Multi-Part Episodes', u.join_parts !== false)}
+    ${sel('episode_name', 'Episode Title Mode', [['joined', 'Joined Parts'], ['keep', 'Keep Service Title'], ['always', 'Always Service Title']], u.episode_name || 'joined')}
+    ${field('file_name', 'File Name Pattern', { value: u.file_name || '' })}
+    ${tog('programmes', 'Each Episode Is Own Programme', !!u.programmes)}
+    ${field('programme_map', 'Programme Map (S01E01: url)', { type: 'textarea', value: fmtKV(u.programme_map) })}
+    ${field('season_pages', 'Season Pages (season: service|url)', { type: 'textarea',
+      value: Object.entries(u.season_pages || {}).map(([k, v]) => `${k}: ${v.service ? `${v.service}|` : ''}${v.url || ''}`).join('\n') })}
+    <div class="cell"><div><div class="t">Sonarr Episode Titles</div><div class="s">Switch titles to your country language</div></div>
+      <button class="btn sm" type="button" data-local-lang>Use Local Titles</button></div></div></div>
+    <div class="adv-sec"><h3>Options, Fallback & Sonarrs</h3><div class="group">
+    ${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(u.options) })}
+    ${field('service_options', 'Service Options (--flag value)', { type: 'textarea', value: fmtOpts(u.service_options), note: svcOptNote })}
+    ${field('fallback_profiles', 'Fallback Profiles', { value: u.fallback_profiles || '', note: profNote })}
+    ${sel('fb_service', 'Fallback Service', svcs, fb.service)}
+    ${field('fb_title', 'Fallback Title / URL', { value: fb.title || '' })}
+    ${tog('main_off', 'Skip Main Sonarr (Extra Sonarrs Only)', !!u.main_off)}
+    ${field('ser_sonarrs', 'Per-Sonarr Overrides (JSON)', { type: 'textarea', value: u.sonarrs ? JSON.stringify(u.sonarrs, null, 2) : '' })}</div></div>`;
+  const d = sheet(`${s.title} Settings`, body, {
+    action: 'Save',
+    submit: async form => {
+      const g = n => form.elements[n]?.value ?? '';
+      const hideNow = form.elements.hide_schedule.checked;
+      const season_pages = {};
+      for (const [k, raw] of Object.entries(parseKV(g('season_pages')))) {
+        const [p1, p2] = raw.split('|').map(x => x.trim()), prevSp = u.season_pages?.[k];
+        season_pages[k] = { ...(prevSp?.season ? { season: prevSp.season } : {}), ...(p2 ? { service: p1, url: p2 } : { url: p1 }) };
+      }
+      const parseDay = tok => {
+        const t = tok.trim().toLowerCase().slice(0, 3);
+        const i = dayNames.indexOf(t);
+        return i >= 0 ? i : /^[0-6]$/.test(tok.trim()) ? Number(tok.trim()) : null;
+      };
+      const bcStart = g('bc_start').trim(), bcTime = g('bc_time').trim();
+      const bcDays = g('bc_days').split(/[,\s]+/).map(parseDay).filter(x => x !== null);
+      const broadcast = bcStart || bcTime || bcDays.length ? { ...bc, start: bcStart, from: g('bc_from').trim() || bc.from || 'S01E01',
+        time: bcTime, every: g('bc_every') || 'weekly', days: bcDays, per_evening: Number(g('bc_per') || 1), gap: Number(g('bc_gap') || 0) } : null;
+      const fallback = g('fb_service') || g('fb_title').trim() ? { ...fb, service: g('fb_service'), title: g('fb_title').trim(),
+        options: fb.options || {}, service_options: fb.service_options || {} } : null;
+      let sonarrs = u.sonarrs;
+      if (g('ser_sonarrs').trim()) {
+        try { sonarrs = JSON.parse(g('ser_sonarrs')); } catch { throw new Error('Per-Sonarr Overrides must be valid JSON'); }
+      } else sonarrs = null;
+      const dlOnly = g('download_only'), sinceIn = g('since').trim();
+      const edits = {
+        since: sinceIn === origSince ? u.since : sinceIn,
+        release_time: g('release_time').trim(),
+        release_day: Number(g('release_day') || 0),
+        release_gap: Number(g('release_gap') || 0),
+        broadcast,
+        ladder: g('ladder'),
+        skip_upgrades: form.elements.skip_upgrades.checked,
+        download_only: dlOnly === 'true' ? true : dlOnly === 'false' ? false : null,
+        audio_accept: g('audio_accept').trim(),
+        audio_prefer: g('audio_prefer').trim(),
+        subs_accept: g('subs_accept').trim(),
+        season_offset: Number(g('season_offset') || 0),
+        season_offset_from: Number(g('season_offset_from') || 1),
+        episode_offset: Number(g('episode_offset') || 0),
+        season_map: parseKV(g('season_map')),
+        episode_map: parseKV(g('episode_map')),
+        parts: Number(g('parts') || 0) || null,
+        join_parts: form.elements.join_parts.checked,
+        episode_name: g('episode_name') || 'joined',
+        file_name: g('file_name').trim(),
+        programmes: form.elements.programmes.checked,
+        programme_map: parseKV(g('programme_map')),
+        season_pages,
+        options: parseOpts(g('options')),
+        service_options: parseOpts(g('service_options')),
+        fallback_profiles: g('fallback_profiles').trim(),
+        fallback,
+        main_off: form.elements.main_off.checked,
+        ...(sonarrs ? { sonarrs } : { sonarrs: null }),
+      };
+      S.config = await save(S.config, `series:${s.tvdbId}`, edits);
+      if (hideNow !== (S.config.hidden_series || []).includes(s.tvdbId)) {
+        try {
+          S.config.hidden_series = await api('/api/hidden', { tvdbId: s.tvdbId, hidden: hideNow });
+        } catch (err) {
+          onSaved();
+          throw new Error(`Series settings saved, but Hide from Schedule failed: ${err.message}`);
+        }
+      }
+      say('Saved');
+      onSaved();
+    },
+  });
+  d.querySelector('form').addEventListener('click', async e => {
+    const b = e.target.closest('button');
+    if (b?.dataset.applyRel) {
+      d.querySelector('[name="release_time"]').value = b.dataset.applyRel;
+      d.querySelector('[name="release_day"]').value = b.dataset.applyDay || '0';
+      say('Applied learned release time');
+    }
+    if (b?.matches('[data-local-lang]')) {
+      busy(b, 'Updating', async () => {
+        try {
+          const r = await api(`/api/series/${s.tvdbId}/language`, {});
+          say(`Sonarr language set to ${r.language}`);
+        } catch (err) { say(err.message); }
+        return LATE;
+      });
+    }
+  });
+}
+
+/* ---------- Detail: Next + collapsed Seasons left; Service (+ Stop Managing) + Missing right ---------- */
 function detail(root, s, u, watch) {
-  const sent = new Set(), where = home(s);
-  let h = S.health[s.tvdbId], eps = null, err = '', cards = [], asked = 0, U = null, all = null, scan = null, ours = false;
-  // as the server counts what is missing (web.py missing_of_managed): specials and episodes not monitored are not
+  const sent = new Set(), where = home(s), openSeasons = new Set();
+  let h = S.health[s.tvdbId], eps = null, err = '', cards = [], asked = 0, U = null, all = null, scan = null, ours = false, probeData = null;
   const missing = () => unmonitored(s) ? [] : (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && aired(e));
   const idle = () => missing().filter(e => !trail(e, cards, sent));
   const checked = p => p ? `<div><div>${listed(p.titles)}</div><div class="s">Checked ${when(p.checked)}</div></div>`
@@ -200,15 +380,44 @@ function detail(root, s, u, watch) {
   const refused = message => `<div><div class="status bad">${glyph('bad', 'x')}Check Failed</div><div class="s">${esc(message)}</div></div>`;
   const banner = () => (h ? `<div class="group"><div class="banner">${glyph('bad lg', 'bang')}
     <div><div class="t">Last ${h.failing} Downloads Failed</div><div class="s">${esc(h.cause)}</div></div><span></span></div></div>` : '') + holdOf(s, u);
-  paint(root, `${hero(s, '')}<div class="cols"><div><div data-k="health">${banner()}</div><div data-k="missing"></div><div data-k="next"></div></div>
-    <div><div class="sec"><h2>Service</h2></div><div data-ask></div><div class="group">
+  paint(root, `${hero(s, '')}<div class="cols"><div data-col="left"><div data-k="health">${banner()}</div><div data-k="next"></div><div data-k="seasons"></div></div>
+    <div data-col="right"><div class="sec"><h2>Service</h2></div><div data-ask></div><div class="group">
     <a class="cell" href="#/series/${s.tvdbId}/setup"><div><div class="t">Service</div><div class="s ell">${esc(String(u.title).replace(/^https?:\/\//, ''))}</div></div>
     <span class="trail">${esc(svc(u.service))}${ic('chev', 'chev')}</span></a><div class="cell"><div data-listing><i class="sk"></i><i class="sk"></i></div>
-    <div class="trail"><button class="btn sm" type="button" data-check>Check</button></div></div></div>
-    <div class="group"><button class="cell destructive" type="button" data-stop>Stop Managing</button></div></div></div>`);
+    <div class="trail svc-acts"><button class="btn sm" type="button" data-check>Check</button>
+    <button class="btn sm danger" type="button" data-stop>Stop Managing</button></div></div>
+    <button class="cell go" type="button" data-ser-settings><span>Series Settings</span><span class="trail">${ic('chev', 'chev')}</span></button></div>
+    <div data-k="missing"></div></div></div>`);
   more(root);
   const at = k => root.querySelector(`[data-k="${k}"]`), listing = root.querySelector('[data-listing]');
   const retry = () => ({ sonarr: where.sonarr, retry: !!h });
+  const seasonTrail = e => trail(e, cards, sent) || (e.hasFile
+    ? `<button class="btn sm" type="button" data-redl="${e.id}" aria-label="Redownload ${esc(s.title)} ${code(e)}">Redownload</button>`
+    : aired(e) ? `<button class="btn sm" type="button" data-dl="${e.id}" aria-label="Download ${esc(s.title)} ${code(e)}">Download</button>`
+    : `<span class="quiet">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'TBA'}</span>`);
+  const seasonRow = e => {
+    const q = e.hasFile ? fullFile(e.file) : '';
+    return `<div class="ep ${e.hasFile ? 'disk' : !aired(e) ? 'dim' : ''}">${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>
+      ${q ? `<div class="qmeta">${esc(q)}</div>` : ''}</div><div class="trail" data-sep="${e.id}">${seasonTrail(e)}</div></div>`;
+  };
+  const drawSeasons = () => {
+    if (!eps) return fill(at('seasons'), `<div class="sec"><h2>Seasons</h2></div>${skeleton(3)}`);
+    const nums = [...new Set(eps.map(e => e.seasonNumber))].sort((a, b) => b - a);
+    if (!nums.length) return fill(at('seasons'), '');
+    const blocks = nums.map(n => {
+      const list = eps.filter(e => e.seasonNumber === n), onDisk = list.filter(e => e.hasFile).length;
+      const missIds = list.filter(e => e.monitored && !e.hasFile && aired(e) && !trail(e, cards, sent)).map(e => e.id);
+      const isOpen = openSeasons.has(n), label = n ? `Season ${n}` : 'Specials';
+      return `<div class="group"><button class="cell s-head" type="button" data-season-toggle="${n}" aria-expanded="${isOpen}" aria-controls="sp-${n}">
+        <div><div class="t">${label} ${seasonQual(probeData, n)}</div><div class="s">${onDisk} of ${list.length} on disk</div></div>
+        <span class="trail">${ic('chev', 'chev')}</span></button>
+        <div class="s-panel" id="sp-${n}" data-season-panel="${n}" ${isOpen ? '' : 'hidden'}>
+        ${missIds.length ? `<div class="s-bar"><span class="quiet">${plural(missIds.length, 'missing episode', 'missing episodes')}</span>
+          <button class="btn sm primary" type="button" data-dl-season="${n}">${ic('down')}Download Missing</button></div>` : ''}
+        <div class="eps">${list.map(seasonRow).join('')}</div></div></div>`;
+    }).join('');
+    fill(at('seasons'), `<div class="sec"><h2>Seasons</h2></div>${blocks}`);
+  };
   const refresh = () => {
     const n = idle().length, act = h ? `${ic('retry')}Retry` : `${ic('down')}Download ${plural(n, 'Episode', 'Episodes')}`;
     fill(at('acts'), `${n ? `<button class="btn primary lg" type="button" data-all>${act}</button>` : ''}
@@ -217,6 +426,10 @@ function detail(root, s, u, watch) {
     root.querySelectorAll('[data-ep]').forEach(el => fill(el, trail(eps.find(e => e.id === +el.dataset.ep), cards, sent)
       || `<button class="btn sm" type="button" data-dl="${el.dataset.ep}" aria-label="${h ? 'Retry' : 'Download'} ${esc(s.title)} ${el.dataset.sx}">${
         h ? `${ic('retry')}Retry` : 'Download'}</button>`));
+    if (eps) root.querySelectorAll('[data-sep]').forEach(el => {
+      const ep = eps.find(e => e.id === +el.dataset.sep);
+      if (ep) fill(el, seasonTrail(ep));
+    });
   };
   // Its upgrades beside Missing: the check going on with Stop, how many (opening Episodes), Check for Upgrades when never
   // checked and it has a ladder, else nothing
@@ -251,6 +464,7 @@ function detail(root, s, u, watch) {
         : eps.some(aired) ? 'Every aired episode is in Sonarr.' : 'No episodes have aired'}</p>`);
     fill(at('next'), r ? `<div class="sec"><h2>Next</h2></div><div class="group"><div class="cell"><div><div class="t">${epLine(code(e), e.title)}</div>
       <div class="s">${later(r)}</div></div></div></div>` : '');
+    drawSeasons();
     refresh();
   };
   const load = () => {
@@ -280,6 +494,22 @@ function detail(root, s, u, watch) {
     const t = e.target.closest('button');
     if (t?.matches('[data-again]')) eps = null, load();
     if (t?.matches('[data-dl]')) download([[[+t.dataset.dl], retry()]], t, sent, refresh);
+    if (t?.matches('[data-redl]')) {
+      const id = +t.dataset.redl, fid = (eps || []).find(x => x.id === id)?.episodeFileId;
+      download([[[id], { sonarr: where.sonarr, replace: true, ...(fid ? { files: () => ({ [id]: fid }) } : {}) }]], t, sent, refresh);
+    }
+    if (t?.dataset.dlSeason != null) {
+      const n = +t.dataset.dlSeason;
+      const ids = (eps || []).filter(x => x.seasonNumber === n && x.monitored && !x.hasFile && aired(x) && !trail(x, cards, sent)).map(x => x.id);
+      download([[ids, retry()]], t, sent, refresh);
+    }
+    if (t?.dataset.seasonToggle != null) {
+      const n = +t.dataset.seasonToggle;
+      openSeasons.has(n) ? openSeasons.delete(n) : openSeasons.add(n);
+      drawSeasons();
+      root.querySelector(`[data-season-toggle="${n}"]`)?.focus();
+    }
+    if (t?.matches('[data-ser-settings]')) seriesSettingsSheet(s, S.config.series[s.tvdbId] || u, () => dispatchEvent(new HashChangeEvent('hashchange')));
     if (t?.matches('[data-all]')) download([[idle().map(e => e.id), retry()]], t, sent, refresh);
     // A check of this series alone, or Stop; refused (one is running), the server's words under Missing
     for (const [k, path] of [['upcheck', 'check'], ['upstop', 'stop']]) if (t?.matches(`[data-${k}]`)) busy(t, k === 'upcheck' ? 'Checking' : 'Stopping', async () => {
@@ -298,7 +528,9 @@ function detail(root, s, u, watch) {
       const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages(u).map(p => p.service), 'Listing episodes');
       const p = await api('/api/probe', ask).catch(e => e).finally(stop);
       if (!root.isConnected) return LATE;  // left since: another screen is not told of it
+      if (!(p instanceof Error)) probeData = p;
       listing.innerHTML = p instanceof Error ? refused(p.message) : checked(p);
+      if (!(p instanceof Error) && eps) drawSeasons();
       say(p instanceof Error ? `Check Failed: ${p.message}` : listed(p.titles));
       return LATE;
     });
@@ -308,7 +540,8 @@ function detail(root, s, u, watch) {
       saved(t, s.tvdbId, null, `Stopped managing ${s.title}`, '#/series');
     }
   });
-  if (recheck !== s.tvdbId) api(`/api/probe/${s.tvdbId}`).then(checked, e => refused(e.message)).then(html => { listing.innerHTML = html; });
+  if (recheck !== s.tvdbId) api(`/api/probe/${s.tvdbId}`).then(p => { probeData = p; if (eps) drawSeasons(); return checked(p); },
+    e => refused(e.message)).then(html => { listing.innerHTML = html; });
   else {
     recheck = 0;
     root.querySelector('[data-check]').click();
@@ -489,20 +722,17 @@ const epTop = (tvdb, title = 'Series') => `<div class="eptop"><div class="navrow
   <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div></div></div>`;
 function episodes(root, s, u, watch) {
   const sent = new Set(), where = home(s);
-  let eps = null, cards = [], asked = 0, U = null;
-  const size = f => (f && [f.height && `${f.height}p`, f.size && `${(f.size / 1e9).toFixed(1)} GB`].filter(Boolean).join(' · ')) || 'On disk';
-  // An episode whose file the service has better (an upgrade found): ticked, it downloads again replacing its file
+  let eps = null, cards = [], asked = 0, U = null, probeData = null;
   function row(e) {
-    const t = trail(e, cards, sent), f = e.hasFile && size(e.file), up = !t && e.hasFile && U?.items.find(i => i.episodeId === e.id && !i.running);
+    const t = trail(e, cards, sent), f = e.hasFile && fullFile(e.file), up = !t && e.hasFile && U?.items.find(i => i.episodeId === e.id && !i.running);
     const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${up ? `<div class="up">${ic('up')}<span>${esc(up.file)} → ${
-      esc(up.better)}</span></div>` : f ? `<div class="s narrow-only">${f}</div>` : ''}</div>`;
+      esc(up.better)}</span></div>` : ''}${f ? `<div class="qmeta">${esc(f)}</div>` : ''}</div>`;
     if (t) return `<div class="ep"><span></span>${body}<div class="trail">${t}</div></div>`;
     if (up) return `<label class="ep pick upg"><input class="tick" type="checkbox" value="${e.id}" data-kind="up">${body}<span></span></label>`;
-    if (f) return `<div class="ep disk"><span></span>${body}<div class="trail wide-only">${f}</div></div>`;
+    if (f) return `<label class="ep pick disk"><input class="tick" type="checkbox" value="${e.id}" data-kind="disk">${body}<span></span></label>`;
     if (!aired(e)) return `<div class="ep dim"><span></span>${body}<div class="trail">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'Not announced'}</div></div>`;
     return `<label class="ep pick"><input class="tick" type="checkbox" value="${e.id}" data-kind="miss">${body}<span></span></label>`;
   }
-  // The count and Download follow the ticks; a season's Select Missing (Upgrades) turns to Deselect once all of them are ticked
   const ticksOf = b => [...b.closest('section').querySelectorAll(`.tick[data-kind="${b.dataset.kind}"]`)];
   const count = () => {
     const n = root.querySelectorAll('.tick:checked').length;
@@ -514,10 +744,12 @@ function episodes(root, s, u, watch) {
     }
   };
   const refresh = () => {
-    root.querySelectorAll('[data-ep]').forEach(el => { const e = eps.find(e => e.id === +el.dataset.ep); if (e) fill(el, row(e)); }), count();
+    root.querySelectorAll('[data-ep]').forEach(el => { const e = eps.find(e => e.id === +el.dataset.ep); if (e) fill(el, row(e)); });
+    root.querySelectorAll('[data-sq]').forEach(el => fill(el, seasonQual(probeData, el.dataset.sq)));
+    count();
   };
   const load = () => {
-    const mine = ++asked;  // the latest read wins
+    const mine = ++asked;
     return episodesOf(s).then(answer => mine === asked && show(answer), e => mine === asked && root.isConnected && !eps
       && paint(root, `${epTop(s.tvdbId, s.title)}${empty('alert', 'Can’t Load Episodes', e.message,
         '<button class="btn primary" type="button" data-reload>Try Again</button>', true)}`));
@@ -527,14 +759,15 @@ function episodes(root, s, u, watch) {
     eps = answer;
     if (!root.isConnected) return;
     if (!again) paint(root, `${epTop(s.tvdbId, s.title)}${!eps.length ? empty('series', 'No Episodes in Sonarr', 'Sonarr hasn’t listed any episodes for this series yet.')
-      : `<div class="eplist">${seasons.map(n => `<section aria-labelledby="sn-${n}"><div class="sec"><h2 id="sn-${n}">${n ? `Season ${n}` : 'Specials'}</h2>
-      <span class="sec-acts">${['miss', 'up'].map(k => `<button class="btn sm" type="button" data-season="${n ? `Season ${n}` : 'Specials'}" data-kind="${k}" hidden>
-      </button>`).join('')}</span></div><div class="eps">${eps.filter(e => e.seasonNumber === n)
+      : `<div class="eplist">${seasons.map(n => `<section aria-labelledby="sn-${n}"><div class="sec"><h2 id="sn-${n}">${n ? `Season ${n}` : 'Specials'}
+      <span data-sq="${n}">${seasonQual(probeData, n)}</span></h2><span class="sec-acts">${['miss', 'up'].map(k => `<button class="btn sm" type="button"
+      data-season="${n ? `Season ${n}` : 'Specials'}" data-kind="${k}" hidden></button>`).join('')}</span></div><div class="eps">${eps.filter(e => e.seasonNumber === n)
         .map(e => `<div data-ep="${e.id}"></div>`).join('')}</div></section>`).join('')}</div>`}`);
     refresh();
   }
   const upgrades = upgradesOf(root, s, answer => { U = answer; if (eps) refresh(); });
   follow(watch, s, sent, (c, ended) => { cards = c; if (ended) load(), upgrades(); else if (eps) refresh(); });
+  api(`/api/probe/${s.tvdbId}`).then(p => { probeData = p; if (eps && root.isConnected) refresh(); }, () => {});
   load();
   upgrades();
   root.addEventListener('change', count);
@@ -546,9 +779,10 @@ function episodes(root, s, u, watch) {
     }
     if (t?.matches('[data-get]')) {
       const of = k => [...root.querySelectorAll(`.tick[data-kind="${k}"]:checked`)].map(x => +x.value);
-      // the file each upgrade was found for: the server refuses to replace one Sonarr has changed since (#535)
       const files = ids => Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
-      download([[of('miss'), { sonarr: where.sonarr }], [of('up'), { sonarr: where.sonarr, replace: true, files }]], t, sent, refresh);
+      const diskFiles = ids => Object.fromEntries((eps || []).filter(e => e.episodeFileId && ids.includes(e.id)).map(e => [e.id, e.episodeFileId]));
+      download([[of('miss'), { sonarr: where.sonarr }], [of('disk'), { sonarr: where.sonarr, replace: true, files: diskFiles }],
+        [of('up'), { sonarr: where.sonarr, replace: true, files }]], t, sent, refresh);
     }
   });
 }
