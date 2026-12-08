@@ -18,7 +18,6 @@ import requests
 from langcodes import Language
 
 from downstream.downloader.core.constants import AnyTrack
-from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.manifests import DASH
 from downstream.downloader.core.search_result import SearchResult
@@ -34,8 +33,19 @@ from downstream.services._common.payloads import (
     with_artwork,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    execute_with_auth_retry,
+    run_device_pairing,
+)
 from downstream.services._common.provider_http import clone_session, load_manifest_tracks
-from downstream.services._common.session_files import SessionStore, ensure_user_present
+from downstream.services._common.session_files import SessionStore
 
 from .pairing import DevicePairing, PairedSession, RefreshDeniedError
 
@@ -73,6 +83,7 @@ class NINE(Service):
         return NINE(ctx, **kwargs)
 
     _sessions = SessionStore.from_config("NINE")
+    _auth_lifecycle = AuthLifecycle.descriptor()
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -88,25 +99,59 @@ class NINE(Service):
         credential: Credential | None = None,
     ) -> None:
         super().authenticate(cookies, credential)
-        self.observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
-        with self._sessions.lock():
-            state = self._sessions.read()
-            if state is not None:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
-                )
-                if self._install_saved_session(state):
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                    )
-                    return
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_EXPIRED, method="pairing")
-                )
-            self._renew_session(state)
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
+        PairedSessionCoordinator(
+            self._sessions,
+            self._auth_lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=self._inspect_saved_session,
+                install=self._install_session,
+                refresh=self._refresh_saved_session,
+                pair=self._pair_session,
+            ),
+            input_bridge=lambda: getattr(self, "_input_bridge", None),
+        ).authenticate()
+
+    def _inspect_saved_session(self, state: JsonObject) -> SavedSession[str]:
+        expires_at = state.get("expires_at")
+        if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+            raise ValueError("9Now session expiry is missing or invalid")
+        if expires_at <= time.time() + ACCESS_TOKEN_GUARD:
+            return SavedSession(SavedSessionStatus.EXPIRED, identity=state.get("access_token"))
+        access_token = self._text(state.get("access_token"), "saved access token")
+        return SavedSession(SavedSessionStatus.USABLE, identity=access_token, session=access_token)
+
+    def _install_session(self, access_token: str) -> bool:
+        self._access_token = access_token
+        return True
+
+    def _refresh_saved_session(self, state: JsonObject) -> PairedResult[str] | None:
+        pairing_session = clone_session(self.session)
+        try:
+            pairing = self._device_pairing(pairing_session)
+            try:
+                paired_session = pairing.refresh(self._text(state.get("refresh_token"), "saved refresh token"))
+            except RefreshDeniedError:
+                return None
+        finally:
+            pairing_session.close()
+        return PairedResult(session=paired_session.access_token, state=self._paired_state(paired_session))
+
+    def _pair_session(self, _prior: JsonObject | None) -> PairedResult[str]:
+        pairing_session = clone_session(self.session)
+        try:
+            pairing = self._device_pairing(pairing_session)
+            paired_session = self._pair_interactively(pairing)
+        finally:
+            pairing_session.close()
+        return PairedResult(session=paired_session.access_token, state=self._paired_state(paired_session))
+
+    @staticmethod
+    def _paired_state(paired_session: PairedSession) -> JsonObject:
+        return {
+            "access_token": paired_session.access_token,
+            "expires_at": int(time.time()) + paired_session.expires_in,
+            "refresh_token": paired_session.refresh_token,
+        }
 
     def _renew_session(self, state: JsonObject | None) -> None:
         pairing_session = clone_session(self.session)
@@ -114,42 +159,36 @@ class NINE(Service):
             pairing = self._device_pairing(pairing_session)
             if state is not None:
                 try:
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.RENEWING, method="pairing")
-                    )
+                    self._auth_lifecycle.renewing("pairing")
                     paired_session = pairing.refresh(self._text(state.get("refresh_token"), "saved refresh token"))
                 except RefreshDeniedError:
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                    )
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
-                    )
+                    self._auth_lifecycle.session_rejected("pairing")
+                    self._auth_lifecycle.repairing("pairing")
                     paired_session = self._pair_interactively(pairing)
             else:
                 paired_session = self._pair_interactively(pairing)
         finally:
             pairing_session.close()
         self._install_paired_session(paired_session)
-        self._sessions.write(
-            {
-                "access_token": paired_session.access_token,
-                "expires_at": int(time.time()) + paired_session.expires_in,
-                "refresh_token": paired_session.refresh_token,
-            }
-        )
+        self._sessions.write(self._paired_state(paired_session))
 
     def _pair_interactively(self, pairing: DevicePairing) -> PairedSession:
-        ensure_user_present(self._input_bridge)
-        pairing.start()
-        return self.wait_for_approval(
-            f"Open {pairing.approval_url}, sign in, and enter 9Now code {pairing.code}",
-            pairing.poll,
-            timeout=pairing.expires_in,
-            interval=pairing.interval,
-            url=pairing.approval_url,
-            code=pairing.code,
-            expires_at=pairing.expires_at,
+        def start() -> PairingPrompt[PairedSession]:
+            pairing.start()
+            return PairingPrompt(
+                message=f"Open {pairing.approval_url}, sign in, and enter 9Now code {pairing.code}",
+                check=pairing.poll,
+                timeout=pairing.expires_in,
+                interval=pairing.interval,
+                url=pairing.approval_url,
+                code=pairing.code,
+                expires_at=pairing.expires_at,
+            )
+
+        return run_device_pairing(
+            input_bridge=getattr(self, "_input_bridge", None),
+            wait_for_approval=self.wait_for_approval,
+            start=start,
         )
 
     def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
@@ -182,43 +221,41 @@ class NINE(Service):
             and parsed_url.hostname == "tv-api.9now.com.au"
             and parsed_url.path.rstrip("/") != "/v2/pages/search"
         )
+        base_headers: dict[str, object] | None = None
         if access_token:
             if parsed_url.hostname not in {"www.9now.com.au", "tv-api.9now.com.au"}:
                 raise ValueError("Refusing to send 9Now authentication to an untrusted host")
             supplied_headers = kwargs.pop("headers", {})
             if not isinstance(supplied_headers, dict):
                 raise TypeError("9Now request headers must be a dictionary")
-            kwargs["headers"] = {**supplied_headers, "Authorization": f"Bearer {access_token}"}
-        response = self.session.get(url, **kwargs)
-        if response.status_code != 401 or not access_token:
-            if (
-                authenticated_request
-                and getattr(self, "_authentication_recovery_pending", False)
-                and 200 <= response.status_code < 300
-            ):
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                )
-                self._authentication_recovery_pending = False
-            return response
+            base_headers = supplied_headers
 
-        with self._sessions.lock():
-            state = self._sessions.read()
-            another_run_refreshed = (
-                state is not None and state.get("access_token") != access_token and self._install_saved_session(state)
-            )
-            if not another_run_refreshed:
-                self._renew_session(state)
-        self._authentication_recovery_pending = True
-        headers = kwargs["headers"]
-        if not isinstance(headers, dict):
-            raise TypeError("9Now request headers must be a dictionary")
-        kwargs["headers"] = {**headers, "Authorization": f"Bearer {self._access_token}"}
-        response = self.session.get(url, **kwargs)
-        if authenticated_request and 200 <= response.status_code < 300:
-            self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing"))
-            self._authentication_recovery_pending = False
-        return response
+        def send() -> requests.Response:
+            call_kwargs = dict(kwargs)
+            if base_headers is not None:
+                call_kwargs["headers"] = {**base_headers, "Authorization": f"Bearer {self._access_token}"}
+            return self.session.get(url, **call_kwargs)
+
+        def recover(_response: requests.Response) -> str:
+            with self._sessions.lock():
+                state = self._sessions.read()
+                another_run_refreshed = (
+                    state is not None
+                    and state.get("access_token") != access_token
+                    and self._install_saved_session(state)
+                )
+                if not another_run_refreshed:
+                    self._renew_session(state)
+            return "pairing"
+
+        return execute_with_auth_retry(
+            self._auth_lifecycle,
+            send,
+            is_rejected=lambda response: response.status_code == 401 and bool(access_token),
+            is_success=lambda response: authenticated_request and 200 <= response.status_code < 300,
+            recover=recover,  # type: ignore[arg-type]
+            observe_rejection=False,
+        )
 
     @staticmethod
     def _mapping(value: object, label: str) -> dict[str, Any]:

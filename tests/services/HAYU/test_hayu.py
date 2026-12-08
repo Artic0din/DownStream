@@ -655,7 +655,7 @@ def test_cookie_fallback_completion_uses_a_cached_cookie_token(
     ]
     assert authentication_observations[-1].method == "cookies"
     assert sum(item.state.value == "authenticated" for item in authentication_observations) == 1
-    assert service._authentication_recovery_method is None
+    assert service._auth_lifecycle.pending_recovery_method is None
 
 
 def test_cached_paired_token_does_not_complete_pending_cookie_recovery(
@@ -665,12 +665,12 @@ def test_cached_paired_token_does_not_complete_pending_cookie_recovery(
     service._mpx_token = "cached-paired-token"
     service._mpx_exp = 4_102_444_800
     service._mpx_auth_method = "pairing"
-    service._authentication_recovery_method = "cookies"
+    service._auth_lifecycle.mark_recovery_pending("cookies", key="cookies")
     service.observe_authentication = authentication_observations.append
 
     assert service.mpx_token() == "cached-paired-token"
     assert authentication_observations == []
-    assert service._authentication_recovery_method == "cookies"
+    assert service._auth_lifecycle.pending_recovery_key == "cookies"
 
 
 def test_paired_authorization_matches_the_android_tv_crypto() -> None:
@@ -2831,7 +2831,7 @@ def test_cookie_playback_recovery_completes_only_after_later_playback_success(
         "authenticated",
     ]
     assert authentication_observations[-1].method == "cookies"
-    assert service._authentication_recovery_method is None
+    assert service._auth_lifecycle.pending_recovery_method is None
 
 
 def test_get_tracks_does_not_fallback_for_unrelated_paired_playback_errors(
