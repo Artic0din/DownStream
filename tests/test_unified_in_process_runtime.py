@@ -1202,3 +1202,179 @@ async def test_devin_review_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         assert await asyncio.to_thread(bridge.run, _ok(), 5.0) == "recovered"
     finally:
         bridge.close_fallback()
+
+
+@pytest.mark.asyncio
+async def test_unified_reload_validates_serve_config_and_evicts_revoked_key_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Audit Must-fix #3: unified Engine.system.reload() validates serve.* and evicts revoked keys off-loop."""
+    import logging
+
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core.api.handlers import key_namespace
+    from downstream.downloader.core.engine import EmbeddedEngine
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+    from downstream.downloader.core.server_runtime import MaskAccessKey, install_access_key_mask
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    cfg_dir = tmp_path / "reload_parity_cfg"
+    cache_dir = tmp_path / "reload_parity_cache"
+    cfg_dir.mkdir()
+    cache_dir.mkdir()
+    cfg_file = cfg_dir / "downstream.yaml"
+
+    def _write_cfg(serve_section: dict[str, Any]) -> None:
+        cfg_file.write_text(
+            yaml.safe_dump(
+                {
+                    "directories": {
+                        "cache": str(cache_dir),
+                        "cookies": str(tmp_path / "cookies"),
+                        "downloads": str(tmp_path / "downloads"),
+                        "temp": str(tmp_path / "temp"),
+                        "logs": str(tmp_path / "logs"),
+                        "wvds": str(tmp_path / "wvds"),
+                        "prds": str(tmp_path / "prds"),
+                    },
+                    "serve": serve_section,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _write_cfg(
+        {
+            "api_secret": "master-parity-key",
+            "users": {
+                "keep-key": {"username": "keeper"},
+                "revoke-key": {"username": "revoked"},
+            },
+        }
+    )
+    monkeypatch.setenv("DOWNSTREAM_CONFIG_DIR", str(cfg_file))
+    initial_cfg = core_config_mod.Config.from_yaml(cfg_file)
+    orig_cfg_dict = dict(core_config_mod.config.__dict__)
+    core_config_mod.config.__dict__.update(initial_cfg.__dict__)
+    monkeypatch.setattr(core_config_mod, "config_path", cfg_file)
+    monkeypatch.setattr(core_config_mod, "config_load_error", None)
+
+    try:
+        app = create_app(
+            ui_routes=web_mod.UI_ROUTES,
+            v1_routes=web_mod.V1_ROUTES,
+            ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            ui_security_headers=web_mod.security_headers,
+        )
+
+        async with TestClient(TestServer(app)) as client:
+            eng = app["engine"]
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "revoke-key"})).status == 200
+
+            # 1. Invalid serve.global_speed_limit is rejected without corrupting running config.
+            _write_cfg({"api_secret": "master-parity-key", "global_speed_limit": "not-a-speed"})
+            with pytest.raises(EngineError) as speed_err:
+                await eng.system.reload()
+            assert speed_err.value.code == APIErrorCode.INVALID_INPUT
+            assert "global_speed_limit" in speed_err.value.message
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "revoke-key"})).status == 200
+
+            # 2. Invalid serve.users tier reference is rejected without corrupting running config.
+            _write_cfg(
+                {
+                    "api_secret": "master-parity-key",
+                    "users": {"new-key": {"username": "alice", "tier": "missing-tier"}},
+                }
+            )
+            with pytest.raises(EngineError) as tier_err:
+                await eng.system.reload()
+            assert tier_err.value.code == APIErrorCode.INVALID_INPUT
+            assert "missing-tier" in tier_err.value.message
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "new-key"})).status == 401
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "revoke-key"})).status == 200
+
+            # 3. Invalid serve.server_accounts is rejected without corrupting running config.
+            _write_cfg(
+                {
+                    "api_secret": "master-parity-key",
+                    "server_accounts": {"NF": {"ghost": "bad-region"}},
+                }
+            )
+            with pytest.raises(EngineError) as acct_err:
+                await eng.system.reload()
+            assert acct_err.value.code == APIErrorCode.INVALID_INPUT
+            assert "server_accounts" in acct_err.value.message
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "revoke-key"})).status == 200
+
+            # 4. Revoking a key evicts its _identity/<namespace> cache off-loop while preserving retained keys.
+            keep_dir = cache_dir / "_identity" / key_namespace("keep-key")
+            revoke_dir = cache_dir / "_identity" / key_namespace("revoke-key")
+            keep_dir.mkdir(parents=True)
+            revoke_dir.mkdir(parents=True)
+            (keep_dir / "token.txt").write_text("keep", encoding="utf-8")
+            (revoke_dir / "token.txt").write_text("revoke", encoding="utf-8")
+
+            _write_cfg(
+                {
+                    "api_secret": "master-parity-key",
+                    "users": {"keep-key": {"username": "keeper"}},
+                }
+            )
+            await eng.system.reload()
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "revoke-key"})).status == 401
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "keep-key"})).status == 200
+
+            deadline = time.monotonic() + 5.0
+            while revoke_dir.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert not revoke_dir.exists(), "Revoked key identity cache was not evicted on Engine.system.reload()"
+            assert (keep_dir / "token.txt").is_file()
+
+        # 5. Standalone EmbeddedEngine (no attached ServerRuntime) also validates serve.* and evicts removed keys.
+        standalone = EmbeddedEngine()
+        _write_cfg({"api_secret": "master-parity-key", "tiers": ["bad-shape"]})
+        with pytest.raises(EngineError) as standalone_err:
+            await standalone.system.reload()
+        assert standalone_err.value.code == APIErrorCode.INVALID_INPUT
+        assert "serve.tiers" in standalone_err.value.message
+
+        _write_cfg({"api_secret": "master-parity-key", "users": {}})
+        await standalone.system.reload()
+        deadline = time.monotonic() + 5.0
+        while keep_dir.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not keep_dir.exists(), "Standalone Engine.system.reload() did not evict removed key identity cache"
+
+        # 6. MaskAccessKey masks secret_key query values through the logger and installs idempotently.
+        access_logger = logging.getLogger("aiohttp.access")
+        monkeypatch.setattr(access_logger, "filters", [])
+        install_access_key_mask()
+        install_access_key_mask()
+        assert sum(isinstance(f, MaskAccessKey) for f in access_logger.filters) == 1
+        rec = logging.LogRecord(
+            "aiohttp.access", logging.INFO, "", 0, "GET /api/events?secret_key=s3cr3t&x=1", (), None
+        )
+        assert bool(access_logger.filter(rec)) is True
+        assert rec.msg == "GET /api/events?secret_key=***&x=1"
+        # 7. Explicit serve_cfg override enforces non-admin KeyPolicy and rate_limit (no auth/policy split).
+        override_app = create_app(
+            ui_routes=web_mod.UI_ROUTES,
+            v1_routes=web_mod.V1_ROUTES,
+            ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            ui_security_headers=web_mod.security_headers,
+            serve_cfg={
+                "api_secret": "override-master",
+                "users": {
+                    "override-limited": {"username": "lim", "admin": False, "rate_limit": 2},
+                },
+            },
+        )
+        async with TestClient(TestServer(override_app)) as oclient:
+            r_denied = await oclient.post("/api/maintenance/clear-cache", headers={"X-Secret-Key": "override-limited"})
+            assert r_denied.status == 403
+            assert r_denied.headers.get("X-RateLimit-Limit") == "2"
+    finally:
+        core_config_mod.config.__dict__.clear()
+        core_config_mod.config.__dict__.update(orig_cfg_dict)

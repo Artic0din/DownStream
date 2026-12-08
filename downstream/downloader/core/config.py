@@ -316,7 +316,10 @@ class Config:
         check_positive("muxing.concurrency", self.mux_concurrency)
         self.proxy_providers: dict = kwargs.get("proxy_providers") or {}
         self.remote_services: dict = kwargs.get("remote_services") or {}
-        self.serve: dict = kwargs.get("serve") or {}
+        raw_serve = kwargs.get("serve")
+        if raw_serve is not None and not isinstance(raw_serve, dict):
+            raise SystemExit("ERROR: serve must be a mapping")
+        self.serve: dict = {} if raw_serve is None else raw_serve
         self.services: dict = kwargs.get("services") or {}
         for tag, block in self.services.items():
             normalize_service_locale(block, f"services.{tag}")

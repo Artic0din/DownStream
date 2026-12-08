@@ -20,6 +20,7 @@ from collections import Counter, deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from downstream.downloader.core.api.client_presence import ClientPresence
@@ -574,20 +575,21 @@ class SessionStore:
             await asyncio.to_thread(lambda: [cls.cleanup_cache_dir(tag) for tag in cache_tags])
 
     @staticmethod
-    def cleanup_cache_dir(cache_tag: str | None) -> None:
+    def cleanup_cache_dir(cache_tag: str | None, *, cache_root: Path | None = None) -> None:
         """Remove the remote session cache directory and empty parents."""
         if not cache_tag:
             return
         import shutil
 
-        cache_dir = config.directories.cache / cache_tag
+        base_dir = Path(cache_root) if cache_root is not None else config.directories.cache
+        cache_dir = base_dir / cache_tag
         if cache_dir.is_dir():
             try:
                 shutil.rmtree(cache_dir)
             except Exception as e:
                 log.warning(f"Failed to remove session cache {cache_dir}: {e}")
         for parent in cache_dir.parents:
-            if parent == config.directories.cache:
+            if parent == base_dir:
                 break
             try:
                 if parent.is_dir() and not any(parent.iterdir()):
