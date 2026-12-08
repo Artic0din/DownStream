@@ -1,0 +1,990 @@
+"""Deep JobCoordinator and LoopSupervisor modules for DownStream's web scheduler.
+
+Consolidates mutable scheduler state, lock ordering, capacity reservations, download slot
+fairness, durable ``JobStore`` reconciliation, audio-pass tracking, and background loop
+orchestration behind an instantiable command/query interface.
+
+Lock ordering (strictly outer -> inner, never inverted):
+1. ``upgrades_lock``
+2. ``jobs_lock``
+3. ``capacity_lock``
+4. ``slots`` (``threading.Condition``)
+
+``config_store.lock`` is independent of the job locks above and never acquires them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import itertools
+import threading
+import time
+import uuid
+from collections.abc import Callable, Collection, Coroutine, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
+
+from downstream.downloader.core.engine import (
+    Engine,
+    SyncEngine,
+    get_default_engine,
+    get_default_loop_bridge,
+)
+from downstream.web import jobs
+from downstream.web.config_store import ConfigStore, SettingsSnapshot
+from downstream.web.files import no_credentials
+
+RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
+DEFAULT_ASKED_AT_ONCE = 20
+
+
+class SlotCancelledError(RuntimeError):
+    """Raised when a run is stopped while waiting for a download slot."""
+
+    def __init__(self, message: str = "Stopped before it started", outcome: str = "cancelled") -> None:
+        super().__init__(message)
+        self.outcome = outcome
+
+
+class AudioPass:
+    """Tracks one batch's background audio-track addition pass and whole-episode fallbacks."""
+
+    def __init__(self, work: Callable[[], None]) -> None:
+        self.pending: collections.deque[tuple[int, str, bool]] = collections.deque()
+        self.whole: dict[int, str] = {}
+        self.marker: dict[str, Any] = {"episodes": [], "stubs": {}, "closed": True}
+        self.thread = threading.Thread(target=work, daemon=True)
+
+
+@dataclass(frozen=True)
+class QueueSnapshot:
+    """Point-in-time read-only view of coordinator queue & execution state."""
+
+    running_batches: frozenset[str]
+    reserved_batches: frozenset[str]
+    paused_batches: frozenset[str]
+    pause_all_active: bool
+    waiting_count: int
+    audio_pass_batches: frozenset[str]
+    active_slot_batches: frozenset[str]
+
+
+class LoopRun:
+    """Handle for one started set of supervised background loop tasks."""
+
+    def __init__(self, tasks: dict[str, asyncio.Task[Any]]) -> None:
+        self._tasks = tasks
+
+    @property
+    def tasks(self) -> dict[str, asyncio.Task[Any]]:
+        return dict(self._tasks)
+
+    def is_running(self, name: str) -> bool:
+        task = self._tasks.get(name)
+        return task is not None and not task.done()
+
+    async def stop(self, *, timeout: float = 2.0) -> None:
+        """Cancel all tasks in this run and await clean shutdown up to ``timeout`` seconds."""
+        pending = [task for task in self._tasks.values() if not task.done()]
+        if not pending:
+            return
+        for task in pending:
+            task.cancel()
+        done, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for task in done:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                task.result()
+        for task in still_pending:
+            task.cancel()
+
+
+class LoopSupervisor:
+    """Named registry and lifecycle supervisor for async background scheduler loops.
+
+    Supports concurrent runs (for example, multiple aiohttp ``TestServer`` instances sharing one
+    ``Application``) by tracking each startup in an isolated :class:`LoopRun`.
+    """
+
+    def __init__(self) -> None:
+        self._specs: dict[str, Callable[[], Coroutine[Any, Any, Any]]] = {}
+        self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._default_run: LoopRun | None = None
+
+    def register(self, name: str, factory: Callable[[], Coroutine[Any, Any, Any]]) -> None:
+        """Register or replace a named background loop coroutine factory."""
+        self._specs[name] = factory
+
+    def unregister(self, name: str) -> None:
+        self._specs.pop(name, None)
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(self._specs)
+
+    def start_run(self) -> LoopRun:
+        """Start all registered loops on the current running event loop and return a run handle."""
+        tasks: dict[str, asyncio.Task[Any]] = {}
+        for name, factory in self._specs.items():
+            task = asyncio.create_task(factory(), name=f"downstream-loop:{name}")
+            self._active_tasks.add(task)
+            task.add_done_callback(self._active_tasks.discard)
+            tasks[name] = task
+        return LoopRun(tasks)
+
+    async def start(self) -> LoopRun:
+        """Start the default single-run instance (idempotent while active)."""
+        if self._default_run is not None and any(not t.done() for t in self._default_run.tasks.values()):
+            return self._default_run
+        self._default_run = self.start_run()
+        return self._default_run
+
+    async def stop(self, *, timeout: float = 2.0) -> None:
+        """Stop the default single-run instance if active."""
+        if self._default_run is not None:
+            run = self._default_run
+            self._default_run = None
+            await run.stop(timeout=timeout)
+
+    def active_count(self) -> int:
+        return sum(1 for task in self._active_tasks if not task.done())
+
+    def aiohttp_cleanup_ctx(self, *, stop_timeout: float = 2.0):
+        """Return an aiohttp ``cleanup_ctx`` async generator managing all registered loops.
+
+        Each ``AppRunner`` / ``TestServer`` should use its own ``Application`` (via ``build_app()``)
+        so aiohttp's per-application cleanup stack stops only that server's ``LoopRun``.
+        """
+
+        async def _context(_app: Any):
+            run = self.start_run()
+            try:
+                yield
+            finally:
+                await run.stop(timeout=stop_timeout)
+
+        return _context
+
+
+class JobCoordinator:
+    """Deep module owning web scheduler queue state, locks, config snapshots, and loop orchestration.
+
+    Accepts explicit collaborators (data directory, config store, Engine adapter, clock/timezone,
+    Sonarr/TMDB collaborators) so tests can instantiate isolated coordinators without touching
+    module globals.
+    """
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path | Callable[[], Path],
+        config_store: ConfigStore | None = None,
+        engine: Engine | SyncEngine | None = None,
+        clock: Callable[[], datetime] | None = None,
+        timezone_provider: Callable[[], ZoneInfo] | None = None,
+        sonarr: Any = None,
+        tmdb: Any = None,
+        runs_dir: Path | Callable[[], Path] | None = None,
+        jobs_file: Path | Callable[[], Path] | None = None,
+        queue_file: Path | Callable[[], Path] | None = None,
+        upgrades_file: Path | Callable[[], Path] | None = None,
+        job_store_factory: Callable[[], jobs.JobStore] | None = None,
+        pause_all_hook: tuple[Callable[[], bool], Callable[[bool], None]] | None = None,
+        capacity_limit: int = DEFAULT_ASKED_AT_ONCE,
+    ) -> None:
+        self._data_dir = data_dir
+        self._runs_dir = runs_dir
+        self._jobs_file = jobs_file
+        self._queue_file = queue_file
+        self._upgrades_file = upgrades_file
+        self._job_store_factory = job_store_factory
+        self._pause_all_hook = pause_all_hook
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._timezone_provider = timezone_provider
+        self.sonarr = sonarr
+        self.tmdb = tmdb
+        self.capacity_limit = capacity_limit
+
+        self.config_store: ConfigStore = (
+            config_store
+            if config_store is not None
+            else ConfigStore(
+                lambda: self.data_dir() / "config.yaml",
+                data_dir=self.data_dir,
+            )
+        )
+
+        self._engine_lock = threading.Lock()
+        self._engine: SyncEngine | None = None
+        if engine is not None:
+            self.set_engine(engine)
+
+        # Strict lock ordering: upgrades_lock -> jobs_lock -> capacity_lock -> slots.
+        self.upgrades_lock = threading.Lock()
+        self.jobs_lock = threading.Lock()
+        self.capacity_lock = threading.Lock()
+        self.slots = threading.Condition()
+
+        # Queue & worker execution tables (guarded by jobs_lock / capacity_lock).
+        self.waiting: dict[str, dict[str, Any]] = {}
+        self.unqueued: set[tuple[str | None, str]] = set()
+        self.running_jobs: dict[str, dict[str, Any]] = {}
+        self.batch_jobs: dict[str, list[dict[str, Any]]] = {}
+        self.reserved_starts: set[str] = set()
+        self.paused_jobs: set[str] = set()
+        self._pause_all_active: bool = False
+        self.job_options: dict[str, dict[str, Any]] = {}
+        self.audio_passes: dict[str, AudioPass] = {}
+        self.sync_threads: list[threading.Thread] = []
+        self.whole_syncs: list[threading.Thread] = []
+        self.last_sync: datetime | None = None
+
+        # Per-server download slot fairness state (guarded by slots Condition).
+        self.slot_jobs: dict[str, list[str]] = {}
+        self.slot_line: dict[str, list[str]] = {}
+        self.stop_waiting: set[str] = set()
+        self.slot_active: dict[str, int] = {}
+        self.lent: dict[str, str] = {}
+        self.job_order: dict[str, int] = {}
+        self._job_numbers = itertools.count()
+
+        # Named background loop supervisor.
+        self.loops = LoopSupervisor()
+
+    # ---- Paths, clock, config, and Engine seams ----
+
+    def data_dir(self) -> Path:
+        return self._data_dir() if callable(self._data_dir) else self._data_dir
+
+    def runs_dir(self) -> Path:
+        if self._runs_dir is not None:
+            return self._runs_dir() if callable(self._runs_dir) else self._runs_dir
+        return self.data_dir() / "runs"
+
+    def jobs_file(self) -> Path:
+        if self._jobs_file is not None:
+            return self._jobs_file() if callable(self._jobs_file) else self._jobs_file
+        return self.data_dir() / "jobs.json"
+
+    def queue_file(self) -> Path:
+        if self._queue_file is not None:
+            return self._queue_file() if callable(self._queue_file) else self._queue_file
+        return self.data_dir() / "queue.json"
+
+    def upgrades_file(self) -> Path:
+        if self._upgrades_file is not None:
+            return self._upgrades_file() if callable(self._upgrades_file) else self._upgrades_file
+        return self.data_dir() / "upgrades.json"
+
+    def now(self) -> datetime:
+        """Return current UTC timestamp from the injected clock."""
+        return self._clock()
+
+    def local_timezone(self) -> ZoneInfo:
+        """Return active local timezone (explicit provider or current ConfigStore settings)."""
+        if self._timezone_provider is not None:
+            return self._timezone_provider()
+        return self.config_store.settings_snapshot().timezone
+
+    def settings_snapshot(self) -> SettingsSnapshot:
+        return self.config_store.settings_snapshot()
+
+    @property
+    def engine(self) -> SyncEngine:
+        with self._engine_lock:
+            if self._engine is None:
+                self._engine = SyncEngine(get_default_engine(), bridge=get_default_loop_bridge())
+            return self._engine
+
+    @property
+    def async_engine(self) -> Engine:
+        return self.engine.async_engine
+
+    def set_engine(self, engine: Engine | SyncEngine) -> SyncEngine:
+        """Bind the active Engine adapter (live EmbeddedEngine or test FakeEngine)."""
+        wrapped = engine if isinstance(engine, SyncEngine) else SyncEngine(engine, bridge=get_default_loop_bridge())
+        with self._engine_lock:
+            previous = self._engine
+            self._engine = wrapped
+        return previous if previous is not None else wrapped
+
+    @property
+    def pause_all_active(self) -> bool:
+        if self._pause_all_hook is not None:
+            return bool(self._pause_all_hook[0]())
+        return self._pause_all_active
+
+    @pause_all_active.setter
+    def pause_all_active(self, value: bool) -> None:
+        flag = bool(value)
+        self._pause_all_active = flag
+        if self._pause_all_hook is not None:
+            self._pause_all_hook[1](flag)
+
+    # ---- Durable JobStore operations ----
+
+    def job_store(self) -> jobs.JobStore:
+        if self._job_store_factory is not None:
+            return self._job_store_factory()
+        return jobs.JobStore(self.jobs_file())
+
+    def ensure_migrated(self, store: jobs.JobStore | None = None) -> tuple[jobs.DownstreamJob, ...]:
+        active_store = store or self.job_store()
+        return active_store.migrate_legacy_queue(self.queue_file())
+
+    def durable_child(
+        self,
+        batch: str | None,
+        episode_id: int | None,
+        sonarr: str | None = None,
+    ) -> jobs.JobChild | None:
+        if not batch or episode_id is None:
+            return None
+        job = self.job_store().get_job(batch)
+        if job is None:
+            return None
+        item_id = jobs.episode_item(sonarr or None, episode_id).id
+        return next((child for child in job.children if child.request.id == item_id), None)
+
+    def durable_work_pending(self, batch: str | None, episode_id: int, sonarr: str | None = None) -> bool:
+        child = self.durable_child(batch, episode_id, sonarr)
+        return child is not None and child.state in jobs.ACTIVE_CHILD_STATES
+
+    def save_queue(self, last: str | None = None) -> str:
+        """Sync in-memory pause/options overrides into the durable JobStore."""
+        store = self.job_store()
+        records = self.ensure_migrated(store)
+        with self.jobs_lock:
+            for job in records:
+                if job.state not in jobs.ACTIVE_JOB_STATES:
+                    continue
+                if not self.pause_all_active and job.id in self.paused_jobs and job.state == "waiting":
+                    store.set_job_paused(job.id, True)
+                if job.id in self.job_options:
+                    override = self.job_options[job.id]
+                    if job.request.runtime_options().get("options") != override:
+                        store.set_job_options(job.id, override)
+        try:
+            return store.path.read_text()
+        except FileNotFoundError:
+            return last or ""
+
+    def reconcile_startup(
+        self,
+        probe: Callable[[jobs.DownstreamJob, jobs.JobChild], jobs.AttemptObservation],
+    ) -> tuple[jobs.DownstreamJob, ...]:
+        """Migrate legacy queue, reconcile active in-flight attempts, and restore pause flags."""
+        store = self.job_store()
+        records = self.ensure_migrated(store)
+        if any(
+            child.attempt_job_id or child.submission or child.state in ("queued", "downloading", "interrupted")
+            for record in records
+            if record.state in jobs.ACTIVE_JOB_STATES
+            for child in record.children
+        ):
+            records = store.reconcile_startup(probe)
+        paused_all, held = store.pause_state()
+        with self.jobs_lock:
+            self.pause_all_active = paused_all
+            self.paused_jobs.update(held)
+        return records
+
+    # ---- Capacity & start reservations ----
+
+    def reserve_start(self, batch: str, limit: int | None = None) -> bool:
+        cap = self.capacity_limit if limit is None else limit
+        with self.capacity_lock:
+            if batch in self.reserved_starts or len(self.running_jobs) + len(self.reserved_starts) >= cap:
+                return False
+            self.reserved_starts.add(batch)
+            return True
+
+    def release_reserved_start(self, batch: str) -> None:
+        with self.capacity_lock:
+            self.reserved_starts.discard(batch)
+
+    def reserve_slots(
+        self,
+        batches: Collection[str],
+        *,
+        limit: int | None = None,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Literal["ok", "capacity", "timeout"]:
+        """Atomically reserve capacity slots for one or more batches."""
+        cap = self.capacity_limit if limit is None else limit
+        slot_set = set(batches)
+        with self.capacity_lock:
+            occupied = len(self.running_jobs) + len(self.reserved_starts)
+            if occupied + len(slot_set) > cap or bool(slot_set & self.reserved_starts):
+                return "capacity"
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
+                return "timeout"
+            self.reserved_starts.update(slot_set)
+            return "ok"
+
+    def has_worker_or_reservation(self, batch: str, *, allow_reserved: str | None = None) -> bool:
+        with self.capacity_lock:
+            if batch in self.running_jobs or batch in self.audio_passes:
+                return True
+            return batch in self.reserved_starts and batch != allow_reserved
+
+    def try_claim_launch_reservation(self, batch: str) -> bool:
+        """Atomically reserve ``batch`` if no worker, audio pass, or reservation exists for it."""
+        with self.jobs_lock, self.capacity_lock:
+            if batch in self.running_jobs or batch in self.audio_passes or batch in self.reserved_starts:
+                return False
+            self.reserved_starts.add(batch)
+            return True
+
+    def admit_download(
+        self,
+        request: jobs.NormalizedJobRequest,
+        candidate: str,
+        *,
+        store: jobs.JobStore | None = None,
+        now: datetime | None = None,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+        check_new_job: Callable[[], None] | None = None,
+        limit: int | None = None,
+        refusal_types: tuple[type[BaseException], ...] = (Exception,),
+    ) -> jobs.AdmissionResult:
+        """Admit a durable Job while holding a capacity reservation."""
+        active_store = store or self.job_store()
+        refusal: BaseException | None = None
+        if check_new_job is not None:
+            if prior := active_store.check_admission(request):
+                return prior
+            try:
+                check_new_job()
+            except refusal_types as error:
+                refusal = error
+
+        def refuse_new_job() -> None:
+            if refusal is not None:
+                raise refusal
+
+        return active_store.admit(
+            request,
+            job_id=candidate,
+            now=now,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            reserve_slot=lambda: self.reserve_start(candidate, limit),
+            release_slot=lambda: self.release_reserved_start(candidate),
+            before_write=refuse_new_job if refusal is not None else None,
+        )
+
+    def fail_unstarted(
+        self,
+        batch: str,
+        episode_ids: Sequence[int],
+        sonarr: str,
+        cause: str,
+        error_code: str,
+    ) -> None:
+        """Mark unstarted children failed after a startup error and clean up terminal batch state."""
+        store = self.job_store()
+        items = {jobs.episode_item(sonarr or None, episode_id).id for episode_id in episode_ids}
+        failure = jobs.classify_failure(cause, error_code=error_code)
+        with self.jobs_lock:
+            if store.get_job(batch) is None:
+                return
+            updated = store.fail_unstarted_children(batch, items, failure)
+            if updated.state in jobs.TERMINAL_JOB_STATES and batch not in self.running_jobs:
+                self.paused_jobs.discard(batch)
+                self.job_options.pop(batch, None)
+                self.release_slot(batch)
+            elif updated.state == "paused":
+                self.paused_jobs.add(batch)
+
+    # ---- Worker lifecycle & execution tracking ----
+
+    def register_batch_worker(
+        self,
+        batch: str,
+        worker: dict[str, Any],
+        *,
+        retry: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Register an active sync worker under ``batch`` and clear its start reservation."""
+        self.number_job(batch, retry=retry)
+        with self.jobs_lock, self.capacity_lock:
+            self.reserved_starts.discard(batch)
+            if batch not in self.running_jobs or extra is None:
+                self.running_jobs[batch] = worker
+            self.batch_jobs.setdefault(batch, []).append(worker)
+
+    def unregister_batch_worker(self, batch: str | None, worker: dict[str, Any]) -> None:
+        """Clean up stubs, worker registrations, pause/options state, and slots when a sync ends."""
+        with self.jobs_lock:
+            for key in worker.get("stubs") or ():
+                self.waiting.pop(key, None)
+                self.unqueued.discard((batch, key))
+        with self.jobs_lock:
+            others = [j for j in self.batch_jobs.pop(batch, []) if j is not worker] if batch else []
+            last = not others
+            if batch and others:
+                self.batch_jobs[batch] = others
+            with self.capacity_lock:
+                if batch and self.running_jobs.get(batch) is worker:
+                    if others:
+                        self.running_jobs[batch] = others[-1]
+                    else:
+                        self.running_jobs.pop(batch)
+            durable = self.job_store().get_job(batch) if batch and last else None
+            active = bool(durable and durable.state in jobs.ACTIVE_JOB_STATES)
+            if batch and last and not active:
+                self.paused_jobs.discard(batch)
+                self.job_options.pop(batch, None)
+            if last:
+                self.release_slot(batch, keep_place=active or self.pause_all_active)
+
+    def register_audio_pass(self, batch: str, audio: AudioPass) -> None:
+        """Register a running AudioPass under ``capacity_lock`` (caller holds ``jobs_lock``)."""
+        with self.capacity_lock:
+            self.reserved_starts.discard(batch)
+            self.running_jobs.setdefault(batch, audio.marker)
+            self.batch_jobs.setdefault(batch, []).append(audio.marker)
+            self.audio_passes[batch] = audio
+
+    def release_audio_pass(self, batch: str, audio: AudioPass, *, handoff: bool = False) -> bool:
+        """Release an AudioPass (caller holds ``jobs_lock``); returns True when a reservation handoff occurred."""
+        self.audio_passes.pop(batch, None)
+        others = [job for job in self.batch_jobs.pop(batch, []) if job is not audio.marker]
+        if others:
+            self.batch_jobs[batch] = others
+        with self.capacity_lock:
+            if others:
+                self.running_jobs[batch] = others[-1]
+            else:
+                self.running_jobs.pop(batch, None)
+                if handoff:
+                    self.reserved_starts.add(batch)
+        if not others and batch in self.job_order:
+            self.release_slot(batch, keep_place=True)
+        return handoff and not others
+
+    def track_sync_thread(self, thread: threading.Thread, *, whole_sync: bool = False) -> None:
+        with self.capacity_lock:
+            self.sync_threads[:] = [t for t in self.sync_threads if t.is_alive()]
+            self.sync_threads.append(thread)
+            if whole_sync:
+                self.whole_syncs[:] = [t for t in self.whole_syncs if t.is_alive()]
+                self.whole_syncs.append(thread)
+
+    def is_whole_sync_running(self) -> bool:
+        with self.capacity_lock:
+            self.whole_syncs[:] = [t for t in self.whole_syncs if t.is_alive()]
+            return bool(self.whole_syncs)
+
+    def has_active_downloads(self) -> bool:
+        return bool(self.slot_active)
+
+    # ---- Pause / resume / options / queue commands ----
+
+    def is_paused(self, batch: str | None = None) -> bool:
+        if self.pause_all_active:
+            return True
+        return bool(batch and batch in self.paused_jobs)
+
+    def _set_durable_pause_all(self, paused: bool) -> tuple[jobs.DownstreamJob, ...]:
+        store = self.job_store()
+        try:
+            self.ensure_migrated(store)
+        except jobs.LegacyQueueConversionError:
+            if store.path.exists():
+                raise
+            return ()
+        return store.pause_all() if paused else store.resume_all()
+
+    def pause_all(self) -> None:
+        """Pause every running/durable job and release idle download slots while keeping queue order."""
+        with self.jobs_lock, self.slots:
+            held = self._set_durable_pause_all(True)
+            self.pause_all_active = True
+            self.paused_jobs.update(self.running_jobs)
+            self.paused_jobs.update(job.id for job in held)
+            for card in self.waiting.values():
+                card["paused"] = True
+            for batch in list(self.job_order):
+                if batch not in self.slot_active:
+                    self.release_slot(batch, keep_place=True)
+            self.slots.notify_all()
+
+    def resume_all(self) -> tuple[jobs.DownstreamJob, ...]:
+        """Resume all paused jobs, restore slot ordering, and wake waiting workers."""
+        with self.jobs_lock, self.slots:
+            resumed = self._set_durable_pause_all(False)
+            self.pause_all_active = False
+            self.paused_jobs.difference_update(self.running_jobs)
+            self.paused_jobs.difference_update(job.id for job in resumed)
+            for card in self.waiting.values():
+                card["paused"] = False
+            for job in resumed:
+                if job.id not in self.job_order:
+                    self.number_job(job.id, retry=job.request.effective_options.get("kind") == "retry")
+            for line in self.slot_line.values():
+                line.sort(key=lambda batch: self.job_order.get(batch, float("inf")))
+            self.slots.notify_all()
+            return resumed
+
+    def pause_job(
+        self,
+        batch: str,
+        pause: bool,
+        *,
+        reason: jobs.FailureClassification | None = None,
+    ) -> None:
+        """Pause or resume one job, updating durable state, waiting cards, and idle slots."""
+        with self.jobs_lock:
+            store = self.job_store()
+            job = store.get_job(batch)
+            if job and job.state in jobs.ACTIVE_JOB_STATES:
+                store.set_job_paused(batch, pause, reason=reason)
+            held = pause or self.pause_all_active
+            if held:
+                self.paused_jobs.add(batch)
+            else:
+                self.paused_jobs.discard(batch)
+            for card in list(self.waiting.values()):
+                if card.get("batch") == batch:
+                    card["paused"] = held
+        with self.slots:
+            if pause and batch not in self.slot_active:
+                self.release_slot(batch, keep_place=True)
+            self.slots.notify_all()
+
+    def set_job_options(
+        self,
+        batch: str,
+        override: dict[str, Any] | None,
+        *,
+        persist_job: bool = True,
+    ) -> dict[str, Any] | None:
+        """Update per-job runtime options under ``jobs_lock`` and optionally persist to ``JobStore``."""
+        has_values = bool(override and (override.get("options") or override.get("service_options")))
+        with self.jobs_lock:
+            if persist_job:
+                store = self.job_store()
+                if store.get_job(batch) is not None:
+                    store.set_job_options(batch, override if has_values else None)
+            if has_values and override is not None:
+                self.job_options[batch] = override
+            else:
+                self.job_options.pop(batch, None)
+            return self.job_options.get(batch)
+
+    def get_job_options(self, batch: str | None) -> dict[str, Any] | None:
+        return self.job_options.get(batch) if batch else None
+
+    def enqueue_waiting(
+        self,
+        card_id: str,
+        card: dict[str, Any],
+        *,
+        worker: dict[str, Any] | None = None,
+    ) -> None:
+        with self.jobs_lock:
+            self.waiting[card_id] = card
+            if worker is not None:
+                worker["stubs"][card_id] = card
+
+    def take_out(self, card_id: str) -> dict[str, Any] | None:
+        """Atomically remove a waiting episode from its job queue (None if already started)."""
+        with self.jobs_lock:
+            card = self.waiting.get(card_id)
+            if card is not None:
+                batch = card.get("batch")
+                child = self.durable_child(batch, card["episodeId"], card.get("instance"))
+                if child and (child.attempt_job_id or child.submission):
+                    return None
+                if batch and child and child.state in jobs.ACTIVE_CHILD_STATES:
+                    self.job_store().cancel_child(
+                        batch,
+                        child.id,
+                        paused=batch in self.paused_jobs or self.pause_all_active,
+                    )
+                self.waiting.pop(card_id)
+                self.unqueued.add((batch, card_id))
+        return card
+
+    def queued_cards(self) -> list[dict[str, Any]]:
+        """Return waiting episode cards enriched with durable pause reasons when paused."""
+        cards = list(self.waiting.values())
+        held = {card["batch"] for card in cards if card.get("paused") and card.get("batch")}
+        try:
+            reasons = {
+                job.id: {"scope": why.scope, "code": why.code}
+                for job in (self.job_store().load() if held else ())
+                if job.id in held and (why := job.pause_reason)
+            }
+        except jobs.JobStoreError as error:
+            print(no_credentials(error), flush=True)
+            reasons = {}
+        return [
+            {**card, "pause": reasons[card["batch"]]} if card.get("paused") and card.get("batch") in reasons else card
+            for card in cards
+        ]
+
+    def add_to_running_job(
+        self,
+        batch: str,
+        ep: dict[str, Any],
+        show: dict[str, Any],
+        *,
+        sonarr: str = "",
+        replace: bool = False,
+        first: bool = False,
+        card_factory: Callable[..., dict[str, Any]],
+        checked_file_id_fn: Callable[[jobs.DownstreamJob, str | None, int], int | None] | None = None,
+    ) -> bool:
+        """Append or re-insert an episode into an open running batch worker."""
+        if checked_file_id_fn is not None and (record := self.job_store().get_job(batch)):
+            ep["checkedFileId"] = checked_file_id_fn(record, sonarr, ep["id"])
+        with self.jobs_lock:
+            candidates = [
+                j
+                for j in self.batch_jobs.get(batch, [])
+                if not j["closed"]
+                and bool(j.get("replace")) == replace
+                and j.get("extra") is None
+                and (j.get("sonarr") or "") == sonarr
+            ]
+            job = candidates[-1] if candidates else self.running_jobs.get(batch)
+            if (
+                not job
+                or job["closed"]
+                or bool(job.get("replace")) != replace
+                or job.get("extra") is not None
+                or (job.get("sonarr") or "") != sonarr
+            ):
+                return False
+            card = {
+                **card_factory(ep, show, "manual", batch, replace, audio=job.get("audio") or ""),
+                "paused": batch in self.paused_jobs,
+            }
+            if (batch, card["id"]) in self.unqueued:
+                self.unqueued.discard((batch, card["id"]))
+            elif first:
+                job["episodes"].insert(job.get("at", 0), ep)
+            else:
+                job["episodes"].append(ep)
+            self.waiting[card["id"]] = job["stubs"][card["id"]] = card
+            return True
+
+    def iter_job_episodes(
+        self,
+        episodes: list[dict[str, Any]],
+        batch: str | None,
+        *,
+        sonarr_name: Callable[[], str | None],
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield episodes in a batch while honoring pauses and dynamically added episodes."""
+        index = 0
+        while True:
+            with self.jobs_lock:
+                job = next(
+                    (j for j in self.batch_jobs.get(batch or "", []) if j["episodes"] is episodes),
+                    None,
+                )
+                if index >= len(episodes):
+                    if job:
+                        job["closed"] = True
+                    return
+                ep: dict[str, Any] | None = episodes[index]
+                if batch in self.paused_jobs or self.pause_all_active:
+                    child = self.durable_child(batch, ep.get("id"), sonarr_name())
+                    if not (
+                        child
+                        and (child.attempt_job_id or child.submission or child.state in jobs.TERMINAL_CHILD_STATES)
+                    ):
+                        ep = None
+                if ep is not None and job:
+                    job["at"] = index + 1
+            if ep is None:
+                sleep(1)
+                continue
+            index += 1
+            yield ep
+
+    # ---- Per-server download slot fairness ----
+
+    def number_job(self, job: str, *, retry: bool = False) -> None:
+        """Assign a stable queue order number to ``job`` (retries sort ahead of regular picks)."""
+        with self.slots:
+            self.job_order.setdefault(job, next(self._job_numbers) - (RETRY_FIRST if retry else 0))
+
+    def stop_waiting_runs(self, run_ids: Sequence[str]) -> None:
+        with self.slots:
+            self.stop_waiting.update(run_ids)
+            self.slots.notify_all()
+
+    def clear_stop_waiting(self, run_id: str) -> None:
+        with self.slots:
+            self.stop_waiting.discard(run_id)
+
+    def waiting_for_slot(
+        self,
+        job: str,
+        holders: list[str],
+        line: list[str],
+        *,
+        has_job_id: bool,
+        is_episode_run: bool,
+        limit: int,
+    ) -> tuple[bool, int]:
+        held = (self.pause_all_active or (is_episode_run and job in self.paused_jobs)) and not has_job_id
+        full = (
+            limit
+            and job not in holders
+            and (len(holders) >= limit or next((j for j in line if j not in self.paused_jobs), job) != job)
+        )
+        return bool(held or full), 0 if held else limit
+
+    @contextlib.contextmanager
+    def download_slot(
+        self,
+        server: str,
+        *,
+        job: str | None = None,
+        batch: str | None = None,
+        run_id: str | None = None,
+        kind: str | None = None,
+        has_job_id: bool = False,
+        is_episode_run: bool = False,
+        limit_provider: Callable[[], int] | None = None,
+        on_wait: Callable[[int], None] | None = None,
+        cancelled_error: Callable[[str, str], Exception] = SlotCancelledError,
+    ) -> Iterator[None]:
+        """Acquire a fair per-server download slot for ``job``, honoring pauses and retry priority."""
+        slot_key = job or batch or run_id or uuid.uuid4().hex
+        get_limit = limit_provider or (lambda: int(self.settings_snapshot().values.get("downloads_at_once") or 0))
+        with self.slots:
+            holders = self.slot_jobs.setdefault(server, [])
+            if slot_key not in holders:
+                line = self.slot_line.setdefault(server, [])
+                self.job_order.setdefault(
+                    slot_key,
+                    next(self._job_numbers) - (RETRY_FIRST if kind == "retry" else 0),
+                )
+                told = False
+                try:
+                    if self.lent.get(slot_key) == server:
+                        del self.lent[slot_key]
+                    else:
+                        if (kept := self.lent.pop(slot_key, None)) is not None:
+                            if slot_key in self.slot_line.get(kept, []):
+                                self.slot_line[kept].remove(slot_key)
+                        line.append(slot_key)
+                    line.sort(key=lambda j: self.job_order.get(j, float("inf")))
+                    while (
+                        wait := self.waiting_for_slot(
+                            slot_key,
+                            holders,
+                            line,
+                            has_job_id=has_job_id,
+                            is_episode_run=is_episode_run,
+                            limit=get_limit(),
+                        )
+                    )[0]:
+                        limit = wait[1]
+                        if run_id and run_id in self.stop_waiting:
+                            self.stop_waiting.discard(run_id)
+                            raise cancelled_error("Stopped before it started", "cancelled")
+                        if limit and on_wait is not None and not told:
+                            on_wait(limit)
+                            told = True
+                        for other, held in self.slot_jobs.items():
+                            if other != server and slot_key not in self.slot_active and slot_key in held:
+                                held.remove(slot_key)
+                                self.slots.notify_all()
+                        self.slots.wait(2)
+                    if run_id and run_id in self.stop_waiting:
+                        self.stop_waiting.discard(run_id)
+                        raise cancelled_error("Stopped before it started", "cancelled")
+                finally:
+                    line.remove(slot_key)
+                    self.slots.notify_all()
+                if slot_key not in holders:
+                    holders.append(slot_key)
+            self.slot_active[slot_key] = self.slot_active.get(slot_key, 0) + 1
+        try:
+            yield
+        finally:
+            with self.slots:
+                if self.slot_active.get(slot_key, 0) > 1:
+                    self.slot_active[slot_key] -= 1
+                else:
+                    self.slot_active.pop(slot_key, None)
+                    self.slots.notify_all()
+                if slot_key not in self.slot_active and (not batch or batch in self.paused_jobs):
+                    self.release_slot(slot_key, keep_place=bool(batch))
+                elif slot_key not in self.slot_active:
+                    line = self.slot_line.setdefault(server, [])
+                    if any(self.job_order.get(j, 0) < 0 for j in line):
+                        self.release_slot(slot_key, keep_place=True)
+                        line.append(slot_key)
+                        self.lent[slot_key] = server
+                        line.sort(key=lambda j: self.job_order.get(j, float("inf")))
+
+    def release_slot(self, job: str | None, *, keep_place: bool = False) -> None:
+        """Release ``job``'s held download slots and optionally clear its queue place."""
+        if not job:
+            return
+        with self.slots:
+            for holders in self.slot_jobs.values():
+                while job in holders:
+                    holders.remove(job)
+            if not keep_place:
+                self.job_order.pop(job, None)
+                if self.lent.pop(job, None) is not None:
+                    for line in self.slot_line.values():
+                        while job in line:
+                            line.remove(job)
+            self.slots.notify_all()
+
+    def await_job_resume(
+        self,
+        run_id: str,
+        batch: str,
+        check_child_active: Callable[[], bool],
+    ) -> bool:
+        """Block until ``batch`` resumes or ``run_id`` is stopped; returns True if work remains active."""
+        with self.slots:
+            self.slots.wait_for(
+                lambda: run_id in self.stop_waiting or (not self.pause_all_active and batch not in self.paused_jobs)
+            )
+            stopped = run_id in self.stop_waiting
+        return not stopped and check_child_active()
+
+    # ---- Queries & aiohttp integration ----
+
+    def queue_snapshot(self) -> QueueSnapshot:
+        """Return a thread-safe snapshot of current queue, reservation, and pause state."""
+        with self.jobs_lock, self.capacity_lock, self.slots:
+            return QueueSnapshot(
+                running_batches=frozenset(self.running_jobs),
+                reserved_batches=frozenset(self.reserved_starts),
+                paused_batches=frozenset(self.paused_jobs),
+                pause_all_active=self.pause_all_active,
+                waiting_count=len(self.waiting),
+                audio_pass_batches=frozenset(self.audio_passes),
+                active_slot_batches=frozenset(self.slot_active),
+            )
+
+    def active_batches(self) -> frozenset[str]:
+        snap = self.queue_snapshot()
+        return snap.running_batches | snap.reserved_batches | snap.audio_pass_batches
+
+    def background_cleanup_ctx(self, *, stop_timeout: float = 2.0):
+        """Return an aiohttp ``cleanup_ctx`` hook supervising all registered background loops."""
+        return self.loops.aiohttp_cleanup_ctx(stop_timeout=stop_timeout)

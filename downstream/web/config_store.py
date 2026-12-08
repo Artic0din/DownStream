@@ -1,0 +1,506 @@
+"""Single locked, immutable-snapshot configuration store for DownStream's web & scheduler subsystem.
+
+Replaces the duplicate YAML caches that previously lived in ``sync.py`` (``_READ``) and
+``web.py`` (``config_read``) with one lock-protected cache whose snapshots are swapped
+atomically, eliminating torn stamp/payload reads under concurrent access.
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import timedelta
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, TypeVar
+from zoneinfo import ZoneInfo
+
+import yaml
+
+from downstream.migration import legacy_web_config_path, resolve_env, strip_legacy_web_keys
+from downstream.web.files import PRIVATE, file_stamp, write_atomic
+
+T = TypeVar("T")
+
+YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+# Everything a user sets from the web UI's Settings (the ``settings:`` section of config.yaml).
+# Environment variables fill in only what that section leaves empty so Docker setups can seed it.
+SETTINGS_DEFAULTS: dict[str, Any] = {
+    "downloads": "",
+    "downloader_downloads": "",
+    "cookies_dir": "",
+    "cache_dir": "",
+    "downloader_config_dir": "",
+    "downloader_temp_dir": "",
+    "sonarr_name": "",
+    "sonarr_url": "",
+    "sonarr_public_url": "",
+    "sonarr_api_key": "",
+    "sonarr_downloads": "",
+    "country": "AU",
+    "timezone": "Australia/Melbourne",
+    "language": "en",
+    "tmdb_api_key": "",
+    "sync_every_hours": 2,
+    "auto_days": 14,
+    "late_warning_hours": 24,
+    "burst_every_seconds": 30,
+    "burst_minutes": 10,
+    "leftovers_days": 14,
+    "downloads_at_once": 0,
+    "history_keep": 300,
+    "history_days": 60,
+    "backup_every_days": 0,
+    "backup_keep": 14,
+    "backup_remote": "",
+    "backup_remote_url": "",
+    "backup_remote_user": "",
+    "backup_remote_secret": "",
+    "backup_remote_bucket": "",
+    "backup_remote_region": "",
+    "backup_passphrase": "",
+    "proxy_auth_header": "",
+    "proxy_auth_from": "",
+    "min_free_gb": 0,
+    "audio_accept": "",
+    "audio_prefer": "",
+    "upgrade_days": 30,
+    "upgrade_recheck_days": 30,
+    "upgrade_max_age_years": 0,
+    "upgrade_check_days": 7,
+    "upgrade_recheck_spread": 25,
+    "upgrade_check_new": False,
+    "upgrade_other_groups": False,
+    "upgrade_mode": "redownload",
+    "library_sonarr_root": "",
+    "library_local_root": "",
+    "add_track_other_source": "ask",
+    "release_learn": False,
+    "download_from": "",
+    "download_to": "",
+    "download_window_bursts": False,
+    "spoiler_free": False,
+    "subs_accept": "",
+    "debug": False,
+    "download_only": False,
+    "quality_ladder": "",
+    "sonarrs": [],
+    "after_download_url": "",
+}
+
+SETTINGS_FROM_ENV: dict[str, str] = {
+    "downloads": "DOWNLOADS",
+    "downloader_downloads": "DOWNSTREAM_DOWNLOADS",
+    "cookies_dir": "COOKIES_DIR",
+    "cache_dir": "CACHE_DIR",
+    "downloader_config_dir": "DOWNSTREAM_CONFIG_DIR",
+    "downloader_temp_dir": "DOWNSTREAM_TEMP_DIR",
+    "sonarr_url": "SONARR_URL",
+    "sonarr_api_key": "SONARR_API_KEY",
+    "sonarr_downloads": "SONARR_DOWNLOADS",
+    "timezone": "TZ",
+}
+
+ConfigStamp = tuple[str, tuple[int, int, int]] | tuple[()]
+
+
+def _freeze_value(value: Any) -> Any:
+    """Recursively freeze dicts and lists so read-only snapshot views cannot mutate cached state."""
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_value(v) for v in value)
+    return value
+
+
+@dataclass(frozen=True)
+class ConfigSnapshot:
+    """Immutable view of a parsed config.yaml paired with its filesystem stamp.
+
+    ``_data`` is never mutated after construction; callers needing a mutable copy
+    call :meth:`copy` while hot read-only paths use deeply frozen :attr:`raw` or :meth:`auth`.
+    """
+
+    source: Path | None = None
+    stamp: ConfigStamp = ()
+    generation: int = 0
+    _data: dict[str, Any] = field(default_factory=dict, repr=False)
+    _frozen: Mapping[str, Any] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_frozen", _freeze_value(self._data))
+
+    @property
+    def raw(self) -> Mapping[str, Any]:
+        return self._frozen
+
+    def copy(self) -> dict[str, Any]:
+        return copy.deepcopy(self._data)
+
+    def auth(self) -> dict[str, Any]:
+        auth = self._data.get("auth")
+        return dict(auth) if isinstance(auth, Mapping) else {}
+
+
+EMPTY_SNAPSHOT = ConfigSnapshot()
+
+
+@dataclass(frozen=True)
+class SettingsSnapshot:
+    """Derived runtime settings computed from a merged settings dictionary."""
+
+    values: dict[str, Any]
+    debug: bool
+    sonarr_url: str
+    sonarr_headers: dict[str, str]
+    downloads: Path
+    timezone: ZoneInfo
+    late_after: timedelta
+    auto_days: float
+    runs_keep: int
+    runs_max_days: int
+    sonarrs: dict[str, dict[str, Any]]
+
+    @classmethod
+    def from_settings(cls, settings: Mapping[str, Any], *, data_dir: Path) -> SettingsSnapshot:
+        values = dict(settings)
+        debug = values.get("debug") in (True, "true", "on", 1)
+        sonarr_url = str(values["sonarr_url"]).rstrip("/")
+        sonarr_headers = {"X-Api-Key": str(values["sonarr_api_key"])}
+        downloads = Path(str(values["downloads"]) or data_dir / "downloads")
+        try:
+            tz = ZoneInfo(str(values["timezone"]))
+        except (KeyError, ValueError):
+            tz = ZoneInfo("Australia/Melbourne")
+        late_after = timedelta(hours=float(values["late_warning_hours"]))
+        auto_days = float(values["auto_days"])
+        runs_keep = int(values["history_keep"])
+        runs_max_days = int(values["history_days"])
+        sonarrs: dict[str, dict[str, Any]] = {}
+        for item in values.get("sonarrs") or []:
+            sonarrs[item["name"]] = {
+                "name": item["name"],
+                "url": str(item.get("url") or "").rstrip("/"),
+                "api_key": str(item.get("api_key") or ""),
+                "downloads": str(item.get("downloads") or ""),
+                "quality_ladder": str(item.get("quality_ladder") or ""),
+                "download_only": item.get("download_only"),
+                "library_sonarr_root": str(item.get("library_sonarr_root") or ""),
+                "library_local_root": str(item.get("library_local_root") or ""),
+            }
+        return cls(
+            values=values,
+            debug=debug,
+            sonarr_url=sonarr_url,
+            sonarr_headers=sonarr_headers,
+            downloads=downloads,
+            timezone=tz,
+            late_after=late_after,
+            auto_days=auto_days,
+            runs_keep=runs_keep,
+            runs_max_days=runs_max_days,
+            sonarrs=sonarrs,
+        )
+
+
+def default_resolve_read_path(canonical: Path) -> Path:
+    """Resolve the read-only web config source, falling back to legacy config.yaml without modifying it."""
+    if not canonical.exists() and not resolve_env("DOWNSTREAM_DATA", ""):
+        if legacy := legacy_web_config_path():
+            return legacy
+    return canonical
+
+
+class ConfigStore:
+    """Thread-safe YAML configuration store with atomic immutable snapshots and write locking."""
+
+    def __init__(
+        self,
+        config_path: Path | Callable[[], Path],
+        *,
+        data_dir: Path | Callable[[], Path] | None = None,
+        resolve_read_path: Callable[[Path], Path] | None = None,
+        env_getter: Callable[[str], str | None] | None = None,
+        on_external_reload: Callable[[dict[str, Any]], None] | None = None,
+        on_write: Callable[[dict[str, Any]], None] | None = None,
+        ladders_fn: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    ) -> None:
+        self._config_path = config_path
+        self._data_dir = data_dir
+        self._resolve_read_path = resolve_read_path or default_resolve_read_path
+        self._env_getter = env_getter or os.environ.get
+        self._on_external_reload = on_external_reload
+        self._on_write = on_write
+        self._ladders_fn = ladders_fn
+        self.lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._callback_lock = threading.Lock()
+        self._generation: int = 0
+        self._applied_generation: int = 0
+        self._snapshot: ConfigSnapshot = EMPTY_SNAPSHOT
+        self._settings: SettingsSnapshot | None = None
+        self._settings_generation: int = -1
+
+    def config_path(self) -> Path:
+        return self._config_path() if callable(self._config_path) else self._config_path
+
+    def data_dir(self) -> Path:
+        if self._data_dir is not None:
+            return self._data_dir() if callable(self._data_dir) else self._data_dir
+        return self.config_path().parent
+
+    def configure_hooks(
+        self,
+        *,
+        config_path: Path | Callable[[], Path] | None = None,
+        resolve_read_path: Callable[[Path], Path] | None = None,
+        on_external_reload: Callable[[dict[str, Any]], None] | None = None,
+        on_write: Callable[[dict[str, Any]], None] | None = None,
+        ladders_fn: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    ) -> None:
+        """Bind or replace path/callback hooks (used by web.py to share sync.py's store)."""
+        with self._cache_lock:
+            if config_path is not None:
+                self._config_path = config_path
+            if resolve_read_path is not None:
+                self._resolve_read_path = resolve_read_path
+            if on_external_reload is not None:
+                self._on_external_reload = on_external_reload
+            if on_write is not None:
+                self._on_write = on_write
+            if ladders_fn is not None:
+                self._ladders_fn = ladders_fn
+
+    def invalidate(self) -> None:
+        """Drop the cached snapshot so the next read parses from disk."""
+        with self._cache_lock:
+            self._generation += 1
+            self._snapshot = ConfigSnapshot(generation=self._generation)
+
+    def _current_disk_stamp(self, canonical: Path) -> tuple[Path, ConfigStamp]:
+        source = self._resolve_read_path(canonical)
+        try:
+            return source, (str(source), file_stamp(source))
+        except FileNotFoundError:
+            return source, ()
+
+    def _dispatch_callback(
+        self,
+        generation: int,
+        payload: dict[str, Any],
+        callback: Callable[[dict[str, Any]], None],
+    ) -> None:
+        """Serialize reload/write callbacks strictly outside ``_cache_lock`` in monotonic generation order."""
+        with self._callback_lock:
+            with self._cache_lock:
+                if generation <= self._applied_generation:
+                    return
+                latest = self._snapshot
+                if latest.generation > generation and latest.stamp:
+                    payload = latest.copy()
+                    generation = latest.generation
+                self._applied_generation = generation
+            callback(payload)
+
+    def snapshot(self) -> ConfigSnapshot:
+        """Return an immutable snapshot of config.yaml, reparsing only when path or stamp changes.
+
+        Revalidates the file stamp before publishing so a slow reader can never overwrite a
+        newer snapshot or reapply older derived settings.
+        """
+        for _ in range(8):
+            canonical = self.config_path()
+            source, stamp = self._current_disk_stamp(canonical)
+
+            with self._cache_lock:
+                cached = self._snapshot
+                seen_gen = self._generation
+                if stamp and cached.stamp == stamp:
+                    return cached
+                if not stamp and not cached.stamp:
+                    return cached
+
+            if stamp:
+                try:
+                    text = source.read_text(encoding="utf8")
+                    post_stamp: ConfigStamp = (str(source), file_stamp(source))
+                except FileNotFoundError:
+                    stamp = ()
+                    parsed: dict[str, Any] = {}
+                else:
+                    if post_stamp != stamp:
+                        continue  # File changed mid-read; re-read cleanly.
+                    loaded = yaml.load(text, Loader=YAML_LOADER)  # nosec B506 - YAML_LOADER is CSafeLoader/SafeLoader
+                    parsed = loaded if isinstance(loaded, dict) else {}
+            else:
+                parsed = {}
+
+            edited = False
+            with self._cache_lock:
+                if self._generation != seen_gen:
+                    if stamp and self._snapshot.stamp == stamp:
+                        return self._snapshot
+                    _, disk_stamp = self._current_disk_stamp(self.config_path())
+                    if disk_stamp != stamp:
+                        continue
+                else:
+                    _, disk_stamp = self._current_disk_stamp(self.config_path())
+                    if disk_stamp != stamp:
+                        continue
+
+                before = self._snapshot.stamp
+                edited = bool(before) and stamp != before
+                self._generation += 1
+                gen = self._generation
+                new_snapshot = ConfigSnapshot(
+                    source=source if stamp else None,
+                    stamp=stamp,
+                    generation=gen,
+                    _data=parsed,
+                )
+                self._snapshot = new_snapshot
+                if edited:
+                    self._settings = SettingsSnapshot.from_settings(
+                        self.load_settings(parsed),
+                        data_dir=self.data_dir(),
+                    )
+                    self._settings_generation = gen
+                on_external = self._on_external_reload
+
+            if edited and on_external is not None:
+                self._dispatch_callback(gen, new_snapshot.copy(), on_external)
+
+            return new_snapshot
+
+        with self._cache_lock:
+            return self._snapshot
+
+    def read_raw(self) -> Mapping[str, Any]:
+        """Read-only mapping view of the cached parsed config (zero deep-copy)."""
+        return self.snapshot().raw
+
+    def read_copy(self) -> dict[str, Any]:
+        """Deep-copied raw YAML dict that callers may freely mutate."""
+        return self.snapshot().copy()
+
+    def read_auth(self) -> dict[str, Any]:
+        """Shallow copy of the auth section for hot middleware checks."""
+        return self.snapshot().auth()
+
+    def load_settings(self, config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        raw = self.read_copy() if config is None else dict(config)
+        cleaned = strip_legacy_web_keys(raw) if isinstance(raw, dict) else {}
+        from_env = {k: val for k, env_name in SETTINGS_FROM_ENV.items() if (val := self._env_getter(env_name))}
+        own = {k: v for k, v in (cleaned.get("settings") or {}).items() if v not in (None, "")}
+        return {**SETTINGS_DEFAULTS, **from_env, **own}
+
+    def settings_snapshot(self, config: Mapping[str, Any] | None = None) -> SettingsSnapshot:
+        """Compute (or return cached) derived settings snapshot, refreshing if config.yaml changed."""
+        if config is None:
+            snap = self.snapshot()
+            with self._cache_lock:
+                if self._settings is not None and self._settings_generation == snap.generation:
+                    return self._settings
+            computed = SettingsSnapshot.from_settings(self.load_settings(snap.copy()), data_dir=self.data_dir())
+            with self._cache_lock:
+                if self._snapshot.generation == snap.generation:
+                    self._settings = computed
+                    self._settings_generation = snap.generation
+            return computed
+        settings = self.load_settings(config)
+        return SettingsSnapshot.from_settings(settings, data_dir=self.data_dir())
+
+    def apply_settings(self, settings: Mapping[str, Any]) -> SettingsSnapshot:
+        """Compute and cache a new SettingsSnapshot from the provided settings mapping."""
+        snap = SettingsSnapshot.from_settings(settings, data_dir=self.data_dir())
+        with self._cache_lock:
+            self._settings = snap
+            self._settings_generation = self._snapshot.generation
+        return snap
+
+    def read_normalized(
+        self,
+        *,
+        ladders_fn: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Return the full normalized 9-key web config dictionary."""
+        config = self.read_copy()
+        ladders_resolver = ladders_fn or self._ladders_fn
+        quality_ladders = (
+            ladders_resolver(config) if ladders_resolver is not None else (config.get("quality_ladders") or [])
+        )
+        return {
+            "settings": config.get("settings") or {},
+            "auth": config.get("auth") or {},
+            "defaults": config.get("defaults") or {},
+            "service_defaults": config.get("service_defaults") or {},
+            "series": config.get("series") or {},
+            "notifications": config.get("notifications") or {},
+            "tmdb_countries": config.get("tmdb_countries") or [self.load_settings(config)["country"]],
+            "hidden_series": config.get("hidden_series") or [],
+            "quality_ladders": quality_ladders,
+        }
+
+    def write(
+        self,
+        config: dict[str, Any],
+        *,
+        writer: Callable[[Path, str, int], None] | None = None,
+    ) -> None:
+        """Atomically persist YAML with mode 0600, publish its verified stamp, and fire write hooks."""
+        target = self.config_path()
+        dump = yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
+        (writer or write_atomic)(target, dump, PRIVATE)
+        committed_stamp: ConfigStamp = ("__written__", (0, 0, 0))
+        try:
+            pre_stamp: ConfigStamp = (str(target), file_stamp(target))
+            on_disk = target.read_text(encoding="utf8")
+            post_stamp: ConfigStamp = (str(target), file_stamp(target))
+            if pre_stamp == post_stamp and on_disk == dump:
+                committed_stamp = pre_stamp
+        except OSError:
+            pass
+        committed_data = copy.deepcopy(config)
+        committed_settings = SettingsSnapshot.from_settings(
+            self.load_settings(committed_data),
+            data_dir=self.data_dir(),
+        )
+        with self._cache_lock:
+            self._generation += 1
+            gen = self._generation
+            self._snapshot = ConfigSnapshot(
+                source=target if committed_stamp != ("__written__", (0, 0, 0)) else None,
+                stamp=committed_stamp,
+                generation=gen,
+                _data=committed_data,
+            )
+            self._settings = committed_settings
+            self._settings_generation = gen
+            on_write = self._on_write
+        if on_write is not None:
+            self._dispatch_callback(gen, committed_data, on_write)
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Serialize a read-modify-write config update under the store's write lock."""
+        with self.lock:
+            yield
+
+    def update(
+        self,
+        mutator: Callable[[dict[str, Any]], T],
+        *,
+        normalized: bool = True,
+        writer: Callable[[Path, str, int], None] | None = None,
+    ) -> T:
+        """Atomically read, mutate, and persist config under ``self.lock``."""
+        with self.lock:
+            config = self.read_normalized() if normalized else self.read_copy()
+            result = mutator(config)
+            self.write(config, writer=writer)
+            return result

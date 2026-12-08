@@ -15348,21 +15348,19 @@ def test_a_queued_episode_taken_out_is_never_handed_to_the_job_loop_as_well(tmp_
             return card
 
     batch = "20261116-120000-abcdef"
-    monkeypatch.setattr(
-        sync,
-        "waiting",
-        Racy(
-            {
-                f"waiting-{n}": {
-                    "batch": batch,
-                    "tvdbId": 1,
-                    "sxxeyy": f"S02E0{n - 200}",
-                    "episodeId": n,
-                }
-                for n in (205, 206, 207)
+    racy_waiting = Racy(
+        {
+            f"waiting-{n}": {
+                "batch": batch,
+                "tvdbId": 1,
+                "sxxeyy": f"S02E0{n - 200}",
+                "episodeId": n,
             }
-        ),
+            for n in (205, 206, 207)
+        }
     )
+    monkeypatch.setattr(sync.COORDINATOR, "waiting", racy_waiting)
+    monkeypatch.setattr(sync, "waiting", racy_waiting)
     asyncio.run(web.unqueue(SimpleNamespace(match_info={"episode_id": "205"}, query={})))
     asyncio.run(web.v1_stop(SimpleNamespace(match_info={"run_id": "waiting-206"})))
     asyncio.run(web.stop_job(SimpleNamespace(match_info={"batch": batch})))
