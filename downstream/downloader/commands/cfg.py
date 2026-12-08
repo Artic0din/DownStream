@@ -13,6 +13,7 @@ from downstream.downloader.core.config import (
     load_yaml,
 )
 from downstream.downloader.core.constants import context_settings
+from downstream.migration import is_legacy_engine_config
 
 
 @click.command(
@@ -45,8 +46,16 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
     yaml, data = YAML(), None
     yaml.default_flow_style = False
 
-    config_path = get_config_path() or get_writable_config_path()
-    write_path = get_writable_config_path()
+    found_path = get_config_path()
+    if found_path is None:
+        config_path = get_writable_config_path()
+        write_path = config_path
+    elif is_legacy_engine_config(found_path):
+        config_path = found_path
+        write_path = get_writable_config_path()
+    else:
+        config_path = found_path
+        write_path = found_path
     if config_path.exists():
         try:
             data = yaml.load(config_path)
