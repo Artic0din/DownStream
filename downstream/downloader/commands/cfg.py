@@ -1,6 +1,10 @@
 import ast
+import io
 import logging
+import os
+import stat
 import sys
+import tempfile
 
 import click
 from ruamel.yaml import YAML
@@ -112,4 +116,21 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
         except KeyError:
             raise click.ClickException(f"Key '{key}' does not exist in the config.") from None
         write_path.parent.mkdir(parents=True, exist_ok=True)
-        yaml.dump(data, write_path)
+        buf = io.StringIO()
+        yaml.dump(data, buf)
+        if write_path.exists():
+            mode = stat.S_IMODE(write_path.stat().st_mode)
+        elif config_path.exists():
+            mode = stat.S_IMODE(config_path.stat().st_mode) & 0o600
+        else:
+            mode = 0o600
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{write_path.name}.", dir=write_path.parent)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(buf.getvalue())
+            os.replace(tmp_name, write_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise

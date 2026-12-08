@@ -648,7 +648,9 @@ def get_config_path() -> Path | None:
         return Path(worker_config)
     if explicit_dir := resolve_env("DOWNSTREAM_CONFIG_DIR"):
         explicit_root = Path(explicit_dir).expanduser()
-        if explicit_root.is_file() or explicit_root.suffix.lower() in (".yaml", ".yml"):
+        if not explicit_root.is_dir() and (
+            explicit_root.is_file() or explicit_root.suffix.lower() in (".yaml", ".yml")
+        ):
             if is_legacy_engine_config(explicit_root):
                 canonical_sibling = explicit_root.parent / Config._Filenames.root_config
                 if canonical_sibling.is_file():
@@ -670,7 +672,9 @@ def get_writable_config_path() -> Path:
         return Path(worker_config)
     if explicit_dir := resolve_env("DOWNSTREAM_CONFIG_DIR"):
         explicit_root = Path(explicit_dir).expanduser()
-        if explicit_root.is_file() or explicit_root.suffix.lower() in (".yaml", ".yml"):
+        if not explicit_root.is_dir() and (
+            explicit_root.is_file() or explicit_root.suffix.lower() in (".yaml", ".yml")
+        ):
             if is_legacy_engine_config(explicit_root):
                 return explicit_root.parent / Config._Filenames.root_config
             return explicit_root

@@ -21,7 +21,7 @@ def _user_dir(env_var: str, default: str) -> Path:
 def get_user_config_dir() -> Path:
     if explicit := resolve_env("DOWNSTREAM_CONFIG_DIR"):
         path = Path(explicit).expanduser()
-        if path.is_file() or path.suffix.lower() in (".yaml", ".yml"):
+        if not path.is_dir() and (path.is_file() or path.suffix.lower() in (".yaml", ".yml")):
             return path.parent
         return path
     return _user_dir("XDG_CONFIG_HOME", _dirs.user_config_dir)

@@ -329,7 +329,7 @@ def _parse_refresh_interval(raw_serve: dict[str, Any]) -> int:
         return 0
     try:
         parsed = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         log.warning("Ignoring invalid serve.services_refresh_interval: %r", val)
         return 0
     return max(0, parsed)
@@ -742,6 +742,11 @@ def create_app(
         loop = asyncio.get_running_loop()
         bind_server_loop(loop, app)
         _attach_ring_logger()
+        from downstream.downloader.commands.serve import _MaskAccessKey
+
+        access_logger = logging.getLogger("aiohttp.access")
+        if not any(isinstance(f, _MaskAccessKey) for f in access_logger.filters):
+            access_logger.addFilter(_MaskAccessKey())
         stats.mode = "remote_only" if remote_only else "full"
         stats.host = os.environ.get("HOST", "0.0.0.0")  # nosec B104 - telemetry display of listener address
         try:

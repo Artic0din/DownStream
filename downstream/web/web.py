@@ -4209,7 +4209,7 @@ def _configured_downloader_yaml(raw_dir: str) -> Path:
     from downstream.migration import is_legacy_engine_config, legacy_engine_config_path
 
     candidate = Path(raw_dir).expanduser()
-    if candidate.is_file() or candidate.suffix.lower() in (".yaml", ".yml"):
+    if not candidate.is_dir() and (candidate.is_file() or candidate.suffix.lower() in (".yaml", ".yml")):
         if is_legacy_engine_config(candidate):
             canonical_sibling = candidate.parent / "downstream.yaml"
             if canonical_sibling.is_file():
@@ -4261,12 +4261,12 @@ def _check_embedded_yaml(conf: Path) -> None:
 
 
 def _is_embedded_config_dir(conf: Path) -> bool:
-    """True when conf points at the live embedded engine's own config directory."""
+    """True when conf points at the live embedded engine's active config file."""
     if getattr(DOWNLOADER, "mode", None) == "remote" or not callable(getattr(DOWNLOADER, "paths", None)):
         return False
     try:
         live_conf = DOWNLOADER.paths()["config"]
-        return live_conf.resolve().parent == conf.resolve().parent
+        return live_conf.resolve() == conf.resolve()
     except (DownloaderError, OSError, KeyError, AttributeError):
         return False
 

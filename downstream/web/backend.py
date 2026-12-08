@@ -817,13 +817,25 @@ class Downloader:
             run_on_server_loop(_apply_on_loop(), timeout=10.0)
             # Re-discover and reload changed services off the event loop (still drained) so git/import I/O never blocks aiohttp.
             with services_module.RELOAD_LOCK:
+                from downstream.downloader.core import service_repo
+
                 old_paths = {p.parent.stem: p for p in services_module.SERVICES}
                 old_tags = set(old_paths) | set(services_module.MODULES)
+                old_commits = dict(services_module.LOADED_COMMITS)
                 new_paths_list, new_shadowed = services_module.discover_services()
                 new_paths = {p.parent.stem: p for p in new_paths_list}
                 changed_tags = (old_tags ^ set(new_paths)) | {
                     t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]
                 }
+                repo_heads: dict[Path, str | None] = {}
+                for tag, path in new_paths.items():
+                    source = path.parent.parent
+                    if (source / ".git").exists():
+                        if source not in repo_heads:
+                            repo_heads[source] = service_repo.head(source)
+                        cur_head = repo_heads[source]
+                        if cur_head and old_commits.get(tag) and cur_head != old_commits[tag]:
+                            changed_tags.add(tag)
                 services_module.SERVICES[:] = new_paths_list
                 services_module.SHADOWED[:] = new_shadowed
                 if changed_tags:
