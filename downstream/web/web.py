@@ -70,7 +70,7 @@ from downstream.web import (
     sync as sonarr_sync,
 )  # the schedule shows the very downloads the sync will ask for
 from downstream.web.config_store import ConfigStore, _freeze_value
-from downstream.web.coordinator import AudioPass, JobCoordinator
+from downstream.web.coordinator import DEFAULT_ASKED_AT_ONCE, AudioPass, JobCoordinator
 
 HERE = Path(__file__).parent
 SERIES_FILE = sonarr_sync.CONFIG_FILE
@@ -8629,6 +8629,13 @@ def download_request(
     return jobs.NormalizedJobRequest(None, None, items, effective, sonarr_name or None)
 
 
+def _capacity_limit_for(coord: JobCoordinator) -> int:
+    """Honor monkeypatched ASKED_AT_ONCE overrides while respecting custom coordinator capacity_limit."""
+    if ASKED_AT_ONCE != DEFAULT_ASKED_AT_ONCE:
+        return ASKED_AT_ONCE
+    return coord.capacity_limit
+
+
 def admit_download(
     store: jobs.JobStore,
     request: jobs.NormalizedJobRequest,
@@ -8638,8 +8645,10 @@ def admit_download(
     deadline: float | None = None,
     cancel_event: threading.Event | None = None,
     check_new_job: Callable[[], None] | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> jobs.AdmissionResult:
-    return COORDINATOR.admit_download(
+    active = coordinator or sonarr_sync.COORDINATOR
+    return active.admit_download(
         request,
         candidate,
         store=store,
@@ -8647,7 +8656,7 @@ def admit_download(
         deadline=deadline,
         cancel_event=cancel_event,
         check_new_job=check_new_job,
-        limit=ASKED_AT_ONCE,
+        limit=_capacity_limit_for(active),
         refusal_types=(web.HTTPException,),
     )
 
@@ -8839,9 +8848,9 @@ def admit_v1_grouped_downloads(
         slots = {result.job_id for result in results if isinstance(result, jobs.Added)}
         if audio_batch is not None:
             slots.add(audio_batch)
-        outcome = COORDINATOR.reserve_slots(
+        outcome = sonarr_sync.COORDINATOR.reserve_slots(
             slots,
-            limit=ASKED_AT_ONCE,
+            limit=_capacity_limit_for(sonarr_sync.COORDINATOR),
             deadline=deadline,
             cancel_event=cancelled,
         )
@@ -10874,8 +10883,7 @@ def audio_questions() -> int:
 
 
 def _coordinator_running_count(coord: JobCoordinator) -> int:
-    active = coord.slot_active
-    return sum(active.values()) if isinstance(active, dict) else len(active)
+    return coord.running_download_count()
 
 
 async def counts(request):

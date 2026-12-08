@@ -78,7 +78,7 @@ import threading
 import unicodedata
 import uuid
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -277,16 +277,19 @@ def apply_settings(settings: dict) -> None:
     """Set the module's working values; the web page calls it again after a save."""
     global SETTINGS, SONARR, HEADERS, DOWNLOADS, LOCAL, LATE_AFTER, AUTO_DAYS, RUNS_KEEP, RUNS_MAX_DAYS, DEBUG, SONARRS
     snap = CONFIG_STORE.apply_settings(settings)
-    SETTINGS = snap.values
+    SETTINGS = {
+        k: [dict(item) if isinstance(item, Mapping) else item for item in v] if isinstance(v, tuple) else v
+        for k, v in snap.values.items()
+    }
     DEBUG = snap.debug
     SONARR = snap.sonarr_url
-    HEADERS = snap.sonarr_headers
+    HEADERS = dict(snap.sonarr_headers)
     DOWNLOADS = snap.downloads
     LOCAL = snap.timezone
     LATE_AFTER = snap.late_after
     AUTO_DAYS = snap.auto_days
     RUNS_KEEP, RUNS_MAX_DAYS = snap.runs_keep, snap.runs_max_days
-    SONARRS = snap.sonarrs
+    SONARRS = {name: dict(entry) for name, entry in snap.sonarrs.items()}
 
 
 # Other Sonarr instances (a 4K one beside the 1080p one), by name: the series set up here are downloaded for each of

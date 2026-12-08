@@ -818,3 +818,43 @@ def test_logout_others_rejects_session_revoked_before_lock(tmp_path: Path, monke
     with pytest.raises(aiohttp_web.HTTPUnauthorized):
         asyncio.run(web.logout_others(req))
     assert web.read_config()["auth"]["secret"] == "rotated-secret"
+
+
+def test_settings_snapshot_is_immutable_and_new_file_after_missing_triggers_reload(tmp_path: Path):
+    cfg_path = tmp_path / "fresh_config.yaml"
+    reloaded: list[str] = []
+    store = ConfigStore(
+        cfg_path,
+        data_dir=tmp_path,
+        on_external_reload=lambda cfg: reloaded.append(cfg["settings"]["country"]),
+    )
+
+    # First read while config file is absent records observed-missing state.
+    assert store.read_copy() == {}
+    assert reloaded == []
+
+    # File then appears externally: must trigger on_external_reload and update settings_snapshot().
+    cfg_path.write_text("settings:\n  country: NZ\n  sonarrs:\n    - name: 4K\n      url: http://4k\n", encoding="utf8")
+    snap = store.settings_snapshot()
+    assert snap.values["country"] == "NZ"
+    assert reloaded == ["NZ"]
+
+    # Cached SettingsSnapshot mappings are deeply immutable.
+    with pytest.raises(TypeError):
+        snap.values["country"] = "XX"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        snap.sonarr_headers["X-Api-Key"] = "tampered"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        snap.sonarrs["4K"]["url"] = "http://evil"  # type: ignore[index]
+
+
+def test_admit_download_honors_custom_coordinator_capacity_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    custom = JobCoordinator(data_dir=tmp_path / "cap", engine=FakeEngine(), capacity_limit=1)
+    store = custom.job_store()
+    req1 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 1),), {"kind": "manual"}, None)
+    req2 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 2),), {"kind": "manual"}, None)
+
+    assert isinstance(web.admit_download(store, req1, "20260601-100000-000001", coordinator=custom), jobs.Added)
+    refused = web.admit_download(store, req2, "20260601-100000-000002", coordinator=custom)
+    assert isinstance(refused, jobs.Refused)

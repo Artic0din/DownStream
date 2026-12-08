@@ -177,23 +177,23 @@ EMPTY_SNAPSHOT = ConfigSnapshot()
 
 @dataclass(frozen=True)
 class SettingsSnapshot:
-    """Derived runtime settings computed from a merged settings dictionary."""
+    """Derived runtime settings computed from a merged settings dictionary (deeply immutable)."""
 
-    values: dict[str, Any]
+    values: Mapping[str, Any]
     debug: bool
     sonarr_url: str
-    sonarr_headers: dict[str, str]
+    sonarr_headers: Mapping[str, str]
     downloads: Path
     timezone: ZoneInfo
     late_after: timedelta
     auto_days: float
     runs_keep: int
     runs_max_days: int
-    sonarrs: dict[str, dict[str, Any]]
+    sonarrs: Mapping[str, Mapping[str, Any]]
 
     @classmethod
     def from_settings(cls, settings: Mapping[str, Any], *, data_dir: Path) -> SettingsSnapshot:
-        values = dict(settings)
+        values = copy.deepcopy(dict(settings))
         debug = values.get("debug") in (True, "true", "on", 1)
         sonarr_url = str(values["sonarr_url"]).rstrip("/")
         sonarr_headers = {"X-Api-Key": str(values["sonarr_api_key"])}
@@ -219,17 +219,17 @@ class SettingsSnapshot:
                 "library_local_root": str(item.get("library_local_root") or ""),
             }
         return cls(
-            values=values,
+            values=_freeze_value(values),
             debug=debug,
             sonarr_url=sonarr_url,
-            sonarr_headers=sonarr_headers,
+            sonarr_headers=_freeze_value(sonarr_headers),
             downloads=downloads,
             timezone=tz,
             late_after=late_after,
             auto_days=auto_days,
             runs_keep=runs_keep,
             runs_max_days=runs_max_days,
-            sonarrs=sonarrs,
+            sonarrs=_freeze_value(sonarrs),
         )
 
 
@@ -267,6 +267,7 @@ class ConfigStore:
         self._callback_lock = threading.Lock()
         self._generation: int = 0
         self._applied_generation: int = 0
+        self._observed_missing: bool = False
         self._snapshot: ConfigSnapshot = EMPTY_SNAPSHOT
         self._settings: SettingsSnapshot | None = None
         self._settings_generation: int = -1
@@ -305,6 +306,7 @@ class ConfigStore:
         """Drop the cached snapshot so the next read parses from disk."""
         with self._cache_lock:
             self._generation += 1
+            self._observed_missing = False
             self._snapshot = ConfigSnapshot(generation=self._generation)
 
     def _current_disk_stamp(self, canonical: Path) -> tuple[Path, ConfigStamp]:
@@ -348,6 +350,7 @@ class ConfigStore:
                 if stamp and cached.stamp == stamp:
                     return cached
                 if not stamp and not cached.stamp:
+                    self._observed_missing = True
                     return cached
 
             if stamp:
@@ -379,7 +382,8 @@ class ConfigStore:
                         continue
 
                 before = self._snapshot.stamp
-                edited = bool(before) and stamp != before
+                edited = (bool(before) and stamp != before) or (self._observed_missing and bool(stamp))
+                self._observed_missing = not stamp
                 self._generation += 1
                 gen = self._generation
                 new_snapshot = ConfigSnapshot(
@@ -500,6 +504,7 @@ class ConfigStore:
         with self._cache_lock:
             self._generation += 1
             gen = self._generation
+            self._observed_missing = False
             self._snapshot = ConfigSnapshot(
                 source=target if committed_stamp != ("__written__", (0, 0, 0)) else None,
                 stamp=committed_stamp,

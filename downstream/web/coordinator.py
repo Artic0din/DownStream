@@ -586,7 +586,14 @@ class JobCoordinator:
             return bool(self.whole_syncs)
 
     def has_active_downloads(self) -> bool:
-        return bool(self.slot_active)
+        with self.slots:
+            return bool(self.slot_active)
+
+    def running_download_count(self) -> int:
+        """Thread-safe count of downloads currently holding active slots."""
+        with self.slots:
+            active = self.slot_active
+            return sum(active.values()) if isinstance(active, dict) else len(active)
 
     # ---- Pause / resume / options / queue commands ----
 
