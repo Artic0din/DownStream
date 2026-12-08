@@ -35,6 +35,10 @@ class PairingDeniedError(ValueError):
 _PAYLOAD = PayloadValidator("Hayu")
 _object = _PAYLOAD.object
 _string = _PAYLOAD.string
+_PAIRING_DENIED_ERROR_CODES = {
+    400: "5003_0000_0003",
+    404: "5003_0030_0001",
+}
 
 
 class DevicePairing:
@@ -142,9 +146,13 @@ def authorize_paired_device(
         operation="pairing renewal",
         json={"did": did, "secret": proof, "cipherMode": "cryptojs"},
     )
-    if response.status_code == 400:
-        error_payload = _object(response.json(), "paired authorization error")
-        if error_payload.get("errorCode") == "5003_0000_0003":
+    expected_error_code = _PAIRING_DENIED_ERROR_CODES.get(response.status_code)
+    if expected_error_code is not None:
+        try:
+            error_payload = _object(response.json(), "paired authorization error")
+        except ValueError:
+            error_payload = None
+        if error_payload is not None and error_payload.get("errorCode") == expected_error_code:
             raise PairingDeniedError("Hayu rejected the stored device pairing")
     raise_if_outage(response, service="Hayu", operation="pairing renewal")
     if response.status_code in {401, 403}:
