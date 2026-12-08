@@ -46,7 +46,6 @@ from downstream.services._common import retry_log_filter  # noqa: F401
 from downstream.services._common.paired_auth import (
     AuthLifecycle,
     FallbackOutcome,
-    FallbackReason,
     PairedResult,
     PairedSessionAdapter,
     PairedSessionCoordinator,
@@ -341,9 +340,7 @@ class AMZN(Service):
             self._install_paired_session(state)
             return True
 
-        def try_fallback(reason: FallbackReason) -> FallbackOutcome | None:
-            if reason is not FallbackReason.NO_USER:
-                return None
+        def try_no_user_fallback() -> FallbackOutcome | None:
             if not self._install_cookie_fallback():
                 return None
             return FallbackOutcome("cookies", AuthenticationFailure.APPLICATION)
@@ -360,7 +357,7 @@ class AMZN(Service):
                 install=install,
                 pair=pair,
                 read_state=lambda: self._sessions.read(from_disk=True),
-                try_fallback=try_fallback,
+                try_no_user_fallback=try_no_user_fallback,
                 repair_states=frozenset({SavedSessionStatus.REJECTED}),
             ),
             input_bridge=lambda: getattr(self, "_input_bridge", None),

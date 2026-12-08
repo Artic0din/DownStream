@@ -164,6 +164,10 @@ class SBS(Service):
         self._auth_lifecycle.authenticated("pairing")
 
     def _paired_coordinator(self) -> PairedSessionCoordinator[tuple[str, int] | tuple[PairedSession, int]]:
+        coordinator = getattr(self, "_paired_auth_coordinator", None)
+        if coordinator is not None:
+            return coordinator
+
         def inspect_saved(state: JsonObject) -> SavedSession[tuple[str, int] | tuple[PairedSession, int]]:
             self._install_cookies(require_list(state.get("cookies"), "session cookies"))
             access_token = require_string(state.get("access_token"), "session access token")
@@ -195,6 +199,8 @@ class SBS(Service):
             refreshed = self._refresh_paired_session()
             if refreshed is None:
                 return None
+            # Validate persisted cookies before writing so an invalid cookie never corrupts the session file.
+            self._parse_cookies(cast(list[object], refreshed.cookies))
             expires_at = int(time.time()) + refreshed.expires_in
             return PairedResult(
                 session=(refreshed, expires_at),
@@ -207,6 +213,7 @@ class SBS(Service):
 
         def pair(_prior: JsonObject | None) -> PairedResult[tuple[str, int] | tuple[PairedSession, int]]:
             paired = self._pair_interactively()
+            self._parse_cookies(cast(list[object], paired.cookies))
             expires_at = int(time.time()) + paired.expires_in
             return PairedResult(
                 session=(paired, expires_at),
@@ -217,7 +224,7 @@ class SBS(Service):
                 },
             )
 
-        return PairedSessionCoordinator(
+        coordinator = PairedSessionCoordinator(
             self._sessions,
             self._auth_lifecycle,
             PairedSessionAdapter(
@@ -233,6 +240,8 @@ class SBS(Service):
             ),
             input_bridge=lambda: getattr(self, "_input_bridge", None),
         )
+        self._paired_auth_coordinator = coordinator
+        return coordinator
 
     def _ensure_fresh_access_token(self, *, force: bool = False) -> bool:
         had_access_token = self.access_token is not None
@@ -322,10 +331,9 @@ class SBS(Service):
             return rotated
         raise ValueError("SBS refresh did not return one domain-scoped refresh cookie")
 
-    def _install_cookies(self, values: list[object]) -> None:
-        for cookie in tuple(self.session.cookies):
-            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() in REFRESH_COOKIE_DOMAINS:
-                self.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+    @staticmethod
+    def _parse_cookies(values: list[object]) -> list[Cookie]:
+        parsed: list[Cookie] = []
         for raw_cookie in values:
             cookie = require_object(raw_cookie, "session cookie")
             domain = require_string(cookie.get("domain"), "session cookie domain")
@@ -343,7 +351,7 @@ class SBS(Service):
                 raise ValueError("SBS session cookie flags are invalid")
             if expires is not None and (isinstance(expires, bool) or not isinstance(expires, int)):
                 raise ValueError("SBS session cookie expiry is invalid")
-            self.session.cookies.set_cookie(
+            parsed.append(
                 Cookie(
                     version=0,
                     name=name,
@@ -364,6 +372,15 @@ class SBS(Service):
                     rfc2109=False,
                 )
             )
+        return parsed
+
+    def _install_cookies(self, values: list[object]) -> None:
+        parsed = self._parse_cookies(values)
+        for cookie in tuple(self.session.cookies):
+            if cookie.name == REFRESH_COOKIE and cookie.domain.lstrip(".").lower() in REFRESH_COOKIE_DOMAINS:
+                self.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+        for cookie in parsed:
+            self.session.cookies.set_cookie(cookie)
 
     def search(self) -> Generator[SearchResult, None, None]:
         # DownStream's "Find it on SBS" button: the SBS On Demand web app's own content-search

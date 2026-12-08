@@ -327,6 +327,9 @@ class HMAX(Service):
                 emit_authenticated=reason is FallbackReason.NEW_PAIRING_REJECTED,
             )
 
+        def try_no_user_fallback() -> FallbackOutcome | None:
+            return try_fallback(FallbackReason.NO_USER)
+
         def pair(_prior: JsonObject | None) -> PairedResult[tuple[str, str, int]]:
             # HBO Max has no refresh endpoint for paired bearers, so an expired one needs a fresh pairing.
             paired = self._paired_state(self._pair_interactively())
@@ -346,6 +349,7 @@ class HMAX(Service):
                 current_identity=lambda: self._paired_token,
                 read_state=lambda: self._sessions.read(from_disk=True),
                 try_fallback=try_fallback,
+                try_no_user_fallback=try_no_user_fallback,
                 rejected_pairing_error="HBO Max rejected the newly paired authentication session",
             ),
             input_bridge=lambda: getattr(self, "_input_bridge", None),

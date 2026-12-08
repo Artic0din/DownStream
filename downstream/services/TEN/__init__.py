@@ -96,6 +96,10 @@ class TEN(Service):
         self._auth_lifecycle.authenticated("pairing")
 
     def _paired_coordinator(self) -> PairedSessionCoordinator[dict[str, object]]:
+        coordinator = getattr(self, "_paired_auth_coordinator", None)
+        if coordinator is not None:
+            return coordinator
+
         def inspect_saved(state: dict[str, object]) -> SavedSession[dict[str, object]]:
             access_token, expires_at = self._session_identity(state)
             now = time.time()
@@ -122,7 +126,7 @@ class TEN(Service):
             paired_state = self._normalize_session(self._pair_interactively())
             return PairedResult(session=paired_state, state=paired_state)
 
-        return PairedSessionCoordinator(
+        coordinator = PairedSessionCoordinator(
             self._sessions,
             self._auth_lifecycle,
             PairedSessionAdapter(
@@ -137,6 +141,8 @@ class TEN(Service):
             ),
             input_bridge=lambda: getattr(self, "_input_bridge", None),
         )
+        self._paired_auth_coordinator = coordinator
+        return coordinator
 
     def _ensure_fresh_access_token(self, *, force: bool = False) -> None:
         self._paired_coordinator().ensure_session(

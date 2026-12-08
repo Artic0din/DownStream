@@ -73,6 +73,7 @@ def _build_coordinator(
     pair: object = None,
     install: object = None,
     try_fallback: object = None,
+    try_no_user_fallback: object = None,
     on_before_pair: object = None,
     on_post_pair_check_error: object = None,
     read_from_disk: bool = False,
@@ -113,6 +114,7 @@ def _build_coordinator(
         current_identity=lambda: memory.token,
         read_state=(lambda: store.read(from_disk=True)) if read_from_disk else None,
         try_fallback=try_fallback,  # type: ignore[arg-type]
+        try_no_user_fallback=try_no_user_fallback,  # type: ignore[arg-type]
         on_before_pair=on_before_pair,  # type: ignore[arg-type]
         on_post_pair_check_error=on_post_pair_check_error,  # type: ignore[arg-type]
         rejected_pairing_error=rejected_pairing_error,
@@ -446,6 +448,7 @@ def test_coordinator_falls_back_to_cookies_on_no_user_bridge_and_on_rejection(tm
         bridge=NoUserBridge(),
         available_methods=("pairing", "cookies"),
         try_fallback=try_fallback,
+        try_no_user_fallback=lambda: try_fallback(FallbackReason.NO_USER),
         pair=Mock(side_effect=AssertionError("must not pair without user")),
     )
 
@@ -713,6 +716,100 @@ def test_coordinator_needs_renewal_skips_session_expired_observation(tmp_path: P
         (AuthenticationState.RENEWING, "pairing", None, None),
         (AuthenticationState.AUTHENTICATED, "pairing", None, None),
     ]
+
+
+def test_saved_session_usable_requires_payload() -> None:
+    with pytest.raises(ValueError, match="must include a session payload"):
+        SavedSession(SavedSessionStatus.USABLE, identity="tok", session=None)
+
+
+def test_coordinator_does_not_adopt_stale_disk_token_after_failed_refresh_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[AuthenticationObservation] = []
+    memory = _FakeMemory()
+    exp = time.time() + 3600
+    refreshed_tokens = iter(
+        [
+            PairedResult(session=("tok-2", exp), state={"token": "tok-2", "expires_at": exp}),
+            PairedResult(session=("tok-3", exp), state={"token": "tok-3", "expires_at": exp}),
+        ]
+    )
+    coordinator, store, _ = _build_coordinator(
+        tmp_path,
+        events=events,
+        memory=memory,
+        refresh=lambda _state: next(refreshed_tokens),
+        read_from_disk=True,
+    )
+    store.write({"token": "tok-1", "expires_at": exp})
+    memory.install("tok-1", exp)
+
+    monkeypatch.setattr(
+        "downstream.services._common.session_files._write_private_json",
+        Mock(side_effect=OSError("read-only")),
+    )
+    first = coordinator.ensure_session(force=True, rejected_identity="tok-1")
+    assert first.persisted is False
+    assert memory.token == "tok-2"
+
+    # Next forced recovery must NOT adopt stale disk tok-1 as a peer's newer refresh.
+    second = coordinator.ensure_session(force=True, rejected_identity="tok-2")
+    assert second.adopted_from_peer is False
+    assert memory.token == "tok-3"
+
+
+def test_coordinator_rejects_unsafe_file_before_verify_paired(tmp_path: Path) -> None:
+    events: list[AuthenticationObservation] = []
+    store = SessionStore.for_path(tmp_path / "session.json", provider="TEST")
+    session_file = tmp_path / "session.json"
+    verify = Mock(return_value=True)
+
+    def pair_and_sabotage(_prior: dict[str, object] | None) -> PairedResult[str]:
+        session_file.write_text("{}")
+        os.chmod(session_file, 0o644)
+        return PairedResult(session="paired", state={"token": "paired"})
+
+    coordinator = PairedSessionCoordinator(
+        store,
+        AuthLifecycle(events.append, ("pairing",)),
+        PairedSessionAdapter(
+            inspect_saved=lambda state: SavedSession(SavedSessionStatus.USABLE, session=str(state["token"])),
+            pair=pair_and_sabotage,
+            verify_paired=verify,
+        ),
+        input_bridge=lambda: InputBridge(),
+    )
+
+    with pytest.raises(UnsafeSessionFileError):
+        coordinator.authenticate()
+    verify.assert_not_called()
+
+
+def test_coordinator_skips_early_user_check_when_no_user_fallback_is_absent(tmp_path: Path) -> None:
+    events: list[AuthenticationObservation] = []
+    store = SessionStore.for_path(tmp_path / "session.json", provider="TEST")
+    adopted: list[str] = []
+
+    def pair_that_adopts(_prior: dict[str, object] | None) -> PairedResult[str]:
+        adopted.append("adopted-under-lock")
+        return PairedResult(session="peer-session")
+
+    coordinator = PairedSessionCoordinator(
+        store,
+        AuthLifecycle(events.append, ("pairing", "cookies")),
+        PairedSessionAdapter(
+            inspect_saved=lambda state: SavedSession(SavedSessionStatus.USABLE, session=str(state["token"])),
+            pair=pair_that_adopts,
+            try_fallback=lambda _reason: None,
+        ),
+        input_bridge=lambda: NoUserBridge(),
+    )
+
+    outcome = coordinator.authenticate()
+    assert outcome.method == "pairing"
+    assert adopted == ["adopted-under-lock"]
 
 
 # --- execute_with_auth_retry (#169) ---

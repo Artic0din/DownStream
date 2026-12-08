@@ -266,6 +266,8 @@ class DsnpAuth:
             return FallbackOutcome("credentials", failure=None)
 
         def pair(_prior: JsonObject | None) -> PairedResult[tuple[JsonObject, AuthMethod, bool, bool]]:
+            # Only pairing is left, so fail before registering a device nobody can approve.
+            ensure_user_present(self._input_bridge)
             device, region = register_device()
             if self._rejected_session_method == "pairing":
                 self._lifecycle.repairing("pairing")

@@ -122,6 +122,10 @@ class SavedSession(Generic[TSession]):
     grace_expires_at: float | None = None
     method: AuthMethod = "pairing"
 
+    def __post_init__(self) -> None:
+        if self.status is SavedSessionStatus.USABLE and self.session is None:
+            raise ValueError("SavedSession with status USABLE must include a session payload")
+
 
 @dataclass(frozen=True, slots=True)
 class PairedResult(Generic[TSession]):
@@ -348,6 +352,7 @@ class PairedSessionAdapter(Generic[TSession]):
     read_state: Callable[[], JsonObject | None] | None = None
     lock_context: Callable[[], AbstractContextManager[object]] | None = None
     try_fallback: Callable[[FallbackReason], FallbackOutcome | AuthMethod | None] | None = None
+    try_no_user_fallback: Callable[[], FallbackOutcome | AuthMethod | None] | None = None
     on_before_pair: Callable[[JsonObject | None], None] | None = None
     on_post_pair_check_error: Callable[[PairedResult[TSession], Exception], None] | None = None
     repair_states: frozenset[SavedSessionStatus] = ALL_SAVED_STATUSES
@@ -488,8 +493,9 @@ class PairedSessionCoordinator(Generic[TSession]):
             state = self._read_saved_state()
             saved_status: SavedSessionStatus | None = None
             saved_method: AuthMethod = "pairing"
+            saved_identity: object = None
             if state is not None:
-                outcome, saved_status, saved_method = self._handle_saved_state(
+                outcome, saved_status, saved_method, saved_identity = self._handle_saved_state(
                     state,
                     force=force,
                     had_active=had_active,
@@ -527,16 +533,17 @@ class PairedSessionCoordinator(Generic[TSession]):
                         emit_authenticated=emit_authenticated,
                     )
 
-            if self._adapter.try_fallback is not None:
+            if self._adapter.try_no_user_fallback is not None:
                 try:
                     ensure_user_present(self._input_bridge())
                 except RuntimeError:
-                    fallback = self._attempt_fallback(
-                        FallbackReason.NO_USER,
-                        AuthenticationFailure.APPLICATION,
-                        source_method=saved_method,
-                    )
+                    raw = self._adapter.try_no_user_fallback()
+                    fallback = _normalize_fallback(raw, AuthenticationFailure.APPLICATION)
                     if fallback is not None:
+                        if fallback.failure is not None and fallback.method != saved_method:
+                            self._lifecycle.fallback(saved_method, fallback.method, failure=fallback.failure)
+                        if fallback.emit_authenticated:
+                            self._lifecycle.authenticated(fallback.method)
                         return self._finalize(
                             AuthOutcome(
                                 method=fallback.method,
@@ -563,7 +570,7 @@ class PairedSessionCoordinator(Generic[TSession]):
                     self._lifecycle.repairing("pairing")
 
             paired = self._adapter.pair(state)
-            outcome = self._finish_pairing(paired)
+            outcome = self._finish_pairing(paired, prior_identity=saved_identity)
             return self._finalize(outcome, emit_authenticated=emit_authenticated)
 
     def _handle_saved_state(
@@ -573,7 +580,7 @@ class PairedSessionCoordinator(Generic[TSession]):
         force: bool,
         had_active: bool,
         effective_rejected: object,
-    ) -> tuple[AuthOutcome | None, SavedSessionStatus, AuthMethod]:
+    ) -> tuple[AuthOutcome | None, SavedSessionStatus, AuthMethod, object]:
         saved = self._adapter.inspect_saved(state)
         method = saved.method
         if saved.status is SavedSessionStatus.INVALID:
@@ -592,8 +599,9 @@ class PairedSessionCoordinator(Generic[TSession]):
                     ),
                     saved.status,
                     method,
+                    saved.identity,
                 )
-            return None, saved.status, method
+            return None, saved.status, method, saved.identity
 
         self._lifecycle.session_present(method)
 
@@ -614,8 +622,9 @@ class PairedSessionCoordinator(Generic[TSession]):
                     ),
                     saved.status,
                     method,
+                    saved.identity,
                 )
-            return None, saved.status, method
+            return None, saved.status, method, saved.identity
 
         identity_key = _hashable_identity(saved.identity)
         another_worker_updated = (
@@ -627,8 +636,11 @@ class PairedSessionCoordinator(Generic[TSession]):
         already_rejected = identity_key is not None and identity_key in self._rejected_ids
 
         if saved.status is SavedSessionStatus.USABLE and (not force or another_worker_updated) and not already_rejected:
-            assert saved.session is not None
+            if saved.session is None:
+                raise ValueError("SavedSession with status USABLE must include a session payload")
             if self._install_session(saved.session):
+                if another_worker_updated and self._store.has_unsaved:
+                    self._store.clear_unsaved()
                 return (
                     AuthOutcome(
                         method=method,
@@ -637,6 +649,7 @@ class PairedSessionCoordinator(Generic[TSession]):
                     ),
                     saved.status,
                     method,
+                    saved.identity,
                 )
             self._lifecycle.session_rejected(method)
             fallback = self._attempt_fallback(
@@ -654,8 +667,9 @@ class PairedSessionCoordinator(Generic[TSession]):
                     ),
                     SavedSessionStatus.REJECTED,
                     method,
+                    saved.identity,
                 )
-            return None, SavedSessionStatus.REJECTED, method
+            return None, SavedSessionStatus.REJECTED, method, saved.identity
 
         if saved.status is SavedSessionStatus.EXPIRED:
             self._lifecycle.session_expired(method)
@@ -663,7 +677,7 @@ class PairedSessionCoordinator(Generic[TSession]):
             self._lifecycle.session_rejected(method)
 
         if self._adapter.refresh is None:
-            return None, saved.status, method
+            return None, saved.status, method, saved.identity
 
         self._lifecycle.renewing(method)
         try:
@@ -676,11 +690,15 @@ class PairedSessionCoordinator(Generic[TSession]):
                 and saved.session is not None
             ):
                 if self._install_session(saved.session):
-                    return AuthOutcome(method=method, changed=had_active), saved.status, method
+                    return AuthOutcome(method=method, changed=had_active), saved.status, method, saved.identity
             raise
 
         if refreshed is not None:
             persisted = self._store.write(refreshed.state) if refreshed.state is not None else True
+            if not persisted:
+                # Disk still holds the pre-refresh token; remember it so a later forced recovery
+                # does not mistake that stale disk token for a concurrent worker's newer refresh.
+                self.record_rejected_identity(saved.identity)
             if not self._install_session(refreshed.session):
                 self._lifecycle.session_rejected(refreshed.method)
                 fallback = self._attempt_fallback(
@@ -698,12 +716,14 @@ class PairedSessionCoordinator(Generic[TSession]):
                         ),
                         SavedSessionStatus.REJECTED,
                         refreshed.method,
+                        saved.identity,
                     )
-                return None, SavedSessionStatus.REJECTED, refreshed.method
+                return None, SavedSessionStatus.REJECTED, refreshed.method, saved.identity
             return (
                 AuthOutcome(method=refreshed.method, changed=True, persisted=persisted),
                 saved.status,
                 refreshed.method,
+                saved.identity,
             )
 
         self._lifecycle.session_rejected(method)
@@ -722,11 +742,14 @@ class PairedSessionCoordinator(Generic[TSession]):
                 ),
                 SavedSessionStatus.REJECTED,
                 method,
+                saved.identity,
             )
-        return None, SavedSessionStatus.REJECTED, method
+        return None, SavedSessionStatus.REJECTED, method, saved.identity
 
-    def _finish_pairing(self, paired: PairedResult[TSession]) -> AuthOutcome:
+    def _finish_pairing(self, paired: PairedResult[TSession], *, prior_identity: object = None) -> AuthOutcome:
         if self._adapter.verify_paired is not None:
+            if paired.state is not None:
+                self._store.validate_existing()
             try:
                 accepted = self._adapter.verify_paired(paired.session)
             except Exception as error:
@@ -749,11 +772,15 @@ class PairedSessionCoordinator(Generic[TSession]):
                     )
                 raise ValueError(self._adapter.rejected_pairing_error)
             persisted = self._store.write(paired.state) if paired.state is not None else True
+            if not persisted:
+                self.record_rejected_identity(prior_identity)
             if self._adapter.commit_paired is not None:
                 self._adapter.commit_paired(paired.session)
             return AuthOutcome(method=paired.method, changed=True, persisted=persisted)
 
         persisted = self._store.write(paired.state) if paired.state is not None else True
+        if not persisted:
+            self.record_rejected_identity(prior_identity)
         if not self._install_session(paired.session):
             self._lifecycle.session_rejected(paired.method)
             fallback = self._attempt_fallback(

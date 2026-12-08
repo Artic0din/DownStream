@@ -338,6 +338,9 @@ class PMTP(Service):
             )
             return FallbackOutcome("cookies", failure)
 
+        def try_no_user_fallback() -> FallbackOutcome | None:
+            return try_fallback(FallbackReason.NO_USER)
+
         def pair(_prior: dict[str, object] | None) -> PairedResult[CookieJar | None]:
             paired = self._pair_interactively()
             # Raises for malformed cookies before anything is saved: a saved bad file would fail every later run.
@@ -363,6 +366,7 @@ class PMTP(Service):
                 commit_paired=commit_paired,
                 pair=pair,
                 try_fallback=try_fallback,
+                try_no_user_fallback=try_no_user_fallback,
                 on_post_pair_check_error=on_post_pair_check_error,
                 rejected_pairing_error="Paramount+ paired authentication session was not accepted",
             ),
