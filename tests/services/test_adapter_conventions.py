@@ -26,12 +26,17 @@ PROVIDER_HTTP_CALLS = {
 }
 # DSNP/bootstrap.py is a standalone terminal command, not a hook DownStream calls, so it may print.
 TERMINAL_COMMANDS = {Path("DSNP/bootstrap.py")}
-REPO_DOCS = (REPO_ROOT / "README.md",)
+REPO_DOCS = (
+    REPO_ROOT / "README.md",
+    REPO_ROOT / "AGENTS.md",
+    REPO_ROOT / "GLOSSARY.md",
+    REPO_ROOT / "docs" / "services" / "IMPOSSIBLE.md",
+)
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
 # Nested paths under known roots, plus bare root filenames with a repo-file extension.
 BACKTICK_PATH_RE = re.compile(
     r"`("
-    r"(?:docs|reference|tests|\.github|[A-Z]{2,})/[A-Za-z0-9_./-]+"
+    r"(?:downstream|docs|reference|tests|tools|\.github|\.forgejo|[A-Z]{2,})/[A-Za-z0-9_./-]+"
     r"|"
     r"[A-Za-z0-9_-]+\.(?:md|toml|py|json|txt|lock|yml|yaml|cfg|ini|rst)"
     r")`"

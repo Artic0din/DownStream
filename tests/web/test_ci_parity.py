@@ -108,6 +108,12 @@ def _agents_check_commands() -> list[str]:
 def test_agents_check_commands_run_in_both_ci_workflows():
     agents_cmds = _agents_check_commands()
     assert agents_cmds, "AGENTS.md ## Checks must list at least one fenced check command"
+    ci_only_prefixes = (
+        "uv sync ",
+        "uv run python -c ",
+        "uv run --group test playwright install",
+        "uv run python tools/ci/check_baseline_parity.py",
+    )
     for workflow in (GITHUB_CI, FORGEJO_CI):
         ci_cmds = [
             cmd.replace(" -p tools.ci.baseline_plugin", "")
@@ -117,3 +123,10 @@ def test_agents_check_commands_run_in_both_ci_workflows():
         rel = workflow.relative_to(ROOT).as_posix()
         for cmd in agents_cmds:
             assert cmd in ci_cmds, f"{rel} missing check from AGENTS.md: {cmd!r}"
+        expected_local = [
+            cmd
+            for cmd in ci_cmds
+            if not cmd.startswith(ci_only_prefixes) and "tests/services tests/web tests/downloader" not in cmd
+        ]
+        for cmd in expected_local:
+            assert cmd in agents_cmds, f"AGENTS.md ## Checks missing local CI check from {rel}: {cmd!r}"
