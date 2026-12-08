@@ -928,8 +928,12 @@ async def lease_remote_service(
                             svc = done.result()
                         except BaseException:
                             return
-                        if svc is not None and _lease.busy == 0:
+                        if svc is None:
+                            return
+                        if _lease.busy == 0:
                             threading.Thread(target=close_remote_services, args=([svc],), daemon=True).start()
+                        else:
+                            _lease.service = svc
 
                     lease.setup_task.add_done_callback(_finalize_setup)
                 lease.service = await asyncio.shield(lease.setup_task)
@@ -941,6 +945,9 @@ async def lease_remote_service(
         lease.busy -= 1
         if (lease.busy == 0 or lease.error is not None) and _remote_pool.get(key) is lease:
             del _remote_pool[key]
+        if lease.busy == 0 and lease.service is not None and _remote_pool.get(key) is not lease:
+            svc, lease.service = lease.service, None
+            threading.Thread(target=close_remote_services, args=([svc],), daemon=True).start()
         raise
     return lease
 

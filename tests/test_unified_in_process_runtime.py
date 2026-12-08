@@ -1102,6 +1102,35 @@ async def test_devin_review_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     await handlers.release_remote_service(lease)
     assert closed == [fake_svc]
 
+    # 1b. Cancellation after setup completes on an evicted lease still closes the session.
+    entered2 = threading.Event()
+    release2 = threading.Event()
+    closed2 = threading.Event()
+    fake_svc2 = SimpleNamespace(service_tag="AMZN")
+
+    def slow_setup2(*_args, **_kwargs):
+        entered2.set()
+        release2.wait(timeout=5.0)
+        return fake_svc2
+
+    monkeypatch.setattr(handlers, "setup_remote_service", slow_setup2)
+    monkeypatch.setattr(handlers, "close_remote_services", lambda svcs: closed2.set() if fake_svc2 in svcs else None)
+    monkeypatch.setattr(handlers, "_remote_pool", {})
+
+    lease_task2 = asyncio.create_task(
+        handlers.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t2", None)
+    )
+    await asyncio.to_thread(entered2.wait, 5.0)
+    evicted = next(iter(handlers._remote_pool.values()))
+    handlers.reset_remote_pool()
+    # Attach cancellation right when setup_task completes (before lease_task2 resumes).
+    assert evicted.setup_task is not None
+    evicted.setup_task.add_done_callback(lambda _fut: lease_task2.cancel())
+    release2.set()
+    with pytest.raises(asyncio.CancelledError):
+        await lease_task2
+    assert await asyncio.to_thread(closed2.wait, 5.0)
+
     # 2. External REST caller's proxy_refused must NOT pollute embedded EngineRuntime.proxy_refused.
     eng = EmbeddedEngine()
     ext_policy = KeyPolicy(entry={}, serve={}, caller_key="rest-client", is_internal=False)
