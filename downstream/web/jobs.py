@@ -3,7 +3,6 @@ import json
 import math
 import os
 import re
-import sys
 import uuid
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -11,7 +10,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event, Lock, RLock
+from threading import Event
 from time import monotonic
 from types import MappingProxyType
 from typing import Literal, NamedTuple, TypeVar, cast, get_args
@@ -21,39 +20,11 @@ from downstream.web.files import (
     PRIVATE,
     PRIVATE_QUERY_KEY,
     check_full_path,
+    exclusive_file_lock,
     mask_credentials,
     no_credentials,
     write_atomic,
 )
-
-if sys.platform == "win32":
-    import msvcrt
-    from time import sleep
-
-    WINDOWS_LOCK_RETRY_SECONDS = 0.05
-
-    def _lock_fd(fd: int) -> None:
-        while True:
-            os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                return
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EDEADLK):
-                    raise
-                sleep(WINDOWS_LOCK_RETRY_SECONDS)
-
-    def _unlock_fd(fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-else:
-    import fcntl
-
-    def _lock_fd(fd: int) -> None:
-        fcntl.lockf(fd, fcntl.LOCK_EX)
-
-    def _unlock_fd(fd: int) -> None:
-        fcntl.lockf(fd, fcntl.LOCK_UN)
 
 
 SCHEMA_VERSION = 1
@@ -64,9 +35,6 @@ ALLOWED_PARTS = ("2", "3", "4")
 EPISODE_NAME_MODES = ("joined", "keep", "always")
 EPISODE_RE = re.compile(r"S(\d+)E(\d+)(\.\d+)?")
 STORE_UPDATE_ATTEMPTS = 8
-_STORE_LOCKS: dict[tuple[int, Path], RLock] = {}
-_LOCK_DEPTH: dict[tuple[int, Path], int] = {}
-_LOCKS_GUARD = Lock()
 JobState = Literal[
     "waiting",
     "running",
@@ -847,40 +815,10 @@ def _sync_ancestors(directory: Path) -> None:
             _fsync_directory_fd(fd)
 
 
-def _reset_locks_after_fork() -> None:
-    global _LOCKS_GUARD
-    _LOCK_DEPTH.clear()
-    _STORE_LOCKS.clear()
-    _LOCKS_GUARD = Lock()
-
-
-if sys.platform != "win32" and hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_locks_after_fork)
-
-
 @contextmanager
 def _acquire_lock(target: Path) -> Iterator[None]:
-    key = (os.getpid(), target)
-    with _LOCKS_GUARD:
-        lock = _STORE_LOCKS.setdefault(key, RLock())
-    with lock, ExitStack() as cleanup:
-        depth = _LOCK_DEPTH.get(key, 0)
-        if depth == 0:
-            lock_path = target.parent / f".{target.name}.lock"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-            fd = os.open(lock_path, flags, PRIVATE)
-            cleanup.callback(os.close, fd)
-            _lock_fd(fd)
-            cleanup.callback(_unlock_fd, fd)
-        _LOCK_DEPTH[key] = depth + 1
-        try:
-            yield
-        finally:
-            if depth:
-                _LOCK_DEPTH[key] = depth
-            else:
-                _LOCK_DEPTH.pop(key, None)
+    with exclusive_file_lock(target.parent / f".{target.name}.lock", mode=PRIVATE):
+        yield
 
 
 def _read_bytes(target: Path) -> bytes | None:
