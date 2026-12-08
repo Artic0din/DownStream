@@ -224,9 +224,9 @@ jobs:
           docker tag downstream-ci:smoke "${sha_tag}"
           docker push "${sha_tag}"
 
-          digest_ref="$(docker inspect --format '{{index .RepoDigests 0}}' "${sha_tag}")"
-          test -n "${digest_ref}"
-          expected_digest="${digest_ref#*@}"
+          expected_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${sha_tag}")"
+          test -n "${expected_digest}"
+          digest_ref="${image}@${expected_digest}"
 
           promoted=()
           create_args=(--prefer-index=false)

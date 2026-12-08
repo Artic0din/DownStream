@@ -48,7 +48,7 @@ def test_dockerignore_uses_allowlist_and_excludes_secrets_and_cdms() -> None:
     assert lines[0] == "*", ".dockerignore must be allowlist-first starting with '*'"
     for allowed in ("!pyproject.toml", "!uv.lock", "!downstream/", "!downstream/**", "!CHANGELOG.md"):
         assert allowed in lines, f"Missing allowlist entry {allowed}"
-    allow_all_idx = lines.index("!downstream/**")
+    allow_all_idx = max(i for i, line in enumerate(lines) if line == "!downstream/**")
     for denied in ("**/*.wvd", "**/*.prd", "**/*.env", "**/*.pem", "**/*.key", "**/Cookies/", "**/downstream.yaml"):
         assert denied in lines, f"Missing secret/private exclusion {denied}"
         assert lines.index(denied) > allow_all_idx, (
@@ -61,7 +61,7 @@ def test_compose_and_env_example_have_no_secrets_or_private_ips() -> None:
     svc = compose["services"]["downstream"]
     assert svc["image"] == "ghcr.io/artic0din/downstream:latest"
     assert svc["user"] == "${PUID:-1000}:${PGID:-1000}"
-    assert any("127.0.0.1" in str(p) for p in svc["ports"]), "Compose port must bind loopback by default"
+    assert svc["ports"] == ["${BIND_HOST:-127.0.0.1}:${PORT:-8788}:8788"], "Compose port must bind loopback by default"
     env_map = svc["environment"]
     assert env_map["HOME"] == "/data"
     assert env_map["DOWNSTREAM_CONFIG_DIR"] == "/config"
@@ -102,6 +102,12 @@ def test_ci_pr_docker_job_has_read_only_permissions() -> None:
         "queue": "max",
     }
     assert "github.event_name == 'push'" in publish_job["if"]
+    for job_name, job in (("docker-build-and-smoke", smoke_job), ("docker-publish", publish_job)):
+        checkout = next((s for s in job["steps"] if "actions/checkout" in str(s.get("uses", ""))), None)
+        assert checkout is not None, f"{job_name} missing checkout step"
+        assert (checkout.get("with") or {}).get("persist-credentials") is False, (
+            f"{job_name} checkout must set persist-credentials: false"
+        )
 
 
 def test_private_ip_regex_controls() -> None:
