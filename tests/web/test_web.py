@@ -21224,6 +21224,7 @@ def test_cdm_test_and_reprovision_target_mounted_cdm_paths(tmp_path, monkeypatch
             r_reprov = await client.post("/api/cdm/reprovision", json={"name": "tv"})
             r_routes = await client.get("/api/cdm/routes")
             assert (r_test.status, r_reprov.status, r_routes.status) == (200, 200, 200)
+            assert [d["name"] for d in (await r_routes.json())["devices"]] == ["tv"]
             assert seen_test == [(wvds, prds)]
             assert seen_reprov == [(wvds, prds)]
 

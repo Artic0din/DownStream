@@ -129,11 +129,11 @@ def resolve_device_path(kind: str, name: str, wvds: Path, prds: Path) -> Path:
 
 def describe_widevine(path: Path) -> dict[str, Any]:
     """Read public certificate metadata from a ``.wvd`` via ``pywidevine``; unreadable files still list."""
-    from pywidevine.device import Device as WidevineDevice
-    from pywidevine.device import DeviceTypes
-
     found: dict[str, Any] = {"kind": "widevine", "name": path.stem}
     try:
+        from pywidevine.device import Device as WidevineDevice
+        from pywidevine.device import DeviceTypes
+
         device = WidevineDevice.load(path)
         info = (
             {entry.name: entry.value for entry in device.client_id.client_info} if device.client_id is not None else {}
@@ -163,11 +163,11 @@ def describe_widevine(path: Path) -> dict[str, Any]:
 
 def describe_playready(path: Path) -> dict[str, Any]:
     """Read public certificate metadata from a ``.prd`` via ``pyplayready``; unreadable files still list."""
-    from pyplayready.device import Device as PlayReadyDevice
-    from pyplayready.device.structs import DeviceStructs
-
     found: dict[str, Any] = {"kind": "playready", "name": path.stem}
     try:
+        from pyplayready.device import Device as PlayReadyDevice
+        from pyplayready.device.structs import DeviceStructs
+
         device = PlayReadyDevice.load(path)
         found |= {
             "level": f"SL{device.security_level}",
@@ -338,15 +338,18 @@ def scan_local_devices(
             item_name = path.stem if is_device_file else path.name
             if scope is not None and item_name not in scope:
                 continue
-            device = describe_local_entry(
-                path,
-                kind,
-                folder=folder,
-                wvds=wvds,
-                prds=prds,
-                inspect=inspect,
-                inspector=inspector,
-            )
+            try:
+                device = describe_local_entry(
+                    path,
+                    kind,
+                    folder=folder,
+                    wvds=wvds,
+                    prds=prds,
+                    inspect=inspect,
+                    inspector=inspector,
+                )
+            except FileNotFoundError:
+                continue
             key = (device["kind"], bool(device["folder"]), device["name"])
             # Only a resolvable primary PRD can shadow the fallback in WVDs.
             if key not in found or (device["routable"] and not found[key]["routable"]):

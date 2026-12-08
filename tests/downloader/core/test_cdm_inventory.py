@@ -232,3 +232,22 @@ def test_resolve_route_uses_inventory_kinds_not_filename_regex() -> None:
     # Malformed custom_api entry stays safely classified as Widevine
     assert loader.entry_system({"type": "custom_api", "device": "not-a-dict"}) == "widevine"
     assert inventory.remote_system({"type": "custom_api", "device": "not-a-dict"}) == "Widevine"
+
+
+def test_scan_local_devices_skips_file_deleted_mid_scan(tmp_path: Path) -> None:
+    wvds, prds = tmp_path / "WVDs", tmp_path / "PRDs"
+    wvds.mkdir()
+    prds.mkdir()
+    gone = wvds / "a_vanishing.wvd"
+    kept = wvds / "b_kept.wvd"
+    gone.write_bytes(b"WVD")
+    kept.write_bytes(_build_wvd(security_level=3))
+
+    def _inspect_and_delete(path: Path) -> dict:
+        if path == gone:
+            path.unlink()
+            return {"kind": "widevine", "name": path.stem, "unreadable": True}
+        return inventory.describe_widevine(path)
+
+    scanned = inventory.scan_local_devices(wvds, prds, describe_wv=_inspect_and_delete)
+    assert [(d["name"], d["level"]) for d in scanned] == [("b_kept", "L3")]
