@@ -5,11 +5,15 @@ DownStream runs as a **single container** (`ghcr.io/artic0din/downstream`, `linu
 ## Quickstart (Docker Compose)
 
 1. Copy `.env.example` to `.env` next to `docker-compose.yml` and set your host paths and `PUID`/`PGID` (matching Sonarr file ownership).
-2. Create the three host directories:
+2. Create the three host directories and ensure they are owned/writable by `PUID:PGID` **before** starting Compose (so Docker does not create root-owned folders):
+   ```bash
+   mkdir -p "${CONFIG_DIR:-./config}" "${DATA_DIR:-./data}" "${DOWNLOADS_DIR:-./downloads}"
+   chown -R "${PUID:-1000}:${PGID:-1000}" "${CONFIG_DIR:-./config}" "${DATA_DIR:-./data}" "${DOWNLOADS_DIR:-./downloads}"
+   ```
    - `CONFIG_DIR` (`/config`): `downstream.yaml`, `WVDs/`, `PRDs/`, `Cookies/` (kept outside Git).
-   - `DATA_DIR` (`/data`): web UI `config.yaml`, job queue/history, cache, logs, and temp files.
+   - `DATA_DIR` (`/data`): web UI `config.yaml`, job queue/history, cache, logs, and temp files. When upgrading from a legacy two-container install, mount your existing UI data directory (or copy its contents) at `/data` so existing settings, series, and scheduler history are preserved.
    - `DOWNLOADS_DIR` (`/downloads`): completed media folder shared with Sonarr.
-3. Start the container:
+3. Start the container (binds `127.0.0.1:8788` by default; place a TLS-terminating reverse proxy in front for remote access, or set `BIND_HOST=0.0.0.0` only on a trusted LAN):
    ```bash
    docker compose up -d
    ```
@@ -63,9 +67,9 @@ The image defaults to `USER 1000:1000` and supports arbitrary numeric `user: "${
 
 ## Updating & Pinning by Digest
 
-Every push to `main` builds a `linux/amd64` image, runs layer/secret checks and a `--user 1026:100 --read-only` live smoke test, and promotes that exact tested digest to `ghcr.io/artic0din/downstream:sha-<short>` and `:latest`.
+Every push to `main` builds a `linux/amd64` image, runs layer/secret checks and a `--user 1026:100 --read-only` live smoke test, pushes `ghcr.io/artic0din/downstream:sha-<full-commit>`, and promotes that exact manifest digest (`--prefer-index=false`) to `:latest` (and semver `>= v1.0.0` tags on release pushes).
 
-For production NAS deployments, pin the exact digest printed by CI:
+For production NAS deployments, pin the exact immutable registry digest printed by CI (commit-SHA tags can move if a commit is rebuilt against an updated base image):
 
 ```yaml
 image: ghcr.io/artic0din/downstream@sha256:<verified-digest>
