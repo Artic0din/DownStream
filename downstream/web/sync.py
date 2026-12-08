@@ -246,13 +246,19 @@ _READ = {
 }  # the file parsed once per change: a read per series was 50 ms each
 
 
-def read_file() -> dict:
-    source = CONFIG_FILE
+def resolve_web_config_read_path(canonical: Path | None = None) -> Path:
+    """Resolve the read-only web config source, falling back to legacy config.yaml without modifying it."""
+    source = CONFIG_FILE if canonical is None else canonical
     if not source.exists() and not env("DATA"):
         if legacy := legacy_web_config_path():
-            source = legacy
+            return legacy
+    return source
+
+
+def read_file() -> dict:
+    source = resolve_web_config_read_path()
     try:
-        stamp = file_stamp(source)
+        stamp = (str(source), file_stamp(source))
     except FileNotFoundError:
         return {}
     if _READ["stamp"] != stamp:

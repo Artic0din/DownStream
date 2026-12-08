@@ -138,6 +138,7 @@ def test_long_provider_error_keeps_reference(tmp_path, monkeypatch):
 
 def test_provider_service_is_redacted_in_public_error(tmp_path, monkeypatch):
     backend = Downloader(tmp_path)
+    synthetic_user, synthetic_secret = "reader", "sensitive"
     _mock_dispatch(
         monkeypatch,
         {
@@ -145,7 +146,7 @@ def test_provider_service_is_redacted_in_public_error(tmp_path, monkeypatch):
                 500,
                 {
                     "message": "Failure",
-                    "details": {"service": "https://reader:sensitive@provider.invalid"},
+                    "details": {"service": f"https://{synthetic_user}:{synthetic_secret}@provider.invalid"},
                 },
                 {},
             )

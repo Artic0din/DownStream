@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import re
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -235,7 +236,7 @@ async def test_thin_root_and_exhaustive_route_resolution_no_shadowing(tmp_path: 
 async def test_cross_family_auth_cors_csrf_and_5xx_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Verify valid/wrong keys, cross-family rejection, UI cookie + CSRF, CORS split, and UI 5xx preservation."""
     web_mod = _reload_web(tmp_path, monkeypatch)
-    password = "test-password-1234"
+    password = secrets.token_hex(12)
     web_mod.write_config(
         {
             **web_mod.read_config(),
@@ -457,10 +458,11 @@ async def test_widevine_per_user_device_allowlist_and_streamed_ui_headers(
 
     stream_route = app.router.add_get("/api/ui/_stream_test", streamed_ui)
     app["_route_families"][stream_route.resource] = "ui"
+    stream_pw = secrets.token_hex(12)
     web_mod.write_config(
         {
             **web_mod.read_config(),
-            "auth": {"password": web_mod.hash_password("pw-stream-1"), "secret": "sec-stream-1"},
+            "auth": {"password": web_mod.hash_password(stream_pw), "secret": secrets.token_hex(16)},
         }
     )
 
@@ -472,9 +474,79 @@ async def test_widevine_per_user_device_allowlist_and_streamed_ui_headers(
 
         # Streamed UI response must carry X-Frame-Options and CSP via on_response_prepare.
         assert (
-            await client.post("/api/login", json={"password": "pw-stream-1"}, headers={"X-DownStream": "1"})
+            await client.post("/api/login", json={"password": stream_pw}, headers={"X-DownStream": "1"})
         ).status == 200
         r_stream = await client.get("/api/ui/_stream_test")
         assert r_stream.status == 200
         assert r_stream.headers.get("X-Frame-Options") == "DENY"
         assert "frame-ancestors 'none'" in r_stream.headers.get("Content-Security-Policy", "")
+
+
+async def test_numeric_user_key_enforces_policy_and_remote_only_hides_download_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Numeric YAML user keys must never escalate to admin, and remote_only must hide download/maintenance routes."""
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core.api.key_policy import KeyPolicy
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    wvd_dir = tmp_path / "WVDs"
+    wvd_dir.mkdir()
+    wvd_file = wvd_dir / "synced_l3.wvd"
+    wvd_file.write_bytes(b"WVD\x02\x02\x01" + b"\x00" * 40)
+
+    # 1. Numeric YAML user key (int 123456) must map to restricted KeyPolicy (admin=False) and get 403 on maintenance.
+    monkeypatch.setattr(core_config_mod.config.directories, "wvds", wvd_dir)
+    monkeypatch.setattr(
+        core_config_mod.config,
+        "serve",
+        {
+            "api_secret": "master-secret",
+            "users": {123456: {"username": "numuser", "admin": False, "services": ["NF"]}},
+        },
+    )
+
+    app = create_app(
+        ui_routes=web_mod.UI_ROUTES,
+        v1_routes=web_mod.V1_ROUTES,
+        ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+        v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+        ui_security_headers=web_mod.security_headers,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+    # Discovered WVDs must be synced into config.serve for KeyPolicy device fallback.
+    policy_master = KeyPolicy.of("master-secret")
+    assert "synced_l3" in policy_master.devices("devices")
+    policy_num = KeyPolicy.of("123456")
+    assert policy_num.configured is True
+    assert policy_num.admin is False
+    assert policy_num.services == ["NF"]
+
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.get("/api/health", headers={"X-Secret-Key": "123456"})).status == 200
+        r_maint = await client.post("/api/maintenance/clear-cache", headers={"X-Secret-Key": "123456"})
+        assert r_maint.status == 403
+        # Dashboard is pre-mounted when enable_dashboard=None: 404 without key, 200 after live reload adds key.
+        assert (await client.get("/api/dashboard/status", headers={"X-Secret-Key": "dash-new"})).status == 404
+        core_config_mod.config.serve["dashboard"] = {"key": "dash-new"}
+        app["_reload_serve_config"]()
+        assert (await client.get("/api/dashboard/status", headers={"X-Secret-Key": "dash-new"})).status == 200
+
+    # 2. serve.remote_only=True must mount /api/health & /api/session/* while returning 404 for download/maintenance/docs.
+    remote_app = create_app(
+        ui_routes=web_mod.UI_ROUTES,
+        v1_routes=web_mod.V1_ROUTES,
+        ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+        v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+        ui_security_headers=web_mod.security_headers,
+        serve_cfg={"api_secret": "remote-only-key", "remote_only": True},
+        enable_dashboard=False,
+    )
+    async with TestClient(TestServer(remote_app)) as client:
+        assert (await client.get("/api/health", headers={"X-Secret-Key": "remote-only-key"})).status == 200
+        assert (await client.post("/api/download", json={}, headers={"X-Secret-Key": "remote-only-key"})).status == 404
+        assert (
+            await client.post("/api/maintenance/clear-cache", headers={"X-Secret-Key": "remote-only-key"})
+        ).status == 404
+        assert (await client.get("/api/docs/swagger.json", headers={"X-Secret-Key": "remote-only-key"})).status == 404

@@ -896,17 +896,18 @@ def _merge_json_cache(path: Path, lock: threading.Lock, updates: dict) -> bool:
 
 
 def _load_config_cached() -> dict:
-    """Parse SERIES_FILE only when file_stamp(SERIES_FILE) changes; returns the shared read-only dict."""
+    """Parse SERIES_FILE (or read-only legacy fallback) only when its path or file_stamp changes."""
     global config_read
+    source = sonarr_sync.resolve_web_config_read_path(SERIES_FILE)
     try:
-        stamp = file_stamp(SERIES_FILE)
+        stamp: tuple = (str(source), file_stamp(source))
     except FileNotFoundError:
         stamp = ()
     before = config_read[0]  # read once: two requests may read the file at the same time
     if not stamp or stamp != before:
         parsed = (
             yaml.load(  # nosec B506 - YAML_LOADER is CSafeLoader/SafeLoader
-                SERIES_FILE.read_text(encoding="utf8"), Loader=YAML_LOADER
+                source.read_text(encoding="utf8"), Loader=YAML_LOADER
             )
             if stamp
             else None
@@ -4203,17 +4204,82 @@ async def restart_downloader(_):
 # ---- Cookies: Downloader's cookie files, seen and replaced from the page ----
 
 
+def _configured_downloader_yaml(raw_dir: str) -> Path:
+    """Resolve a downloader_config_dir setting (directory or explicit YAML file path) to its config file."""
+    from downstream.migration import is_legacy_engine_config, legacy_engine_config_path
+
+    candidate = Path(raw_dir).expanduser()
+    if candidate.is_file() or candidate.suffix.lower() in (".yaml", ".yml"):
+        if is_legacy_engine_config(candidate):
+            canonical_sibling = candidate.parent / "downstream.yaml"
+            if canonical_sibling.is_file():
+                return canonical_sibling
+        return candidate
+    canonical = candidate / "downstream.yaml"
+    if canonical.exists():
+        return canonical
+    legacy = legacy_engine_config_path(candidate)
+    return legacy if legacy is not None else canonical
+
+
+def _writable_downloader_yaml(read_path: Path) -> Path:
+    """Return canonical writable downstream.yaml path without overwriting a legacy engine YAML."""
+    from downstream.migration import is_legacy_engine_config
+
+    if not is_legacy_engine_config(read_path):
+        return read_path
+    from downstream.downloader.core import config as core_config_module
+
+    live_read = core_config_module.get_config_path()
+    if live_read is not None and live_read.resolve() == read_path.resolve():
+        return core_config_module.get_writable_config_path()
+    return read_path.parent / "downstream.yaml"
+
+
+def _seed_writable_yaml(read_path: Path) -> Path:
+    """If read_path is a legacy engine YAML, seed canonical downstream.yaml without modifying read_path."""
+    write_path = _writable_downloader_yaml(read_path)
+    if write_path != read_path:
+        cdm.regular(read_path)
+        cdm.regular(write_path)
+        if not write_path.exists() and read_path.is_file():
+            write_path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(write_path, read_path.read_text(encoding="utf8"))
+    return write_path
+
+
+def _check_embedded_yaml(conf: Path) -> None:
+    """Validate embedded downstream.yaml syntax, raising cdm.BrokenYaml like cdm.directory() on parse errors."""
+    if not conf.exists():
+        return
+    try:
+        list(yaml.safe_load_all(cdm.regular(conf).read_text(encoding="utf8")))
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}" if mark else ""
+        raise cdm.BrokenYaml(f"downstream.yaml has a syntax error{where}: fix it in Settings or in the file") from exc
+
+
+def _is_embedded_config_dir(conf: Path) -> bool:
+    """True when conf points at the live embedded engine's own config directory."""
+    if getattr(DOWNLOADER, "mode", None) == "remote" or not callable(getattr(DOWNLOADER, "paths", None)):
+        return False
+    try:
+        live_conf = DOWNLOADER.paths()["config"]
+        return live_conf.resolve().parent == conf.resolve().parent
+    except (DownloaderError, OSError, KeyError, AttributeError):
+        return False
+
+
 def cookies_folder() -> Path:
     if sonarr_sync.SETTINGS.get("cookies_dir"):
         return Path(sonarr_sync.SETTINGS["cookies_dir"])
-    if sonarr_sync.SETTINGS.get(
-        "downloader_config_dir"
-    ):  # next to downstream.yaml, as its directories: section names it
-        return cdm.directory(
-            Path(sonarr_sync.SETTINGS["downloader_config_dir"]) / "downstream.yaml",
-            "cookies",
-            "Cookies",
-        )
+    if raw_dir := sonarr_sync.SETTINGS.get("downloader_config_dir"):
+        conf = _configured_downloader_yaml(str(raw_dir))
+        if _is_embedded_config_dir(conf):
+            _check_embedded_yaml(conf)
+            return DOWNLOADER.cookies_dir()
+        return cdm.directory(conf, "cookies", "Cookies")
     if DOWNLOADER.mode != "remote":
         return DOWNLOADER.cookies_dir()
     raise DownloaderError(
@@ -4382,8 +4448,12 @@ def dl_options() -> list[dict]:
 
 def cdm_paths() -> tuple[Path, Path, Path]:
     """downstream.yaml, and the WVDs and PRDs folders, as DownStream sees them."""
-    if sonarr_sync.SETTINGS.get("downloader_config_dir"):
-        conf = Path(sonarr_sync.SETTINGS["downloader_config_dir"]) / "downstream.yaml"
+    if raw_dir := sonarr_sync.SETTINGS.get("downloader_config_dir"):
+        conf = _configured_downloader_yaml(str(raw_dir))
+        if _is_embedded_config_dir(conf):
+            _check_embedded_yaml(conf)
+            found = DOWNLOADER.paths()
+            return conf, found["wvds"], found["prds"]
         return (conf, *cdm.folders(conf))
     if DOWNLOADER.mode != "remote":
         found = DOWNLOADER.paths()
@@ -4628,6 +4698,8 @@ async def cdm_action(request):
     def mutate() -> tuple[cdm.CdmRoute, dict] | None:
         with cdm.ROUTE_LOCK:
             conf, wvds, prds = cdm_paths()
+            if action in ("choose", "remote-save", "remote-delete", "route"):
+                conf = _seed_writable_yaml(conf)
             before = None
             saved = None
             if action == "add":
@@ -4861,8 +4933,9 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
     preserved when the restored URL still matches the existing URL — never carried to a new host.
     """
     merged = copy.deepcopy(restored)
-    old_settings = existing.get("settings") or {}
-    new_settings = merged.setdefault("settings", {})
+    old_settings = existing.get("settings") if isinstance(existing.get("settings"), dict) else {}
+    new_settings = merged.get("settings") if isinstance(merged.get("settings"), dict) else {}
+    merged["settings"] = new_settings
     url_bound: dict[str, tuple[str, ...]] = {
         "sonarr_url": ("sonarr_api_key",),
         "backup_remote_url": ("backup_remote_user", "backup_remote_secret", "backup_passphrase"),
@@ -4899,8 +4972,9 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
             if prev and prev.get("api_key"):
                 entry["api_key"] = prev["api_key"]
 
-    old_notif = existing.get("notifications") or {}
-    new_notif = merged.setdefault("notifications", {})
+    old_notif = existing.get("notifications") if isinstance(existing.get("notifications"), dict) else {}
+    new_notif = merged.get("notifications") if isinstance(merged.get("notifications"), dict) else {}
+    merged["notifications"] = new_notif
     for key in BACKUP_SECRET_NOTIFICATIONS:
         if key not in new_notif and old_notif.get(key):
             new_notif[key] = copy.deepcopy(old_notif[key])
@@ -4921,6 +4995,15 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
                     if isinstance(s_entry, dict) and isinstance(prev_show["sonarrs"].get(sname), dict):
                         _restore_nested_option_secrets(s_entry, prev_show["sonarrs"][sname])
     return merged
+
+
+def _rollback_snapshot_text(config: dict) -> str:
+    """Private local pre-restore snapshot (0600 in DATA): preserves integration credentials for rollback, excludes auth."""
+    return yaml.safe_dump(
+        {k: config[k] for k in BACKUP_KEYS if k in config},
+        allow_unicode=True,
+        sort_keys=False,
+    )
 
 
 def backup_text(config: dict) -> str:
@@ -5000,7 +5083,7 @@ async def restore(request):
     with CONFIG_LOCK:  # a sync's write in between would put the old settings back
         current = read_config()
         merged = _merge_preserved_secrets(data, current)
-        write_atomic(BEFORE_RESTORE, backup_text(current), PRIVATE)
+        write_atomic(BEFORE_RESTORE, _rollback_snapshot_text(current), PRIVATE)
         write_config(
             {
                 **{k: merged[k] for k in BACKUP_KEYS if merged.get(k) is not None},
@@ -5185,9 +5268,11 @@ def keep_downloader_yaml(old: str) -> None:
 
 
 def save_downloader_yaml(path: Path, old: str, new: str) -> dict:
-    """Keep the file as it was, then write the new one (with the file's own permissions)."""
+    """Keep the file as it was, then write the new one (non-destructively migrating legacy engine YAML)."""
+    write_path = _writable_downloader_yaml(path)
     keep_downloader_yaml(old)
-    write_atomic(path, new)
+    write_path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(write_path, new)
     broken = yaml_problem(old)  # saving over a broken file is how it gets fixed
     before, after = (
         {} if broken else yaml.safe_load(old) or {},
@@ -5212,7 +5297,8 @@ async def downloader_yaml(request):
         yaml.YAMLError,
         cdm.BrokenYaml,
     ):  # the folders are read from the file: a syntax error is what the editor is there to fix
-        path = Path(sonarr_sync.SETTINGS["downloader_config_dir"]) / "downstream.yaml"
+        raw_dir = sonarr_sync.SETTINGS.get("downloader_config_dir")
+        path = _configured_downloader_yaml(str(raw_dir)) if raw_dir else DOWNLOADER.paths()["config"]
     except (DownloaderError, cdm.CdmError) as e:
         raise web.HTTPBadRequest(text=no_credentials(e))
     if action in ("open", "version"):

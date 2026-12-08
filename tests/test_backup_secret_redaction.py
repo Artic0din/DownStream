@@ -215,13 +215,37 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     assert CANARY_SENTINELS["fallback_proxy_cred"] in after["series"][12345]["fallback"]["service_options"]["--proxy"]
 
     # 5. URL-redirect guard: restoring a backup that changes sonarr_url or extra sonarrs[0].url
-    # must NEVER carry local API keys onto the attacker/new URL.
+    # must NEVER carry local API keys onto the attacker/new URL, while BEFORE_RESTORE keeps the
+    # original private credentials intact for local rollback.
     evil_parsed = yaml.safe_load(manual_text)
     evil_parsed["settings"]["sonarr_url"] = "http://evil-sonarr.invalid:8989"
     evil_parsed["settings"]["sonarrs"][0]["url"] = "http://evil-sonarr-4k.invalid:8989"
     merged_evil = web_mod._merge_preserved_secrets(evil_parsed, after)
     assert not merged_evil["settings"].get("sonarr_api_key")
     assert not merged_evil["settings"]["sonarrs"][0].get("api_key")
+
+    async with TestClient(TestServer(web_mod.app)) as client:
+        h = {"X-DownStream": "1"}
+        assert (await client.post("/api/login", json={"password": password}, headers=h)).status == 200
+        # Nullable settings / notifications sections in a backup must not raise AttributeError (500).
+        r_null = await client.post(
+            "/api/restore",
+            json={"password": password, "text": "settings: null\nnotifications: null\nseries: {}\n"},
+            headers=h,
+        )
+        assert r_null.status == 200, await r_null.text()
+        assert web_mod.read_config()["settings"]["sonarr_api_key"] == CANARY_SENTINELS["sonarr_api_key"]
+        # Private BEFORE_RESTORE rollback copy preserves prior Sonarr key (excludes auth).
+        r_url_change = await client.post(
+            "/api/restore",
+            json={"password": password, "text": yaml.safe_dump(evil_parsed)},
+            headers=h,
+        )
+        assert r_url_change.status == 200, await r_url_change.text()
+        assert not web_mod.read_config()["settings"].get("sonarr_api_key")
+        rollback_doc = yaml.safe_load(web_mod.BEFORE_RESTORE.read_text(encoding="utf-8"))
+        assert "auth" not in rollback_doc
+        assert rollback_doc["settings"]["sonarr_api_key"] == CANARY_SENTINELS["sonarr_api_key"]
 
     # Engine config, CDM, and cookie files must be untouched.
     assert engine_yaml.read_text(encoding="utf-8") == engine_yaml_content

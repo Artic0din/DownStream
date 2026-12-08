@@ -6,7 +6,12 @@ import click
 from ruamel.yaml import YAML
 from ruamel.yaml.constructor import DuplicateKeyError
 
-from downstream.downloader.core.config import config, duplicate_key_lines, get_config_path, load_yaml
+from downstream.downloader.core.config import (
+    duplicate_key_lines,
+    get_config_path,
+    get_writable_config_path,
+    load_yaml,
+)
 from downstream.downloader.core.constants import context_settings
 
 
@@ -40,7 +45,8 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
     yaml, data = YAML(), None
     yaml.default_flow_style = False
 
-    config_path = get_config_path() or config.directories.user_configs / config.filenames.root_config
+    config_path = get_config_path() or get_writable_config_path()
+    write_path = get_writable_config_path()
     if config_path.exists():
         try:
             data = yaml.load(config_path)
@@ -96,5 +102,5 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
                 log.info(f"Unset {key}")
         except KeyError:
             raise click.ClickException(f"Key '{key}' does not exist in the config.") from None
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        yaml.dump(data, config_path)
+        write_path.parent.mkdir(parents=True, exist_ok=True)
+        yaml.dump(data, write_path)

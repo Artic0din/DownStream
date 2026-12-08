@@ -27,9 +27,9 @@ def _serve(serve: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def users_table(serve: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The ``serve.users`` mapping of ``serve`` (the live config when None); empty when it is not a mapping."""
+    """The ``serve.users`` mapping of ``serve`` (the live config when None); keys normalized to str."""
     users = _serve(serve).get("users")
-    return users if isinstance(users, dict) else {}
+    return {str(k): v for k, v in users.items()} if isinstance(users, dict) else {}
 
 
 def api_keys(serve: dict[str, Any] | None = None) -> list[str]:

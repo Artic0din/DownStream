@@ -38,7 +38,11 @@ from downstream.downloader.core import config as core_config_module
 from downstream.downloader.core import services as services_module
 from downstream.downloader.core.api import cors_middleware, no_5xx_middleware
 from downstream.downloader.core.api.download_manager import get_download_manager, shutdown_download_manager
-from downstream.downloader.core.api.events import close_event_streams
+from downstream.downloader.core.api.events import (
+    close_event_streams,
+    publish_refresh_events,
+    publish_service_event,
+)
 from downstream.downloader.core.api.handlers import (
     DASHBOARD_PREFIX,
     RelayStop,
@@ -49,7 +53,7 @@ from downstream.downloader.core.api.handlers import (
     rate_limit_response,
     request_secret_key,
 )
-from downstream.downloader.core.api.key_policy import api_keys
+from downstream.downloader.core.api.key_policy import users_table
 from downstream.downloader.core.api.routes import DASHBOARD_ROUTES, ROUTES, generic_server_header, swagger_docs
 from downstream.downloader.core.api.session_channel import close_channels
 from downstream.downloader.core.api.session_store import get_session_store
@@ -119,6 +123,20 @@ async def shared_compress(
     return response
 
 
+def _sync_serve_policy_fields(
+    serve_dict: dict[str, Any],
+    *,
+    wvd_devices: Sequence[Path],
+    prd_devices: Sequence[Path],
+) -> None:
+    """Normalize serve.users keys to str and sync discovered CDM devices as Paths for KeyPolicy lookups."""
+    users = serve_dict.get("users")
+    if isinstance(users, dict):
+        serve_dict["users"] = {str(k): v for k, v in users.items()}
+    serve_dict["devices"] = [Path(p) for p in wvd_devices]
+    serve_dict["playready_devices"] = [Path(p) for p in prd_devices]
+
+
 def _build_serve_config(
     *,
     serve_cfg: dict[str, Any] | None = None,
@@ -136,10 +154,9 @@ def _build_serve_config(
             "playready_devices": [p.stem for p in prd_devices],
             "username": "api_user",
         }
-    for key in api_keys(raw):
-        entry = (raw.get("users") or {}).get(key)
+    for key, entry in users_table(raw).items():
         entry_dict = entry if isinstance(entry, dict) else {}
-        users[str(key)] = {
+        users[key] = {
             "devices": list(entry_dict.get("devices") or []),
             "playready_devices": list(entry_dict.get("playready_devices") or []),
             "username": str(entry_dict.get("username") or "api_user"),
@@ -159,6 +176,11 @@ def _make_downloader_api_auth(no_key: bool) -> Any:
     async def downloader_api_auth(
         request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
+        if core_config_module.config_load_error:
+            return web.json_response(
+                {"status": 503, "message": "Server configuration could not be loaded."},
+                status=503,
+            )
         if no_key:
             return await handler(request)
         secret_key = request_secret_key(request)
@@ -246,7 +268,7 @@ def _make_dashboard_auth(serve_cfg: dict[str, Any] | None) -> Any:
     async def dashboard_auth(
         request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
-        expected = dashboard_key(serve_cfg) or dashboard_key()
+        expected = dashboard_key() if serve_cfg is None else dashboard_key(serve_cfg)
         if not expected:
             raise web.HTTPNotFound()
         provided = request_secret_key(request)
@@ -296,6 +318,23 @@ def _make_docs_subapp(
     return docs_app
 
 
+def _parse_refresh_interval(raw_serve: dict[str, Any]) -> int:
+    """Parse serve.services_refresh_interval safely without raising on non-numeric values."""
+    val = raw_serve.get("services_refresh_interval", 0)
+    if val in (None, ""):
+        return 0
+    if isinstance(val, bool):
+        if val:
+            log.warning("Ignoring invalid serve.services_refresh_interval: %r", val)
+        return 0
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        log.warning("Ignoring invalid serve.services_refresh_interval: %r", val)
+        return 0
+    return max(0, parsed)
+
+
 def _resolve_device_paths(
     explicit: Sequence[Path] | None,
     configured: Any,
@@ -304,16 +343,26 @@ def _resolve_device_paths(
 ) -> list[Path]:
     if explicit is not None:
         return list(explicit)
-    if isinstance(configured, (list, tuple)) and configured:
-        out: list[Path] = []
+    out: list[Path] = []
+    seen: set[Path] = set()
+    if isinstance(configured, (list, tuple)):
         for item in configured:
             p = Path(str(item)).expanduser()
             if not p.is_absolute():
                 p = folder / p
             if p.is_file():
-                out.append(p)
-        return out
-    return sorted(p for p in folder.glob(pattern) if p.is_file()) if folder.is_dir() else []
+                resolved = p.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    out.append(p)
+    if folder.is_dir():
+        for p in sorted(folder.glob(pattern)):
+            if p.is_file():
+                resolved = p.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    out.append(p)
+    return out
 
 
 def create_app(
@@ -337,15 +386,31 @@ def create_app(
     """Assemble the unified thin-root aiohttp Application with isolated sibling sub-apps."""
     raw_serve = dict(core_config_module.config.serve or {}) if serve_cfg is None else dict(serve_cfg)
     explicit_serve_cfg = serve_cfg is not None
+    remote_only = bool(raw_serve.get("remote_only", False))
+    startup_refresh_interval = _parse_refresh_interval(raw_serve)
     resolved_wvds = _resolve_device_paths(
         wvd_devices, raw_serve.get("devices"), core_config_module.config.directories.wvds, "*.wvd"
     )
     resolved_prds = _resolve_device_paths(
         prd_devices, raw_serve.get("playready_devices"), core_config_module.config.directories.prds, "*.prd"
     )
-    widevine_enabled = bool(resolved_wvds) if serve_widevine is None else (serve_widevine and bool(resolved_wvds))
-    playready_enabled = bool(resolved_prds) if serve_playready is None else (serve_playready and bool(resolved_prds))
+    widevine_enabled = (
+        False
+        if remote_only
+        else (bool(resolved_wvds) if serve_widevine is None else (serve_widevine and bool(resolved_wvds)))
+    )
+    playready_enabled = (
+        False
+        if remote_only
+        else (bool(resolved_prds) if serve_playready is None else (serve_playready and bool(resolved_prds)))
+    )
+    docs_enabled = enable_docs and not remote_only
+    dashboard_mounted = enable_dashboard is not False
     dashboard_enabled = bool(dashboard_key(raw_serve)) if enable_dashboard is None else enable_dashboard
+
+    _sync_serve_policy_fields(raw_serve, wvd_devices=resolved_wvds, prd_devices=resolved_prds)
+    if not explicit_serve_cfg and isinstance(core_config_module.config.serve, dict):
+        _sync_serve_policy_fields(core_config_module.config.serve, wvd_devices=resolved_wvds, prd_devices=resolved_prds)
 
     serve_runtime_cfg = _build_serve_config(
         serve_cfg=raw_serve,
@@ -430,10 +495,11 @@ def create_app(
     root["_dl_middlewares"] = tuple(dl_middlewares)
     root["_subapp_families"] = {}
     root["_optional_features"] = {
-        "docs": enable_docs,
+        "docs": docs_enabled,
         "dashboard": dashboard_enabled,
         "widevine": widevine_enabled,
         "playready": playready_enabled,
+        "remote_only": remote_only,
     }
 
     # 1. Root-level UI routes registered FIRST so exact paths like GET /api/session beat /api/session/* sub-apps.
@@ -452,9 +518,10 @@ def create_app(
     root["_subapp_families"]["/api/v1"] = "v1"
 
     # 2. Mount Downloader REST prefix sub-apps (each isolated with CORS + no_5xx + X-Secret-Key).
+    active_dl_routes = [entry for entry in ROUTES if not remote_only or entry[3]]
     grouped_dl: dict[str, list[tuple[str, str, Any]]] = {p: [] for p in DOWNLOADER_SUBAPP_PREFIXES}
     root_dl_routes: list[tuple[str, str, Any]] = []
-    for method, path, handler, _remote in ROUTES:
+    for method, path, handler, _remote in active_dl_routes:
         prefix = _match_prefix(path, DOWNLOADER_SUBAPP_PREFIXES)
         if prefix is not None:
             sub_path = path[len(prefix) :]
@@ -476,8 +543,8 @@ def create_app(
         root["_subapp_families"][prefix] = "downloader_api"
 
     dash_app: web.Application | None = None
-    # 3. Optional /api/dashboard sibling sub-app (serve.dashboard.key).
-    if dashboard_enabled:
+    # 3. Optional /api/dashboard sibling sub-app (serve.dashboard.key; returns 404 when no key is configured).
+    if dashboard_mounted:
         dash_app = web.Application(
             middlewares=[cors_middleware, no_5xx_middleware, stats_middleware, _make_dashboard_auth(raw_serve)]
         )
@@ -492,8 +559,8 @@ def create_app(
         root["_subapp_families"][dash_prefix] = "dashboard"
 
     # 4. Optional /api/docs sibling sub-app (Swagger UI + OpenAPI spec).
-    if enable_docs:
-        docs_app = _make_docs_subapp(ROUTES, dl_middlewares, shared_dl_state)
+    if docs_enabled:
+        docs_app = _make_docs_subapp(active_dl_routes, dl_middlewares, shared_dl_state)
         docs_app["_subapp_prefix"] = "/api/docs"
         root.add_subapp("/api/docs", docs_app)
         root["_subapp_families"]["/api/docs"] = "docs"
@@ -566,6 +633,37 @@ def create_app(
             ):
                 route_families[route.resource] = "widevine_cdm"
 
+    # Check whether a candidate config changes startup-only mount topology before applying it.
+    def _check_reload_topology(candidate_config: Any | None = None) -> list[str]:
+        if explicit_serve_cfg:
+            return []
+        cfg_obj = core_config_module.config if candidate_config is None else candidate_config
+        fresh_raw = dict(cfg_obj.serve or {})
+        reasons: list[str] = []
+        if bool(fresh_raw.get("remote_only", False)) != remote_only:
+            reasons.append("serve.remote_only")
+        if _parse_refresh_interval(fresh_raw) != startup_refresh_interval:
+            reasons.append("serve.services_refresh_interval")
+        if startup_refresh_interval > 0 and "service_refresh_task" not in root:
+            from downstream.downloader.core.service_repo import is_repo_spec
+
+            raw_dirs = cfg_obj.directories.services
+            dirs_list = raw_dirs if isinstance(raw_dirs, list) else [raw_dirs]
+            if any(isinstance(entry, str) and is_repo_spec(entry) for entry in dirs_list):
+                reasons.append("directories.services (periodic git repo refresh task)")
+        if not dashboard_mounted and dashboard_key(fresh_raw):
+            reasons.append("serve.dashboard.key")
+        if not remote_only:
+            cand_wvds = _resolve_device_paths(wvd_devices, fresh_raw.get("devices"), cfg_obj.directories.wvds, "*.wvd")
+            cand_prds = _resolve_device_paths(
+                prd_devices, fresh_raw.get("playready_devices"), cfg_obj.directories.prds, "*.prd"
+            )
+            if serve_widevine is not False and cand_wvds and not widevine_enabled:
+                reasons.append("Widevine CDM endpoints (first WVD device added)")
+            if serve_playready is not False and cand_prds and not playready_enabled:
+                reasons.append("PlayReady CDM endpoints (first PRD device added)")
+        return reasons
+
     # Live in-process config reload callback (must run on the server event loop).
     def _reload_serve_config() -> None:
         fresh_raw = dict(core_config_module.config.serve or {}) if not explicit_serve_cfg else dict(raw_serve)
@@ -578,6 +676,9 @@ def create_app(
         fresh_prds = _resolve_device_paths(
             prd_devices, raw_serve.get("playready_devices"), core_config_module.config.directories.prds, "*.prd"
         )
+        _sync_serve_policy_fields(raw_serve, wvd_devices=fresh_wvds, prd_devices=fresh_prds)
+        if not explicit_serve_cfg and isinstance(core_config_module.config.serve, dict):
+            _sync_serve_policy_fields(core_config_module.config.serve, wvd_devices=fresh_wvds, prd_devices=fresh_prds)
         fresh_cfg = _build_serve_config(
             serve_cfg=raw_serve,
             wvd_devices=fresh_wvds,
@@ -588,6 +689,7 @@ def create_app(
         if isinstance(serve_runtime_cfg.get("devices"), dict):
             fresh_cfg["devices"] = {p.stem: p for p in fresh_wvds}
         serve_runtime_cfg.update(fresh_cfg)
+        root["_optional_features"]["dashboard"] = dashboard_mounted and bool(dashboard_key(raw_serve))
         if playready_app is not None:
             pr_cfg = playready_app["config"]
             pr_cfg["devices"] = (
@@ -600,9 +702,38 @@ def create_app(
                 for k, v in serve_runtime_cfg["users"].items()
             }
 
+    root["_check_reload_topology"] = _check_reload_topology
     root["_reload_serve_config"] = _reload_serve_config
 
     # 9. Shared lifecycle hooks on the unified root app.
+    async def _service_refresh_loop(interval: int) -> None:
+        from downstream.downloader.core.api.download_manager import busy_services, schedule_pending_reload
+
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                applied = await asyncio.to_thread(services_module.apply_pending, busy_services())
+                if applied:
+                    log.info("Services reloaded: %s", ", ".join(applied))
+                    publish_service_event("applied", applied)
+                repos = await asyncio.to_thread(services_module.refresh_and_reload, busy_services())
+                for repo in repos:
+                    if repo["changes"]:
+                        log.info("Services refreshed %s: %s", repo["spec"], ", ".join(repo["changes"]))
+                    if repo["deferred"]:
+                        log.info(
+                            "Services staged until their jobs and sessions finish: %s",
+                            ", ".join(repo["deferred"]),
+                        )
+                    for err in repo["load_errors"]:
+                        log.error("Service reload failed: %s", err)
+                publish_refresh_events(repos)
+                schedule_pending_reload()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Service refresh failed")
+
     async def _engine_startup(app: web.Application) -> None:
         import os
 
@@ -611,7 +742,7 @@ def create_app(
         loop = asyncio.get_running_loop()
         bind_server_loop(loop, app)
         _attach_ring_logger()
-        stats.mode = "full"
+        stats.mode = "remote_only" if remote_only else "full"
         stats.host = os.environ.get("HOST", "0.0.0.0")  # nosec B104 - telemetry display of listener address
         try:
             stats.port = int(os.environ.get("PORT", "8788"))
@@ -621,12 +752,22 @@ def create_app(
             dash_app["cdms"] = app["cdms"]
         warn_deprecated_env()
         services_module.load_all()
+        services_module.log_load_issues()
+        services_module.record_loaded_commits()
+        if startup_refresh_interval > 0 and services_module.repo_specs():
+            app["service_refresh_task"] = asyncio.create_task(_service_refresh_loop(startup_refresh_interval))
+            log.info("Service repos refresh every %ss", startup_refresh_interval)
         await get_session_store().start_cleanup_loop()
         await get_download_manager().start_workers()
 
     async def _engine_shutdown(app: web.Application) -> None:
         from downstream.downloader.core.tunnel import keep_tunnels_readable
 
+        task = app.pop("service_refresh_task", None)
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         with keep_tunnels_readable():
             await get_session_store().close()
         await close_tunnels(app)

@@ -467,6 +467,13 @@ async def _dispatch_in_process(
 ) -> dict[str, Any]:
     from downstream.downloader.core.api.errors import APIError, build_error_response, handle_api_exception
 
+    from downstream.downloader.core import config as core_config_module
+
+    if core_config_module.config_load_error and not path.startswith("/api/dashboard/drain"):
+        err = DownloaderError(core_config_module.config_load_error)
+        err.status = 503
+        raise err
+
     upper = method.upper()
     clean_path, _, query_str = path.partition("?")
     merged_params: dict[str, Any] = dict(params or {})
@@ -614,7 +621,15 @@ class Downloader:
                 down[path] = (time.monotonic(), e)
             raise
 
+    def _reject_remote_backend(self) -> None:
+        if self.name or self.mode == "remote":
+            raise DownloaderError(
+                "Remote downloader backends are not supported in single-process DownStream: "
+                "use the embedded engine or configure a remote_services relay in downstream.yaml"
+            )
+
     def call(self, method: str, path: str, secret: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        self._reject_remote_backend()
         if path in (
             "/api/search",
             "/api/list-titles",
@@ -642,6 +657,7 @@ class Downloader:
 
     async def acall(self, method: str, path: str, secret: str | None = None, **kwargs: Any) -> dict[str, Any]:
         """Async entry point for aiohttp handlers already running on the unified server event loop."""
+        self._reject_remote_backend()
         if path in (
             "/api/search",
             "/api/list-titles",
@@ -734,7 +750,7 @@ class Downloader:
         from downstream.downloader.core.api.session_store import get_session_store
         from downstream.downloader.core.proxies.proxy import CATALOGUES
 
-        if self.mode == "remote":
+        if self.name or self.mode == "remote":
             raise DownloaderError("A remote downloader serve is restarted where it runs")
 
         drain_via_api = False
@@ -766,6 +782,8 @@ class Downloader:
             if active_jobs or active_sessions:
                 raise DownloaderError("Downloader is still downloading: restart it once it is done")
 
+            from downstream.downloader.core import services as services_module
+
             cfg_path = core_config_module.get_config_path()
             reloaded = None
             if cfg_path and cfg_path.is_file():
@@ -775,10 +793,21 @@ class Downloader:
                     raise DownloaderError(f"Could not reload downstream.yaml: {no_credentials(exc)}") from None
 
             async def _apply_on_loop() -> None:
-                if reloaded is not None:
-                    core_config_module.config.__dict__.update(reloaded.__dict__)
-                CATALOGUES.clear()
                 app_state = _get_app_state()
+                if reloaded is not None:
+                    check_topology = app_state.get("_check_reload_topology")
+                    if callable(check_topology):
+                        reasons = check_topology(reloaded)
+                        if reasons:
+                            raise DownloaderError(
+                                "Restart the DownStream server process to apply changes to: " + ", ".join(reasons)
+                            )
+                    core_config_module.config.__dict__.update(reloaded.__dict__)
+                    core_config_module.config_path = cfg_path
+                    core_config_module.config_load_error = None
+                elif cfg_path is None:
+                    core_config_module.config_load_error = None
+                CATALOGUES.clear()
                 reload_serve = app_state.get("_reload_serve_config")
                 if callable(reload_serve):
                     reload_serve()
@@ -786,6 +815,19 @@ class Downloader:
                     reset_remote_pool()
 
             run_on_server_loop(_apply_on_loop(), timeout=10.0)
+            # Re-discover and reload changed services off the event loop (still drained) so git/import I/O never blocks aiohttp.
+            with services_module.RELOAD_LOCK:
+                old_paths = {p.parent.stem: p for p in services_module.SERVICES}
+                old_tags = set(old_paths) | set(services_module.MODULES)
+                new_paths_list, new_shadowed = services_module.discover_services()
+                new_paths = {p.parent.stem: p for p in new_paths_list}
+                changed_tags = (old_tags ^ set(new_paths)) | {
+                    t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]
+                }
+                services_module.SERVICES[:] = new_paths_list
+                services_module.SHADOWED[:] = new_shadowed
+                if changed_tags:
+                    services_module.reload_services(changed_tags)
             self.started = datetime.now(timezone.utc)
             self.configure(self.settings)
         finally:

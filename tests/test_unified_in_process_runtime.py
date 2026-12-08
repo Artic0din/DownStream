@@ -20,6 +20,7 @@ import asyncio
 import importlib
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -67,7 +68,7 @@ async def test_single_process_zero_serve_subprocesses_and_zero_self_http_loopbac
 ):
     """Unified server runs in-process with zero serve daemon subprocesses and zero loopback self-HTTP."""
     web_mod = _reload_web(tmp_path, monkeypatch)
-    password = "single-proc-password-1"
+    password = secrets.token_hex(12)
     web_mod.write_config(
         {
             **web_mod.read_config(),
@@ -437,58 +438,232 @@ async def test_in_process_clone_heartbeat_and_restart_keeps_remote_relay_open(
     cfg_file.write_text("serve:\n  api_secret: secret-before-reload\n", encoding="utf-8")
     monkeypatch.setenv("DOWNSTREAM_CONFIG_DIR", str(cfg_dir))
     reloaded_initial = core_config_mod.Config.from_yaml(cfg_file)
-    monkeypatch.setattr(core_config_mod, "config", reloaded_initial)
-
-    app = create_app(
-        ui_routes=web_mod.UI_ROUTES,
-        v1_routes=web_mod.V1_ROUTES,
-        ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
-        v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
-        ui_security_headers=web_mod.security_headers,
-    )
-
-    async with TestClient(TestServer(app)) as client:
-        # 1. Verify _InternalRequest.clone() works on POST /api/search & POST /api/session/create (both pass max_size).
-        with pytest.raises(web_mod.DownloaderError) as search_err:
-            await asyncio.to_thread(web_mod.DOWNLOADER.call, "POST", "/api/search", json={"query": "test"})
-        assert "has no attribute 'clone'" not in str(search_err.value)
-        assert search_err.value.status == 400  # Missing required parameter: service (NOT clone AttributeError)
-
-        with pytest.raises(web_mod.DownloaderError) as sess_err:
-            await asyncio.to_thread(web_mod.DOWNLOADER.call, "POST", "/api/session/create", json={})
-        assert "has no attribute 'clone'" not in str(sess_err.value)
-        assert sess_err.value.status == 400
-
-        # 2. Verify @heartbeat bypasses StreamResponse for internal calls even when slower than HEARTBEAT_INTERVAL.
-        monkeypatch.setattr(api_routes, "HEARTBEAT_INTERVAL", 0.01)
-
-        @api_routes.heartbeat
-        async def slow_handler(_request: Any) -> Any:
-            from aiohttp import web as aio_web
-
-            await asyncio.sleep(0.05)
-            return aio_web.json_response({"ok": True, "slow": True})
-
-        from downstream.web.backend import _InternalRequest, internal_policy
-
-        req = _InternalRequest(
-            "POST",
-            "/api/list-titles",
-            "/api/list-titles",
-            {},
-            body_json={"service": "NF"},
-            app_state=app,
-            internal_policy=internal_policy(),
+    orig_cfg_dict = dict(core_config_mod.config.__dict__)
+    core_config_mod.config.__dict__.update(reloaded_initial.__dict__)
+    monkeypatch.setattr(core_config_mod, "config_load_error", None)
+    try:
+        app = create_app(
+            ui_routes=web_mod.UI_ROUTES,
+            v1_routes=web_mod.V1_ROUTES,
+            ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            ui_security_headers=web_mod.security_headers,
         )
-        resp = await slow_handler(req)
-        assert resp.status == 200
-        assert json.loads(resp.body.decode("utf-8")) == {"ok": True, "slow": True}
 
-        # 3. Verify Downloader.restart() reloads serve.api_secret live AND keeps relay_stop.started == False.
-        assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-before-reload"})).status == 200
-        cfg_file.write_text("serve:\n  api_secret: secret-after-reload\n", encoding="utf-8")
-        await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+        async with TestClient(TestServer(app)) as client:
+            # 1. Verify _InternalRequest.clone() works on POST /api/search & POST /api/session/create (both pass max_size).
+            with pytest.raises(web_mod.DownloaderError) as search_err:
+                await asyncio.to_thread(web_mod.DOWNLOADER.call, "POST", "/api/search", json={"query": "test"})
+            assert "has no attribute 'clone'" not in str(search_err.value)
+            assert search_err.value.status == 400  # Missing required parameter: service (NOT clone AttributeError)
 
-        assert app["relay_stop"].started is False, "Downloader.restart() wedged relay_stop!"
-        assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-before-reload"})).status == 401
-        assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-after-reload"})).status == 200
+            with pytest.raises(web_mod.DownloaderError) as sess_err:
+                await asyncio.to_thread(web_mod.DOWNLOADER.call, "POST", "/api/session/create", json={})
+            assert "has no attribute 'clone'" not in str(sess_err.value)
+            assert sess_err.value.status == 400
+
+            # 2. Verify @heartbeat bypasses StreamResponse for internal calls even when slower than HEARTBEAT_INTERVAL.
+            monkeypatch.setattr(api_routes, "HEARTBEAT_INTERVAL", 0.01)
+
+            @api_routes.heartbeat
+            async def slow_handler(_request: Any) -> Any:
+                from aiohttp import web as aio_web
+
+                await asyncio.sleep(0.05)
+                return aio_web.json_response({"ok": True, "slow": True})
+
+            from downstream.web.backend import _InternalRequest, internal_policy
+
+            req = _InternalRequest(
+                "POST",
+                "/api/list-titles",
+                "/api/list-titles",
+                {},
+                body_json={"service": "NF"},
+                app_state=app,
+                internal_policy=internal_policy(),
+            )
+            resp = await slow_handler(req)
+            assert resp.status == 200
+            assert json.loads(resp.body.decode("utf-8")) == {"ok": True, "slow": True}
+
+            # 3. Verify Downloader.restart() reloads serve.api_secret live AND keeps relay_stop.started == False.
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-before-reload"})).status == 200
+            cfg_file.write_text("serve:\n  api_secret: secret-after-reload\n", encoding="utf-8")
+            await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+
+            assert app["relay_stop"].started is False, "Downloader.restart() wedged relay_stop!"
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-before-reload"})).status == 401
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-after-reload"})).status == 200
+
+            # 4. Restarting with a startup-only mount topology change (remote_only) must report restart required.
+            cfg_file.write_text("serve:\n  api_secret: secret-after-reload\n  remote_only: true\n", encoding="utf-8")
+            with pytest.raises(web_mod.DownloaderError, match="Restart the DownStream server process"):
+                await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+
+            # 5. Malformed config_load_error fails closed on engine API (503 -> 422 via no_5xx, generic body) and in-process calls.
+            monkeypatch.setattr(core_config_mod, "config_load_error", "downstream.yaml could not be parsed at line 3")
+            r_broken = await client.get("/api/health", headers={"X-Secret-Key": "secret-after-reload"})
+            assert r_broken.status == 422
+            broken_body = await r_broken.text()
+            assert "Server configuration could not be loaded" in broken_body
+            assert "line 3" not in broken_body
+            with pytest.raises(web_mod.DownloaderError, match="could not be parsed"):
+                await asyncio.to_thread(web_mod.DOWNLOADER.call, "GET", "/api/health")
+            cfg_file.write_text("serve:\n  api_secret: secret-recovered\n", encoding="utf-8")
+            await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+            assert core_config_mod.config_load_error is None
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-recovered"})).status == 200
+
+            # 6. Restarting after adding a new directories.services path discovers the newly configured service.
+            extra_svc_root = tmp_path / "extra_services"
+            new_svc_dir = extra_svc_root / "DYNTEST"
+            new_svc_dir.mkdir(parents=True)
+            (new_svc_dir / "__init__.py").write_text(
+                "from downstream.downloader.core.service import Service\n"
+                "class DYNTEST(Service):\n"
+                "    ALIASES = ('dyntest',)\n",
+                encoding="utf-8",
+            )
+            from downstream.downloader.core import services as services_mod
+
+            orig_services = list(services_mod.SERVICES)
+            orig_modules = dict(services_mod.MODULES)
+            orig_aliases = dict(services_mod.ALIASES)
+            try:
+                cfg_file.write_text(
+                    f"serve:\n  api_secret: secret-recovered\ndirectories:\n  services:\n    - {extra_svc_root}\n",
+                    encoding="utf-8",
+                )
+                await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+                assert "DYNTEST" in services_mod.Services.get_tags()
+            finally:
+                services_mod.SERVICES[:] = orig_services
+                services_mod.MODULES.clear()
+                services_mod.MODULES.update(orig_modules)
+                services_mod.ALIASES.clear()
+                services_mod.ALIASES.update(orig_aliases)
+    finally:
+        core_config_mod.config.__dict__.clear()
+        core_config_mod.config.__dict__.update(orig_cfg_dict)
+
+
+async def test_remote_backend_rejected_legacy_non_destructive_and_separate_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify remote backends reject explicitly, legacy files stay untouched on edit, and separate config/data dirs align."""
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.web.backend import Downloader, DownloaderError
+
+    # 1. Explicit remote backend or named backend must NOT silently run locally.
+    remote_dl = Downloader(tmp_path)
+    remote_dl.configure({"downloader_mode": "remote", "downloader_url": "http://nas.invalid:8788"})
+    with pytest.raises(DownloaderError, match="Remote downloader backends are not supported"):
+        remote_dl.call("GET", "/api/services")
+    named_dl = Downloader(tmp_path)
+    named_dl.name = "nas"
+    with pytest.raises(DownloaderError, match="Remote downloader backends are not supported"):
+        named_dl.call("GET", "/api/services")
+
+    # 2. Legacy web config is read by BOTH sync.read_file() and web.read_config(); writes go to canonical only.
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    legacy_web = tmp_path / "legacy_web_config.yaml"
+    legacy_web.write_text(
+        "auth:\n  password: hashed-legacy\nsettings:\n  sonarr_url: http://legacy.lan:8989\nseries: {}\n",
+        encoding="utf-8",
+    )
+    from downstream.migration import LEGACY_ENGINE_CONFIG_FILENAME, LEGACY_ENV_ALIASES
+
+    monkeypatch.delenv("DOWNSTREAM_DATA", raising=False)
+    monkeypatch.delenv("DOWNSTREAM_DATA_DIR", raising=False)
+    for alias in LEGACY_ENV_ALIASES["DOWNSTREAM_DATA"]:
+        monkeypatch.delenv(alias, raising=False)
+    monkeypatch.setattr(web_mod.sonarr_sync, "legacy_web_config_path", lambda: legacy_web)
+    web_mod.config_read = ((), {})
+    web_mod.sonarr_sync._READ.update(stamp=None, config={})
+    assert web_mod.sonarr_sync.read_file()["auth"]["password"] == "hashed-legacy"
+    assert web_mod.read_config()["auth"]["password"] == "hashed-legacy"
+    web_mod.write_config({**web_mod.read_config(), "series": {1: {"service": "NF"}}})
+    assert "series: {}" in legacy_web.read_text(encoding="utf-8")
+    assert 1 in web_mod.read_config()["series"]
+
+    # 3. Non-destructive engine YAML edit: saving when only legacy engine config exists writes downstream.yaml only.
+    cfg_dir = tmp_path / "engine_cfg"
+    data_dir = tmp_path / "engine_data"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    legacy_engine = cfg_dir / LEGACY_ENGINE_CONFIG_FILENAME
+    legacy_body = "serve:\n  api_secret: legacy-secret\n"
+    legacy_engine.write_text(legacy_body, encoding="utf-8")
+    monkeypatch.setenv("DOWNSTREAM_CONFIG_DIR", str(legacy_engine))
+    assert core_config_mod.get_config_path() == legacy_engine
+    assert core_config_mod.get_writable_config_path() == cfg_dir / "downstream.yaml"
+    web_mod.save_downloader_yaml(legacy_engine, legacy_body, "serve:\n  api_secret: canonical-secret\n")
+    assert legacy_engine.read_text(encoding="utf-8") == legacy_body
+    assert (cfg_dir / "downstream.yaml").read_text(encoding="utf-8") == "serve:\n  api_secret: canonical-secret\n"
+    # Subsequent reads prefer the newly seeded canonical sibling even when env points at the legacy file.
+    assert core_config_mod.get_config_path() == cfg_dir / "downstream.yaml"
+    assert web_mod._configured_downloader_yaml(str(legacy_engine)) == cfg_dir / "downstream.yaml"
+
+    # 4. Separate config_dir & data_dir: cookies_folder() and cdm_paths() follow live engine paths, not config_dir/Cookies.
+    live_cfg = core_config_mod.Config()
+    live_cfg.directories.cookies = data_dir / "cookies"
+    live_cfg.directories.wvds = data_dir / "WVDs"
+    live_cfg.directories.prds = data_dir / "PRDs"
+    monkeypatch.setattr(core_config_mod, "config", live_cfg)
+    monkeypatch.setitem(web_mod.sonarr_sync.SETTINGS, "cookies_dir", "")
+    monkeypatch.setitem(web_mod.sonarr_sync.SETTINGS, "downloader_config_dir", str(cfg_dir / "downstream.yaml"))
+    assert web_mod.cookies_folder() == data_dir / "cookies"
+    conf, wvds, prds = web_mod.cdm_paths()
+    assert conf == cfg_dir / "downstream.yaml"
+    assert wvds == data_dir / "WVDs"
+    assert prds == data_dir / "PRDs"
+
+
+def test_migration_resolve_env_precedence_and_strip_legacy_web_keys(monkeypatch: pytest.MonkeyPatch):
+    """Verify canonical-over-alias precedence in resolve_env() and legacy key removal in strip_legacy_web_keys()."""
+    from downstream.migration import LEGACY_ENV_ALIASES, resolve_env, strip_legacy_web_keys
+
+    # 1. DOWNSTREAM_CONFIG_DIR alias chain: alias works alone, canonical wins when both are set.
+    cfg_aliases = LEGACY_ENV_ALIASES["DOWNSTREAM_CONFIG_DIR"]
+    monkeypatch.delenv("DOWNSTREAM_CONFIG_DIR", raising=False)
+    for alias in cfg_aliases:
+        monkeypatch.delenv(alias, raising=False)
+    monkeypatch.setenv(cfg_aliases[0], "/legacy/config")
+    assert resolve_env("DOWNSTREAM_CONFIG_DIR") == "/legacy/config"
+    monkeypatch.setenv("DOWNSTREAM_CONFIG_DIR", "/canonical/config")
+    assert resolve_env("DOWNSTREAM_CONFIG_DIR") == "/canonical/config"
+
+    # 2. DOWNSTREAM_DATA alias chain: earlier alias wins over later alias, canonical beats all.
+    data_aliases = LEGACY_ENV_ALIASES["DOWNSTREAM_DATA"]
+    monkeypatch.delenv("DOWNSTREAM_DATA", raising=False)
+    for alias in data_aliases:
+        monkeypatch.delenv(alias, raising=False)
+    monkeypatch.setenv(data_aliases[-1], "/legacy/data-last")
+    assert resolve_env("DOWNSTREAM_DATA") == "/legacy/data-last"
+    monkeypatch.setenv(data_aliases[0], "/canonical/data-dir")
+    assert resolve_env("DOWNSTREAM_DATA") == "/canonical/data-dir"
+    monkeypatch.setenv("DOWNSTREAM_DATA", "/canonical/data")
+    assert resolve_env("DOWNSTREAM_DATA") == "/canonical/data"
+
+    # 3. strip_legacy_web_keys removes obsolete transport/backend settings and per-service backend entries.
+    raw = {
+        "settings": {
+            "downloader_mode": "remote",
+            "downloader_url": "http://legacy.invalid:8786",
+            "downloader_api_key": secrets.token_hex(8),
+            "downloader_command": "/usr/bin/legacy",
+            "backends": [{"name": "nas", "url": "http://nas.invalid:8786"}],
+            "country": "AU",
+        },
+        "service_defaults": {
+            "NF": {"backend": "nas", "options": {"--quality": "1080"}},
+            "STAN": {"options": {}},
+        },
+    }
+    cleaned = strip_legacy_web_keys(raw)
+    assert cleaned["settings"] == {"country": "AU"}
+    assert cleaned["service_defaults"] == {"NF": {"options": {"--quality": "1080"}}, "STAN": {"options": {}}}
+    # Original input dict is not mutated.
+    assert "downloader_mode" in raw["settings"]
+    assert "backend" in raw["service_defaults"]["NF"]

@@ -19,6 +19,13 @@ log = logging.getLogger("downstream.migration")
 
 # mediaexport.from_unshackle_v2() stores legacy v2 extension metadata under this key.
 LEGACY_EXPORT_EXTENSION_KEY = "x-unshackle"
+LEGACY_ENGINE_CONFIG_FILENAME = "unshackle.yaml"
+
+
+def is_legacy_engine_config(path: Path) -> bool:
+    """Return True when ``path`` refers to the legacy engine YAML filename."""
+    return path.name == LEGACY_ENGINE_CONFIG_FILENAME
+
 
 LEGACY_ENV_ALIASES: dict[str, tuple[str, ...]] = {
     "DOWNSTREAM_CONFIG_DIR": ("UNSHACKLE_CONFIG_DIR", "UNSHACKLE_CONFIG"),

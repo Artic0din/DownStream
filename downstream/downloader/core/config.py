@@ -20,7 +20,7 @@ from downstream.downloader.core.utils.user_paths import (
     get_user_config_dir,
     get_user_data_dir,
 )
-from downstream.migration import legacy_engine_config_path, resolve_env
+from downstream.migration import is_legacy_engine_config, legacy_engine_config_path, resolve_env
 
 # YAML reads a bare `no` (Norwegian) or `yes` (Nyankpa) as a boolean, so `lang: no` would
 # silently drop the language. These two are the only valid language tags that YAML coerces,
@@ -648,8 +648,12 @@ def get_config_path() -> Path | None:
         return Path(worker_config)
     if explicit_dir := resolve_env("DOWNSTREAM_CONFIG_DIR"):
         explicit_root = Path(explicit_dir).expanduser()
-        if explicit_root.is_file():
-            return explicit_root
+        if explicit_root.is_file() or explicit_root.suffix.lower() in (".yaml", ".yml"):
+            if is_legacy_engine_config(explicit_root):
+                canonical_sibling = explicit_root.parent / Config._Filenames.root_config
+                if canonical_sibling.is_file():
+                    return canonical_sibling
+            return explicit_root if explicit_root.is_file() else None
         explicit_path = explicit_root / Config._Filenames.root_config
         if explicit_path.exists():
             return explicit_path
@@ -660,10 +664,42 @@ def get_config_path() -> Path | None:
     return legacy_engine_config_path()
 
 
+def get_writable_config_path() -> Path:
+    """Return the canonical writable path for downstream.yaml, never overwriting a legacy engine config."""
+    if worker_config := os.environ.get(WORKER_CONFIG_ENV):
+        return Path(worker_config)
+    if explicit_dir := resolve_env("DOWNSTREAM_CONFIG_DIR"):
+        explicit_root = Path(explicit_dir).expanduser()
+        if explicit_root.is_file() or explicit_root.suffix.lower() in (".yaml", ".yml"):
+            if is_legacy_engine_config(explicit_root):
+                return explicit_root.parent / Config._Filenames.root_config
+            return explicit_root
+        return explicit_root / Config._Filenames.root_config
+    for path in POSSIBLE_CONFIG_PATHS:
+        if path.exists():
+            return path
+    return USER_CONFIG_PATH
+
+
+def _format_config_load_error(path: Path, exc: BaseException) -> str:
+    """Return a secret-safe summary of a startup config load error (never echoing raw YAML lines)."""
+    if isinstance(exc, yaml.YAMLError):
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}" if mark is not None else ""
+        return f"{path.name} could not be parsed{where}: fix syntax and restart"
+    return f"{path.name} could not be loaded ({type(exc).__name__}): fix config and restart"
+
+
+config_load_error: str | None = None
 config_path = get_config_path()
 if config_path:
-    config = Config.from_yaml(config_path)
+    try:
+        config = Config.from_yaml(config_path)
+    except (Exception, SystemExit) as exc:
+        config_load_error = _format_config_load_error(config_path, exc)
+        logging.getLogger("config").error(config_load_error)
+        config = Config()
 else:
     config = Config()
 
-__all__ = ("config",)
+__all__ = ("config", "config_load_error", "get_config_path", "get_writable_config_path")
