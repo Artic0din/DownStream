@@ -75,7 +75,8 @@ class EmbeddedEngine:
         from downstream.downloader.core.proxies.proxy import CATALOGUES
 
         with self._reload_lock:
-            active_path = core_config_module.config_path or core_config_module.get_config_path()
+            canonical_path = core_config_module.get_config_path()
+            active_path = core_config_module.config_path or canonical_path
             cfg_path = Path(config_path) if config_path else active_path
             if (
                 config_path is not None
@@ -83,6 +84,7 @@ class EmbeddedEngine:
                 and active_path.is_file()
                 and cfg_path is not None
                 and cfg_path.parent.resolve() != active_path.parent.resolve()
+                and (canonical_path is None or cfg_path.resolve() != canonical_path.resolve())
             ):
                 self._runtime.invalidate_relay_cache()
                 return False
@@ -95,11 +97,37 @@ class EmbeddedEngine:
                     self._runtime.invalidate_relay_cache()
                     return False
             if reloaded is not None:
-                # Preserve live serve/directory topology during hot reload; serve: changes signal restart=True.
+                # Topology changes (serve / directories) need a restart so parent and worker yaml_text never diverge.
+                import yaml
+
+                old_raw = (
+                    yaml.safe_load(old_txt)
+                    if isinstance(old_txt := getattr(core_config_module.config, "yaml_text", None), str) and old_txt
+                    else None
+                )
+                new_raw = (
+                    yaml.safe_load(new_txt)
+                    if isinstance(new_txt := getattr(reloaded, "yaml_text", None), str) and new_txt
+                    else None
+                )
+                if isinstance(old_raw, dict) and isinstance(new_raw, dict):
+                    serve_changed = old_raw.get("serve") != new_raw.get("serve")
+                    dirs_changed = old_raw.get("directories") != new_raw.get("directories")
+                else:
+                    old_dirs = getattr(core_config_module.config, "directories", None)
+                    new_dirs = getattr(reloaded, "directories", None)
+                    dirs_changed = (vars(old_dirs) if hasattr(old_dirs, "__dict__") else old_dirs) != (
+                        vars(new_dirs) if hasattr(new_dirs, "__dict__") else new_dirs
+                    )
+                    serve_changed = getattr(reloaded, "serve", None) != getattr(
+                        core_config_module.config, "serve", None
+                    )
+                if serve_changed or dirs_changed:
+                    self._runtime.invalidate_relay_cache()
+                    return False
+                # Keep runtime-populated serve fields (e.g. devices / playready_devices) intact across hot reloads.
                 if hasattr(core_config_module.config, "serve"):
                     reloaded.serve = core_config_module.config.serve
-                if hasattr(core_config_module.config, "directories"):
-                    reloaded.directories = core_config_module.config.directories
                 core_config_module.config.__dict__.update(reloaded.__dict__)
                 core_config_module.config_path = cfg_path
                 core_config_module.config_load_error = None

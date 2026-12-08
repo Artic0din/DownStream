@@ -7,26 +7,25 @@ const head = (dirty = false) => `${back}<div class="titlebar pg"><h1 class="larg
 const fmtOpts = obj => Object.entries(obj || {}).map(([k, v]) => v === true ? k : `${k} ${v}`).join('\n');
 const parseOpts = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean).map(l => {
   const [k, ...rest] = l.split(/\s+/), v = rest.join(' ').trim();
-  return k.startsWith('-') ? [k, v === 'false' ? false : v === '' || v === 'true' ? true : v] : null;
+  return k.startsWith('-') ? [k, v === '' ? true : v] : null;
 }).filter(Boolean));
 
 export function render(root) {
   let config = null, tag = '', specs = [], profiles = [], alive = true, dirty = false;
-  let draftDef = null, draftSvcOpt = null, draftSvcOwn = null;
+  let draftDef = null, draftSvc = {};
   root.innerHTML = `${head()}${skeleton(3)}<span class="sr" role="status">Loading download options</span>`;
 
   function snap() {
     const f = root.querySelector('#f-opts');
     if (!f) return;
     if (f.defaults) draftDef = f.defaults.value;
-    if (f.svc_options) draftSvcOpt = f.svc_options.value;
-    if (f.svc_own) draftSvcOwn = f.svc_own.value;
+    if (tag && f.svc_options && f.svc_own) draftSvc[tag] = { opt: f.svc_options.value, own: f.svc_own.value };
   }
 
   async function loadSvc(next) {
     snap();
     tag = next;
-    specs = [], profiles = [], draftSvcOpt = null, draftSvcOwn = null;
+    specs = [], profiles = [];
     draw();
     if (!tag) return;
     const [sp, pr] = await Promise.all([
@@ -48,8 +47,8 @@ export function render(root) {
       profiles.length && `Profiles: ${profiles.map(p => `<code>${esc(p)}</code>`).join(', ')}`,
     ].filter(Boolean).join('<br>');
     const defVal = draftDef ?? fmtOpts(config.defaults);
-    const sOptVal = draftSvcOpt ?? fmtOpts(cur.options);
-    const sOwnVal = draftSvcOwn ?? fmtOpts(cur.service_options);
+    const sOptVal = draftSvc[tag]?.opt ?? fmtOpts(cur.options);
+    const sOwnVal = draftSvc[tag]?.own ?? fmtOpts(cur.service_options);
     paint(root, `${head(dirty)}${err ? `<div class="group callout" role="alert"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Saved</div>
       <div class="s">${esc(err)}</div></div><span></span></div></div>` : ''}<form id="f-opts" class="two" novalidate><div>
       <section aria-labelledby="opt-g"><div class="sec"><h2 id="opt-g">Global Defaults</h2></div><div class="group">
@@ -78,11 +77,14 @@ export function render(root) {
     e.preventDefault();
     const form = e.target, btn = root.querySelector('[form="f-opts"]');
     busy(btn, 'Saving', async () => {
+      snap();
       const units = { defaults: parseOpts(form.defaults.value) };
-      if (tag) {
-        const nextMap = { ...(config.service_defaults || {}) };
-        const prev = nextMap[tag] || {};
-        nextMap[tag] = { ...prev, options: parseOpts(form.svc_options.value), service_options: parseOpts(form.svc_own.value) };
+      if (Object.keys(draftSvc).length) {
+        const nextMap = {};
+        for (const [t, d] of Object.entries(draftSvc)) {
+          const prev = config.service_defaults?.[t] || {};
+          nextMap[t] = { ...prev, options: parseOpts(d.opt), service_options: parseOpts(d.own) };
+        }
         units.service_defaults = nextMap;
       }
       const saved = await save(config, units).catch(err => err);
@@ -94,7 +96,7 @@ export function render(root) {
       }
       config = saved;
       if (S) S.config = saved;
-      dirty = false, draftDef = draftSvcOpt = draftSvcOwn = null;
+      dirty = false, draftDef = null, draftSvc = {};
       draw();
       say('Saved');
       return LATE;

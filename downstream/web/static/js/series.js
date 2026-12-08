@@ -201,8 +201,9 @@ export function render(root) {
       if (!s) return;
       t.setAttribute('aria-disabled', 'true');
       episodesOf(s).then(eps => {
-        const ids = eps.filter(x => x.seasonNumber > 0 && x.monitored && !x.hasFile && aired(x)).map(x => x.id);
-        return ids.length ? ask(ids, { sonarr: home(s).sonarr }).then(a => say(a.words)) : say('Nothing missing');
+        const sn = home(s).sonarr, active = new Set(cards.filter(c => (c.instance || '') === sn).map(c => c.episodeId));
+        const ids = eps.filter(x => x.seasonNumber > 0 && x.monitored && !x.hasFile && aired(x) && !active.has(x.id)).map(x => x.id);
+        return ids.length ? ask(ids, { sonarr: sn }).then(a => say(a.words)) : say('Nothing missing');
       }, err => say(err.message)).finally(() => t.isConnected && t.removeAttribute('aria-disabled'));
       return;
     }

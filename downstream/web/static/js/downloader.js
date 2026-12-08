@@ -152,7 +152,7 @@ function tools(root) {
           if (v !== prevS[el.name]) settings[el.name] = v;
         }
       }
-      const res = await api('/api/downloader/settings', { settings, serve }, 'PUT').catch(err => err);
+      const res = await api('/api/downloader/settings', { settings, serve, ...(DS?.base ? { base: DS.base } : {}) }, 'PUT').catch(err => err);
       if (!alive) return LATE;
       if (res instanceof Error) dsNote = { bad: true, text: res.message }, say(res.message);
       else DS = res, dsNote = { bad: false, text: res.restart ? 'Saved. Restart Downloader to apply serve changes.' : 'Saved and applied.' }, say('Downloader settings saved');

@@ -999,8 +999,9 @@ def get_download_manager() -> DownloadQueueManager:
     if download_manager is None:
         from downstream.downloader.core.config import config
 
-        max_concurrent = getattr(config, "max_concurrent_downloads", 2)
-        retention_hours = getattr(config, "download_job_retention_hours", 24)
+        serve_cfg = config.serve if isinstance(getattr(config, "serve", None), dict) else {}
+        max_concurrent = int(serve_cfg.get("max_concurrent_downloads", getattr(config, "max_concurrent_downloads", 2)))
+        retention_hours = int(serve_cfg.get("job_retention_hours", getattr(config, "download_job_retention_hours", 24)))
 
         download_manager = DownloadQueueManager(max_concurrent, retention_hours)
 

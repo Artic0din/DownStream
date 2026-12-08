@@ -212,7 +212,7 @@ const parseKV = text => Object.fromEntries(String(text || '').split(/\n/).map(l 
 const fmtKV = obj => Object.entries(obj || {}).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n');
 const parseOpts = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean).map(l => {
   const [k, ...rest] = l.split(/\s+/), v = rest.join(' ').trim();
-  return k.startsWith('-') ? [k, v === 'false' ? false : v === '' || v === 'true' ? true : v] : null;
+  return k.startsWith('-') ? [k, v === '' ? true : v] : null;
 }).filter(Boolean));
 const fmtOpts = obj => Object.entries(obj || {}).map(([k, v]) => v === true ? k : `${k} ${v}`).join('\n');
 
@@ -337,10 +337,12 @@ async function seriesSettingsSheet(s, u, onSaved) {
         main_off: form.elements.main_off.checked,
         ...(sonarrs ? { sonarrs } : { sonarrs: null }),
       };
-      S.config = await save(S.config, `series:${s.tvdbId}`, edits);
+      const units = { [`series:${s.tvdbId}`]: edits };
       if (hideNow !== (S.config.hidden_series || []).includes(s.tvdbId)) {
-        S.config.hidden_series = await api('/api/hidden', { tvdbId: s.tvdbId, hidden: hideNow });
+        const cur = S.config.hidden_series || [];
+        units.hidden_series = hideNow ? [...new Set([...cur, s.tvdbId])] : cur.filter(id => id !== s.tvdbId);
       }
+      S.config = await save(S.config, units);
       say('Saved');
       onSaved();
     },
@@ -489,7 +491,10 @@ function detail(root, s, u, watch) {
     const t = e.target.closest('button');
     if (t?.matches('[data-again]')) eps = null, load();
     if (t?.matches('[data-dl]')) download([[[+t.dataset.dl], retry()]], t, sent, refresh);
-    if (t?.matches('[data-redl]')) download([[[+t.dataset.redl], { sonarr: where.sonarr, replace: true }]], t, sent, refresh);
+    if (t?.matches('[data-redl]')) {
+      const id = +t.dataset.redl, fid = (eps || []).find(x => x.id === id)?.episodeFileId;
+      download([[[id], { sonarr: where.sonarr, replace: true, ...(fid ? { files: () => ({ [id]: fid }) } : {}) }]], t, sent, refresh);
+    }
     if (t?.dataset.dlSeason != null) {
       const n = +t.dataset.dlSeason;
       const ids = (eps || []).filter(x => x.seasonNumber === n && x.monitored && !x.hasFile && aired(x) && !trail(x, cards, sent)).map(x => x.id);
@@ -772,7 +777,8 @@ function episodes(root, s, u, watch) {
     if (t?.matches('[data-get]')) {
       const of = k => [...root.querySelectorAll(`.tick[data-kind="${k}"]:checked`)].map(x => +x.value);
       const files = ids => Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
-      download([[of('miss'), { sonarr: where.sonarr }], [of('disk'), { sonarr: where.sonarr, replace: true }],
+      const diskFiles = ids => Object.fromEntries((eps || []).filter(e => e.episodeFileId && ids.includes(e.id)).map(e => [e.id, e.episodeFileId]));
+      download([[of('miss'), { sonarr: where.sonarr }], [of('disk'), { sonarr: where.sonarr, replace: true, files: diskFiles }],
         [of('up'), { sonarr: where.sonarr, replace: true, files }]], t, sent, refresh);
     }
   });

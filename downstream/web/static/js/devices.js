@@ -71,7 +71,7 @@ export function render(root) {
         if (cur && !list.some(([v]) => v === cur)) list.push([cur, cur]);
         return list.map(([v, l]) => option(v, l, cur)).join('');
       };
-      const id = esc(tag.toLowerCase()), nm = esc(named(tag));
+      const id = esc(tag.toLowerCase().replace(/[^a-z0-9_-]/g, '_')), nm = esc(named(tag));
       return `<div class="rrow" data-rrow="${esc(tag)}"><div class="rrow-h"><span class="t">${nm}</span>
         ${tag === 'default' ? '' : `<label class="rrow-nocdm"><input class="tick" type="checkbox" data-r-nocdm="${esc(tag)}" aria-label="No CDM for ${nm}" ${
           noCdm ? 'checked' : ''} ${ro ? 'disabled' : ''}><span>No CDM</span></label>`}</div>
@@ -137,14 +137,14 @@ export function render(root) {
     if (!alive) return;
     if (answer instanceof Error) return bad(answer.message), say(answer.message), redraw(at);
     if (path === '/api/cdm/route') {
-      R = answer;
+      if (mine > took) R = answer;
       const fresh = await api('/api/cdm').catch(() => null);
       if (!alive) return;
       if (fresh) take(fresh, mine);
-      else if (answer.routes) D = { ...D, routes: answer.routes, map: answer.map ?? D.map };
+      else if (mine > took && answer.routes) [D, took] = [{ ...D, routes: answer.routes, map: answer.map ?? D.map }, mine];
     } else {
+      if (mine > took) R = null;
       take(answer, mine);
-      R = null;
     }
     say(ok);
     redraw(okAt);

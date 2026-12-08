@@ -1324,6 +1324,18 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
             rt.allow_unicode = True
             existing = rt.load(path.read_text(encoding="utf8"))
             if isinstance(existing, dict):
+                seen_maps: set[int] = {id(existing)}
+                owned_sections = {
+                    "settings",
+                    "auth",
+                    "defaults",
+                    "service_defaults",
+                    "series",
+                    "notifications",
+                    "tmdb_countries",
+                    "hidden_series",
+                    "quality_ladders",
+                }
 
                 def _set_key(target: dict, key, value) -> None:
                     safe_k = _safe_key(key)
@@ -1336,8 +1348,10 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
                         if key not in source:
                             del target[key]
                     for key, val in source.items():
-                        if isinstance(val, dict) and isinstance(target.get(key), dict):
-                            _merge_mapping(target[key], val)
+                        sub = target.get(key)
+                        if isinstance(val, dict) and isinstance(sub, dict) and id(sub) not in seen_maps:
+                            seen_maps.add(id(sub))
+                            _merge_mapping(sub, val)
                             safe_k = _safe_key(key)
                             if safe_k is not key:
                                 existing_sub = target.pop(key)
@@ -1345,10 +1359,15 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
                         else:
                             _set_key(target, key, _safe_val(val))
 
-                # Preserve any top-level keys that DownStream does not own (hand-edited extras)
+                # Drop owned sections omitted by a partial restore, while preserving unowned hand-edited top-level keys
+                for key in list(existing.keys()):
+                    if key in owned_sections and key not in config:
+                        del existing[key]
                 for key, val in config.items():
-                    if isinstance(val, dict) and isinstance(existing.get(key), dict):
-                        _merge_mapping(existing[key], val)
+                    sub = existing.get(key)
+                    if isinstance(val, dict) and isinstance(sub, dict) and id(sub) not in seen_maps:
+                        seen_maps.add(id(sub))
+                        _merge_mapping(sub, val)
                     else:
                         _set_key(existing, key, _safe_val(val))
                 buf = StringIO()
@@ -5229,9 +5248,11 @@ def save_downloader_yaml(path: Path, old: str, new: str, *, loop=None) -> dict:
         {} if broken else yaml.safe_load(old) or {},
         yaml.safe_load(new) or {},
     )
+    reloaded = True
     eng = sonarr_sync.async_engine()
     if hasattr(eng, "reload_config"):
-        if not eng.reload_config(write_path, loop=loop):
+        reloaded = bool(eng.reload_config(write_path, loop=loop))
+        if not reloaded:
             print(f"In-process reload skipped or failed for {write_path}", flush=True)
     elif hasattr(eng, "invalidate_caches"):
         eng.invalidate_caches()
@@ -5239,7 +5260,13 @@ def save_downloader_yaml(path: Path, old: str, new: str, *, loop=None) -> dict:
         "saved": True,
         "base": fingerprint(new),
         "versions": config_versions(),
-        "restart": bool(broken) or before.get("serve") != after.get("serve"),
+        "reloaded": reloaded,
+        "restart": (
+            bool(broken)
+            or not reloaded
+            or before.get("serve") != after.get("serve")
+            or before.get("directories") != after.get("directories")
+        ),
     }  # what serve runs with is unknown then
 
 
@@ -5262,7 +5289,7 @@ DOWNLOADER_SETTINGS_SCALARS: dict[str, tuple[str, object]] = {
     "update_checks": ("bool", True),
 }
 DOWNLOADER_SERVE_INTS: dict[str, tuple[int, int, int]] = {
-    "max_concurrent_downloads": (1, 16, 1),
+    "max_concurrent_downloads": (1, 16, 2),
     "job_retention_hours": (1, 720, 24),
     "history_limit": (10, 5000, 100),
 }
@@ -5299,6 +5326,7 @@ def _read_downloader_settings(path: Path) -> dict:
         "exists": True,
         "read_only": False,
         "path": str(path),
+        "base": fingerprint(text),
         "settings": out,
         "serve": serve_out,
         "advanced": advanced,
@@ -5335,6 +5363,10 @@ async def downloader_settings(request):
             if not path.is_file():
                 raise web.HTTPNotFound(text=f"No downstream.yaml in {path.parent}")
             old_text = cdm.regular(path).read_text(encoding="utf8")
+            if body.get("base") and body["base"] != fingerprint(old_text):
+                raise web.HTTPConflict(
+                    text="downstream.yaml changed since you opened Downloader: reload the page and try again"
+                )
             if problem := yaml_problem(old_text):
                 raise web.HTTPBadRequest(text=problem)
             rt = YAML(typ="rt")

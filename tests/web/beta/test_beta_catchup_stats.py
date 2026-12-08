@@ -41,7 +41,7 @@ def opened(downstream, tmp_path, page: Page, hash: str, config: dict | None = No
     server.log_in(page)
     page.goto(f"{server.url}/{hash}")
     if expand and hash == "#/downloads/catchup":
-        page.locator(".scard, .empty").first.wait_for()
+        page.locator("[data-expand], .empty").first.wait_for()
         while page.locator('[data-expand][aria-expanded="false"]').count():
             page.locator('[data-expand][aria-expanded="false"]').first.click()
     return server

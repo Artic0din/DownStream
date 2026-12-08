@@ -45,11 +45,15 @@ function upNext(e) {
     ${logo(s, 'h2', s.fanart)}<div class="meta">${epLine(e.sxxeyy, e.title)}</div>
     <div class="acts"><a class="btn primary" href="#/series/${e.tvdbId}">Open Series</a></div></div></div></section>`;
 }
-const late = (list, sent) => `<div class="group">${list.length ? list.map(e => `<div class="cell lead late">
+const lateSonarr = e => e.instance || e.sonarr || (series(e).id == null ? S?.sonarrs_of?.[e.tvdbId]?.[0]?.name || '' : '');
+const late = (list, sent) => `<div class="group">${list.length ? list.map(e => {
+  const sn = lateSonarr(e), k = `${sn}:${e.episodeId}`;
+  return `<div class="cell lead late">
   <a class="late-go" href="${e.run ? `#/downloads/log/${esc(e.run)}` : `#/series/${e.tvdbId}`}">${thumb(series(e))}<div><div class="t ell">${esc(e.series)}</div>
   <div class="s clamp2">${epLine(e.sxxeyy, e.title)}</div><div class="s warn">Late since <span class="when">${weekday(at(e))}</span></div></div></a>
-  ${e.episodeId ? (sent.has(e.episodeId) ? '<span class="status">Queued</span>' : `<button class="btn sm" type="button" data-dl="${e.episodeId}" aria-label="Download ${
-    esc(e.series)} ${esc(e.sxxeyy)}">Download</button>`) : ic('chev', 'chev')}</div>`).join('')
+  ${e.episodeId ? (sent.has(k) ? '<span class="status">Queued</span>' : `<button class="btn sm" type="button" data-dl="${e.episodeId}" data-sonarr="${esc(sn)}" aria-label="Download ${
+    esc(e.series)} ${esc(e.sxxeyy)}">Download</button>`) : ic('chev', 'chev')}</div>`;
+}).join('')
   : '<div class="cell"><span class="quiet">Nothing is late</span></div>'}</div>`;
 const sync = (when, rows) => `<section class="sync" aria-labelledby="ns-h"><div class="sec"><h2 id="ns-h">Next Sync</h2>${when}</div>${rows}</section>`;
 
@@ -153,11 +157,11 @@ export function render(root) {
     if (b?.hasAttribute('data-again')) load();
     if (b?.hasAttribute('data-sheet')) shown();
     if (b?.dataset.dl) {
-      const id = +b.dataset.dl;
+      const id = +b.dataset.dl, sn = b.dataset.sonarr || '';
       busy(b, 'Downloading', async () => {
-        const res = await ask([id]);
+        const res = await ask([id], sn ? { sonarr: sn } : {});
         if (gone) return LATE;
-        if (res.queued.length) sent.add(id), draw();
+        if (res.queued.length) sent.add(`${sn}:${id}`), draw();
         say(res.words);
         return LATE;
       });

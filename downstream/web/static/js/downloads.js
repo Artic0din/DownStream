@@ -5,14 +5,14 @@ import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, l
   epLine, goRow, badge, needing, applySyncLog, onSync, syncErr, isSyncing } from 'app';
 
 const PAGE_SIZE = 20;
-const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, err: {} };
+const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, err: {} };
 const LOG = { run: '', ws: null, done: '', tail: '' };
 let root = null, params = {};
 
 const videoTag = v => v ? [v.quality && `${v.quality}p`, { AVC: 'H.264', HEVC: 'H.265' }[v.vcodec] || v.vcodec].filter(Boolean).join(' ') : '';
 const parseOpts = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean).map(l => {
   const [k, ...rest] = l.split(/\s+/), v = rest.join(' ').trim();
-  return k.startsWith('-') ? [k, v === 'false' ? false : v === '' || v === 'true' ? true : v] : null;
+  return k.startsWith('-') ? [k, v === '' ? true : v] : null;
 }).filter(Boolean));
 const fmtOpts = obj => Object.entries(obj || {}).map(([k, v]) => v === true ? k : `${k} ${v}`).join('\n');
 
@@ -95,7 +95,7 @@ function queue(waiting) {
       <button class="icon-btn" type="button" data-job-stop="${esc(batch)}" aria-label="Stop ${esc(cs[0].series)} job">${ic('stop', 'fill')}</button></div></div>`;
   }).join('');
   const qAct = plain.length > 1 ? '<button class="btn sm" type="button" data-pause-all>Pause All</button>' : '';
-  const pAct = batches.length > 1 ? '<button class="btn sm" type="button" data-resume-all>Resume All</button>' : '';
+  const pAct = batches.length > 1 || S.pausedAll || held.some(c => c.pause_all) ? '<button class="btn sm" type="button" data-resume-all>Resume All</button>' : '';
   return part('queued', 'Queued', rows, qAct + note('pa')) + part('paused', 'Paused', jobs, pAct + note('ra'));
 }
 const retryButton = h => `<button class="btn sm" type="button" data-retry="${esc(h.id)}" aria-label="Retry ${esc(name(h))}">${ic('retry')}Retry</button>`;
@@ -156,7 +156,10 @@ function list(open) {
   const activeLeft = [cards && `<div data-key="asks">${cards}</div>`, part('now', 'Now', now.map(jobRow).join('')), queue(waiting)].filter(Boolean);
   const idle = !activeLeft.length;
   const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
-  const filtered = history.filter(fdef[2]), page = filtered.slice(0, S.limit), rest = filtered.length - page.length;
+  let filtered = history.filter(fdef[2]);
+  if (open && !filtered.some(h => h.id === open) && history.some(h => h.id === open)) { S.filter = 'all'; filtered = history; }
+  const openIdx = open ? filtered.findIndex(h => h.id === open) : -1;
+  const shownCount = Math.max(S.limit, openIdx + 1), page = filtered.slice(0, shownCount), rest = filtered.length - page.length;
   const filterBar = `<div class="hfilters" role="group" aria-label="Filter history" data-key="hflt">${FILTERS.map(([k, lbl, fn]) => {
     const n = k === 'all' ? history.length : history.filter(fn).length;
     return n || k === 'all' ? `<button class="btn sm ${S.filter === k ? 'on' : ''}" type="button" data-hfilter="${k}" aria-pressed="${S.filter === k}">${lbl}${
@@ -304,7 +307,12 @@ const act = (button, label, key, call, done) => busy(button, label, async () => 
   if (button.isConnected) return LATE;
 });
 async function openJobOpts(batch, service) {
-  const cur = await api(`/api/jobs/${encodeURIComponent(batch)}/options`).catch(() => ({ options: {}, service_options: {} }));
+  const cur = await api(`/api/jobs/${encodeURIComponent(batch)}/options`).catch(e => e);
+  if (cur instanceof Error) {
+    S.err[`jp:${batch}`] = cur.message;
+    draw();
+    return say(cur.message);
+  }
   sheet('Job Options', `<div class="group">${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.options) })}
     ${field('service_options', 'Service Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.service_options) })}</div>`, {
     action: 'Save',
@@ -333,8 +341,8 @@ function onClick(e) {
     confirmed(what === 'failed' ? 'Clear Failed History?' : 'Clear Download History?', what === 'failed' ? 'Clear Failed' : 'Clear All')
       .then(yes => yes && act(b, 'Clearing', 'clear', () => api('/api/runs/clear', { what }), () => say('History cleared')));
   }
-  if ('pauseAll' in d) act(b, 'Pausing', 'pa', () => api('/api/jobs/pause-all', {}));
-  if ('resumeAll' in d) act(b, 'Resuming', 'ra', () => api('/api/jobs/resume-all', {}));
+  if ('pauseAll' in d) act(b, 'Pausing', 'pa', () => api('/api/jobs/pause-all', {}), () => { S.pausedAll = true; });
+  if ('resumeAll' in d) act(b, 'Resuming', 'ra', () => api('/api/jobs/resume-all', {}), () => { S.pausedAll = false; });
   if (d.jobPause) act(b, 'Pausing', `jp:${d.jobPause}`, () => api(`/api/jobs/${encodeURIComponent(d.jobPause)}/pause`, {}));
   if (d.jobStop) act(b, 'Stopping', `js:${d.jobStop}`, () => api(`/api/jobs/${encodeURIComponent(d.jobStop)}/stop`, {}));
   if (d.jobDel) confirmed('Delete this job?', 'Delete').then(yes => yes && act(b, 'Deleting', `jd:${d.jobDel}`,
