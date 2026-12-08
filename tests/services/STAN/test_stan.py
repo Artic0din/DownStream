@@ -23,6 +23,11 @@ from downstream.services._common.provider_http import ProviderTransportError, Pr
 from downstream.services._common.retry_log_filter import FILTER_NAME
 from downstream.services._common.session_files import SessionStore, UnsafeSessionFileError
 from downstream.downloader.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+from downstream.downloader.core.authentication import (
+    AuthenticationFailure,
+    AuthenticationObservation,
+    AuthenticationState,
+)
 from lxml.etree import Element, SubElement
 from pywidevine.pssh import PSSH
 from downstream.downloader.core.cdm.detect import cdm_type_stub
@@ -1568,20 +1573,18 @@ def test_recovery_completion_publication_precedes_a_newer_session_lifecycle(
             instance._auth._generation += 1
             instance._auth._authentication_recovery_pending = None
             instance.observe_authentication(
-                auth_module.AuthenticationObservation(
-                    auth_module.AuthenticationState.SESSION_REJECTED, method="pairing"
-                )
+                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
             )
             instance.observe_authentication(
-                auth_module.AuthenticationObservation(
-                    auth_module.AuthenticationState.FALLBACK,
+                AuthenticationObservation(
+                    AuthenticationState.FALLBACK,
                     method="pairing",
                     next_method="cookies",
-                    failure=auth_module.AuthenticationFailure.AUTHENTICATION_REJECTED,
+                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
                 )
             )
             instance.observe_authentication(
-                auth_module.AuthenticationObservation(auth_module.AuthenticationState.AUTHENTICATED, method="cookies")
+                AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies")
             )
         transition_finished.set()
 
@@ -2920,8 +2923,8 @@ def test_cookie_fallback_replaces_pending_pairing_completion(
         used_cookies = next(fallbacks)
         if used_cookies:
             instance.observe_authentication(
-                auth_module.AuthenticationObservation(
-                    auth_module.AuthenticationState.AUTHENTICATED,
+                AuthenticationObservation(
+                    AuthenticationState.AUTHENTICATED,
                     method="cookies",
                 )
             )

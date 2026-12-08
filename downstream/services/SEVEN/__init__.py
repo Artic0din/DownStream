@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager
 from http.cookiejar import Cookie, CookieJar
 from typing import Literal
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
@@ -18,11 +19,6 @@ from requests import HTTPError
 
 from downstream.downloader.core.constants import AnyTrack
 from downstream.downloader.core.cdm.detect import is_playready_cdm
-from downstream.downloader.core.authentication import (
-    AuthenticationFailure,
-    AuthenticationObservation,
-    AuthenticationState,
-)
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.manifests import DASH, HLS
 from downstream.downloader.core.search_result import SearchResult
@@ -39,7 +35,19 @@ from downstream.services._common.payloads import (
 )
 from downstream.services._common.provider_http import load_manifest_tracks, request as provider_request
 from downstream.services._common import retry_log_filter  # noqa: F401
-from downstream.services._common.session_files import SessionStore, ensure_user_present
+from downstream.services._common.paired_auth import (
+    AuthLifecycle,
+    FallbackOutcome,
+    FallbackReason,
+    PairedResult,
+    PairedSessionAdapter,
+    PairedSessionCoordinator,
+    PairingPrompt,
+    SavedSession,
+    SavedSessionStatus,
+    run_device_pairing,
+)
+from downstream.services._common.session_files import SessionStore
 
 from .pairing import DevicePairing, PairingDeniedError, refresh_paired_device
 
@@ -93,6 +101,7 @@ class SEVEN(Service):
         return SEVEN(ctx, title)
 
     _sessions = SessionStore.from_config("SEVEN", required=False)
+    _auth_lifecycle = AuthLifecycle.descriptor()
 
     def __init__(self, ctx: click.Context, title: str) -> None:
         self.title = title
@@ -113,59 +122,73 @@ class SEVEN(Service):
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         super().authenticate(cookies, credential)
-        self._authentication_recovery_pending: str | None = None
-        self.observe_authentication(
-            AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
-        )
+        self._auth_lifecycle.clear_recovery_pending()
+        self._auth_lifecycle.ready()
         self._paired_state = None
         login_cookie = self._login_cookie()
         self._cookie_fallback = copy.copy(login_cookie) if login_cookie is not None else None
         if login_cookie is not None:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="cookies")
-            )
-        with self._sessions.lock() as session_path:
-            paired_state = self._sessions.read()
-            if paired_state is not None:
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing")
-                )
-                try:
-                    self._authenticate_paired(paired_state)
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                    )
-                    self._authentication_recovery_pending = None
-                    return
-                except PairingDeniedError:
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                    )
-            if login_cookie is None and self.config.get("api_key") and session_path is not None:
-                if paired_state is not None:
-                    self.observe_authentication(
-                        AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
-                    )
-                self._pair_interactively()
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
-                )
-                return
-        if login_cookie is None:
-            raise ValueError("7plus authentication requires signed-in cookies")
+            self._auth_lifecycle.session_present("cookies")
 
-        self._auth_api_key = login_cookie.name.removeprefix("glt_")
-        self._refresh_auth_token()
-        if paired_state is not None:
-            self.observe_authentication(
-                AuthenticationObservation(
-                    AuthenticationState.FALLBACK,
-                    method="pairing",
-                    next_method="cookies",
-                    failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
+        session_path_box: list[object] = [None]
+        fallback_pending: list[bool] = [False]
+
+        @contextmanager
+        def lock_session() -> Generator[None, None, None]:
+            with self._sessions.lock() as session_path:
+                session_path_box[0] = session_path
+                yield
+
+        def inspect_saved(state: JsonObject) -> SavedSession[JsonObject | None]:
+            return SavedSession(SavedSessionStatus.USABLE, session=state)
+
+        def install(state: JsonObject | None) -> bool:
+            if state is None:
+                return True
+            try:
+                self._authenticate_paired(state)
+            except PairingDeniedError:
+                return False
+            return True
+
+        def try_fallback(reason: FallbackReason) -> FallbackOutcome | None:
+            if reason not in {FallbackReason.NO_SAVED_SESSION, FallbackReason.SESSION_REJECTED}:
+                return None
+            if login_cookie is not None:
+                fallback_pending[0] = True
+                return FallbackOutcome(
+                    "cookies",
+                    failure=None,
+                    authenticated_already_emitted=True,
                 )
-            )
-        self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
+            if not self.config.get("api_key") or session_path_box[0] is None:
+                raise ValueError("7plus authentication requires signed-in cookies")
+            return None
+
+        def pair(_prior: JsonObject | None) -> PairedResult[JsonObject | None]:
+            self._pair_interactively()
+            return PairedResult(session=None)
+
+        outcome = PairedSessionCoordinator(
+            self._sessions,
+            self._auth_lifecycle,
+            PairedSessionAdapter(
+                inspect_saved=inspect_saved,
+                install=install,
+                pair=pair,
+                try_fallback=try_fallback,
+                lock_context=lock_session,
+            ),
+            input_bridge=lambda: getattr(self, "_input_bridge", None),
+        ).authenticate(emit_ready=False)
+
+        if fallback_pending[0]:
+            assert login_cookie is not None
+            self._auth_api_key = login_cookie.name.removeprefix("glt_")
+            self._refresh_auth_token()
+            if outcome.fallback_reason is FallbackReason.SESSION_REJECTED:
+                self._auth_lifecycle.fallback("pairing", "cookies")
+            self._auth_lifecycle.authenticated("cookies")
 
     def _login_cookie(self) -> Cookie | None:
         return next(
@@ -191,7 +214,7 @@ class SEVEN(Service):
         self._auth_api_key = login_cookie.name.removeprefix("glt_")
         self._refresh_auth_token()
         self._paired_state = None
-        self._authentication_recovery_pending = "cookies"
+        self._auth_lifecycle.mark_recovery_pending("cookies")
         return True
 
     def _recover_rejected_pairing(self, rejected_state: JsonObject) -> RecoveryMethod | None:
@@ -216,40 +239,47 @@ class SEVEN(Service):
 
     def _authenticate_paired(self, state: JsonObject) -> None:
         api_key, endpoints = self._pairing_config()
-        self.observe_authentication(AuthenticationObservation(AuthenticationState.RENEWING, method="pairing"))
+        self._auth_lifecycle.renewing("pairing")
         token, expires_at, rotated_state = refresh_paired_device(
             self.session,
             require_string(endpoints.get("token"), "TV token endpoint"),
             api_key,
             state,
         )
+        self._sessions.write(rotated_state)
         self._auth_token = token
         self._auth_token_expires_at = expires_at
         self._paired_state = rotated_state
-        self._sessions.write(rotated_state)
-        self._authentication_recovery_pending = "pairing"
+        self._auth_lifecycle.mark_recovery_pending("pairing")
 
     def _pair_interactively(self) -> None:
-        ensure_user_present(self._input_bridge)
-        api_key, endpoints = self._pairing_config()
-        pairing = DevicePairing.start(
-            self.session,
-            require_string(endpoints.get("device_authorize"), "TV authorization endpoint"),
-            api_key,
-            str(uuid.uuid4()),
+        def start() -> PairingPrompt[tuple[str, int, JsonObject]]:
+            api_key, endpoints = self._pairing_config()
+            pairing = DevicePairing.start(
+                self.session,
+                require_string(endpoints.get("device_authorize"), "TV authorization endpoint"),
+                api_key,
+                str(uuid.uuid4()),
+            )
+            token_endpoint = require_string(endpoints.get("token"), "TV token endpoint")
+            return PairingPrompt(
+                message=f"Open {pairing.verification_uri} and enter code {pairing.user_code}",
+                check=lambda: pairing.poll(self.session, token_endpoint, api_key),
+                timeout=pairing.expires_in,
+                interval=pairing.interval,
+                url=pairing.verification_uri,
+                code=pairing.user_code,
+                expires_at=pairing.expires_at,
+            )
+
+        result = run_device_pairing(
+            input_bridge=getattr(self, "_input_bridge", None),
+            wait_for_approval=self.wait_for_approval,
+            start=start,
         )
-        token_endpoint = require_string(endpoints.get("token"), "TV token endpoint")
-        result = self.wait_for_approval(
-            f"Open {pairing.verification_uri} and enter code {pairing.user_code}",
-            lambda: pairing.poll(self.session, token_endpoint, api_key),
-            timeout=pairing.expires_in,
-            interval=pairing.interval,
-            url=pairing.verification_uri,
-            code=pairing.user_code,
-            expires_at=pairing.expires_at,
-        )
-        self._auth_token, self._auth_token_expires_at, self._paired_state = result
-        self._sessions.write(self._paired_state)
+        token, expires_at, paired_state = result
+        self._sessions.write(paired_state)
+        self._auth_token, self._auth_token_expires_at, self._paired_state = token, expires_at, paired_state
 
     def _refresh_auth_token(self) -> None:
         if not self._auth_api_key:
@@ -306,19 +336,10 @@ class SEVEN(Service):
                     try:
                         self._authenticate_paired(paired_state)
                     except PairingDeniedError:
-                        self.observe_authentication(
-                            AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-                        )
+                        self._auth_lifecycle.session_rejected("pairing")
                         if not self._activate_cookie_fallback():
                             raise
-                        self.observe_authentication(
-                            AuthenticationObservation(
-                                AuthenticationState.FALLBACK,
-                                method="pairing",
-                                next_method="cookies",
-                                failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                            )
-                        )
+                        self._auth_lifecycle.fallback("pairing", "cookies")
             else:
                 self._refresh_auth_token()
         if not self._auth_token:
@@ -507,28 +528,14 @@ class SEVEN(Service):
             params=playback_params,
             headers=playback_headers,
         )
-        proactive_recovery = getattr(self, "_authentication_recovery_pending", None)
-        if proactive_recovery is not None and 200 <= response.status_code < 300:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=proactive_recovery)
-            )
-            self._authentication_recovery_pending = None
+        self._auth_lifecycle.complete_recovery(ok=200 <= response.status_code < 300)
         recovery_method = None
         if rejected_paired_state is not None and response.status_code == 401:
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="pairing")
-            )
+            self._auth_lifecycle.session_rejected("pairing")
             recovery_method = self._recover_rejected_pairing(rejected_paired_state)
         if recovery_method is not None:
             if recovery_method == "cookies":
-                self.observe_authentication(
-                    AuthenticationObservation(
-                        AuthenticationState.FALLBACK,
-                        method="pairing",
-                        next_method="cookies",
-                        failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                    )
-                )
+                self._auth_lifecycle.fallback("pairing", "cookies")
             playback_headers = self._playback_headers()
             retried_paired_state = self._paired_state
             response = self.session.get(
@@ -547,19 +554,11 @@ class SEVEN(Service):
                     params=playback_params,
                     headers=self._playback_headers(),
                 )
-            method = "pairing" if self._paired_state is not None else "cookies"
+            method: RecoveryMethod = "pairing" if self._paired_state is not None else "cookies"
             if method == "cookies" and recovery_method == "pairing":
-                self.observe_authentication(
-                    AuthenticationObservation(
-                        AuthenticationState.FALLBACK,
-                        method="pairing",
-                        next_method="cookies",
-                        failure=AuthenticationFailure.AUTHENTICATION_REJECTED,
-                    )
-                )
+                self._auth_lifecycle.fallback("pairing", "cookies")
             if 200 <= response.status_code < 300:
-                self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method=method))
-                self._authentication_recovery_pending = None
+                self._auth_lifecycle.authenticated(method)
         response.raise_for_status()
         playback = require_object(response.json(), "playback response")
         media = require_object(playback.get("media"), "playback media")
