@@ -1,0 +1,28 @@
+# Allowlist-first build context: exclude everything except package metadata, docs shipped in wheel, and downstream/.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!CHANGELOG.md
+!downstream/
+!downstream/**
+
+# Explicitly deny private assets, caches, local config, and credentials anywhere in downstream/.
+**/__pycache__/
+**/*.py[cod]
+**/.DS_Store
+**/*.wvd
+**/*.prd
+**/*.env
+**/*.env.*
+**/*.pem
+**/*.key
+**/Cookies/
+**/cookies/
+**/WVDs/
+**/PRDs/
+**/downstream.yaml
+**/unshackle.yaml
+**/services/_repos/

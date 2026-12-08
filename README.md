@@ -29,6 +29,12 @@ Unified streaming archival downloader, built-in service adapters, web UI, and So
 | `STAN` | Stan | ✓ | ✓ | ✓ | ✓ | ✗ |
 | `TEN` | 10 Play | ✗ | ✗ | ✓ | ✗ | ✗ |
 
+## Deployment
+
+DownStream publishes a single `linux/amd64` container image at `ghcr.io/artic0din/downstream` with all 14 built-in adapters and pinned media tools included. Private config (`downstream.yaml`), CDMs (`WVDs/`, `PRDs/`), and `Cookies/` are mounted externally at `/config`.
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Docker Compose setup, the environment variable migration table, non-root `PUID:PGID` configuration, and rollback instructions.
+
 ## Licence
 
 Licensed under **GNU General Public License v3.0 only** ([LICENSE](LICENSE)). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream copyright notices and the GPL-3.0 §5(a) modification notice.
