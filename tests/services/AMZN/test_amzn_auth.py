@@ -1091,11 +1091,11 @@ def test_playback_cookie_fallback_stays_pending_until_payload_validation(
     assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
     assert authentication_observations[-1].next_method == "cookies"
     assert authentication_observations[-1].failure.value == "authentication_rejected"
-    assert service._authentication_recovery_request == ("POST", "playback")
+    assert service._auth_lifecycle.pending_recovery_key == ("POST", "playback")
 
     assert service._request_playback(title)[0].status_code == 200  # type: ignore[arg-type]
     assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
-    assert service._authentication_recovery_request == ("POST", "playback")
+    assert service._auth_lifecycle.pending_recovery_key == ("POST", "playback")
 
     assert service._request_playback(title)[0].status_code == 200  # type: ignore[arg-type]
     assert all(item.state.value != "authenticated" for item in authentication_observations)
@@ -1147,7 +1147,7 @@ def test_playback_errors_do_not_complete_cookie_recovery(
             service.get_tracks(title)  # type: ignore[arg-type]
 
     assert [item.state.value for item in authentication_observations] == ["session_rejected", "fallback"]
-    assert service._authentication_recovery_request == ("POST", "playback")
+    assert service._auth_lifecycle.pending_recovery_key == ("POST", "playback")
 
 
 @pytest.mark.parametrize("failure", [http_response(403), requests.ConnectionError("network unavailable")])

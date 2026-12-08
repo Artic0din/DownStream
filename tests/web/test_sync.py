@@ -7835,8 +7835,11 @@ def test_a_waiting_job_gives_back_a_slot_once_its_last_download_there_ends(tmp_p
 def test_a_paused_job_marks_its_waiting_episodes_whether_or_not_one_downloads(tmp_path, monkeypatch):
     # Its queued episodes say "paused" in Activity, and lose it once resumed, while one of them downloads too
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync, "waiting", {7: {"batch": "J"}, 8: {"batch": "other"}})
+    waiting_cards = {7: {"batch": "J"}, 8: {"batch": "other"}}
+    monkeypatch.setattr(sync.COORDINATOR, "waiting", waiting_cards)
+    monkeypatch.setattr(sync, "waiting", waiting_cards)
     for active in (set(), {"J"}):
+        monkeypatch.setattr(sync.COORDINATOR, "slot_active", active)
         monkeypatch.setattr(sync, "slot_active", active)
         sync.pause_job("J", True)
         assert sync.waiting[7]["paused"] is True and "paused" not in sync.waiting[8]
@@ -10058,7 +10061,9 @@ def test_a_job_that_lets_its_slot_go_never_frees_one_another_of_its_episodes_jus
                 entered.wait(0.3)
             return found
 
-    monkeypatch.setattr(sync, "slot_active", Racy())
+    racy_active = Racy()
+    monkeypatch.setattr(sync.COORDINATOR, "slot_active", racy_active)
+    monkeypatch.setattr(sync, "slot_active", racy_active)
     if ends == "pause":
         with sync.slots:
             sync.slot_jobs[""] = ["J"]

@@ -456,11 +456,13 @@ class FakeCdm:
         core: _FakeCore,
         *,
         devices: list[dict[str, Any]] | None = None,
+        inventory: list[dict[str, Any]] | None = None,
         test_results: dict[tuple[str, str], CdmTestResult] | None = None,
         reprovision_results: dict[str, CdmReprovisionResult] | None = None,
     ) -> None:
         self._core = core
         self.devices: list[dict[str, Any]] = list(devices or [])
+        self.inventory_devices: list[dict[str, Any]] | None = list(inventory) if inventory is not None else None
         self.test_results: dict[tuple[str, str], CdmTestResult] = dict(test_results or {})
         self.reprovision_results: dict[str, CdmReprovisionResult] = dict(reprovision_results or {})
 
@@ -474,14 +476,34 @@ class FakeCdm:
             return res
         return list(self.devices)
 
+    async def inventory(
+        self,
+        wvds: Path | None = None,
+        prds: Path | None = None,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> list[dict[str, Any]]:
+        res = self._core.record("cdm.inventory", wvds=wvds, prds=prds, policy=policy)
+        if res is not _UNSET:
+            return res
+        if self.inventory_devices is not None:
+            return [dict(item) for item in self.inventory_devices]
+        if wvds is not None and prds is not None:
+            from downstream.downloader.core.cdm.inventory import scan_local_devices
+
+            return scan_local_devices(wvds, prds)
+        return [dict(item) for item in self.devices]
+
     async def test_device(
         self,
         kind: str,
         name: str,
         *,
+        wvds: Path | None = None,
+        prds: Path | None = None,
         policy: KeyPolicy | None = None,
     ) -> CdmTestResult:
-        res = self._core.record("cdm.test_device", kind, name, policy=policy)
+        res = self._core.record("cdm.test_device", kind, name, wvds=wvds, prds=prds, policy=policy)
         if res is not _UNSET:
             return res
         return self.test_results.get((kind.lower(), name), CdmTestResult(ok=True, keys=1))
@@ -490,9 +512,11 @@ class FakeCdm:
         self,
         name: str,
         *,
+        wvds: Path | None = None,
+        prds: Path | None = None,
         policy: KeyPolicy | None = None,
     ) -> CdmReprovisionResult:
-        res = self._core.record("cdm.reprovision_playready", name, policy=policy)
+        res = self._core.record("cdm.reprovision_playready", name, wvds=wvds, prds=prds, policy=policy)
         if res is not _UNSET:
             return res
         if name in self.reprovision_results:
@@ -640,6 +664,7 @@ class FakeEngine:
         prompts: dict[str, PromptState] | None = None,
         relay_logins: list[RelayLogin] | None = None,
         cdm_devices: list[dict[str, Any]] | None = None,
+        cdm_inventory: list[dict[str, Any]] | None = None,
         cdm_test_results: dict[tuple[str, str], CdmTestResult] | None = None,
         cdm_reprovision_results: dict[str, CdmReprovisionResult] | None = None,
         config: EngineConfig | None = None,
@@ -664,6 +689,7 @@ class FakeEngine:
         self._cdm = FakeCdm(
             self._core,
             devices=cdm_devices,
+            inventory=cdm_inventory,
             test_results=cdm_test_results,
             reprovision_results=cdm_reprovision_results,
         )

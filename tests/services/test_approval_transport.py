@@ -53,6 +53,17 @@ def test_durable_log_guard_recognizes_disney_license_plate() -> None:
     assert _reads_approval_secret(call)
 
 
+def test_paired_auth_coordinator_uses_only_the_transient_core_channel() -> None:
+    calls = [
+        node
+        for node in ast.walk(ast.parse((ROOT / "_common" / "paired_auth.py").read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+    ]
+
+    assert sum(_called_name(call) == "wait_for_approval" for call in calls) == 1
+    assert not [call for call in calls if _called_name(call) in DURABLE_SINKS and _reads_approval_secret(call)]
+
+
 @pytest.mark.parametrize("service", PAIRING_SERVICES)
 def test_pairing_approval_uses_only_the_transient_core_channel(service: str) -> None:
     calls = [
@@ -62,7 +73,7 @@ def test_pairing_approval_uses_only_the_transient_core_channel(service: str) -> 
         if isinstance(node, ast.Call)
     ]
 
-    assert sum(_called_name(call) == "wait_for_approval" for call in calls) == 1
+    assert sum(_called_name(call) == "run_device_pairing" for call in calls) == 1
     assert not [call for call in calls if _called_name(call) in DURABLE_SINKS and _reads_approval_secret(call)]
 
 

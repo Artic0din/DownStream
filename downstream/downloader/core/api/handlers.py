@@ -1251,8 +1251,11 @@ def request_policy(request: KeyPolicy | web.Request | None) -> KeyPolicy:
     client_id = (headers.get("X-Client-Id", "")[:64] or None) if headers is not None else None
     app = getattr(request, "app", None)
     debug_api = bool(app.get("debug_api", False)) if isinstance(app, Mapping) else False
+    runtime = app.get("server_runtime") if isinstance(app, Mapping) else None
+    effective_serve = getattr(runtime, "raw_serve", None) if runtime is not None else None
     return KeyPolicy.of(
         request_secret_key(request),
+        serve=effective_serve if isinstance(effective_serve, dict) else None,
         remote_addr=getattr(request, "remote", None),
         client_id=client_id,
         debug_api=debug_api,
@@ -1310,13 +1313,14 @@ def warn_no_identity_cache(service: str) -> None:
     log.warning(f"{service}: an API key sets its own config, but the service lists no IDENTITY_CACHE")
 
 
-def drop_identity_cache(api_keys: Iterable[str]) -> None:
+def drop_identity_cache(api_keys: Iterable[str], *, cache_root: Path | None = None) -> None:
     """Delete the identity cache directories of API keys the server no longer has."""
     from downstream.downloader.core.api.session_store import SessionStore
 
-    if (config.directories.cache / "_identity").is_dir():
+    base_dir = Path(cache_root) if cache_root is not None else config.directories.cache
+    if (base_dir / "_identity").is_dir():
         for api_key in api_keys:
-            SessionStore.cleanup_cache_dir(f"_identity/{key_namespace(api_key)}")
+            SessionStore.cleanup_cache_dir(f"_identity/{key_namespace(api_key)}", cache_root=base_dir)
 
 
 def server_device_requested(service_module: Any, data: dict[str, Any]) -> bool:
@@ -1359,9 +1363,10 @@ def session_licensing(policy: KeyPolicy, service: str, data: dict[str, Any]) -> 
 _account_counters: dict[str, int] = {}
 
 
-def validate_server_accounts() -> dict[str, Any]:
-    """Check ``serve.server_accounts`` at startup; raise ValueError on a bad shape or unknown profile."""
-    accounts = config.serve.get("server_accounts") or {}
+def validate_server_accounts(app_config: Any = None) -> dict[str, Any]:
+    """Check ``serve.server_accounts`` at startup or reload; raise ValueError on a bad shape or unknown profile."""
+    cfg = config if app_config is None else app_config
+    accounts = (cfg.serve or {}).get("server_accounts") or {}
     if not isinstance(accounts, dict):
         raise ValueError("serve.server_accounts must be a mapping of service tag to accounts")
     for tag, spec in accounts.items():
@@ -1369,7 +1374,7 @@ def validate_server_accounts() -> dict[str, Any]:
             continue
         if not isinstance(spec, dict) or not spec:
             raise ValueError(f"serve.server_accounts.{tag}: expected true or a mapping of profile to regions")
-        creds = config.credentials.get(Services.get_tag(str(tag)))
+        creds = (cfg.credentials or {}).get(Services.get_tag(str(tag)))
         for profile, regions in spec.items():
             members = [regions] if isinstance(regions, str) else regions if isinstance(regions, list) else []
             if not members or not all(
@@ -1379,7 +1384,7 @@ def validate_server_accounts() -> dict[str, Any]:
                     f"serve.server_accounts.{tag}.{profile}: expected a two-letter country code, a list of them, "
                     "or global (quote codes like 'no')"
                 )
-            cookie_file = config.directories.cookies / Services.get_tag(str(tag)) / f"{profile}.txt"
+            cookie_file = cfg.directories.cookies / Services.get_tag(str(tag)) / f"{profile}.txt"
             if not (isinstance(creds, dict) and profile in creds) and not cookie_file.exists():
                 raise ValueError(
                     f"serve.server_accounts.{tag}.{profile}: no such profile under credentials.{tag} "
@@ -1388,9 +1393,9 @@ def validate_server_accounts() -> dict[str, Any]:
     return accounts
 
 
-def server_account_spec(service: str) -> Any:
+def server_account_spec(service: str, serve: dict[str, Any] | None = None) -> Any:
     """The ``serve.server_accounts`` entry for ``service`` (``True`` or a profile->regions map), else None."""
-    accounts = config.serve.get("server_accounts") or {}
+    accounts = ((config.serve if serve is None else serve) or {}).get("server_accounts") or {}
     tag = Services.get_tag(service).upper()
     spec = next((v for k, v in accounts.items() if Services.get_tag(str(k)).upper() == tag), None)
     return spec if spec is True or (isinstance(spec, dict) and spec) else None
@@ -1497,7 +1502,9 @@ def resolve_server_account(policy: KeyPolicy, service: str, region: Any) -> str 
 
 def server_account_for(policy: KeyPolicy, service: str) -> bool:
     """True when this API key's remote session for ``service`` should run on a server account."""
-    return server_account_spec(service) is not None and policy.allows("server_accounts", service)
+    policy_serve = getattr(policy, "serve", None)
+    spec = server_account_spec(service) if policy_serve is None else server_account_spec(service, policy_serve)
+    return spec is not None and policy.allows("server_accounts", service)
 
 
 JOB_EVENTS_ROUTE = "/api/download/jobs/{job_id}/events"
@@ -1561,7 +1568,7 @@ async def dashboard_authentication(request: web.Request, handler: Any) -> web.St
     return await handler(request)
 
 
-def rate_limit_response(secret_key: str) -> web.Response | None:
+def rate_limit_response(secret_key: str, serve: dict[str, Any] | None = None) -> web.Response | None:
     """A 429 when *secret_key* is over its hourly limit, else None after counting the request.
 
     Call only once the API key is known to be valid, so an invalid API key cannot burn someone else's
@@ -1569,22 +1576,24 @@ def rate_limit_response(secret_key: str) -> web.Response | None:
     """
     from downstream.downloader.core.api.stats import stats
 
-    retry_after = stats.check_rate_limit(secret_key)
+    retry_after = stats.check_rate_limit(secret_key, serve=serve)
     if retry_after is None:
         return None
     return web.json_response(
         {"status": 429, "message": "Rate limit exceeded."},
         status=429,
-        headers={"Retry-After": str(retry_after), **stats.rate_limit_headers(secret_key)},
+        headers={"Retry-After": str(retry_after), **stats.rate_limit_headers(secret_key, serve=serve)},
     )
 
 
-def add_rate_limit_headers(response: web.StreamResponse, secret_key: str) -> web.StreamResponse:
+def add_rate_limit_headers(
+    response: web.StreamResponse, secret_key: str, serve: dict[str, Any] | None = None
+) -> web.StreamResponse:
     """Put *secret_key*'s rate-limit headers on *response*; a streamed response has sent its headers already."""
     from downstream.downloader.core.api.stats import stats
 
     if not response.prepared:
-        response.headers.update(stats.rate_limit_headers(secret_key))
+        response.headers.update(stats.rate_limit_headers(secret_key, serve=serve))
     return response
 
 

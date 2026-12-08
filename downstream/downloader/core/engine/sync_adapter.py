@@ -8,6 +8,7 @@ import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
+from pathlib import Path
 from typing import Any, TypeVar
 
 from downstream.downloader.core.api.errors import EngineError
@@ -426,24 +427,44 @@ class SyncCdm:
     ) -> list[dict[str, Any]]:
         return self._run(self._engine.cdm.list_devices(policy=policy), self._t(timeout))
 
+    def inventory(
+        self,
+        wvds: Path | None = None,
+        prds: Path | None = None,
+        *,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._run(self._engine.cdm.inventory(wvds=wvds, prds=prds, policy=policy), self._t(timeout))
+
     def test_device(
         self,
         kind: str,
         name: str,
         *,
+        wvds: Path | None = None,
+        prds: Path | None = None,
         policy: KeyPolicy | None = None,
         timeout: float | None = None,
     ) -> CdmTestResult:
-        return self._run(self._engine.cdm.test_device(kind, name, policy=policy), self._t(timeout))
+        return self._run(
+            self._engine.cdm.test_device(kind, name, wvds=wvds, prds=prds, policy=policy),
+            self._t(timeout),
+        )
 
     def reprovision_playready(
         self,
         name: str,
         *,
+        wvds: Path | None = None,
+        prds: Path | None = None,
         policy: KeyPolicy | None = None,
         timeout: float | None = None,
     ) -> CdmReprovisionResult:
-        return self._run(self._engine.cdm.reprovision_playready(name, policy=policy), self._t(timeout))
+        return self._run(
+            self._engine.cdm.reprovision_playready(name, wvds=wvds, prds=prds, policy=policy),
+            self._t(timeout),
+        )
 
 
 class SyncSystem:

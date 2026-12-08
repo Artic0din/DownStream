@@ -289,9 +289,10 @@ def enforce_download_gates(params: dict[str, Any], request: KeyPolicy | web.Requ
         handlers.proxy_grant(request), tag, params, server_account=lambda: handlers.server_account_for(policy, tag)
     )
 
+    effective_serve = policy.serve
     requested_cdm = params.get("cdm")
     if requested_cdm:
-        allowed = (config.serve or {}).get("cdm_overrides")
+        allowed = effective_serve.get("cdm_overrides")
         permitted = allowed is True or (isinstance(allowed, (list, tuple, set)) and requested_cdm in allowed)
         if not permitted:
             raise APIError(
@@ -300,9 +301,7 @@ def enforce_download_gates(params: dict[str, Any], request: KeyPolicy | web.Requ
                 details={"cdm": requested_cdm},
             )
 
-    if (params.get("credential") or params.get("credentials")) and not (config.serve or {}).get(
-        "allow_job_credentials"
-    ):
+    if (params.get("credential") or params.get("credentials")) and not effective_serve.get("allow_job_credentials"):
         raise APIError(APIErrorCode.FORBIDDEN, "Per-request credentials are not permitted for API downloads.")
 
 

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from downstream.downloader.core.api.handlers import RelayStop
 from downstream.downloader.core.engine._auth import EmbeddedAuth
@@ -23,6 +22,9 @@ from downstream.downloader.core.engine.types import (
     SystemOperations,
 )
 
+if TYPE_CHECKING:
+    from downstream.downloader.core.server_runtime import ServerRuntime
+
 log = logging.getLogger(__name__)
 
 
@@ -33,13 +35,11 @@ class EmbeddedEngine:
         self,
         *,
         relay_stop: RelayStop | None = None,
-        check_reload_topology: Callable[[Any], list[str]] | None = None,
-        reload_serve_config: Callable[[], None] | None = None,
+        server_runtime: ServerRuntime | None = None,
     ) -> None:
         self._runtime = EngineRuntime(
             relay_stop=relay_stop,
-            check_reload_topology=check_reload_topology,
-            reload_serve_config=reload_serve_config,
+            server_runtime=server_runtime,
         )
         self._reload_lock = threading.Lock()
         self._catalogue = EmbeddedCatalogue(self._runtime)
@@ -52,14 +52,12 @@ class EmbeddedEngine:
         self,
         *,
         relay_stop: RelayStop | None = None,
-        check_reload_topology: Callable[[Any], list[str]] | None = None,
-        reload_serve_config: Callable[[], None] | None = None,
+        server_runtime: ServerRuntime | None = None,
     ) -> None:
-        """Bind server-level lifecycle hooks when the unified aiohttp app is assembled."""
+        """Bind server-level runtime hooks when an aiohttp server is assembled."""
         self._runtime.configure_hooks(
             relay_stop=relay_stop,
-            check_reload_topology=check_reload_topology,
-            reload_serve_config=reload_serve_config,
+            server_runtime=server_runtime,
         )
 
     def invalidate_caches(self) -> None:

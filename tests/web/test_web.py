@@ -104,10 +104,14 @@ def test_state_and_cdm_details_redact_downloader_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "instances_of_series", lambda: {})
     response = asyncio.run(web.state(None))
     assert json.loads(response.text)["downloader_error"] == "X-Secret-Key: ***"
+    conf = tmp_path / "downstream.yaml"
+    conf.write_text("cdm: {}\n")
+    monkeypatch.setattr(web, "cdm_paths", lambda: (conf, tmp_path / "WVDs", tmp_path / "PRDs"))
+    monkeypatch.setattr(web, "cdm_tests", dict)
     fake = FakeEngine()
-    fake.fail_next("cdm.list_devices", error)
+    fake.fail_next("cdm.inventory", error)
     web.sonarr_sync.set_engine(fake)
-    assert web.cdm_details() == ({}, "X-Secret-Key: ***")
+    assert web.cdm_state()["details_error"] == "X-Secret-Key: ***"
 
 
 def test_a_local_downloader_that_cannot_start_is_down_and_the_other_states_still_refresh(tmp_path, monkeypatch):
@@ -13206,14 +13210,18 @@ def test_the_cdm_option_offers_the_devices_downloader_has(tmp_path, monkeypatch)
     (tmp_path / "PRDs").mkdir()
     (tmp_path / "WVDs" / "my_l3.wvd").write_bytes(b"x")
     (tmp_path / "PRDs" / "my_sl2000.prd").write_bytes(b"x")
-    (tmp_path / "downstream.yaml").write_text("remote_cdm:\n  - name: decrypt_labs\n    host: https://x\n")
+    (tmp_path / "WVDs" / "wvds_pr.prd").write_bytes(b"x")
+    (tmp_path / "WVDs" / "secret_dev.prd").write_bytes(b"x")
+    (tmp_path / "downstream.yaml").write_text(
+        "credentials: {key: secret_dev}\nremote_cdm:\n  - name: decrypt_labs\n    host: https://x\n"
+    )
     monkeypatch.setattr(
         web,
         "cdm_paths",
         lambda: (tmp_path / "downstream.yaml", tmp_path / "WVDs", tmp_path / "PRDs"),
     )
     cdm_spec = next(s for s in web.dl_options() if s["flag"] == "--cdm")
-    assert cdm_spec["choices"] == ["my_l3", "my_sl2000", "decrypt_labs"]
+    assert cdm_spec["choices"] == ["my_l3", "my_sl2000", "wvds_pr", "decrypt_labs"]
     monkeypatch.setattr(
         web,
         "cdm_paths",
@@ -15348,21 +15356,19 @@ def test_a_queued_episode_taken_out_is_never_handed_to_the_job_loop_as_well(tmp_
             return card
 
     batch = "20261116-120000-abcdef"
-    monkeypatch.setattr(
-        sync,
-        "waiting",
-        Racy(
-            {
-                f"waiting-{n}": {
-                    "batch": batch,
-                    "tvdbId": 1,
-                    "sxxeyy": f"S02E0{n - 200}",
-                    "episodeId": n,
-                }
-                for n in (205, 206, 207)
+    racy_waiting = Racy(
+        {
+            f"waiting-{n}": {
+                "batch": batch,
+                "tvdbId": 1,
+                "sxxeyy": f"S02E0{n - 200}",
+                "episodeId": n,
             }
-        ),
+            for n in (205, 206, 207)
+        }
     )
+    monkeypatch.setattr(sync.COORDINATOR, "waiting", racy_waiting)
+    monkeypatch.setattr(sync, "waiting", racy_waiting)
     asyncio.run(web.unqueue(SimpleNamespace(match_info={"episode_id": "205"}, query={})))
     asyncio.run(web.v1_stop(SimpleNamespace(match_info={"run_id": "waiting-206"})))
     asyncio.run(web.stop_job(SimpleNamespace(match_info={"batch": batch})))
@@ -16788,7 +16794,6 @@ def test_mounted_multi_document_cdm_config_is_read_only(tmp_path, monkeypatch, b
     conf.write_bytes(original)
     monkeypatch.setitem(web.sonarr_sync.SETTINGS, "downloader_config_dir", str(tmp_path))
     web.sonarr_sync.set_engine(FakeEngine(services=[]))
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm-tests.json")
     app = aiohttp_web.Application()
     app.router.add_get("/api/cdm", web.list_cdm)
@@ -20015,23 +20020,20 @@ def test_cdm_routes_api_reads_and_saves_only_route_and_device_metadata(tmp_path,
         "# private config fixture\n"
     )
     monkeypatch.setattr(web, "cdm_paths", lambda: (conf, wvds, prds))
-    monkeypatch.setattr(
-        web,
-        "cdm_details",
-        lambda: (
-            {
-                ("widevine", "l3"): {
-                    "level": "L3",
-                    "private_key": "certificate fixture",
-                },
-            },
-            None,
-        ),
-    )
     test_error = "Rejected https://example-user:example-pass@cdm.invalid"
     monkeypatch.setattr(web, "cdm_tests", lambda: {"Widevine:l3": {"error": test_error}})
     monkeypatch.setattr(web, "note_cdm_test", lambda *_: None)
     fake = FakeEngine(services=[{"tag": "NF"}, {"tag": "AMZN"}, {"tag": "YT"}])
+    from downstream.downloader.core.cdm.inventory import scan_local_devices
+
+    def _fake_inventory(wvds=None, prds=None, **_):
+        items = scan_local_devices(wvds, prds)
+        for item in items:
+            if item["kind"] == "Widevine" and item["name"] == "l3":
+                item["info"] = {"level": "L3", "private_key": "certificate fixture"}
+        return items
+
+    fake.on_call("cdm.inventory", _fake_inventory)
     fake.on_call("cdm.test_device", lambda kind, name, **_: CdmTestResult(ok=False, error=test_error))
     web.sonarr_sync.set_engine(fake)
     history = []
@@ -20314,7 +20316,6 @@ def test_cdm_api_hides_config_credentials_aliased_into_routes(tmp_path, monkeypa
     config = cdm.read(conf)
     (wvds / f"{config['cdm']['YT']}.wvd").write_bytes(b"WVD")
     monkeypatch.setattr(web, "cdm_paths", lambda: (conf, wvds, prds))
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     monkeypatch.setattr(web, "cdm_tests", dict)
     web.sonarr_sync.set_engine(FakeEngine(services=[]))
     app = aiohttp_web.Application()
@@ -20471,7 +20472,6 @@ def test_cdm_api_reports_section_read_only_even_without_service_overrides(tmp_pa
     conf = tmp_path / "downstream.yaml"
     conf.write_text("cdm: &routes {}\ncopy: *routes\n" if readonly else "cdm: {}\n")
     monkeypatch.setattr(web, "cdm_paths", lambda: (conf, *cdm.folders(conf)))
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     monkeypatch.setattr(web, "cdm_tests", dict)
     web.sonarr_sync.set_engine(FakeEngine(services=[{"tag": "NF"}]))
 
@@ -20507,7 +20507,6 @@ def test_cdm_get_holds_the_route_lock_through_paths_and_state(tmp_path, monkeypa
     monkeypatch.setattr(web, "cdm_paths", observe_paths)
     monkeypatch.setattr(type(conf), "read_bytes", observe_read(read_bytes))
     monkeypatch.setattr(type(conf), "read_text", observe_read(read_text))
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     monkeypatch.setattr(web, "cdm_tests", dict)
     web.sonarr_sync.set_engine(FakeEngine(services=[]))
     response = asyncio.run(getattr(web, handler)(None))
@@ -20524,7 +20523,6 @@ def test_playready_certificate_folder_is_only_shown_in_management_inventory(tmp_
     (paths[2] / "certificates").mkdir(parents=True)
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     web.sonarr_sync.set_engine(FakeEngine(services=[]))
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     monkeypatch.setattr(web, "cdm_tests", dict)
 
     management = json.loads(asyncio.run(web.list_cdm(None)).text)
@@ -20624,14 +20622,21 @@ def test_cdm_endpoints_filter_remote_config_metadata(tmp_path, monkeypatch, endp
         },
         "encoded-host": {"company": double_encoded},
     }
-    monkeypatch.setattr(
-        web,
-        "cdm_details",
-        lambda: ({("widevine", "old"): info[case]} if case in info else {}, None),
-    )
     monkeypatch.setattr(web, "cdm_tests", dict)
     monkeypatch.setattr(web, "keep_downloader_yaml", lambda _: None)
-    web.sonarr_sync.set_engine(FakeEngine(services=[]))
+    fake = FakeEngine(services=[])
+    if case in info:
+        from downstream.downloader.core.cdm.inventory import scan_local_devices
+
+        def _fake_inventory(wvds=None, prds=None, **_):
+            items = scan_local_devices(wvds, prds)
+            for item in items:
+                if item["kind"] == "Widevine" and item["name"] == "old":
+                    item["info"] = info[case]
+            return items
+
+        fake.on_call("cdm.inventory", _fake_inventory)
+    web.sonarr_sync.set_engine(fake)
     app = aiohttp_web.Application()
     app.router.add_get("/api/cdm", web.list_cdm)
     app.router.add_get("/api/cdm/routes", web.list_cdm_routes)
@@ -20725,7 +20730,6 @@ def test_cdm_delete_api_targets_the_selected_playready_device(tmp_path, monkeypa
     tests.write_text(json.dumps({"PlayReady:play": {"ok": True}}))
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web, "CDM_TESTS", tests)
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     web.sonarr_sync.set_engine(FakeEngine(services=[]))
     app = aiohttp_web.Application()
     app.router.add_post("/api/cdm/{action:delete}", web.cdm_action)
@@ -20765,7 +20769,6 @@ def test_cdm_add_api_takes_a_device_file_up_to_its_limit_and_states_the_limit_pa
     paths = (conf, *cdm.folders(conf))
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm-tests.json")
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     web.sonarr_sync.set_engine(FakeEngine(services=[]))
     app = aiohttp_web.Application()  # as web.app: no client_max_size of its own
     app.router.add_post("/api/cdm/{action:add}", web.cdm_action)
@@ -20825,9 +20828,27 @@ def test_cdm_route_and_remote_metadata_only_expose_drm_levels(tmp_path, monkeypa
         "  - {name: numeric, system_id: 26830, security_level: 3000}\n"
         "  - {name: too_large, security_level: 12345}\n"
     )
+    from Cryptodome.PublicKey import RSA
+    from pywidevine.device import Device as WidevineDevice
+    from pywidevine.device import DeviceTypes
+    from pywidevine.license_protocol_pb2 import ClientIdentification, DrmCertificate, SignedDrmCertificate
+
+    def _wvd(level: int) -> bytes:
+        key = RSA.generate(1024)
+        cert = DrmCertificate(system_id=22590)
+        signed = SignedDrmCertificate(drm_certificate=cert.SerializeToString())
+        cid = ClientIdentification(token=signed.SerializeToString())
+        return WidevineDevice(
+            type_=DeviceTypes.ANDROID,
+            security_level=level,
+            flags=None,
+            private_key=key.export_key("DER"),
+            client_id=cid.SerializeToString(),
+        ).dumps()
+
     paths = (conf, *cdm.folders(conf))
-    cdm.add(*paths, "valid.wvd", b"WVD\x02\x02\x03")
-    cdm.add(*paths, "out_of_range.wvd", b"WVD\x02\x02\x0a")
+    cdm.add(*paths, "valid.wvd", _wvd(3))
+    cdm.add(*paths, "out_of_range.wvd", _wvd(10))
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     web.sonarr_sync.set_engine(FakeEngine(services=[]))
 
@@ -20885,7 +20906,6 @@ def test_cdm_api_masks_config_credentials_in_device_test_errors(
     cache = tmp_path / "cdm_tests.json"
     monkeypatch.setattr(web, "CDM_TESTS", cache)
     monkeypatch.setitem(web.sonarr_sync.SETTINGS, "downloader_config_dir", str(tmp_path))
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
 
     def call(kind, name, **_):
         if rotate:
@@ -20943,7 +20963,6 @@ def test_cdm_api_masks_single_char_rotated_credentials(tmp_path, monkeypatch, so
     cache = tmp_path / "cdm_tests.json"
     monkeypatch.setattr(web, "CDM_TESTS", cache)
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
 
     def call(kind, name, **_):
         conf.write_text("auth: {headers: [z]}\ncdm: {NF: old}\n")
@@ -21043,7 +21062,6 @@ def test_cdm_api_masks_url_credentials_in_prose(tmp_path, monkeypatch, credentia
     cdm.add(*paths, "old.wvd", b"WVD")
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm_tests.json")
-    monkeypatch.setattr(web, "cdm_details", lambda: ({}, None))
     fake = FakeEngine(services=[])
     fake.on_call("cdm.test_device", lambda kind, name, **_: CdmTestResult(ok=False, error=error))
     web.sonarr_sync.set_engine(fake)
@@ -21091,9 +21109,14 @@ def test_cdm_diagnostic_paths_mask_short_credentials(tmp_path, monkeypatch, sour
 
     fake = FakeEngine(services=[])
 
-    def list_devices(**_):
+    def inventory_devices(wvds=None, prds=None, **_):
         if source == "alert":
-            return []
+            from downstream.downloader.core.cdm.inventory import scan_local_devices
+
+            items = scan_local_devices(wvds, prds, inspect=False)
+            for item in items:
+                item["info"] = {"kind": "playready", "name": item["name"], "level": "SL3000"}
+            return items
         conf.write_text(initial.replace("q4, q7, at", "z82"))
         raise _engine_error(error)
 
@@ -21105,7 +21128,7 @@ def test_cdm_diagnostic_paths_mask_short_credentials(tmp_path, monkeypatch, sour
         conf.write_text(initial.replace("q4, q7, at", "z82"))
         raise _engine_error(error)
 
-    fake.on_call("cdm.list_devices", list_devices)
+    fake.on_call("cdm.inventory", inventory_devices)
     fake.on_call("cdm.test_device", test_device)
     fake.on_call("cdm.reprovision_playready", reprovision)
     web.sonarr_sync.set_engine(fake)
@@ -21155,6 +21178,69 @@ def test_empty_cdm_routes_do_not_satisfy_download_preflight(route):
     assert no_cdm("NF", engine=engine).startswith("No CDM for NF")
     engine = FakeEngine(config=EngineConfig(cdm={"default": route, "NF": "none"})).sync()
     assert not no_cdm("NF", engine=engine)
+
+
+def test_cdm_test_and_reprovision_target_mounted_cdm_paths(tmp_path, monkeypatch):
+    """Mounted downloader_config_dir actions target the same wvds/prds folders shown by cdm_state."""
+    from aiohttp import web as aiohttp_web
+    from aiohttp.test_utils import TestClient, TestServer
+    from downstream.downloader.core.engine import CdmReprovisionResult
+    from downstream.web import cdm, web
+
+    mounted = tmp_path / "mounted"
+    conf = mounted / "downstream.yaml"
+    mounted.mkdir()
+    conf.write_text("cdm: {}\n")
+    wvds, prds = cdm.folders(conf)
+    cdm.add(conf, wvds, prds, "tv.prd", b"PRD")
+    monkeypatch.setattr(web, "cdm_paths", lambda: (conf, wvds, prds))
+    monkeypatch.setattr(web, "CDM_TESTS", tmp_path / "cdm_tests.json")
+    seen_test: list[tuple[Path | None, Path | None]] = []
+    seen_reprov: list[tuple[Path | None, Path | None]] = []
+
+    fake = FakeEngine(services=[])
+    fake.on_call(
+        "cdm.test_device",
+        lambda kind, name, *, wvds=None, prds=None, **_: (
+            seen_test.append((wvds, prds)) or CdmTestResult(ok=True, keys=1)
+        ),
+    )
+    fake.on_call(
+        "cdm.reprovision_playready",
+        lambda name, *, wvds=None, prds=None, **_: (
+            seen_reprov.append((wvds, prds))
+            or CdmReprovisionResult(backup="tv.backup.bak", device={"kind": "playready", "name": name})
+        ),
+    )
+    web.sonarr_sync.set_engine(fake)
+    app = aiohttp_web.Application()
+    app.router.add_post("/api/cdm/test", web.cdm_test)
+    app.router.add_post("/api/cdm/reprovision", web.cdm_reprovision)
+    app.router.add_get("/api/cdm/routes", web.list_cdm_routes)
+
+    async def go():
+        async with TestClient(TestServer(app)) as client:
+            r_test = await client.post("/api/cdm/test", json={"kind": "PlayReady", "name": "tv"})
+            r_reprov = await client.post("/api/cdm/reprovision", json={"name": "tv"})
+            r_routes = await client.get("/api/cdm/routes")
+            assert (r_test.status, r_reprov.status, r_routes.status) == (200, 200, 200)
+            assert [d["name"] for d in (await r_routes.json())["devices"]] == ["tv"]
+            assert seen_test == [(wvds, prds)]
+            assert seen_reprov == [(wvds, prds)]
+
+            # Broken mounted YAML must fail instead of falling back to the live Engine's directories
+            def _broken_paths():
+                raise cdm.BrokenYaml("downstream.yaml has a syntax error: fix it in Settings or in the file")
+
+            monkeypatch.setattr(web, "cdm_paths", _broken_paths)
+            r_test_bad = await client.post("/api/cdm/test", json={"kind": "PlayReady", "name": "tv"})
+            r_reprov_bad = await client.post("/api/cdm/reprovision", json={"name": "tv"})
+            assert r_test_bad.status == 502 and "syntax error" in await r_test_bad.text()
+            assert r_reprov_bad.status == 400 and "syntax error" in await r_reprov_bad.text()
+
+    asyncio.run(go())
+    assert seen_test == [(wvds, prds)]
+    assert seen_reprov == [(wvds, prds)]
 
 
 @pytest.mark.parametrize(
