@@ -1,9 +1,5 @@
 # DownStream
 
-- Domain terms (`Engine`, `Service`, `Relay`, `Job`): read `GLOSSARY.md` before naming new modules or writing issue/PR copy.
-- Parked provider blockers (Stan UHD, Netflix SL3000/pairing/MSL, Apple TV+ QR): check `docs/services/IMPOSSIBLE.md` before proposing work in those areas.
-- Public repository (`Artic0din/DownStream`): report security findings in chat rather than opening public GitHub issues.
-
 ## Checks
 
 - `uv run ruff check conftest.py downstream tests tools`

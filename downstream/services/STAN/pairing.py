@@ -3,8 +3,7 @@
 Mirrors the Android TV app: mint a guest session with a TV device profile,
 generate an activation code the account approves at stan.com.au/activate,
 then poll the code URL until approval returns a paired session token. The
-contract was mined from the official 5.24.0 APKM (see
-reference/stan-androidtv-contract.md) and verified live.
+contract was mined from the official Stan Android TV 5.24.0 APKM and verified live.
 """
 
 from __future__ import annotations
