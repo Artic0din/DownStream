@@ -1145,6 +1145,106 @@ def test_job_history_keeps_the_skipped_titles(tmp_path: Path, manager: DownloadQ
     assert entry["skipped_titles"] == job.skipped_titles
 
 
+def test_job_history_trim_and_delete_rewrite_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager
+) -> None:
+    import os
+
+    from downstream.downloader.core.api import download_manager
+
+    history = tmp_path / "api_history.jsonl"
+    monkeypatch.setattr(download_manager, "history_path", lambda: history)
+    monkeypatch.setattr(download_manager, "history_limit", lambda: 5)
+    monkeypatch.setattr(download_manager, "_history_appends_since_trim", 15)
+
+    for index in range(17):
+        job = manager.create_job("EXAMPLE", f"t-{index}")
+        job.status = JobStatus.COMPLETED
+        download_manager.record_job_history(job)
+
+    entries = download_manager.read_job_history(limit=100)
+    assert len(entries) == 5
+    before_text = history.read_text(encoding="utf-8")
+    target_id = entries[0]["job_id"]
+
+    # A failure during atomic replace must never zero-byte truncate the existing history file.
+    def fail_replace(_src: str | os.PathLike[str], _dst: str | os.PathLike[str]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    assert download_manager.delete_job_history(target_id) is False
+    assert history.read_text(encoding="utf-8") == before_text
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_job_history_concurrent_record_and_delete_drops_no_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager
+) -> None:
+    import threading
+
+    from downstream.downloader.core.api import download_manager
+
+    history = tmp_path / "api_history.jsonl"
+    monkeypatch.setattr(download_manager, "history_path", lambda: history)
+    monkeypatch.setattr(download_manager, "history_limit", lambda: 500)
+    monkeypatch.setattr(download_manager, "_history_appends_since_trim", 0)
+
+    to_delete: list[str] = []
+    for index in range(20):
+        job = manager.create_job("EXAMPLE", f"seed-{index}")
+        job.status = JobStatus.COMPLETED
+        download_manager.record_job_history(job)
+        to_delete.append(job.job_id)
+
+    added_ids: list[str] = []
+    new_jobs: list[DownloadJob] = []
+    for index in range(30):
+        job = manager.create_job("EXAMPLE", f"new-{index}")
+        job.status = JobStatus.COMPLETED
+        new_jobs.append(job)
+        added_ids.append(job.job_id)
+
+    barrier = threading.Barrier(2)
+
+    def delete_worker() -> None:
+        barrier.wait()
+        for job_id in to_delete:
+            assert download_manager.delete_job_history(job_id) is True
+
+    def record_worker() -> None:
+        barrier.wait()
+        for job in new_jobs:
+            download_manager.record_job_history(job)
+
+    t_del = threading.Thread(target=delete_worker)
+    t_rec = threading.Thread(target=record_worker)
+    t_del.start()
+    t_rec.start()
+    t_del.join(timeout=30)
+    t_rec.join(timeout=30)
+    assert not t_del.is_alive() and not t_rec.is_alive()
+
+    remaining_ids = {entry["job_id"] for entry in download_manager.read_job_history(limit=500)}
+    assert remaining_ids == set(added_ids)
+
+
+def test_delete_job_history_preserves_non_object_json_lines_for_owner_scoped_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager
+) -> None:
+    from downstream.downloader.core.api import download_manager
+
+    history = tmp_path / "api_history.jsonl"
+    monkeypatch.setattr(download_manager, "history_path", lambda: history)
+    history.write_text("[1, 2, 3]\n", encoding="utf-8")
+
+    job = manager.create_job("EXAMPLE", "t1", owner_key="secret-owner")
+    job.status = JobStatus.COMPLETED
+    download_manager.record_job_history(job)
+
+    assert download_manager.delete_job_history(job.job_id, owner=download_manager.owner_id("secret-owner")) is True
+    assert history.read_text(encoding="utf-8").splitlines() == ["[1, 2, 3]"]
+
+
 @pytest.mark.parametrize("carrier", ["error", "cause", "none"])
 def test_a_download_error_keeps_the_code_its_raiser_named(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carrier: str

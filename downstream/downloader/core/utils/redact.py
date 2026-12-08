@@ -1,4 +1,13 @@
-"""Helpers for masking secrets in text destined for logs or API responses."""
+"""Unified secret redaction for DownStream logs, Engine errors, and public web responses.
+
+One complete secret-pattern set with two explicit presets:
+- ``RedactionPreset.LOG`` (``"log"``): masks embedded credentials, auth/API/cookie headers,
+  sensitive query/key-value params, and known secrets while preserving non-secret query params
+  for CLI/log diagnostics.
+- ``RedactionPreset.PUBLIC`` (``"public"``): applies the same secret patterns, strips all URL
+  query strings and sensitive fragments, and redacts local filesystem path prefixes for
+  browser-facing or externally visible messages.
+"""
 
 from __future__ import annotations
 
@@ -6,48 +15,303 @@ import logging
 import re
 import sys
 from collections.abc import Iterable
+from enum import Enum
 from pathlib import Path
-from typing import overload
-from urllib.parse import urlsplit, urlunsplit
+from typing import Literal, overload
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 REDACTED = "***"
 
-# user:pass@ userinfo embedded in any URL (proxy URLs, remote server URLs)
+
+class RedactionPreset(str, Enum):
+    """Redaction surface presets sharing one complete secret-pattern set."""
+
+    LOG = "log"
+    PUBLIC = "public"
+
+
+PresetName = RedactionPreset | Literal["log", "public"]
+
+# user:pass@ userinfo embedded in any URL (proxy URLs, remote server URLs).
+# Kept exported for direct callers scrubbing standalone proxy strings.
 URL_USERINFO_RE = re.compile(r"(?<=://)[^/@]+@")
 
-# secret-bearing query parameters in URLs that end up in free text; the affixes catch
-# access_token=, client_secret=, api-key= - "_" is a word character, so \b alone misses them
-# device codes and Authorization headers too: a device-approval failure can echo them
+# http://user:password@host through the last @ before a path: a password may hold @, ? or #.
+CREDENTIALS = re.compile(r"//[^/\s]+@")
+CREDENTIALS_WITH_REST = re.compile(r"//([^/\s]+)@((?:[^\s\"<>\\]|\\(?!\"))*)")
+
+# Secret-bearing query parameters and key=value pairs in free text.
+# Scanned linearly via KEY_EQ_RE (one pass over key= tokens) and classified with
+# _SENSITIVE_PARAM_KEY_RE to avoid both quadratic backtracking and non-secret keys swallowing
+# subsequent semicolon-delimited secret params (e.g. "?a=1;device_code=secret").
+KEY_EQ_RE = re.compile(r"(?<![\w-])([\w-]+)=")
+_SENSITIVE_VAL_RE = re.compile(r"[^&#\s\"]+")
+_SENSITIVE_PARAM_KEY_RE = re.compile(
+    r"(?i)(?:password|passwd|pwd|token|api[_-]?key|secret|^(?:device[_-]?(?:code|id|secret)|auth(?:orization)?)$)"
+)
+# Exported compatibility pattern for callers referencing the combined regex.
 SENSITIVE_QUERY_PARAM_RE = re.compile(
-    r"(?i)(?<![\w-])([\w-]*(?:password|passwd|pwd|token|api[_-]?key|secret)[\w-]*"
-    r"|device[_-]?(?:code|id|secret)|auth(?:orization)?)=([^&#\s\"']+)"
+    r"(?i)(?<![\w-])((?:[\w-]*(?:password|passwd|pwd|token|api[_-]?key|secret)[\w-]*"
+    r"|device[_-]?(?:code|id|secret)|auth(?:orization)?)=)([^&#\s\"]+)"
 )
+# Legacy alias used by web/files.py re-exports.
+SENSITIVE_QUERY = SENSITIVE_QUERY_PARAM_RE
 
-# an Authorization header echoed into free text ("Authorization: Bearer <token>", {"authorization": "Basic <b64>"})
-# and a bare "Bearer <token>": a downloader or service error line can carry one nobody registered as a secret.
-# A Digest or OAuth value is a comma-separated list of name=value or name="value" (\"value\" in JSON) parameters.
-AUTH_TOKEN = r"[^\s\"',;]+"
-AUTH_PARAM = rf"[\w-]+=(?:\\?\"[^\"]*\"|{AUTH_TOKEN})"
+# An Authorization header echoed into free text ("Authorization: Bearer <token>",
+# {"authorization": "Basic <b64>"}), and a bare "Bearer <token>".
+# Parameter-list parsing is reserved for Digest/OAuth schemes so base64 padding ("Basic YTpiYw==,tail")
+# is never misparsed as a name=value parameter. Raw tokens allow internal semicolons and commas while
+# stopping before a comma followed by whitespace or end-of-string ("Bearer abc, then more").
+AUTH_PARAM_VAL = r"[^\s\"',]+"
+AUTH_TOKEN = r"(?:[^\s\"',]|,(?!\s|$))+"
+AUTH_PARAM = rf"[\w-]+=(?:\\?\"[^\"]*\"|{AUTH_PARAM_VAL})"
 AUTHORIZATION_RE = re.compile(
-    r"(?i)\b(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:[\w-]+[ \t]+)?|bearer[ \t]+)"
-    rf"(?:{AUTH_PARAM}(?:[ \t]*,[ \t]*{AUTH_PARAM})*|{AUTH_TOKEN})"
+    r"(?i)\b(?:"
+    rf"(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:digest|oauth)[ \t]+){AUTH_PARAM}(?:[ \t]*,[ \t]*{AUTH_PARAM})*"
+    rf"|(authorization[\"']?[ \t]*:[ \t]*[\"']?(?:[\w-]+[ \t]+)?|bearer[ \t]+){AUTH_TOKEN}"
+    r")"
+)
+
+# API-key style headers: quote-aware forms for JSON/dict reprs first (independent key/value quotes),
+# then full non-whitespace raw HTTP tokens.
+API_KEY_HEADER_JSON_DQ_RE = re.compile(
+    r'(?i)\b((?:X-Api-Key|X-Secret-Key|Api-Key)["\'][ \t]*:[ \t]*")(?:\\.|[^"\\\r\n])+'
+)
+API_KEY_HEADER_JSON_SQ_RE = re.compile(
+    r"(?i)\b((?:X-Api-Key|X-Secret-Key|Api-Key)[\"'][ \t]*:[ \t]*')(?:\\.|[^'\\\r\n])+"
+)
+API_KEY_HEADER_RE = re.compile(r"(?i)\b((?:X-Api-Key|X-Secret-Key|Api-Key):[ \t]*)\S+")
+
+# Cookie / Set-Cookie headers (JSON/dict quoted forms first, then raw HTTP lines).
+COOKIE_HEADER_JSON_DQ_RE = re.compile(r'(?i)\b((?:Set-)?Cookie["\'][ \t]*:[ \t]*")(?:\\.|[^"\\\r\n])+')
+COOKIE_HEADER_JSON_SQ_RE = re.compile(r"(?i)\b((?:Set-)?Cookie[\"'][ \t]*:[ \t]*')(?:\\.|[^'\\\r\n])+")
+COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-)?Cookie:)[ \t]*[^\r\n]+")
+
+# Combined raw HTTP header pattern kept exported for compatibility with web/files.py.
+SENSITIVE_HEADER = re.compile(
+    r"\b(Authorization:[ \t]*(?:Bearer|Basic)[ \t]+|(?:X-Api-Key|X-Secret-Key|Api-Key):[ \t]*)\S+"
+    r"|\b((?:Set-)?Cookie:)[ \t]*[^\r\n]+",
+    re.IGNORECASE,
+)
+
+# A query after anything (absolute URL, relative URL like "/seg.mp4?...", JSON-escaped URL, bare filename),
+# never the ? ending a sentence; a fragment after a path, or one carrying a value. Strictly linear on any text.
+URL_QUERY = re.compile(r"(?<=\S)\?(?:[^\s\"<>\\]|\\(?!\"))+")
+URL_FRAGMENT = re.compile(r"(?<![^\s\"<>#])([^\s\"<>#]+)(#(?:[^\s\"<>\\]|\\(?!\"))*)")
+
+PRIVATE_QUERY_KEY = re.compile(
+    r"[?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|key|auth|secret|password|passwd|"
+    r"sig|signature|session|jwt|credential|device[_-]?(?:code|id|secret))(?:=|[&#]|$)",
+    re.I,
 )
 
 
-def redact_text(text: str | None, secrets: Iterable[str] = ()) -> str | None:
+def _mask_userinfo(match: re.Match[str]) -> str:
+    seg = match.group(0)[2:-1]
+    before_q, sep, _ = seg.partition("?")
+    if sep and "@" not in before_q and (":" not in before_q or before_q.startswith("[")):
+        return match.group(0)
+    return f"//{REDACTED}@"
+
+
+def _mask_userinfo_public(match: re.Match[str]) -> str:
+    seg, after = match.group(1), match.group(2)
+    before_q, sep, after_q = seg.partition("?")
+    if sep:
+        if "@" not in before_q and (":" not in before_q or before_q.startswith("[")):
+            return match.group(0)
+        head = after.split("?", 1)[0]
+        host, colon, port = before_q.rpartition(":")
+        is_host_port = bool(colon and port.isdigit() and "." in host)
+        if is_host_port or ("@" in before_q and "=" in after_q) or "&" in head or "=" in head:
+            return f"//{REDACTED}" + after[len(after.rstrip(".,;:!?)'\"]")) :]
+    return f"//{REDACTED}@{after}"
+
+
+def _mask_sensitive_params(text: str) -> str:
+    if "=" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    for match in KEY_EQ_RE.finditer(text):
+        if match.start() < pos:
+            continue
+        if not _SENSITIVE_PARAM_KEY_RE.search(match.group(1)):
+            continue
+        val_match = _SENSITIVE_VAL_RE.match(text, match.end())
+        if val_match is None:
+            continue
+        val = val_match.group(0)
+        # Inspect the start of the enclosing whitespace-delimited token (independent of `pos`, so
+        # multi-parameter URLs like "<https://...?token=a&secret=b>prose" and single-quoted dict
+        # values like "{'url': 'https://...?token=k'}" preserve their closing delimiters).
+        token_start = match.start()
+        while token_start > 0 and not text[token_start - 1].isspace():
+            token_start -= 1
+        if token_start < match.start():
+            token_prefix = text[token_start : match.start()]
+            if token_prefix.count("<") > token_prefix.count(">") and ">" in val:
+                val = val.split(">", 1)[0]
+            if token_prefix.count("'") % 2 == 1 and "'" in val:
+                val = val.split("'", 1)[0]
+        parens = val.count(")") - val.count("(")
+        brackets = val.count("]") - val.count("[")
+        angles = val.count(">") - val.count("<")
+        end = len(val)
+        while end:
+            ch = val[end - 1]
+            if ch in ".,;:!?'\"":
+                end -= 1
+            elif ch == ")" and parens > 0:
+                parens -= 1
+                end -= 1
+            elif ch == "]" and brackets > 0:
+                brackets -= 1
+                end -= 1
+            elif ch == ">" and angles > 0:
+                angles -= 1
+                end -= 1
+            else:
+                break
+        if end:
+            out.append(text[pos : match.end()])
+            out.append(REDACTED)
+            pos = match.end() + end
+        else:
+            out.append(text[pos : match.end()])
+            out.append(REDACTED)
+            pos = match.end() + len(val)
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _strip_query(match: re.Match[str], placeholder: str = "") -> str:
+    token = match.group(0)
+    core = token.rstrip(".,;:!?)'\"]")
+    if not core:
+        return token
+    return placeholder + token[len(core) :]
+
+
+def _strip_fragment(match: re.Match[str]) -> str:
+    prefix, frag = match.group(1), match.group(2)
+    if "/" not in prefix and "=" not in frag:
+        return match.group(0)
+    return prefix + frag[len(frag.rstrip(".,;:!?)'\"]")) :]
+
+
+def strip_url_secrets(text: str, query_placeholder: str = "") -> str:
+    """Strip URL queries (or replace with ``query_placeholder``) and sensitive fragments in linear time."""
+    if "?" in text:
+        text = URL_QUERY.sub(lambda m: _strip_query(m, query_placeholder), text)
+    if "#" in text:
+        text = URL_FRAGMENT.sub(_strip_fragment, text)
+    return text
+
+
+def _mask_headers(text: str) -> str:
+    text = AUTHORIZATION_RE.sub(lambda match: f"{match.group(1) or match.group(2)}{REDACTED}", text)
+    text = API_KEY_HEADER_JSON_DQ_RE.sub(rf"\1{REDACTED}", text)
+    text = API_KEY_HEADER_JSON_SQ_RE.sub(rf"\1{REDACTED}", text)
+    text = API_KEY_HEADER_RE.sub(rf"\1{REDACTED}", text)
+    text = COOKIE_HEADER_JSON_DQ_RE.sub(rf"\1{REDACTED}", text)
+    text = COOKIE_HEADER_JSON_SQ_RE.sub(rf"\1{REDACTED}", text)
+    text = COOKIE_HEADER_RE.sub(rf"\1 {REDACTED}", text)
+    return text
+
+
+def _normalize_preset(preset: PresetName) -> RedactionPreset:
+    if isinstance(preset, RedactionPreset):
+        return preset
+    try:
+        return RedactionPreset(preset)
+    except ValueError as error:
+        raise ValueError(f"Unknown redaction preset: {preset!r}") from error
+
+
+@overload
+def redact(
+    text: str,
+    *,
+    preset: PresetName = RedactionPreset.LOG,
+    secrets: Iterable[str] = (),
+    redact_paths: bool | None = None,
+) -> str: ...
+@overload
+def redact(
+    text: None,
+    *,
+    preset: PresetName = RedactionPreset.LOG,
+    secrets: Iterable[str] = (),
+    redact_paths: bool | None = None,
+) -> None: ...
+def redact(
+    text: str | None,
+    *,
+    preset: PresetName = RedactionPreset.LOG,
+    secrets: Iterable[str] = (),
+    redact_paths: bool | None = None,
+) -> str | None:
+    """Redact secrets from ``text`` using the shared pattern set and an explicit preset.
+
+    - ``preset="log"``: masks URL userinfo, Authorization/Bearer/API-key/Cookie headers,
+      sensitive query/key-value parameters, and explicit ``secrets`` while keeping non-secret
+      query parameters readable. Defaults ``redact_paths=False``.
+    - ``preset="public"``: applies all secret patterns, strips all URL query strings and
+      sensitive fragments, and defaults ``redact_paths=True``.
     """
-    Mask URL userinfo, secret-bearing query parameters, Authorization header values, and any
-    known secret strings inside a free-text value before downstream logs or serializes it.
-    """
+    resolved = _normalize_preset(preset)
     if not isinstance(text, str) or not text:
         return text
-    text = URL_USERINFO_RE.sub(f"{REDACTED}@", text)
-    text = SENSITIVE_QUERY_PARAM_RE.sub(rf"\1={REDACTED}", text)
-    text = AUTHORIZATION_RE.sub(rf"\1{REDACTED}", text)
+
+    if resolved is RedactionPreset.PUBLIC:
+        text = CREDENTIALS_WITH_REST.sub(_mask_userinfo_public, text)
+    else:
+        text = CREDENTIALS.sub(_mask_userinfo, text)
+
+    text = _mask_headers(text)
+    text = _mask_sensitive_params(text)
+
     # longest first so substrings don't survive partial replacement
     for secret in sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True):
         text = text.replace(secret, REDACTED)
+
+    if resolved is RedactionPreset.PUBLIC:
+        text = strip_url_secrets(text)
+
+    should_redact_paths = (resolved is RedactionPreset.PUBLIC) if redact_paths is None else redact_paths
+    if should_redact_paths:
+        text = redact_path(text)
+
     return text
+
+
+@overload
+def redact_text(text: str, secrets: Iterable[str] = ()) -> str: ...
+@overload
+def redact_text(text: None, secrets: Iterable[str] = ()) -> None: ...
+def redact_text(text: str | None, secrets: Iterable[str] = ()) -> str | None:
+    """Mask secrets in free text under the ``log`` preset (preserving non-secret query params)."""
+    return redact(text, preset=RedactionPreset.LOG, secrets=secrets, redact_paths=False)
+
+
+def mask_credentials(text: object) -> str:
+    """Credentials in URLs, headers, and sensitive params masked; non-secret queries preserved."""
+    return redact(str(text), preset=RedactionPreset.LOG, redact_paths=False)
+
+
+def no_credentials(text: object) -> str:
+    """Public message under the ``public`` preset: secrets masked, URL queries/fragments stripped, local paths hidden."""
+    return redact(str(text), preset=RedactionPreset.PUBLIC, redact_paths=True)
+
+
+def display_argument(value: str) -> str:
+    """Display one CLI argument safely: hide whole value if it carries a private query key, else mask credentials."""
+    if PRIVATE_QUERY_KEY.search(unquote(value)):
+        return REDACTED
+    return mask_credentials(value)
 
 
 PROXY_USERINFO_RE = re.compile(r"(^|://)[^:/@]+(?::[^/@]*)?@")
@@ -189,4 +453,4 @@ def redact_secrets(text: str | None) -> str | None:
     collapsed URL hides nothing from them. It only removes the useful part of a message like
     ``404 Not Found: <url>``. Use ``redact_all`` for a debug log file that other people read.
     """
-    return redact_path(redact_text(text))
+    return redact(text, preset=RedactionPreset.LOG, redact_paths=True)

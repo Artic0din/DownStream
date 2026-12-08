@@ -27,6 +27,7 @@ from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState, failure_after
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.notifications import notify_outcome
+from downstream.downloader.core.utils.atomic_io import exclusive_file_lock, write_atomic
 from downstream.downloader.core.utils.redact import REDACTED, URL_USERINFO_RE, redact_all, redact_path, redact_text
 
 if TYPE_CHECKING:
@@ -257,7 +258,11 @@ HISTORY_FIELDS = (
     "parameters",
     "error_message",
 )
-_history_appends_since_trim = 0  # module-level; record_job_history runs serialized on the event loop
+_history_appends_since_trim = 0  # guarded by _history_lock_path(path)
+
+
+def _history_lock_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.lock")
 
 
 def record_job_history(job: DownloadJob) -> None:
@@ -275,18 +280,18 @@ def record_job_history(job: DownloadJob) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(entry)
         limit = history_limit()
-        # Serialized on the manager's event loop, so append + periodic trim doesn't race.
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-        # Appending is O(1); only pay the full read-rewrite once appends drift past a slack
-        # margin, keeping the newest N.
-        if limit > 0:
-            _history_appends_since_trim += 1
-            if _history_appends_since_trim >= max(16, limit // 4):
-                _history_appends_since_trim = 0
-                existing = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                if len(existing) > limit:
-                    path.write_text("\n".join(existing[-limit:]) + "\n", encoding="utf-8")  # keep newest N
+        with exclusive_file_lock(_history_lock_path(path)):
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+            # Appending is O(1); only pay the full read-rewrite once appends drift past a slack
+            # margin, keeping the newest N via an atomic replacement so a crash never truncates.
+            if limit > 0:
+                _history_appends_since_trim += 1
+                if _history_appends_since_trim >= max(16, limit // 4):
+                    _history_appends_since_trim = 0
+                    existing = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    if len(existing) > limit:
+                        write_atomic(path, "\n".join(existing[-limit:]) + "\n")
     except OSError as e:
         log.warning(f"Could not write job history: {e}")
 
@@ -326,7 +331,7 @@ def read_job_history(limit: int = 100, service: str | None = None, owner: str | 
 
 
 def delete_job_history(job_id: str, allowed: set | None = None, owner: str | None = None) -> bool:
-    """Remove a history entry by job_id (rewriting the file). Returns True if it removed one.
+    """Remove a history entry by job_id (atomically rewriting the file under lock). Returns True if it removed one.
 
     When you give `allowed`, this function treats an entry outside the caller's service
     allowlist as absent (returns False), so a restricted API key cannot delete the entry.
@@ -335,31 +340,34 @@ def delete_job_history(job_id: str, allowed: set | None = None, owner: str | Non
     if not path.exists():
         return False
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as e:
-        log.warning(f"Could not read job history: {e}")
-        return False
-    kept: list[str] = []
-    deleted = False
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            entry = json.loads(stripped)
-        except json.JSONDecodeError:
-            kept.append(stripped)  # preserve corrupt lines untouched
-            continue
-        match = isinstance(entry, dict) and entry.get("job_id") == job_id
-        owned = owner is None or entry.get("owner") in (None, owner)
-        if match and owned and (allowed is None or str(entry.get("service") or "").upper() in allowed):
-            deleted = True
-            continue
-        kept.append(stripped)
-    if not deleted:
-        return False
-    try:
-        path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+        with exclusive_file_lock(_history_lock_path(path)):
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                return False
+            kept: list[str] = []
+            deleted = False
+            for line in lines:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    entry = json.loads(stripped)
+                except json.JSONDecodeError:
+                    kept.append(stripped)  # preserve corrupt lines untouched
+                    continue
+                if not isinstance(entry, dict):
+                    kept.append(stripped)
+                    continue
+                match = entry.get("job_id") == job_id
+                owned = owner is None or entry.get("owner") in (None, owner)
+                if match and owned and (allowed is None or str(entry.get("service") or "").upper() in allowed):
+                    deleted = True
+                    continue
+                kept.append(stripped)
+            if not deleted:
+                return False
+            write_atomic(path, "\n".join(kept) + ("\n" if kept else ""))
     except OSError as e:
         log.warning(f"Could not write job history: {e}")
         return False

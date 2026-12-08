@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tracemalloc
 from dataclasses import asdict, fields
@@ -122,6 +123,26 @@ def test_the_parent_reads_the_progress_file_once_per_change(tmp_path: Path) -> N
     ProgressFile(path)({"phase": "muxing"})
     update = worker.read_progress()
     assert update is not None and update["phase"] == "muxing"
+    assert worker.read_progress() is None
+
+
+def test_read_progress_detects_same_mtime_same_size_atomic_replace(tmp_path: Path) -> None:
+    path = tmp_path / "progress.json"
+    worker = WorkerProcess("j", SimpleNamespace(), {"progress": str(path)})  # type: ignore[arg-type]
+    sink = ProgressFile(path)
+
+    sink({"phase": "aaaa"})
+    first = worker.read_progress()
+    assert first is not None and first["phase"] == "aaaa"
+    first_stat = path.stat()
+
+    sink({"phase": "bbbb"})
+    os.utime(path, ns=(first_stat.st_mtime_ns, first_stat.st_mtime_ns))
+    second_stat = path.stat()
+    assert (second_stat.st_mtime_ns, second_stat.st_size) == (first_stat.st_mtime_ns, first_stat.st_size)
+
+    second = worker.read_progress()
+    assert second is not None and second["phase"] == "bbbb"
     assert worker.read_progress() is None
 
 

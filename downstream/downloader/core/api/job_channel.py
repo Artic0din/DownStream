@@ -31,6 +31,7 @@ from downstream.downloader.core.approval import ApprovalNotice
 from downstream.downloader.core.authentication import AuthenticationObservation
 from downstream.downloader.core.config import WORKER_CONFIG_ENV, config
 from downstream.downloader.core.temp import LOCK_NAME, claim
+from downstream.downloader.core.utils.atomic_io import FileStamp, file_stamp
 
 log = logging.getLogger("job_channel")
 
@@ -300,7 +301,7 @@ class WorkerProcess:
         self.directory = directory
         self.lock_fd = lock_fd
         self._output: asyncio.Task[tuple[bytes, bytes]] | None = None
-        self._progress_stat: tuple[int, int] | None = None
+        self._progress_stat: FileStamp | None = None
 
     @classmethod
     async def spawn(cls, payload: JobPayload) -> WorkerProcess:
@@ -366,8 +367,7 @@ class WorkerProcess:
     def read_progress(self) -> dict[str, Any] | None:
         """The progress record the worker wrote since the last read; None when the file did not change."""
         path = self.paths["progress"]
-        stat = os.stat(path)
-        key = (stat.st_mtime_ns, stat.st_size)
+        key = file_stamp(path)
         if key == self._progress_stat:
             return None
         with open(path, encoding="utf-8") as handle:

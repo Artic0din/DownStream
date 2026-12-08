@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import copy
-import fcntl
 import json
 import logging
 import os
 import stat
-import tempfile
+import tempfile  # noqa: F401 - kept on module for service test monkeypatches of tempfile.mkstemp
 import threading
-import time
 import weakref
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol, cast, overload
+
+from downstream.downloader.core.utils.atomic_io import (
+    PRIVATE,
+    exclusive_file_lock,
+    write_atomic,
+)
 
 
 __all__ = [
@@ -48,11 +52,23 @@ class SessionFileLockError(OSError):
 
 
 def _is_unsafe_session_stat(file_stat: os.stat_result) -> bool:
-    return (
-        not stat.S_ISREG(file_stat.st_mode)
-        or file_stat.st_uid != os.geteuid()
-        or bool(stat.S_IMODE(file_stat.st_mode) & 0o077)
-    )
+    if not stat.S_ISREG(file_stat.st_mode) or getattr(file_stat, "st_reparse_tag", 0) != 0:
+        return True
+    if hasattr(os, "geteuid"):
+        return file_stat.st_uid != os.geteuid() or bool(stat.S_IMODE(file_stat.st_mode) & 0o077)
+    return False
+
+
+def _reject_unsafe_leaf_without_nofollow(path: Path, label: str) -> None:
+    """When O_NOFOLLOW is unavailable (Windows), reject existing symlinks or NTFS reparse points before open."""
+    if hasattr(os, "O_NOFOLLOW"):
+        return
+    try:
+        leaf_stat = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(leaf_stat.st_mode) or getattr(leaf_stat, "st_reparse_tag", 0) != 0:
+        raise UnsafeSessionFileError(f"{label} must be a regular owner-only file: {path}")
 
 
 class ActivityBridge(Protocol):
@@ -87,117 +103,6 @@ def _canonical_session_path(session_path: Path) -> Path:
     return path.parent.resolve(strict=False) / path.name
 
 
-class _SessionFileLock:
-    """Re-entrant thread and process lock for one private Session File."""
-
-    def __init__(self, session_path: Path) -> None:
-        self._session_path = _canonical_session_path(session_path)
-        self._lock_path = self._session_path.with_name(f"{self._session_path.name}.lock")
-        self._thread_lock = threading.RLock()
-        self._depth = 0
-        self._descriptor: int | None = None
-
-    def acquire(
-        self,
-        timeout: float,
-        check_active: Callable[[], None] | None = None,
-        *,
-        provider: str | None = None,
-    ) -> None:
-        """Acquire the lock, checking cancellation while a competing run holds it."""
-        deadline = time.monotonic() + max(timeout, 0)
-        if not self._acquire_thread(deadline, check_active):
-            raise self._busy_error(provider)
-        try:
-            if self._depth == 0:
-                try:
-                    descriptor = self._acquire_process(deadline, check_active)
-                except OSError as error:
-                    target = provider or self._session_path.name
-                    raise SessionFileLockError(f"Could not acquire the private lock for {target}") from error
-                if descriptor is None:
-                    raise self._busy_error(provider)
-                self._descriptor = descriptor
-            self._depth += 1
-        except BaseException:
-            self._thread_lock.release()
-            raise
-
-    def release(self) -> None:
-        if self._depth <= 0:
-            raise RuntimeError("Private lock is not held")
-        self._depth -= 1
-        descriptor: int | None = None
-        if self._depth == 0:
-            descriptor, self._descriptor = self._descriptor, None
-        try:
-            if descriptor is not None:
-                os.close(descriptor)
-        finally:
-            self._thread_lock.release()
-
-    def _acquire_thread(self, deadline: float, check_active: Callable[[], None] | None) -> bool:
-        while True:
-            if check_active is not None:
-                check_active()
-            remaining = deadline - time.monotonic()
-            if self._thread_lock.acquire(timeout=max(0, min(SESSION_LOCK_POLL_SECONDS, remaining))):
-                return True
-            if remaining <= 0:
-                return False
-
-    def _acquire_process(self, deadline: float, check_active: Callable[[], None] | None) -> int | None:
-        self._session_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(
-            self._lock_path,
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-        )
-        try:
-            file_stat = os.fstat(descriptor)
-            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_uid != os.geteuid():
-                raise UnsafeSessionFileError(f"Private lock must be a regular owner-only file: {self._lock_path}")
-            if stat.S_IMODE(file_stat.st_mode) != 0o600:
-                os.fchmod(descriptor, 0o600)
-            while True:
-                if check_active is not None:
-                    check_active()
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return descriptor
-                except BlockingIOError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        os.close(descriptor)
-                        return None
-                    time.sleep(min(SESSION_LOCK_POLL_SECONDS, remaining))
-        except BaseException:
-            os.close(descriptor)
-            raise
-
-    @staticmethod
-    def _busy_error(provider: str | None) -> SessionFileBusyError:
-        if provider:
-            return SessionFileBusyError(f"{provider} private lock is temporarily unavailable; another run is active")
-        return SessionFileBusyError("Private lock is temporarily unavailable; another run is active")
-
-
-_session_locks: dict[str, _SessionFileLock] = {}
-_session_locks_guard = threading.Lock()
-
-
-def _session_file_lock(session_path: Path) -> _SessionFileLock:
-    """Return the process-local lock coordinating one canonical Session File path."""
-    canonical = _canonical_session_path(session_path)
-    canonical_path = str(canonical)
-    with _session_locks_guard:
-        lock = _session_locks.get(canonical_path)
-        if lock is None:
-            lock = _SessionFileLock(canonical)
-            _session_locks[canonical_path] = lock
-        return lock
-
-
 @contextmanager
 def _exclusive_session_lock(
     session_path: Path,
@@ -206,17 +111,49 @@ def _exclusive_session_lock(
     *,
     provider: str | None = None,
 ) -> Generator[None, None, None]:
-    lock = _session_file_lock(session_path)
-    lock.acquire(timeout=timeout, check_active=check_active, provider=provider)
-    try:
+    canonical = _canonical_session_path(session_path)
+    lock_path = canonical.with_name(f"{canonical.name}.lock")
+    _reject_unsafe_leaf_without_nofollow(lock_path, "Private lock")
+
+    def validate_fd(descriptor: int) -> None:
+        file_stat = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(file_stat.st_mode)
+            or getattr(file_stat, "st_reparse_tag", 0) != 0
+            or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+        ):
+            raise UnsafeSessionFileError(f"Private lock must be a regular owner-only file: {lock_path}")
+        if hasattr(os, "fchmod") and stat.S_IMODE(file_stat.st_mode) != PRIVATE:
+            os.fchmod(descriptor, PRIVATE)
+
+    def make_busy_error() -> SessionFileBusyError:
+        if provider:
+            return SessionFileBusyError(f"{provider} private lock is temporarily unavailable; another run is active")
+        return SessionFileBusyError("Private lock is temporarily unavailable; another run is active")
+
+    def make_lock_error(_error: OSError) -> SessionFileLockError:
+        target = provider or canonical.name
+        return SessionFileLockError(f"Could not acquire the private lock for {target}")
+
+    with exclusive_file_lock(
+        lock_path,
+        timeout=timeout,
+        poll_interval=SESSION_LOCK_POLL_SECONDS,
+        check_active=check_active,
+        mode=PRIVATE,
+        dir_mode=0o700,
+        posix_backend="flock",
+        validate_fd=validate_fd,
+        on_busy=make_busy_error,
+        on_lock_error=make_lock_error,
+    ):
         yield
-    finally:
-        lock.release()
 
 
 def _read_private_json(session_path: Path) -> JsonObject | None:
     """Read one owner-only regular JSON file without following a path race."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    _reject_unsafe_leaf_without_nofollow(session_path, "Private session")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         descriptor = os.open(session_path, flags)
     except FileNotFoundError:
@@ -255,34 +192,8 @@ def _write_private_json(session_path: Path, state: Mapping[str, object]) -> None
     else:
         if _is_unsafe_session_stat(existing):
             raise UnsafeSessionFileError(f"Private session must be a regular owner-only file: {session_path}")
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{session_path.name}.", dir=session_path.parent)
-    try:
-        os.fchmod(descriptor, 0o600)
-        session_file = os.fdopen(descriptor, "w", encoding="utf-8")
-        descriptor = -1
-        with session_file:
-            json.dump(state, session_file, separators=(",", ":"), sort_keys=True)
-            session_file.write("\n")
-            session_file.flush()
-            os.fsync(session_file.fileno())
-        os.replace(temporary_name, session_path)
-        try:
-            directory_descriptor = os.open(session_path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        except PermissionError:
-            # Write-and-search-only directories permit the replace but cannot be opened read-only for fsync.
-            return
-        try:
-            os.fsync(directory_descriptor)
-        finally:
-            os.close(directory_descriptor)
-    except BaseException:
-        if descriptor >= 0:
-            os.close(descriptor)
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
+    payload = json.dumps(state, separators=(",", ":"), sort_keys=True) + "\n"
+    write_atomic(session_path, payload, mode=PRIVATE, sync_dir=True)
 
 
 def _write_private_json_or_warn(session_path: Path, state: Mapping[str, object], *, service: str) -> bool:
