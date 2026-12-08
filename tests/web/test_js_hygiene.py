@@ -1,4 +1,4 @@
-"""Static hygiene check: forbid dead top-level helpers under downstream/static/js/."""
+"""Static hygiene check: forbid dead top-level helpers under downstream/web/static/js/."""
 
 from collections import Counter
 from pathlib import Path
@@ -7,7 +7,6 @@ import re
 ROOT = Path(__file__).resolve().parents[2]
 JS_DIR = ROOT / "downstream" / "web" / "static" / "js"
 INDEX_HTML = ROOT / "downstream" / "web" / "static" / "index.html"
-DEMO_JS = ROOT / "demo" / "demo.js"
 
 TOP_LEVEL_FUNC = re.compile(r"^(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_$]*)\s*\(")
 TOP_LEVEL_ARROW = re.compile(
@@ -18,13 +17,13 @@ IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_$]*\b")
 
 
 def test_no_unused_top_level_js_helpers():
+    assert JS_DIR.is_dir(), f"Missing JS directory: {JS_DIR}"
     js_files = sorted(JS_DIR.rglob("*.js"))
     sources = {p: p.read_text(encoding="utf8") for p in js_files}
     runtime_text = "\n".join(
         [
             *sources.values(),
             INDEX_HTML.read_text(encoding="utf8"),
-            DEMO_JS.read_text(encoding="utf8") if DEMO_JS.exists() else "",
         ]
     )
     counts = Counter(IDENT.findall(runtime_text))
@@ -39,6 +38,6 @@ def test_no_unused_top_level_js_helpers():
                 if counts[name] <= 1:
                     unused.append(f"{rel}:{lineno} `{name}`")
 
-    assert not unused, (
-        "Remove dead top-level JS helpers (unreferenced in static/js, index.html, or demo.js): " + ", ".join(unused)
+    assert not unused, "Remove dead top-level JS helpers (unreferenced in static/js or index.html): " + ", ".join(
+        unused
     )

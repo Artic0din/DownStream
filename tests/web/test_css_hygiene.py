@@ -1,12 +1,11 @@
-"""Static hygiene check: forbid unused CSS class selectors under downstream/static/css/."""
+"""Static hygiene check: forbid unused CSS class selectors under downstream/web/static/css/."""
 
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CSS_DIR = ROOT / "downstream" / "web" / "web" / "static" / "css"
-STATIC = ROOT / "downstream" / "web" / "web" / "static"
-DEMO_JS = ROOT / "demo" / "demo.js"
+CSS_DIR = ROOT / "downstream" / "web" / "static" / "css"
+STATIC = ROOT / "downstream" / "web" / "static"
 
 # `.foo.bar` yields both names; digits after a dot (1.4) stay out because the name must start with a letter.
 CLASS_SELECTOR = re.compile(r"\.([A-Za-z_][A-Za-z0-9_-]*)")
@@ -16,6 +15,7 @@ DYNAMIC_PREFIX = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*-)\$\{")
 
 
 def test_no_orphan_css_classes():
+    assert CSS_DIR.is_dir(), f"Missing CSS directory: {CSS_DIR}"
     css_classes: dict[str, str] = {}
     for path in sorted(CSS_DIR.rglob("*.css")):
         text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf8"), flags=re.S)
@@ -24,8 +24,6 @@ def test_no_orphan_css_classes():
             css_classes.setdefault(name, rel)
 
     runtime_parts = [p.read_text(encoding="utf8") for p in sorted(STATIC.rglob("*")) if p.suffix in {".js", ".html"}]
-    if DEMO_JS.exists():
-        runtime_parts.append(DEMO_JS.read_text(encoding="utf8"))
     runtime = "\n".join(runtime_parts)
     # shortcut: a name anywhere in JS/HTML (comment, string, property) counts as a use;
     # a hyphenated `${…}` prefix anywhere counts as a dynamic class builder. Parse the CSS/JS if either lets one through.
@@ -37,6 +35,4 @@ def test_no_orphan_css_classes():
         for name in css_classes
         if name not in refs and not any(name.startswith(prefix) for prefix in dynamic_prefixes)
     )
-    assert not orphans, "Remove unused CSS class selectors (unreferenced in static JS/HTML or demo.js): " + ", ".join(
-        orphans
-    )
+    assert not orphans, "Remove unused CSS class selectors (unreferenced in static JS/HTML): " + ", ".join(orphans)
