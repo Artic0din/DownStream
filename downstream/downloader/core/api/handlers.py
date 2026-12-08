@@ -928,7 +928,7 @@ async def lease_remote_service(
                             svc = done.result()
                         except BaseException:
                             return
-                        if svc is not None and (_lease.busy == 0 or _remote_pool.get(_lease.key) is not _lease):
+                        if svc is not None and _lease.busy == 0:
                             threading.Thread(target=close_remote_services, args=([svc],), daemon=True).start()
 
                     lease.setup_task.add_done_callback(_finalize_setup)

@@ -11967,6 +11967,13 @@ async def test_downloader(request):
     body = await json_object(request)
     if not trusted(request, body):
         raise web.HTTPForbidden(text="Enter the setup code first")
+    if (
+        str(body.get("downloader_mode") or "").strip().lower() == "remote"
+        or str(body.get("downloader_url") or "").strip()
+    ):
+        raise web.HTTPBadRequest(
+            text="Remote Downloader mode is no longer supported; DownStream runs the embedded Engine in-process."
+        )
     try:
         count = await check_downloader_async(_engine(request))
     except EngineError as e:

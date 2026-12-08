@@ -156,7 +156,7 @@ class EngineRuntime:
         try:
             return await fn(effective_policy)
         except EngineError as err:
-            if err.proxy_refused:
+            if effective_policy.is_internal and err.proxy_refused:
                 self.proxy_refused = PROXY_HINT
             raise
         except (Exception, SystemExit) as exc:
@@ -164,6 +164,6 @@ class EngineRuntime:
                 raise
             log.exception("Error in engine operation %s", operation)
             categorized_err = categorize_exception(exc, context={"operation": operation, **(context or {})})
-            if categorized_err.proxy_refused:
+            if effective_policy.is_internal and categorized_err.proxy_refused:
                 self.proxy_refused = PROXY_HINT
             raise categorized_err from None

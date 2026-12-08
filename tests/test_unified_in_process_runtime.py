@@ -1059,3 +1059,91 @@ async def test_reload_cancellation_holds_lock_and_drain_until_worker_exits(monke
         await task
     assert not store.draining
     assert not eng.runtime.reload_lock().locked()
+
+
+@pytest.mark.asyncio
+async def test_devin_review_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Cover PR #133 Devin Review findings: busy Relay reset, external proxy_refused isolation,
+    structured EngineError retries, and remote test_downloader rejection."""
+    import threading
+    from types import SimpleNamespace
+
+    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api.errors import EngineError
+    from downstream.downloader.core.api.key_policy import KeyPolicy
+    from downstream.downloader.core.engine import EmbeddedEngine
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+    from downstream.web import sync as web_sync
+
+    # 1. reset_remote_pool during blocked Relay setup keeps session open until last holder releases it.
+    entered = threading.Event()
+    release = threading.Event()
+    closed: list[Any] = []
+    fake_svc = SimpleNamespace(service_tag="AMZN")
+
+    def slow_setup(*_args, **_kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return fake_svc
+
+    monkeypatch.setattr(handlers, "setup_remote_service", slow_setup)
+    monkeypatch.setattr(handlers, "close_remote_services", lambda svcs: closed.extend(svcs))
+    monkeypatch.setattr(handlers, "_remote_pool", {})
+
+    lease_task = asyncio.create_task(
+        handlers.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t1", None)
+    )
+    await asyncio.to_thread(entered.wait, 5.0)
+    handlers.reset_remote_pool()
+    release.set()
+    lease = await lease_task
+    assert lease.dead is True
+    assert closed == []
+    await handlers.release_remote_service(lease)
+    assert closed == [fake_svc]
+
+    # 2. External REST caller's proxy_refused must NOT pollute embedded EngineRuntime.proxy_refused.
+    eng = EmbeddedEngine()
+    ext_policy = KeyPolicy(entry={}, serve={}, caller_key="rest-client", is_internal=False)
+
+    async def _fail_proxy(_pol: KeyPolicy) -> None:
+        raise EngineError(APIErrorCode.FORBIDDEN, "proxy denied", proxy_refused=True)
+
+    with pytest.raises(EngineError):
+        await eng.runtime.run("test_ext_proxy", _fail_proxy, policy=ext_policy)
+    assert eng.runtime.proxy_refused == ""
+
+    with pytest.raises(EngineError):
+        await eng.runtime.run("test_int_proxy", _fail_proxy, policy=KeyPolicy.internal())
+    assert eng.runtime.proxy_refused != ""
+
+    # 3. sync.retrying retries transient structured EngineError (SERVER_DRAINING / HTTP 424) even without code in message.
+    attempts = 0
+    sleeps: list[float] = []
+
+    def flaky_run_job(_payload, _run, **_kw):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise EngineError(APIErrorCode.SERVER_DRAINING, "reloading now", retryable=True)
+        if attempts == 2:
+            raise EngineError(APIErrorCode.AUTH_FAILED, "upstream relay failed", http_status=424)
+        return ["/tmp/out.mkv"]
+
+    monkeypatch.setattr(web_sync, "run_job", flaky_run_job)
+    assert web_sync.retrying({"service": "AMZN"}, None, sleeps.append) == ["/tmp/out.mkv"]
+    assert attempts == 3
+    assert len(sleeps) == 2
+
+    # 4. /api/downloader/test rejects remote mode / downloader_url instead of reporting local services.
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    app = web_mod.app
+    async with TestClient(TestServer(app)) as client:
+        headers = {"X-DownStream": "1"}
+        r_remote = await client.post(
+            "/api/downloader/test",
+            json={"setup_code": web_mod.SETUP_CODE, "downloader_mode": "remote", "downloader_url": "http://bad:8786"},
+            headers=headers,
+        )
+        assert r_remote.status == 400
+        assert "no longer supported" in (await r_remote.text())

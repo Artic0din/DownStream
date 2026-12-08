@@ -3738,7 +3738,21 @@ def retrying(payload: dict, run: EpisodeRun | None, sleep, *, job_id: str | None
                     run.card["attempts"] = run.card.get("attempts", 1) + 1
                 sleep(5)
                 continue
-            if wait is None or getattr(e, "status", "failed") == "cancelled" or not TRANSIENT.search(cause):
+            transient_engine_error = isinstance(e, EngineError) and (
+                e.retryable
+                or e.code
+                in (
+                    APIErrorCode.NETWORK_ERROR,
+                    APIErrorCode.SERVICE_UNAVAILABLE,
+                    APIErrorCode.SERVER_DRAINING,
+                )
+                or e.http_status in (424, 502, 503, 504)
+            )
+            if (
+                wait is None
+                or getattr(e, "status", "failed") == "cancelled"
+                or not (transient_engine_error or TRANSIENT.search(cause))
+            ):
                 raise
             if run:
                 run.say(f"\r\n\x1b[33mTemporary failure ({cause[:120]}): trying again in {wait} s\x1b[0m")
