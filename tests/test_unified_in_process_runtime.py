@@ -2,8 +2,8 @@
 
 Covers Phase 4 DoD criteria:
 1. Single-process verification (zero `serve` daemon subprocesses in process tree) and zero self-HTTP
-   loopback sockets while UI/sync exercises `/api/downloader/test`, `DOWNLOADER.services()`,
-   `DOWNLOADER.health()`, `DOWNLOADER.config()`, and `DOWNLOADER.jobs()`.
+   loopback sockets while UI/sync exercises `/api/downloader/test`, `engine.system.services()`,
+   `engine.system.health()`, `engine.system.config()`, and `engine.jobs.list()`.
 2. Per-job `WorkerProcess` (`job_channel.py` `start_new_session=True` + `os.killpg`) cancellation
    regression through the unified server's `DownloadManager`, including a `SIGTERM`-ignoring
    grandchild process killed cleanly via process-group `SIGKILL`.
@@ -35,7 +35,9 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 
 from downstream.downloader.core.api.download_manager import DownloadQueueManager
+from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.api.job_channel import WorkerProcess
+from downstream.downloader.core.api.key_policy import KeyPolicy, invalidate_internal_policy
 from downstream.server import create_app
 
 
@@ -111,12 +113,13 @@ async def test_single_process_zero_serve_subprocesses_and_zero_self_http_loopbac
 
         monkeypatch.setattr(socket.socket, "connect", guarded_connect)
 
-        # Run real in-process Downloader facade calls from a worker thread while guard is active.
-        def _exercise_in_process() -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
-            health = web_mod.DOWNLOADER.health()
-            services = web_mod.DOWNLOADER.services()
-            cfg = web_mod.DOWNLOADER.config()
-            jobs = web_mod.DOWNLOADER.jobs()
+        # Run real in-process Engine calls from a worker thread while guard is active.
+        def _exercise_in_process():
+            eng = web_mod.sonarr_sync.ENGINE
+            health = eng.system.health()
+            services = eng.catalogue.list_services().services
+            cfg = eng.system.config()
+            jobs = eng.jobs.list()
             return health, services, cfg, jobs
 
         guard_active = True
@@ -125,9 +128,9 @@ async def test_single_process_zero_serve_subprocesses_and_zero_self_http_loopbac
         finally:
             guard_active = False
 
-        assert health.get("status") == "ok"
+        assert health.status == "ok"
         assert len(services) == 14
-        assert isinstance(cfg, dict)
+        assert isinstance(cfg.to_dict(), dict)
         assert isinstance(jobs, list)
         assert loopback_violations == [], f"Detected forbidden self-HTTP loopback calls: {loopback_violations}"
         assert _child_serve_processes(os.getpid()) == []
@@ -352,20 +355,15 @@ async def test_lifecycle_prompt_answer_and_health_p95_under_blocking_load(
     )
 
     async with TestClient(TestServer(app)) as client:
-        # 1. Enqueue job through the in-process DOWNLOADER facade from a worker thread.
-        job_id = await asyncio.to_thread(
-            lambda: web_mod.DOWNLOADER.call(
-                "POST",
-                "/api/download",
-                json={"service": "NF", "title_id": "80000001"},
-            )["job_id"]
-        )
+        # 1. Enqueue job through the in-process SyncEngine from a worker thread.
+        started = await asyncio.to_thread(lambda: web_mod.sonarr_sync.ENGINE.jobs.start("NF", "80000001"))
+        job_id = started.job_id
 
-        # Wait for interactive prompt to surface through /api/download/jobs/{job_id}.
+        # Wait for interactive prompt to surface through Engine.jobs.get.
         deadline = time.monotonic() + 10.0
         prompt_seen = False
         while time.monotonic() < deadline:
-            job_state = await asyncio.to_thread(web_mod.DOWNLOADER.job, job_id)
+            job_state = await asyncio.to_thread(web_mod.sonarr_sync.ENGINE.jobs.get, job_id)
             if job_state.get("input_prompt") == "Enter 6-digit code:":
                 prompt_seen = True
                 break
@@ -377,7 +375,7 @@ async def test_lifecycle_prompt_answer_and_health_p95_under_blocking_load(
 
         def _blocking_worker_load() -> None:
             while not stop_load.is_set():
-                web_mod.DOWNLOADER.health()
+                web_mod.sonarr_sync.ENGINE.system.health()
                 time.sleep(0.01)
 
         load_threads = [threading.Thread(target=_blocking_worker_load, daemon=True) for _ in range(3)]
@@ -404,20 +402,13 @@ async def test_lifecycle_prompt_answer_and_health_p95_under_blocking_load(
         p95_ms = latencies_ms[int(len(latencies_ms) * 0.95) - 1]
         assert p95_ms < 200.0, f"Health endpoint p95 latency too high: {p95_ms:.1f}ms (max 200ms)"
 
-        # 3. Answer interactive prompt through the in-process bridge and verify job completes cleanly.
-        ans_body = await asyncio.to_thread(
-            lambda: web_mod.DOWNLOADER.call(
-                "POST",
-                f"/api/download/jobs/{job_id}/input",
-                json={"response": "424242"},
-            )
-        )
-        assert ans_body.get("status") == "accepted" or ans_body.get("ok") or isinstance(ans_body, dict)
+        # 3. Answer interactive prompt through the in-process Engine and verify job completes cleanly.
+        await asyncio.to_thread(lambda: web_mod.sonarr_sync.ENGINE.jobs.submit_input(job_id, "424242"))
 
         done_deadline = time.monotonic() + 10.0
         final_state: dict[str, Any] = {}
         while time.monotonic() < done_deadline:
-            final_state = await asyncio.to_thread(web_mod.DOWNLOADER.job, job_id)
+            final_state = await asyncio.to_thread(web_mod.sonarr_sync.ENGINE.jobs.get, job_id)
             if final_state.get("status") in ("completed", "failed", "cancelled"):
                 break
             await asyncio.sleep(0.05)
@@ -425,12 +416,11 @@ async def test_lifecycle_prompt_answer_and_health_p95_under_blocking_load(
         assert final_state.get("output_files") == ["/downloads/verified-424242.mkv"]
 
 
-async def test_in_process_clone_heartbeat_and_restart_keeps_remote_relay_open(
+async def test_in_process_engine_errors_policy_and_atomic_reload_keeps_remote_relay_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Verify _InternalRequest.clone() (search/session), slow @heartbeat (>interval), and restart() without wedging relay."""
+    """Verify typed EngineError validation, zero-disk-I/O KeyPolicy.internal(), and atomic reload without wedging relay."""
     from downstream.downloader.core import config as core_config_mod
-    from downstream.downloader.core.api import routes as api_routes
 
     web_mod = _reload_web(tmp_path, monkeypatch)
     cfg_dir = tmp_path / "engine_cfg"
@@ -452,55 +442,49 @@ async def test_in_process_clone_heartbeat_and_restart_keeps_remote_relay_open(
         )
 
         async with TestClient(TestServer(app)) as client:
-            # 1. Verify _InternalRequest.clone() works on POST /api/search & POST /api/session/create (both pass max_size).
-            with pytest.raises(web_mod.DownloaderError) as search_err:
-                await asyncio.to_thread(web_mod.DOWNLOADER.call, "POST", "/api/search", json={"query": "test"})
-            assert "has no attribute 'clone'" not in str(search_err.value)
-            assert search_err.value.status == 400  # Missing required parameter: service (NOT clone AttributeError)
+            eng = app["engine"]
 
-            with pytest.raises(web_mod.DownloaderError) as sess_err:
-                await asyncio.to_thread(web_mod.DOWNLOADER.call, "POST", "/api/session/create", json={})
-            assert "has no attribute 'clone'" not in str(sess_err.value)
-            assert sess_err.value.status == 400
+            # 1. Verify Engine search/session validation raises typed EngineError (no fake-HTTP request clone).
+            with pytest.raises(EngineError) as search_err:
+                await eng.catalogue.search("", "test")
+            assert search_err.value.http_status == 400
 
-            # 2. Verify @heartbeat bypasses StreamResponse for internal calls even when slower than HEARTBEAT_INTERVAL.
-            monkeypatch.setattr(api_routes, "HEARTBEAT_INTERVAL", 0.01)
+            with pytest.raises(EngineError) as sess_err:
+                await eng.auth.create_session("")
+            assert sess_err.value.http_status == 400
 
-            @api_routes.heartbeat
-            async def slow_handler(_request: Any) -> Any:
-                from aiohttp import web as aio_web
+            # 2. Verify KeyPolicy.internal() makes zero Path.glob filesystem scans.
+            invalidate_internal_policy()
+            glob_calls: list[Any] = []
+            orig_glob = Path.glob
 
-                await asyncio.sleep(0.05)
-                return aio_web.json_response({"ok": True, "slow": True})
+            def spy_glob(self: Path, pattern: str, *args: Any, **kwargs: Any) -> Any:
+                glob_calls.append((self, pattern))
+                return orig_glob(self, pattern, *args, **kwargs)
 
-            from downstream.web.backend import _InternalRequest, internal_policy
+            monkeypatch.setattr(Path, "glob", spy_glob)
+            p1 = KeyPolicy.internal()
+            p2 = KeyPolicy.internal()
+            assert p1 is p2
+            assert p1.is_internal is True
+            assert p1.device_scope("widevine") is None
+            assert p1.allows_device("widevine", "any-device") is True
+            assert p1.allows("server_proxy") is True
+            assert glob_calls == []
 
-            req = _InternalRequest(
-                "POST",
-                "/api/list-titles",
-                "/api/list-titles",
-                {},
-                body_json={"service": "NF"},
-                app_state=app,
-                internal_policy=internal_policy(),
-            )
-            resp = await slow_handler(req)
-            assert resp.status == 200
-            assert json.loads(resp.body.decode("utf-8")) == {"ok": True, "slow": True}
-
-            # 3. Verify Downloader.restart() reloads serve.api_secret live AND keeps relay_stop.started == False.
+            # 3. Verify Engine.system.reload() reloads serve.api_secret live AND keeps relay_stop.started == False.
             assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-before-reload"})).status == 200
             cfg_file.write_text("serve:\n  api_secret: secret-after-reload\n", encoding="utf-8")
-            await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+            await eng.system.reload()
 
-            assert app["relay_stop"].started is False, "Downloader.restart() wedged relay_stop!"
+            assert app["relay_stop"].started is False, "Engine.system.reload() wedged relay_stop!"
             assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-before-reload"})).status == 401
             assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-after-reload"})).status == 200
 
-            # 4. Restarting with a startup-only mount topology change (remote_only) must report restart required.
+            # 4. Reloading with a startup-only mount topology change (remote_only) must report restart required.
             cfg_file.write_text("serve:\n  api_secret: secret-after-reload\n  remote_only: true\n", encoding="utf-8")
-            with pytest.raises(web_mod.DownloaderError, match="Restart the DownStream server process"):
-                await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+            with pytest.raises(EngineError, match="Restart the DownStream server process"):
+                await eng.system.reload()
 
             # 5. Malformed config_load_error fails closed on engine API (503 -> 422 via no_5xx, generic body) and in-process calls.
             monkeypatch.setattr(core_config_mod, "config_load_error", "downstream.yaml could not be parsed at line 3")
@@ -509,14 +493,14 @@ async def test_in_process_clone_heartbeat_and_restart_keeps_remote_relay_open(
             broken_body = await r_broken.text()
             assert "Server configuration could not be loaded" in broken_body
             assert "line 3" not in broken_body
-            with pytest.raises(web_mod.DownloaderError, match="could not be parsed"):
-                await asyncio.to_thread(web_mod.DOWNLOADER.call, "GET", "/api/health")
+            with pytest.raises(EngineError, match="could not be parsed"):
+                await eng.system.health()
             cfg_file.write_text("serve:\n  api_secret: secret-recovered\n", encoding="utf-8")
-            await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+            await eng.system.reload()
             assert core_config_mod.config_load_error is None
             assert (await client.get("/api/health", headers={"X-Secret-Key": "secret-recovered"})).status == 200
 
-            # 6. Restarting after adding a new directories.services path discovers the newly configured service.
+            # 6. Reloading after adding a new directories.services path discovers the newly configured service.
             extra_svc_root = tmp_path / "extra_services"
             new_svc_dir = extra_svc_root / "DYNTEST"
             new_svc_dir.mkdir(parents=True)
@@ -536,7 +520,7 @@ async def test_in_process_clone_heartbeat_and_restart_keeps_remote_relay_open(
                     f"serve:\n  api_secret: secret-recovered\ndirectories:\n  services:\n    - {extra_svc_root}\n",
                     encoding="utf-8",
                 )
-                await asyncio.to_thread(web_mod.DOWNLOADER.restart)
+                await eng.system.reload()
                 assert "DYNTEST" in services_mod.Services.get_tags()
             finally:
                 services_mod.SERVICES[:] = orig_services
@@ -549,22 +533,29 @@ async def test_in_process_clone_heartbeat_and_restart_keeps_remote_relay_open(
         core_config_mod.config.__dict__.update(orig_cfg_dict)
 
 
-async def test_remote_backend_rejected_legacy_non_destructive_and_separate_dirs(
+async def test_legacy_config_stripped_non_destructively_and_separate_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Verify remote backends reject explicitly, legacy files stay untouched on edit, and separate config/data dirs align."""
+    """Verify legacy keys are stripped non-destructively in load_settings(), legacy files stay untouched on edit, and separate config/data dirs align."""
     from downstream.downloader.core import config as core_config_mod
-    from downstream.web.backend import Downloader, DownloaderError
 
-    # 1. Explicit remote backend or named backend must NOT silently run locally.
-    remote_dl = Downloader(tmp_path)
-    remote_dl.configure({"downloader_mode": "remote", "downloader_url": "http://nas.invalid:8788"})
-    with pytest.raises(DownloaderError, match="Remote downloader backends are not supported"):
-        remote_dl.call("GET", "/api/services")
-    named_dl = Downloader(tmp_path)
-    named_dl.name = "nas"
-    with pytest.raises(DownloaderError, match="Remote downloader backends are not supported"):
-        named_dl.call("GET", "/api/services")
+    # 1. Upgraded installs with legacy downloader_mode/downloader_url/backends/DOWNSTREAM_DL_URL load cleanly via strip_legacy_web_keys().
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    monkeypatch.setenv("DOWNSTREAM_DL_URL", "http://nas.invalid:8786")
+    loaded = web_mod.sonarr_sync.load_settings(
+        {
+            "settings": {
+                "downloader_mode": "remote",
+                "downloader_url": "http://nas.invalid:8786",
+                "backends": [{"name": "nas", "url": "http://nas.invalid:8786"}],
+                "country": "AU",
+            }
+        }
+    )
+    assert "downloader_mode" not in loaded
+    assert "downloader_url" not in loaded
+    assert "backends" not in loaded
+    assert loaded["country"] == "AU"
 
     # 2. Legacy web config is read by BOTH sync.read_file() and web.read_config(); writes go to canonical only.
     web_mod = _reload_web(tmp_path, monkeypatch)
@@ -670,6 +661,7 @@ def test_migration_resolve_env_precedence_and_strip_legacy_web_keys(monkeypatch:
     assert "backend" in raw["service_defaults"]["NF"]
 
 
+@pytest.mark.asyncio
 async def test_in_process_sign_in_auth_only_loads_server_cookies_and_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -870,29 +862,27 @@ async def test_in_process_sign_in_auth_only_loads_server_cookies_and_credentials
             # Contrast: a non-auth_only session with title_id must NOT receive server cookies/credentials.
             record_file.unlink()
             non_auth = await asyncio.to_thread(
-                web_mod.DOWNLOADER.call,
-                "POST",
-                "/api/session/create",
-                json={"service": "COOKIEAUTH", "title_id": "https://cookieauth.example/show/1"},
+                sync_mod.ENGINE.auth.create_session,
+                "COOKIEAUTH",
+                title_id="https://cookieauth.example/show/1",
             )
-            non_auth_sid = non_auth["session_id"]
+            non_auth_sid = non_auth.session_id
             try:
                 deadline = time.monotonic() + 10.0
-                prompt_reply: dict[str, Any] = {}
+                prompt_status: str = ""
                 while time.monotonic() < deadline:
-                    prompt_reply = await asyncio.to_thread(
-                        web_mod.DOWNLOADER.call, "GET", f"/api/session/{non_auth_sid}/prompt"
-                    )
-                    if prompt_reply.get("status") in ("authenticated", "failed"):
+                    prompt_state = await asyncio.to_thread(sync_mod.ENGINE.auth.get_prompt, non_auth_sid)
+                    prompt_status = prompt_state.status.value
+                    if prompt_status in ("authenticated", "failed"):
                         break
                     await asyncio.sleep(0.05)
-                assert prompt_reply.get("status") == "failed"
+                assert prompt_status == "failed"
                 non_auth_seen = json.loads(record_file.read_text(encoding="utf-8"))
                 assert non_auth_seen["cookies"] == {}
                 assert non_auth_seen["username"] is None
             finally:
                 with suppress(Exception):
-                    await asyncio.to_thread(web_mod.DOWNLOADER.call, "DELETE", f"/api/session/{non_auth_sid}")
+                    await asyncio.to_thread(sync_mod.ENGINE.auth.close_session, non_auth_sid)
     finally:
         await session_store_mod.get_session_store().close()
         api_stats.mode = orig_mode
@@ -911,3 +901,305 @@ async def test_in_process_sign_in_auth_only_loads_server_cookies_and_credentials
             delattr(services_pkg, "COOKIEAUTH")
         for mod_name in [n for n in sys.modules if n in ("COOKIEAUTH", "downstream.services.COOKIEAUTH")]:
             sys.modules.pop(mod_name, None)
+
+
+@pytest.mark.asyncio
+async def test_engine_autoreview_regressions(monkeypatch: pytest.MonkeyPatch):
+    """Cover Engine seam concurrency, validation order, cache generation, and injected-engine wiring."""
+    import threading
+    from types import SimpleNamespace
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from downstream.downloader.core import remote_service
+    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api.errors import EngineError
+    from downstream.downloader.core.engine import EmbeddedEngine, FakeEngine
+    from downstream.downloader.core.engine.types import RelayServices
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+    from downstream.server import create_app
+    from downstream.web import sync as web_sync
+
+    # 1. list_tracks rejects dict `wanted` instead of coercing keys via list().
+    eng = EmbeddedEngine()
+    with pytest.raises(EngineError) as exc_info:
+        await eng.catalogue.list_tracks("AMZN", "t1", wanted={"S01E01": True})  # type: ignore[arg-type]
+    assert exc_info.value.code == APIErrorCode.INVALID_PARAMETERS
+
+    # 2. Relay cache generation rejects stale pre-invalidation publish.
+    gen = eng.runtime.relay_cache_generation
+    eng.runtime.invalidate_relay_cache()
+    eng.runtime.set_cached_relay_services([RelayServices(name="old", services=[{"tag": "OLD"}])], 600.0, generation=gen)
+    assert eng.runtime.get_cached_relay_services() is None
+
+    # 3. Cancelled lease_remote_service closes orphaned RemoteService once setup finishes.
+    entered = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    fake_svc = SimpleNamespace(service_tag="AMZN")
+
+    def slow_setup(*_args, **_kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return fake_svc
+
+    monkeypatch.setattr(handlers, "setup_remote_service", slow_setup)
+    monkeypatch.setattr(handlers, "close_remote_services", lambda svcs: closed.set() if fake_svc in svcs else None)
+    monkeypatch.setattr(handlers, "_remote_pool", {})
+
+    task = asyncio.create_task(
+        handlers.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t1", None)
+    )
+    await asyncio.to_thread(entered.wait, 5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    assert await asyncio.to_thread(closed.wait, 5.0)
+
+    # 4. Injected Engine on create_app wires both /api/services and sync.ENGINE + restores on cleanup,
+    #    and prompt/input routes return 404 (not 400) for missing resources on {}.
+    async def _noop_headers(_req, _resp):
+        return None
+
+    fake = FakeEngine(services=[{"tag": "INJECTED", "name": "Injected Service"}])
+    app = create_app(
+        ui_routes=(),
+        v1_routes=(),
+        ui_middlewares=(),
+        v1_middlewares=(),
+        ui_security_headers=_noop_headers,
+        no_key=True,
+        engine=fake,
+    )
+    async with TestClient(TestServer(app)) as client:
+        r_svc = await client.get("/api/services")
+        assert r_svc.status == 200
+        assert (await r_svc.json())["services"] == [{"tag": "INJECTED", "name": "Injected Service"}]
+        assert web_sync.async_engine() is fake
+
+        r_job = await client.post("/api/download/jobs/missing-job/input", json={})
+        assert r_job.status == 404
+        assert (await r_job.json())["error_code"] == "JOB_NOT_FOUND"
+        r_sess = await client.post("/api/session/missing-sess/prompt", json={})
+        assert r_sess.status == 404
+        assert (await r_sess.json())["error_code"] == "SESSION_NOT_FOUND"
+        r_tracks = await client.post(
+            "/api/list-tracks", json={"service": "INJECTED", "title_id": "t1", "wanted": {"S01E01": True}}
+        )
+        assert r_tracks.status == 400
+        r_empty_sess = await client.post("/api/session/create", json={})
+        assert r_empty_sess.status == 400
+        assert (await r_empty_sess.json())["error_code"] == "INVALID_INPUT"
+    assert web_sync.async_engine() is not fake
+
+    # 1b. options={"wanted": {}} is also rejected before service setup.
+    with pytest.raises(EngineError) as exc_info_opt:
+        await eng.catalogue.list_tracks("AMZN", "t1", options={"wanted": {"S01E01": True}})
+    assert exc_info_opt.value.code == APIErrorCode.INVALID_PARAMETERS
+
+    # 5. Per-Relay remote_service_list respects generation invalidation during in-flight fetch.
+    fetch_entered = threading.Event()
+    fetch_release = threading.Event()
+
+    class _SlowClient:
+        def get(self, _route):
+            fetch_entered.set()
+            fetch_release.wait(timeout=5.0)
+            return {"services": [{"tag": "STALE"}]}
+
+    remote_service.reset_remote_lists()
+    monkeypatch.setattr(remote_service, "remote_client", lambda _name: _SlowClient())
+    fetch_task = asyncio.create_task(asyncio.to_thread(remote_service.remote_service_list, "relay-a"))
+    await asyncio.to_thread(fetch_entered.wait, 5.0)
+    remote_service.reset_remote_lists()
+    fetch_release.set()
+    assert await fetch_task == [{"tag": "STALE"}]
+    assert "relay-a" not in remote_service._remote_lists
+    remote_service.reset_remote_lists()
+
+
+@pytest.mark.asyncio
+async def test_reload_cancellation_holds_lock_and_drain_until_worker_exits(monkeypatch: pytest.MonkeyPatch):
+    """Cancelling Engine.system.reload() during service discovery keeps lock + drain until worker exits."""
+    import threading
+
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core import services as services_mod
+    from downstream.downloader.core.api.download_manager import get_download_manager
+    from downstream.downloader.core.api.session_store import get_session_store
+    from downstream.downloader.core.engine import EmbeddedEngine
+
+    eng = EmbeddedEngine()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_discover():
+        entered.set()
+        release.wait(timeout=5.0)
+        return list(services_mod.SERVICES), list(services_mod.SHADOWED)
+
+    monkeypatch.setattr(core_config_mod, "get_config_path", lambda: None)
+    monkeypatch.setattr(services_mod, "discover_services", slow_discover)
+    monkeypatch.setattr(get_download_manager(), "list_jobs", lambda: [])
+    store = get_session_store()
+    monkeypatch.setattr(store, "list", lambda: [])
+
+    task = asyncio.create_task(eng.system.reload())
+    await asyncio.to_thread(entered.wait, 5.0)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    # Worker is still running: reload task must NOT have released drain or lock yet.
+    assert not task.done()
+    assert store.draining
+    assert eng.runtime.reload_lock().locked()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not store.draining
+    assert not eng.runtime.reload_lock().locked()
+
+
+@pytest.mark.asyncio
+async def test_devin_review_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Cover PR #133 Devin Review findings: busy Relay reset, external proxy_refused isolation,
+    structured EngineError retries, and remote test_downloader rejection."""
+    import threading
+    from types import SimpleNamespace
+
+    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api.errors import EngineError
+    from downstream.downloader.core.api.key_policy import KeyPolicy
+    from downstream.downloader.core.engine import EmbeddedEngine
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+    from downstream.web import sync as web_sync
+
+    # 1. reset_remote_pool during blocked Relay setup keeps session open until last holder releases it.
+    entered = threading.Event()
+    release = threading.Event()
+    closed: list[Any] = []
+    fake_svc = SimpleNamespace(service_tag="AMZN")
+
+    def slow_setup(*_args, **_kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return fake_svc
+
+    monkeypatch.setattr(handlers, "setup_remote_service", slow_setup)
+    monkeypatch.setattr(handlers, "close_remote_services", lambda svcs: closed.extend(svcs))
+    monkeypatch.setattr(handlers, "_remote_pool", {})
+
+    lease_task = asyncio.create_task(
+        handlers.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t1", None)
+    )
+    await asyncio.to_thread(entered.wait, 5.0)
+    handlers.reset_remote_pool()
+    release.set()
+    lease = await lease_task
+    assert lease.dead is True
+    assert closed == []
+    await handlers.release_remote_service(lease)
+    assert closed == [fake_svc]
+
+    # 1b. Cancellation after setup completes on an evicted lease still closes the session.
+    entered2 = threading.Event()
+    release2 = threading.Event()
+    closed2 = threading.Event()
+    fake_svc2 = SimpleNamespace(service_tag="AMZN")
+
+    def slow_setup2(*_args, **_kwargs):
+        entered2.set()
+        release2.wait(timeout=5.0)
+        return fake_svc2
+
+    monkeypatch.setattr(handlers, "setup_remote_service", slow_setup2)
+    monkeypatch.setattr(handlers, "close_remote_services", lambda svcs: closed2.set() if fake_svc2 in svcs else None)
+    monkeypatch.setattr(handlers, "_remote_pool", {})
+
+    lease_task2 = asyncio.create_task(
+        handlers.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t2", None)
+    )
+    await asyncio.to_thread(entered2.wait, 5.0)
+    evicted = next(iter(handlers._remote_pool.values()))
+    handlers.reset_remote_pool()
+    # Attach cancellation right when setup_task completes (before lease_task2 resumes).
+    assert evicted.setup_task is not None
+    evicted.setup_task.add_done_callback(lambda _fut: lease_task2.cancel())
+    release2.set()
+    with pytest.raises(asyncio.CancelledError):
+        await lease_task2
+    assert await asyncio.to_thread(closed2.wait, 5.0)
+
+    # 2. External REST caller's proxy_refused must NOT pollute embedded EngineRuntime.proxy_refused.
+    eng = EmbeddedEngine()
+    ext_policy = KeyPolicy(entry={}, serve={}, caller_key="rest-client", is_internal=False)
+
+    async def _fail_proxy(_pol: KeyPolicy) -> None:
+        raise EngineError(APIErrorCode.FORBIDDEN, "proxy denied", proxy_refused=True)
+
+    with pytest.raises(EngineError):
+        await eng.runtime.run("test_ext_proxy", _fail_proxy, policy=ext_policy)
+    assert eng.runtime.proxy_refused == ""
+
+    with pytest.raises(EngineError):
+        await eng.runtime.run("test_int_proxy", _fail_proxy, policy=KeyPolicy.internal())
+    assert eng.runtime.proxy_refused != ""
+
+    # 3. sync.retrying retries transient structured EngineError (SERVER_DRAINING / HTTP 424) even without code in message.
+    attempts = 0
+    sleeps: list[float] = []
+
+    def flaky_run_job(_payload, _run, **_kw):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise EngineError(APIErrorCode.SERVER_DRAINING, "reloading now", retryable=True)
+        if attempts == 2:
+            raise EngineError(APIErrorCode.AUTH_FAILED, "upstream relay failed", http_status=424)
+        return ["/tmp/out.mkv"]
+
+    monkeypatch.setattr(web_sync, "run_job", flaky_run_job)
+    assert web_sync.retrying({"service": "AMZN"}, None, sleeps.append) == ["/tmp/out.mkv"]
+    assert attempts == 3
+    assert len(sleeps) == 2
+
+    # 4. /api/downloader/test rejects remote mode / downloader_url instead of reporting local services.
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    app = web_mod.app
+    async with TestClient(TestServer(app)) as client:
+        headers = {"X-DownStream": "1"}
+        r_remote = await client.post(
+            "/api/downloader/test",
+            json={"setup_code": web_mod.SETUP_CODE, "downloader_mode": "remote", "downloader_url": "http://bad:8786"},
+            headers=headers,
+        )
+        assert r_remote.status == 400
+        assert "no longer supported" in (await r_remote.text())
+
+    # 5. LoopBridge.run sets http_status=0 on timeout (so submit_job keeps pending submission) and recovers if loop closes.
+    from downstream.downloader.core.engine.sync_adapter import LoopBridge
+
+    bridge = LoopBridge()
+    try:
+
+        async def _hang() -> None:
+            await asyncio.sleep(5.0)
+
+        with pytest.raises(EngineError) as to_err:
+            await asyncio.to_thread(bridge.run, _hang(), 0.05)
+        assert to_err.value.code == APIErrorCode.NETWORK_ERROR
+        assert to_err.value.http_status == 0
+        assert to_err.value.retryable is True
+
+        # Closed server loop falls back cleanly on retry without RuntimeError / unawaited coroutine.
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        bridge.bind(closed_loop)
+
+        async def _ok() -> str:
+            return "recovered"
+
+        assert await asyncio.to_thread(bridge.run, _ok(), 5.0) == "recovered"
+    finally:
+        bridge.close_fallback()

@@ -56,10 +56,12 @@ def test_a_notification_without_a_key_is_never_merged(tmp_path, monkeypatch):
 
 
 def test_settings_counts_the_services_as_the_setup_test_does(tmp_path, monkeypatch):
+    from downstream.downloader.core.engine import FakeEngine, HealthInfo
+
     web = fresh_web(tmp_path, monkeypatch)
     listed = [{"tag": "EXAMPLE"}, {"tag": "DSNP"}, {"tag": "HULU"}]
-    monkeypatch.setattr(web.DOWNLOADER, "health", lambda: {"version": "5.5.0"})
-    monkeypatch.setattr(web.DOWNLOADER, "services", lambda: listed)
+    fake = FakeEngine(services=listed, health=HealthInfo(status="ok", version="5.5.0"))
+    web.sonarr_sync.set_engine(fake)
     assert web.downloader_health()["services"] == web.service_count(listed) == 2
 
 

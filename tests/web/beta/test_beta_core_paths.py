@@ -26,7 +26,6 @@ from beta_harness import (
     SIGN_IN_PROMPT,
     SONARR_KEY,
     SONARR_URL,
-    DOWNLOADER_KEY,
     DOWNSTREAM_DL_URL,
     WAITING_TO_DELETE,
     WAITING_TO_IMPORT,
@@ -93,9 +92,7 @@ def test_1_setup_from_a_new_install(downstream, screen):
     expect(on_screen(screen, "Connected")).to_be_visible()
     screen.get_by_role("button", name="Continue").click()
     expect(heading(screen, "Downloader")).to_be_visible()
-    expect(screen.get_by_role("radio", name="Remote")).to_be_checked()
-    expect(screen.get_by_label("URL")).to_have_value(DOWNSTREAM_DL_URL)
-    screen.get_by_label("API Key").fill(DOWNLOADER_KEY)
+    expect(screen.get_by_role("radio", name="Local")).to_be_checked()
     screen.get_by_role("button", name="Finish Setup").click()
     expect(heading(screen, "Series")).to_be_visible()
     assert server.config()["auth"]["password"]
@@ -148,7 +145,7 @@ def test_1_setup_restores_a_backup(downstream, tmp_path, screen):
     restored = connections(server)
     assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
     assert restored["sonarr_downloads"] == CONNECTIONS["sonarr_downloads"]
-    assert restored["sonarr_api_key"] is None and restored["downloader_api_key"] is None
+    assert restored["sonarr_api_key"] is None
     assert_accessible(screen)
 
 
@@ -299,7 +296,6 @@ def test_5_downloads(downstream, tmp_path, screen):
 def test_6_services(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
-    server.web.DOWNLOADER.proxy_refused = "2026-12-01T00:00:00+00:00"  # serve refused its proxies to this key
     screen.goto(server.url)
     nav(screen, "Services").click()  # from wherever a signed-in visit lands
     expect(heading(screen, "Services")).to_be_visible()
@@ -324,8 +320,6 @@ def test_6_services(downstream, tmp_path, screen):
     wait_until(lambda: not server.downloader.sessions, 15)
     screen.get_by_role("button", name="Check All").click()  # POST /api/service-checks checks every service
     expect(apple.get_by_text("Passed")).to_be_visible(timeout=10_000)  # a check takes the server a few seconds
-    screen.get_by_role("button", name="Allow").click()  # Downloader's own proxies
-    wait_until(lambda: "server_proxy: true" in (tmp_path / "downloader" / "downstream.yaml").read_text())
     assert_accessible(screen)
 
 
@@ -371,7 +365,6 @@ def test_7_settings(downstream, tmp_path, screen):
     assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
     assert restored["sonarr_api_key"] == CONNECTIONS["sonarr_api_key"]
     assert restored["sonarr_downloads"] == MOVED_DOWNLOADS
-    assert restored["downloader_api_key"] == CONNECTIONS["downloader_api_key"]
     expect(screen.get_by_role("dialog")).to_be_hidden()  # closed once the restored settings show: a scan mid-fade fails
     assert_accessible(screen)
 

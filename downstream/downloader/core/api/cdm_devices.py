@@ -41,6 +41,7 @@ from pywidevine.pssh import PSSH as WidevinePSSH
 
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.api.handlers import request_policy, require_admin
+from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.cdm.loader import load_local_cdm
 from downstream.downloader.core.config import config
 
@@ -124,21 +125,21 @@ def truncate_to_bytes(name: str, byte_budget: int) -> str:
     return "".join(out)
 
 
-def device_scope(request: web.Request, kind: str) -> frozenset[str] | None:
+def device_scope(request: KeyPolicy | web.Request, kind: str) -> frozenset[str] | None:
     """Capture the names the caller may use, with None meaning unrestricted.
 
-    An unlisted key (the admin secret, or any caller in no-key mode) has every device. A listed
-    key is scoped to its allowlist for the kind, and like the download flow a listed key
+    An unlisted key (the admin secret, internal policy, or any caller in no-key mode) has every device.
+    A listed key is scoped to its allowlist for the kind, and like the download flow a listed key
     without one has none of that kind's devices.
     """
-    policy = request_policy(request)
-    if not policy.configured:
+    policy = request if isinstance(request, KeyPolicy) else request_policy(request)
+    if policy.is_internal or not policy.configured:
         return None
     allowed = policy.devices("devices" if kind == "widevine" else "playready_devices")
     return frozenset(name for name in allowed if isinstance(name, str))
 
 
-def device_scope_allows(request: web.Request, kind: str, name: str) -> bool:
+def device_scope_allows(request: KeyPolicy | web.Request, kind: str, name: str) -> bool:
     """Whether the caller's allowlist for ``kind`` covers the device ``name``."""
     scope = device_scope(request, kind)
     return scope is None or name in scope
@@ -373,6 +374,54 @@ def reprovision_playready(path: Path) -> dict[str, Any]:
     return {"backup": backup.name, "device": describe_playready(path)}
 
 
+async def list_cdm_devices_for(policy: KeyPolicy) -> list[dict[str, Any]]:
+    """Describe the CDM devices visible to ``policy`` (no aiohttp request needed)."""
+    if not policy.allows("server_cdm"):
+        raise APIError(APIErrorCode.FORBIDDEN, "This API key may not read the server's CDM devices")
+    widevine_scope = device_scope(policy, "widevine")
+    playready_scope = device_scope(policy, "playready")
+    payload = await asyncio.to_thread(list_devices, widevine_scope, playready_scope)
+    return list(payload["devices"])
+
+
+async def test_cdm_device_for(kind: str, name: str, policy: KeyPolicy) -> dict[str, Any]:
+    """Test a CDM device against its DRM vendor's test server under ``policy``."""
+    if not policy.allows("server_cdm"):
+        raise APIError(APIErrorCode.FORBIDDEN, "This API key may not test the server's CDM devices")
+    normalized_kind = str(kind or "").lower()
+    normalized_name = str(name or "")
+    if normalized_kind not in KINDS:
+        raise APIError(APIErrorCode.INVALID_INPUT, "kind must be widevine or playready")
+    if not device_scope_allows(policy, normalized_kind, normalized_name):
+        raise APIError(
+            APIErrorCode.FORBIDDEN,
+            f"This API key's {normalized_kind} device allowlist does not cover {normalized_name!r}",
+        )
+    path = device_path(normalized_kind, normalized_name)
+    run = test_widevine if normalized_kind == "widevine" else test_playready
+    try:
+        async with TEST_SLOTS:  # each running test holds an executor thread on a vendor round-trip
+            return await asyncio.to_thread(run, path)
+    except requests.RequestException as e:
+        return {"ok": False, "error": f"Test server unreachable: {e}"}
+    except APIError:
+        raise
+    except Exception as e:
+        log.warning("CDM test failed for %s: %s", path.name, e)
+        return {"ok": False, "error": str(e)}
+
+
+async def reprovision_cdm_device_for(name: str, policy: KeyPolicy) -> dict[str, Any]:
+    """Reprovision a PlayReady device from its group key under ``policy``."""
+    require_admin(policy)  # replaces a device's credentials: a server_cdm grant alone is not enough
+    normalized_name = str(name or "")
+    if not device_scope_allows(policy, "playready", normalized_name):
+        raise APIError(APIErrorCode.FORBIDDEN, "This API key may not reprovision the named PlayReady device")
+    path = device_path("playready", normalized_name)
+    async with REPROVISION_LOCK:  # two at once would share backup names and a temp file
+        return await asyncio.to_thread(reprovision_playready, path)
+
+
 async def list_cdm_devices(request: web.Request) -> web.Response:
     """
     Describe the CDM devices visible to the caller.
@@ -390,11 +439,13 @@ async def list_cdm_devices(request: web.Request) -> web.Response:
       '403':
         description: The API key has no server_cdm grant
     """
-    if not request_policy(request).allows("server_cdm"):
-        raise APIError(APIErrorCode.FORBIDDEN, "This API key may not read the server's CDM devices")
-    widevine_scope = device_scope(request, "widevine")
-    playready_scope = device_scope(request, "playready")
-    return web.json_response(await asyncio.to_thread(list_devices, widevine_scope, playready_scope))
+    engine = request.app.get("engine") if type(request.app) is web.Application else None
+    policy = request_policy(request)
+    if engine is not None:
+        devices = await engine.cdm.list_devices(policy=policy)
+    else:
+        devices = await list_cdm_devices_for(policy)
+    return web.json_response({"devices": devices})
 
 
 async def test_cdm_device(request: web.Request) -> web.Response:
@@ -433,7 +484,8 @@ async def test_cdm_device(request: web.Request) -> web.Response:
       '404':
         description: No such device
     """
-    if not request_policy(request).allows("server_cdm"):
+    policy = request_policy(request)
+    if not policy.allows("server_cdm"):
         raise APIError(APIErrorCode.FORBIDDEN, "This API key may not test the server's CDM devices")
     try:
         body = await request.json()
@@ -442,25 +494,11 @@ async def test_cdm_device(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         raise APIError(APIErrorCode.INVALID_INPUT, "Expected a JSON object body")
     kind, name = str(body.get("kind") or "").lower(), str(body.get("name") or "")
-    if kind not in KINDS:
-        raise APIError(APIErrorCode.INVALID_INPUT, "kind must be widevine or playready")
-    if not device_scope_allows(request, kind, name):
-        raise APIError(
-            APIErrorCode.FORBIDDEN,
-            f"This API key's {kind} device allowlist does not cover {name!r}",
-        )
-    path = device_path(kind, name)
-    run = test_widevine if kind == "widevine" else test_playready
-    try:
-        async with TEST_SLOTS:  # each running test holds an executor thread on a vendor round-trip
-            return web.json_response(await asyncio.to_thread(run, path))
-    except requests.RequestException as e:
-        return web.json_response({"ok": False, "error": f"Test server unreachable: {e}"})
-    except APIError:
-        raise
-    except Exception as e:
-        log.warning("CDM test failed for %s: %s", path.name, e)
-        return web.json_response({"ok": False, "error": str(e)})
+    engine = request.app.get("engine") if type(request.app) is web.Application else None
+    if engine is not None:
+        verdict = await engine.cdm.test_device(kind, name, policy=policy)
+        return web.json_response(verdict.to_dict())
+    return web.json_response(await test_cdm_device_for(kind, name, policy))
 
 
 async def reprovision_cdm_device(request: web.Request) -> web.Response:
@@ -496,7 +534,8 @@ async def reprovision_cdm_device(request: web.Request) -> web.Response:
       '404':
         description: No such PlayReady device
     """
-    require_admin(request)  # replaces a device's credentials: a server_cdm grant alone is not enough
+    policy = request_policy(request)
+    require_admin(policy)  # replaces a device's credentials: a server_cdm grant alone is not enough
     try:
         body = await request.json()
     except Exception:
@@ -504,8 +543,8 @@ async def reprovision_cdm_device(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         raise APIError(APIErrorCode.INVALID_INPUT, "Expected a JSON object body")
     name = str(body.get("name") or "")
-    if not device_scope_allows(request, "playready", name):
-        raise APIError(APIErrorCode.FORBIDDEN, "This API key may not reprovision the named PlayReady device")
-    path = device_path("playready", name)
-    async with REPROVISION_LOCK:  # two at once would share backup names and a temp file
-        return web.json_response(await asyncio.to_thread(reprovision_playready, path))
+    engine = request.app.get("engine") if type(request.app) is web.Application else None
+    if engine is not None:
+        res = await engine.cdm.reprovision_playready(name, policy=policy)
+        return web.json_response(res.to_dict())
+    return web.json_response(await reprovision_cdm_device_for(name, policy))

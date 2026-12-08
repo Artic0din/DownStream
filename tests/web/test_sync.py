@@ -15,6 +15,21 @@ import responses
 from aiohttp import web as aioweb
 from aiohttp.test_utils import TestClient, TestServer
 
+from downstream.downloader.core.api.errors import EngineError
+from downstream.downloader.core.authentication import AuthenticationObservation
+from downstream.downloader.core.engine import (
+    AuthSessionCreated,
+    CancelOutcome,
+    EngineConfig,
+    FakeEngine,
+    JobStarted,
+    PromptState,
+    SearchResult,
+    TitlesResult,
+    TrackList,
+)
+from downstream.downloader.core.remote_protocol import APIErrorCode, AuthStatus
+
 SONARR = "http://sonarr:8989"
 SINCE = "2026-01-01T00:00:00+00:00"
 
@@ -54,9 +69,14 @@ def load(tmp_path, monkeypatch):
     import downstream.web.sync
 
     module = importlib.reload(downstream.web.sync)
-    monkeypatch.setattr(module.DOWNLOADER, "services", lambda: SERVICES)
-    monkeypatch.setattr(module.DOWNLOADER, "dl_config", lambda: {})
-    monkeypatch.setattr(module.DOWNLOADER, "cdm_config", lambda: {})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.start",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            EngineError(APIErrorCode.SERVICE_ERROR, "unconfigured test engine job start")
+        ),
+    )
+    module.set_engine(fake.sync())
     return module
 
 
@@ -777,21 +797,23 @@ def test_a_job_is_followed_to_its_end(tmp_path, monkeypatch):
             {"status": "completed", "output_files": ["/downloads/x.mkv"]},
         ]
     )
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: "job1")
-    monkeypatch.setattr(sync.DOWNLOADER, "job", lambda job_id: next(states))
-    assert sync.run_job({}, poll=0) == ["/downloads/x.mkv"]
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job1", status="queued", created_time=""))
+    fake.on_call("jobs.get", lambda job_id, **kw: next(states))
+    sync.set_engine(fake.sync())
+    payload = {"service": "RTLP", "title_id": "t"}
+    assert sync.run_job(payload, poll=0) == ["/downloads/x.mkv"]
 
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "job",
-        lambda job_id: {
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
             "status": "failed",
             "error_message": "No such title",
             "error_code": "NOT_FOUND",
         },
     )
     try:
-        sync.run_job({}, poll=0)
+        sync.run_job(payload, poll=0)
         raise AssertionError("expected JobFailed")
     except sync.JobFailed as e:
         assert "No such title" in str(e)
@@ -846,21 +868,24 @@ def test_settings_come_from_the_config_then_the_environment(tmp_path, monkeypatc
 
 def test_downloader_yaml_dl_section_comes_first_as_on_the_command_line(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "dl_config",
-        lambda: {
-            "best": True,
-            "best_available": True,
-            "sub_format": "srt",
-            "workers": 16,
-            "lang": None,
-            "s_lang": ["fr", "en"],
-            "quality": 720,
-            "CRAVE": {"workers": 4},
-            "EXAMPLE": {"bitrate": "CBR"},
-        },
+    fake = FakeEngine(
+        services=SERVICES,
+        config=EngineConfig(
+            dl={
+                "best": True,
+                "best_available": True,
+                "sub_format": "srt",
+                "workers": 16,
+                "lang": None,
+                "s_lang": ["fr", "en"],
+                "quality": 720,
+                "CRAVE": {"workers": 4},
+                "EXAMPLE": {"bitrate": "CBR"},
+            },
+            cdm={},
+        ),
     )
+    sync.set_engine(fake.sync())
     show = {
         "service": "CRAVE",
         "title": "https://crave.ca/x",
@@ -1068,22 +1093,14 @@ def test_a_long_debug_job_line_is_cleaned_before_it_is_cut(tmp_path, monkeypatch
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual")
     error = "x" * 1400 + " http://user:" + "hdnea-fixture" * 40 + "@proxy.example:8080/seg.mp4?hdnea=fixture"
 
-    class Serve:
-        name = ""
-
-        def download(self, payload):
-            return "job"
-
-        def job(self, job_id):
-            return {"status": "failed", "error_message": error}
-
-        def cancel(self, job_id):
-            pass
-
-    monkeypatch.setattr(sync, "backend_named", lambda name: Serve())
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job", status="queued", created_time=""))
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "failed", "error_message": error})
+    fake.on_call("jobs.cancel", lambda job_id, **kw: CancelOutcome(job_id=job_id, action="cancelled"))
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "download_slot", lambda name, active_run: contextlib.nullcontext())
     with pytest.raises(sync.JobFailed):
-        sync.run_job({}, run, poll=0)
+        sync.run_job({"service": "RTLP", "title_id": "t"}, run, poll=0)
     log = (tmp_path / "runs" / f"{run.id}.log").read_text()
     assert "debug · job: " in log and "hdnea" not in log and "fixture" not in log
 
@@ -1095,7 +1112,8 @@ def test_a_sign_in_link_keeps_its_query(tmp_path, monkeypatch):
     run.set_approval({"message": message})
     assert sync.EpisodeRun.approvals() == [{"run": run.id, "service": "DSNP", "message": message}]
     setup, _ = sync._transient_authentication_setup(
-        {"service": "DSNP", "backend": ""}, {"approval": {"message": message}}
+        {"service": "DSNP", "backend": ""},
+        PromptState(status=AuthStatus.AUTHENTICATING, approval={"message": message}),
     )
     assert setup["approval"] == {"message": message}
 
@@ -1153,9 +1171,11 @@ def test_a_run_keeps_every_track_it_saw_and_its_parts(tmp_path, monkeypatch):
             {"status": "completed", "output_files": []},
         ]
     )
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: "job1")
-    monkeypatch.setattr(sync.DOWNLOADER, "job", lambda job_id: next(states))
-    sync.run_job({}, run, poll=0)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job1", status="queued", created_time=""))
+    fake.on_call("jobs.get", lambda job_id, **kw: next(states))
+    sync.set_engine(fake.sync())
+    sync.run_job({"service": "RTLP", "title_id": "t"}, run, poll=0)
     card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
     assert card["step"] == "downloading" and card["job_id"] == "job1" and card["episodeId"] == 205
     assert [{k: t[k] for k in ("label", "progress")} for t in card["tracks"]] == [
@@ -1189,9 +1209,11 @@ def test_two_tracks_named_alike_stay_two(tmp_path, monkeypatch):
             {"status": "completed", "output_files": []},
         ]
     )
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: "job1")
-    monkeypatch.setattr(sync.DOWNLOADER, "job", lambda job_id: next(states))
-    sync.run_job({}, run, poll=0)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job1", status="queued", created_time=""))
+    fake.on_call("jobs.get", lambda job_id, **kw: next(states))
+    sync.set_engine(fake.sync())
+    sync.run_job({"service": "RTLP", "title_id": "t"}, run, poll=0)
     card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
     assert [t["label"] for t in card["tracks"]] == ["subtitle fr", "subtitle fr"]
 
@@ -1202,7 +1224,7 @@ def test_episodes_picked_together_show_as_queued_until_their_turn(tmp_path, monk
 
     def download(payload, run=None):
         seen.append((run.card["sxxeyy"], sorted(c["sxxeyy"] for c in sync.waiting.values())))
-        raise sync.DownloaderError("no such title")
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
@@ -1226,7 +1248,7 @@ def test_a_download_with_its_own_numbering_leaves_the_series_as_it_is(tmp_path, 
 
     def download(payload, run=None):
         asked.append(payload["wanted"])
-        raise sync.DownloaderError("no such title")
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
@@ -1259,7 +1281,7 @@ def test_a_download_with_its_own_proxy_uses_it_queued_episodes_too_and_leaves_th
     def download(payload, run=None):
         asked.append((payload["wanted"][0], payload.get("proxy"), payload.get("no_proxy")))
         queued.extend(c.get("proxy_override") for c in sync.waiting.values())
-        raise sync.DownloaderError("no such title")
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
@@ -1314,7 +1336,7 @@ def test_the_next_download_starts_while_the_one_before_is_imported(tmp_path, mon
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
             "title_id": "t",
             "wanted": [sx],
@@ -1357,13 +1379,13 @@ def test_a_job_can_lose_a_queued_episode_or_stop(tmp_path, monkeypatch):
                 if card.get("batch") == run.card["batch"]:
                     sync.waiting.pop(i)
                     sync.unqueued.add((run.card["batch"], i))
-        raise sync.DownloaderError("no such title")
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
             "title_id": "t",
             "wanted": [sx],
@@ -1409,7 +1431,7 @@ def test_an_episode_taken_out_of_one_job_is_still_downloaded_by_another(tmp_path
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
             "title_id": "t",
             "wanted": [sx],
@@ -1448,13 +1470,13 @@ def test_a_cancelled_episode_queued_again_keeps_its_place_or_goes_last(tmp_path,
             assert sync.add_to_job(batch, episode(111, 2, 6), {"service": "RTLP"})
         if sx == "S02E08":  # S02E07, skipped by now, queued again: it goes last
             assert sync.add_to_job(batch, episode(111, 2, 7), {"service": "RTLP"}) and "waiting-207" in sync.waiting
-        raise sync.DownloaderError("no such title")
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
             "title_id": "t",
             "wanted": [sx],
@@ -1513,13 +1535,13 @@ def test_a_paused_job_ends_its_download_then_waits(tmp_path, monkeypatch):
         started.append(payload["wanted"][0])
         if len(started) == 1:
             sync.pause_job(run.card["batch"], True)
-        raise sync.DownloaderError("no such title")
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
             "title_id": "t",
             "wanted": [sx],
@@ -1550,13 +1572,13 @@ def test_a_job_paused_during_its_last_episode_ends(tmp_path, monkeypatch):
         started.append(payload["wanted"][0])
         if len(started) == 2:  # paused during the last episode: nothing is left to wait for
             sync.pause_job(run.card["batch"], True)
-        raise sync.DownloaderError("no such title")
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
             "title_id": "t",
             "wanted": [sx],
@@ -1975,9 +1997,7 @@ def test_a_classified_programme_lookup_failure_is_kept_as_authentication_evidenc
     sync = load(tmp_path, monkeypatch)
     config = sync.read_file()
     config["series"][111]["programmes"] = True
-    error = sync.DownloaderError("Authentication failed")
-    error.error_code = "AUTH_FAILED"
-    monkeypatch.setattr(sync, "backend_for", lambda *args: type("Backend", (), {"name": "vpn"})())
+    error = EngineError(APIErrorCode.AUTH_FAILED, "Authentication failed")
     monkeypatch.setattr(sync, "programme_for", lambda *args: (_ for _ in ()).throw(error))
     monkeypatch.setattr(sync, "notify", lambda *args, **kwargs: None)
 
@@ -1985,15 +2005,14 @@ def test_a_classified_programme_lookup_failure_is_kept_as_authentication_evidenc
 
     [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
     assert set(card["auth_failures"]) == {"RTLP"}
-    assert card["auth_failure_backends"] == {"RTLP": "vpn"}
+    assert card["auth_failure_backends"] == {"RTLP": ""}
 
 
 def test_a_classified_language_preflight_failure_is_kept_as_authentication_evidence(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     config = sync.read_file()
     config["series"][111]["audio_accept"] = "fr"
-    error = sync.DownloaderError("Authentication failed")
-    error.error_code = "AUTH_FAILED"
+    error = EngineError(APIErrorCode.AUTH_FAILED, "Authentication failed")
     monkeypatch.setattr(sync, "list_tracks", lambda *args, **kwargs: (_ for _ in ()).throw(error))
     monkeypatch.setattr(
         sync,
@@ -2006,35 +2025,6 @@ def test_a_classified_language_preflight_failure_is_kept_as_authentication_evide
 
     [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
     assert set(card["auth_failures"]) == {"RTLP"}
-
-
-def test_track_preflight_uses_the_selected_backend(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-
-    class Backend:
-        name = "selected"
-
-        def services(self):
-            return [{"tag": "RTLP", "cli_params": []}]
-
-        def call(self, method, path, json=None):
-            return {"episodes": [{"audio": [{"language": "fr"}]}]}
-
-    backend = Backend()
-    monkeypatch.setattr(
-        sync,
-        "backend_for",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("reselected")),
-    )
-
-    episodes = sync.list_tracks(
-        {"service": "RTLP"},
-        {},
-        {"service": "RTLP", "wanted": ["S02E05"]},
-        backend=backend,
-    )
-
-    assert episodes == [{"audio": [{"language": "fr"}]}]
 
 
 def test_a_download_without_the_first_language_asked_for_is_not_imported(tmp_path, monkeypatch):
@@ -2249,7 +2239,7 @@ def test_a_click_on_an_episode_waiting_in_downloads_says_why_nothing_happens(tmp
         "run_job_retrying",
         lambda payload, run=None: started.append(payload.get("wanted")) or [],
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     sync.sync(config, {}, [ep], manual=True, kind="manual")
     assert started == [["S02E05"]]  # downloaded again, not refused
 
@@ -2326,24 +2316,16 @@ def test_job_approval_is_visible_only_while_the_job_waits(tmp_path, monkeypatch)
         ]
     )
 
-    class Serve:
-        name = ""
-
-        def download(self, payload):
-            return "job"
-
-        def job(self, job_id):
-            return next(polls)
-
-        def cancel(self, job_id):
-            pass
-
-    monkeypatch.setattr(sync, "backend_named", lambda name: Serve())
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job", status="queued", created_time=""))
+    fake.on_call("jobs.get", lambda job_id, **kw: next(polls))
+    fake.on_call("jobs.cancel", lambda job_id, **kw: CancelOutcome(job_id=job_id, action="cancelled"))
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "download_slot", lambda name, active_run: contextlib.nullcontext())
     monkeypatch.setattr(sync.time, "sleep", lambda seconds: seen.extend(sync.EpisodeRun.approvals()))
 
     with pytest.raises(sync.JobFailed) as caught:
-        sync.run_job({}, run, poll=0)
+        sync.run_job({"service": "DSNP", "title_id": "t"}, run, poll=0)
     assert seen == [
         {
             "run": run.id,
@@ -2450,16 +2432,10 @@ def test_follow_job_publishes_redacted_authentication_and_clears_it_at_terminal(
         ]
     )
 
-    class Serve:
-        name = ""
-
-        def download(self, payload):
-            return "job"
-
-        def job(self, job_id):
-            return next(polls)
-
-    monkeypatch.setattr(sync, "backend_named", lambda name: Serve())
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job", status="queued", created_time=""))
+    fake.on_call("jobs.get", lambda job_id, **kw: next(polls))
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "download_slot", lambda name, active_run: contextlib.nullcontext())
     monkeypatch.setattr(
         sync.time,
@@ -2467,7 +2443,7 @@ def test_follow_job_publishes_redacted_authentication_and_clears_it_at_terminal(
         lambda seconds: seen.extend(sync.EpisodeRun.authentications()),
     )
 
-    sync.run_job({}, run, poll=0)
+    sync.run_job({"service": "HMAX", "title_id": "t"}, run, poll=0)
 
     assert seen == [
         {
@@ -2495,26 +2471,23 @@ def test_follow_job_excludes_raw_authentication_from_debug_logs(tmp_path, monkey
     monkeypatch.setattr(sync, "trace", lambda message, **kwargs: traces.append(message))
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "HMAX"}, "manual")
 
-    class Serve:
-        name = ""
-
-        def download(self, payload):
-            return "job"
-
-        def job(self, job_id):
-            return {
-                "status": "completed",
-                "authentication": {
-                    "state": "authenticated",
-                    "method": "cookies",
-                    "provider_text": "RAW-AUTH-SECRET",
-                },
-            }
-
-    monkeypatch.setattr(sync, "backend_named", lambda name: Serve())
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job", status="queued", created_time=""))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "authentication": {
+                "state": "authenticated",
+                "method": "cookies",
+                "provider_text": "RAW-AUTH-SECRET",
+            },
+        },
+    )
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "download_slot", lambda name, active_run: contextlib.nullcontext())
 
-    sync.run_job({}, run, poll=0)
+    sync.run_job({"service": "HMAX", "title_id": "t"}, run, poll=0)
 
     assert any('"status": "completed"' in trace for trace in traces)
     assert all("RAW-AUTH-SECRET" not in trace and '"authentication"' not in trace for trace in traces)
@@ -2529,95 +2502,66 @@ def test_authentication_setup_uses_the_control_titles_profile_and_proxy(tmp_path
     config["series"][111]["service_options"] = {}
     monkeypatch.setattr(sync, "read_file", lambda: config)
     created = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-    def create(method, path, **kwargs):
-        created.append((method, path, kwargs))
-        return {"session_id": "session-one", "status": "authenticating"}
+    def create(service, *, title_id=None, auth_only=False, options=None, policy=None):
+        created.append((service, title_id, auth_only, options))
+        return AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
 
-    monkeypatch.setattr(sync.DOWNLOADER, "call", create)
+    fake.on_call("auth.create_session", create)
+    sync.set_engine(fake.sync())
 
     sync.start_authentication_setup("RTLP")
 
     assert created == [
         (
-            "POST",
-            "/api/session/create",
-            {
-                "json": {
-                    "service": "RTLP",
-                    "auth_only": True,
-                    "profile": "viewer",
-                    "proxy": "au",
-                }
-            },
+            "RTLP",
+            None,
+            True,
+            {"profile": "viewer", "proxy": "au"},
         )
     ]
 
 
-def test_authentication_setup_uses_the_selected_backends_service_option_types(tmp_path, monkeypatch):
+def test_authentication_setup_uses_service_option_types(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     config = sync.read_file()
     config["service_defaults"] = {
         "RTLP": {
-            "backend": "configured",
             "service_options": {"--count": "7", "--ratio": "1.5"},
         },
     }
     config["series"][111]["service_options"] = {}
     monkeypatch.setattr(sync, "read_file", lambda: config)
     created = []
+    fake = FakeEngine(
+        services=[
+            {
+                "tag": "RTLP",
+                "cli_params": [
+                    {"name": "count", "kind": "option", "opts": ["--count"], "type": "integer"},
+                    {"name": "ratio", "kind": "option", "opts": ["--ratio"], "type": "float"},
+                ],
+            }
+        ],
+        config=EngineConfig(dl={}, cdm={}),
+    )
 
-    class Unavailable:
-        def services(self):
-            raise sync.DownloaderError("configured backend unavailable")
+    def create(service, *, title_id=None, auth_only=False, options=None, policy=None):
+        created.append((service, title_id, auth_only, options))
+        return AuthSessionCreated(session_id="selected-session", service=service, status=AuthStatus.AUTHENTICATING)
 
-    class Selected:
-        def services(self):
-            return [
-                {
-                    "tag": "RTLP",
-                    "cli_params": [
-                        {
-                            "name": "count",
-                            "kind": "option",
-                            "opts": ["--count"],
-                            "type": "integer",
-                        },
-                        {
-                            "name": "ratio",
-                            "kind": "option",
-                            "opts": ["--ratio"],
-                            "type": "float",
-                        },
-                    ],
-                }
-            ]
+    fake.on_call("auth.create_session", create)
+    sync.set_engine(fake.sync())
 
-        def dl_config(self):
-            return {}
-
-        def call(self, method, path, **kwargs):
-            created.append((method, path, kwargs))
-            return {"session_id": "selected-session", "status": "authenticating"}
-
-    sync.BACKENDS.update({"configured": Unavailable(), "selected": Selected()})
-
-    sync.start_authentication_setup("RTLP", "selected")
+    sync.start_authentication_setup("RTLP")
 
     assert created == [
         (
-            "POST",
-            "/api/session/create",
-            {
-                "json": {
-                    "service": "RTLP",
-                    "auth_only": True,
-                    "service_params": {
-                        "count": 7,
-                        "ratio": 1.5,
-                    },  # a service's own options, apart (0c30234)
-                }
-            },
+            "RTLP",
+            None,
+            True,
+            {"service_params": {"count": 7, "ratio": 1.5}},
         )
     ]
 
@@ -2625,12 +2569,14 @@ def test_authentication_setup_uses_the_selected_backends_service_option_types(tm
 def test_authentication_setup_restores_after_reload_and_keeps_approval_transient(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     created = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-    def create(method, path, **kwargs):
-        created.append((method, path, kwargs))
-        return {"session_id": "session-one", "status": "authenticating"}
+    def create(service, *, title_id=None, auth_only=False, options=None, policy=None):
+        created.append((service, title_id, auth_only, options))
+        return AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
 
-    monkeypatch.setattr(sync.DOWNLOADER, "call", create)
+    fake.on_call("auth.create_session", create)
+    sync.set_engine(fake.sync())
     assert sync.start_authentication_setup("RTLP") == {
         "service": "RTLP",
         "backend": "",
@@ -2638,15 +2584,10 @@ def test_authentication_setup_restores_after_reload_and_keeps_approval_transient
     }
     assert created == [
         (
-            "POST",
-            "/api/session/create",
-            {
-                "json": {
-                    "service": "RTLP",
-                    "auth_only": True,
-                    "service_params": {"movie": True},
-                }
-            },
+            "RTLP",
+            None,
+            True,
+            {"service_params": {"movie": True}},
         )
     ]
     assert sync.AUTHENTICATION_SESSIONS_FILE.stat().st_mode & 0o777 == 0o600
@@ -2661,27 +2602,31 @@ def test_authentication_setup_restores_after_reload_and_keeps_approval_transient
     }
     polls = iter(
         [
-            {
-                "status": "authenticating",
-                "authentication": fallback,
-                "approval": {"message": "Approve TRANSIENT-CODE"},
-            },
-            {
-                "status": "authenticated",
-                "authentication": {"state": "authenticated", "method": "cookies"},
-            },
+            PromptState(
+                status=AuthStatus.AUTHENTICATING,
+                authentication=AuthenticationObservation.from_dict(fallback),
+                approval={"message": "Approve TRANSIENT-CODE"},
+            ),
+            PromptState(
+                status=AuthStatus.AUTHENTICATED,
+                authentication=AuthenticationObservation.from_dict({"state": "authenticated", "method": "cookies"}),
+            ),
         ]
     )
     calls = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-    def poll(method, path, **kwargs):
-        calls.append((method, path, kwargs))
-        if method == "GET":
-            return next(polls)
-        assert method == "DELETE"
-        return {"status": "ok"}
+    def get_prompt(session_id, *, policy=None):
+        calls.append(("get_prompt", session_id))
+        return next(polls)
 
-    monkeypatch.setattr(sync.DOWNLOADER, "call", poll)
+    def close_session(session_id, *, policy=None):
+        calls.append(("close_session", session_id))
+        return {}
+
+    fake.on_call("auth.get_prompt", get_prompt)
+    fake.on_call("auth.close_session", close_session)
+    sync.set_engine(fake.sync())
     [waiting] = sync.authentication_setups()
     assert waiting == {
         "service": "RTLP",
@@ -2704,9 +2649,9 @@ def test_authentication_setup_restores_after_reload_and_keeps_approval_transient
     }
     assert json.loads(sync.AUTHENTICATION_SESSIONS_FILE.read_text()) == {}
     assert calls == [
-        ("GET", "/api/session/session-one/prompt", {"timeout": (2, 4)}),
-        ("GET", "/api/session/session-one/prompt", {"timeout": (2, 4)}),
-        ("DELETE", "/api/session/session-one", {"timeout": (2, 4)}),
+        ("get_prompt", "session-one"),
+        ("get_prompt", "session-one"),
+        ("close_session", "session-one"),
     ]
     stored = sync.read_authentication_observations()[""]["RTLP"]
     assert stored["state"] == "validated"
@@ -2732,53 +2677,54 @@ def test_authentication_setup_uses_a_configured_programme_url_when_the_series_ha
         },
     )
     calls = []
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, **kwargs: calls.append((method, path, kwargs)) or {"session_id": "session-one"},
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, *, title_id=None, auth_only=False, options=None, policy=None: (
+            calls.append((service, title_id, auth_only, options))
+            or AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
     )
+    sync.set_engine(fake.sync())
 
     sync.start_authentication_setup("RTLP")
 
-    assert calls == [
-        (
-            "POST",
-            "/api/session/create",
-            {"json": {"service": "RTLP", "auth_only": True}},
-        )
-    ]
+    assert calls == [("RTLP", None, True, {})]
 
 
 def test_authentication_setup_waits_while_session_is_still_authenticating(tmp_path, monkeypatch):
     """Do not delete the session or finish setup while status is still 'authenticating' so login cookies finish saving."""
     sync = load(tmp_path, monkeypatch)
-    replies = iter(
+    prompts = iter(
         [
-            {"session_id": "session-one", "status": "authenticating"},
-            {
-                "status": "authenticating",
-                "authentication": {"state": "authenticated", "method": "cookies"},
-            },
-            {
-                "status": "authenticated",
-                "authentication": {"state": "authenticated", "method": "cookies"},
-            },
-            {"status": "ok"},
+            PromptState(
+                status=AuthStatus.AUTHENTICATING,
+                authentication=AuthenticationObservation.from_dict({"state": "authenticated", "method": "cookies"}),
+            ),
+            PromptState(
+                status=AuthStatus.AUTHENTICATED,
+                authentication=AuthenticationObservation.from_dict({"state": "authenticated", "method": "cookies"}),
+            ),
         ]
     )
     calls = []
-
-    def call(method, path, **kwargs):
-        calls.append((method, path))
-        return next(replies)
-
-    monkeypatch.setattr(sync.DOWNLOADER, "call", call)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: (
+            calls.append(("create_session", service))
+            or AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
+    )
+    fake.on_call("auth.get_prompt", lambda session_id, **kw: calls.append(("get_prompt", session_id)) or next(prompts))
+    fake.on_call("auth.close_session", lambda session_id, **kw: calls.append(("close_session", session_id)) or {})
+    sync.set_engine(fake.sync())
     sync.start_authentication_setup("RTLP")
 
     assert sync.authentication_setups() == [{"service": "RTLP", "backend": "", "state": "authenticating"}]
     assert calls == [
-        ("POST", "/api/session/create"),
-        ("GET", "/api/session/session-one/prompt"),
+        ("create_session", "RTLP"),
+        ("get_prompt", "session-one"),
     ]
     assert "RTLP" in sync._read_authentication_setups()
     assert sync.read_authentication_observations() == {}
@@ -2787,10 +2733,10 @@ def test_authentication_setup_waits_while_session_is_still_authenticating(tmp_pa
         {"service": "RTLP", "backend": "", "state": "authenticated", "method": "cookies"}
     ]
     assert calls == [
-        ("POST", "/api/session/create"),
-        ("GET", "/api/session/session-one/prompt"),
-        ("GET", "/api/session/session-one/prompt"),
-        ("DELETE", "/api/session/session-one"),
+        ("create_session", "RTLP"),
+        ("get_prompt", "session-one"),
+        ("get_prompt", "session-one"),
+        ("close_session", "session-one"),
     ]
     assert sync._read_authentication_setups() == {}
     assert sync.read_authentication_observations()[""]["RTLP"]["state"] == "validated"
@@ -2814,14 +2760,23 @@ def test_authentication_setup_treats_failed_session_status_as_authoritative(
 ):
     """If run_auth fails (e.g., saving refreshed cookies raises), a prior 'authenticated' observation must not win."""
     sync = load(tmp_path, monkeypatch)
-    replies = iter(
-        [
-            {"session_id": "session-one", "status": "authenticating"},
-            {"status": "failed", "error": "read-only filesystem", "authentication": observation},
-            {"status": "ok"},
-        ]
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING
+        ),
     )
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda method, path, **kwargs: next(replies))
+    fake.on_call(
+        "auth.get_prompt",
+        lambda session_id, **kw: PromptState(
+            status=AuthStatus.FAILED,
+            error="read-only filesystem",
+            authentication=AuthenticationObservation.from_dict(observation),
+        ),
+    )
+    fake.on_call("auth.close_session", lambda session_id, **kw: {})
+    sync.set_engine(fake.sync())
     sync.start_authentication_setup("RTLP")
 
     assert sync.authentication_setups() == [expected]
@@ -2834,17 +2789,23 @@ def test_authentication_setup_treats_failed_session_status_as_authoritative(
 def test_authentication_setup_reuses_concurrent_start_and_cancels_without_retaining_input(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     calls = []
-
-    def call(method, path, **kwargs):
-        calls.append((method, path, kwargs))
-        if path == "/api/session/create":
-            return {"session_id": "session-one", "status": "authenticating"}
-        return {
-            "status": "accepted" if method == "POST" else "ok",
-            "provider_text": "must not escape",
-        }
-
-    monkeypatch.setattr(sync.DOWNLOADER, "call", call)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: (
+            calls.append(("create_session", service))
+            or AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
+    )
+    fake.on_call(
+        "auth.submit_prompt",
+        lambda session_id, response, **kw: calls.append(("submit_prompt", session_id, response)) or None,
+    )
+    fake.on_call(
+        "auth.close_session",
+        lambda session_id, **kw: calls.append(("close_session", session_id)) or {},
+    )
+    sync.set_engine(fake.sync())
     first = sync.start_authentication_setup("RTLP")
     assert sync.start_authentication_setup("RTLP") == first
     assert sync.answer_authentication_setup("RTLP", "123456") == {"status": "accepted"}
@@ -2854,22 +2815,26 @@ def test_authentication_setup_reuses_concurrent_start_and_cancels_without_retain
         "backend": "",
         "state": "cancelled",
     }
-    assert [item[:2] for item in calls] == [
-        ("POST", "/api/session/create"),
-        ("POST", "/api/session/session-one/prompt"),
-        ("DELETE", "/api/session/session-one"),
+    assert calls == [
+        ("create_session", "RTLP"),
+        ("submit_prompt", "session-one", "123456"),
+        ("close_session", "session-one"),
     ]
-    assert calls[1][2] == {"json": {"response": "123456"}}
     assert json.loads(sync.AUTHENTICATION_SESSIONS_FILE.read_text()) == {}
 
 
 def test_authentication_setup_cancel_treats_a_missing_core_session_as_already_cancelled(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: {"session_id": "session-one"})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING
+        ),
+    )
+    sync.set_engine(fake.sync())
     sync.start_authentication_setup("RTLP")
-    missing = sync.DownloaderError("gone")
-    missing.status = 404
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: (_ for _ in ()).throw(missing))
+    fake.fail_next("auth.close_session", EngineError(APIErrorCode.SESSION_NOT_FOUND, "gone", http_status=404))
 
     assert sync.cancel_authentication_setup("RTLP") == {
         "service": "RTLP",
@@ -2881,14 +2846,18 @@ def test_authentication_setup_cancel_treats_a_missing_core_session_as_already_ca
 
 def test_authentication_setup_cancel_orphans_cleanup_when_core_refuses_it(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: {"session_id": "session-one"})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING
+        ),
+    )
+    sync.set_engine(fake.sync())
     sync.start_authentication_setup("RTLP")
-    unavailable = sync.DownloaderError("temporarily unavailable")
-    unavailable.status = 503
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda *args, **kwargs: (_ for _ in ()).throw(unavailable),
+    fake.fail_next(
+        "auth.close_session",
+        EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "temporarily unavailable", http_status=503),
     )
 
     assert sync.cancel_authentication_setup("RTLP") == {
@@ -2900,499 +2869,6 @@ def test_authentication_setup_cancel_orphans_cleanup_when_core_refuses_it(tmp_pa
     assert sync._read_authentication_setups() == {}
     [cleanup] = sync._read_authentication_cleanups().values()
     assert cleanup["session_id"] == "session-one"
-
-
-def test_authentication_setup_accepts_configured_backend_names_and_never_routes_removed_ones_to_main(
-    tmp_path, monkeypatch
-):
-    sync = load(tmp_path, monkeypatch)
-    backend_name = "Living Room.vpn-É"
-    main_calls = []
-
-    class Backend:
-        def __init__(self, url, key, session_id="session-one"):
-            self.settings = {
-                "downloader_mode": "remote",
-                "downloader_url": url,
-                "downloader_api_key": key,
-            }
-            self.calls = []
-            self.session_id = session_id
-
-        def services(self):
-            return SERVICES
-
-        def dl_config(self):
-            return {}
-
-        def call(self, method, path, **kwargs):
-            self.calls.append((method, path, kwargs))
-            if method == "POST":
-                return {"session_id": self.session_id}
-            if path != f"/api/session/{self.session_id}/prompt":
-                missing = sync.DownloaderError("session is not on this server")
-                missing.status = 404
-                raise missing
-            return {"status": "ok"}
-
-    backend = Backend("https://original.invalid", "k" * 32)
-    sync.BACKENDS[backend_name] = backend
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda *args, **kwargs: main_calls.append((args, kwargs)),
-    )
-
-    sync.start_authentication_setup("RTLP", backend_name)
-    checkpoint = sync._read_authentication_setups()[f"RTLP@{backend_name}"]
-    assert checkpoint["backend"] == backend_name
-    assert checkpoint["session_id"] == "session-one"
-    assert len(checkpoint["backend_identity"]) == 64
-    assert "original.invalid" not in sync.AUTHENTICATION_SESSIONS_FILE.read_text()
-    assert "k" * 32 not in sync.AUTHENTICATION_SESSIONS_FILE.read_text()
-
-    sync.BACKENDS.pop(backend_name)
-    assert sync.authentication_setups() == [
-        {
-            "service": "RTLP",
-            "backend": backend_name,
-            "state": "error",
-            "failure": "application",
-        }
-    ]
-    assert main_calls == []
-    assert f"RTLP@{backend_name}" in sync._read_authentication_setups()
-
-    with pytest.raises(ValueError, match="no longer configured"):
-        sync.answer_authentication_setup("RTLP", "response", backend_name)
-    assert f"RTLP@{backend_name}" in sync._read_authentication_setups()
-    pending = sync.cancel_authentication_setup("RTLP", backend_name)
-    assert pending == {
-        "service": "RTLP",
-        "backend": backend_name,
-        "state": "cancelled",
-        "cleanup_pending": True,
-    }
-    assert "session_id" not in pending
-    assert f"RTLP@{backend_name}" not in sync._read_authentication_setups()
-    [cleanup] = sync._read_authentication_cleanups().values()
-    assert cleanup["session_id"] == "session-one"
-    assert cleanup["backend"] == backend_name
-    assert main_calls == []
-
-    sync = load(tmp_path, monkeypatch)
-    main_calls = []
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda *args, **kwargs: main_calls.append((args, kwargs)),
-    )
-    replacement = Backend("https://replacement.invalid", "r" * 32, "replacement-session")
-    sync.BACKENDS[backend_name] = replacement
-    assert sync.authentication_setups() == []
-    assert [call[:2] for call in replacement.calls] == [("GET", "/api/session/session-one/prompt")]
-    assert sync.start_authentication_setup("RTLP", backend_name) == {
-        "service": "RTLP",
-        "backend": backend_name,
-        "state": "authenticating",
-    }
-    assert sync._read_authentication_setups()[f"RTLP@{backend_name}"]["session_id"] == "replacement-session"
-    [cleanup] = sync._read_authentication_cleanups().values()
-    assert cleanup["session_id"] == "session-one"
-
-    restored = Backend("https://original.invalid", "k" * 32)
-    sync.BACKENDS["Restored owner"] = restored
-    assert sync.authentication_setups() == [{"service": "RTLP", "backend": backend_name, "state": "authenticating"}]
-    assert restored.calls[-1][:2] == ("DELETE", "/api/session/session-one")
-    assert sync._read_authentication_cleanups() == {}
-    assert sync._read_authentication_setups()[f"RTLP@{backend_name}"]["session_id"] == "replacement-session"
-    assert main_calls == []
-
-
-def test_legacy_setup_cancel_proves_its_owner_before_cleanup_and_recovers_when_it_returns(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    backend_name = "living-room"
-    key = f"RTLP@{backend_name}"
-    legacy = {
-        "service": "RTLP",
-        "backend": backend_name,
-        "session_id": "legacy-session",
-    }
-    write_authentication_setups(sync, {key: legacy})
-    missing = sync.DownloaderError("session is not on this server")
-    missing.status = 404
-    replacement_calls = []
-    main_calls = []
-
-    class Replacement:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://replacement.invalid",
-            "downloader_api_key": "r" * 32,
-        }
-
-        def call(self, method, path, **kwargs):
-            replacement_calls.append((method, path, kwargs))
-            if method != "GET":
-                pytest.fail(f"replacement received {method}")
-            raise missing
-
-    sync.BACKENDS[backend_name] = Replacement()
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda *args, **kwargs: main_calls.append((args, kwargs)),
-    )
-
-    pending = sync.cancel_authentication_setup("RTLP", backend_name)
-    assert pending == {
-        "service": "RTLP",
-        "backend": backend_name,
-        "state": "cancelled",
-        "cleanup_pending": True,
-    }
-    assert key not in sync._read_authentication_setups()
-    [cleanup] = sync._read_authentication_cleanups().values()
-    assert cleanup["session_id"] == "legacy-session"
-    assert "backend_identity" not in cleanup
-    assert replacement_calls == [("GET", "/api/session/legacy-session/prompt", {"timeout": (2, 4)})]
-    assert sync.authentication_setups() == []
-    assert [call[:2] for call in replacement_calls] == [
-        ("GET", "/api/session/legacy-session/prompt"),
-        ("GET", "/api/session/legacy-session/prompt"),
-    ]
-    assert sync._read_authentication_setups() == {}
-    assert len(sync._read_authentication_cleanups()) == 1
-
-    owner_calls = []
-
-    class RestoredOwner:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://original.invalid",
-            "downloader_api_key": "o" * 32,
-        }
-
-        def call(self, method, path, **kwargs):
-            owner_calls.append((method, path, kwargs))
-            if method == "GET":
-                return {"authentication": {"state": "authenticating", "method": "pairing"}}
-            assert "backend_identity" in next(iter(sync._read_authentication_cleanups().values()))
-            return {"status": "ok"}
-
-    sync.BACKENDS[backend_name] = RestoredOwner()
-    assert sync.authentication_setups() == []
-    assert [call[:2] for call in owner_calls] == [
-        ("GET", "/api/session/legacy-session/prompt"),
-        ("DELETE", "/api/session/legacy-session"),
-    ]
-    assert sync._read_authentication_cleanups() == {}
-    assert main_calls == []
-
-
-def test_legacy_setup_requires_read_proof_before_answer_or_retry(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    backend_name = "living-room"
-    key = f"RTLP@{backend_name}"
-    legacy = {
-        "service": "RTLP",
-        "backend": backend_name,
-        "session_id": "legacy-session",
-    }
-    missing = sync.DownloaderError("session is not on this server")
-    missing.status = 404
-    calls = []
-
-    class Replacement:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://replacement.invalid",
-            "downloader_api_key": "r" * 32,
-        }
-
-        def services(self):
-            return SERVICES
-
-        def dl_config(self):
-            return {}
-
-        def call(self, method, path, **kwargs):
-            calls.append((method, path, kwargs))
-            if method == "GET":
-                raise missing
-            assert path == "/api/session/create"
-            return {"session_id": "replacement-session"}
-
-    sync.BACKENDS[backend_name] = Replacement()
-    write_authentication_setups(sync, {key: legacy})
-    with pytest.raises(sync.DownloaderError, match="not on this server"):
-        sync.answer_authentication_setup("RTLP", "response", backend_name)
-    assert sync._read_authentication_setups()[key] == legacy
-
-    write_authentication_setups(sync, {key: {**legacy, "error": True}})
-    assert sync.start_authentication_setup("RTLP", backend_name) == {
-        "service": "RTLP",
-        "backend": backend_name,
-        "state": "authenticating",
-    }
-    assert sync._read_authentication_setups()[key]["session_id"] == "replacement-session"
-    [cleanup] = sync._read_authentication_cleanups().values()
-    assert cleanup["session_id"] == "legacy-session"
-    assert [call[:2] for call in calls] == [
-        ("GET", "/api/session/legacy-session/prompt"),
-        ("GET", "/api/session/legacy-session/prompt"),
-        ("POST", "/api/session/create"),
-    ]
-
-    owner_calls = []
-
-    class RestoredOwner:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://original.invalid",
-            "downloader_api_key": "o" * 32,
-        }
-
-        def call(self, method, path, **kwargs):
-            owner_calls.append((method, path, kwargs))
-            if method == "GET":
-                return {"prompt": "Enter the code"}
-            return {"status": "accepted"}
-
-    sync._write_authentication_checkpoint({key: legacy}, {})
-    sync.BACKENDS[backend_name] = RestoredOwner()
-    assert sync.answer_authentication_setup("RTLP", "response", backend_name) == {"status": "accepted"}
-    assert [call[:2] for call in owner_calls] == [
-        ("GET", "/api/session/legacy-session/prompt"),
-        ("POST", "/api/session/legacy-session/prompt"),
-    ]
-    assert "backend_identity" in sync._read_authentication_setups()[key]
-
-
-def test_authentication_setup_retry_cleans_the_old_owner_then_uses_the_requested_backend(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    backend_name = "living-room"
-
-    class Backend:
-        def __init__(self, url, key, session_id):
-            self.settings = {
-                "downloader_mode": "remote",
-                "downloader_url": url,
-                "downloader_api_key": key,
-            }
-            self.session_id = session_id
-            self.calls = []
-
-        def services(self):
-            return SERVICES
-
-        def dl_config(self):
-            return {}
-
-        def call(self, method, path, **kwargs):
-            self.calls.append((method, path, kwargs))
-            return {"session_id": self.session_id} if method == "POST" else {"status": "ok"}
-
-    original = Backend("https://original.invalid", "o" * 32, "original-session")
-    sync.BACKENDS[backend_name] = original
-    sync.start_authentication_setup("RTLP", backend_name)
-    key = f"RTLP@{backend_name}"
-    session = sync._read_authentication_setups()[key]
-    write_authentication_setups(sync, {key: {**session, "error": True}})
-
-    replacement = Backend("https://replacement.invalid", "r" * 32, "replacement-session")
-    sync.BACKENDS[backend_name] = replacement
-    sync.BACKENDS["restored-owner"] = original
-
-    assert sync.start_authentication_setup("RTLP", backend_name) == {
-        "service": "RTLP",
-        "backend": backend_name,
-        "state": "authenticating",
-    }
-    assert [call[:2] for call in original.calls] == [
-        ("POST", "/api/session/create"),
-        ("DELETE", "/api/session/original-session"),
-    ]
-    assert [call[:2] for call in replacement.calls] == [("POST", "/api/session/create")]
-    assert sync._read_authentication_setups()[key]["session_id"] == "replacement-session"
-
-
-def test_authentication_setup_stable_owner_identity_survives_api_key_rotation(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    backend_name = "living-room"
-
-    class Backend:
-        def __init__(self, key, session_id="session-one"):
-            self.settings = {
-                "downloader_mode": "remote",
-                "downloader_url": "https://unchanged.invalid",
-                "downloader_api_key": key,
-            }
-            self.session_id = session_id
-            self.calls = []
-
-        def services(self):
-            return SERVICES
-
-        def dl_config(self):
-            return {}
-
-        def call(self, method, path, **kwargs):
-            self.calls.append((method, path, kwargs))
-            if method == "POST" and path == "/api/session/create":
-                return {"session_id": self.session_id}
-            if method == "GET":
-                return {"authentication": {"state": "authenticating", "method": "pairing"}}
-            return {"status": "ok"}
-
-    initial = Backend("o" * 32)
-    sync.BACKENDS[backend_name] = initial
-    sync.start_authentication_setup("RTLP", backend_name)
-    rotated = Backend("n" * 32)
-    assert sync._authentication_backend_identity(initial) == sync._authentication_backend_identity(rotated)
-    sync.BACKENDS[backend_name] = rotated
-
-    assert sync.authentication_setups() == [{"service": "RTLP", "backend": backend_name, "state": "authenticating"}]
-    assert sync.answer_authentication_setup("RTLP", "response", backend_name) == {"status": "accepted"}
-    assert sync.cancel_authentication_setup("RTLP", backend_name) == {
-        "service": "RTLP",
-        "backend": backend_name,
-        "state": "cancelled",
-    }
-    assert [call[:2] for call in rotated.calls] == [
-        ("GET", "/api/session/session-one/prompt"),
-        ("POST", "/api/session/session-one/prompt"),
-        ("DELETE", "/api/session/session-one"),
-    ]
-    remote_with_command = Backend("n" * 32)
-    remote_with_command.settings["downloader_command"] = "unused-command"
-    remote_at_other_url = Backend("n" * 32)
-    remote_at_other_url.settings["downloader_url"] = "https://other.invalid"
-    assert sync._authentication_backend_identity(rotated) == sync._authentication_backend_identity(remote_with_command)
-    assert sync._authentication_backend_identity(rotated) != sync._authentication_backend_identity(remote_at_other_url)
-
-    local_a = type(
-        "Local",
-        (),
-        {
-            "settings": {
-                "downloader_mode": "local",
-                "downloader_command": "serve-a",
-                "downloader_url": "unused-a",
-            }
-        },
-    )()
-    local_same_command = type(
-        "Local",
-        (),
-        {
-            "settings": {
-                "downloader_mode": "local",
-                "downloader_command": "serve-a",
-                "downloader_url": "unused-b",
-            }
-        },
-    )()
-    local_other_command = type(
-        "Local",
-        (),
-        {
-            "settings": {
-                "downloader_mode": "local",
-                "downloader_command": "serve-b",
-                "downloader_url": "unused-a",
-            }
-        },
-    )()
-    assert sync._authentication_backend_identity(local_a) == sync._authentication_backend_identity(local_same_command)
-    assert sync._authentication_backend_identity(local_a) != sync._authentication_backend_identity(local_other_command)
-
-
-def test_cancel_and_retry_serialize_orphaning_before_replacement_sign_in(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    backend_name = "living-room"
-    delete_started = threading.Event()
-    release_delete = threading.Event()
-    replacement_started = threading.Event()
-    results = []
-    errors = []
-
-    class Original:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://original.invalid",
-            "downloader_api_key": "o" * 32,
-        }
-
-        def services(self):
-            return SERVICES
-
-        def dl_config(self):
-            return {}
-
-        def call(self, method, path, **kwargs):
-            if method == "POST":
-                return {"session_id": "original-session"}
-            delete_started.set()
-            assert release_delete.wait(2)
-            unavailable = sync.DownloaderError("temporarily unavailable")
-            unavailable.status = 503
-            raise unavailable
-
-    class Replacement:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://replacement.invalid",
-            "downloader_api_key": "r" * 32,
-        }
-
-        def services(self):
-            return SERVICES
-
-        def dl_config(self):
-            return {}
-
-        def call(self, method, path, **kwargs):
-            assert method == "POST"
-            replacement_started.set()
-            return {"session_id": "replacement-session"}
-
-    original = Original()
-    sync.BACKENDS[backend_name] = original
-    sync.start_authentication_setup("RTLP", backend_name)
-    sync.BACKENDS[backend_name] = Replacement()
-    sync.BACKENDS["restored-owner"] = original
-
-    def run(operation):
-        try:
-            results.append(operation())
-        except BaseException as error:
-            errors.append(error)
-
-    cancel = threading.Thread(
-        target=run,
-        args=(lambda: sync.cancel_authentication_setup("RTLP", backend_name),),
-    )
-    retry = threading.Thread(
-        target=run,
-        args=(lambda: sync.start_authentication_setup("RTLP", backend_name),),
-    )
-    cancel.start()
-    assert delete_started.wait(1)
-    retry.start()
-    assert not replacement_started.wait(0.1)
-    release_delete.set()
-    cancel.join(2)
-    retry.join(2)
-
-    assert errors == []
-    assert replacement_started.is_set()
-    assert {result["state"] for result in results} == {"cancelled", "authenticating"}
-    assert any(result.get("cleanup_pending") is True for result in results)
-    key = f"RTLP@{backend_name}"
-    assert sync._read_authentication_setups()[key]["session_id"] == "replacement-session"
-    [cleanup] = sync._read_authentication_cleanups().values()
-    assert cleanup["session_id"] == "original-session"
 
 
 def test_authentication_checkpoint_rejects_malformed_active_and_cleanup_records(tmp_path, monkeypatch):
@@ -3436,152 +2912,19 @@ def test_authentication_checkpoint_rejects_malformed_active_and_cleanup_records(
 @pytest.mark.parametrize("session_id", ["bad/session", "bad?session", "неверно"])
 def test_authentication_setup_rejects_session_ids_that_cannot_be_restored(tmp_path, monkeypatch, session_id):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: {"session_id": session_id})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id=session_id, service=service, status=AuthStatus.AUTHENTICATING
+        ),
+    )
+    sync.set_engine(fake.sync())
 
-    with pytest.raises(sync.DownloaderError, match="did not create"):
+    with pytest.raises(EngineError, match="did not create"):
         sync.start_authentication_setup("RTLP")
 
     assert sync._read_authentication_setups() == {}
-
-
-def test_authentication_setup_migrates_the_previous_backend_fingerprint(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-
-    class Backend:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://living-room.invalid/",
-            "downloader_api_key": "old-key",
-            "downloader_command": "unused",
-        }
-
-        def call(self, method, path, **kwargs):
-            assert (method, path) == ("GET", "/api/session/legacy-session/prompt")
-            return {}
-
-    backend = Backend()
-    sync.BACKENDS["living-room"] = backend
-    legacy_material = sync.json.dumps(
-        [
-            "legacy-session",
-            "remote",
-            "https://living-room.invalid",
-            "old-key",
-            "unused",
-        ],
-        separators=(",", ":"),
-    )
-    legacy_identity = sync.hashlib.sha256(legacy_material.encode()).hexdigest()
-    key = "RTLP@living-room"
-    write_authentication_setups(
-        sync,
-        {
-            key: {
-                "service": "RTLP",
-                "backend": "living-room",
-                "session_id": "legacy-session",
-                "backend_identity": legacy_identity,
-            }
-        },
-    )
-
-    assert sync.authentication_setups() == [{"service": "RTLP", "backend": "living-room", "state": "authenticating"}]
-    assert sync._read_authentication_setups()[key]["backend_identity"] == sync._authentication_backend_identity(backend)
-
-
-def test_authentication_setup_proves_previous_fingerprint_after_key_rotation(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    calls = []
-
-    class Backend:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://living-room.invalid/",
-            "downloader_api_key": "new-key",
-            "downloader_command": "unused",
-        }
-
-        def call(self, method, path, **kwargs):
-            calls.append((method, path))
-            return {}
-
-    backend = Backend()
-    sync.BACKENDS["living-room"] = backend
-    legacy_material = sync.json.dumps(
-        [
-            "legacy-session",
-            "remote",
-            "https://living-room.invalid",
-            "old-key",
-            "unused",
-        ],
-        separators=(",", ":"),
-    )
-    key = "RTLP@living-room"
-    write_authentication_setups(
-        sync,
-        {
-            key: {
-                "service": "RTLP",
-                "backend": "living-room",
-                "session_id": "legacy-session",
-                "backend_identity": sync.hashlib.sha256(legacy_material.encode()).hexdigest(),
-            }
-        },
-    )
-
-    assert sync.authentication_setups() == [{"service": "RTLP", "backend": "living-room", "state": "authenticating"}]
-    assert calls == [("GET", "/api/session/legacy-session/prompt")]
-    assert sync._read_authentication_setups()[key]["backend_identity"] == sync._authentication_backend_identity(backend)
-
-
-def test_authentication_cleanup_proves_previous_fingerprint_after_key_rotation(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    calls = []
-
-    class Backend:
-        settings = {
-            "downloader_mode": "remote",
-            "downloader_url": "https://living-room.invalid/",
-            "downloader_api_key": "new-key",
-            "downloader_command": "unused",
-        }
-
-        def call(self, method, path, **kwargs):
-            calls.append((method, path))
-            return {}
-
-    backend = Backend()
-    sync.BACKENDS["living-room"] = backend
-    legacy_material = sync.json.dumps(
-        [
-            "legacy-session",
-            "remote",
-            "https://living-room.invalid",
-            "old-key",
-            "unused",
-        ],
-        separators=(",", ":"),
-    )
-    sync._write_authentication_checkpoint(
-        {},
-        {
-            "a" * 32: {
-                "service": "RTLP",
-                "backend": "living-room",
-                "session_id": "legacy-session",
-                "backend_identity": sync.hashlib.sha256(legacy_material.encode()).hexdigest(),
-            }
-        },
-    )
-
-    sync._retry_authentication_cleanups()
-
-    assert calls == [
-        ("GET", "/api/session/legacy-session/prompt"),
-        ("DELETE", "/api/session/legacy-session"),
-    ]
-    assert sync._read_authentication_cleanups() == {}
 
 
 def test_authentication_cleanup_retries_one_session_per_interval(tmp_path, monkeypatch):
@@ -3589,12 +2932,10 @@ def test_authentication_cleanup_retries_one_session_per_interval(tmp_path, monke
     calls = []
     now = [100.0]
     monkeypatch.setattr(sync.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, **kwargs: calls.append((method, path)),
-    )
-    identity = sync._authentication_backend_identity(sync.DOWNLOADER)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("auth.close_session", lambda session_id, **kw: calls.append(session_id) or {})
+    sync.set_engine(fake.sync())
+    identity = sync._authentication_engine_identity()
     cleanup = {
         "service": "RTLP",
         "backend": "",
@@ -3609,7 +2950,7 @@ def test_authentication_cleanup_retries_one_session_per_interval(tmp_path, monke
     )
 
     sync._retry_authentication_cleanups()
-    assert calls == [("DELETE", "/api/session/session-one")]
+    assert calls == ["session-one"]
     assert len(sync._read_authentication_cleanups()) == 1
 
     sync._retry_authentication_cleanups()
@@ -3617,118 +2958,32 @@ def test_authentication_cleanup_retries_one_session_per_interval(tmp_path, monke
 
     now[0] += 30
     sync._retry_authentication_cleanups()
-    assert calls[-1] == ("DELETE", "/api/session/session-two")
+    assert calls[-1] == "session-two"
     assert sync._read_authentication_cleanups() == {}
-
-
-def test_authentication_setup_with_an_unresolved_owner_can_be_retried(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync, "serve_params", lambda *args: {})
-
-    class Backend:
-        def __init__(self, url, session_id):
-            self.settings = {"downloader_mode": "remote", "downloader_url": url}
-            self.session_id = session_id
-
-        def call(self, method, path, **kwargs):
-            if path == "/api/session/create":
-                return {"session_id": self.session_id}
-            if path != f"/api/session/{self.session_id}/prompt":
-                missing = sync.DownloaderError("session is not on this server")
-                missing.status = 404
-                raise missing
-            return {}
-
-    sync.BACKENDS["living-room"] = Backend("https://old.invalid", "old-session")
-    sync.start_authentication_setup("RTLP", "living-room")
-    sync.BACKENDS["living-room"] = Backend("https://new.invalid", "new-session")
-
-    assert sync.authentication_setups() == [
-        {
-            "service": "RTLP",
-            "backend": "living-room",
-            "state": "error",
-            "failure": "application",
-        }
-    ]
-    assert sync._read_authentication_setups()["RTLP@living-room"]["error"] is True
-    assert sync.start_authentication_setup("RTLP", "living-room") == {
-        "service": "RTLP",
-        "backend": "living-room",
-        "state": "authenticating",
-    }
-    assert sync._read_authentication_setups()["RTLP@living-room"]["session_id"] == "new-session"
-
-
-@pytest.mark.parametrize(
-    "terminal",
-    [
-        {"state": "timed_out", "method": "pairing"},
-        {"state": "authenticated", "method": "pairing"},
-    ],
-)
-def test_terminal_authentication_setup_with_an_unresolved_owner_can_be_retried(tmp_path, monkeypatch, terminal):
-    sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync, "serve_params", lambda *args: {})
-
-    class Backend:
-        def __init__(self, url, session_id):
-            self.settings = {"downloader_mode": "remote", "downloader_url": url}
-            self.session_id = session_id
-
-        def call(self, method, path, **kwargs):
-            if path == "/api/session/create":
-                return {"session_id": self.session_id}
-            if path != f"/api/session/{self.session_id}/prompt":
-                missing = sync.DownloaderError("session is not on this server")
-                missing.status = 404
-                raise missing
-            return {}
-
-    key = "RTLP@living-room"
-    sync.BACKENDS["living-room"] = Backend("https://old.invalid", "old-session")
-    sync.start_authentication_setup("RTLP", "living-room")
-    session = sync._read_authentication_setups()[key]
-    sync._checkpoint_authentication_setup(
-        key,
-        {
-            **session,
-            "terminal": terminal,
-            "terminal_at": "2026-11-15T05:00:00+00:00",
-        },
-    )
-    sync.BACKENDS["living-room"] = Backend("https://new.invalid", "new-session")
-
-    assert sync.start_authentication_setup("RTLP", "living-room") == {
-        "service": "RTLP",
-        "backend": "living-room",
-        "state": "authenticating",
-    }
-    assert sync._read_authentication_setups()[key]["session_id"] == "new-session"
-    [cleanup] = sync._read_authentication_cleanups().values()
-    assert cleanup["session_id"] == "old-session"
-    assert sync.read_authentication_observations().get("living-room", {}).get("RTLP") is None
 
 
 def test_authenticated_terminal_setup_is_recorded_before_failed_cleanup_is_detached(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     monkeypatch.setattr(sync, "serve_params", lambda *args: {})
     calls = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: (
+            calls.append(("create_session", service))
+            or AuthSessionCreated(session_id="old-session", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
+    )
 
-    class Backend:
-        settings = {"downloader_mode": "remote", "downloader_url": "https://core.invalid"}
+    def fail_close(session_id, **kw):
+        calls.append(("close_session", session_id))
+        raise EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "temporarily unavailable", http_status=503)
 
-        def call(self, method, path, **kwargs):
-            calls.append((method, path))
-            if path == "/api/session/create":
-                return {"session_id": "old-session"}
-            unavailable = sync.DownloaderError("temporarily unavailable")
-            unavailable.status = 503
-            raise unavailable
+    fake.on_call("auth.close_session", fail_close)
+    sync.set_engine(fake.sync())
 
-    key = "RTLP@living-room"
-    sync.BACKENDS["living-room"] = Backend()
-    sync.start_authentication_setup("RTLP", "living-room")
+    key = "RTLP"
+    sync.start_authentication_setup("RTLP")
     session = sync._read_authentication_setups()[key]
     sync._checkpoint_authentication_setup(
         key,
@@ -3739,20 +2994,20 @@ def test_authenticated_terminal_setup_is_recorded_before_failed_cleanup_is_detac
         },
     )
 
-    assert sync.start_authentication_setup("RTLP", "living-room") == {
+    assert sync.start_authentication_setup("RTLP") == {
         "service": "RTLP",
-        "backend": "living-room",
+        "backend": "",
         "state": "authenticated",
         "method": "pairing",
     }
     assert calls == [
-        ("POST", "/api/session/create"),
-        ("DELETE", "/api/session/old-session"),
+        ("create_session", "RTLP"),
+        ("close_session", "old-session"),
     ]
     assert sync._read_authentication_setups() == {}
     [cleanup] = sync._read_authentication_cleanups().values()
     assert cleanup["session_id"] == "old-session"
-    assert sync.read_authentication_observations()["living-room"]["RTLP"]["authentication"] == {
+    assert sync.read_authentication_observations()[""]["RTLP"]["authentication"] == {
         "state": "authenticated",
         "method": "pairing",
     }
@@ -3760,64 +3015,54 @@ def test_authenticated_terminal_setup_is_recorded_before_failed_cleanup_is_detac
 
 def test_authentication_setup_only_serializes_network_calls_for_the_same_identity(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    main_started = threading.Event()
-    release_main = threading.Event()
-    vpn_finished = threading.Event()
+    config = sync.read_file()
+    config["series"][222] = {"service": "MLT", "title": "https://mlt/show"}
+    monkeypatch.setattr(sync, "read_file", lambda: config)
+    rtlp_started = threading.Event()
+    release_rtlp = threading.Event()
+    mlt_finished = threading.Event()
     errors = []
 
-    class Main:
-        def services(self):
-            return SERVICES
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-        def dl_config(self):
-            return {}
+    def create(service, **kw):
+        if service == "RTLP":
+            rtlp_started.set()
+            assert release_rtlp.wait(2)
+            return AuthSessionCreated(session_id="rtlp-session", service=service, status=AuthStatus.AUTHENTICATING)
+        return AuthSessionCreated(session_id="mlt-session", service=service, status=AuthStatus.AUTHENTICATING)
 
-        def call(self, method, path, **kwargs):
-            main_started.set()
-            assert release_main.wait(2)
-            return {"session_id": "main-session"}
+    fake.on_call("auth.create_session", create)
+    sync.set_engine(fake.sync())
 
-    class Vpn:
-        def services(self):
-            return SERVICES
-
-        def dl_config(self):
-            return {}
-
-        def call(self, method, path, **kwargs):
-            return {"session_id": "vpn-session"}
-
-    monkeypatch.setattr(sync, "DOWNLOADER", Main())
-    sync.BACKENDS["vpn"] = Vpn()
-
-    def start_main():
+    def start_rtlp():
         try:
             sync.start_authentication_setup("RTLP")
         except BaseException as error:
             errors.append(error)
 
-    def start_vpn():
+    def start_mlt():
         try:
-            sync.start_authentication_setup("RTLP", "vpn")
+            sync.start_authentication_setup("MLT")
         except BaseException as error:
             errors.append(error)
         finally:
-            vpn_finished.set()
+            mlt_finished.set()
 
-    main_thread = threading.Thread(target=start_main)
-    vpn_thread = threading.Thread(target=start_vpn)
-    main_thread.start()
-    assert main_started.wait(1)
-    vpn_thread.start()
+    rtlp_thread = threading.Thread(target=start_rtlp)
+    mlt_thread = threading.Thread(target=start_mlt)
+    rtlp_thread.start()
+    assert rtlp_started.wait(1)
+    mlt_thread.start()
     try:
-        assert vpn_finished.wait(1)
+        assert mlt_finished.wait(1)
     finally:
-        release_main.set()
-        main_thread.join(2)
-        vpn_thread.join(2)
+        release_rtlp.set()
+        rtlp_thread.join(2)
+        mlt_thread.join(2)
 
     assert errors == []
-    assert set(sync._read_authentication_setups()) == {"RTLP", "RTLP@vpn"}
+    assert set(sync._read_authentication_setups()) == {"RTLP", "MLT"}
 
 
 def test_authentication_setup_serializes_duplicate_starts_per_identity(tmp_path, monkeypatch):
@@ -3826,14 +3071,16 @@ def test_authentication_setup_serializes_duplicate_starts_per_identity(tmp_path,
     release_create = threading.Event()
     calls = []
     results = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-    def create(method, path, **kwargs):
-        calls.append((method, path))
+    def create(service, **kw):
+        calls.append(service)
         create_started.set()
         assert release_create.wait(2)
-        return {"session_id": "session-one"}
+        return AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
 
-    monkeypatch.setattr(sync.DOWNLOADER, "call", create)
+    fake.on_call("auth.create_session", create)
+    sync.set_engine(fake.sync())
     threads = [
         threading.Thread(target=lambda: results.append(sync.start_authentication_setup("RTLP"))) for _ in range(2)
     ]
@@ -3848,7 +3095,7 @@ def test_authentication_setup_serializes_duplicate_starts_per_identity(tmp_path,
         {"service": "RTLP", "backend": "", "state": "authenticating"},
         {"service": "RTLP", "backend": "", "state": "authenticating"},
     ]
-    assert calls == [("POST", "/api/session/create")]
+    assert calls == ["RTLP"]
 
 
 def test_authentication_setup_locks_do_not_retain_nonexistent_identities(tmp_path, monkeypatch):
@@ -3923,12 +3170,19 @@ def test_authentication_setup_lock_keeps_concurrent_waiters_serialized_until_the
 def test_authentication_setup_releases_core_session_when_private_checkpoint_fails(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     calls = []
-
-    def call(method, path, **kwargs):
-        calls.append((method, path, kwargs))
-        return {"session_id": "session-one"} if method == "POST" else {"status": "ok"}
-
-    monkeypatch.setattr(sync.DOWNLOADER, "call", call)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: (
+            calls.append(("create_session", service))
+            or AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
+    )
+    fake.on_call(
+        "auth.close_session",
+        lambda session_id, **kw: calls.append(("close_session", session_id)) or {},
+    )
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(
         sync,
         "_write_authentication_checkpoint",
@@ -3938,43 +3192,34 @@ def test_authentication_setup_releases_core_session_when_private_checkpoint_fail
     with pytest.raises(OSError, match="disk full"):
         sync.start_authentication_setup("RTLP")
 
-    assert calls[-1] == ("DELETE", "/api/session/session-one", {"timeout": (2, 4)})
+    assert calls[-1] == ("close_session", "session-one")
 
 
 def test_authentication_setup_retries_terminal_cleanup_before_recording_success(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, **kwargs: {"session_id": "session-one"},
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING
+        ),
     )
+    sync.set_engine(fake.sync())
     sync.start_authentication_setup("RTLP")
-    cleanup_error = sync.DownloaderError("temporarily unavailable")
-    cleanup_error.status = 503
-
-    def blocked_cleanup(method, path, **kwargs):
-        if method == "DELETE":
-            raise cleanup_error
-        return {
-            "status": "authenticated",
-            "authentication": {"state": "authenticated", "method": "pairing"},
-        }
-
-    monkeypatch.setattr(sync.DOWNLOADER, "call", blocked_cleanup)
+    cleanup_error = EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "temporarily unavailable", http_status=503)
+    authenticated_prompt = PromptState(
+        status=AuthStatus.AUTHENTICATED,
+        authentication=AuthenticationObservation.from_dict({"state": "authenticated", "method": "pairing"}),
+    )
+    fake.on_call("auth.get_prompt", lambda session_id, **kw: authenticated_prompt)
+    fake.on_call("auth.close_session", lambda session_id, **kw: (_ for _ in ()).throw(cleanup_error))
     assert sync.authentication_setups() == [
         {"service": "RTLP", "backend": "", "state": "error", "failure": "application"}
     ]
     assert json.loads(sync.AUTHENTICATION_SESSIONS_FILE.read_text())["RTLP"]["session_id"] == "session-one"
     assert sync.read_authentication_observations() == {}
 
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, **kwargs: {
-            "status": "authenticated",
-            "authentication": {"state": "authenticated", "method": "pairing"},
-        },
-    )
+    fake.on_call("auth.close_session", lambda session_id, **kw: {})
     assert sync.authentication_setups()[0]["state"] == "authenticated"
     assert json.loads(sync.AUTHENTICATION_SESSIONS_FILE.read_text()) == {}
     assert sync.read_authentication_observations()[""]["RTLP"]["state"] == "validated"
@@ -3987,13 +3232,8 @@ def test_authentication_setup_retries_terminal_cleanup_before_recording_success(
         authentication={"state": "authenticated", "method": "pairing"},
     )
     write_authentication_setups(sync, {"RTLP": {"service": "RTLP", "backend": "", "session_id": "session-two"}})
-    missing = sync.DownloaderError("gone")
-    missing.status = 404
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, **kwargs: (_ for _ in ()).throw(missing),
-    )
+    missing = EngineError(APIErrorCode.SESSION_NOT_FOUND, "gone", http_status=404)
+    fake.on_call("auth.get_prompt", lambda session_id, **kw: (_ for _ in ()).throw(missing))
     assert sync.authentication_setups() == [
         {"service": "RTLP", "backend": "", "state": "error", "failure": "application"}
     ]
@@ -4007,17 +3247,30 @@ def test_authentication_setup_retries_terminal_cleanup_before_recording_success(
 
 def test_authentication_setup_checkpoints_its_terminal_result_before_cleanup(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: {"session_id": "session-one"})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING
+        ),
+    )
+    sync.set_engine(fake.sync())
     sync.start_authentication_setup("RTLP")
     calls = []
 
-    def terminal(method, path, **kwargs):
-        calls.append((method, path))
-        if method == "GET":
-            return {"authentication": {"state": "authenticated", "method": "pairing"}}
-        return {"status": "ok"}
+    def get_prompt(session_id, **kw):
+        calls.append(("get_prompt", session_id))
+        return PromptState(
+            status=AuthStatus.AUTHENTICATED,
+            authentication=AuthenticationObservation.from_dict({"state": "authenticated", "method": "pairing"}),
+        )
 
-    monkeypatch.setattr(sync.DOWNLOADER, "call", terminal)
+    def close_session(session_id, **kw):
+        calls.append(("close_session", session_id))
+        return {}
+
+    fake.on_call("auth.get_prompt", get_prompt)
+    fake.on_call("auth.close_session", close_session)
     monkeypatch.setattr(
         sync,
         "record_authentication_observation",
@@ -4030,14 +3283,15 @@ def test_authentication_setup_checkpoints_its_terminal_result_before_cleanup(tmp
     checkpoint = sync._read_authentication_setups()["RTLP"]
     assert checkpoint["terminal"] == {"state": "authenticated", "method": "pairing"}
     assert calls == [
-        ("GET", "/api/session/session-one/prompt"),
-        ("DELETE", "/api/session/session-one"),
+        ("get_prompt", "session-one"),
+        ("close_session", "session-one"),
     ]
 
     sync = load(tmp_path, monkeypatch)
-    missing = sync.DownloaderError("gone")
-    missing.status = 404
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: (_ for _ in ()).throw(missing))
+    missing = EngineError(APIErrorCode.SESSION_NOT_FOUND, "gone", http_status=404)
+    fake2 = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake2.on_call("auth.close_session", lambda session_id, **kw: (_ for _ in ()).throw(missing))
+    sync.set_engine(fake2.sync())
 
     assert sync.authentication_setups() == [
         {
@@ -4057,33 +3311,36 @@ def test_authentication_setup_checkpoints_its_terminal_result_before_cleanup(tmp
 def test_authentication_setup_retry_replaces_a_retained_error_session(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     calls = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-    def create(method, path, **kwargs):
-        calls.append((method, path))
-        return {"session_id": "session-one"}
+    def create(service, **kw):
+        calls.append(("create_session", service))
+        return AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
 
-    monkeypatch.setattr(sync.DOWNLOADER, "call", create)
+    fake.on_call("auth.create_session", create)
+    sync.set_engine(fake.sync())
     sync.start_authentication_setup("RTLP")
-    unavailable = sync.DownloaderError("temporarily unavailable")
-    unavailable.status = 503
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda *args, **kwargs: (_ for _ in ()).throw(unavailable),
-    )
+    unavailable = EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "temporarily unavailable", http_status=503)
+    fake.on_call("auth.get_prompt", lambda session_id, **kw: (_ for _ in ()).throw(unavailable))
     assert sync.authentication_setups()[0]["state"] == "error"
     assert sync._read_authentication_setups()["RTLP"]["error"] is True
 
-    def restart(method, path, **kwargs):
-        calls.append((method, path))
-        return {"session_id": "session-two"} if method == "POST" else {"status": "ok"}
-
-    monkeypatch.setattr(sync.DOWNLOADER, "call", restart)
+    fake.on_call(
+        "auth.close_session",
+        lambda session_id, **kw: calls.append(("close_session", session_id)) or {},
+    )
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: (
+            calls.append(("create_session", service))
+            or AuthSessionCreated(session_id="session-two", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
+    )
     sync.start_authentication_setup("RTLP")
 
     assert calls[-2:] == [
-        ("DELETE", "/api/session/session-one"),
-        ("POST", "/api/session/create"),
+        ("close_session", "session-one"),
+        ("create_session", "RTLP"),
     ]
     assert sync._read_authentication_setups()["RTLP"]["session_id"] == "session-two"
 
@@ -4093,15 +3350,18 @@ def test_authentication_setup_poll_returns_its_redacted_error_when_error_checkpo
     tmp_path, monkeypatch, status
 ):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: {"session_id": "session-one"})
-    sync.start_authentication_setup("RTLP")
-    poll_error = sync.DownloaderError("provider details must not escape")
-    poll_error.status = status
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda *args, **kwargs: (_ for _ in ()).throw(poll_error),
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING
+        ),
     )
+    sync.set_engine(fake.sync())
+    sync.start_authentication_setup("RTLP")
+    code = APIErrorCode.SESSION_NOT_FOUND if status == 404 else APIErrorCode.SERVICE_UNAVAILABLE
+    poll_error = EngineError(code, "provider details must not escape", http_status=status)
+    fake.on_call("auth.get_prompt", lambda session_id, **kw: (_ for _ in ()).throw(poll_error))
     if status == 404:
         monkeypatch.setattr(
             sync,
@@ -4121,15 +3381,17 @@ def test_authentication_setup_poll_returns_its_redacted_error_when_error_checkpo
 
 def test_authentication_setup_poll_does_not_hide_unexpected_checkpoint_failures(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: {"session_id": "session-one"})
-    sync.start_authentication_setup("RTLP")
-    unavailable = sync.DownloaderError("temporarily unavailable")
-    unavailable.status = 503
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda *args, **kwargs: (_ for _ in ()).throw(unavailable),
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING
+        ),
     )
+    sync.set_engine(fake.sync())
+    sync.start_authentication_setup("RTLP")
+    unavailable = EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "temporarily unavailable", http_status=503)
+    fake.on_call("auth.get_prompt", lambda session_id, **kw: (_ for _ in ()).throw(unavailable))
     monkeypatch.setattr(
         sync,
         "_checkpoint_authentication_setup",
@@ -4142,7 +3404,14 @@ def test_authentication_setup_poll_does_not_hide_unexpected_checkpoint_failures(
 
 def test_authentication_setup_does_not_rewrite_an_unchanged_fallback(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: {"session_id": "session-one"})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: AuthSessionCreated(
+            session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING
+        ),
+    )
+    sync.set_engine(fake.sync())
     sync.start_authentication_setup("RTLP")
     fallback = {
         "state": "fallback",
@@ -4150,7 +3419,13 @@ def test_authentication_setup_does_not_rewrite_an_unchanged_fallback(tmp_path, m
         "next_method": "cookies",
         "failure": "authentication_rejected",
     }
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda *args, **kwargs: {"authentication": fallback})
+    fake.on_call(
+        "auth.get_prompt",
+        lambda session_id, **kw: PromptState(
+            status=AuthStatus.AUTHENTICATING,
+            authentication=AuthenticationObservation.from_dict(fallback),
+        ),
+    )
     sync.authentication_setups()
     writes = []
     original_write = sync._write_authentication_checkpoint
@@ -4207,25 +3482,22 @@ def test_terminal_first_job_snapshot_cannot_retain_approval(tmp_path, monkeypatc
     monkeypatch.setattr(sync, "DEBUG", True)
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "HMAX"}, "manual")
 
-    class Serve:
-        name = ""
-
-        def download(self, payload):
-            return "job"
-
-        def job(self, job_id):
-            return {
-                "status": "failed",
-                "approval": {"message": "Approve CURRENT-CODE at https://example.invalid/terminal"},
-                "log_count": 1,
-                "log": ["CURRENT-CODE was not approved"],
-                "worker_stderr": "https://example.invalid/terminal refused CURRENT-CODE",
-            }
-
-    monkeypatch.setattr(sync, "backend_named", lambda name: Serve())
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job", status="queued", created_time=""))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "failed",
+            "approval": {"message": "Approve CURRENT-CODE at https://example.invalid/terminal"},
+            "log_count": 1,
+            "log": ["CURRENT-CODE was not approved"],
+            "worker_stderr": "https://example.invalid/terminal refused CURRENT-CODE",
+        },
+    )
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "download_slot", lambda name, active_run: contextlib.nullcontext())
     with pytest.raises(sync.JobFailed) as caught:
-        sync.run_job({}, run, poll=0)
+        sync.run_job({"service": "HMAX", "title_id": "t"}, run, poll=0)
 
     persisted = "".join(path.read_text(errors="replace") for path in tmp_path.rglob("*") if path.is_file())
     assert "CURRENT-CODE" not in persisted and "example.invalid/terminal" not in persisted
@@ -4944,22 +4216,32 @@ def test_a_missed_job_status_waits_instead_of_downloading_twice(tmp_path, monkey
         [],
         iter(
             [
-                sync.DownloaderError("downloader serve is unreachable: Read timed out"),
+                EngineError(
+                    APIErrorCode.NETWORK_ERROR, "downloader serve is unreachable: Read timed out", retryable=True
+                ),
                 {"status": "completed", "output_files": []},
             ]
         ),
     )
 
-    def job(_):
+    def start_job(service, title_id, *, options=None, remote=None, policy=None):
+        started.append({"service": service, "title_id": title_id, **(options or {})})
+        return JobStarted(job_id="j1", status="queued", created_time="")
+
+    def get_job(job_id, **kw):
         answer = next(answers)
         if isinstance(answer, Exception):
             raise answer
         return answer
 
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: started.append(payload) or "j1")
-    monkeypatch.setattr(sync.DOWNLOADER, "job", job)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", start_job)
+    fake.on_call("jobs.get", get_job)
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync.time, "sleep", lambda _: None)
-    assert sync.run_job_retrying({"service": "X"}) == [] and len(started) == 1  # the same job, followed to its end
+    assert (
+        sync.run_job_retrying({"service": "X", "title_id": "t"}) == [] and len(started) == 1
+    )  # the same job, followed to its end
 
 
 SERVE = "http://serve:8786"
@@ -4969,23 +4251,32 @@ _RECORDED_JOB_CALLS: list[tuple[str, str]] = []
 
 
 def serve_answering_jobs(monkeypatch, sync, answers):
-    """The real Downloader client with mocked in-process dispatch: each status poll gets (status, JSON body)."""
-    from downstream.web.backend import _response_payload_error
-
+    """FakeEngine with scripted job polls: each status poll gets (status, JSON body)."""
     _RECORDED_JOB_CALLS.clear()
     remaining = iter(answers)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-    def fake_call(method, path, **kwargs):
-        _RECORDED_JOB_CALLS.append((method, path))
-        if method == "DELETE":
-            return {}
+    def start_job(service, title_id, *, options=None, remote=None, policy=None):
+        _RECORDED_JOB_CALLS.append(("POST", "/api/download"))
+        return JobStarted(job_id="j1", status="queued", created_time="")
+
+    def get_job(job_id, *, policy=None):
+        _RECORDED_JOB_CALLS.append(("GET", f"/api/download/jobs/{job_id}"))
         status, body = next(remaining)
         if status >= 400:
-            raise _response_payload_error(status, json.dumps(body), {})
+            code = APIErrorCode.JOB_NOT_FOUND if status == 404 else APIErrorCode.SERVICE_ERROR
+            msg = body.get("message") or body.get("error") or f"HTTP {status}"
+            raise EngineError(code, msg, http_status=status)
         return body
 
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: "j1")
-    monkeypatch.setattr(sync.DOWNLOADER, "call", fake_call)
+    def cancel_job(job_id, *, policy=None):
+        _RECORDED_JOB_CALLS.append(("DELETE", f"/api/download/jobs/{job_id}"))
+        return CancelOutcome(job_id=job_id, action="cancelled")
+
+    fake.on_call("jobs.start", start_job)
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.cancel", cancel_job)
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync.time, "sleep", lambda _: None)
 
 
@@ -5003,7 +4294,7 @@ def test_one_http_500_from_a_status_poll_does_not_cancel_the_job(tmp_path, monke
             (200, {"status": "completed", "output_files": ["/downloads/x.mkv"]}),
         ],
     )
-    assert sync.run_job({"service": "X"}) == ["/downloads/x.mkv"]
+    assert sync.run_job({"service": "X", "title_id": "t"}) == ["/downloads/x.mkv"]
     assert not cancels()
 
 
@@ -5012,9 +4303,9 @@ def test_a_job_whose_status_answers_500_every_time_is_cancelled_after_the_usual_
     assert sync.POLL_MISSES == 12  # the usual misses, as before
     serve_answering_jobs(monkeypatch, sync, [(500, {"message": "database is locked"})] * sync.POLL_MISSES)
     try:
-        sync.run_job({"service": "X"})
+        sync.run_job({"service": "X", "title_id": "t"})
         raise AssertionError("a job whose status never came went on")
-    except sync.DownloaderError:
+    except EngineError:
         pass
     polls = [c for c in _RECORDED_JOB_CALLS if c[0] == "GET"]
     assert len(polls) == sync.POLL_MISSES and len(cancels()) == 1
@@ -5025,9 +4316,9 @@ def test_a_job_serve_does_not_know_still_ends_the_wait_at_once(tmp_path, monkeyp
     sync = load(tmp_path, monkeypatch)
     serve_answering_jobs(monkeypatch, sync, [(404, {"message": message})])
     try:
-        sync.run_job({"service": "X"})
+        sync.run_job({"service": "X", "title_id": "t"})
         raise AssertionError("a job that does not exist was waited for")
-    except sync.DownloaderError:
+    except EngineError:
         pass
     assert len([c for c in _RECORDED_JOB_CALLS if c[0] == "GET"]) == 1 and len(cancels()) == 1
 
@@ -5253,10 +4544,10 @@ def test_a_service_with_no_cdm_at_all_is_refused_but_no_drm_and_the_default_pass
         ({"CBC": "phone_l3"}, True),
         ({}, False),
     ):
-        monkeypatch.setattr(sync.DOWNLOADER, "cdm_config", lambda cdm=cdm: cdm)
+        sync.set_engine(FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm=cdm)).sync())
         tag = "DSNP" if "DSNP" in cdm else "NF"
         assert bool(sync.no_cdm(tag)) is refused, cdm
-    monkeypatch.setattr(sync.DOWNLOADER, "cdm_config", lambda: {"CBC": "phone_l3"})
+    sync.set_engine(FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={"CBC": "phone_l3"})).sync())
     try:
         sync.download_request({"service": "NF", "title": "x"}, {}, "S01E01", tmp_path)
         raise AssertionError("a download with no CDM at all went through")
@@ -5288,7 +4579,7 @@ def test_an_episode_its_number_misses_is_found_by_its_title(tmp_path, monkeypatc
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
             "title_id": "t",
             "wanted": [sx],
@@ -5341,7 +4632,7 @@ def test_a_bursts_failures_make_one_card_told_once(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
             "title_id": "t",
             "wanted": [sx],
@@ -5449,12 +4740,16 @@ def test_an_episode_in_none_of_the_accepted_languages_waits_undownloaded(tmp_pat
         "S02E06": [{"language": "de"}, {"language": "de-AT"}],
     }  # what serve lists
     asked = []
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, json=None, **_: asked.append(json) or {"episodes": [{"audio": tracks[json["wanted"][0]]}]},
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, *, wanted=None, options=None, remote=None, policy=None: (
+            asked.append({"service": service, "title_id": title_id, "wanted": wanted, **(options or {})})
+            or TrackList(raw={"episodes": [{"audio": tracks[wanted[0]]}]})
+        ),
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads, warnings = [], []
     monkeypatch.setattr(
         sync,
@@ -5596,10 +4891,12 @@ def test_a_refused_login_is_tried_again_with_the_fallback_profiles(tmp_path, mon
             out.mkdir(parents=True, exist_ok=True)
             (out / "Show.S02E05.mkv").touch()
             return
-        raise sync.DownloaderError("downloader serve: 401 Unauthorized: your session has expired")
+        raise EngineError(
+            APIErrorCode.AUTH_FAILED, "downloader serve: 401 Unauthorized: your session has expired", http_status=401
+        )
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     for name in ("finalize", "check_audio", "import_episode"):
         monkeypatch.setattr(sync, name, lambda *a, **k: None)
@@ -5613,7 +4910,7 @@ def test_a_refused_login_is_tried_again_with_the_fallback_profiles(tmp_path, mon
         "run_job_retrying",
         lambda payload, run=None: (
             tried.append(payload.get("profile") or "default")
-            or (_ for _ in ()).throw(sync.DownloaderError("No such title"))
+            or (_ for _ in ()).throw(EngineError(APIErrorCode.NOT_FOUND, "No such title"))
         ),
     )
     sync.sync(config, {}, [episode(111, 2, 6)], manual=True, kind="manual")
@@ -5625,7 +4922,7 @@ def test_a_fallback_profile_with_missing_language_clears_the_authentication_fail
     config = sync.read_file()
     config["series"][111].update(fallback_profiles="alt", audio_accept="fr")
 
-    def tracks(show, config, request, backend=None):
+    def tracks(show, config, request, engine=None):
         return {"audio": {"en"}, "subtitles": set()} if request.get("profile") == "alt" else None
 
     def download(payload, run=None):
@@ -5675,20 +4972,6 @@ def test_fallback_authentication_keeps_its_identity_across_its_profile_retries(t
         fallback={"service": "MLT", "title": "https://mlt/show"},
         fallback_profiles="alt",
     )
-    backends = {
-        tag: type(
-            "Backend",
-            (),
-            {
-                "name": name,
-                "mode": "remote",
-                "settings": {},
-                "dl_config": lambda self: {},
-                "services": lambda self: [],
-            },
-        )()
-        for tag, name in (("RTLP", "primary"), ("MLT", "fallback"))
-    }
     tried = []
 
     def download(payload, run=None):
@@ -5709,7 +4992,6 @@ def test_fallback_authentication_keeps_its_identity_across_its_profile_retries(t
         (out / "Show.S02E05.mkv").touch()
         return []
 
-    monkeypatch.setattr(sync, "backend_for", lambda tag, config=None: backends[tag])
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "no_cdm", lambda *args, **kwargs: "")
     monkeypatch.setattr(sync, "apply_ladder", lambda *args: False)
@@ -5727,12 +5009,12 @@ def test_fallback_authentication_keeps_its_identity_across_its_profile_retries(t
         ("MLT", "alt"),
     ]  # retried on the service that refused
     observations = sync.read_authentication_observations()
-    assert observations["primary"]["RTLP"]["state"] == "validated"
+    assert observations[""]["RTLP"]["state"] == "validated"
     if profile_succeeds:
-        assert observations["fallback"]["MLT"]["state"] == "validated" and card["outcome"] == "downloaded"
+        assert observations[""]["MLT"]["state"] == "validated" and card["outcome"] == "downloaded"
     else:
-        assert card["auth_failure_backends"] == {"MLT": "fallback"}
-        assert observations["fallback"]["MLT"]["state"] == "needs_user_action"
+        assert card["auth_failure_backends"] == {"MLT": ""}
+        assert observations[""]["MLT"]["state"] == "needs_user_action"
 
 
 def test_an_episode_without_full_subtitles_in_a_required_language_waits(tmp_path, monkeypatch):
@@ -5743,19 +5025,22 @@ def test_an_episode_without_full_subtitles_in_a_required_language_waits(tmp_path
         "S02E05": [{"language": "fr"}],
         "S02E06": [{"language": "fr", "forced": True}, {"language": "en"}],
     }
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, json=None, **_: {
-            "episodes": [
-                {
-                    "audio": [{"language": "en"}],
-                    "subtitles": subtitles[json["wanted"][0]],
-                }
-            ]
-        },
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, *, wanted=None, options=None, remote=None, policy=None: TrackList(
+            raw={
+                "episodes": [
+                    {
+                        "audio": [{"language": "en"}],
+                        "subtitles": subtitles[wanted[0]],
+                    }
+                ]
+            }
+        ),
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads, warnings = [], []
     monkeypatch.setattr(
         sync,
@@ -5830,12 +5115,15 @@ def test_a_quality_ladder_takes_its_first_step_the_episode_has_and_nothing_outsi
         ],
     }
     asked = []
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, json=None, **_: asked.append(json) or {"episodes": [{"video": video[json["wanted"][0]]}]},
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, *, wanted=None, options=None, remote=None, policy=None: (
+            asked.append(dict(options or {})) or TrackList(raw={"episodes": [{"video": video[wanted[0]]}]})
+        ),
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads = []
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
@@ -5910,12 +5198,13 @@ def test_a_download_with_its_own_codec_and_height_takes_them_over_the_ladder_and
         {"height": 1080, "codec": "AVC", "range": "SDR", "bitrate": 5000},
         {"height": 1080, "codec": "HEVC", "range": "SDR", "bitrate": 4000},
     ]
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, json=None, **_: {"episodes": [{"video": video}]},
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, **kw: TrackList(raw={"episodes": [{"video": video}]}),
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads, queued = [], []
 
     def download(payload, run=None):
@@ -5980,12 +5269,12 @@ def test_a_download_asked_in_one_audio_language_asks_it_first_and_accepts_it(tmp
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, backend=None: {
+        lambda show, config, request, engine=None: {
             "audio": {"fr", "en"},
             "subtitles": set(),
         },
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     for name in ("finalize", "import_episode"):
         monkeypatch.setattr(sync, name, lambda *a, **k: None)
@@ -6058,12 +5347,12 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_in_it(tmp_p
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, backend=None: {
+        lambda show, config, request, engine=None: {
             "audio": {"fr", "en"},
             "subtitles": set(),
         },
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     monkeypatch.setattr(sync, "finalize", lambda *a, **k: None)
     monkeypatch.setattr(sync, "audio_languages", lambda f: {"en"})
@@ -6101,12 +5390,12 @@ def test_a_download_asked_in_one_audio_language_keeps_it_on_an_attempt_the_servi
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, backend=None: {
+        lambda show, config, request, engine=None: {
             "audio": {"en"},
             "subtitles": set(),
         },
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     sync.sync(
         config,
@@ -6129,12 +5418,12 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_with_proof_
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, backend=None: {
+        lambda show, config, request, engine=None: {
             "audio": {"fr"},
             "subtitles": set(),
         },
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     monkeypatch.setattr(sync, "finalize", lambda *a, **k: None)
     monkeypatch.setattr(sync, "audio_languages", lambda f: set())
@@ -6238,47 +5527,6 @@ def test_a_download_only_episode_in_a_subfolder_is_posted_with_its_subfolder(tmp
     ]
 
 
-def test_each_service_downloads_with_its_own_downloader_server(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    sync.apply_settings(
-        {
-            **sync.SETTINGS,
-            "backends": [
-                {
-                    "name": "vpn",
-                    "url": "http://vpn:8786",
-                    "api_key": "k2",
-                    "downloads": "/vpn/dl",
-                }
-            ],
-        }
-    )
-    vpn = sync.BACKENDS["vpn"]
-    monkeypatch.setattr(sync.DOWNLOADER, "services", lambda: SERVICES)
-    monkeypatch.setattr(
-        vpn,
-        "services",
-        lambda: [{"tag": "CRAVE", "cli_params": []}, {"tag": "NF", "cli_params": []}],
-    )
-    monkeypatch.setattr(vpn, "dl_config", lambda: {})
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
-    config = {"service_defaults": {"CRAVE": {"backend": "vpn"}}}
-    assert sync.backend_for("CRAVE", config) is vpn and sync.backend_for("RTLP", config) is sync.DOWNLOADER
-    assert sync.backend_for("NF", config) is vpn  # only that server has it
-    assert [s["tag"] for s in sync.all_services() if s.get("backend") == "vpn"] == ["NF"]
-    out = tmp_path / "downloader-111-S02E05"
-    request = sync.download_request({"service": "CRAVE", "title": "x"}, config, "S02E05", out)
-    assert request["output_dir"] == "/vpn/dl/downloader-111-S02E05"  # the folder as that server sees it
-    assert sync.setup_of(request, vpn)["via"] == "vpn (vpn)"
-
-    started = []
-    monkeypatch.setattr(vpn, "download", lambda payload: started.append(payload) or "j1")
-    monkeypatch.setattr(vpn, "job", lambda job_id: {"status": "completed", "output_files": []})
-    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "CRAVE"}, "manual")
-    run.card["backend"] = "vpn"
-    assert sync.run_job(request, run) == [] and len(started) == 1
-
-
 def test_the_rename_keeps_the_resolution_and_a_title_starting_with_a_number(tmp_path, monkeypatch):
     # From #9, by mj23au: S17E03.1080p was read as part 1080 of S17E03, and renamed S17E03p
     sync = load(tmp_path, monkeypatch)
@@ -6337,12 +5585,13 @@ def test_a_ladder_takes_widescreen_tracks_by_their_16_9_height_and_its_language_
         "audio": [{"language": "en-GB"}, {"language": "de"}],
         "subtitles": [{"language": "fr", "forced": True}, {"language": "en"}],
     }
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, json=None, **_: {"episodes": [tracks]},
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, **kw: TrackList(raw={"episodes": [tracks]}),
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads = []
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
@@ -6360,31 +5609,6 @@ def test_a_ladder_takes_widescreen_tracks_by_their_16_9_height_and_its_language_
     assert sync.first_language(["pt-BR", "pt"], [{"language": "pt-PT"}, {"language": "pt-BR"}]) == "pt-BR"
 
 
-def test_a_server_that_is_down_keeps_its_services_and_another_takes_the_main_folder(tmp_path, monkeypatch):
-    # From #13, by mj23au
-    sync = load(tmp_path, monkeypatch)
-    sync.apply_settings(
-        {
-            **sync.SETTINGS,
-            "downloader_downloads": "/srv/dl",
-            "backends": [{"name": "vpn", "url": "http://vpn:8786", "api_key": "k"}],
-        }
-    )
-    vpn = sync.BACKENDS["vpn"]
-    assert vpn.settings["downloader_downloads"] == "/srv/dl"  # empty: as the main serve sees it
-    monkeypatch.setattr(vpn, "services", lambda: [{"tag": "RTLP", "cli_params": []}])
-
-    def down():
-        raise sync.DownloaderError("downloader serve is unreachable")
-
-    monkeypatch.setattr(sync.DOWNLOADER, "services", down)
-    assert (
-        sync.backend_for("RTLP", {}) is sync.DOWNLOADER
-    )  # down is not "doesn't have it": no other cookies, proxy or CDM
-    monkeypatch.setattr(sync.DOWNLOADER, "services", lambda: [{"tag": "MLT"}])
-    assert sync.backend_for("RTLP", {}) is vpn
-
-
 def test_a_number_its_title_gives_to_another_episode_is_not_downloaded(tmp_path, monkeypatch):
     # From #12, by mj23au: a same-named series elsewhere, seasons numbered apart
     sync = load(tmp_path, monkeypatch)
@@ -6394,7 +5618,7 @@ def test_a_number_its_title_gives_to_another_episode_is_not_downloaded(tmp_path,
         "titled": {"S02E05"},
     }  # another episode's title gives S02E05
     monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     asked = []
     monkeypatch.setattr(
         sync,
@@ -6452,7 +5676,7 @@ def test_an_untrusted_listing_refuses_downloads_by_number_but_honours_episode_ma
         "untrusted": True,
     }
     monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     asked = []
     monkeypatch.setattr(
         sync,
@@ -6484,7 +5708,7 @@ def test_untrusted_listing_refuses_non_exact_unlisted_hit_and_uses_fallback(tmp_
         "untrusted": True,
     }
     monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     asked = []
     monkeypatch.setattr(
@@ -6556,7 +5780,7 @@ def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypa
     monkeypatch.setattr(
         sync,
         "apply_ladder",
-        lambda show, config, request, backend=None: (
+        lambda show, config, request, engine=None: (
             asked.append(
                 (sync.instance() or {}).get("name"),
             )
@@ -6909,8 +6133,7 @@ def test_the_release_group_set_only_in_downloader_yaml_is_read_from_the_file(tmp
     folder.mkdir()
     (folder / "downstream.yaml").write_text("tag: TiNA\ndl:\n  sub_format: srt\n")
     monkeypatch.setitem(sync.SETTINGS, "downloader_config_dir", str(folder))
-    monkeypatch.setattr(sync.DOWNLOADER, "dl_config", lambda: {"sub_format": "srt"})  # serve's /api/config: no tag
-    monkeypatch.setattr(sync, "backend_for", lambda tag, config=None: sync.DOWNLOADER)
+    sync.set_engine(FakeEngine(services=SERVICES, config=EngineConfig(dl={"sub_format": "srt"}, cdm={})).sync())
     assert sync.release_group_of({"service": "NF"}, {"settings": {}, "defaults": {}, "service_defaults": {}}) == (
         "TiNA",
         "downstream.yaml (tag:)",
@@ -7012,22 +6235,15 @@ def test_a_series_falls_back_on_another_service_when_its_own_has_nothing(tmp_pat
         season_map={2: 9},
         fallback={"service": "MLT", "title": "https://mlt/show", "episode_offset": 1},
     )
-    sync.apply_settings(
-        {
-            **sync.SETTINGS,
-            "backends": [{"name": "vpn", "url": "http://vpn:8786", "api_key": "test-key"}],
-        }
-    )
-    config.setdefault("service_defaults", {})["RTLP"] = {"backend": "vpn"}
     alt = sync.fallback_show(config["series"][111])
     assert (
         alt["service"] == "MLT" and "season_map" not in alt and alt["episode_offset"] == 1
     )  # its own numbering, not the main one's
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, wanted, out, backend=None: {
+        lambda show, config, wanted, out, engine=None: {
             "service": show["service"],
             "title_id": show["title"],
             "wanted": [wanted],
@@ -7050,7 +6266,7 @@ def test_a_series_falls_back_on_another_service_when_its_own_has_nothing(tmp_pat
     monkeypatch.setattr(sync, "import_episode", lambda ep, out, replace=False: imported.append(ep["id"]))
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
-    assert asked == [("RTLP", "S09E05", "vpn"), ("MLT", "S02E06", "")] and imported == [205]
+    assert asked == [("RTLP", "S09E05", ""), ("MLT", "S02E06", "")] and imported == [205]
     card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
     assert card["service"] == "MLT" and card["fallback"] == "RTLP" and card["outcome"] == "downloaded"
 
@@ -7061,11 +6277,11 @@ def fallback_run(sync, tmp_path, monkeypatch, own, fallback_delivers=True):
         fallback={"service": "MLT", "title": "https://mlt/show"},
         fallback_profiles="default, alt",
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, wanted, out, backend=None: {
+        lambda show, config, wanted, out, engine=None: {
             "service": show["service"],
             "title_id": show["title"],
             "wanted": [wanted],
@@ -7115,7 +6331,11 @@ def test_the_language_fallback_never_reads_the_login_error_of_an_earlier_episode
 
     def own(payload):
         if payload["wanted"][0] == "S02E05":
-            raise sync.DownloaderError("downloader serve: 401 Unauthorized: your session has expired")
+            raise EngineError(
+                APIErrorCode.AUTH_FAILED,
+                "downloader serve: 401 Unauthorized: your session has expired",
+                http_status=401,
+            )
         raise sync.Missing("audio", ["fr"], {"en"})
 
     config, asked = fallback_run(sync, tmp_path, monkeypatch, own, fallback_delivers=False)
@@ -7224,16 +6444,7 @@ def test_the_preferred_audio_is_added_to_the_file_it_has(tmp_path, monkeypatch):
         "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL.AAC2.0.H.264",
     }
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: file)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
-    original_backend_for = sync.backend_for
-    selected_backends = []
-    monkeypatch.setattr(
-        sync,
-        "backend_for",
-        lambda service, current_config=None: (
-            selected_backends.append(service) or original_backend_for(service, current_config)
-        ),
-    )
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     asked = []
 
     def download(payload, run=None):
@@ -7291,7 +6502,6 @@ def test_the_preferred_audio_is_added_to_the_file_it_has(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "import_episode", import_audio)
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     assert sync.add_track(205, "fr") is True
-    assert selected_backends == ["RTLP"]
     assert asked[0]["title_id"] == "https://service/season-two" and asked[0]["wanted"] == ["S01E05"]
     assert asked[0]["audio_only"] is True and asked[0]["a_lang"] == ["fr"] and "lang" not in asked[0]
     merge = calls[-1]
@@ -7376,11 +6586,11 @@ def test_the_preferred_audio_is_added_to_the_file_it_has(tmp_path, monkeypatch):
 
 def test_the_audio_question_names_the_language_and_the_service(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "services",
-        lambda: [{"tag": "ATVP", "url": "https://tv.apple.com"}],
+    fake = FakeEngine(
+        services=[{"tag": "ATVP", "url": "https://tv.apple.com"}],
+        config=EngineConfig(dl={}, cdm={}),
     )
+    sync.set_engine(fake.sync())
     ep = {"id": 205, "seasonNumber": 2, "episodeNumber": 5, "series": {"title": "Show"}}
     rest = (
         "If its source is another one, the added audio may be a few seconds out of step; another team's release of the "
@@ -7419,18 +6629,10 @@ def test_the_audio_question_names_the_language_and_the_service(tmp_path, monkeyp
         f"doesn't say it comes from ZZZ. {rest}"
     )  # no name known: as written
 
-    class Stalled:  # another serve, slow or down: never waited on for a name the main one has
-        def services(self):
-            raise AssertionError("another serve was asked")
-
-    monkeypatch.setattr(sync, "BACKENDS", {"other": Stalled()})
-    assert asked("fr", "ATVP").startswith("The French audio is on Apple TV+,")
-    monkeypatch.setattr(sync, "BACKENDS", {})
-
-    def down():
-        raise sync.DownloaderError("downloader serve is unreachable")
-
-    monkeypatch.setattr(sync.DOWNLOADER, "services", down)
+    fake.on_call(
+        "catalogue.list_services",
+        lambda **kw: (_ for _ in ()).throw(EngineError(APIErrorCode.NETWORK_ERROR, "downloader serve is unreachable")),
+    )
     assert asked("fr", "ATVP").startswith("The French audio is on ATVP, but")  # Downloader down: the tag, no error
 
 
@@ -7499,32 +6701,6 @@ def test_late_import_completion_does_not_overwrite_a_newer_authentication_failur
     assert sync.read_authentication_observations()[""]["RTLP"]["state"] == "needs_user_action"
 
 
-def test_preflight_authentication_failure_keeps_the_selected_backend(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    config = sync.read_file()
-    error = sync.DownloaderError("authentication failed")
-    error.error_code = "AUTH_FAILED"
-    backend = type(
-        "Backend",
-        (),
-        {
-            "name": "vpn",
-            "settings": {},
-            "dl_config": lambda self: {},
-            "services": lambda self: [],
-        },
-    )()
-    monkeypatch.setattr(sync, "backend_for", lambda *args: backend)
-    monkeypatch.setattr(sync, "no_cdm", lambda *args, **kwargs: "")
-    monkeypatch.setattr(sync, "apply_ladder", lambda *args: (_ for _ in ()).throw(error))
-    monkeypatch.setattr(sync, "notify", lambda *args, **kwargs: None)
-
-    sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
-
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
-    assert card["auth_failure_backends"] == {"RTLP": "vpn"}
-
-
 def test_authentication_observation_write_failure_still_finishes_the_run(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual")
@@ -7555,7 +6731,7 @@ def test_the_added_audio_is_written_as_a_matroska_file_whatever_the_library_file
     monkeypatch.setattr(sync, "chosen_episodes", lambda ids: [ep])
     file = {}
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: file)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(
         sync,
         "run_job_retrying",
@@ -7633,7 +6809,7 @@ def test_a_failed_audio_join_leaves_no_partial_file_for_import(tmp_path, monkeyp
         "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL.AAC2.0.H.264",
     }
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: file)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
 
     def download(payload, run=None):
         (Path(payload["output_dir"]) / audio).parent.mkdir(parents=True, exist_ok=True)
@@ -7708,7 +6884,7 @@ def test_a_failed_audio_add_never_deletes_through_a_folder_swapped_for_a_link(tm
         "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL.AAC2.0.H.264",
     }
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: file)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
 
     def download(payload, run=None):
         out = Path(payload["output_dir"])
@@ -7761,7 +6937,7 @@ def test_a_failed_audio_add_never_deletes_through_a_folder_swapped_after_its_che
         "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL.AAC2.0.H.264",
     }
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: file)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     folder = {}
 
     def download(payload, run=None):
@@ -7862,7 +7038,7 @@ def test_a_failed_audio_add_survives_a_file_that_links_to_itself(tmp_path, monke
         "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL.AAC2.0.H.264",
     }
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: file)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     links = []
 
     def download(payload, run=None):
@@ -7934,7 +7110,7 @@ def test_the_import_catch_all_follows_the_series_notification_setting(tmp_path, 
             (Path(payload["output_dir"]) / "Show.S02E05.mkv").touch(),
         ),
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     for name in ("finalize", "check_audio", "check_subs"):
         monkeypatch.setattr(sync, name, lambda *a, **k: None)
     monkeypatch.setattr(
@@ -8057,15 +7233,15 @@ def test_subtitles_asked_for_that_the_episode_lacks_do_not_stop_its_download(tmp
         "S02E07": [{"language": "fr"}],
     }
     video = [{"height": 1080, "codec": "AVC", "range": "SDR"}]
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, json=None, **_: (
-            {"episodes": [{"video": video, "subtitles": subs[json["wanted"][0]]}]} if path == "/api/list-tracks" else {}
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={"s_lang": ["en"]}, cdm={}))
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, *, wanted=None, **kw: TrackList(
+            raw={"episodes": [{"video": video, "subtitles": subs[wanted[0]]}]}
         ),
     )
-    monkeypatch.setattr(sync.DOWNLOADER, "dl_config", lambda: {"s_lang": ["en"]})
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads = []
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     for n in (5, 6, 7):
@@ -8206,12 +7382,14 @@ def test_downloads_at_once_per_server_and_a_slow_serve_waited_for(tmp_path, monk
         monkeypatch.setattr(
             sync,
             "run_job",
-            lambda payload, run=None: (_ for _ in ()).throw(sync.DownloaderError(cause)),
+            lambda payload, run=None: (_ for _ in ()).throw(
+                EngineError(APIErrorCode.NETWORK_ERROR, cause, retryable=True)
+            ),
         )
         try:
             sync.run_job_retrying({}, sleep=slept.append)
             raise AssertionError("it never failed")
-        except sync.DownloaderError:
+        except EngineError:
             pass
         assert slept == waits
 
@@ -8220,24 +7398,24 @@ def test_an_attempt_that_got_through_keeps_nothing_unconfirmed(tmp_path, monkeyp
     # By mj23au (#10): a cancel serve answered (404, no such job) marks nothing; one it couldn't be reached for does,
     # and an attempt that then downloads after all clears its own mark
     sync = load(tmp_path, monkeypatch)
-    from downstream.web.backend import DownloaderError
 
-    class Serve:
-        name = ""
+    def make_engine(cancel_error):
+        fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+        fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="j1", status="queued", created_time=""))
+        fake.on_call(
+            "jobs.get",
+            lambda job_id, **kw: (_ for _ in ()).throw(
+                EngineError(APIErrorCode.JOB_NOT_FOUND, "downloader serve: Job not found", http_status=404)
+            ),
+        )
 
-        def __init__(self, cancel_error):
-            self.cancel_error = cancel_error
+        def fail_cancel(job_id, **kw):
+            if "not found" in cancel_error:
+                raise EngineError(APIErrorCode.JOB_NOT_FOUND, cancel_error, http_status=404)
+            raise EngineError(APIErrorCode.NETWORK_ERROR, cancel_error)
 
-        def download(self, payload):
-            return "j1"
-
-        def job(self, job_id):
-            raise DownloaderError("downloader serve: Job not found")  # not transient: gives up at once
-
-        def cancel(self, job_id):
-            error = DownloaderError(self.cancel_error)
-            error.status = 404 if "not found" in self.cancel_error else 0  # serve's own answer carries its status
-            raise error
+        fake.on_call("jobs.cancel", fail_cancel)
+        return fake.sync()
 
     for cancel_error, marked in (
         ("downloader serve: Job not found", False),
@@ -8255,8 +7433,8 @@ def test_an_attempt_that_got_through_keeps_nothing_unconfirmed(tmp_path, monkeyp
             "manual",
         )
         try:
-            sync.follow_job(Serve(cancel_error), {"service": "X"}, run, 0)
-        except DownloaderError:
+            sync.follow_job(make_engine(cancel_error), {"service": "X", "title_id": "t"}, run, 0)
+        except EngineError:
             pass
         assert ("unconfirmed_job" in run.card) is marked
         run.finish("downloaded")
@@ -8264,11 +7442,15 @@ def test_an_attempt_that_got_through_keeps_nothing_unconfirmed(tmp_path, monkeyp
 
 
 def serve_error(message, status=0, retry_after=0):
-    from downstream.web.backend import DownloaderError
-
-    error = DownloaderError(message)
-    error.status, error.retry_after = status, retry_after
-    return error
+    if status == 404:
+        code = APIErrorCode.JOB_NOT_FOUND
+    elif status == 429 or retry_after:
+        code = APIErrorCode.RATE_LIMITED
+    elif status == 401:
+        code = APIErrorCode.AUTH_FAILED
+    else:
+        code = APIErrorCode.SERVICE_ERROR
+    return EngineError(code, message, http_status=status or None, retry_after=retry_after or 0)
 
 
 @pytest.mark.parametrize(
@@ -8284,15 +7466,15 @@ def test_a_serve_that_answers_without_naming_the_job_gone_keeps_it_unconfirmed(t
     # #197: only serve saying "no such job" (404) frees the folder; a busy or failing one may still be writing to it
     sync = load(tmp_path, monkeypatch)
     run = type("Run", (), {"card": {"unconfirmed_job": {"backend": "", "job_id": "j1"}}})()
-    serve = type("Serve", (), {"job": lambda self, job_id: (_ for _ in ()).throw(refusal)})()
-    monkeypatch.setattr(sync, "backend_named", lambda name: serve)
-    with pytest.raises(sync.DownloaderError):
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", lambda job_id, **kw: (_ for _ in ()).throw(refusal))
+    sync.set_engine(fake.sync())
+    with pytest.raises(EngineError):
         sync.unconfirmed_still_on(run)
     assert run.card["unconfirmed_job"]["job_id"] == "j1"  # asked again by the next try, no second download started
 
     gone = serve_error("Downloader: HTTP 404: Job not found", 404)
-    serve = type("Serve", (), {"job": lambda self, job_id: (_ for _ in ()).throw(gone)})()
-    monkeypatch.setattr(sync, "backend_named", lambda name: serve)
+    fake.on_call("jobs.get", lambda job_id, **kw: (_ for _ in ()).throw(gone))
     assert sync.unconfirmed_still_on(run) is None and "unconfirmed_job" not in run.card
 
 
@@ -8307,18 +7489,13 @@ def test_a_serve_that_answers_without_naming_the_job_gone_keeps_it_unconfirmed(t
 )
 def test_a_cancel_serve_did_not_accept_leaves_the_job_unconfirmed(tmp_path, monkeypatch, refused, marked):
     sync = load(tmp_path, monkeypatch)
-
-    class Serve:
-        name = ""
-
-        def download(self, payload):
-            return "j1"
-
-        def job(self, job_id):
-            raise serve_error("Downloader: HTTP 404: Job not found", 404)  # not transient: gives up at once
-
-        def cancel(self, job_id):
-            raise refused
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="j1", status="queued", created_time=""))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: (_ for _ in ()).throw(serve_error("Downloader: HTTP 404: Job not found", 404)),
+    )
+    fake.on_call("jobs.cancel", lambda job_id, **kw: (_ for _ in ()).throw(refused))
 
     run = sync.EpisodeRun(
         {
@@ -8331,8 +7508,8 @@ def test_a_cancel_serve_did_not_accept_leaves_the_job_unconfirmed(tmp_path, monk
         {"service": "X"},
         "manual",
     )
-    with pytest.raises(sync.DownloaderError):
-        sync.follow_job(Serve(), {"service": "X"}, run, 0)
+    with pytest.raises(EngineError):
+        sync.follow_job(fake.sync(), {"service": "X", "title_id": "t"}, run, 0)
     assert ("unconfirmed_job" in run.card) is marked
 
 
@@ -8358,24 +7535,23 @@ def test_a_serve_busy_for_two_hours_gives_the_download_up_and_frees_its_slot(tmp
     monkeypatch.setattr(sync, "time", clock)
     monkeypatch.setitem(sync.SETTINGS, "downloads_at_once", 1)
     cancelled = []
-
-    class Serve:
-        name = "nas"
-
-        def download(self, payload):
-            return "j1"
-
-        def job(self, job_id):
-            raise serve_error(
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="j1", status="queued", created_time=""))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: (_ for _ in ()).throw(
+            serve_error(
                 "downloader serve is busy: its limit of requests for this key is reached",
                 429,
                 retry_after=3600,
             )
-
-        def cancel(self, job_id):
-            cancelled.append(job_id)
-
-    monkeypatch.setattr(sync, "backend_named", lambda name=None: Serve())
+        ),
+    )
+    fake.on_call(
+        "jobs.cancel",
+        lambda job_id, **kw: cancelled.append(job_id) or CancelOutcome(job_id=job_id, action="cancelled"),
+    )
+    sync.set_engine(fake.sync())
     run = sync.EpisodeRun(
         {
             "id": 5,
@@ -8387,53 +7563,13 @@ def test_a_serve_busy_for_two_hours_gives_the_download_up_and_frees_its_slot(tmp
         {"service": "X"},
         "manual",
     )
-    with pytest.raises(sync.JobFailed, match="^downloader serve nas stayed busy for 2 hours") as failed:
-        sync.run_job_retrying({"service": "X"}, run, sleep=clock.sleep)
+    with pytest.raises(sync.JobFailed, match="^engine stayed busy for 2 hours") as failed:
+        sync.run_job_retrying({"service": "X", "title_id": "t"}, run, sleep=clock.sleep)
     assert (
         clock.now == sync.BUSY_GIVE_UP
     )  # 120 s apart at most: given up at the first look past 2 hours, not tried again
     assert cancelled == ["j1"] and failed.value.status == "failed"
-    assert run.id not in sync.slot_jobs.get("nas", [])  # the next download in line gets the slot
-
-
-def test_a_busy_server_named_like_a_network_error_is_given_up_once(tmp_path, monkeypatch):
-    # its name is in the message, not in the cause a retry is decided on: "timeout" doesn't make it a passing stumble
-    sync = load(tmp_path, monkeypatch)
-    clock = BusyClock()
-    monkeypatch.setattr(sync, "time", clock)
-    cancelled = []
-
-    class Serve:
-        name = "timeout"
-
-        def download(self, payload):
-            return "j1"
-
-        def job(self, job_id):
-            raise serve_error(
-                "downloader serve is busy: its limit of requests for this key is reached",
-                429,
-                retry_after=3600,
-            )
-
-        def cancel(self, job_id):
-            cancelled.append(job_id)
-
-    monkeypatch.setattr(sync, "backend_named", lambda name=None: Serve())
-    run = sync.EpisodeRun(
-        {
-            "id": 5,
-            "seriesId": 1,
-            "series": {"title": "Show", "tvdbId": 111},
-            "seasonNumber": 1,
-            "episodeNumber": 5,
-        },
-        {"service": "X"},
-        "manual",
-    )
-    with pytest.raises(sync.JobFailed, match="^downloader serve timeout stayed busy for 2 hours"):
-        sync.run_job_retrying({"service": "X"}, run, sleep=clock.sleep)
-    assert cancelled == ["j1"] and clock.now == sync.BUSY_GIVE_UP  # not started again for another 2 hours
+    assert run.id not in sync.slot_jobs.get("", [])  # the next download in line gets the slot
 
 
 def test_a_serve_busy_less_than_two_hours_at_a_time_keeps_the_download(tmp_path, monkeypatch):
@@ -8451,24 +7587,23 @@ def test_a_serve_busy_less_than_two_hours_at_a_time_keeps_the_download(tmp_path,
         + [busy] * 119
         + [{"status": "completed", "output_files": ["/x/Show.S01E05.mkv"]}]
     )
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="j1", status="queued", created_time=""))
 
-    class Serve:
-        name = ""
+    def get_job(job_id, **kw):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
-        def download(self, payload):
-            return "j1"
-
-        def job(self, job_id):
-            answer = next(answers)
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
-
-        def cancel(self, job_id):
-            raise AssertionError("a download serve still moves on is not cancelled")
+    fake.on_call("jobs.get", get_job)
+    fake.on_call(
+        "jobs.cancel",
+        lambda job_id, **kw: (_ for _ in ()).throw(AssertionError("a download serve still moves on is not cancelled")),
+    )
 
     # 1 h 59 busy, a status, 1 h 59 busy again: each answer starts the 2 hours over
-    assert sync.follow_job(Serve(), {"service": "X"}, None, 0) == ["/x/Show.S01E05.mkv"]
+    assert sync.follow_job(fake.sync(), {"service": "X", "title_id": "t"}, None, 0) == ["/x/Show.S01E05.mkv"]
     assert clock.now > sync.BUSY_GIVE_UP
 
 
@@ -8834,21 +7969,18 @@ def test_the_sign_in_hint_waits_for_two_quiet_minutes(tmp_path, monkeypatch):
         + [{"status": "failed", "error": "x"}]
     )
 
-    class Serve:
-        name = ""
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="j", status="queued", created_time=""))
 
-        def download(self, payload):
-            return "j"
+    def get_job(job_id, **kw):
+        asked[0] += 1
+        return next(polls)
 
-        def job(self, job_id):
-            asked[0] += 1
-            return next(polls)
-
-        def cancel(self, job_id):
-            pass
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.cancel", lambda job_id, **kw: CancelOutcome(job_id=job_id, action="cancelled"))
 
     try:
-        sync.follow_job(Serve(), {}, run, 0)
+        sync.follow_job(fake.sync(), {"service": "DSNP", "title_id": "t"}, run, 0)
     except sync.JobFailed:
         pass
     hints = [n for n, s in said if "sign in" in s]
@@ -8860,16 +7992,20 @@ def test_a_separate_programme_is_found_by_its_title_and_looked_for_once_a_day(tm
     # found nowhere is looked for again by the automatic sync a day later, at once when picked by hand
     sync = load(tmp_path, monkeypatch)
     asked = []
-
-    class Serve:
-        def call(self, method, path, json=None):
-            asked.append(path)
-            if path == "/api/search":
-                return {"results": results}
-            return {"titles": [{"type": "movie", "name": "Britain's Forgotten Girls", "year": 2026}]}
-
-    monkeypatch.setattr(sync, "backend_for", lambda tag, config=None: Serve())
-    monkeypatch.setattr(sync, "serve_params", lambda show, config, backend=None: {})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.search",
+        lambda service, query, **kw: asked.append("search") or SearchResult(results=list(results), count=len(results)),
+    )
+    fake.on_call(
+        "catalogue.list_titles",
+        lambda service, title_id, **kw: (
+            asked.append("list_titles")
+            or TitlesResult(titles=[{"type": "movie", "name": "Britain's Forgotten Girls", "year": 2026}])
+        ),
+    )
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "serve_params", lambda show, config, engine=None: {})
     show, config = {"service": "iP", "programmes": True}, {}
     ep = {
         "id": 56,
@@ -8895,7 +8031,7 @@ def test_a_separate_programme_is_found_by_its_title_and_looked_for_once_a_day(tm
     results[:] = [{"id": "m03", "title": "Britain's Forgotten Girls"}]
     asked.clear()
     assert sync.programme_for({**show, "service": "ALT"}, ep, config)["title"] == "m03"
-    assert asked == ["/api/search", "/api/list-titles"]
+    assert asked == ["search", "list_titles"]
 
     other = {**ep, "id": 57, "title": "Lost Film"}
     results = [
@@ -8917,13 +8053,14 @@ def test_the_very_title_from_years_apart_is_another_programme(tmp_path, monkeypa
     # same programme (made one year, aired the next), more is a remake or an older film; no year, nothing to go by
     sync = load(tmp_path, monkeypatch)
     titles = []
-
-    class Serve:
-        def call(self, method, path, json=None):
-            return {"results": [{"id": "p", "title": "The Siege"}]} if path == "/api/search" else {"titles": titles}
-
-    monkeypatch.setattr(sync, "backend_for", lambda tag, config=None: Serve())
-    monkeypatch.setattr(sync, "serve_params", lambda show, config, backend=None: {})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.search",
+        lambda service, query, **kw: SearchResult(results=[{"id": "p", "title": "The Siege"}], count=1),
+    )
+    fake.on_call("catalogue.list_titles", lambda service, title_id, **kw: TitlesResult(titles=list(titles)))
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "serve_params", lambda show, config, engine=None: {})
     show = {"service": "iP", "programmes": True}
     ep = lambda id_, aired: {
         "id": id_,
@@ -8948,15 +8085,17 @@ def test_the_year_of_a_new_years_airing_is_the_local_one(tmp_path, monkeypatch):
     # Aired 00:30 on 1 January in Paris, 23:30 on 31 December in UTC: the programme from 2026 is the one, not refused
     sync = load(tmp_path, monkeypatch)
     monkeypatch.setattr(sync, "LOCAL", sync.ZoneInfo("Europe/Paris"))
-
-    class Serve:
-        def call(self, method, path, json=None):
-            if path == "/api/search":
-                return {"results": [{"id": "p", "title": "Wonder: The Film"}]}
-            return {"titles": [{"type": "movie", "name": "Wonder", "year": 2026}]}
-
-    monkeypatch.setattr(sync, "backend_for", lambda tag, config=None: Serve())
-    monkeypatch.setattr(sync, "serve_params", lambda show, config, backend=None: {})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.search",
+        lambda service, query, **kw: SearchResult(results=[{"id": "p", "title": "Wonder: The Film"}], count=1),
+    )
+    fake.on_call(
+        "catalogue.list_titles",
+        lambda service, title_id, **kw: TitlesResult(titles=[{"type": "movie", "name": "Wonder", "year": 2026}]),
+    )
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "serve_params", lambda show, config, engine=None: {})
     show = {"service": "iP", "programmes": True}
     ep = {
         "id": 1,
@@ -9010,7 +8149,7 @@ def test_a_number_the_service_doesnt_list_is_asked_where_its_title_is(tmp_path, 
         "titled": {"S04E21"},
     }
     monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     asked = []
     monkeypatch.setattr(
         sync,
@@ -9090,12 +8229,17 @@ def test_a_programme_is_found_inside_the_series_its_search_answers(tmp_path, mon
         {"id": "other", "title": "Other"},
     ]
 
-    class Serve:
-        def call(self, method, path, json=None):
-            return {"results": results} if path == "/api/search" else {"titles": listings[json["title_id"]]}
-
-    monkeypatch.setattr(sync, "backend_for", lambda tag, config=None: Serve())
-    monkeypatch.setattr(sync, "serve_params", lambda show, config, backend=None: {})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.search",
+        lambda service, query, **kw: SearchResult(results=list(results), count=len(results)),
+    )
+    fake.on_call(
+        "catalogue.list_titles",
+        lambda service, title_id, **kw: TitlesResult(titles=list(listings[title_id])),
+    )
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "serve_params", lambda show, config, engine=None: {})
     show = {"service": "iP", "programmes": True}
     ep = {
         "id": 101,
@@ -9171,12 +8315,12 @@ def test_a_season_on_a_page_of_its_own_downloads_from_there(tmp_path, monkeypatc
     config = sync.read_file()
     config["series"][111] = {**config["series"][111], **show}
     asked = []
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(sync, "find_by_title", None)
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, sx, out, backend=None: {
+        lambda show, config, sx, out, engine=None: {
             "service": "SBS",
             "title_id": show["title"],
             "wanted": [sx],
@@ -9292,27 +8436,27 @@ def test_a_retry_follows_the_job_serve_never_confirmed_stopped_instead_of_downlo
 
     sync = load(tmp_path, monkeypatch)
     started, asked = [], {"job1": 0}
-    slow = sync.DownloaderError(
-        "downloader serve is unreachable at http://serve:8786: Read timed out. (read timeout=60)"
+    slow = EngineError(
+        APIErrorCode.NETWORK_ERROR,
+        "downloader serve is unreachable at http://serve:8786: Read timed out. (read timeout=60)",
+        retryable=True,
     )
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-    class Serve:
-        name = ""
+    def start_job(service, title_id, *, options=None, remote=None, policy=None):
+        started.append((options or {})["output_dir"])
+        return JobStarted(job_id=f"job{len(started)}", status="queued", created_time="")
 
-        def download(self, payload):
-            started.append(payload["output_dir"])
-            return f"job{len(started)}"
-
-        def job(self, job_id):
-            asked[job_id] = asked.get(job_id, 0) + 1
-            if asked[job_id] <= sync.POLL_MISSES:
-                raise slow
-            return {"status": "completed", "output_files": ["/downloads/x/S01E01.mkv"]}
-
-        def cancel(self, job_id):
+    def get_job(job_id, **kw):
+        asked[job_id] = asked.get(job_id, 0) + 1
+        if asked[job_id] <= sync.POLL_MISSES:
             raise slow
+        return {"status": "completed", "output_files": ["/downloads/x/S01E01.mkv"]}
 
-    monkeypatch.setattr(sync, "backend_named", lambda name: Serve())
+    fake.on_call("jobs.start", start_job)
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.cancel", lambda job_id, **kw: (_ for _ in ()).throw(slow))
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "download_slot", lambda name, run: contextlib.nullcontext())
     monkeypatch.setattr(sync.time, "sleep", lambda s: None)
 
@@ -9335,7 +8479,9 @@ def test_a_retry_follows_the_job_serve_never_confirmed_stopped_instead_of_downlo
             pass
 
     run = Run()
-    files = sync.run_job_retrying({"output_dir": "/downloads/x"}, run, sleep=lambda s: None)
+    files = sync.run_job_retrying(
+        {"service": "RTLP", "title_id": "t", "output_dir": "/downloads/x"}, run, sleep=lambda s: None
+    )
     assert started == ["/downloads/x"] and files == ["/downloads/x/S01E01.mkv"]
     assert "unconfirmed_job" not in run.card
 
@@ -9405,7 +8551,7 @@ def test_a_series_that_names_its_cdm_is_not_refused_for_want_of_one(tmp_path, mo
     # downstream.yaml maps no device to the service: refused before Downloader's first license, unless the series names
     # its own device (--cdm, Downloader 6), which needs no mapping
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "No CDM for X")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "No CDM for X")
     config = sync.read_file()
     show = {"service": "X", "title": "t"}
     try:
@@ -9476,7 +8622,9 @@ def test_a_run_keeps_its_slot_while_it_waits_to_try_again(tmp_path, monkeypatch)
         tries.append(job_id)
         if len(tries) == 1:
             run.card["unconfirmed_job"] = {"backend": "", "job_id": "j1"}
-            raise sync.DownloaderError(f"{sync.UNREACHABLE} at http://serve: timed out")
+            raise EngineError(
+                APIErrorCode.NETWORK_ERROR, f"{sync.UNREACHABLE} at http://serve: timed out", retryable=True
+            )
         return ["/downloads/x.mkv"]
 
     held = []
@@ -9583,10 +8731,12 @@ def test_the_output_has_debug_only_in_debug_mode(tmp_path, monkeypatch):
             {"status": "completed", "output_files": ["/downloads/x/Show.S02E05.mkv"]},
         ]
     )
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: "job1")
-    monkeypatch.setattr(sync.DOWNLOADER, "job", lambda job_id: next(states))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="job1", status="queued", created_time=""))
+    fake.on_call("jobs.get", lambda job_id, **kw: next(states))
+    sync.set_engine(fake.sync())
     sync.trace("a debug line", debug=True)
-    sync.run_job({}, run, poll=0)
+    sync.run_job({"service": "RMCP", "title_id": "t"}, run, poll=0)
     log = (tmp_path / "runs" / f"{run.id}.log").read_text()
     assert "job job1" in log and "made 1 file: Show.S02E05.mkv" in log and "a debug line" not in log
     monkeypatch.setattr(sync, "DEBUG", True)
@@ -9653,7 +8803,6 @@ def test_orig_in_the_accepted_audio_is_the_series_original_language(tmp_path, mo
 
 def test_service_options_go_under_service_params(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "dl_config", lambda: {})
     show = {
         "service": "AMZN",
         "title": "x",
@@ -9671,11 +8820,10 @@ def test_service_options_go_under_service_params(tmp_path, monkeypatch):
 
 def test_a_service_profile_is_not_the_account_profile(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(sync.DOWNLOADER, "dl_config", lambda: {})
     monkeypatch.setattr(
         sync,
         "service_entry",
-        lambda tag, config=None, backend=None: {
+        lambda tag, config=None, engine=None: {
             "tag": tag,
             "cli_params": [
                 {
@@ -9705,35 +8853,32 @@ def test_a_programme_search_and_listing_sign_in_as_downloader_yaml_says(tmp_path
     # #326: serve does not apply downstream.yaml's dl:, so a lookup sent without it used another account, or no proxy
     sync = load(tmp_path, monkeypatch)
     asked = []
-    resolves = 0
-
-    class Serve:
-        def services(self):
-            return []
-
-        def dl_config(self):
-            return {
+    fake = FakeEngine(
+        services=[],
+        config=EngineConfig(
+            dl={
                 "profile": "yaml",
                 "proxy": "http://yaml:3128",
                 "remote": True,
                 "server": "far",
                 "quality": 1080,
-            }
-
-        def call(self, method, path, json=None):
-            asked.append(json)
-            return (
-                {"results": [{"id": "p", "title": "Wonder"}]}
-                if path == "/api/search"
-                else {"titles": [{"type": "movie", "name": "Wonder"}]}
-            )
-
-    def resolve(tag, config=None):
-        nonlocal resolves
-        resolves += 1
-        return Serve()
-
-    monkeypatch.setattr(sync, "backend_for", resolve)
+            },
+            cdm={},
+        ),
+    )
+    fake.on_call(
+        "catalogue.search",
+        lambda service, query, *, options=None, **kw: (
+            asked.append(dict(options or {})) or SearchResult(results=[{"id": "p", "title": "Wonder"}], count=1)
+        ),
+    )
+    fake.on_call(
+        "catalogue.list_titles",
+        lambda service, title_id, *, options=None, **kw: (
+            asked.append(dict(options or {})) or TitlesResult(titles=[{"type": "movie", "name": "Wonder"}])
+        ),
+    )
+    sync.set_engine(fake.sync())
     ep = {
         "id": 1,
         "seasonNumber": 2026,
@@ -9744,18 +8889,16 @@ def test_a_programme_search_and_listing_sign_in_as_downloader_yaml_says(tmp_path
 
     sync.programme_for({"service": "iP", "programmes": True}, ep, {}, True)
 
-    sent = [{k: v for k, v in p.items() if k not in ("service", "query", "title_id")} for p in asked]
-    assert sent == [{"profile": "yaml", "proxy": "http://yaml:3128"}] * 2  # never its relay, nor its quality
-    assert resolves == 1  # backend_for resolved once for both the search and its serve_params
+    assert asked == [{"profile": "yaml", "proxy": "http://yaml:3128"}] * 2  # never its relay, nor its quality
 
 
 def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "dl_config",
-        lambda: {"profile": "yaml", "proxy": "http://yaml:3128", "no_proxy": True},
+    fake = FakeEngine(
+        services=SERVICES,
+        config=EngineConfig(dl={"profile": "yaml", "proxy": "http://yaml:3128", "no_proxy": True}, cdm={}),
     )
+    sync.set_engine(fake.sync())
     config = {
         "defaults": {"--proxy": "http://every:3128"},
         "service_defaults": {"MLT": {"options": {"--remote": True, "--server": "far"}}},
@@ -9773,25 +8916,20 @@ def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, mon
     assert sync.serve_params({"service": "MLT", "options": {"--no-proxy": False}}, {}) == {"profile": "yaml"}
 
     # Reverse direction: DownStream's --no-proxy drops YAML's proxy instead of sending both
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "dl_config",
-        lambda: {"profile": "yaml", "proxy": "http://yaml:3128"},
-    )
+    fake.system.config_data = EngineConfig(dl={"profile": "yaml", "proxy": "http://yaml:3128"}, cdm={})
     assert sync.serve_params({"service": "MLT", "options": {"--no-proxy": True}}, {}) == {
         "profile": "yaml",
         "no_proxy": True,
     }
 
     # Per-service no_proxy in YAML drops global YAML proxy; redacted YAML proxy credentials are not sent
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "dl_config",
-        lambda: {
+    fake.system.config_data = EngineConfig(
+        dl={
             "profile": "yaml",
             "proxy": "http://***@proxy.example:3128",
             "iP": {"no_proxy": True},
         },
+        cdm={},
     )
     assert sync.serve_params({"service": "MLT"}, {}) == {"profile": "yaml"}
     assert sync.serve_params({"service": "iP"}, {}) == {
@@ -9799,19 +8937,15 @@ def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, mon
         "no_proxy": True,
     }
 
-    # Unreachable /api/config (e.g. remote-only serve 404) or None dl_config falls back to DownStream's own options
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "dl_config",
-        lambda: (_ for _ in ()).throw(sync.DownloaderError("404")),
-    )
+    # Unreachable config (e.g. 404) or non-dict dl falls back to DownStream's own options
+    fake.fail_next("system.config", EngineError(APIErrorCode.NOT_FOUND, "404", http_status=404))
     assert sync.serve_params(show, config) == {
         "profile": "mine",
         "proxy": "http://every:3128",
         "remote": True,
         "server": "far",
     }
-    monkeypatch.setattr(sync.DOWNLOADER, "dl_config", lambda: None)
+    fake.system.config_data = EngineConfig(dl=None, cdm={})  # type: ignore[arg-type]
     assert sync.serve_params(show, config) == {
         "profile": "mine",
         "proxy": "http://every:3128",
@@ -9820,7 +8954,7 @@ def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, mon
     }
 
     # DownStream default --proxy + series --no-proxy (and inverse) never send both proxy and no_proxy
-    monkeypatch.setattr(sync.DOWNLOADER, "dl_config", lambda: {})
+    fake.system.config_data = EngineConfig(dl={}, cdm={})
     assert sync.serve_params(
         {"service": "MLT", "options": {"--no-proxy": True}},
         {"defaults": {"--proxy": "http://every:3128"}},
@@ -9848,210 +8982,51 @@ def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, mon
     )
 
     # Malformed YAML proxy URL is dropped instead of being forwarded to break lookups
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "dl_config",
-        lambda: {"profile": "yaml", "proxy": "http://[invalid"},
-    )
+    fake.system.config_data = EngineConfig(dl={"profile": "yaml", "proxy": "http://[invalid"}, cdm={})
     assert sync.serve_params({"service": "MLT"}, {}) == {"profile": "yaml"}
 
-    # HTTP 429 Retry-After from /api/config propagates instead of silently running without YAML defaults
-    rate_limited = sync.DownloaderError("busy")
-    rate_limited.retry_after = 30
-    monkeypatch.setattr(sync.DOWNLOADER, "dl_config", lambda: (_ for _ in ()).throw(rate_limited))
-    with pytest.raises(sync.DownloaderError) as exc_info:
+    # HTTP 429 Retry-After from config propagates instead of silently running without YAML defaults
+    fake.fail_next("system.config", EngineError(APIErrorCode.RATE_LIMITED, "busy", retry_after=30))
+    with pytest.raises(EngineError) as exc_info:
         sync.serve_params({"service": "MLT"}, {})
     assert exc_info.value.retry_after == 30
 
-    # A timeout confined to /api/config must not poison /api/services, 404 is cached briefly, and {} must not KeyError
-    backend = sync.Downloader(tmp_path)
-    backend.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://serve.test",
-            "downloader_api_key": "k" * 32,
-        }
-    )
-    calls = []
-
-    def fake_call_timeout(method, path, **kwargs):
-        calls.append(path)
-        if path == "/api/config":
-            err = sync.DownloaderError("Downloader is unreachable: config slow")
-            raise err
-        return {"services": [{"tag": "MLT", "options": []}]}
-
-    monkeypatch.setattr(backend, "call", fake_call_timeout)
-    assert sync.serve_params({"service": "MLT"}, {}, backend) == {}
-    assert any(u.endswith("/api/services") for u in calls)
-
-    backend.configure({})
-    not_found_calls = 0
-
-    def fake_404(method, path, **kwargs):
-        nonlocal not_found_calls
-        if path == "/api/config":
-            not_found_calls += 1
-            err = sync.DownloaderError("Downloader: HTTP 404: Not Found")
-            err.status = 404
-            raise err
-        return {"services": [{"tag": "MLT", "options": []}]}
-
-    monkeypatch.setattr(backend, "call", fake_404)
-    now = [100.0]
-    monkeypatch.setattr("downstream.web.backend.time.monotonic", lambda: now[0])
-    assert sync.serve_params({"service": "MLT"}, {}, backend) == {}
-    now[0] = 140.0
-    assert sync.serve_params({"service": "MLT"}, {}, backend) == {}
-    assert not_found_calls == 1
-    # Cached 404 did not refresh its timestamp at t=140, so it expires at t=161.
-    now[0] = 161.0
-    assert sync.serve_params({"service": "MLT"}, {}, backend) == {}
-    assert not_found_calls == 2
-
     # Intermediate layer toggling no-proxy or proxy does not permanently wipe inherited defaults when undone by series
+    fake.system.config_data = EngineConfig(dl={}, cdm={})
     cfg_restore_proxy = {
         "defaults": {"--proxy": "http://default-proxy:8080"},
         "service_defaults": {"MLT": {"options": {"--no-proxy": True}}},
     }
     show_restore_proxy = {"service": "MLT", "options": {"--no-proxy": False}}
-    assert sync.sign_in_params(show_restore_proxy, cfg_restore_proxy, backend) == {"proxy": "http://default-proxy:8080"}
+    assert sync.sign_in_params(show_restore_proxy, cfg_restore_proxy) == {"proxy": "http://default-proxy:8080"}
 
     cfg_restore_no_proxy = {
         "defaults": {"--no-proxy": True},
         "service_defaults": {"MLT": {"options": {"--proxy": "http://svc-proxy:8080"}}},
     }
     show_restore_no_proxy = {"service": "MLT", "options": {"--proxy": ""}}
-    assert sync.sign_in_params(show_restore_no_proxy, cfg_restore_no_proxy, backend) == {"no_proxy": True}
+    assert sync.sign_in_params(show_restore_no_proxy, cfg_restore_no_proxy) == {"no_proxy": True}
 
     # YAML global/service proxy precedence survives until DownStream overrides are applied, and truthy string flags convert
-    monkeypatch.setattr(
-        backend,
-        "dl_config",
-        lambda: {"proxy": "http://yaml-global:8080", "MLT": {"no_proxy": True}},
+    fake.system.config_data = EngineConfig(
+        dl={"proxy": "http://yaml-global:8080", "MLT": {"no_proxy": True}},
+        cdm={},
     )
-    assert sync.sign_in_params({"service": "MLT", "options": {"--no-proxy": False}}, {}, backend) == {
+    assert sync.sign_in_params({"service": "MLT", "options": {"--no-proxy": False}}, {}) == {
         "proxy": "http://yaml-global:8080"
     }
-    monkeypatch.setattr(
-        backend,
-        "dl_config",
-        lambda: {"no_proxy": True, "MLT": {"proxy": "http://yaml-svc:8080"}},
+    fake.system.config_data = EngineConfig(
+        dl={"no_proxy": True, "MLT": {"proxy": "http://yaml-svc:8080"}},
+        cdm={},
     )
-    assert sync.sign_in_params({"service": "MLT", "options": {"--proxy": ""}}, {}, backend) == {"no_proxy": True}
-    monkeypatch.setattr(backend, "dl_config", lambda: {})
+    assert sync.sign_in_params({"service": "MLT", "options": {"--proxy": ""}}, {}) == {"no_proxy": True}
+    fake.system.config_data = EngineConfig(dl={}, cdm={})
     assert sync.sign_in_params(
         {"service": "MLT", "options": {"--no-proxy": "yes"}},
         {"service_defaults": {"MLT": {"options": {"--proxy": "http://svc-proxy:8080"}}}},
-        backend,
     ) == {"no_proxy": True}
-
-    fresh_backend = sync.Downloader(tmp_path)
-    config_replies = iter([{}, {"config": {"dl": {"profile": "recovered"}}}])
-    monkeypatch.setattr(fresh_backend, "call", lambda method, path, **kw: next(config_replies))
-    # Malformed /api/config without a config dict falls back without poisoning the 10-minute cache
-    assert fresh_backend.dl_config() == {}
-    assert fresh_backend.dl_config() == {"profile": "recovered"}
-
-    # In-flight 404 on old server does not poison new server after configure() replaces _down
-    fresh_backend.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://old.test",
-            "downloader_api_key": "k" * 32,
-        }
-    )
-
-    def switch_and_404(method, path, **kw):
-        fresh_backend.configure(
-            {
-                "downloader_mode": "remote",
-                "downloader_url": "http://new.test",
-                "downloader_api_key": "k" * 32,
-            }
-        )
-        err = sync.DownloaderError("404")
-        err.status = 404
-        raise err
-
-    monkeypatch.setattr(fresh_backend, "call", switch_and_404)
-    with pytest.raises(sync.DownloaderError):
-        fresh_backend.cached_get("/api/config", cache_404=True)
-    assert fresh_backend._down == {}
-
-    # In-flight successful /api/config on old server does not overwrite new server's cache after configure()
-    fresh_backend.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://old.test",
-            "downloader_api_key": "k" * 32,
-        }
-    )
-
-    def switch_and_return_old(path, **kw):
-        fresh_backend.configure(
-            {
-                "downloader_mode": "remote",
-                "downloader_url": "http://new.test",
-                "downloader_api_key": "k" * 32,
-            }
-        )
-        fresh_backend._config = (100.0, {"dl": {"profile": "new-server"}})
-        return {"config": {"dl": {"profile": "old-server"}}}
-
-    monkeypatch.setattr(fresh_backend, "cached_get", switch_and_return_old)
-    assert fresh_backend.config() == {"dl": {"profile": "old-server"}}
-    assert fresh_backend._config[1] == {"dl": {"profile": "new-server"}}
-
-    # Even if configure() interleaves during time.monotonic() right before the cache write, the lock blocks stale writes
-    fresh_backend.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://old2.test",
-            "downloader_api_key": "k" * 32,
-        }
-    )
-    monkeypatch.setattr(
-        fresh_backend,
-        "cached_get",
-        lambda path, **kw: {"config": {"dl": {"profile": "old2"}}},
-    )
-    from downstream.web import backend as backend_mod
-
-    real_monotonic = backend_mod.time.monotonic
-    switched = [False]
-
-    def monotonic_interleaving():
-        if not switched[0]:
-            switched[0] = True
-            fresh_backend.configure(
-                {
-                    "downloader_mode": "remote",
-                    "downloader_url": "http://new2.test",
-                    "downloader_api_key": "k" * 32,
-                }
-            )
-            fresh_backend._config = (real_monotonic(), {"dl": {"profile": "new2"}})
-        return real_monotonic()
-
-    monkeypatch.setattr(backend_mod.time, "monotonic", monotonic_interleaving)
-    assert fresh_backend.config() == {"dl": {"profile": "old2"}}
-    assert fresh_backend._config[1] == {"dl": {"profile": "new2"}}
-    monkeypatch.setattr(backend_mod.time, "monotonic", real_monotonic)
-
-    # Non-dict dl section in /api/config falls back cleanly to DownStream options instead of crashing
-    fresh_backend.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://list.test",
-            "downloader_api_key": "k" * 32,
-        }
-    )
-    monkeypatch.setattr(fresh_backend, "cached_get", lambda path, **kw: {"config": {"dl": ["bad"]}})
-    assert fresh_backend.dl_config() == {}
-    assert sync.sign_in_params({"service": "MLT", "options": {"--profile": "own"}}, {}, fresh_backend) == {
-        "profile": "own"
-    }
+    fake.system.config_data = EngineConfig(dl=["bad"], cdm={})  # type: ignore[arg-type]
+    assert sync.sign_in_params({"service": "MLT", "options": {"--profile": "own"}}, {}) == {"profile": "own"}
 
 
 def test_a_retry_goes_before_the_episodes_still_to_come(tmp_path, monkeypatch):
@@ -10066,7 +9041,7 @@ def test_a_retry_goes_before_the_episodes_still_to_come(tmp_path, monkeypatch):
         started.append(sx)
         if sx == "S02E06":  # S02E05 failed: retried while S02E07 and S02E08 wait
             assert sync.add_to_job(run.card["batch"], episode(111, 2, 5), {"service": "RTLP"}, first=True)
-        raise sync.DownloaderError("no such title")
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(
@@ -10255,7 +9230,9 @@ def test_an_episode_serve_finds_no_title_for_is_not_out_yet(tmp_path, monkeypatc
     sync = load(tmp_path, monkeypatch)
 
     def refused(*_, **__):  # serve after 6.0.0, the episode not on the service yet
-        raise sync.DownloaderError("downloader serve: No titles found matching wanted criteria (ref 4d8140)")
+        raise EngineError(
+            APIErrorCode.NO_CONTENT, "downloader serve: No titles found matching wanted criteria (ref 4d8140)"
+        )
 
     monkeypatch.setattr(sync, "run_job", refused)
     assert sync.run_job_retrying({"service": "DSNP"}, sleep=lambda _: None) == []
@@ -10298,14 +9275,15 @@ def test_a_ladder_that_trusts_its_steps_tries_a_codec_the_listing_lacks(tmp_path
     ]
     config["series"][111]["ladder"] = "AV1"
     # the listing comes back in H.264 only (serve does not pass the codec on to the service)
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, json=None, **_: {
-            "episodes": [{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}]}]
-        },
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, **kw: TrackList(
+            raw={"episodes": [{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}]}]}
+        ),
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads = []
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
@@ -10415,6 +9393,7 @@ def test_a_release_burst_holds_a_series_whose_episode_order_changed(tmp_path, mo
     reached = []
     monkeypatch.setattr(sync, "season_page", lambda show, season: reached.append(season) or show)
     monkeypatch.setattr(sync, "notify_series", lambda *a, **k: True)
+    monkeypatch.setattr(sync, "run_job_retrying", lambda *a, **k: [])
     sync.run_episodes({"series": {7: show}}, {}, [ep], manual=True, replace=False, kind="burst")
     assert reached == [], "held, as the regular sync holds it"
     assert ("", 1) in sync.held_bursts, "noted, so the release watch does not start it again every 30 s"
@@ -10445,8 +9424,10 @@ def test_a_ladder_step_tried_unlisted_still_picks_the_ladders_languages(tmp_path
             }
         ]
     }
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda method, path, json=None, **_: listing)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("catalogue.list_tracks", lambda service, title_id, **kw: TrackList(raw=listing))
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads = []
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
@@ -10472,8 +9453,10 @@ def test_a_ladder_picks_a_language_every_part_of_the_episode_has(tmp_path, monke
         "audio": [{"language": l} for l in langs],
     }
     listing = {"episodes": [part("en", "fr"), part("en")]}
-    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda method, path, json=None, **_: listing)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("catalogue.list_tracks", lambda service, title_id, **kw: TrackList(raw=listing))
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads = []
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
@@ -10620,7 +9603,7 @@ def test_an_audio_merge_cut_short_is_never_offered_for_import(tmp_path, monkeypa
             "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL.AAC2.0.H.264",
         },
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(
         sync,
         "run_job_retrying",
@@ -10715,7 +9698,7 @@ def test_audio_in_a_video_container_left_by_a_stop_mid_merge_is_never_offered_fo
             "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL.AAC2.0.H.264",
         },
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(
         sync,
         "run_job_retrying",
@@ -10773,7 +9756,7 @@ def test_an_empty_episode_folder_does_not_turn_adding_the_audio_into_a_whole_dow
             "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL.AAC2.0.H.264",
         },
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     asked = []
 
     def download(payload, run=None):
@@ -10851,7 +9834,7 @@ def test_a_full_disk_in_the_quiet_hours_sends_the_message_and_the_job_goes_on(tm
             raise TypeError("unexpected")
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     config = sync.read_file()
     config["notifications"] = settings
     sync.sync(
@@ -10895,11 +9878,16 @@ def test_a_saved_file_that_cannot_be_read_is_never_written_over(tmp_path, monkey
         "sign-in": lambda: sync.start_authentication_setup("RTLP"),
     }[which]
     asked = []
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, **k: asked.append(method) or {"session_id": "session-one"},
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, **kw: (
+            asked.append("create")
+            or AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
     )
+    fake.on_call("auth.close_session", lambda session_id, **kw: asked.append("close") or {})
+    sync.set_engine(fake.sync())
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b'{"kept": "everything already there"}')
     broken = [True]
@@ -10920,9 +9908,9 @@ def test_a_saved_file_that_cannot_be_read_is_never_written_over(tmp_path, monkey
         assert sync.read_inbox()["items"] == []  # a read for the page stays as lenient as it was
     if which == "sign-in":
         assert asked == [
-            "POST",
-            "DELETE",
-        ]  # the session it could not keep is closed on Downloader, not left open
+            "create",
+            "close",
+        ]  # the session it could not keep is closed on Engine, not left open
     broken[0] = False
     path.unlink()
     write()
@@ -10937,11 +9925,11 @@ def test_a_sign_in_refused_on_the_fallback_service_is_retried_there_with_its_own
         fallback={"service": "MLT", "title": "https://mlt/show", "season_map": {1: 2}},
         fallback_profiles="alt",
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     monkeypatch.setattr(
         sync,
         "download_request",
-        lambda show, config, wanted, out, backend=None: {
+        lambda show, config, wanted, out, engine=None: {
             "service": show["service"],
             "title_id": show["title"],
             "wanted": [wanted],
@@ -10956,7 +9944,11 @@ def test_a_sign_in_refused_on_the_fallback_service_is_retried_there_with_its_own
         if payload["service"] == "RTLP":
             return  # not on its own service
         if profile in refused:
-            raise sync.DownloaderError("downloader serve: 401 Unauthorized: your session has expired")
+            raise EngineError(
+                APIErrorCode.AUTH_FAILED,
+                "downloader serve: 401 Unauthorized: your session has expired",
+                http_status=401,
+            )
         out = Path(payload["output_dir"])
         out.mkdir(parents=True, exist_ok=True)
         (out / "Show.S02E05.mkv").write_bytes(b"x")
@@ -11028,12 +10020,13 @@ def test_generate_dv_lets_hdr10_plus_alone_fill_a_hybrid_step(tmp_path, monkeypa
     config = sync.read_file()
     config["quality_ladders"] = [ladder]
     config["series"][111].update(ladder="Hybrid", options={"--generate-dv": True})
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "call",
-        lambda method, path, json=None, **_: {"episodes": [{"video": [hdr10p, sdr]}]},
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, **kw: TrackList(raw={"episodes": [{"video": [hdr10p, sdr]}]}),
     )
-    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, backend=None: "")
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
     downloads = []
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
@@ -11097,34 +10090,24 @@ def test_a_run_whose_end_could_not_be_written_is_no_longer_running(tmp_path, mon
 
 
 def test_saving_settings_never_leaves_the_servers_or_sonarrs_missing_meanwhile(tmp_path, monkeypatch):
-    # a download starting while Settings are saved finds its server and its Sonarr, not the main ones
+    # a download starting while Settings are saved finds its Sonarr, not the main one
     sync = load(tmp_path, monkeypatch)
     settings = {
         **sync.SETTINGS,
-        "backends": [
-            {"name": "vpn", "url": "http://vpn:8786"},
-            {"name": "nas", "url": "http://nas:8786"},
-        ],
         "sonarrs": [{"name": "4K", "url": "http://4k:8989"}],
     }
     sync.apply_settings(settings)
     seen = []
-    real = sync.Downloader
-    look = lambda: seen.append((sync.backend_named("vpn") is not sync.DOWNLOADER, "4K" in sync.SONARRS))
+    look = lambda: seen.append("4K" in sync.SONARRS)
 
-    def watched(data):  # each server rebuilt: what a download starting now finds
-        look()
-        return real(data)
-
-    class Watched(dict):  # the Sonarr rebuilt: the same
+    class Watched(dict):  # the Sonarr rebuilt: what a download starting now finds
         def get(self, key, default=None):
             look()
             return super().get(key, default)
 
-    monkeypatch.setattr(sync, "Downloader", watched)
     sync.apply_settings({**settings, "sonarrs": [Watched(settings["sonarrs"][0])]})
-    assert seen and all(s == (True, True) for s in seen)
-    assert sorted(sync.BACKENDS) == ["nas", "vpn"] and list(sync.SONARRS) == ["4K"]
+    assert seen and all(seen)
+    assert list(sync.SONARRS) == ["4K"]
 
 
 def test_two_downloads_muxing_at_once_each_measure_their_own_folder(tmp_path, monkeypatch):
@@ -11145,9 +10128,9 @@ def test_two_downloads_muxing_at_once_each_measure_their_own_folder(tmp_path, mo
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RMCP"}, "manual", "S02E05")
     mux = []
 
-    def download(payload):
+    def start_job(service, title_id, **kw):
         muxing("task_mine", 400)
-        return "job1"
+        return JobStarted(job_id="job1", status="queued", created_time="")
 
     states = iter(
         [
@@ -11156,13 +10139,15 @@ def test_two_downloads_muxing_at_once_each_measure_their_own_folder(tmp_path, mo
         ]
     )
 
-    def job(job_id):
+    def get_job(job_id, **kw):
         mux.append(run.card.get("mux"))
         return next(states)
 
-    monkeypatch.setattr(sync.DOWNLOADER, "download", download)
-    monkeypatch.setattr(sync.DOWNLOADER, "job", job)
-    sync.run_job({}, run, poll=0)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", start_job)
+    fake.on_call("jobs.get", get_job)
+    sync.set_engine(fake.sync())
+    sync.run_job({"service": "RMCP", "title_id": "t"}, run, poll=0)
     assert mux[-1] == {"done": 400, "total": 1000} and other not in sync.work_claimed
     run.finish("downloaded")
 
@@ -11175,20 +10160,22 @@ def test_stop_between_two_tries_or_before_a_later_episode_hands_nothing_more_to_
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RMCP"}, "manual", "S02E05", "J")
     handed = []
 
-    def download(payload):
-        handed.append(payload)
-        raise sync.DownloaderError("downloader serve: HTTP 502: bad gateway")
+    def start_job(service, title_id, *, options=None, **kw):
+        handed.append({"service": service, "title_id": title_id, **(options or {})})
+        raise EngineError(APIErrorCode.NETWORK_ERROR, "downloader serve: HTTP 502: bad gateway", retryable=True)
 
-    monkeypatch.setattr(sync.DOWNLOADER, "download", download)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", start_job)
+    sync.set_engine(fake.sync())
     stop = lambda seconds: sync.stop_waiting.add(run.id)  # pressed during the wait
     with pytest.raises(sync.JobFailed) as stopped:
-        sync.run_job_retrying({}, run, sleep=stop)
+        sync.run_job_retrying({"service": "RMCP", "title_id": "t"}, run, sleep=stop)
     assert stopped.value.status == "cancelled" and len(handed) == 1
     with sync.slots:
         sync.slot_jobs[""] = ["J"]  # the job holds its slot: the next episode never waits for one
     sync.stop_waiting.add(run.id)
     with pytest.raises(sync.JobFailed) as stopped:
-        sync.run_job({}, run)
+        sync.run_job({"service": "RMCP", "title_id": "t"}, run)
     assert stopped.value.status == "cancelled" and len(handed) == 1
     sync.stop_waiting.add(run.id)  # pressed once nothing was left to stop: gone with the run
     run.finish("downloaded")
@@ -11201,20 +10188,21 @@ def test_stop_pressed_as_the_download_was_handed_to_serve_cancels_it(tmp_path, m
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RMCP"}, "manual", "S02E05")
     cancelled = []
 
-    def download(payload):
+    def start_job(service, title_id, **kw):
         sync.stop_waiting.add(run.id)  # just after the last look
-        return "job1"
+        return JobStarted(job_id="job1", status="queued", created_time="")
 
-    monkeypatch.setattr(sync.DOWNLOADER, "download", download)
-    monkeypatch.setattr(sync.DOWNLOADER, "cancel", lambda job_id: cancelled.append(job_id))
-    polls = iter([{"status": "downloading"}] * 20 + [{"status": "completed", "output_files": []}])  # unstopped: it ends
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "job",
-        lambda job_id: {"status": "cancelled"} if cancelled else next(polls),
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", start_job)
+    fake.on_call(
+        "jobs.cancel",
+        lambda job_id, **kw: cancelled.append(job_id) or CancelOutcome(job_id=job_id, action="cancelled"),
     )
+    polls = iter([{"status": "downloading"}] * 20 + [{"status": "completed", "output_files": []}])  # unstopped: it ends
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "cancelled"} if cancelled else next(polls))
+    sync.set_engine(fake.sync())
     with pytest.raises(sync.JobFailed) as stopped:
-        sync.run_job({}, run, poll=0)
+        sync.run_job({"service": "RMCP", "title_id": "t"}, run, poll=0)
     assert stopped.value.status == "cancelled" and cancelled == ["job1"]
     run.finish("stopped")
 
@@ -11226,25 +10214,24 @@ def test_stop_pressed_as_the_download_was_handed_to_serve_asks_again_when_serve_
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RMCP"}, "manual", "S02E05")
     asked = []
 
-    def download(payload):
+    def start_job(service, title_id, **kw):
         sync.stop_waiting.add(run.id)
-        return "job1"
+        return JobStarted(job_id="job1", status="queued", created_time="")
 
-    def cancel(job_id):
+    def cancel_job(job_id, **kw):
         asked.append(job_id)
         if len(asked) == 1:
-            raise sync.DownloaderError("serve could not be reached")
+            raise EngineError(APIErrorCode.NETWORK_ERROR, "serve could not be reached")
+        return CancelOutcome(job_id=job_id, action="cancelled")
 
-    monkeypatch.setattr(sync.DOWNLOADER, "download", download)
-    monkeypatch.setattr(sync.DOWNLOADER, "cancel", cancel)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", start_job)
+    fake.on_call("jobs.cancel", cancel_job)
     polls = iter([{"status": "downloading"}] * 20 + [{"status": "completed", "output_files": []}])
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "job",
-        lambda job_id: {"status": "cancelled"} if len(asked) > 1 else next(polls),
-    )
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "cancelled"} if len(asked) > 1 else next(polls))
+    sync.set_engine(fake.sync())
     with pytest.raises(sync.JobFailed) as stopped:
-        sync.run_job({}, run, poll=0)
+        sync.run_job({"service": "RMCP", "title_id": "t"}, run, poll=0)
     assert stopped.value.status == "cancelled" and asked == ["job1", "job1"]
     run.finish("stopped")
 
@@ -11408,17 +10395,16 @@ def test_durable_pause_all_round_trip(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("status_code", "answer", "confirmed"),
+    ("outcome", "confirmed"),
     [
-        (202, {"job_id": "attempt-1"}, True),
-        (202, {}, False),
-        (400, {"error": "request refused"}, False),
-        (503, {"error": "serve unavailable"}, False),
+        (JobStarted(job_id="attempt-1", status="queued", created_time=""), True),
+        (JobStarted(job_id="", status="queued", created_time=""), False),
+        (EngineError(APIErrorCode.INVALID_INPUT, "request refused", http_status=400), False),
+        (EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "serve unavailable", http_status=503), False),
     ],
 )
-def test_download_wire_response_controls_attempt_persistence(tmp_path, monkeypatch, status_code, answer, confirmed):
+def test_download_wire_response_controls_attempt_persistence(tmp_path, monkeypatch, outcome, confirmed):
     from downstream.web import jobs
-    from downstream.web.backend import Downloader, _response_payload_error
 
     sync = load(tmp_path, monkeypatch)
     batch = "20261021-121217-33d6d0"
@@ -11426,31 +10412,30 @@ def test_download_wire_response_controls_attempt_persistence(tmp_path, monkeypat
     item = jobs.episode_item(None, ep["id"])
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
-    backend = Downloader(tmp_path)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
 
-    def fake_call(method, path, **kwargs):
-        if (method, path) == ("GET", "/api/services"):
-            return {}
-        if (method, path) == ("POST", "/api/download"):
-            if status_code >= 400:
-                raise _response_payload_error(status_code, json.dumps(answer), {})
-            return answer
-        if (method, path) == ("GET", "/api/download/jobs/attempt-1"):
-            child = store.get_job(batch).children[0]
-            assert child.attempt_job_id == "attempt-1"
-            assert child.state == "queued"
-            return {"status": "completed", "output_files": ["file.mkv"]}
-        raise AssertionError(f"Unexpected call: {method} {path}")
+    def start_job(service, title_id, **kw):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-    monkeypatch.setattr(backend, "call", fake_call)
+    def get_job(job_id, **kw):
+        assert job_id == "attempt-1"
+        child = store.get_job(batch).children[0]
+        assert child.attempt_job_id == "attempt-1"
+        assert child.state == "queued"
+        return {"status": "completed", "output_files": ["file.mkv"]}
+
+    fake.on_call("jobs.start", start_job)
+    fake.on_call("jobs.get", get_job)
     run = sync.EpisodeRun(ep, {"service": "RTLP"}, "manual", batch=batch)
     if confirmed:
-        assert sync.follow_job(backend, {"service": "RTLP"}, run, poll=0) == ["file.mkv"]
+        assert sync.follow_job(fake.sync(), {"service": "RTLP", "title_id": "t"}, run, poll=0) == ["file.mkv"]
         run.finish("downloaded")
         assert store.get_job(batch).state == "completed"
     else:
-        with pytest.raises(sync.DownloaderError) as refusal:
-            sync.follow_job(backend, {"service": "RTLP"}, run, poll=0)
+        with pytest.raises(EngineError) as refusal:
+            sync.follow_job(fake.sync(), {"service": "RTLP", "title_id": "t"}, run, poll=0)
         assert str(refusal.value).strip()
         assert store.get_job(batch).children[0].attempt_job_id is None
         run.finish("failed", str(refusal.value))
@@ -11539,28 +10524,24 @@ def test_worker_recovers_only_one_missing_serve_attempt(
         out.mkdir(exist_ok=True)
         (out / "file.mkv").touch()
 
-    class Serve:
-        name = ""
+    def start_job(service, title_id, *, options=None, **kw):
+        offered.append({"service": service, "title_id": title_id, **(options or {})})
+        if reject:
+            raise EngineError(APIErrorCode.NETWORK_ERROR, "502 Bad Gateway", http_status=502)
+        make_output()
+        return JobStarted(job_id="new-attempt", status="queued", created_time="")
 
-        def download(self, payload):
-            offered.append(payload)
-            if reject:
-                raise sync.DownloaderError("502 Bad Gateway")
-            make_output()
-            return "new-attempt"
-
-        def job(self, attempt_id):
-            if attempt_id == "old-attempt" and not existing:
-                error = sync.DownloaderError("Job not found")
-                error.status = 404
-                raise error
-            return {"status": "completed", "output_files": ["file.mkv"]}
+    def get_job(attempt_id, **kw):
+        if attempt_id == "old-attempt" and not existing:
+            raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", http_status=404)
+        return {"status": "completed", "output_files": ["file.mkv"]}
 
     if existing:
         make_output()
-    serve = Serve()
-    monkeypatch.setattr(sync, "backend_named", lambda _name: serve)
-    monkeypatch.setattr(sync, "backend_for", lambda *_args: serve)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", start_job)
+    fake.on_call("jobs.get", get_job)
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(
         sync,
         "download_request",
@@ -11617,7 +10598,6 @@ def test_review_retry_stopped_preserves_intentionally_cancelled_sibling(tmp_path
 
 
 def test_review_startup_classifies_authentication_and_pauses_siblings(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
@@ -11625,8 +10605,9 @@ def test_review_startup_classifies_authentication_and_pauses_siblings(tmp_path, 
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id="batch")
     store.start_child_attempt("batch", items[0].id, "attempt")
-    backend = SimpleNamespace(job=lambda attempt: {"status": "failed", "error_code": "AUTH_FAILED"})
-    monkeypatch.setattr(sync, "backend_named", lambda name: backend)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", lambda attempt, **kw: {"status": "failed", "error_code": "AUTH_FAILED"})
+    sync.set_engine(fake.sync())
     (job,) = store.reconcile_startup(lambda _job, child: sync.probe_attempt(child))
     assert job.children[0].failure == jobs.FailureClassification("shared", "provider_access")
     assert job.state == "paused"
@@ -11680,7 +10661,6 @@ def test_review_download_slot_observes_settings_on_wake(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("condition", ["unreachable", "auth_failed", "episode_busy", "lost_reply"])
 def test_review_worker_resolves_existing_work(tmp_path, monkeypatch, condition):
-    from types import SimpleNamespace
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
@@ -11699,22 +10679,24 @@ def test_review_worker_resolves_existing_work(tmp_path, monkeypatch, condition):
     offered = []
     pause_seen, lock_waiting = threading.Event(), threading.Event()
 
-    def submit(request):
-        offered.append(request)
+    def submit(service, title_id, *, options=None, **kw):
+        offered.append({"service": service, "title_id": title_id, **(options or {})})
         if condition == "lost_reply":
             raise KeyboardInterrupt
         out.mkdir(exist_ok=True)
         (out / "file.mkv").touch()
-        return "new-attempt"
+        return JobStarted(job_id="new-attempt", status="queued", created_time="")
 
-    def serve_job(attempt):
+    def serve_job(attempt, **kw):
         if condition == "unreachable" and not pause_seen.is_set():
-            raise sync.DownloaderError("unreachable")
+            raise EngineError(APIErrorCode.NETWORK_ERROR, "unreachable")
         return {"status": "completed", "output_files": ["file.mkv"]}
 
-    backend = SimpleNamespace(name="", job=serve_job, download=submit)
-    monkeypatch.setattr(sync, "backend_named", lambda _name: backend)
-    monkeypatch.setattr(sync, "backend_for", lambda *_args: backend)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", submit)
+    fake.on_call("jobs.get", serve_job)
+    sync_engine = fake.sync()
+    sync.set_engine(sync_engine)
     monkeypatch.setattr(sync, "download_request", lambda *a, **kw: payload)
     for operation in (
         "wrong_number",
@@ -11738,19 +10720,22 @@ def test_review_worker_resolves_existing_work(tmp_path, monkeypatch, condition):
     if condition == "lost_reply":
         run = sync.EpisodeRun(ep, {"service": "RTLP"}, "manual", batch=batch)
         with pytest.raises(KeyboardInterrupt):
-            sync.follow_job(backend, payload, run, poll=0)
+            sync.follow_job(sync_engine, payload, run, poll=0)
         out.mkdir(exist_ok=True)
         (out / "file.mkv").touch()
-        backend.jobs = lambda: [
-            {
-                "job_id": "old-attempt",
-                "created_time": datetime.now(timezone.utc).isoformat(),
-                "status": "completed",
-                "service": "RTLP",
-                "title_id": "show",
-            }
-        ]
-        backend.job = lambda attempt: {**serve_job(attempt), "parameters": payload}
+        fake.on_call(
+            "jobs.list",
+            lambda **kw: [
+                {
+                    "job_id": "old-attempt",
+                    "created_time": datetime.now(timezone.utc).isoformat(),
+                    "status": "completed",
+                    "service": "RTLP",
+                    "title_id": "show",
+                }
+            ],
+        )
+        fake.on_call("jobs.get", lambda attempt, **kw: {**serve_job(attempt), "parameters": payload})
 
     if condition in ("unreachable", "auth_failed"):
         store.start_child_attempt(batch, item.id, "old-attempt")
@@ -11830,7 +10815,6 @@ def test_review_pause_controls_preserve_legacy_migration(tmp_path, monkeypatch, 
 
 
 def test_review_recovery_adopts_a_unique_attempt_with_clock_skew(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
@@ -11856,11 +10840,10 @@ def test_review_recovery_adopts_a_unique_attempt_with_clock_skew(tmp_path, monke
             "created_time": (now - timedelta(seconds=1)).isoformat(),
         },
     ]
-    backend = SimpleNamespace(
-        jobs=lambda: attempts,
-        job=lambda _: {"status": "queued", "parameters": parameters},
-    )
-    monkeypatch.setattr(sync, "backend_named", lambda _: backend)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.list", lambda **kw: list(attempts))
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "queued", "parameters": parameters})
+    sync.set_engine(fake.sync())
     child = store.get_job(batch).children[0]
     (recovered,) = store.reconcile_startup(lambda _, entry: sync.probe_attempt(entry))
     (adopted,) = recovered.children
@@ -11894,7 +10877,6 @@ def test_review_retry_priority_after_resume_all(tmp_path, monkeypatch, ranked):
 
 
 def test_review_resumed_files_refused_keeps_trace_in_log(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
@@ -11904,11 +10886,9 @@ def test_review_resumed_files_refused_keeps_trace_in_log(tmp_path, monkeypatch):
     items = (jobs.episode_item(None, ep["id"]), jobs.episode_item(None, 206))
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
     child = store.start_child_attempt(batch, items[0].id, "attempt").children[0]
-    monkeypatch.setattr(
-        sync,
-        "backend_named",
-        lambda _: SimpleNamespace(job=lambda _: {"status": "downloading"}),
-    )
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "downloading"})
+    sync.set_engine(fake.sync())
     cause = "Download worker failed: 403 authentication required"
     trace = "Traceback sample\nhttps://user:fixture@provider.invalid/"
 
@@ -11928,7 +10908,6 @@ def test_review_resumed_files_refused_keeps_trace_in_log(tmp_path, monkeypatch):
 
 
 def test_review_recovered_files_refused_does_not_hold_siblings(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
@@ -11938,21 +10917,22 @@ def test_review_recovered_files_refused_does_not_hold_siblings(tmp_path, monkeyp
     items = (jobs.episode_item(None, ep["id"]), jobs.episode_item(None, 206))
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
     store.start_child_attempt(batch, items[0].id, "attempt")
-    backend = SimpleNamespace(
-        job=lambda _: {
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
             "status": "failed",
             "error_code": "AUTH_FAILED",
             "error_message": "Download worker failed: 403 authentication required",
-        }
+        },
     )
-    monkeypatch.setattr(sync, "backend_named", lambda _: backend)
+    sync.set_engine(fake.sync())
     (recovered,) = store.reconcile_startup(lambda _, child: sync.probe_attempt(child))
     assert recovered.children[0].failure == jobs.FailureClassification("child", "download")
     assert recovered.state == "waiting"
 
 
 def test_review_pending_submission_pause_releases_only_download_slot(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
@@ -11971,9 +10951,9 @@ def test_review_pending_submission_pause_releases_only_download_slot(tmp_path, m
     parked, reachable, second_slot = (threading.Event() for _ in range(3))
     followed = []
 
-    def attempts():
+    def attempts(**kw):
         if not reachable.is_set():
-            raise sync.DownloaderError("Serve unavailable")
+            raise EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "Serve unavailable")
         return [
             {
                 "job_id": "pending",
@@ -11983,15 +10963,16 @@ def test_review_pending_submission_pause_releases_only_download_slot(tmp_path, m
             }
         ]
 
-    backend = SimpleNamespace(
-        name="",
-        jobs=attempts,
-        job=lambda _: {
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.list", attempts)
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
             "status": "queued",
             "parameters": {"wanted": ["S02E05"], "output_dir": str(tmp_path)},
         },
     )
-    monkeypatch.setattr(sync, "backend_named", lambda _: backend)
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "run_job", lambda *a, job_id=None: followed.append(job_id))
     await_resume = sync.await_job_resume
 
@@ -12055,34 +11036,24 @@ def test_audio_add_persists_attempt_and_adopts_on_restart(tmp_path, monkeypatch)
 
     downloads, imports = [], []
 
-    class Serve:
-        name = ""
-        settings = {}
+    def make_engine(*, crashed_once: bool):
+        fake = FakeEngine(services=[], config=EngineConfig(dl={}, cdm={}))
 
-        def __init__(self, *, crashed_once: bool) -> None:
-            self.crashed_once = crashed_once
+        def start_job(service, title_id, *, options=None, **kw):
+            downloads.append({"service": service, "title_id": title_id, **(options or {})})
+            return JobStarted(job_id="audio-job-1", status="queued", created_time="")
 
-        def download(self, payload):
-            downloads.append(payload)
-            return "audio-job-1"
-
-        def job(self, job_id):
-            if not self.crashed_once:
+        def get_job(job_id, **kw):
+            if not crashed_once:
                 raise KeyboardInterrupt
             (out / "audio.mka").write_bytes(b"audio")
             return {"status": "completed", "output_files": [str(out / "audio.mka")]}
 
-        def services(self):
-            return []
+        fake.on_call("jobs.start", start_job)
+        fake.on_call("jobs.get", get_job)
+        return fake.sync()
 
-        def dl_config(self):
-            return {}
-
-        def jobs(self):
-            return []
-
-    monkeypatch.setattr(sync, "backend_named", lambda _name: Serve(crashed_once=False))
-    monkeypatch.setattr(sync, "backend_for", lambda *_args: Serve(crashed_once=False))
+    sync.set_engine(make_engine(crashed_once=False))
     monkeypatch.setattr(sync, "duration_of", lambda _path: 2400.0)
     monkeypatch.setattr(
         sync,
@@ -12130,8 +11101,7 @@ def test_audio_add_persists_attempt_and_adopts_on_restart(tmp_path, monkeypatch)
             "sceneName": "Show.S02E05.1080p.RTLP.WEB-DL",
         },
     )
-    monkeypatch.setattr(restarted, "backend_named", lambda _name: Serve(crashed_once=True))
-    monkeypatch.setattr(restarted, "backend_for", lambda *_args: Serve(crashed_once=True))
+    restarted.set_engine(make_engine(crashed_once=True))
     monkeypatch.setattr(restarted, "duration_of", lambda _path: 2400.0)
     monkeypatch.setattr(
         restarted,
@@ -12162,7 +11132,6 @@ def test_audio_add_persists_attempt_and_adopts_on_restart(tmp_path, monkeypatch)
 
 
 def test_audio_add_outcome_returns_handled_on_failure(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
@@ -12187,7 +11156,6 @@ def test_audio_add_outcome_returns_handled_on_failure(tmp_path, monkeypatch):
         jobs.NormalizedJobRequest(None, None, (item,), {"kind": "audio_add", "audio": "fr"}),
         job_id=batch,
     )
-    monkeypatch.setattr(sync, "backend_for", lambda *_args: SimpleNamespace(name=""))
     monkeypatch.setattr(
         sync,
         "download_request",
@@ -12279,21 +11247,22 @@ def test_remove_partial_merges_keeps_retained_audio_attempt_until_resume(tmp_pat
         },
     )
     downloads, imports = [], []
-    backend = type(
-        "Serve",
-        (),
-        {
-            "name": "",
-            "settings": {},
-            "download": lambda self, payload: downloads.append(payload) or "unexpected",
-            "job": lambda self, job_id: {
-                "status": "completed",
-                "output_files": [str(out / "audio.mka")],
-            },
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.start",
+        lambda service, title_id, *, options=None, **kw: (
+            downloads.append({"service": service, "title_id": title_id, **(options or {})})
+            or JobStarted(job_id="unexpected", status="queued", created_time="")
+        ),
+    )
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "output_files": [str(out / "audio.mka")],
         },
-    )()
-    monkeypatch.setattr(sync, "backend_named", lambda _name=None: backend)
-    monkeypatch.setattr(sync, "backend_for", lambda *_args: backend)
+    )
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "duration_of", lambda _path: 2400.0)
     monkeypatch.setattr(
         sync,
@@ -12361,21 +11330,22 @@ def test_audio_add_adopts_retained_attempt_when_source_differs_without_anyway(tm
     out.mkdir(parents=True)
     (out / "audio.mka").write_bytes(b"audio")
     downloads, imports = [], []
-    backend = type(
-        "Serve",
-        (),
-        {
-            "name": "",
-            "settings": {},
-            "download": lambda self, payload: downloads.append(payload) or "unexpected",
-            "job": lambda self, job_id: {
-                "status": "completed",
-                "output_files": [str(out / "audio.mka")],
-            },
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.start",
+        lambda service, title_id, *, options=None, **kw: (
+            downloads.append({"service": service, "title_id": title_id, **(options or {})})
+            or JobStarted(job_id="unexpected", status="queued", created_time="")
+        ),
+    )
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "output_files": [str(out / "audio.mka")],
         },
-    )()
-    monkeypatch.setattr(sync, "backend_named", lambda _name=None: backend)
-    monkeypatch.setattr(sync, "backend_for", lambda *_args: backend)
+    )
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "duration_of", lambda _path: 2400.0)
     monkeypatch.setattr(
         sync,
@@ -12500,45 +11470,33 @@ def test_adopted_attempt_missing_after_unconfirmed_pause_rebuilds_full_payload(t
     resumed = threading.Event()
     old_job_calls = 0
 
-    class Serve:
-        name = ""
-        settings = {}
+    fake = FakeEngine(services=[], config=EngineConfig(dl={}, cdm={}))
 
-        def services(self):
-            return []
+    def fail_cancel(_job_id, **kw):
+        raise EngineError(APIErrorCode.NETWORK_ERROR, "downloader serve is unreachable")
 
-        def dl_config(self):
-            return {}
+    def get_job(job_id, **kw):
+        nonlocal old_job_calls
+        if job_id == "job-lost":
+            old_job_calls += 1
+            if old_job_calls == 1:
+                return {"status": "downloading"}
+            if not resumed.is_set():
+                raise EngineError(APIErrorCode.NETWORK_ERROR, "downloader serve is unreachable")
+            raise EngineError(APIErrorCode.JOB_NOT_FOUND, "not found", http_status=404)
+        target = out / ("audio.mka" if kind == "audio_add" else "Show.S02E05.mkv")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"media")
+        return {"status": "completed", "output_files": [str(target)]}
 
-        def jobs(self):
-            return []
+    def start_job(service, title_id, *, options=None, **kw):
+        downloads.append({"service": service, "title_id": title_id, **(options or {})})
+        return JobStarted(job_id="job-resubmitted", status="queued", created_time="")
 
-        def cancel(self, _job_id):
-            raise sync.DownloaderError("downloader serve is unreachable")
-
-        def job(self, job_id):
-            nonlocal old_job_calls
-            if job_id == "job-lost":
-                old_job_calls += 1
-                if old_job_calls == 1:
-                    return {"status": "downloading"}
-                if not resumed.is_set():
-                    raise sync.DownloaderError("downloader serve is unreachable")
-                error = sync.DownloaderError("not found")
-                error.status = 404
-                raise error
-            target = out / ("audio.mka" if kind == "audio_add" else "Show.S02E05.mkv")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(b"media")
-            return {"status": "completed", "output_files": [str(target)]}
-
-        def download(self, payload):
-            downloads.append(payload)
-            return "job-resubmitted"
-
-    backend = Serve()
-    monkeypatch.setattr(sync, "backend_named", lambda _name=None: backend)
-    monkeypatch.setattr(sync, "backend_for", lambda *_args: backend)
+    fake.on_call("jobs.cancel", fail_cancel)
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.start", start_job)
+    sync.set_engine(fake.sync())
 
     store = sync.job_store()
     batch = f"20261021-121225-{kind}"
@@ -12589,20 +11547,19 @@ def test_adopted_attempt_missing_after_unconfirmed_pause_rebuilds_full_payload(t
 
 
 def test_audio_add_structural_fallback_abandons_retained_attempt(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
     ep = {**episode(111, 2, 5), "episodeFileId": 0}
     monkeypatch.setattr(sync, "chosen_episodes", lambda ids: [ep])
     cancelled = []
-    backend = SimpleNamespace(
-        name="",
-        settings={},
-        job=lambda job_id: {"status": "downloading"},
-        cancel=lambda job_id: cancelled.append(job_id),
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "downloading"})
+    fake.on_call(
+        "jobs.cancel",
+        lambda job_id, **kw: cancelled.append(job_id) or CancelOutcome(job_id=job_id, action="cancelled"),
     )
-    monkeypatch.setattr(sync, "backend_named", lambda _name=None: backend)
+    sync.set_engine(fake.sync())
     out = sync.episode_folder(ep)
     out.mkdir(parents=True, exist_ok=True)
     (out / sync.AUDIO_ADD).touch()
@@ -12655,21 +11612,23 @@ def test_direct_worker_and_restart(tmp_path, monkeypatch, selectors, failure, ex
     store = sync.job_store()
     added = store.admit(req)
     payloads = []
-    sync.DOWNLOADER.settings["downloader_downloads"] = "/mapped"
+    monkeypatch.setitem(sync.SETTINGS, "downloader_downloads", "/mapped")
     monkeypatch.setattr(sync, "no_cdm", lambda *args, **kwargs: "")
 
-    def submit(payload):
-        payloads.append(payload)
-        return f"attempt-{len(payloads)}"
+    def submit(service, title_id, *, options=None, **kw):
+        payloads.append({"service": service, "title_id": title_id, **(options or {})})
+        return JobStarted(job_id=f"attempt-{len(payloads)}", status="queued", created_time="")
 
-    def observe(identifier):
+    def observe(identifier, **kw):
         if identifier == "attempt-1" and failure:
             return {"status": "failed", "error_message": failure}
         (out / (identifier + ".mkv")).write_bytes(b"video")
         return {"status": "completed", "output_files": [identifier + ".mkv"]}
 
-    monkeypatch.setattr(sync.DOWNLOADER, "download", submit)
-    monkeypatch.setattr(sync.DOWNLOADER, "job", observe)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", submit)
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
     for name in (
         "sonarr_get",
         "finalize",
@@ -12726,10 +11685,10 @@ def test_direct_recovery_excludes_sibling_history_run_cards_and_other_selectors(
     (sync.RUNS_DIR / "earlier.json").write_text(json.dumps({"job_id": "other"}))
     submission = jobs.Submission("", "RTLP", "movie", "/out", (), now)
     ids = ["old", "other", "episode", "mine"]
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "jobs",
-        lambda: [
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.list",
+        lambda **kw: [
             {
                 "service": "RTLP",
                 "title_id": "movie",
@@ -12739,10 +11698,9 @@ def test_direct_recovery_excludes_sibling_history_run_cards_and_other_selectors(
             for identifier in ids
         ],
     )
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "job",
-        lambda i: {
+    fake.on_call(
+        "jobs.get",
+        lambda i, **kw: {
             "status": "completed",
             "parameters": {
                 "wanted": ["S1E1"] if i == "episode" else [],
@@ -12750,6 +11708,7 @@ def test_direct_recovery_excludes_sibling_history_run_cards_and_other_selectors(
             },
         },
     )
+    sync.set_engine(fake.sync())
     assert sync.recover_submission(submission) == jobs.AttemptObservation("completed", attempt_id="mine")
     ids.remove("mine")
     assert sync.recover_submission(submission).status == "missing"
@@ -12777,7 +11736,9 @@ def test_direct_runtime_shared_gate(tmp_path, monkeypatch, stage):
         "no_cdm",
         lambda *a, **kw: "Missing device" if stage == "cdm_route" else "",
     )
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda *_: pytest.fail("Shared gate allowed submit"))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: pytest.fail("Shared gate allowed submit"))
+    sync.set_engine(fake.sync())
     thread = sync.start_direct_worker(batch)
     assert thread is not None
     thread.join(3)
@@ -12807,10 +11768,18 @@ def test_direct_submit_rechecks_output_after_waiting_for_slot(tmp_path, monkeypa
     def swap_then_submit(payload, run):
         out.rmdir()
         out.symlink_to(tmp_path.parent)
-        return [sync.submit_job(sync.DOWNLOADER, payload, run)]
+        return [sync.submit_job(sync.ENGINE, payload, run)]
 
     calls = []
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: calls.append(payload) or "attempt")
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.start",
+        lambda service, title_id, *, options=None, **kw: (
+            calls.append({"service": service, "title_id": title_id, **(options or {})})
+            or JobStarted(job_id="attempt", status="queued", created_time="")
+        ),
+    )
+    sync.set_engine(fake.sync())
     monkeypatch.setattr(sync, "run_job_retrying", swap_then_submit)
     job = store.get_job(batch)
     sync.run_direct_child(job, job.children[0])
@@ -12846,10 +11815,10 @@ def test_recover_current_submission_after_retry(tmp_path, monkeypatch, direct):
     }
     card.update({"childId": child.id} if direct else {"instance": "Other", "episodeId": 15})
     (sync.RUNS_DIR / "card.json").write_text(json.dumps(card))
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "jobs",
-        lambda: [
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.list",
+        lambda **kw: [
             {
                 "service": "RTLP",
                 "title_id": "movie",
@@ -12859,11 +11828,11 @@ def test_recover_current_submission_after_retry(tmp_path, monkeypatch, direct):
             for identifier in ("old", "previous-card", "mine")
         ],
     )
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "job",
-        lambda _: {"status": "queued", "parameters": {"output_dir": "/out"}},
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {"status": "queued", "parameters": {"output_dir": "/out"}},
     )
+    sync.set_engine(fake.sync())
     assert sync.recover_submission(submission, child) == jobs.AttemptObservation("queued", attempt_id="mine")
 
 
@@ -12905,9 +11874,16 @@ def test_direct_output_attribution(tmp_path, monkeypatch, scenario):
         store.start_child_attempt(batch, "film", "attempt")
     monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
     submitted = []
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda p: submitted.append(p) or "attempt")
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.start",
+        lambda service, title_id, *, options=None, **kw: (
+            submitted.append({"service": service, "title_id": title_id, **(options or {})})
+            or JobStarted(job_id="attempt", status="queued", created_time="")
+        ),
+    )
 
-    def observe(_):
+    def observe(_, **kw):
         if scenario in ("shared", "not-listed", "unreported", "reported", "subs-only"):
             output_file.touch()
         if scenario == "not-listed":
@@ -12923,7 +11899,8 @@ def test_direct_output_attribution(tmp_path, monkeypatch, scenario):
         )
         return {"status": "completed", "output_files": reported}
 
-    monkeypatch.setattr(sync.DOWNLOADER, "job", observe)
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
     job = store.get_job(batch)
     sync.run_direct_child(job, job.children[0])
     assert store.get_job(batch).state == (
@@ -12948,10 +11925,10 @@ def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
     (sync.RUNS_DIR / "bad-shape.json").write_text(
         json.dumps({"episodeId": -5, "batch": "b", "unconfirmed_job": {"job_id": "taken"}})
     )
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "jobs",
-        lambda: [
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.list",
+        lambda **kw: [
             {
                 "service": "RTLP",
                 "title_id": "movie",
@@ -12961,14 +11938,14 @@ def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
             for identifier in ("taken", "live-1")
         ],
     )
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "job",
-        lambda _: {
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
             "status": "downloading",
             "parameters": {"output_dir": "/out", "wanted": ["S01E01"]},
         },
     )
+    sync.set_engine(fake.sync())
     assert sync.recover_submission(submission, child) == jobs.AttemptObservation("downloading", attempt_id="live-1")
 
 
@@ -12990,10 +11967,10 @@ def test_recover_submission_returns_unreachable_for_ambiguous_sibling(tmp_path, 
     shared_submission = jobs.Submission("", "RTLP", "show", "/out", ("S01E01",), now)
     store.set_child_submission(batch, "a", shared_submission)
     job = store.set_child_submission(batch, "b", shared_submission)
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "jobs",
-        lambda: [
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.list",
+        lambda **kw: [
             {
                 "service": "RTLP",
                 "title_id": "show",
@@ -13002,14 +11979,14 @@ def test_recover_submission_returns_unreachable_for_ambiguous_sibling(tmp_path, 
             }
         ],
     )
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "job",
-        lambda _: {
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
             "status": "downloading",
             "parameters": {"output_dir": "/out", "wanted": ["S01E01"]},
         },
     )
+    sync.set_engine(fake.sync())
     assert sync.recover_submission(shared_submission, job.children[0]) == jobs.AttemptObservation("unreachable")
 
 
@@ -13032,11 +12009,13 @@ def test_direct_retained_attempt_polls_before_output_path_check(tmp_path, monkey
     out.symlink_to(outside)
     polled = []
 
-    def observe(identifier):
+    def observe(identifier, **kw):
         polled.append(identifier)
         return {"status": "failed", "error_message": "manifest error"}
 
-    monkeypatch.setattr(sync.DOWNLOADER, "job", observe)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
     job = store.get_job(batch)
     sync.run_direct_child(job, job.children[0])
     assert polled == ["retained-1"]
@@ -13058,13 +12037,15 @@ def test_direct_remote_skips_local_cdm_check(tmp_path, monkeypatch):
     store = sync.job_store()
     batch = store.admit(req.to_normalized_request(tmp_path)).job_id
     monkeypatch.setattr(sync, "no_cdm", lambda *args, **kwargs: "Missing local CDM")
-    monkeypatch.setattr(sync.DOWNLOADER, "download", lambda payload: "remote-1")
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="remote-1", status="queued", created_time=""))
 
-    def observe(_):
+    def observe(_, **kw):
         (out / "film.mkv").touch()
         return {"status": "completed", "output_files": ["film.mkv"]}
 
-    monkeypatch.setattr(sync.DOWNLOADER, "job", observe)
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
     job = store.get_job(batch)
     sync.run_direct_child(job, job.children[0])
     assert store.get_job(batch).state == "completed"
@@ -13144,17 +12125,16 @@ def test_direct_remaining_child_waits_for_slot(tmp_path, monkeypatch, restart):
     monkeypatch.setattr(sync.EpisodeRun, "say", say)
     monkeypatch.setitem(sync.SETTINGS, "downloads_at_once", 1)
     monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "download",
-        lambda payload: submitted.append(payload["wanted"]) or "second",
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.start",
+        lambda service, title_id, *, options=None, **kw: (
+            submitted.append((options or {})["wanted"]) or JobStarted(job_id="second", status="queued", created_time="")
+        ),
     )
     (tmp_path / "episode.mkv").touch()
-    monkeypatch.setattr(
-        sync.DOWNLOADER,
-        "job",
-        lambda _: {"status": "completed", "output_files": ["episode.mkv"]},
-    )
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "completed", "output_files": ["episode.mkv"]})
+    sync.set_engine(fake.sync())
     with sync.download_slot(""):
         if restart:
             assert web.resume_queue() == 1
@@ -13349,16 +12329,13 @@ def test_why_a_job_paused_itself_is_served_after_a_restart(tmp_path, monkeypatch
 
 
 def test_why_a_job_paused_itself_is_served_when_its_resumed_attempt_failed_on_the_proxy(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import web
 
     sync = load(tmp_path, monkeypatch)
     store, _ = job_of_three(sync)
-    monkeypatch.setattr(
-        sync,
-        "backend_named",
-        lambda _: SimpleNamespace(job=lambda _: {"status": "failed", "error_message": "proxy check failed"}),
-    )
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "failed", "error_message": "proxy check failed"})
+    sync.set_engine(fake.sync())
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB)
     assert sync.resume_durable_attempt(run, PAUSED_JOB, store.get_job(PAUSED_JOB).children[0], "") == "finished"
     assert queued(web)["paused"] is True
@@ -13367,16 +12344,13 @@ def test_why_a_job_paused_itself_is_served_when_its_resumed_attempt_failed_on_th
 
 
 def test_why_a_job_paused_itself_is_served_when_its_unconfirmed_attempt_failed_on_the_proxy(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from downstream.web import web
 
     sync = load(tmp_path, monkeypatch)
     job_of_three(sync)
-    monkeypatch.setattr(
-        sync,
-        "backend_named",
-        lambda _: SimpleNamespace(job=lambda _: {"status": "failed", "error_message": "proxy check failed"}),
-    )
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", lambda job_id, **kw: {"status": "failed", "error_message": "proxy check failed"})
+    sync.set_engine(fake.sync())
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual", batch=PAUSED_JOB)
     run.card["unconfirmed_job"] = {"backend": "", "job_id": "attempt-1"}
     ended = []

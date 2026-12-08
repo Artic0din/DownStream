@@ -189,13 +189,30 @@ def test_no_devices_and_a_refused_file(downstream, tmp_path, screen: Page):
 
 
 def test_the_devices_cannot_be_read(downstream, tmp_path, screen: Page):
+    from pathlib import Path
+    from downstream.downloader.core.engine import EnginePaths
+
     page = screen
+
+    def hide_config(s):
+        s.web.sonarr_sync.SETTINGS.update(downloader_config_dir="")
+        p = s.downloader.engine._system._paths
+        s.downloader.engine._system._paths = EnginePaths(
+            config=Path(""),
+            cookies=p.cookies,
+            cache=p.cache,
+            wvds=p.wvds,
+            prds=p.prds,
+            downloads=p.downloads,
+            temp=p.temp,
+        )
+
     server = visit(
         downstream,
         tmp_path,
         page,
         devices=False,
-        before=lambda s: s.web.sonarr_sync.SETTINGS.update(downloader_config_dir=""),
+        before=hide_config,
     )
     said = page.request.get(f"{server.url}/api/cdm").json()["error"]
     expect(page.get_by_role("heading", name="Can’t Read the Devices")).to_be_visible()

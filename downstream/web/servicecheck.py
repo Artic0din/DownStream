@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.web import sync
 from downstream.web.files import no_credentials, read_json, write_atomic
 
@@ -33,7 +34,13 @@ class BadReply(Exception):
 
 def failure(error: Exception) -> dict:
     """A failed stage as it is kept and shown: a code and a short summary, without credentials or a URL's query."""
-    code = getattr(error, "error_code", "") or (f"HTTP_{error.status}" if getattr(error, "status", 0) else "ERROR")
+    if isinstance(error, EngineError):
+        code = error.code.value
+    else:
+        raw_code = getattr(error, "error_code", "")
+        code = str(raw_code.value if hasattr(raw_code, "value") else raw_code) or (
+            f"HTTP_{error.status}" if getattr(error, "status", 0) else "ERROR"
+        )
     return {"ok": False, "code": code, "message": no_credentials(error)[:200]}
 
 
@@ -62,48 +69,28 @@ def attempt(work):
     return box["value"], None
 
 
-class Bounded:
-    """A backend whose calls end within STAGE_TIMEOUT, whoever makes them (list_tracks makes its own)."""
-
-    def __init__(self, backend):
-        self.backend = backend
-
-    def call(self, method: str, path: str, **kwargs):
-        return self.backend.call(method, path, timeout=(5, min(60, STAGE_TIMEOUT)), **kwargs)
-
-    def __getattr__(self, name: str):
-        return getattr(self.backend, name)
-
-
 def dicts(value, what: str) -> list[dict]:
     if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
         raise BadReply(f"Unexpected {what} in the reply")
     return value
 
 
-def listed(reply, key: str, what: str) -> list[dict]:
-    if not isinstance(reply, dict):
-        raise BadReply(f"Unexpected {what} in the reply")
-    return dicts([] if reply.get(key) is None else reply[key], what)  # none listed is an empty list, not false or 0
-
-
-def has_search(backend, tag: str) -> bool:
-    """False only when the serve says the service has none: one that does not say (an older serve, or one that
-    cannot be asked) is searched, and answers for itself."""
+def has_search(engine: SyncEngine, tag: str) -> bool:
+    """False only when the Engine says the Service has none."""
     told, _ = attempt(
         lambda: next(
-            (s.get("has_search") for s in backend.services() if s.get("tag") == tag),
+            (s.get("has_search") for s in engine.catalogue.list_services().services if s.get("tag") == tag),
             None,
         )
     )
     return told is not False
 
 
-def check_series(backend, tag: str, control: dict, config: dict, query: str | None, search: bool) -> dict:
-    """The stages of one series on its service: the search only when asked, then the listing and the tracks."""
+def check_series(engine: SyncEngine, tag: str, control: dict, config: dict, query: str | None, search: bool) -> dict:
+    """The stages of one series on its Service: the search only when asked, then the listing and the tracks."""
     # never a relay: a relayed listing can open a session, and a pairing prompt, on the other server
     params, error = attempt(
-        lambda: {k: v for k, v in sync.serve_params(control, config, backend).items() if k not in ("remote", "server")}
+        lambda: {k: v for k, v in sync.serve_params(control, config, engine).items() if k not in ("remote", "server")}
     )
     if error:
         return {stage: error for stage in STAGES if search or stage != "search"}
@@ -111,15 +98,7 @@ def check_series(backend, tag: str, control: dict, config: dict, query: str | No
     if search:
 
         def look() -> dict:
-            results = listed(
-                backend.call(
-                    "POST",
-                    "/api/search",
-                    json={**params, "service": tag, "query": query},
-                ),
-                "results",
-                "search results",
-            )
+            results = dicts(engine.catalogue.search(tag, query, options=params).results, "search results")
             found = any(
                 str(r.get("url") or r.get("id")) == control["title"]
                 or sync.title_key(r.get("title")) == sync.title_key(query)
@@ -127,7 +106,7 @@ def check_series(backend, tag: str, control: dict, config: dict, query: str | No
             )
             return {"ok": True, "count": len(results), "found": found}
 
-        if not has_search(backend, tag):
+        if not has_search(engine, tag):
             stages["search"] = {
                 "ok": None,
                 "code": "UNSUPPORTED",
@@ -144,15 +123,7 @@ def check_series(backend, tag: str, control: dict, config: dict, query: str | No
             }
 
     def titles_of() -> list[dict]:
-        return listed(
-            backend.call(
-                "POST",
-                "/api/list-titles",
-                json={**params, "service": tag, "title_id": control["title"]},
-            ),
-            "titles",
-            "titles",
-        )
+        return dicts(engine.catalogue.list_titles(tag, control["title"], options=params).titles, "titles")
 
     titles, error = attempt(titles_of)
     if not error and not titles:
@@ -180,7 +151,7 @@ def check_series(backend, tag: str, control: dict, config: dict, query: str | No
                     "title_id": control["title"],
                     "wanted": [code],
                 },
-                backend=backend,
+                engine=engine,
             ),
             "tracks",
         )
@@ -213,7 +184,7 @@ def check_series(backend, tag: str, control: dict, config: dict, query: str | No
 
 def check_service(
     tag: str,
-    serve,
+    engine: SyncEngine,
     picks: list[tuple[int, dict]],
     ring: list[int],
     config: dict,
@@ -222,11 +193,11 @@ def check_service(
     """A service's result from its picked series: the first whose listing and tracks pass stands for it; a sign-in
     failure ends the tries (it is the session, not the title) and its stages stand; else the first series' stages
     stand. A failure says which series tomorrow's probe is: the next in config order, the same after a sign-in failure."""
-    backend, on = Bounded(serve), backend_name(serve)
+    bounded = engine.with_timeout(min(60, STAGE_TIMEOUT))
     first = None
     for tried, (tvdb, control) in enumerate(picks, 1):
         stages = check_series(
-            backend,
+            bounded,
             tag,
             control,
             config,
@@ -236,22 +207,17 @@ def check_service(
         first = first or (tvdb, stages)
         stands = {**first[1], **{stage: stages[stage] for stage in ("list", "tracks")}}
         if stages["list"]["ok"] and stages["tracks"]["ok"]:
-            return result_of(now, tvdb, tried, stands, backend=on)
+            return result_of(now, tvdb, tried, stands, backend="")
         if any(stage.get("code") in SIGNED_OUT for stage in stages.values()):
-            return result_of(now, tvdb, tried, stands, probe=tvdb, backend=on)
+            return result_of(now, tvdb, tried, stands, probe=tvdb, backend="")
     return result_of(
         now,
         first[0],
         tried,
         first[1],
         probe=ring[(ring.index(tvdb) + 1) % len(ring)],
-        backend=on,
+        backend="",
     )
-
-
-def backend_name(serve) -> str:
-    """Which downloader serve ("" the main one): a result is its backend's, on the page and as a failure kept."""
-    return next((name for name, other in sync.BACKENDS.items() if other is serve), "")
 
 
 def result_of(
@@ -409,11 +375,10 @@ def run_check(now: datetime | None = None, reserved: bool = False) -> dict | Non
         before = read_results().get("services") or {}
         results = {}
         for tag, (picks, ring, why) in picked_controls(config, before).items():
-            on = (before.get(tag) or {}).get("backend") or ""  # the last known, should asking which serve fail
             try:
-                serve = sync.backend_for(tag, config)
-                on = backend_name(serve)
-                results[tag] = check_service(tag, serve, picks, ring, config, now) if picks else skipped(now, why, on)
+                results[tag] = (
+                    check_service(tag, sync.ENGINE, picks, ring, config, now) if picks else skipped(now, why, "")
+                )
             except Exception as e:  # one service's unexpected failure must not stop the others or the save
                 # a service with no series to try stays skipped: nothing of it ran, so nothing of it failed
                 results[tag] = (
@@ -422,10 +387,10 @@ def run_check(now: datetime | None = None, reserved: bool = False) -> dict | Non
                         picks[0][0],
                         0,
                         dict.fromkeys(STAGES, failure(e)),
-                        backend=on,
+                        backend="",
                     )
                     if picks
-                    else skipped(now, why, on)
+                    else skipped(now, why, "")
                 )
             results[tag] = settled(before.get(tag) or {}, results[tag])
         done = {"last_run": now.isoformat(), "services": results}

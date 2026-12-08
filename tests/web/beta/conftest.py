@@ -18,7 +18,6 @@ from playwright.sync_api import Page, expect
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 import beta_harness as harness
-import downstream.web.backend as web_backend
 import downstream.web.sync as web_sync
 import downstream.web.web as web_mod
 
@@ -137,11 +136,11 @@ def downstream(tmp_path, monkeypatch, request):
         tmdb = harness.FakeTMDB()
         sonarr, downloader = (
             harness.FakeSonarr(tmp_path / "downloads", tmdb),
-            harness.FakeDownloader(),
+            harness.FakeDownloader(tmp_path),
         )
         monkeypatch.setattr(requests.Session, "request", sonarr.request)
-        monkeypatch.setattr(web_backend.Downloader, "call", downloader.call)
         importlib.reload(web_sync)
+        web_sync.set_engine(downloader.engine)
         web = importlib.reload(web_mod)
         for folder in ("downloads", "cookies", "downloader/WVDs", "downloader/PRDs"):
             (tmp_path / folder).mkdir(parents=True, exist_ok=True)

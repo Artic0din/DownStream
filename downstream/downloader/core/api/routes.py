@@ -4,15 +4,17 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from downstream.downloader.core.engine import Engine
 
 import click
 from aiohttp import web
 from aiohttp.http import SERVER_SOFTWARE
 from aiohttp_swagger3 import SwaggerDocs, SwaggerInfo, SwaggerUiSettings
 
-from downstream.downloader.core import __code_hash__, __version__
-from downstream.downloader.core import services as services_module
+from downstream.downloader.core import __version__
 from downstream.downloader.core.api.cdm_devices import list_cdm_devices, reprovision_cdm_device, test_cdm_device
 from downstream.downloader.core.api.download_manager import shutdown_download_manager
 from downstream.downloader.core.api.errors import (
@@ -28,10 +30,6 @@ from downstream.downloader.core.api.handlers import (
     DASHBOARD_PREFIX,
     JOB_EVENTS_ROUTE,
     RelayStop,
-    cancel_download_job_handler,
-    clear_cache_handler,
-    clear_finished_download_jobs_handler,
-    clear_temp_handler,
     close_remote_pool,
     dashboard_cdm_logs_handler,
     dashboard_drain_start_handler,
@@ -40,43 +38,21 @@ from downstream.downloader.core.api.handlers import (
     dashboard_health_handler,
     dashboard_jobs_handler,
     dashboard_keys_handler,
-    dashboard_logs_handler,
     dashboard_services_handler,
     dashboard_session_logs_handler,
-    dashboard_sessions_handler,
-    dashboard_status_handler,
     delete_history_handler,
-    download_handler,
     download_history_handler,
     download_job_events_handler,
-    download_job_input_handler,
     end_remote_pool,
-    env_check_handler,
-    get_download_job_handler,
-    list_download_jobs_handler,
-    list_titles_handler,
-    list_tracks_handler,
     prioritize_download_job_handler,
-    profiles_handler,
-    refresh_services_handler,
-    remote_login_input_handler,
-    remote_logins_handler,
-    remote_services_info,
     request_policy,
     require_admin,
     retry_download_job_handler,
-    search_handler,
-    server_account_regions,
-    server_config_handler,
     session_bad_key_handler,
     session_channel_handler,
-    session_create_handler,
-    session_delete_handler,
     session_info_handler,
     session_keys_handler,
     session_license_handler,
-    session_prompt_get_handler,
-    session_prompt_post_handler,
     session_release_handler,
     session_samples_handler,
     session_segment_filter_handler,
@@ -89,8 +65,10 @@ from downstream.downloader.core.api.handlers import (
     tunnel_check_handler,
     tunnel_handler,
 )
+from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.api.session_channel import close_channels
+from downstream.downloader.core.api.session_store import refuse_while_draining
 from downstream.downloader.core.drm import cbcs
 from downstream.downloader.core.remote_protocol import (
     BAD_KEY_ROUTE,
@@ -116,7 +94,6 @@ from downstream.downloader.core.tunnel import CHECK_ROUTE as TUNNEL_CHECK_ROUTE
 from downstream.downloader.core.tunnel import ROUTE as TUNNEL_ROUTE
 from downstream.downloader.core.tunnel import close_tunnels
 from downstream.downloader.core.update_checker import UpdateChecker
-from downstream.downloader.core.utils.redact import redact_path
 from downstream.downloader.core.wire import enum_name
 
 
@@ -235,8 +212,6 @@ def heartbeat(handler: Handler) -> Handler:
 
     @functools.wraps(handler)
     async def wrapper(request: web.Request) -> web.StreamResponse:
-        if getattr(request, "_is_internal", False):
-            return await guarded(request)
         task = asyncio.ensure_future(guarded(request))
         done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_INTERVAL)
         if done:
@@ -283,6 +258,20 @@ async def latest_release() -> str | None:
     return latest
 
 
+def _request_engine(request: web.Request) -> "Engine":
+    """Resolve the Engine attached to *request.app*, creating one backed by app['relay_stop'] if needed."""
+    from downstream.downloader.core.engine import EmbeddedEngine, get_default_engine
+
+    engine = request.app.get("engine")
+    if engine is not None:
+        return engine
+    if "relay_stop" in request.app:
+        engine = EmbeddedEngine(relay_stop=request.app["relay_stop"])
+        request.app["engine"] = engine
+        return engine
+    return get_default_engine()
+
+
 @api_handler
 async def health(request: web.Request) -> web.Response:
     """
@@ -323,28 +312,8 @@ async def health(request: web.Request) -> web.Response:
                       type: string
                       nullable: true
     """
-    try:
-        latest_version = await latest_release()
-        update_info = {
-            "update_available": latest_version is not None,
-            "current_version": __version__,
-            "latest_version": latest_version,
-        }
-    except Exception as e:
-        log.warning(f"Failed to check for updates: {e}")
-        update_info = {"update_available": None, "current_version": __version__, "latest_version": None}
-
-    from downstream.downloader.core.api.session_store import get_session_store
-
-    return web.json_response(
-        {
-            "status": "ok",
-            "version": __version__,
-            "code_hash": __code_hash__ or None,
-            "draining": get_session_store().draining,
-            "update_check": update_info,
-        }
-    )
+    info = await _request_engine(request).system.health(policy=request_policy(request))
+    return web.json_response(info.to_dict())
 
 
 SERVICE_DEFAULTS: dict[str, Any] = {
@@ -586,38 +555,11 @@ async def services(request: web.Request) -> web.Response:
                   type: object
                   description: Only present when you use the --debug-api flag
     """
-    try:
-        service_tags = Services.get_tags()
-        policy = request_policy(request)
-        allowed = policy.services
-        if allowed is not None:
-            service_tags = [t for t in service_tags if t in allowed]
-        if remote := request.query.get("remote"):
-            remote_info = await asyncio.to_thread(remote_services_info, remote, allowed)
-            return web.json_response({"services": remote_info, "load_errors": []})
-        services_info = []
-        catalogue = await asyncio.to_thread(service_catalogue, service_tags)
-
-        for tag in service_tags:
-            service_data: dict[str, Any] = {**catalogue[tag]}
-            if tag in services_module.PENDING:
-                service_data["pending_update"] = True
-            if policy.allows("server_accounts", tag) and (server_accounts := server_account_regions(tag)) is not None:
-                service_data["server_accounts"] = server_accounts
-
-            services_info.append(service_data)
-
-        # an import error names services outside the caller's allowlist
-        load_errors = (
-            [redact_path(re.sub(r" \([^()]*\)$", "", err)) for err in services_module.LOAD_ERRORS]
-            if policy.admin
-            else []
-        )
-        return web.json_response({"services": services_info, "load_errors": load_errors})
-    except Exception as e:
-        log.exception("Error listing services")
-        debug_mode = request.app.get("debug_api", False)
-        return handle_api_exception(e, context={"operation": "list_services"}, debug_mode=debug_mode)
+    catalogue = await _request_engine(request).catalogue.list_services(
+        remote=request.query.get("remote"),
+        policy=request_policy(request),
+    )
+    return web.json_response(catalogue.to_dict())
 
 
 @api_handler
@@ -731,7 +673,13 @@ async def search(request: web.Request) -> web.Response:
         description: Invalid request
     """
     data = await json_body(request, MAX_LOGIN_BODY_BYTES)
-    return await search_handler(data, request)
+    result = await _request_engine(request).catalogue.search(
+        data.get("service") or "",
+        data.get("query") or "",
+        options=data,
+        policy=request_policy(request),
+    )
+    return web.json_response(result.to_dict())
 
 
 @api_handler
@@ -885,8 +833,13 @@ async def list_titles(request: web.Request) -> web.Response:
                   format: date-time
     """
     data = await json_body(request)
-
-    return await list_titles_handler(data, request)
+    result = await _request_engine(request).catalogue.list_titles(
+        data.get("service") or "",
+        data.get("title_id") or "",
+        options=data,
+        policy=request_policy(request),
+    )
+    return web.json_response(result.to_dict())
 
 
 @api_handler
@@ -969,8 +922,23 @@ async def list_tracks(request: web.Request) -> web.Response:
         description: The server stops, so it ends or does not start the remote login of the request (SERVER_DRAINING)
     """
     data = await json_body(request)
-
-    return await list_tracks_handler(data, request)
+    raw_wanted = data.get("wanted")
+    if raw_wanted is not None and not (
+        isinstance(raw_wanted, str)
+        or (isinstance(raw_wanted, list) and all(isinstance(item, str) for item in raw_wanted))
+    ):
+        raise APIError(
+            APIErrorCode.INVALID_PARAMETERS,
+            "Invalid wanted parameter: must be a string or list of strings",
+        )
+    result = await _request_engine(request).catalogue.list_tracks(
+        data.get("service") or "",
+        data.get("title_id") or "",
+        wanted=raw_wanted,
+        options=data,
+        policy=request_policy(request),
+    )
+    return web.json_response(result.to_dict())
 
 
 @api_handler
@@ -1608,8 +1576,19 @@ async def download(request: web.Request) -> web.Response:
           server_cdm_max_height of the API key (SERVER_CDM_CAPPED)
     """
     data = await json_body(request)
-
-    return await download_handler(data, request)
+    if "title_id" in data and data["title_id"] is not None and not isinstance(data["title_id"], str):
+        raise APIError(
+            APIErrorCode.INVALID_INPUT,
+            "title_id must be a string",
+            details={"title_id": data["title_id"]},
+        )
+    started = await _request_engine(request).jobs.start(
+        data.get("service") or "",
+        data.get("title_id") or "",
+        options=data,
+        policy=request_policy(request),
+    )
+    return web.json_response(started.to_dict(), status=202)
 
 
 @api_handler
@@ -1688,14 +1667,15 @@ async def download_jobs(request: web.Request) -> web.Response:
         description: Server error
     """
     # Extract query parameters
-    query_params = {
-        "status": request.query.get("status"),
-        "service": request.query.get("service"),
-        "sort_by": request.query.get("sort_by", "created_time"),
-        "sort_order": request.query.get("sort_order", "desc"),
-        "full": request.query.get("full"),
-    }
-    return await list_download_jobs_handler(query_params, request)
+    jobs = await _request_engine(request).jobs.list(
+        status=request.query.get("status"),
+        service=request.query.get("service"),
+        sort_by=request.query.get("sort_by", "created_time"),
+        sort_order=request.query.get("sort_order", "desc"),
+        full=str(request.query.get("full") or "").lower() == "true",
+        policy=request_policy(request),
+    )
+    return web.json_response({"jobs": jobs})
 
 
 @api_handler
@@ -1720,7 +1700,8 @@ async def download_job_detail(request: web.Request) -> web.Response:
         description: Server error
     """
     job_id = request.match_info["job_id"]
-    return await get_download_job_handler(job_id, request)
+    job = await _request_engine(request).jobs.get(job_id, policy=request_policy(request))
+    return web.json_response(job)
 
 
 @api_handler
@@ -1789,7 +1770,10 @@ async def cancel_download_job(request: web.Request) -> web.Response:
         description: Server error
     """
     job_id = request.match_info["job_id"]
-    return await cancel_download_job_handler(job_id, request)
+    outcome = await _request_engine(request).jobs.cancel(job_id, policy=request_policy(request))
+    if outcome.action == "removed":
+        return web.Response(status=204)
+    return web.json_response({"status": "success", "message": "Job cancelled"})
 
 
 @api_handler
@@ -1813,7 +1797,8 @@ async def clear_finished_download_jobs(request: web.Request) -> web.Response:
       '422':
         description: Server error
     """
-    return await clear_finished_download_jobs_handler(request)
+    removed = await _request_engine(request).jobs.clear_finished(policy=request_policy(request))
+    return web.json_response({"removed": removed})
 
 
 @api_handler
@@ -1946,7 +1931,11 @@ async def download_job_input(request: web.Request) -> web.Response:
     """
     job_id = request.match_info["job_id"]
     data = await json_body(request)
-    return await download_job_input_handler(data, job_id, request)
+    raw_response = data.get("response")
+    await _request_engine(request).jobs.submit_input(
+        job_id, None if raw_response is None else str(raw_response), policy=request_policy(request)
+    )
+    return web.json_response({"status": "accepted"})
 
 
 @api_handler
@@ -2117,7 +2106,8 @@ async def profiles(request: web.Request) -> web.Response:
       '422':
         description: Server error
     """
-    return await profiles_handler(request)
+    found = await _request_engine(request).auth.list_profiles(policy=request_policy(request))
+    return web.json_response({"profiles": found})
 
 
 @api_handler
@@ -2185,7 +2175,8 @@ async def server_config(request: web.Request) -> web.Response:
       '422':
         description: Server error
     """
-    return await server_config_handler(request)
+    cfg = await _request_engine(request).system.config(policy=request_policy(request))
+    return web.json_response({"config": cfg.to_dict()})
 
 
 @api_handler
@@ -2306,7 +2297,8 @@ async def maintenance_clear_cache(request: web.Request) -> web.Response:
       '422':
         description: Server error
     """
-    return await clear_cache_handler(request)
+    cleared = await _request_engine(request).system.clear_cache(policy=request_policy(request))
+    return web.json_response(cleared.to_dict())
 
 
 @api_handler
@@ -2331,7 +2323,8 @@ async def maintenance_clear_temp(request: web.Request) -> web.Response:
       '422':
         description: Server error
     """
-    return await clear_temp_handler(request)
+    cleared = await _request_engine(request).system.clear_temp(policy=request_policy(request))
+    return web.json_response(cleared.to_dict())
 
 
 @api_handler
@@ -2383,7 +2376,8 @@ async def maintenance_refresh_services(request: web.Request) -> web.Response:
       '422':
         description: Server error
     """
-    return await refresh_services_handler(request)
+    refreshed = await _request_engine(request).catalogue.refresh_services(policy=request_policy(request))
+    return web.json_response(refreshed.to_dict())
 
 
 @api_handler
@@ -2418,7 +2412,8 @@ async def env_check(request: web.Request) -> web.Response:
       '422':
         description: Server error
     """
-    return await env_check_handler(request)
+    checks = await _request_engine(request).system.env_check(policy=request_policy(request))
+    return web.json_response({"checks": [c.to_dict() for c in checks]})
 
 
 @api_handler
@@ -2634,8 +2629,29 @@ async def session_create(request: web.Request) -> web.Response:
       '426':
         description: CLIENT_OUTDATED when the body has `cdm_relay`
     """
+    refuse_while_draining()
     data = await json_body(request, MAX_LOGIN_BODY_BYTES)
-    return await session_create_handler(data, request)
+    service = data.get("service")
+    auth_only = data.get("auth_only", False)
+    title_id = data.get("title_id")
+    if not isinstance(service, str) or not service.strip():
+        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: service")
+    if not isinstance(auth_only, bool):
+        raise APIError(APIErrorCode.INVALID_INPUT, "auth_only must be a boolean")
+    if auth_only:
+        if title_id is not None and (not isinstance(title_id, str) or title_id.strip()):
+            raise APIError(APIErrorCode.INVALID_INPUT, "auth_only sessions must not provide title_id")
+        title_id = None
+    elif not isinstance(title_id, str) or not title_id.strip():
+        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: title_id")
+    created = await _request_engine(request).auth.create_session(
+        service,
+        title_id=title_id,
+        auth_only=auth_only,
+        options=data,
+        policy=request_policy(request),
+    )
+    return web.json_response(created.to_dict())
 
 
 @api_handler
@@ -3169,7 +3185,11 @@ async def session_delete(request: web.Request) -> web.Response:
         description: Remote session not found
     """
     session_id = request.match_info["session_id"]
-    return await session_delete_handler(session_id, request)
+    cache_data = await _request_engine(request).auth.close_session(session_id, policy=request_policy(request))
+    reply: dict[str, Any] = {"status": "ok"}
+    if cache_data:
+        reply["cache"] = cache_data
+    return web.json_response(reply)
 
 
 @api_handler
@@ -3294,7 +3314,8 @@ async def session_prompt_get(request: web.Request) -> web.Response:
         description: Remote session not found
     """
     session_id = request.match_info["session_id"]
-    return await session_prompt_get_handler(session_id, request)
+    prompt = await _request_engine(request).auth.get_prompt(session_id, policy=request_policy(request))
+    return web.json_response(prompt.to_dict())
 
 
 @api_handler
@@ -3344,7 +3365,14 @@ async def session_prompt_submit(request: web.Request) -> web.Response:
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    return await session_prompt_post_handler(data, session_id, request)
+    raw_response = data.get("response")
+    await _request_engine(request).auth.submit_prompt(
+        session_id,
+        None if raw_response is None else str(raw_response),
+        ask_id=data.get("ask_id"),
+        policy=request_policy(request),
+    )
+    return web.json_response({"status": "accepted"})
 
 
 @api_handler
@@ -3365,7 +3393,8 @@ async def dashboard_status(request: web.Request) -> web.Response:
       '401':
         description: Dashboard key missing or invalid
     """
-    return await dashboard_status_handler(request)
+    status_payload = await _request_engine(request).system.status(policy=KeyPolicy.internal())
+    return web.json_response(status_payload)
 
 
 @api_handler
@@ -3521,7 +3550,8 @@ async def dashboard_sessions(request: web.Request) -> web.Response:
       '401':
         description: Dashboard key missing or invalid
     """
-    return await dashboard_sessions_handler(request)
+    sessions_payload = await _request_engine(request).system.sessions(policy=KeyPolicy.internal())
+    return web.json_response(sessions_payload)
 
 
 @api_handler
@@ -3574,7 +3604,17 @@ async def dashboard_logs(request: web.Request) -> web.Response:
       '401':
         description: Dashboard key missing or invalid
     """
-    return await dashboard_logs_handler(request)
+    try:
+        since = int(request.query.get("since", 0))
+    except ValueError:
+        since = 0
+    page = await _request_engine(request).system.logs(
+        since=since,
+        level=request.query.get("level"),
+        logger=request.query.get("logger"),
+        policy=KeyPolicy.internal(),
+    )
+    return web.json_response(page.to_dict())
 
 
 @api_handler
@@ -4043,7 +4083,8 @@ async def remote_logins(request: web.Request) -> web.Response:
                         nullable: true
                         description: Redacted authentication lifecycle state; see the session prompt response
     """
-    return await remote_logins_handler(request)
+    logins = await _request_engine(request).auth.list_relay_logins(policy=request_policy(request))
+    return web.json_response({"logins": [item.to_dict() for item in logins]})
 
 
 @api_handler
@@ -4078,7 +4119,13 @@ async def remote_login_input(request: web.Request) -> web.Response:
         description: The login is not asking anything
     """
     data = await json_body(request)
-    return await remote_login_input_handler(request.match_info["login_id"], data, request)
+    raw_response = data.get("response")
+    await _request_engine(request).auth.submit_relay_login_input(
+        request.match_info["login_id"],
+        None if raw_response is None else str(raw_response),
+        policy=request_policy(request),
+    )
+    return web.json_response({"status": "accepted"})
 
 
 # Single source of truth for all API routes. `remote` marks endpoints exposed in
@@ -4177,6 +4224,10 @@ def setup_routes(
     app.on_shutdown.append(close_tunnels)
     app.on_shutdown.append(close_channels)
     app["relay_stop"] = RelayStop()
+    if "engine" not in app:
+        from downstream.downloader.core.engine import EmbeddedEngine
+
+        app["engine"] = EmbeddedEngine(relay_stop=app["relay_stop"])
     app.on_shutdown.append(end_remote_pool)
     app.on_shutdown.append(shutdown_download_manager)
     app.on_shutdown.append(close_event_streams)

@@ -13,7 +13,13 @@ from typing import cast
 import pytest
 import yaml
 
-from downstream.web.backend import Downloader, DownloaderError, _response_payload_error
+from downstream.downloader.core.api.errors import EngineError
+from downstream.downloader.core.engine import (
+    EmbeddedEngine,
+    FakeEngine,
+    RelayServices,
+)
+from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web.cdm import (
     CdmError,
     NO_CDM,
@@ -38,200 +44,51 @@ from downstream.web.files import (
 import time
 
 
-def _mock_dispatch(monkeypatch, responses_map):
-    """Replace backend._dispatch_in_process with an async stub returning (status, body, headers)."""
-    from downstream.web import backend as backend_mod
-
-    recorded = []
-
-    async def fake_dispatch(method, path, *, body_json=None, params=None, secret=None):
-        recorded.append({"method": method, "path": path, "json": body_json, "params": params, "secret": secret})
-        handler = responses_map.get((method, path))
-        if callable(handler):
-            status, body, headers = handler(body_json=body_json, params=params, secret=secret)
-        else:
-            status, body, headers = handler
-        if status >= 400:
-            raw = json.dumps(body) if isinstance(body, (dict, list)) else str(body)
-            raise _response_payload_error(status, raw, headers or {})
-        return body
-
-    monkeypatch.setattr(backend_mod, "_dispatch_in_process", fake_dispatch)
-    return recorded
-
-
-@pytest.mark.parametrize("provider_failure", [False, True])
-def test_authentication_errors_identify_the_server_or_provider(tmp_path, monkeypatch, provider_failure):
-    backend = Downloader(tmp_path)
-    payload = {"status": 401, "message": "Secret Key is Invalid."}
-    if provider_failure:
-        payload = {
-            "error_code": "AUTH_FAILED",
-            "message": "Authentication failed: Hayu playback failed: Invalid Token (ref ef1b9f)",
-            "details": {"service": "HAYU", "operation": "list_tracks"},
-            "ref": "ef1b9f",
-        }
-    _mock_dispatch(monkeypatch, {("POST", "/api/list-tracks"): (401, payload, {})})
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("POST", "/api/list-tracks", json={"service": "HAYU"})
-    message = str(caught.value)
-    assert caught.value.status == 401
-    if provider_failure:
-        assert caught.value.error_code == "AUTH_FAILED"
-        assert "HAYU" in message and "Invalid Token" in message and "ef1b9f" in message
-        assert "HTTP 401" in message
-        assert message.count("ef1b9f") == 1
-        assert "sign-in/session" in message and "refused the API key" not in message
-    else:
-        assert caught.value.error_code == ""
-        assert "internal API key" in message and "Settings › Downloader" in message and "Connections ›" not in message
-
-
-@pytest.mark.parametrize("long_url", [False, True])
-def test_provider_error_keeps_separate_reference_and_redacts_before_truncating(tmp_path, monkeypatch, long_url):
-    backend = Downloader(tmp_path)
-    message = "Hayu playback failed: Invalid Token"
-    if long_url:
-        message += " https://reader:" + "sensitive" * 80 + "@proxy.example.invalid/failure"
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("POST", "/api/list-tracks"): (
-                401,
-                {
-                    "error_code": "AUTH_FAILED",
-                    "message": message,
-                    "ref": "ref-only",
-                    "details": {"service": "HAYU"},
-                },
-                {},
-            )
-        },
+def test_engine_error_carries_structured_code_status_redaction_and_retry_after():
+    err = EngineError(
+        APIErrorCode.AUTH_FAILED,
+        "Hayu playback failed: Invalid Token https://reader:" + "sensitive" * 40 + "@proxy.example.invalid/failure",
+        details={"service": "HAYU", "operation": "list_tracks"},
     )
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("POST", "/api/list-tracks", json={"service": "HAYU"})
-    displayed = str(caught.value)
-    assert "ref-only" in displayed
-    assert "reader" not in displayed and "sensitive" not in displayed
-    if long_url:
-        assert "proxy.example.invalid" in displayed
+    assert err.code is APIErrorCode.AUTH_FAILED
+    assert err.error_code == "AUTH_FAILED"
+    assert err.http_status == err.status == 401
+    assert "reader" not in err.message and "sensitive" not in err.message
+    assert "proxy.example.invalid" in err.message
 
-
-def test_long_provider_error_keeps_reference(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("GET", "/api/services"): (
-                500,
-                {"message": "Failure " + "x" * 600, "ref": "support-ref"},
-                {},
-            )
-        },
+    rate_err = EngineError(
+        APIErrorCode.RATE_LIMITED,
+        "Rate limit exceeded.",
+        retryable=True,
+        retry_after=42,
     )
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("GET", "/api/services")
-    displayed = str(caught.value)
-    assert "support-ref" in displayed
-    assert len(displayed.removeprefix("Downloader: HTTP 500: ")) <= 500
+    assert rate_err.http_status == 429
+    assert rate_err.retry_after == 42
+    assert rate_err.retryable is True
 
-
-def test_provider_service_is_redacted_in_public_error(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    synthetic_user, synthetic_secret = "reader", "sensitive"
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("GET", "/api/services"): (
-                500,
-                {
-                    "message": "Failure",
-                    "details": {"service": f"https://{synthetic_user}:{synthetic_secret}@provider.invalid"},
-                },
-                {},
-            )
-        },
+    proxy_err = EngineError(
+        APIErrorCode.INVALID_PARAMETERS,
+        "Country code proxy refused",
+        proxy_refused=True,
     )
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("GET", "/api/services")
-    displayed = str(caught.value)
-    assert "reader" not in displayed
-    assert "sensitive" not in displayed
+    assert proxy_err.proxy_refused is True
 
 
-@pytest.mark.parametrize(
-    "reason",
-    [
-        "Account is in a different region from yours",
-        "requested CDM is not permitted for this account",
-    ],
-)
-def test_provider_authentication_reason_is_not_replaced_by_server_configuration_advice(tmp_path, monkeypatch, reason):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("POST", "/api/list-tracks"): (
-                401,
-                {
-                    "error_code": "AUTH_FAILED",
-                    "message": reason,
-                    "details": {"service": "HAYU"},
-                },
-                {},
-            )
-        },
+def test_engine_error_redacts_details_and_preserves_http_error_response():
+    from downstream.downloader.core.api.errors import build_error_response
+
+    err = EngineError(
+        APIErrorCode.GEOFENCE,
+        "This account is not available in Australia",
+        details={"service": "HAYU"},
+        retry_after=7,
     )
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("POST", "/api/list-tracks", json={"service": "HAYU"})
-    assert caught.value.status == 401 and reason in str(caught.value)
-    assert not backend.proxy_refused
-
-
-def test_provider_error_keeps_service_status_reason_and_reference(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("POST", "/api/list-tracks"): (
-                403,
-                {
-                    "error_code": "GEOFENCE",
-                    "message": "This account is not available in Australia (ref region-1)",
-                    "details": {"service": "HAYU"},
-                    "ref": "region-1",
-                },
-                {},
-            )
-        },
-    )
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("POST", "/api/list-tracks", json={"service": "HAYU"})
-    assert (
-        str(caught.value)
-        == "HAYU through Downloader: HTTP 403: This account is not available in Australia (ref region-1)"
-    )
-    assert caught.value.status == 403
-
-
-@pytest.mark.parametrize("body", ["", "<html><h1>Bad gateway</h1></html>"])
-def test_downloader_error_does_not_show_an_empty_or_html_message(tmp_path, monkeypatch, body):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(monkeypatch, {("GET", "/api/services"): (502, body, {})})
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("GET", "/api/services")
-    assert str(caught.value) == "Downloader: HTTP 502: Bad Gateway"
-
-
-def test_downloader_error_keeps_safe_plain_text_detail(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {("GET", "/api/services"): (503, "Maintenance in progress; retry in 10 minutes", {})},
-    )
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("GET", "/api/services")
-    assert str(caught.value) == "Downloader: HTTP 503: Maintenance in progress; retry in 10 minutes"
+    resp = build_error_response(err)
+    assert resp.status == 403
+    assert resp.headers.get("Retry-After") == "7"
+    body = json.loads(resp.text)
+    assert body["error_code"] == "GEOFENCE"
+    assert body["details"]["service"] == "HAYU"
 
 
 def test_public_errors_redact_sensitive_urls_and_headers():
@@ -710,84 +567,38 @@ def test_a_linked_downloader_yaml_or_a_folder_outside_it_is_refused(tmp_path):
 
 
 # From #5, by Artic0din: serve's load_errors (Downloader after 5.4.0)
-def test_a_service_that_failed_to_load_is_refused_before_the_job_others_go_on(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
+def test_a_service_that_failed_to_load_is_refused_before_the_job_others_go_on(monkeypatch):
+    import asyncio
+    from downstream.downloader.core import services as services_mod
+
     error = "AMZN: failed to import - ModuleNotFoundError: No module named 'tldextract'"
-    services_reply = {"services": [{"tag": "BINGE"}], "load_errors": [error]}
-    recorded = _mock_dispatch(
-        monkeypatch,
-        {
-            ("GET", "/api/health"): (200, {"status": "ok"}, {}),
-            ("GET", "/api/services"): lambda **kw: (200, services_reply, {}),
-            ("POST", "/api/download"): (200, {"job_id": "queued"}, {}),
-        },
+    engine = FakeEngine(services=[{"tag": "BINGE"}], load_errors=[error])
+    sync_eng = engine.sync()
+
+    assert sync_eng.system.health().status == "ok"
+    assert sync_eng.catalogue.list_services().load_errors == [error]
+    assert sync_eng.jobs.start("BINGE", "1").job_id
+    assert sync_eng.jobs.start("AMZN", "1", remote="box").job_id
+
+    # EmbeddedEngine checks load_errors structurally on local starts before admitting a job.
+    embedded = EmbeddedEngine()
+    monkeypatch.setattr(services_mod, "LOAD_ERRORS", [error])
+    with pytest.raises(EngineError, match="AMZN.*tldextract.*is missing"):
+        asyncio.run(embedded.jobs.start("AMZN", "1"))
+    monkeypatch.setattr(
+        services_mod,
+        "LOAD_ERRORS",
+        ["AMZN: failed to import - RuntimeError: password=private-value"],
     )
-
-    assert backend.health()["status"] == "ok"
-    with pytest.raises(DownloaderError, match="AMZN.*tldextract.*is missing"):
-        backend.download({"service": "AMZN"})
-    assert not any(call["method"] == "POST" for call in recorded)
-    assert backend.download({"service": "BINGE"}) == "queued"
-    assert backend.download({"service": "AMZN", "remote": "box"}) == "queued"
-
-    services_reply = {"services": [{"tag": "AMZN"}], "load_errors": []}
-    assert backend.download({"service": "AMZN"}) == "queued"
-
-
-def test_a_load_error_s_own_words_stay_out_of_the_message(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("GET", "/api/services"): (
-                200,
-                {
-                    "services": [],
-                    "load_errors": ["AMZN: failed to import - RuntimeError: password=private-value"],
-                },
-                {},
-            )
-        },
-    )
-    with pytest.raises(DownloaderError) as caught:
-        backend.download({"service": "AMZN"})
+    with pytest.raises(EngineError) as caught:
+        asyncio.run(embedded.jobs.start("AMZN", "1"))
     assert "private-value" not in str(caught.value)
     assert "startup log" in str(caught.value)
+    asyncio.run(engine.close())
 
 
-def test_downloader_6s_refused_proxy_and_its_limit_of_requests_are_said_plainly(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("POST", "/api/download"): (
-                400,
-                {
-                    "status": 400,
-                    "message": "This server does not resolve country codes into proxies. Pass --proxy with a full proxy URI (http://, https:// or socks5://).",
-                },
-                {},
-            ),
-            ("GET", "/api/download/jobs/j1"): (
-                429,
-                {"status": 429, "message": "Rate limit exceeded."},
-                {"Retry-After": "42"},
-            ),
-        },
-    )
-    try:
-        backend.call("POST", "/api/download", json={"proxy": "au"})
-        raise AssertionError("refused")
-    except DownloaderError as e:
-        assert "proxy_providers" in str(e) and "Connections ›" not in str(e) and backend.proxy_refused
-    try:
-        backend.call("GET", "/api/download/jobs/j1")
-        raise AssertionError("limited")
-    except DownloaderError as e:
-        assert e.retry_after == 42
-
-
-def test_a_cdm_named_for_the_download_is_sent_and_its_refusal_said(tmp_path, monkeypatch):
+def test_engine_tracks_structural_proxy_refused_and_options_cdm_help():
+    import asyncio
     from downstream.web import options
 
     assert options.to_params({"--cdm": "my_l3", "--forced-subs-only": True}, options.dl_specs()) == {
@@ -796,118 +607,87 @@ def test_a_cdm_named_for_the_download_is_sent_and_its_refusal_said(tmp_path, mon
     }
     helps = {s["flag"]: s["help"] for s in options.dl_specs()}
     assert helps["--cdm"].endswith("Downloader 6.0 or later.") and not helps["--quality"].endswith("6.0 or later.")
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("POST", "/api/download"): (
-                403,
-                {
-                    "status": 403,
-                    "message": "The requested CDM is not permitted for API downloads.",
-                },
-                {},
-            )
-        },
-    )
-    try:
-        backend.call("POST", "/api/download", json={"cdm": "my_l3"})
-        raise AssertionError("refused")
-    except DownloaderError as e:
-        assert "cdm_overrides" in str(e)
+
+    engine = EmbeddedEngine()
+
+    async def fail_proxy(_policy) -> None:
+        raise EngineError(
+            APIErrorCode.INVALID_PARAMETERS,
+            "This server does not resolve country codes into proxies.",
+            proxy_refused=True,
+        )
+
+    with pytest.raises(EngineError) as caught:
+        asyncio.run(engine.runtime.run("jobs.start", fail_proxy))
+    assert caught.value.proxy_refused is True
+    assert "proxy_providers" in engine.system.proxy_refused
+    engine.system.clear_proxy_refused()
+    assert not engine.system.proxy_refused
 
 
-def test_a_restarted_local_serve_is_asked_for_its_config_again(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    cdm_state = {"cdm": {}}
-    calls = []
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("GET", "/api/config"): lambda **kw: calls.append(1) or (200, {"config": dict(cdm_state)}, {}),
-        },
-    )
-    assert backend.cdm_config() == {} and backend.cdm_config() == {}
-    assert len(calls) == 1  # kept
-    cdm_state["cdm"] = {"NF": "my_l3"}
-    backend.restart()
-    assert backend.cdm_config() == {"NF": "my_l3"}
+def test_relay_services_cache_and_invalidation(monkeypatch):
+    import asyncio
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core.api import handlers as handlers_mod
+    from downstream.downloader.core.engine import runtime as runtime_mod
+
+    engine = EmbeddedEngine()
+    clock = [100.0]
+    monkeypatch.setattr(runtime_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(core_config_mod.config, "remote_services", {"nas": {"url": "http://nas.invalid"}})
+    asked: list[str] = []
+
+    def fake_fetch(name: str, _allowed: object) -> list[dict]:
+        asked.append(name)
+        return [{"tag": "NF", "remote": name}]
+
+    monkeypatch.setattr(handlers_mod, "remote_services_info", fake_fetch)
+
+    first = asyncio.run(engine.catalogue.list_relay_services())
+    second = asyncio.run(engine.catalogue.list_relay_services())
+    assert first == [RelayServices(name="nas", services=[{"tag": "NF", "remote": "nas"}])]
+    assert second == first
+    assert asked == ["nas"]
+
+    engine.invalidate_caches()
+    third = asyncio.run(engine.catalogue.list_relay_services())
+    assert third == first
+    assert asked == ["nas", "nas"]
 
 
-def test_remote_services_are_asked_on_a_host_up_for_less_than_ten_minutes(tmp_path, monkeypatch):
-    # time.monotonic counts from the host's boot: 100 s after it, the empty list it starts with is not a fresh answer
-    from downstream.web import backend as backend_module
+def test_resolve_relay_payload_resolves_single_and_refuses_ambiguous(monkeypatch):
+    from downstream.downloader.core import config as core_config_mod
 
-    backend = Downloader(tmp_path)
-    asked = []
-    monkeypatch.setattr(backend_module.time, "monotonic", lambda: 100.0)
-    monkeypatch.setattr(backend, "config", lambda: {"remote_services": ["nas"]})
+    engine = EmbeddedEngine()
+    monkeypatch.setattr(core_config_mod.config, "remote_services", {"community": {"url": "http://c.invalid"}})
+    assert engine.runtime.resolve_relay_payload({"service": "NF"}, True) == {
+        "service": "NF",
+        "remote": "community",
+    }
+    assert engine.runtime.resolve_relay_payload({"service": "NF", "server": "other"}, True) == {
+        "service": "NF",
+        "remote": "other",
+    }
+
     monkeypatch.setattr(
-        backend,
-        "call",
-        lambda method, path, **kw: asked.append((path, kw.get("params"))) or {"services": [{"tag": "NF"}]},
+        core_config_mod.config,
+        "remote_services",
+        {"a": {"url": "http://a.invalid"}, "b": {"url": "http://b.invalid"}},
     )
-    assert backend.remote_services() == [{"name": "nas", "services": [{"tag": "NF"}]}]
-    assert backend.remote_services() == [{"name": "nas", "services": [{"tag": "NF"}]}]
-    assert asked == [("/api/services", {"remote": "nas"})]  # then kept 10 minutes
+    with pytest.raises(EngineError, match="--server"):
+        engine.runtime.resolve_relay_payload({"service": "NF"}, True)
 
 
-def test_remote_services_not_answered_are_asked_again_after_a_minute(tmp_path, monkeypatch):
-    # serve still starting after a reboot: its failure is kept a minute, not the 10 minutes of an answer
-    from downstream.web import backend as backend_module
+def test_engine_reload_refuses_while_jobs_are_downloading(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from downstream.downloader.core.engine import _system as sys_mod
 
-    backend = Downloader(tmp_path)
-    clock, answers = (
-        [100.0],
-        [
-            DownloaderError("downloader serve is unreachable"),
-            {"remote_services": ["nas"]},
-        ],
-    )
-    monkeypatch.setattr(backend_module.time, "monotonic", lambda: clock[0])
-
-    def config():
-        answer = answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(backend, "config", config)
-    monkeypatch.setattr(backend, "call", lambda method, path, **kw: {"services": [{"tag": "NF"}]})
-    assert backend.remote_services() == []
-    clock[0] = 159.0
-    assert backend.remote_services() == [] and len(answers) == 1  # within the minute: not asked again
-    clock[0] = 161.0
-    assert backend.remote_services() == [{"name": "nas", "services": [{"tag": "NF"}]}] and not answers
-
-
-def test_a_service_login_serve_could_not_finish_is_not_called_a_refused_key(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("POST", "/api/search"): (
-                401,
-                {
-                    "status": "error",
-                    "error_code": "AUTH_FAILED",
-                    "message": "Authentication failed: This login needs the user, and only a download job or a remote session can reach the user",
-                },
-                {},
-            ),
-            ("GET", "/api/services"): (401, {"status": 401, "message": "Secret Key is Invalid."}, {}),
-        },
-    )
-    try:
-        backend.call("POST", "/api/search", json={"service": "X", "query": "q"})
-        raise AssertionError("login failed")
-    except DownloaderError as e:
-        assert "This login needs the user" in str(e) and "API key" not in str(e)
-    try:
-        backend.call("GET", "/api/services")
-        raise AssertionError("key refused")
-    except DownloaderError as e:
-        assert "rejected the internal API key" in str(e)
+    engine = EmbeddedEngine()
+    fake_mgr = SimpleNamespace(list_jobs=lambda: [SimpleNamespace(status="downloading")])
+    monkeypatch.setattr(sys_mod, "get_download_manager", lambda: fake_mgr)
+    with pytest.raises(EngineError, match="still downloading"):
+        asyncio.run(engine.system.reload())
 
 
 def test_load_balancer_and_short_technical_cookies_say_nothing_of_the_login(tmp_path):
@@ -953,98 +733,6 @@ def test_one_odd_cookie_file_does_not_hide_the_others(tmp_path, monkeypatch):
             "unreadable": True,
         }
     ]
-
-
-def test_a_remote_servers_services_come_from_downloaders_own_api(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    nf = {"tag": "NF", "remote": "community", "cli_params": []}
-    _mock_dispatch(
-        monkeypatch,
-        {
-            ("GET", "/api/config"): (200, {"config": {"dl": {}, "remote_services": ["community", "down"]}}, {}),
-            ("GET", "/api/services"): lambda params=None, **kw: (
-                (200, {"services": [nf]}, {}) if (params or {}).get("remote") == "community" else (503, {}, {})
-            ),
-        },
-    )
-    assert backend.remote_services() == [{"name": "community", "services": [nf]}]  # the server down left out
-
-    old = Downloader(tmp_path)
-    _mock_dispatch(monkeypatch, {("GET", "/api/config"): (200, {"config": {"dl": {}}}, {})})
-    assert old.remote_services() == []  # no names, nothing asked
-
-
-def test_remote_names_its_server_as_serve_takes_it(tmp_path, monkeypatch):
-    backend = Downloader(tmp_path)
-    remote_servers = ["community"]
-    recorded = _mock_dispatch(
-        monkeypatch,
-        {
-            ("GET", "/api/config"): lambda **kw: (200, {"config": {"remote_services": list(remote_servers)}}, {}),
-            ("POST", "/api/download"): (200, {"job_id": "j"}, {}),
-            ("POST", "/api/list-titles"): (200, {"titles": []}, {}),
-        },
-    )
-    backend.download({"service": "NF", "remote": True})
-    backend.download({"service": "NF", "remote": True, "server": "other"})
-    sent = [c["json"] for c in recorded if c["method"] == "POST"]
-    assert sent == [
-        {"service": "NF", "remote": "community"},
-        {"service": "NF", "remote": "other"},
-    ]
-    backend.call(
-        "POST",
-        "/api/list-titles",
-        json={"service": "NF", "title_id": "1", "remote": True},
-    )
-    assert recorded[-1]["json"]["remote"] == "community"
-
-    remote_servers[:] = ["a", "b"]
-    backend._config = (0.0, {})
-    with pytest.raises(DownloaderError, match="--server"):
-        backend.download({"service": "NF", "remote": True})
-
-
-def test_serves_passing_errors_say_their_code_and_a_restart_waits_for_its_downloads(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from downstream.downloader.core.api import download_manager
-
-    backend = Downloader(tmp_path)
-    recorded = _mock_dispatch(
-        monkeypatch,
-        {
-            ("POST", "/api/list-titles"): (
-                424,
-                {"error_code": "NETWORK_ERROR", "message": "Connection lost"},
-                {},
-            ),
-            ("GET", "/api/dashboard/status"): (200, {"errors": {"NF": {"SERVICE_ERROR": 2}}}, {}),
-            ("POST", "/api/dashboard/drain"): (200, {"jobs": {"downloading": 1}, "sessions": 0, "draining": True}, {}),
-            ("DELETE", "/api/dashboard/drain"): (200, {"draining": False}, {}),
-        },
-    )
-    with pytest.raises(DownloaderError, match=r"Connection lost \(NETWORK_ERROR\)"):
-        backend.call("POST", "/api/list-titles", json={"service": "NF", "title_id": "1"})
-
-    assert backend.dashboard("") is None and backend.dashboard("dash-key") == {"errors": {"NF": {"SERVICE_ERROR": 2}}}
-    assert recorded[-1]["secret"] == "dash-key"
-
-    fake_mgr = SimpleNamespace(list_jobs=lambda: [SimpleNamespace(status="downloading")])
-    monkeypatch.setattr(download_manager, "get_download_manager", lambda: fake_mgr)
-    with pytest.raises(DownloaderError, match="still downloading"):
-        backend.restart("dash-key")
-
-
-@pytest.mark.parametrize("header, seconds", [("0", 1), ("7", 7), (None, 60), ("soon", 60)])
-def test_a_busy_answer_always_asks_for_a_wait(tmp_path, monkeypatch, header, seconds):
-    backend = Downloader(tmp_path)
-    _mock_dispatch(
-        monkeypatch,
-        {("GET", "/api/download/jobs/j1"): (429, {}, {"Retry-After": header} if header else {})},
-    )
-    with pytest.raises(DownloaderError) as caught:
-        backend.call("GET", "/api/download/jobs/j1")
-    assert caught.value.retry_after == seconds  # 0 would read as "no wait asked": a miss, then a cancelled download
 
 
 def test_the_new_names_keep_installs_from_before_the_rename_working(tmp_path, monkeypatch):

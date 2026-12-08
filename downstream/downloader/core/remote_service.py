@@ -571,6 +571,8 @@ REMOTE_LIST_TTL = 300.0
 REMOTE_LIST_FAILURE_TTL = 30.0
 _remote_lists: dict[str | None, tuple[float, list[dict] | str | None]] = {}
 _remote_list_locks: dict[str | None, Lock] = {}
+_remote_lists_meta_lock = Lock()
+_remote_lists_generation = 0
 
 
 def remote_client(server_name: str | None) -> RemoteClient:
@@ -602,6 +604,8 @@ def remote_service_list(server_name: str | None) -> list[dict] | None:
     with _remote_list_locks.setdefault(server_name, Lock()):
         if hit := cached():
             return answer(hit[1])
+        with _remote_lists_meta_lock:
+            generation = _remote_lists_generation
         services: list[dict] | str | None = None
         try:
             with quiet():
@@ -611,13 +615,18 @@ def remote_service_list(server_name: str | None) -> list[dict] | None:
                 services = e.message
             else:
                 log.warning(f"Could not list the services of remote server '{server_name}': {e}")
-        _remote_lists[server_name] = (time.monotonic(), services)
+        with _remote_lists_meta_lock:
+            if _remote_lists_generation == generation:
+                _remote_lists[server_name] = (time.monotonic(), services)
         return answer(services)
 
 
 def reset_remote_lists() -> None:
     """Forget every cached remote service list, for a config reload."""
-    _remote_lists.clear()
+    global _remote_lists_generation
+    with _remote_lists_meta_lock:
+        _remote_lists_generation += 1
+        _remote_lists.clear()
 
 
 def find_remote_service(services: list[dict], name: str) -> dict | None:

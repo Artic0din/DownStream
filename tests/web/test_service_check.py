@@ -4,18 +4,26 @@ import asyncio
 import importlib
 import json
 import threading
-import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
-import responses
 
 from test_sync import load
-from downstream.web.backend import DownloaderError
+from downstream.downloader.core.api.errors import EngineError
+from downstream.downloader.core.engine import (
+    EngineConfig,
+    FakeEngine,
+    SearchResult,
+    ServiceCatalogue,
+    SyncEngine,
+    TitlesResult,
+    TrackList,
+)
+from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web.files import write_atomic
 
 NOW = datetime(2026, 11, 19, 3, 0, tzinfo=timezone.utc)
-ALLOWED = {"/api/search", "/api/list-titles", "/api/list-tracks"}
+ALLOWED = {"catalogue.search", "catalogue.list_titles", "catalogue.list_tracks"}
 TITLES = [
     {"type": "episode", "season": 1, "number": 9, "name": "Old"},
     {"type": "episode", "season": 2, "number": 3, "name": "Latest"},
@@ -24,45 +32,102 @@ TITLES = [
 TRACKS = {"video": [{"height": 1080}], "audio": [{"language": "en"}], "subtitles": []}
 
 
-class Serve:
-    """downloader serve: each path answers from `replies` (a value, or an exception to raise), and is recorded."""
+def _err(message: str, *, code: APIErrorCode = APIErrorCode.SERVICE_ERROR) -> EngineError:
+    return EngineError(code, message)
 
-    settings: dict = {}
+
+class Serve:
+    """FakeEngine-backed test harness for servicecheck: replies per operation (value or exception), recording calls & timeouts."""
 
     def __init__(self, replies=None):
         self.replies = {
-            "/api/search": {
+            "catalogue.search": {
                 "results": [
                     {"title": "Show", "id": "show-1"},
                     {"title": "Other", "id": "o"},
                 ]
             },
-            "/api/list-titles": {"titles": TITLES},
-            "/api/list-tracks": TRACKS,
+            "catalogue.list_titles": {"titles": TITLES},
+            "catalogue.list_tracks": TRACKS,
             **(replies or {}),
         }
         self.calls = []
         self.timeouts = []
-        self.by_title = {}  # (path, title_id) -> a reply for that series only
+        self.by_title = {}  # (op, title_id) -> a reply for that series only
+        self._services = lambda: [{"tag": "RTLP", "cli_params": []}, {"tag": "MLT", "cli_params": []}]
+        self._dl_config = lambda: {}
+        self.fake = FakeEngine()
+        self.fake.on_call("catalogue.list_services", self._handle_services)
+        self.fake.on_call("system.config", self._handle_config)
+        self.fake.on_call("catalogue.search", self._handle_search)
+        self.fake.on_call("catalogue.list_titles", self._handle_list_titles)
+        self.fake.on_call("catalogue.list_tracks", self._handle_list_tracks)
 
+        def runner(coro, timeout):
+            self.timeouts.append(timeout)
+            return asyncio.run(coro)
+
+        self.engine = SyncEngine(self.fake, runner=runner)
+
+    @property
     def services(self):
-        return [{"tag": "RTLP", "cli_params": []}, {"tag": "MLT", "cli_params": []}]
+        return self._services
 
+    @services.setter
+    def services(self, fn):
+        self._services = fn
+
+    @property
     def dl_config(self):
-        return {}
+        return self._dl_config
 
-    def call(self, method, path, **kwargs):
-        self.calls.append((method, path, kwargs.get("json")))
-        self.timeouts.append(kwargs.get("timeout"))
-        reply = self.by_title.get((path, (kwargs.get("json") or {}).get("title_id")), self.replies[path])
+    @dl_config.setter
+    def dl_config(self, fn):
+        self._dl_config = fn
+
+    def _handle_services(self, *, remote=None, policy=None):
+        return ServiceCatalogue(services=self._services(), load_errors=[])
+
+    def _handle_config(self, *, policy=None):
+        return EngineConfig(dl=self._dl_config(), cdm={})
+
+    def _dispatch(self, op, payload):
+        self.calls.append((op, payload))
+        reply = self.by_title.get((op, payload.get("title_id")), self.replies[op])
         if isinstance(reply, Exception):
             raise reply
         if callable(reply):
             return reply()
         return reply
 
-    def paths(self):
-        return [path for _, path, _ in self.calls]
+    def _handle_search(self, service, query, *, options=None, remote=None, policy=None):
+        payload = {**(options or {}), "service": service, "query": query}
+        if remote is not None:
+            payload["remote"] = remote
+        reply = self._dispatch("catalogue.search", payload)
+        results = reply.get("results") if isinstance(reply, dict) else reply
+        count = len(results) if isinstance(results, list) else 0
+        return SearchResult(results=results, count=count)  # type: ignore[arg-type]
+
+    def _handle_list_titles(self, service, title_id, *, options=None, remote=None, policy=None):
+        payload = {**(options or {}), "service": service, "title_id": title_id}
+        if remote is not None:
+            payload["remote"] = remote
+        reply = self._dispatch("catalogue.list_titles", payload)
+        titles = reply.get("titles") if isinstance(reply, dict) else reply
+        return TitlesResult(titles=titles)  # type: ignore[arg-type]
+
+    def _handle_list_tracks(self, service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        payload = {**(options or {}), "service": service, "title_id": title_id}
+        if wanted is not None:
+            payload["wanted"] = list(wanted) if not isinstance(wanted, str) else [wanted]
+        if remote is not None:
+            payload["remote"] = remote
+        reply = self._dispatch("catalogue.list_tracks", payload)
+        return TrackList(raw=reply)  # type: ignore[arg-type]
+
+    def ops(self):
+        return [op for op, _ in self.calls]
 
 
 @pytest.fixture
@@ -77,7 +142,7 @@ def check(tmp_path, monkeypatch):
     module = importlib.reload(servicecheck)
     module.serve = Serve()
     module.sent = []
-    monkeypatch.setattr(sync, "backend_for", lambda tag, config=None: module.serve)
+    sync.set_engine(module.serve.engine)
     monkeypatch.setattr(
         sync,
         "sonarr_series",
@@ -109,27 +174,27 @@ def test_a_service_passes_when_each_stage_answers(check):
         "audio": 1,
     }
     assert results["RTLP"]["checked"] == NOW.isoformat()
-    listed = [c for c in check.serve.calls if c[1] == "/api/list-tracks"][0][2]
+    listed = [c[1] for c in check.serve.calls if c[0] == "catalogue.list_tracks"][0]
     assert (listed["service"], listed["title_id"], listed["wanted"]) == (
         "RTLP",
         "show-1",
         ["S02E03"],
     )  # the latest listed episode
-    searched = [c for c in check.serve.calls if c[1] == "/api/search"][0][2]
+    searched = [c[1] for c in check.serve.calls if c[0] == "catalogue.search"][0]
     assert searched["query"] == "Show"
     assert check.sent == []
 
 
 def test_no_licence_download_or_session_request_is_made(check):
     check.run_check(NOW)
-    check.serve.replies["/api/list-tracks"] = DownloaderError("boom")
+    check.serve.replies["catalogue.list_tracks"] = _err("boom")
     check.run_check(NOW + timedelta(days=1))
 
-    assert set(check.serve.paths()) == ALLOWED
+    assert set(check.serve.ops()) == ALLOWED
 
 
 def test_search_records_when_the_series_is_not_among_the_results_without_failing(check):
-    check.serve.replies["/api/search"] = {"results": [{"title": "Other", "id": "o"}]}
+    check.serve.replies["catalogue.search"] = {"results": [{"title": "Other", "id": "o"}]}
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
@@ -142,32 +207,35 @@ def test_search_records_when_the_series_is_not_among_the_results_without_failing
 
 
 def test_a_failed_search_does_not_skip_the_listing_or_the_tracks(check):
-    check.serve.replies["/api/search"] = DownloaderError("search is down")
+    check.serve.replies["catalogue.search"] = _err("search is down")
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
     assert result["failed"] == ["search"]
-    assert result["stages"]["search"]["code"] == "ERROR" and "search is down" in result["stages"]["search"]["message"]
+    assert (
+        result["stages"]["search"]["code"] == "SERVICE_ERROR"
+        and "search is down" in result["stages"]["search"]["message"]
+    )
     assert result["stages"]["list"]["ok"] and result["stages"]["tracks"]["ok"]
 
 
 def test_a_failed_listing_fails_its_tracks_and_leaves_the_search_alone(check):
-    check.serve.replies["/api/list-titles"] = DownloaderError("no listing")
+    check.serve.replies["catalogue.list_titles"] = _err("no listing")
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
     assert result["failed"] == ["list", "tracks"]
     assert result["stages"]["search"]["ok"] is True
     assert result["stages"]["tracks"]["code"] == "NOT_RUN"
-    assert "/api/list-tracks" not in check.serve.paths()
+    assert "catalogue.list_tracks" not in check.serve.ops()
 
 
 def test_an_empty_listing_and_tracks_without_video_fail(check):
-    check.serve.replies["/api/list-titles"] = {"titles": []}
+    check.serve.replies["catalogue.list_titles"] = {"titles": []}
     assert check.run_check(NOW)["services"]["RTLP"]["stages"]["list"]["code"] == "EMPTY"
 
-    check.serve.replies["/api/list-titles"] = {"titles": TITLES}
-    check.serve.replies["/api/list-tracks"] = {
+    check.serve.replies["catalogue.list_titles"] = {"titles": TITLES}
+    check.serve.replies["catalogue.list_tracks"] = {
         "video": [],
         "audio": [{"language": "en"}],
         "subtitles": [],
@@ -177,7 +245,7 @@ def test_an_empty_listing_and_tracks_without_video_fail(check):
 
 
 def test_tracks_pass_with_video_and_no_audio_list(check):
-    check.serve.replies["/api/list-tracks"] = {
+    check.serve.replies["catalogue.list_tracks"] = {
         "video": [{"height": 1080}],
         "audio": [],
         "subtitles": [],
@@ -202,7 +270,7 @@ def several(tmp_path, *lines):
 
 def test_another_series_stands_in_when_the_first_is_not_the_services_problem(check, tmp_path):
     several(tmp_path, (111, ""), (112, ""))
-    check.serve.by_title[("/api/list-tracks", "show-111")] = DownloaderError("not entitled to this title")
+    check.serve.by_title[("catalogue.list_tracks", "show-111")] = _err("not entitled to this title")
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
@@ -213,15 +281,15 @@ def test_another_series_stands_in_when_the_first_is_not_the_services_problem(che
         2,
     )
     assert result["stages"]["tracks"]["ok"] and result["stages"]["list"]["ok"]
-    assert [c[1] for c in check.serve.calls].count("/api/search") == 1  # asked for the first series only
-    assert check.sent == [] and set(check.serve.paths()) == ALLOWED
+    assert [c[0] for c in check.serve.calls].count("catalogue.search") == 1  # asked for the first series only
+    assert check.sent == [] and set(check.serve.ops()) == ALLOWED
 
 
 def test_a_sign_in_failure_stops_at_once_it_is_the_session_not_the_title(check, tmp_path):
     several(tmp_path, (111, ""), (112, ""))
-    error = DownloaderError("HTTP 401: session expired")
-    error.status, error.error_code = 401, "AUTH_FAILED"
-    check.serve.by_title[("/api/list-tracks", "show-111")] = error
+    check.serve.by_title[("catalogue.list_tracks", "show-111")] = _err(
+        "HTTP 401: session expired", code=APIErrorCode.AUTH_FAILED
+    )
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
@@ -232,17 +300,17 @@ def test_a_sign_in_failure_stops_at_once_it_is_the_session_not_the_title(check, 
         1,
     )
     assert result["stages"]["tracks"]["code"] == "AUTH_FAILED"
-    assert "show-112" not in [(c[2] or {}).get("title_id") for c in check.serve.calls]
-    assert set(check.serve.paths()) == ALLOWED
+    assert "show-112" not in [(c[1] or {}).get("title_id") for c in check.serve.calls]
+    assert set(check.serve.ops()) == ALLOWED
 
 
 def refuse(check, *tvdbs):
     for tvdb in tvdbs:
-        check.serve.by_title[("/api/list-tracks", f"show-{tvdb}")] = DownloaderError(f"refused {tvdb}")
+        check.serve.by_title[("catalogue.list_tracks", f"show-{tvdb}")] = _err(f"refused {tvdb}")
 
 
-def asked_of(check, path, tvdb):
-    return [c for c in check.serve.calls if c[1] == path and (c[2] or {}).get("title_id") == f"show-{tvdb}"]
+def asked_of(check, op, tvdb):
+    return [c for c in check.serve.calls if c[0] == op and (c[1] or {}).get("title_id") == f"show-{tvdb}"]
 
 
 def test_a_service_fails_when_ten_series_fail_and_keeps_the_first_ones_stages(check, tmp_path):
@@ -262,7 +330,7 @@ def test_a_service_fails_when_ten_series_fail_and_keeps_the_first_ones_stages(ch
         10,
     )
     assert "refused 111" in result["stages"]["tracks"]["message"]
-    asked = {(c[2] or {}).get("title_id") for c in check.serve.calls}
+    asked = {(c[1] or {}).get("title_id") for c in check.serve.calls}
     assert asked >= {"show-111", "show-120"} and not asked & {
         "show-111b",
         "show-121",
@@ -290,8 +358,10 @@ def test_the_next_run_starts_with_the_series_that_passed(check, tmp_path):
     result = check.run_check(NOW + timedelta(days=1))["services"]["RTLP"]
 
     assert (result["ok"], result["tvdb"], result["tried"]) == (True, 114, 1)
-    assert len(asked_of(check, "/api/list-titles", 114)) == len(asked_of(check, "/api/list-tracks", 114)) == 1
-    assert [c for c in check.serve.calls if c[1] == "/api/list-tracks"] == asked_of(check, "/api/list-tracks", 114)
+    assert len(asked_of(check, "catalogue.list_titles", 114)) == len(asked_of(check, "catalogue.list_tracks", 114)) == 1
+    assert [c for c in check.serve.calls if c[0] == "catalogue.list_tracks"] == asked_of(
+        check, "catalogue.list_tracks", 114
+    )
 
 
 def test_a_failing_service_is_probed_with_one_series_and_told_once(check, tmp_path):
@@ -304,16 +374,16 @@ def test_a_failing_service_is_probed_with_one_series_and_told_once(check, tmp_pa
     second = check.run_check(NOW + timedelta(days=1))["services"]["RTLP"]
 
     assert (second["ok"], second["tried"], second["tvdb"]) == (False, 1, 111)
-    assert len([c for c in check.serve.calls if c[1] == "/api/list-tracks"]) == 1
+    assert len([c for c in check.serve.calls if c[0] == "catalogue.list_tracks"]) == 1
     assert len(check.sent) == 1  # the same failure is not told again
-    assert set(check.serve.paths()) == ALLOWED
+    assert set(check.serve.ops()) == ALLOWED
 
 
 def test_a_failing_service_that_passes_its_one_probe_is_told_it_recovered(check, tmp_path):
     several(tmp_path, *[(tvdb, "") for tvdb in (111, 112)])
     refuse(check, 111, 112)
     check.run_check(NOW)
-    del check.serve.by_title[("/api/list-tracks", "show-111")]
+    del check.serve.by_title[("catalogue.list_tracks", "show-111")]
 
     result = check.run_check(NOW + timedelta(days=1))["services"]["RTLP"]
 
@@ -346,7 +416,7 @@ def test_a_search_that_cannot_run_is_skipped_not_failed(check, monkeypatch):
     assert result["ok"] is True and result["failed"] == []
     assert result["stages"]["search"]["ok"] is None and result["stages"]["search"]["message"]
     assert result["stages"]["list"]["ok"] and result["stages"]["tracks"]["ok"]
-    assert "/api/search" not in check.serve.paths() and check.sent == []
+    assert "catalogue.search" not in check.serve.ops() and check.sent == []
 
 
 def test_a_relayed_series_is_never_asked_through_its_relay(check, tmp_path):
@@ -364,7 +434,7 @@ def test_a_relayed_series_is_never_asked_through_its_relay(check, tmp_path):
         and results["CRAVE"]["skipped"] == "relay"
     )
     assert results["MLT"]["ok"] is None and results["MLT"]["failed"] == [] and results["MLT"]["stages"] == {}
-    sent = [payload for _, _, payload in check.serve.calls]
+    sent = [payload for _, payload in check.serve.calls]
     assert (
         sent
         and {p["service"] for p in sent} == {"RTLP"}
@@ -379,20 +449,20 @@ def test_a_relayed_series_is_never_asked_through_its_relay(check, tmp_path):
 
 
 def test_a_session_that_needs_a_person_is_a_sign_in_failure(check):
-    error = DownloaderError("RTLP through Downloader: HTTP 401: session expired")
-    error.status, error.error_code = 401, "AUTH_FAILED"
-    check.serve.replies["/api/list-tracks"] = error
+    check.serve.replies["catalogue.list_tracks"] = _err(
+        "RTLP through Downloader: HTTP 401: session expired", code=APIErrorCode.AUTH_FAILED
+    )
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
     assert result["failed"] == ["tracks"] and result["stages"]["tracks"]["code"] == "AUTH_FAILED"
-    assert set(check.serve.paths()) == ALLOWED  # no pairing started
+    assert set(check.serve.ops()) == ALLOWED  # no pairing started
 
 
 def test_a_stage_that_does_not_answer_times_out_and_the_others_still_run(check, monkeypatch):
     monkeypatch.setattr(check, "STAGE_TIMEOUT", 0.2)
     stuck = threading.Event()
-    check.serve.replies["/api/list-titles"] = lambda: stuck.wait(10) or {"titles": TITLES}
+    check.serve.replies["catalogue.list_titles"] = lambda: stuck.wait(10) or {"titles": TITLES}
 
     try:
         result = check.run_check(NOW)["services"]["RTLP"]
@@ -404,7 +474,7 @@ def test_a_stage_that_does_not_answer_times_out_and_the_others_still_run(check, 
 
 
 def test_each_service_has_its_own_result(check):
-    answers = iter([DownloaderError("x"), TRACKS])
+    answers = iter([_err("x"), TRACKS])
 
     def tracks():
         answer = next(answers)
@@ -412,7 +482,7 @@ def test_each_service_has_its_own_result(check):
             raise answer
         return answer
 
-    check.serve.replies["/api/list-tracks"] = tracks
+    check.serve.replies["catalogue.list_tracks"] = tracks
 
     results = check.run_check(NOW)["services"]
 
@@ -450,18 +520,18 @@ def test_a_change_is_notified_once_and_an_unchanged_failure_never_again(check):
     check.run_check(NOW)
     assert check.sent == []  # first run, all well
 
-    check.serve.replies["/api/list-tracks"] = DownloaderError("token 1 refused")
+    check.serve.replies["catalogue.list_tracks"] = _err("token 1 refused")
     check.run_check(NOW + timedelta(days=1))
     assert [(level, title) for level, title, _ in check.sent] == [
         ("error", "RTLP failed its daily check"),
         ("error", "MLT failed its daily check"),
     ]
 
-    check.serve.replies["/api/list-tracks"] = DownloaderError("token 2 refused")  # another words, the same failure
+    check.serve.replies["catalogue.list_tracks"] = _err("token 2 refused")  # another words, the same failure
     check.run_check(NOW + timedelta(days=2))
     assert len(check.sent) == 2
 
-    check.serve.replies["/api/list-tracks"] = TRACKS
+    check.serve.replies["catalogue.list_tracks"] = TRACKS
     check.run_check(NOW + timedelta(days=3))
     assert [(level, title) for level, title, _ in check.sent[2:]] == [
         ("success", "RTLP passes its daily check again"),
@@ -472,7 +542,7 @@ def test_a_change_is_notified_once_and_an_unchanged_failure_never_again(check):
 
 
 def test_a_first_run_that_fails_is_notified(check):
-    check.serve.replies["/api/search"] = DownloaderError("search is down")
+    check.serve.replies["catalogue.search"] = _err("search is down")
 
     check.run_check(NOW)
 
@@ -483,7 +553,7 @@ def test_a_first_run_that_fails_is_notified(check):
 
 
 def test_stored_and_sent_errors_hold_no_credentials_or_url_query(check, tmp_path):
-    check.serve.replies["/api/list-titles"] = DownloaderError(
+    check.serve.replies["catalogue.list_titles"] = _err(
         "RTLP: GET https://rtl.example/show?token=SECRET-1&x=2 failed. X-Secret-Key: SECRET-2 via http://user:SECRET-3@proxy:8080 "
         "then (https://cdn.example/seg.mp4?hdnea=fixture) and https://cdn.example/a.m3u8#frag-fixture"
     )
@@ -603,10 +673,10 @@ def test_a_service_only_a_season_page_uses_is_checked_too(check, tmp_path):
         "RTLP": True,
         "MLT": True,
     }
-    assert ("/api/list-titles", "page-2") in [
-        (path, (asked or {}).get("title_id")) for _, path, asked in check.serve.calls
+    assert ("catalogue.list_titles", "page-2") in [
+        (op, (asked or {}).get("title_id")) for op, asked in check.serve.calls
     ]
-    assert set(check.serve.paths()) <= ALLOWED
+    assert set(check.serve.ops()) <= ALLOWED
 
 
 def test_a_check_on_demand_waits_for_the_downloads_like_the_daily_one(check, monkeypatch):
@@ -625,95 +695,26 @@ def test_a_check_on_demand_waits_for_the_downloads_like_the_daily_one(check, mon
 
 def test_a_sign_in_failure_stands_while_its_stage_cannot_run(check, tmp_path):
     several(tmp_path, (111, ""))
-    error = DownloaderError("RTLP through Downloader: HTTP 401: session expired")
-    error.status, error.error_code = 401, "AUTH_FAILED"
-    check.serve.replies["/api/list-tracks"] = error
+    check.serve.replies["catalogue.list_tracks"] = _err(
+        "RTLP through Downloader: HTTP 401: session expired", code=APIErrorCode.AUTH_FAILED
+    )
     check.run_check(NOW)
 
-    check.serve.replies["/api/list-titles"] = DownloaderError("listing is down")  # the tracks cannot be asked for now
+    check.serve.replies["catalogue.list_titles"] = _err("listing is down")  # the tracks cannot be asked for now
     kept = check.run_check(NOW + timedelta(days=1))["services"]["RTLP"]
     assert (
         kept["failed"] == ["list", "tracks"] and kept["stages"]["tracks"]["code"] == "AUTH_FAILED"
     )  # still to sign in
 
-    check.serve.replies.update({"/api/list-titles": {"titles": TITLES}, "/api/list-tracks": TRACKS})
+    check.serve.replies.update({"catalogue.list_titles": {"titles": TITLES}, "catalogue.list_tracks": TRACKS})
     assert check.run_check(NOW + timedelta(days=2))["services"]["RTLP"]["ok"] is True
-
-
-def test_a_result_says_which_backend_it_was_checked_on(check, monkeypatch):
-    assert check.run_check(NOW)["services"]["RTLP"]["backend"] == ""  # the main downloader serve
-
-    monkeypatch.setattr(check.sync, "BACKENDS", {"vpn": check.serve})
-    assert check.run_check(NOW + timedelta(days=1))["services"]["RTLP"]["backend"] == "vpn"
-
-    error = DownloaderError("RTLP through Downloader: HTTP 401: session expired")
-    error.status, error.error_code = 401, "AUTH_FAILED"
-    check.serve.replies["/api/list-tracks"] = error  # a failure is its backend's too: a sign-in failure
-    failed = check.run_check(NOW + timedelta(days=2))["services"]["RTLP"]
-    assert (failed["ok"], failed["backend"]) == (False, "vpn")
-    check.serve.replies["/api/list-tracks"] = DownloaderError("boom")  # and one of every series tried
-    failed = check.run_check(NOW + timedelta(days=3))["services"]["RTLP"]
-    assert (failed["ok"], failed["backend"]) == (False, "vpn")
-
-
-def test_a_skipped_service_says_which_backend_it_is_on_too(check, tmp_path, monkeypatch):
-    several(tmp_path, (111, ", options: {--remote: true}"))  # RTLP only relayed
-    monkeypatch.setattr(check.sync, "BACKENDS", {"vpn": check.serve})
-
-    kept = check.run_check(NOW)["services"]["RTLP"]
-
-    assert (kept["skipped"], kept["backend"]) == (
-        "relay",
-        "vpn",
-    )  # the page shows a result on its backend's row only
-
-
-def test_a_failure_kept_from_another_backend_is_not_the_new_ones(check, tmp_path, monkeypatch):
-    several(tmp_path, (111, ""))
-    check.serve.replies["/api/search"] = DownloaderError("search is down")
-    assert check.run_check(NOW)["services"]["RTLP"]["failed"] == ["search"]  # on the main downloader serve
-
-    def down(wanted, keep=3600):
-        raise check.requests.ConnectionError("sonarr is down")
-
-    monkeypatch.setattr(check.sync, "BACKENDS", {"vpn": check.serve})  # the service is moved to another serve
-    monkeypatch.setattr(check.sync, "sonarr_series", down)  # and its search cannot run today
-    moved = check.run_check(NOW + timedelta(days=1))["services"]["RTLP"]
-
-    assert (moved["ok"], moved["failed"], moved["unresolved"]) == (
-        True,
-        [],
-        {},
-    )  # that serve never failed a search
-    # it is told as passing, without saying a search worked that could not run
-    assert check.sent[-1] == (
-        "success",
-        "RTLP passes its daily check again",
-        "Each stage that ran passed.",
-    )
-
-
-def test_a_failure_kept_from_another_backend_is_dropped_while_the_service_is_skipped(check, tmp_path, monkeypatch):
-    several(tmp_path, (111, ""))
-    check.serve.replies["/api/search"] = DownloaderError("search is down")
-    assert check.run_check(NOW)["services"]["RTLP"]["failed"] == ["search"]  # on the main downloader serve
-
-    several(tmp_path, (111, ", options: {--remote: true}"))  # only relayed now, and moved to another serve
-    monkeypatch.setattr(check.sync, "BACKENDS", {"vpn": check.serve})
-    kept = check.run_check(NOW + timedelta(days=1))["services"]["RTLP"]
-
-    assert (kept["skipped"], kept["backend"], kept["unresolved"]) == (
-        "relay",
-        "vpn",
-        {},
-    )
 
 
 def test_a_service_that_has_no_search_is_not_asked_to_search(check):
     searched = lambda since: [
-        payload["service"] for _, path, payload in check.serve.calls[since:] if path == "/api/search"
+        payload["service"] for op, payload in check.serve.calls[since:] if op == "catalogue.search"
     ]
-    check.serve.replies["/api/search"] = DownloaderError("Downloader: HTTP 400: search is not supported")
+    check.serve.replies["catalogue.search"] = _err("Downloader: HTTP 400: search is not supported")
     first = check.run_check(NOW)["services"]
     assert first["RTLP"]["failed"] == ["search"] and searched(0) == [
         "RTLP",
@@ -747,13 +748,13 @@ def test_a_catalogue_that_cannot_be_read_does_not_stop_the_search(check, tmp_pat
     def gone():
         for services in reads:
             return services
-        raise DownloaderError("downloader serve is unreachable")
+        raise _err("downloader serve is unreachable")
 
     check.serve.services = gone
 
     check.run_check(NOW)
 
-    assert "/api/search" in check.serve.paths()  # it cannot say the service has no search: asked
+    assert "catalogue.search" in check.serve.ops()  # it cannot say the service has no search: asked
 
 
 def test_a_run_that_cannot_start_frees_its_reservation_and_is_not_called_a_download(check, monkeypatch):
@@ -796,7 +797,7 @@ def test_the_probe_of_a_failing_service_moves_on_each_day_and_wraps_without_tell
         result = check.run_check(NOW + timedelta(days=day))["services"]["RTLP"]
         probed.append((result["tvdb"], result["ok"], result["tried"]))
     assert probed == [(111, False, 1), (112, False, 1)] and len(check.sent) == 1
-    del check.serve.by_title[("/api/list-tracks", "show-113")]
+    del check.serve.by_title[("catalogue.list_tracks", "show-113")]
 
     result = check.run_check(NOW + timedelta(days=3))["services"]["RTLP"]
 
@@ -809,23 +810,23 @@ def test_the_probe_of_a_failing_service_moves_on_each_day_and_wraps_without_tell
 
 def test_a_probe_that_fails_to_sign_in_asks_the_same_series_again(check, tmp_path):
     several(tmp_path, *[(tvdb, "") for tvdb in (111, 112)])
-    error = DownloaderError("HTTP 401: session expired")
-    error.status, error.error_code = 401, "AUTH_FAILED"
-    check.serve.by_title[("/api/list-tracks", "show-111")] = error
+    check.serve.by_title[("catalogue.list_tracks", "show-111")] = _err(
+        "HTTP 401: session expired", code=APIErrorCode.AUTH_FAILED
+    )
     assert check.run_check(NOW)["services"]["RTLP"]["next"] == 111
 
     result = check.run_check(NOW + timedelta(days=1))["services"]["RTLP"]
 
     assert (result["tvdb"], result["tried"], result["next"]) == (111, 1, 111)
-    assert "show-112" not in [(c[2] or {}).get("title_id") for c in check.serve.calls]
+    assert "show-112" not in [(c[1] or {}).get("title_id") for c in check.serve.calls]
 
 
 def test_the_sign_in_failure_of_a_later_series_is_the_result(check, tmp_path):
     several(tmp_path, *[(tvdb, "") for tvdb in (111, 112)])
     refuse(check, 111)
-    error = DownloaderError("HTTP 401: session expired")
-    error.status, error.error_code = 401, "AUTH_FAILED"
-    check.serve.by_title[("/api/list-tracks", "show-112")] = error
+    check.serve.by_title[("catalogue.list_tracks", "show-112")] = _err(
+        "HTTP 401: session expired", code=APIErrorCode.AUTH_FAILED
+    )
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
@@ -843,30 +844,26 @@ def test_the_sign_in_failure_of_a_later_series_is_the_result(check, tmp_path):
 
 def test_a_bare_401_ends_the_tries_too(check, tmp_path):
     several(tmp_path, *[(tvdb, "") for tvdb in (111, 112)])
-    error = DownloaderError("unauthorised")
-    error.status = 401
-    check.serve.by_title[("/api/list-tracks", "show-111")] = error
+    check.serve.by_title[("catalogue.list_tracks", "show-111")] = _err("unauthorised", code=APIErrorCode.AUTH_FAILED)
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
-    assert (result["tried"], result["stages"]["tracks"]["code"]) == (1, "HTTP_401")
+    assert (result["tried"], result["stages"]["tracks"]["code"]) == (1, "AUTH_FAILED")
 
 
 @pytest.mark.parametrize(
-    "path, reply, stage",
+    "op, reply, stage",
     [
-        ("/api/search", {"results": [None]}, "search"),
-        ("/api/search", ["unexpected"], "search"),
-        ("/api/list-titles", {"titles": ["unexpected"]}, "list"),
-        ("/api/list-titles", ["unexpected"], "list"),
-        ("/api/list-tracks", ["unexpected"], "tracks"),
-        ("/api/list-tracks", {"video": [None], "audio": []}, "tracks"),
+        ("catalogue.search", {"results": [None]}, "search"),
+        ("catalogue.search", ["unexpected"], "search"),
+        ("catalogue.list_titles", {"titles": ["unexpected"]}, "list"),
+        ("catalogue.list_titles", ["unexpected"], "list"),
+        ("catalogue.list_tracks", ["unexpected"], "tracks"),
+        ("catalogue.list_tracks", {"video": [None], "audio": []}, "tracks"),
     ],
 )
-def test_a_malformed_reply_fails_its_stage_and_the_other_services_are_still_checked(
-    check, tmp_path, path, reply, stage
-):
-    check.serve.replies[path] = reply
+def test_a_malformed_reply_fails_its_stage_and_the_other_services_are_still_checked(check, tmp_path, op, reply, stage):
+    check.serve.replies[op] = reply
 
     done = check.run_check(NOW)
 
@@ -879,17 +876,17 @@ def test_a_malformed_reply_fails_its_stage_and_the_other_services_are_still_chec
 
 
 @pytest.mark.parametrize(
-    "path, reply",
+    "op, reply",
     [
-        ("/api/search", {"results": False}),
-        ("/api/search", {"results": "none"}),
-        ("/api/list-titles", {"titles": 0}),
+        ("catalogue.search", {"results": False}),
+        ("catalogue.search", {"results": "none"}),
+        ("catalogue.list_titles", {"titles": 0}),
     ],
 )
-def test_a_reply_that_is_not_a_list_is_a_bad_reply_not_an_empty_one(check, path, reply):
-    check.serve.replies[path] = reply
+def test_a_reply_that_is_not_a_list_is_a_bad_reply_not_an_empty_one(check, op, reply):
+    check.serve.replies[op] = reply
 
-    stage = check.run_check(NOW)["services"]["RTLP"]["stages"]["search" if path == "/api/search" else "list"]
+    stage = check.run_check(NOW)["services"]["RTLP"]["stages"]["search" if op == "catalogue.search" else "list"]
 
     assert (stage["ok"], stage["code"]) == (False, "BAD_REPLY")
 
@@ -897,50 +894,23 @@ def test_a_reply_that_is_not_a_list_is_a_bad_reply_not_an_empty_one(check, path,
 def test_an_unexpected_exception_in_one_service_leaves_the_others_and_the_save(check, monkeypatch):
     real = check.check_series
 
-    def boom(backend, tag, *args, **kwargs):
+    def boom(engine, tag, *args, **kwargs):
         if tag == "RTLP":
             raise KeyError("odd")
-        return real(backend, tag, *args, **kwargs)
+        return real(engine, tag, *args, **kwargs)
 
     monkeypatch.setattr(check, "check_series", boom)
-    monkeypatch.setattr(check.sync, "BACKENDS", {"vpn": check.serve})
 
     done = check.run_check(NOW)
 
     assert done["services"]["RTLP"]["failed"] == ["search", "list", "tracks"] and done["services"]["MLT"]["ok"] is True
-    assert done["services"]["RTLP"]["backend"] == "vpn"  # shown on the row of the serve it failed on
+    assert done["services"]["RTLP"]["backend"] == ""
     assert check.read_results() == done
 
 
-def test_an_unexpected_exception_for_a_skipped_service_leaves_the_others_and_the_save(check, tmp_path, monkeypatch):
-    (tmp_path / "config.yaml").write_text(
-        "series:\n  111: {service: RTLP, title: show-1, options: {--remote: true}}\n"
-        "  222: {service: MLT, title: show-2}\nnotifications: {urls: []}\n"
-    )
-
-    monkeypatch.setattr(check.sync, "BACKENDS", {"vpn": check.serve})
-    assert check.run_check(NOW)["services"]["RTLP"]["backend"] == "vpn"
-
-    def which(tag, config=None):
-        if tag == "RTLP":
-            raise KeyError("services")  # a catalogue that is not one
-        return check.serve
-
-    monkeypatch.setattr(check.sync, "backend_for", which)
-
-    done = check.run_check(NOW + timedelta(days=1))
-
-    # nothing of it was asked: it stays skipped, on the serve it was last known on, not failed at stages that never ran
-    assert (
-        done["services"]["RTLP"]["skipped"],
-        done["services"]["RTLP"]["backend"],
-    ) == ("relay", "vpn")
-    assert done["services"]["MLT"]["ok"] is True and check.read_results() == done
-
-
 def test_a_failing_service_that_is_skipped_or_cannot_search_is_not_announced_as_recovered(check, tmp_path, monkeypatch):
-    check.serve.by_title[("/api/search", None)] = DownloaderError("search is down")
-    check.serve.replies["/api/search"] = DownloaderError("search is down")
+    check.serve.by_title[("catalogue.search", None)] = _err("search is down")
+    check.serve.replies["catalogue.search"] = _err("search is down")
     check.run_check(NOW)
     told = len(check.sent)  # RTLP and MLT failed their search
     assert told == 2
@@ -970,7 +940,7 @@ def test_a_failure_stays_unresolved_through_skips_and_its_recovery_is_told_once(
     def down(wanted, keep=3600):
         raise check.requests.ConnectionError("sonarr is down")
 
-    check.serve.replies["/api/search"] = DownloaderError("search is down")
+    check.serve.replies["catalogue.search"] = _err("search is down")
     check.run_check(NOW)
     assert told() == [("error", "RTLP failed its daily check")]
 
@@ -1001,7 +971,7 @@ def test_a_failure_stays_unresolved_through_skips_and_its_recovery_is_told_once(
     kept = check.run_check(NOW + timedelta(days=4))["services"]["RTLP"]
     assert (kept["ok"], kept["failed"]) == (False, ["search"]) and len(check.sent) == 1
 
-    check.serve.replies["/api/search"] = {"results": [{"title": "Show", "id": "show-111"}]}
+    check.serve.replies["catalogue.search"] = {"results": [{"title": "Show", "id": "show-111"}]}
     monkeypatch.setattr(check.sync, "sonarr_series", named)
     passed = check.run_check(NOW + timedelta(days=5))["services"]["RTLP"]
     assert passed["ok"] is True and passed["unresolved"] == {}
@@ -1020,7 +990,7 @@ def test_a_service_only_programmes_series_use_is_shown_as_skipped_not_left_out(c
 
     assert results["RTLP"]["ok"] is True
     assert results["IP"]["skipped"] == "programmes" and results["IP"]["ok"] is None and results["IP"]["stages"] == {}
-    assert {payload["service"] for _, _, payload in check.serve.calls} == {"RTLP"} and check.sent == []
+    assert {payload["service"] for _, payload in check.serve.calls} == {"RTLP"} and check.sent == []
 
 
 @pytest.mark.parametrize(
@@ -1034,7 +1004,7 @@ def test_a_service_only_programmes_series_use_is_shown_as_skipped_not_left_out(c
     ],
 )  # a fragment that carries a value, path or not
 def test_every_shape_of_url_loses_its_query_and_fragment(check, tmp_path, text):
-    check.serve.replies["/api/list-titles"] = DownloaderError(text)
+    check.serve.replies["catalogue.list_titles"] = _err(text)
 
     check.run_check(NOW)
 
@@ -1046,7 +1016,7 @@ def test_every_shape_of_url_loses_its_query_and_fragment(check, tmp_path, text):
 def test_a_stage_that_never_answers_leaves_no_thread_that_holds_up_the_shutdown(check, monkeypatch):
     monkeypatch.setattr(check, "STAGE_TIMEOUT", 0.2)
     stuck = threading.Event()
-    check.serve.replies["/api/list-titles"] = lambda: stuck.wait(10) or {"titles": TITLES}
+    check.serve.replies["catalogue.list_titles"] = lambda: stuck.wait(10) or {"titles": TITLES}
     try:
         check.run_check(NOW)
         stages = [t for t in threading.enumerate() if t.name == "service-check-stage" and t.is_alive()]
@@ -1060,9 +1030,7 @@ def test_every_request_is_bounded_by_the_stage_timeout(check, monkeypatch):
 
     check.run_check(NOW)
 
-    assert check.serve.timeouts and all(
-        connect <= 5 and read <= 30 for connect, read in check.serve.timeouts
-    )  # list-tracks included
+    assert check.serve.timeouts and all(timeout is not None and timeout <= 30 for timeout in check.serve.timeouts)
 
 
 def test_remote_and_server_are_taken_out_of_every_request(check):
@@ -1072,40 +1040,37 @@ def test_remote_and_server_are_taken_out_of_every_request(check):
         "options": {"--remote": True, "--server": "far"},
     }
     config = check.sync.read_file()
-    assert check.sync.serve_params(control, config, check.serve)["remote"] is True  # the series does ask for a relay
+    assert (
+        check.sync.serve_params(control, config, check.serve.engine)["remote"] is True
+    )  # the series does ask for a relay
 
-    stages = check.check_series(check.serve, "RTLP", control, config, "Show", True)
+    stages = check.check_series(check.serve.engine, "RTLP", control, config, "Show", True)
 
     assert all(stage["ok"] for stage in stages.values())
-    assert check.serve.calls and all("remote" not in p and "server" not in p for _, _, p in check.serve.calls)
+    assert check.serve.calls and all("remote" not in p and "server" not in p for _, p in check.serve.calls)
 
 
 def test_every_request_signs_in_as_downloader_yaml_says_but_never_relays(check, monkeypatch):
     # #326: a check sent without downstream.yaml's dl: profile and proxy could fail a service its downloads reach
-    monkeypatch.setattr(
-        check.serve,
-        "dl_config",
-        lambda: {
-            "profile": "yaml",
-            "proxy": "http://yaml:3128",
-            "remote": True,
-            "server": "far",
-            "RTLP": {"no_proxy": True},
-        },
-    )
+    check.serve.dl_config = lambda: {
+        "profile": "yaml",
+        "proxy": "http://yaml:3128",
+        "remote": True,
+        "server": "far",
+        "RTLP": {"no_proxy": True},
+    }
 
     check.run_check(NOW)
 
-    sent = {(p["service"], p.get("profile"), p.get("proxy"), p.get("no_proxy")) for _, _, p in check.serve.calls}
+    sent = {(p["service"], p.get("profile"), p.get("proxy"), p.get("no_proxy")) for _, p in check.serve.calls}
     assert sent == {
         ("RTLP", "yaml", None, True),
         ("MLT", "yaml", "http://yaml:3128", None),
     }
-    assert all("remote" not in p and "server" not in p for _, _, p in check.serve.calls)
+    assert all("remote" not in p and "server" not in p for _, p in check.serve.calls)
 
 
-@responses.activate
-def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp_path, monkeypatch):
+def test_a_full_run_makes_only_the_documented_engine_calls(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     (tmp_path / "config.yaml").write_text(
         "series:\n  111: {service: RTLP, title: show-1}\n  222: {service: MLT, title: show-2}\nnotifications: {urls: []}\n"
@@ -1113,19 +1078,17 @@ def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp
     from downstream.web import servicecheck
 
     check = importlib.reload(servicecheck)
-    for name in ("services", "dl_config"):  # not load()'s fakes
-        monkeypatch.setattr(
-            sync.DOWNLOADER,
-            name,
-            types.MethodType(getattr(sync.Downloader, name), sync.DOWNLOADER),
-        )
-    sync.DOWNLOADER.configure(
-        {
-            "downloader_mode": "remote",
-            "downloader_url": "http://serve:8888",
-            "downloader_api_key": "k" * 40,
-        }
+    fake = FakeEngine(
+        services=[{"tag": "RTLP", "cli_params": []}, {"tag": "MLT", "cli_params": []}],
+        config=EngineConfig(dl={"profile": "yaml"}, cdm={}),
+        search_results={
+            ("RTLP", "Show"): [{"title": "Show", "id": "show-1"}],
+            ("MLT", "Show"): [{"title": "Show", "id": "show-2"}],
+        },
+        titles={("RTLP", "show-1"): TITLES, ("MLT", "show-2"): TITLES},
+        tracks={("RTLP", "show-1"): TRACKS, ("MLT", "show-2"): TRACKS},
     )
+    sync.set_engine(fake)
     monkeypatch.setattr(
         sync,
         "sonarr_series",
@@ -1133,29 +1096,6 @@ def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp
     )
     monkeypatch.setattr(sync, "notify", lambda *a, **k: True)
     monkeypatch.setattr(sync, "slot_active", {})
-    recorded: list[tuple[str, str, dict | None]] = []
-
-    def fake_call(method, path, **kwargs):
-        body = kwargs.get("json")
-        recorded.append((method, path, body))
-        if (method, path) == ("GET", "/api/services"):
-            return {
-                "services": [
-                    {"tag": "RTLP", "cli_params": []},
-                    {"tag": "MLT", "cli_params": []},
-                ]
-            }
-        if (method, path) == ("GET", "/api/config"):
-            return {"config": {"dl": {"profile": "yaml"}}}
-        if (method, path) == ("POST", "/api/search"):
-            return {"results": [{"title": "Show", "id": "show-1"}]}
-        if (method, path) == ("POST", "/api/list-titles"):
-            return {"titles": TITLES}
-        if (method, path) == ("POST", "/api/list-tracks"):
-            return TRACKS
-        raise AssertionError(f"Unexpected call: {method} {path}")
-
-    monkeypatch.setattr(sync.DOWNLOADER, "call", fake_call)
 
     done = check.run_check(NOW)
 
@@ -1163,15 +1103,15 @@ def test_a_full_run_makes_only_the_documented_requests_to_a_cold_real_client(tmp
         "RTLP": True,
         "MLT": True,
     }
-    asked = {(method, path) for method, path, _ in recorded}
+    asked = {op for op, _, _ in fake.calls}
     assert asked == {
-        ("GET", "/api/services"),
-        ("GET", "/api/config"),
-        ("POST", "/api/search"),
-        ("POST", "/api/list-titles"),
-        ("POST", "/api/list-tracks"),
+        "catalogue.list_services",
+        "system.config",
+        "catalogue.search",
+        "catalogue.list_titles",
+        "catalogue.list_tracks",
     }
-    assert not [
-        path for _, path in asked if path.startswith(("/api/session", "/api/download", "/api/remote", "/api/cdm"))
-    ]
-    assert all(body["profile"] == "yaml" for method, _, body in recorded if method == "POST")
+    assert not [op for op in asked if op.startswith(("auth.", "jobs.", "cdm."))]
+    for op, _args, kwargs in fake.calls:
+        if op in ALLOWED:
+            assert (kwargs.get("options") or {}).get("profile") == "yaml"
