@@ -109,12 +109,37 @@ SETTINGS_FROM_ENV: dict[str, str] = {
 ConfigStamp = tuple[str, tuple[int, int, int]] | tuple[()]
 
 
-def _freeze_value(value: Any) -> Any:
-    """Recursively freeze dicts and lists so read-only snapshot views cannot mutate cached state."""
+def _freeze_value(value: Any, *, _active: set[int] | None = None, strict: bool = False) -> Any:
+    """Recursively freeze dicts and lists so read-only snapshot views cannot mutate cached state.
+
+    Distinguishes true container cycles (active ancestor on the recursion stack) from non-cyclic
+    shared YAML aliases. When ``strict=True``, raises ``ValueError`` on a cycle; otherwise replaces
+    cyclic back-edges with ``None`` so hand-edited files cannot brick config/auth reads.
+    """
     if isinstance(value, dict):
-        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+        obj_id = id(value)
+        active = _active if _active is not None else set()
+        if obj_id in active:
+            if strict:
+                raise ValueError("Cyclic configuration structure is not allowed")
+            return None
+        active.add(obj_id)
+        try:
+            return MappingProxyType({k: _freeze_value(v, _active=active, strict=strict) for k, v in value.items()})
+        finally:
+            active.remove(obj_id)
     if isinstance(value, list):
-        return tuple(_freeze_value(v) for v in value)
+        obj_id = id(value)
+        active = _active if _active is not None else set()
+        if obj_id in active:
+            if strict:
+                raise ValueError("Cyclic configuration structure is not allowed")
+            return None
+        active.add(obj_id)
+        try:
+            return tuple(_freeze_value(v, _active=active, strict=strict) for v in value)
+        finally:
+            active.remove(obj_id)
     return value
 
 
@@ -452,9 +477,16 @@ class ConfigStore:
         *,
         writer: Callable[[Path, str, int], None] | None = None,
     ) -> None:
-        """Atomically persist YAML with mode 0600, publish its verified stamp, and fire write hooks."""
+        """Validate, atomically persist YAML with mode 0600, publish its verified stamp, and fire write hooks."""
+        committed_data = copy.deepcopy(config)
+        # Validate snapshot freezeability (rejecting cyclic YAML aliases) before modifying disk.
+        _freeze_value(committed_data, strict=True)
+        committed_settings = SettingsSnapshot.from_settings(
+            self.load_settings(committed_data),
+            data_dir=self.data_dir(),
+        )
         target = self.config_path()
-        dump = yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
+        dump = yaml.safe_dump(committed_data, allow_unicode=True, sort_keys=False)
         (writer or write_atomic)(target, dump, PRIVATE)
         committed_stamp: ConfigStamp = ("__written__", (0, 0, 0))
         try:
@@ -465,11 +497,6 @@ class ConfigStore:
                 committed_stamp = pre_stamp
         except OSError:
             pass
-        committed_data = copy.deepcopy(config)
-        committed_settings = SettingsSnapshot.from_settings(
-            self.load_settings(committed_data),
-            data_dir=self.data_dir(),
-        )
         with self._cache_lock:
             self._generation += 1
             gen = self._generation

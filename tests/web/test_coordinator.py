@@ -442,6 +442,8 @@ def test_build_app_accepts_isolated_coordinator(tmp_path: Path, monkeypatch: pyt
     app = web.build_app(coordinator=isolated)
     assert app["_coordinator"] is isolated
     assert app["_explicit_engine"] is fake
+    assert app["engine"] is fake
+    assert all(sub["engine"] is fake for sub in app._subapps if "engine" in sub)
     assert web.COORDINATOR is not isolated
     assert "watch_queue" in isolated.loops.names()
 
@@ -761,3 +763,58 @@ def test_isolated_unqueue_custom_loop_registration_and_out_of_order_executor(
         assert getattr(loop, "_default_executor", None) is orig
 
     asyncio.run(exercise_executors())
+
+
+def test_cyclic_yaml_rejected_on_write_and_backup_but_shared_aliases_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from aiohttp import web as aiohttp_web
+
+    web = _reload_web(tmp_path, monkeypatch)
+    cfg_path = tmp_path / "store_cfg.yaml"
+    store = ConfigStore(cfg_path, data_dir=tmp_path)
+    store.write({"settings": {"country": "AU"}})
+
+    # Non-cyclic shared YAML alias must succeed.
+    shared_alias_yaml = "settings:\n  meta: &shared\n    k: 1\n  meta2: *shared\n  country: AU\n"
+    parsed_shared = web.backup_data(shared_alias_yaml)
+    assert parsed_shared["settings"]["meta2"] == {"k": 1}
+
+    # Cyclic YAML backup must be rejected with 400 before touching disk.
+    cyclic_yaml = "settings:\n  loop: &self\n    ref: *self\n  country: AU\n"
+    with pytest.raises(aiohttp_web.HTTPBadRequest) as exc_info:
+        web.backup_data(cyclic_yaml)
+    assert "cyclic" in (exc_info.value.text or "")
+
+    # Direct ConfigStore.write() with cyclic structure rejects before writing disk.
+    cyclic_dict: dict = {"settings": {"country": "AU"}}
+    cyclic_dict["settings"]["self"] = cyclic_dict["settings"]
+    with pytest.raises(ValueError, match="Cyclic"):
+        store.write(cyclic_dict)
+    assert store.read_copy()["settings"]["country"] == "AU"
+
+    # A hand-edited cyclic file already on disk must not crash snapshot() or read_auth().
+    cfg_path.write_text("auth:\n  password: hash\nsettings:\n  loop: &self\n    ref: *self\n", encoding="utf8")
+    os.utime(cfg_path, ns=(time.time_ns() + 4 * 10**9,) * 2)
+    assert store.read_auth() == {"password": "hash"}
+    assert store.read_raw()["settings"]["loop"]["ref"] is None
+
+
+def test_logout_others_rejects_session_revoked_before_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from aiohttp import web as aiohttp_web
+
+    web = _reload_web(tmp_path, monkeypatch)
+    old_auth = {"password": web.hash_password("password1"), "secret": "old-secret"}
+    stale_cookie = web.session_value(old_auth)
+    # Simulate another request rotating the secret before logout_others enters CONFIG_LOCK.
+    web.write_config({"auth": {**old_auth, "secret": "rotated-secret"}, "settings": {}})
+
+    req = SimpleNamespace(
+        secure=False,
+        headers={},
+        cookies={web.SESSION_COOKIE: stale_cookie},
+        app={"_coordinator": web.COORDINATOR},
+    )
+    with pytest.raises(aiohttp_web.HTTPUnauthorized):
+        asyncio.run(web.logout_others(req))
+    assert web.read_config()["auth"]["secret"] == "rotated-secret"

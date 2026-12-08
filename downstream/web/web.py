@@ -69,7 +69,7 @@ from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import (
     sync as sonarr_sync,
 )  # the schedule shows the very downloads the sync will ask for
-from downstream.web.config_store import ConfigStore
+from downstream.web.config_store import ConfigStore, _freeze_value
 from downstream.web.coordinator import AudioPass, JobCoordinator
 
 HERE = Path(__file__).parent
@@ -4933,6 +4933,10 @@ def backup_data(text: str, passphrase: str = "") -> dict:
         raise web.HTTPBadRequest(text="Not a DownStream backup: the file is not valid YAML") from None
     if problem := backup_problem(data):
         raise web.HTTPBadRequest(text=problem)
+    try:
+        _freeze_value(data, strict=True)
+    except ValueError:
+        raise web.HTTPBadRequest(text="Not a DownStream backup: cyclic YAML references are not allowed") from None
     data = strip_legacy_web_keys({k: data[k] for k in BACKUP_KEYS if k in data})
     # series by number, as the sync looks them up: a hand-edited '71663' is the same series (backup_problem checked them)
     if "series" in data and data["series"] is not None:
@@ -12108,6 +12112,8 @@ async def logout_others(request):
     def _rotate_secret() -> dict:
         with CONFIG_LOCK:
             config = read_config()
+            if request.cookies.get(SESSION_COOKIE) and not logged_in(request, config["auth"]):
+                raise web.HTTPUnauthorized(text="Sign in required")
             config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
             write_config(config)
             auth = config["auth"]
@@ -12627,15 +12633,18 @@ def build_app(**options) -> web.Application:
         ui_on_startup=[restore_queue],
         **options,
     )
-    built["_coordinator"] = coordinator
+    target_apps: list[web.Application] = [built]
+    for sub in getattr(built, "_subapps", ()):
+        if sub not in target_apps:
+            target_apps.append(sub)
     for sub_key in ("ui_app", "v1_app", "api_app"):
-        if sub_key in built:
-            built[sub_key]["_coordinator"] = coordinator
-    if explicit_engine is not None:
-        built["_explicit_engine"] = explicit_engine
-        for sub_key in ("ui_app", "v1_app", "api_app"):
-            if sub_key in built:
-                built[sub_key]["_explicit_engine"] = explicit_engine
+        if (sub := built.get(sub_key)) is not None and sub not in target_apps:
+            target_apps.append(sub)
+    for target in target_apps:
+        target["_coordinator"] = coordinator
+        if explicit_engine is not None:
+            target["_explicit_engine"] = explicit_engine
+            target["engine"] = explicit_engine
     return built
 
 
