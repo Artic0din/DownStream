@@ -1,0 +1,41 @@
+services:
+  downstream:
+    image: ghcr.io/artic0din/downstream:latest
+    container_name: downstream
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    ports:
+      # Bound to loopback by default; place a TLS reverse proxy in front for remote access
+      # or set BIND_HOST=0.0.0.0 only on a trusted LAN.
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-8788}:8788"
+    environment:
+      HOME: /data
+      TZ: "${TZ:-Australia/Melbourne}"
+      DOWNSTREAM_CONFIG_DIR: /config
+      DOWNSTREAM_DATA_DIR: /data
+      DOWNSTREAM_DATA: /data
+      DOWNSTREAM_DOWNLOADS: /downloads
+      DOWNLOADS: /downloads
+      SONARR_URL: "${SONARR_URL:-}"
+      SONARR_API_KEY: "${SONARR_API_KEY:-}"
+      SONARR_DOWNLOADS: "${SONARR_DOWNLOADS:-/downloads}"
+      SETUP_TOKEN: "${SETUP_TOKEN:-}"
+    volumes:
+      # Private config, CDMs (WVDs/, PRDs/), and Cookies/ stay outside Git in CONFIG_DIR.
+      - "${CONFIG_DIR:-./config}:/config"
+      # Persistent UI/scheduler state, cache, logs, and temporary working files.
+      - "${DATA_DIR:-./data}:/data"
+      # Shared downloads folder visible to Sonarr.
+      - "${DOWNLOADS_DIR:-./downloads}:/downloads"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8788\")}/health', timeout=4)",
+        ]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

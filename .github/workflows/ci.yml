@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -93,6 +94,10 @@ jobs:
             -m "not live and not slow and not process" -q
       - name: Verify forward/reverse & timezone baseline parity
         run: uv run python tools/ci/check_baseline_parity.py compare baseline/unit-forward-melbourne.json baseline/unit-reverse-utc.json
+      - name: Unified server and container packaging tests
+        env:
+          TZ: Australia/Melbourne
+        run: uv run pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py tests/test_backup_secret_redaction.py tests/test_unified_in_process_runtime.py tests/test_container_packaging.py -q
       - name: Offline process tests
         env:
           TZ: Australia/Melbourne
@@ -141,3 +146,118 @@ jobs:
           name: test-baseline-playwright
           path: baseline/
           retention-days: 14
+
+  docker-build-and-smoke:
+    needs: [lint-and-security, test-unit, test-playwright]
+    if: github.event_name != 'push' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build unified linux/amd64 image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --pull \
+            --build-arg "SOURCE_REVISION=${GITHUB_SHA}" \
+            -t downstream-ci:smoke \
+            .
+      - name: Audit layers and smoke-test container under --user 1026:100
+        run: python3 tools/ci/verify_container_runtime.py downstream-ci:smoke --user 1026:100
+
+  docker-publish:
+    needs: [lint-and-security, test-unit, test-playwright]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: ghcr-publish
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate release tag version (>= v1.0.0)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          semver_re='^v[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if ! [[ "${GITHUB_REF_NAME}" =~ ${semver_re} ]]; then
+            echo "Refusing to publish tag ${GITHUB_REF_NAME}: must be OCI-valid SemVer >= v1.0.0 (e.g. v1.6.0)" >&2
+            exit 1
+          fi
+      - name: Build unified linux/amd64 image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --pull \
+            --build-arg "SOURCE_REVISION=${GITHUB_SHA}" \
+            -t downstream-ci:smoke \
+            .
+      - name: Audit layers and smoke-test container under --user 1026:100
+        run: python3 tools/ci/verify_container_runtime.py downstream-ci:smoke --user 1026:100
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push smoke-tested image and promote exact digest
+        run: |
+          set -euo pipefail
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner}/downstream"
+          sha_tag="${image}:sha-${GITHUB_SHA}"
+
+          # Push the exact local image verified by verify_container_runtime.py (no rebuild).
+          docker tag downstream-ci:smoke "${sha_tag}"
+          docker push "${sha_tag}"
+
+          expected_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${sha_tag}")"
+          test -n "${expected_digest}"
+          digest_ref="${image}@${expected_digest}"
+
+          promoted=()
+          create_args=(--prefer-index=false)
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            create_args+=(--tag "${image}:latest")
+            promoted+=("${image}:latest")
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            create_args+=(--tag "${image}:${version}")
+            promoted+=("${image}:${version}")
+            if [[ "${version}" != *-* ]]; then
+              create_args+=(--tag "${image}:latest")
+              promoted+=("${image}:latest")
+            fi
+          fi
+
+          docker buildx imagetools create "${create_args[@]}" "${digest_ref}"
+          for tag in "${promoted[@]}"; do
+            actual_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${tag}")"
+            if [ "${actual_digest}" != "${expected_digest}" ]; then
+              echo "Digest mismatch for ${tag}: expected ${expected_digest}, got ${actual_digest}" >&2
+              exit 1
+            fi
+          done
+
+          {
+            echo "### Published DownStream Image"
+            echo ""
+            echo "- Verified immutable digest: \`${digest_ref}\`"
+            echo "- Commit SHA tag: \`${sha_tag}\`"
+            for tag in "${promoted[@]}"; do
+              echo "- Promoted tag: \`${tag}\`"
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"

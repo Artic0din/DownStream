@@ -68,6 +68,8 @@ jobs:
             --ignore=tests/web/beta \
             -m "not live and not slow and not process" -q
           uv run python tools/ci/check_baseline_parity.py compare baseline/unit-forward-melbourne.json baseline/unit-reverse-utc.json
+          TZ=Australia/Melbourne \
+            uv run pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py tests/test_backup_secret_redaction.py tests/test_unified_in_process_runtime.py tests/test_container_packaging.py -q
           TZ=Australia/Melbourne DOWNSTREAM_BASELINE_OUT=baseline/process-melbourne.json \
             uv run pytest -c pyproject.toml -p tools.ci.baseline_plugin tests/downloader -m "process" -q
 
