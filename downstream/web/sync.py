@@ -2122,7 +2122,7 @@ def _authentication_setup_control(service: str) -> tuple[dict, dict]:
 
 
 def start_authentication_setup(service: str, backend: str = "") -> dict:
-    """Start or reuse one provider authentication session for a configured control title."""
+    """Start or reuse one sign-in-only provider authentication session for a configured service."""
     if not AUTHENTICATION_SERVICE_RE.fullmatch(service) or (
         backend and not AUTHENTICATION_BACKEND_RE.fullmatch(backend)
     ):
@@ -2174,7 +2174,7 @@ def start_authentication_setup(service: str, backend: str = "") -> dict:
             "/api/session/create",
             json={
                 "service": service,
-                "title_id": control["title"],
+                "auth_only": True,
                 **serve_params(control, config, owner),
             },
         )
@@ -2265,7 +2265,8 @@ def authentication_setups() -> list[dict]:
             if observation and observation["state"] == "fallback":
                 session = {**session, "fallback": observation}
             session.pop("error", None)
-            if observation and observation["state"] in TERMINAL_AUTHENTICATION_STATES:
+            still_authenticating = payload.get("status") == "authenticating"
+            if observation and observation["state"] in TERMINAL_AUTHENTICATION_STATES and not still_authenticating:
                 try:
                     terminal = {
                         **session,
@@ -2278,6 +2279,8 @@ def authentication_setups() -> list[dict]:
                     continue
                 results.append(_finish_authentication_setup(key, terminal))
                 continue
+            if still_authenticating and result.get("state") in TERMINAL_AUTHENTICATION_STATES:
+                result = {"service": session["service"], "backend": session["backend"], "state": "authenticating"}
             _checkpoint_authentication_setup(key, session)
             results.append(result)
     _retry_authentication_cleanups()

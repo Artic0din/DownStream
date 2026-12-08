@@ -3839,8 +3839,10 @@ def resolve_handler_proxy(
     """The proxy and the proxy providers for an API request, from :func:`api_proxy.decide`.
 
     ``server_login`` is a remote session's settled answer to whether it signs in a server login (a server account or
-    the server's own login), which takes no proxy URI; without it the caller's key decides.
+    the server's own login), which takes no proxy URI from external clients; in-process internal requests use the
+    operator's own configured proxy settings, and without ``server_login`` the caller's key decides.
     """
+    internal_request = bool(request is not None and getattr(request, "_is_internal", False))
     return api_proxy.decide(
         proxy_grant(request),
         normalized_service,
@@ -3848,7 +3850,13 @@ def resolve_handler_proxy(
         data.get("client_region"),
         data.get("no_proxy", False),
         server_account=lambda: (
-            server_account_for(request_policy(request), normalized_service) if server_login is None else server_login
+            False
+            if internal_request
+            else (
+                server_account_for(request_policy(request), normalized_service)
+                if server_login is None
+                else server_login
+            )
         ),
     )
 

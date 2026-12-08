@@ -2545,7 +2545,7 @@ def test_authentication_setup_uses_the_control_titles_profile_and_proxy(tmp_path
             {
                 "json": {
                     "service": "RTLP",
-                    "title_id": "https://rtl/show",
+                    "auth_only": True,
                     "profile": "viewer",
                     "proxy": "au",
                 }
@@ -2611,7 +2611,7 @@ def test_authentication_setup_uses_the_selected_backends_service_option_types(tm
             {
                 "json": {
                     "service": "RTLP",
-                    "title_id": "https://rtl/show",
+                    "auth_only": True,
                     "service_params": {
                         "count": 7,
                         "ratio": 1.5,
@@ -2643,7 +2643,7 @@ def test_authentication_setup_restores_after_reload_and_keeps_approval_transient
             {
                 "json": {
                     "service": "RTLP",
-                    "title_id": "https://rtl/show",
+                    "auth_only": True,
                     "service_params": {"movie": True},
                 }
             },
@@ -2744,9 +2744,56 @@ def test_authentication_setup_uses_a_configured_programme_url_when_the_series_ha
         (
             "POST",
             "/api/session/create",
-            {"json": {"service": "RTLP", "title_id": programme_url}},
+            {"json": {"service": "RTLP", "auth_only": True}},
         )
     ]
+
+
+def test_authentication_setup_waits_while_session_is_still_authenticating(tmp_path, monkeypatch):
+    """Do not delete the session or finish setup while status is still 'authenticating' so login cookies finish saving."""
+    sync = load(tmp_path, monkeypatch)
+    replies = iter(
+        [
+            {"session_id": "session-one", "status": "authenticating"},
+            {
+                "status": "authenticating",
+                "authentication": {"state": "authenticated", "method": "cookies"},
+            },
+            {
+                "status": "authenticated",
+                "authentication": {"state": "authenticated", "method": "cookies"},
+            },
+            {"status": "ok"},
+        ]
+    )
+    calls = []
+
+    def call(method, path, **kwargs):
+        calls.append((method, path))
+        return next(replies)
+
+    monkeypatch.setattr(sync.DOWNLOADER, "call", call)
+    sync.start_authentication_setup("RTLP")
+
+    assert sync.authentication_setups() == [{"service": "RTLP", "backend": "", "state": "authenticating"}]
+    assert calls == [
+        ("POST", "/api/session/create"),
+        ("GET", "/api/session/session-one/prompt"),
+    ]
+    assert "RTLP" in sync._read_authentication_setups()
+    assert sync.read_authentication_observations() == {}
+
+    assert sync.authentication_setups() == [
+        {"service": "RTLP", "backend": "", "state": "authenticated", "method": "cookies"}
+    ]
+    assert calls == [
+        ("POST", "/api/session/create"),
+        ("GET", "/api/session/session-one/prompt"),
+        ("GET", "/api/session/session-one/prompt"),
+        ("DELETE", "/api/session/session-one"),
+    ]
+    assert sync._read_authentication_setups() == {}
+    assert sync.read_authentication_observations()[""]["RTLP"]["state"] == "validated"
 
 
 def test_authentication_setup_reuses_concurrent_start_and_cancels_without_retaining_input(tmp_path, monkeypatch):
