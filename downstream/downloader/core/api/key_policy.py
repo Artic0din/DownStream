@@ -71,26 +71,84 @@ class KeyCdmConfig:
         return getattr(config, name)
 
 
+_internal_policy_cache: tuple[int, KeyPolicy] | None = None
+
+
+def invalidate_internal_policy() -> None:
+    """Clear the cached internal KeyPolicy (called on Engine config reload)."""
+    global _internal_policy_cache
+    _internal_policy_cache = None
+
+
 @dataclass(frozen=True)
 class KeyPolicy:
-    """What one API key may do, built from its ``serve.users`` entry and the ``serve`` block around it.
+    """What one API key or in-process caller may do, built from ``serve.users`` and ``serve``.
 
-    ``entry`` is None for an API key with no entry: the ``api_secret``, any caller in no-key mode, and a call with
-    no request. Such an API key is admin and holds every grant except ``server_proxy``, which only an entry gives.
+    ``entry`` is None for an API key with no entry: the ``api_secret``, any caller in no-key mode,
+    a call with no request, or an in-process internal caller (``is_internal=True``).
+    An unconfigured external key holds every grant except ``server_proxy``; an internal policy
+    holds every grant including ``server_proxy`` with zero per-call disk scans.
     """
 
     entry: dict[str, Any] | None = None
     serve: dict[str, Any] = field(default_factory=dict, repr=False)
+    is_internal: bool = False
+    caller_key: str | None = field(default=None, repr=False, compare=False)
+    remote_addr: str | None = field(default=None, repr=False, compare=False)
+    client_id: str | None = field(default=None, repr=False, compare=False)
+    debug_api: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
-    def of(cls, api_key: str | None, serve: dict[str, Any] | None = None) -> KeyPolicy:
+    def internal(cls, serve: dict[str, Any] | None = None) -> KeyPolicy:
+        """Return the cached full-privilege policy for local in-process callers (zero disk I/O)."""
+        global _internal_policy_cache
+        if serve is not None:
+            return cls(entry=None, serve=serve, is_internal=True, remote_addr="127.0.0.1")
+        live = _serve(None)
+        live_id = id(live)
+        cached = _internal_policy_cache
+        if cached is not None and cached[0] == live_id:
+            return cached[1]
+        policy = cls(entry=None, serve=live, is_internal=True, remote_addr="127.0.0.1")
+        _internal_policy_cache = (live_id, policy)
+        return policy
+
+    @classmethod
+    def of(
+        cls,
+        api_key: str | None,
+        serve: dict[str, Any] | None = None,
+        *,
+        remote_addr: str | None = None,
+        client_id: str | None = None,
+        debug_api: bool = False,
+    ) -> KeyPolicy:
         """The policy of ``api_key`` in ``serve`` (the live config when None); a malformed entry grants nothing."""
         serve = _serve(serve)
         table = users_table(serve)
         if not api_key or api_key not in table:
-            return cls(None, serve)
+            return cls(
+                None,
+                serve,
+                caller_key=api_key,
+                remote_addr=remote_addr,
+                client_id=client_id,
+                debug_api=debug_api,
+            )
         entry = table[api_key]
-        return cls(entry if isinstance(entry, dict) else {}, serve)
+        return cls(
+            entry if isinstance(entry, dict) else {},
+            serve,
+            caller_key=api_key,
+            remote_addr=remote_addr,
+            client_id=client_id,
+            debug_api=debug_api,
+        )
+
+    @property
+    def owner_key(self) -> str:
+        """Caller identity for Job/session/login ownership checks ('anonymous' when unauthenticated)."""
+        return self.caller_key or "anonymous"
 
     @property
     def _entry(self) -> dict[str, Any]:
@@ -119,10 +177,11 @@ class KeyPolicy:
     def grant(self, name: Grant) -> bool | list[str]:
         """The ``name`` setting as enforced: True for every service, False, or the service tags it covers.
 
-        ``server_proxy`` is a plain bool that only a real yaml ``true`` on an entry sets.
+        ``server_proxy`` is a plain bool that only a real yaml ``true`` on an entry (or an internal
+        in-process policy) sets.
         """
         if name == "server_proxy":
-            return self.configured and self._entry.get(name) is True
+            return self.is_internal or (self.configured and self._entry.get(name) is True)
         if not self.configured:
             return True
         value = self._entry.get(name, False)
@@ -162,6 +221,18 @@ class KeyPolicy:
         if self.configured:
             return list(self._entry.get(kind) or [])
         return [d.stem if hasattr(d, "stem") else str(d) for d in (self.serve.get(kind) or [])]
+
+    def device_scope(self, kind: Literal["widevine", "playready"]) -> frozenset[str] | None:
+        """Device allowlist for ``kind``, or None when unrestricted (internal or unconfigured admin)."""
+        if self.is_internal or not self.configured:
+            return None
+        allowed = self.devices("devices" if kind == "widevine" else "playready_devices")
+        return frozenset(name for name in allowed if isinstance(name, str))
+
+    def allows_device(self, kind: Literal["widevine", "playready"], name: str) -> bool:
+        """Whether this policy allows accessing CDM device ``name`` of ``kind``."""
+        scope = self.device_scope(kind)
+        return scope is None or name in scope
 
     @property
     def _own_cdm(self) -> dict[str, Any]:

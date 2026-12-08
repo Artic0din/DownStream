@@ -154,6 +154,7 @@ def decide(
                 APIErrorCode.INVALID_PROXY,
                 "This server does not resolve country codes into proxies, pass a full proxy URI",
                 details={"service": service},
+                proxy_refused=True,
             ) from None
         if not PROXY_URI.match(resolved or ""):
             raise APIError(
@@ -203,6 +204,7 @@ def region_proxy(grant: ProxyGrant, service: str, client_region: str, providers:
                 APIErrorCode.INVALID_PROXY,
                 "This server is in a different region from yours, pass --proxy or --no-proxy",
                 details={"service": service},
+                proxy_refused=True,
             )
     elif in_client_region:
         log.info(f"Server already in client region '{sanitize_log(client_region)}', no proxy needed")

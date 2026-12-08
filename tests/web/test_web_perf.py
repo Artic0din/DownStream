@@ -40,7 +40,9 @@ def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_bu
     web.PROVIDERS_CACHE.write_text(json.dumps({"AU": {"checked": "2099-01-01T00:00:00+00:00", "logos": {}}}))
     web.tmdb_key = lambda: "fake-key"
     web.service_domains = lambda: {}
-    web.DOWNLOADER.logins = lambda: []
+    from downstream.downloader.core.engine import FakeEngine
+
+    web.sonarr_sync.set_engine(FakeEngine())
     web.sonarr_sync.authentication_setups = lambda: []
 
     calls = []
@@ -551,7 +553,9 @@ def test_cookie_state_caches_unwritable_files_and_invalidates_on_write(tmp_path,
     cookies_dir.mkdir(parents=True)
     monkeypatch.setattr(web, "cookies_folder", lambda: cookies_dir)
     monkeypatch.setattr(web, "cache_folder", lambda: tmp_path / "Cache")
-    monkeypatch.setattr(web.DOWNLOADER, "services", lambda: [])
+    from downstream.downloader.core.engine import FakeEngine
+
+    web.sonarr_sync.set_engine(FakeEngine(services=[]))
     monkeypatch.setattr(web.sonarr_sync, "all_services", lambda: [])
 
     walks = 0

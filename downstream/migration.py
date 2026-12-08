@@ -39,6 +39,8 @@ LEGACY_ENV_ALIASES: dict[str, tuple[str, ...]] = {
 DEPRECATED_ENV_VARS: tuple[str, ...] = (
     "UNSHACKLE_URL",
     "UNSHACKLE_API_KEY",
+    "DOWNSTREAM_DL_URL",
+    "DOWNSTREAM_DL_API_KEY",
 )
 
 LEGACY_WEB_SETTING_KEYS: frozenset[str] = frozenset(

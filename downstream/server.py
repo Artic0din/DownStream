@@ -58,10 +58,16 @@ from downstream.downloader.core.api.routes import DASHBOARD_ROUTES, ROUTES, gene
 from downstream.downloader.core.api.session_channel import close_channels
 from downstream.downloader.core.api.session_store import get_session_store
 from downstream.downloader.core.api.stats import cdm_log_middleware, ring, stats_middleware
+from downstream.downloader.core.engine import (
+    EmbeddedEngine,
+    Engine,
+    get_default_engine,
+    get_default_loop_bridge,
+    set_default_engine,
+)
 from downstream.downloader.core.remote_protocol import HEALTH_ROUTE
 from downstream.downloader.core.tunnel import close_tunnels
 from downstream.migration import warn_deprecated_env
-from downstream.web.backend import bind_server_loop, unbind_server_loop
 
 log = logging.getLogger("downstream.server")
 
@@ -382,6 +388,7 @@ def create_app(
     serve_playready: bool | None = None,
     wvd_devices: Sequence[Path] | None = None,
     prd_devices: Sequence[Path] | None = None,
+    engine: Engine | None = None,
 ) -> web.Application:
     """Assemble the unified thin-root aiohttp Application with isolated sibling sub-apps."""
     raw_serve = dict(core_config_module.config.serve or {}) if serve_cfg is None else dict(serve_cfg)
@@ -419,10 +426,14 @@ def create_app(
         no_key=no_key,
     )
     relay_stop = RelayStop()
+    resolved_engine: Engine = engine if engine is not None else get_default_engine()
+    if isinstance(resolved_engine, EmbeddedEngine):
+        resolved_engine.configure_hooks(relay_stop=relay_stop)
     shared_dl_state: dict[str, Any] = {
         "config": serve_runtime_cfg,
         "relay_stop": relay_stop,
         "debug_api": False,
+        "engine": resolved_engine,
     }
 
     dl_auth = _make_downloader_api_auth(no_key=no_key)
@@ -509,6 +520,7 @@ def create_app(
     # 2. Mount /api/v1 as an isolated sibling sub-app (X-Api-Key or UI cookie; NO CORS; preserves 5xx).
     v1_app = web.Application(middlewares=list(v1_middlewares))
     v1_app["_subapp_prefix"] = "/api/v1"
+    v1_app["engine"] = resolved_engine
     v1_app.on_response_prepare.append(ui_security_headers)
     v1_defs = [
         web.RouteDef(rd.method, rd.path.removeprefix("/api/v1") or "/", rd.handler, rd.kwargs) for rd in v1_routes
@@ -704,6 +716,12 @@ def create_app(
 
     root["_check_reload_topology"] = _check_reload_topology
     root["_reload_serve_config"] = _reload_serve_config
+    if isinstance(resolved_engine, EmbeddedEngine):
+        resolved_engine.configure_hooks(
+            relay_stop=relay_stop,
+            check_reload_topology=_check_reload_topology,
+            reload_serve_config=_reload_serve_config,
+        )
 
     # 9. Shared lifecycle hooks on the unified root app.
     async def _service_refresh_loop(interval: int) -> None:
@@ -740,7 +758,8 @@ def create_app(
         from downstream.downloader.core.api.stats import stats
 
         loop = asyncio.get_running_loop()
-        bind_server_loop(loop, app)
+        set_default_engine(resolved_engine)
+        get_default_loop_bridge().bind(loop)
         _attach_ring_logger()
         from downstream.downloader.commands.serve import _MaskAccessKey
 
@@ -783,7 +802,7 @@ def create_app(
 
     async def _engine_cleanup(app: web.Application) -> None:
         await close_remote_pool(app)
-        unbind_server_loop(asyncio.get_running_loop())
+        get_default_loop_bridge().unbind(asyncio.get_running_loop())
 
     root.on_startup.append(_engine_startup)
     for hook in ui_on_startup:

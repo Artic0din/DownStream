@@ -364,7 +364,7 @@ def client_credential(data: dict[str, Any]) -> Any:
     )
 
 
-def api_key_namespace(request: web.Request | None) -> str:
+def api_key_namespace(request: KeyPolicy | web.Request | None) -> str:
     """Name of the caller's cache directories, derived from its API key so no caller can guess another's."""
     return key_namespace(caller_key(request))
 
@@ -461,7 +461,7 @@ class RequestCache:
         service_instance: Any,
         data: dict[str, Any],
         normalized_service: str,
-        request: web.Request | None,
+        request: KeyPolicy | web.Request | None,
         client_login: bool,
         policy: KeyPolicy,
     ) -> None:
@@ -487,13 +487,17 @@ class RequestCache:
             write_client_cache(cache_data, self.tag)
         self.client_auth = client_login or bool(cache_data)
 
-    async def json_response(self, payload: dict[str, Any]) -> web.Response:
-        """Answer with ``payload``, plus the updated ``cache`` for a client that logged in itself."""
+    async def finalize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return ``payload``, plus the updated ``cache`` for a client that logged in itself."""
         if self.tag and self.client_auth:
             cache_data = await asyncio.to_thread(collect_cache_files, self.tag)
             if cache_data:
                 payload["cache"] = cache_data
-        return web.json_response(payload)
+        return payload
+
+    async def json_response(self, payload: dict[str, Any]) -> web.Response:
+        """Answer with ``payload``, plus the updated ``cache`` for a client that logged in itself."""
+        return web.json_response(await self.finalize_payload(payload))
 
     async def cleanup(self) -> None:
         await SessionStore.remove_cache_dirs([self.tag])
@@ -520,7 +524,7 @@ def remote_list(name: Any) -> list[dict]:
     return services
 
 
-def remote_server(data: dict[str, Any], request: web.Request | None = None) -> tuple[str, dict] | None:
+def remote_server(data: dict[str, Any], request: KeyPolicy | web.Request | None = None) -> tuple[str, dict] | None:
     """The ``remote_services`` server and service a request names in ``remote``, as the CLI resolves it and the
     caller's key allows it; None for a local service. Blocks on the remote list."""
     from downstream.downloader.core.remote_service import find_remote_service
@@ -541,7 +545,7 @@ def remote_server(data: dict[str, Any], request: web.Request | None = None) -> t
 
 
 async def relay_target(
-    data: dict[str, Any], request: web.Request | None = None
+    data: dict[str, Any], request: KeyPolicy | web.Request | None = None
 ) -> tuple[str | None, dict | None, dict[str, Any]]:
     """``(server, info, data)`` for a request naming ``remote``, ``data`` carrying the resolved tag and any
     geofence proxy; ``(None, None, data)`` for a local one."""
@@ -571,7 +575,7 @@ def relay_service(
     server: str,
     profile: str | None,
     title_id: str,
-    request: web.Request | None = None,
+    request: KeyPolicy | web.Request | None = None,
     skip_locale: AbstractSet[str] = frozenset(),
 ) -> Any:
     """A RemoteService for ``data["service"]`` on a ``remote_services`` server, with this server's login files."""
@@ -606,9 +610,19 @@ class RelayStop:
             self.ends[-1].start()
 
 
-def refuse_stopped_relay(request: web.Request | None) -> None:
-    """Raise SERVER_DRAINING for a remote login once the server of *request* stops."""
-    if request is not None and request.app["relay_stop"].started:
+def refuse_stopped_relay(
+    request: web.Request | RelayStop | None,
+    relay_stop: RelayStop | None = None,
+) -> None:
+    """Raise SERVER_DRAINING for a remote login once the server stops."""
+    stop = relay_stop
+    if stop is None and isinstance(request, RelayStop):
+        stop = request
+    elif stop is None and request is not None and not isinstance(request, KeyPolicy):
+        app = getattr(request, "app", None)
+        if isinstance(app, Mapping):
+            stop = app.get("relay_stop")
+    if stop is not None and stop.started:
         raise APIError(
             APIErrorCode.SERVER_DRAINING, "This server is stopping and opens no remote session", retryable=True
         )
@@ -619,19 +633,20 @@ def setup_remote_service(
     server: str,
     profile: str | None,
     title_id: str,
-    request: web.Request | None = None,
+    request: KeyPolicy | web.Request | None = None,
     skip_locale: AbstractSet[str] = frozenset(),
+    relay_stop: RelayStop | None = None,
 ) -> Any:
     """Open and authenticate a remote session and fetch its titles; the caller must close() it."""
     from downstream.downloader.core.remote_service import RemoteError
 
-    refuse_stopped_relay(request)
+    refuse_stopped_relay(None if isinstance(request, KeyPolicy) else request, relay_stop=relay_stop)
     service_instance = relay_service(data, server, profile, title_id, request, skip_locale)
     login = RemoteLogin(caller_key(request), server, data["service"], title_id, service_instance)
     service_instance._input_bridge = login.bridge
     _remote_logins[login.id] = login
     try:
-        refuse_stopped_relay(request)
+        refuse_stopped_relay(None if isinstance(request, KeyPolicy) else request, relay_stop=relay_stop)
         service_instance.authenticate()
         login.done = True
         service_instance.get_titles()
@@ -639,7 +654,7 @@ def setup_remote_service(
         cut = login.bridge.cut or service_instance.lifetime.ended
         service_instance.close()
         if cut:
-            refuse_stopped_relay(request)
+            refuse_stopped_relay(None if isinstance(request, KeyPolicy) else request, relay_stop=relay_stop)
         if isinstance(exc, RemoteError):
             raise relay_error(exc, data["service"]) from None
         raise
@@ -747,7 +762,12 @@ _remote_sweeper: Optional["asyncio.Task[None]"] = None
 
 
 def remote_pool_key(
-    data: dict[str, Any], server: str, info: dict, profile: str | None, title_id: str, request: web.Request | None
+    data: dict[str, Any],
+    server: str,
+    info: dict,
+    profile: str | None,
+    title_id: str,
+    request: KeyPolicy | web.Request | None,
 ) -> tuple:
     """What opens a remote session for one API key; requests that differ only in episode selection share one.
 
@@ -866,8 +886,9 @@ async def lease_remote_service(
     info: dict,
     profile: str | None,
     title_id: str,
-    request: web.Request | None = None,
+    request: KeyPolicy | web.Request | None = None,
     fresh_titles: bool = False,
+    relay_stop: RelayStop | None = None,
 ) -> RemoteLease:
     """A pooled lease on an authenticated RemoteService with its titles fetched; return it with release_remote_service.
 
@@ -886,7 +907,7 @@ async def lease_remote_service(
                 raise lease.error
             if lease.service is None:
                 skip_locale = remote_locale_option_names(info, data)
-                setup = partial(setup_remote_service, skip_locale=skip_locale) if skip_locale else setup_remote_service
+                setup = partial(setup_remote_service, skip_locale=skip_locale, relay_stop=relay_stop)
                 lease.service = await asyncio.to_thread(setup, data, server, profile, title_id, request)
             elif fresh_titles:
                 lease.service._titles = None
@@ -928,15 +949,18 @@ async def leased_titles(
     info: dict,
     profile: str | None,
     title_id: str,
-    request: web.Request | None,
+    request: KeyPolicy | web.Request | None,
     fresh_titles: bool,
+    relay_stop: RelayStop | None = None,
 ) -> tuple[RemoteLease, Any]:
     """Lease a remote session and get its titles, once more on a new session when the pooled one broke.
 
     The caller releases the returned lease; on an error this releases it itself.
     """
     for attempt in (1, 2):
-        lease = await lease_remote_service(data, server, info, profile, title_id, request, fresh_titles)
+        lease = await lease_remote_service(
+            data, server, info, profile, title_id, request, fresh_titles, relay_stop=relay_stop
+        )
         try:
             return lease, await remote_call(lease, lease.service.get_titles)
         except BaseException:
@@ -951,7 +975,9 @@ def remote_services_info(name: str, allowed: list[str] | None) -> list[dict[str,
     return [{**svc, "remote": name} for svc in remote_list(name) if allowed is None or svc.get("tag") in allowed]
 
 
-def remote_search(data: dict[str, Any], server: str, query: str, request: web.Request | None = None) -> dict[str, Any]:
+def remote_search(
+    data: dict[str, Any], server: str, query: str, request: KeyPolicy | web.Request | None = None
+) -> dict[str, Any]:
     """Run a search on a ``remote_services`` server, sending this server's login files as ``search --remote`` does."""
     from downstream.downloader.core.remote_service import RemoteError
 
@@ -1001,7 +1027,7 @@ def launch_served(
     service: str,
     title: str,
     profile: str | None,
-    request: web.Request | None = None,
+    request: KeyPolicy | web.Request | None = None,
     request_cache: RequestCache | None = None,
 ) -> Launched:
     """Build the service that ``data`` asks for, for a list, a search or a remote session.
@@ -1161,7 +1187,7 @@ def run_service_search(
     data: dict[str, Any],
     normalized_service: str,
     query: str,
-    request: web.Request | None = None,
+    request: KeyPolicy | web.Request | None = None,
     request_cache: RequestCache | None = None,
 ) -> list[dict[str, Any]]:
     """Launch the service for a search and run it, in one worker thread, so the event loop stays free.
@@ -1184,18 +1210,43 @@ def run_service_search(
     return results
 
 
-def request_policy(request: web.Request | None) -> KeyPolicy:
-    """The calling API key's policy; a call with no request gets the policy of a key with no entry."""
-    if request is not None and (internal := getattr(request, "_internal_policy", None)) is not None:
-        return internal
-    return KeyPolicy.of(request_secret_key(request) if request else None)
+def request_policy(request: KeyPolicy | web.Request | None) -> KeyPolicy:
+    """The calling API key's policy; passes through a KeyPolicy directly or resolves from a web.Request."""
+    if isinstance(request, KeyPolicy):
+        return request
+    if request is None:
+        return KeyPolicy.of(None)
+    headers = getattr(request, "headers", None)
+    client_id = (headers.get("X-Client-Id", "")[:64] or None) if headers is not None else None
+    app = getattr(request, "app", None)
+    debug_api = bool(app.get("debug_api", False)) if isinstance(app, Mapping) else False
+    return KeyPolicy.of(
+        request_secret_key(request),
+        remote_addr=getattr(request, "remote", None),
+        client_id=client_id,
+        debug_api=debug_api,
+    )
 
 
-def require_admin(request: web.Request | None) -> None:
+def require_admin(request: KeyPolicy | web.Request | None) -> None:
     """FORBIDDEN unless the calling key is the admin secret or has ``admin: true`` in ``serve.users``."""
     if request_policy(request).admin:
         return
     raise APIError(APIErrorCode.FORBIDDEN, "This API key may not run server maintenance.")
+
+
+def remote_addr_of(request: KeyPolicy | web.Request | None) -> str | None:
+    """Client IP address carried by a KeyPolicy or aiohttp Request."""
+    if isinstance(request, KeyPolicy):
+        return request.remote_addr
+    return request.remote if request is not None else None
+
+
+def debug_api_of(request: KeyPolicy | web.Request | None) -> bool:
+    """Whether debug_api mode is enabled for this caller."""
+    if isinstance(request, KeyPolicy):
+        return request.debug_api
+    return bool(request.app.get("debug_api", False)) if request is not None else False
 
 
 def keyed_cache(
@@ -1432,8 +1483,10 @@ CORS_HEADERS = {
 }
 
 
-def request_secret_key(request: web.Request) -> str | None:
-    """The caller's API key: the X-Secret-Key header, or on SSE routes the secret_key query param."""
+def request_secret_key(request: KeyPolicy | web.Request) -> str | None:
+    """The caller's API key: the X-Secret-Key header, SSE secret_key query param, or KeyPolicy.caller_key."""
+    if isinstance(request, KeyPolicy):
+        return request.caller_key
     key = request.headers.get("X-Secret-Key")
     if not key:
         route = getattr(request.match_info, "route", None)
@@ -1528,14 +1581,16 @@ async def api_key_authentication(request: web.Request, handler: Any) -> web.Stre
     return rate_limit_response(secret_key) or add_rate_limit_headers(await handler(request), secret_key)
 
 
-def caller_key(request: web.Request | None = None) -> str:
-    """The authenticating API key for a request, or 'anonymous' when unauthenticated."""
+def caller_key(request: KeyPolicy | web.Request | None = None) -> str:
+    """The authenticating API key for a caller, or 'anonymous' when unauthenticated."""
+    if isinstance(request, KeyPolicy):
+        return request.owner_key
     if not request:
         return "anonymous"
     return request_secret_key(request) or "anonymous"
 
 
-def owns_job(job: Any, request: web.Request | None = None) -> bool:
+def owns_job(job: Any, request: KeyPolicy | web.Request | None = None) -> bool:
     """Whether the calling API key owns this job.
 
     Jobs created without an owner (no-key mode / legacy) stay shared. Otherwise, only the
@@ -1549,7 +1604,7 @@ def owns_job(job: Any, request: web.Request | None = None) -> bool:
     return hmac.compare_digest(owner, caller_key(request))
 
 
-def validate_service(service_tag: str, request: web.Request | None = None) -> str | None:
+def validate_service(service_tag: str, request: KeyPolicy | web.Request | None = None) -> str | None:
     """Validate and normalise the service tag, and examine the allowlist."""
     if not isinstance(service_tag, str):
         return None
@@ -1974,12 +2029,12 @@ async def list_download_jobs_handler(data: dict[str, Any], request: web.Request 
         )
 
 
-def client_job_view(job: dict[str, Any], request: web.Request | None) -> dict[str, Any]:
+def client_job_view(job: dict[str, Any], request: KeyPolicy | web.Request | None) -> dict[str, Any]:
     """Drop a job's traceback and stderr for API clients unless the server runs with ``--debug-api``.
 
     Redaction masks only the job's own secrets, so these fields can still carry server-side values.
     """
-    if request is not None and request.app.get("debug_api", False):
+    if debug_api_of(request):
         return job
     return {k: v for k, v in job.items() if k not in ("error_traceback", "worker_stderr")}
 
@@ -3233,13 +3288,13 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
         )
 
 
-async def create_session(
+async def create_session_payload(
     data: dict[str, Any],
-    request: web.Request | None,
+    request: KeyPolicy | web.Request | None,
     title_id: str,
     profile: str | None,
     pending: PendingCreate,
-) -> web.Response:
+) -> SessionCreated:
     """Build the service of a remote session, store the session and start its login, unless its client ends it first.
 
     The cache directory has a name of its own, as the create that replaces this one has the same session id.
@@ -3347,15 +3402,13 @@ async def create_session(
 
     if store.peek(session_id) is not session:
         await asyncio.to_thread(session.close_service)
-        return web.json_response(
-            SessionCreated(
-                session_id=session.session_id,
-                service=normalized_service,
-                status=AuthStatus.FAILED,
-                **({"auth_only": True} if auth_only else {}),
-                server_account=server_account,
-                **licensing.created_fields(),
-            )
+        return SessionCreated(
+            session_id=session.session_id,
+            service=normalized_service,
+            status=AuthStatus.FAILED,
+            **({"auth_only": True} if auth_only else {}),
+            server_account=server_account,
+            **licensing.created_fields(),
         )
 
     def _authenticate_and_cleanup() -> None:
@@ -3391,16 +3444,24 @@ async def create_session(
     session.login = asyncio.create_task(run_auth())
     store.track_login(session.login)
 
-    return web.json_response(
-        SessionCreated(
-            session_id=session.session_id,
-            service=normalized_service,
-            status=AuthStatus.AUTHENTICATING,
-            **({"auth_only": True} if auth_only else {}),
-            server_account=server_account,
-            **licensing.created_fields(),
-        )
+    return SessionCreated(
+        session_id=session.session_id,
+        service=normalized_service,
+        status=AuthStatus.AUTHENTICATING,
+        **({"auth_only": True} if auth_only else {}),
+        server_account=server_account,
+        **licensing.created_fields(),
     )
+
+
+async def create_session(
+    data: dict[str, Any],
+    request: KeyPolicy | web.Request | None,
+    title_id: str,
+    profile: str | None,
+    pending: PendingCreate,
+) -> web.Response:
+    return web.json_response(await create_session_payload(data, request, title_id, profile, pending))
 
 
 async def session_titles_handler(session_id: str, request: web.Request | None = None) -> web.Response:
@@ -3800,7 +3861,9 @@ async def session_prompt_post_handler(
     return web.json_response({"status": "accepted"})
 
 
-async def get_validated_session(session_id: str, request: web.Request | None, needs_channel: bool = True) -> Any:
+async def get_validated_session(
+    session_id: str, request: KeyPolicy | web.Request | None, needs_channel: bool = True
+) -> Any:
     """Fetch a remote session and make sure that the caller owns it.
 
     Ownership is bound to the authenticating X-Secret-Key rather than the source IP:
@@ -3815,7 +3878,7 @@ async def get_validated_session(session_id: str, request: web.Request | None, ne
     session = await store.get(session_id)
     if not session:
         raise session_not_found(session_id)
-    if request is not None and not holds(session, caller_key(request), request.remote):
+    if request is not None and not holds(session, caller_key(request), remote_addr_of(request)):
         raise APIError(APIErrorCode.FORBIDDEN, "Session access denied")
     if needs_channel and not session.auth_only and session.presence.state in (ClientState.AWAITED, ClientState.POLLING):
         raise APIError(APIErrorCode.CLIENT_OUTDATED, CLIENT_OUTDATED_MESSAGE)
@@ -3823,18 +3886,21 @@ async def get_validated_session(session_id: str, request: web.Request | None, ne
     return session
 
 
-def proxy_grant(request: web.Request | None = None) -> api_proxy.ProxyGrant:
+def proxy_grant(request: KeyPolicy | web.Request | None = None) -> api_proxy.ProxyGrant:
     """The proxy grant of the caller's API key."""
     policy = request_policy(request)
     return api_proxy.ProxyGrant(
         server_proxy=policy.allows("server_proxy"),
         local_proxy=policy.local_proxy,
-        owner=request_secret_key(request) if request else None,
+        owner=request_secret_key(request) if request is not None else None,
     )
 
 
 def resolve_handler_proxy(
-    data: dict[str, Any], normalized_service: str, request: web.Request | None = None, server_login: bool | None = None
+    data: dict[str, Any],
+    normalized_service: str,
+    request: KeyPolicy | web.Request | None = None,
+    server_login: bool | None = None,
 ) -> api_proxy.ProxyDecision:
     """The proxy and the proxy providers for an API request, from :func:`api_proxy.decide`.
 
@@ -3842,7 +3908,7 @@ def resolve_handler_proxy(
     the server's own login), which takes no proxy URI from external clients; in-process internal requests use the
     operator's own configured proxy settings, and without ``server_login`` the caller's key decides.
     """
-    internal_request = bool(request is not None and getattr(request, "_is_internal", False))
+    internal_request = request_policy(request).is_internal
     return api_proxy.decide(
         proxy_grant(request),
         normalized_service,
@@ -4385,13 +4451,16 @@ async def session_channel_handler(session_id: str, request: web.Request) -> web.
     return ws
 
 
-def shared_key_client(request: web.Request) -> str | None:
+def shared_key_client(request: KeyPolicy | web.Request) -> str | None:
     """The person behind a ``shared: true`` API key, from the ``X-Client-Id`` its gateway sets; None for other keys.
 
     Only a shared key reads the header, so a client that talks to the server directly cannot use it to pass a limit.
     """
-    if not request_policy(request).shared:
+    policy = request_policy(request)
+    if not policy.shared:
         return None
+    if isinstance(request, KeyPolicy):
+        return request.client_id
     return request.headers.get("X-Client-Id", "")[:64] or None
 
 

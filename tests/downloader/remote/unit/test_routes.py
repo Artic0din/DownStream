@@ -309,21 +309,39 @@ def test_setup_routes_cdm_only_keeps_health_and_dashboard_only() -> None:
 
 
 @pytest.mark.parametrize(
-    "path, handler", [("/api/session/create", "session_create_handler"), ("/api/search", "search_handler")]
+    "path, body",
+    [
+        ("/api/session/create", {"service": "EXAMPLE", "title_id": "t1"}),
+        ("/api/search", {"service": "EXAMPLE", "query": "demo"}),
+    ],
 )
 async def test_a_login_route_reads_a_body_above_the_application_limit(
-    path: str, handler: str, make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch
+    path: str, body: dict, make_app, aiohttp_client
 ) -> None:
-    async def echo(data: dict, request: web.Request) -> web.Response:
-        return web.json_response({"size": len(data["cache"]["a"])})
+    from downstream.downloader.core.engine import AuthSessionCreated, AuthStatus, FakeEngine, SearchResult
 
-    monkeypatch.setattr(routes, handler, echo)
-    client = await aiohttp_client(make_app())
+    seen: list[int] = []
+    fake = FakeEngine()
 
-    taken = await client.post(path, json={"cache": {"a": "x" * ABOVE_APP_LIMIT}})
-    refused = await client.post(path, json={"cache": {"a": "x" * routes.MAX_LOGIN_BODY_BYTES}})
+    def _on_create(*_args, **kwargs):
+        seen.append(len(kwargs["options"]["cache"]["a"]))
+        return AuthSessionCreated(session_id="s1", service="EXAMPLE", status=AuthStatus.AUTHENTICATING)
 
-    assert await taken.json() == {"size": ABOVE_APP_LIMIT}
+    def _on_search(*_args, **kwargs):
+        seen.append(len(kwargs["options"]["cache"]["a"]))
+        return SearchResult(results=[], count=0)
+
+    fake.on_call("auth.create_session", _on_create)
+    fake.on_call("catalogue.search", _on_search)
+    app = make_app()
+    app["engine"] = fake
+    client = await aiohttp_client(app)
+
+    taken = await client.post(path, json={**body, "cache": {"a": "x" * ABOVE_APP_LIMIT}})
+    refused = await client.post(path, json={**body, "cache": {"a": "x" * routes.MAX_LOGIN_BODY_BYTES}})
+
+    assert taken.status == 200
+    assert seen == [ABOVE_APP_LIMIT]
     assert (await refused.json())["error_code"] == APIErrorCode.INVALID_INPUT.value
 
 

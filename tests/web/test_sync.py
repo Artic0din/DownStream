@@ -52,11 +52,11 @@ def load(tmp_path, monkeypatch):
     monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
     monkeypatch.setenv("DOWNLOADS", str(tmp_path))  # the same folder for downloader and Sonarr in tests
     import downstream.web.sync
+    from downstream.downloader.core.engine import EngineConfig, FakeEngine
 
     module = importlib.reload(downstream.web.sync)
-    monkeypatch.setattr(module.DOWNLOADER, "services", lambda: SERVICES)
-    monkeypatch.setattr(module.DOWNLOADER, "dl_config", lambda: {})
-    monkeypatch.setattr(module.DOWNLOADER, "cdm_config", lambda: {})
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    module.set_engine(fake)
     return module
 
 

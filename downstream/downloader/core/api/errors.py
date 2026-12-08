@@ -20,16 +20,17 @@ from downstream.downloader.core.session import failure_reason
 from downstream.downloader.core.utils.redact import redact_secrets
 
 
-class APIError(Exception):
-    """
-    Structured API error with error code, message, and details.
+class EngineError(Exception):
+    """Unified typed error raised across the Engine seam and HTTP adapters.
 
     Attributes:
-        error_code: Standardized error code from APIErrorCode enum
-        message: User-friendly error message
+        code: Standardized error code from APIErrorCode enum (aliased as ``error_code``)
+        message: User-friendly error message (credential-redacted at construction)
         details: Additional structured error information
-        retryable: Whether the caller can do the operation again
-        http_status: HTTP status code to return (default based on error_code)
+        retryable: Whether the caller can retry the operation
+        retry_after: Seconds to wait before retrying (set on RATE_LIMITED)
+        proxy_refused: True when proxy configuration/region policy refused the call
+        http_status: HTTP status code for HTTP adapters (aliased as ``status``)
     """
 
     def __init__(
@@ -39,13 +40,24 @@ class APIError(Exception):
         details: dict[str, Any] | None = None,
         retryable: bool = False,
         http_status: int | None = None,
+        *,
+        retry_after: int = 0,
+        proxy_refused: bool = False,
     ) -> None:
-        super().__init__(message)
+        redacted = redact_secrets(message) or ""
+        super().__init__(redacted)
+        self.code = error_code
         self.error_code = error_code
-        self.message = message
-        self.details = details or {}
+        self.message = redacted
+        self.details: dict[str, Any] = details or {}
         self.retryable = retryable
+        self.retry_after = max(0, int(retry_after))
+        self.proxy_refused = proxy_refused
         self.http_status = http_status or self.default_http_status(error_code)
+
+    @property
+    def status(self) -> int:
+        return self.http_status
 
     @staticmethod
     def default_http_status(error_code: APIErrorCode) -> int:
@@ -81,6 +93,9 @@ class APIError(Exception):
             APIErrorCode.RATE_LIMITED: 429,
         }
         return status_map.get(error_code, 422)
+
+
+APIError = EngineError
 
 
 def build_error_response(
@@ -144,6 +159,8 @@ def build_error_response(
         response_data["debug_info"] = debug_info
 
     response = web.json_response(response_data, status=http_status)
+    if isinstance(error, EngineError) and error.retry_after > 0:
+        response.headers["Retry-After"] = str(error.retry_after)
     response["error"] = {"code": error_code, "ref": ref, "message": message}
     return response
 

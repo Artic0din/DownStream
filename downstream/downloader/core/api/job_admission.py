@@ -12,6 +12,7 @@ from aiohttp import web
 from downstream.downloader.core.api import api_proxy, handlers, licence_cap
 from downstream.downloader.core.api.download_manager import plan_keys, stamped_keys
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.config import EXISTING_FILE_POLICIES, config
 from downstream.downloader.core.dl_options import (
     DEFAULT_DOWNLOAD_PARAMS,
@@ -60,7 +61,7 @@ class JobSpec:
     params: dict[str, Any]
 
 
-async def admit_job(data: dict[str, Any], request: web.Request | None = None) -> JobSpec:
+async def admit_job(data: dict[str, Any], request: KeyPolicy | web.Request | None = None) -> JobSpec:
     """The job that the request body ``data`` asks for, checked, merged with the server defaults and allowed for the
     caller's API key. Raises one APIError for the first refusal. A create and a retry both come here."""
     handlers.require_fields(data, "service", "title_id")
@@ -85,7 +86,7 @@ LANGUAGE_PICKS = frozenset({"lang", "a_lang", "s_lang"})
 NULL_IS_UNSENT = LANGUAGE_PICKS | {"range"}
 
 
-def job_spec(data: dict[str, Any], server: str | None, request: web.Request | None) -> JobSpec:
+def job_spec(data: dict[str, Any], server: str | None, request: KeyPolicy | web.Request | None) -> JobSpec:
     """The blocking part of :func:`admit_job`, for a request with a resolved service tag; ``server`` names the
     remote server of a relayed job. The server stamps ``server_proxy``, so a client value cannot grant it."""
     data = check_parameters(data)
@@ -260,7 +261,7 @@ def check_plan(params: dict[str, Any]) -> None:
             raise invalid(f"Invalid sub_font: {e}", params) from None
 
 
-def enforce_download_gates(params: dict[str, Any], request: web.Request | None = None) -> None:
+def enforce_download_gates(params: dict[str, Any], request: KeyPolicy | web.Request | None = None) -> None:
     """Refuse a job that the caller's API key or the ``serve`` config does not allow, from its merged parameters.
 
     A download job licenses with the server CDM, so the API key needs ``server_cdm`` for the service, and an API

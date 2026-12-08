@@ -91,18 +91,46 @@ import apprise
 import requests
 import yaml
 
-from downstream.web import i18n, jobs, options
-from downstream.migration import legacy_web_config_path, resolve_env
-from downstream.web.backend import (
-    TERMINAL,
-    TERMINAL_AUTHENTICATION_STATES,
-    Downloader,
-    DownloaderError,
-    authentication_observation,
+from downstream.downloader.core.authentication import (
+    TERMINAL_AUTHENTICATION_STATES as _TERMINAL_AUTH_ENUMS,
+    AuthenticationObservation,
 )
+from downstream.downloader.core.engine import (
+    APIErrorCode,
+    Engine,
+    EngineError,
+    PromptState,
+    SyncEngine,
+    get_default_engine,
+    get_default_loop_bridge,
+)
+from downstream.migration import legacy_web_config_path, resolve_env, strip_legacy_web_keys
+from downstream.web import i18n, jobs, options
 from downstream.web.cdm import NO_CDM
 from downstream.web.files import file_stamp, no_credentials, read_json, write_atomic
 from downstream.web.push import Push
+
+TERMINAL = {"completed", "failed", "cancelled"}
+TERMINAL_AUTHENTICATION_STATES = {state.value for state in _TERMINAL_AUTH_ENUMS}
+IN_PROCESS_ENGINE_IDENTITY = hashlib.sha256(b'["local",""]').hexdigest()
+
+
+def authentication_observation(value: object) -> dict | None:
+    """Validate and normalize one core AuthenticationObservation (dataclass or mapping)."""
+    if isinstance(value, AuthenticationObservation):
+        return value.to_dict()
+    try:
+        return AuthenticationObservation.from_dict(value).to_dict()  # type: ignore[arg-type]
+    except ValueError:
+        return None
+
+
+def _is_not_found(error: EngineError) -> bool:
+    return error.code in (
+        APIErrorCode.NOT_FOUND,
+        APIErrorCode.JOB_NOT_FOUND,
+        APIErrorCode.SESSION_NOT_FOUND,
+    ) or error.status == 404
 
 
 def default_data_dir() -> Path:
@@ -155,16 +183,12 @@ sent_lock = threading.Lock()
 # config.yaml). The environment fills in only what that section leaves empty: a Docker
 # setup can start from it.
 SETTINGS_DEFAULTS = {
-    "downloader_mode": "",  # local: start downloader serve here; remote: use one at downloader_url
-    "downloader_command": "",  # local: the Downloader command, when it is not on the PATH
-    "downloader_url": "",
-    "downloader_api_key": "",
     "downloads": "",  # the downloads folder, as DownStream sees it
-    "downloader_downloads": "",  # the same folder, as downloader serve sees it (empty: the same path)
-    "cookies_dir": "",  # Downloader's Cookies folder, as DownStream sees it (local: asked to downloader)
-    "cache_dir": "",  # Downloader's Cache folder, as DownStream sees it (local: asked to downloader)
-    "downloader_config_dir": "",  # the folder of downstream.yaml, WVDs and PRDs, as DownStream sees it (local: asked)
-    "downloader_temp_dir": "",  # Downloader's work folder (directories: temp), read only: how far a mux is (local: asked)
+    "downloader_downloads": "",  # the same folder, as the Engine sees it (empty: the same path)
+    "cookies_dir": "",  # Engine's Cookies folder, as DownStream sees it
+    "cache_dir": "",  # Engine's Cache folder, as DownStream sees it
+    "downloader_config_dir": "",  # the folder of downstream.yaml, WVDs and PRDs, as DownStream sees it
+    "downloader_temp_dir": "",  # Engine's work folder (directories: temp), read only: how far a mux is
     "sonarr_name": "",  # the main Sonarr's name where libraries are named (empty: Sonarr)
     "sonarr_url": "",
     "sonarr_public_url": "",  # Sonarr in the browser, for links (empty: sonarr_url, when a browser can reach it)
@@ -216,14 +240,11 @@ SETTINGS_DEFAULTS = {
     "subs_accept": "",  # and one of these subtitle languages, forced ones aside ("fr"); empty: not checked
     "debug": False,  # Activity's output says more: every call to Sonarr, the job as serve reports it
     "download_only": False,  # downloaded and tidied, never handed to Sonarr: imported by hand (a series can say otherwise)
-    "backends": [],  # other downloader serve: [{name, url, api_key, downloads (as that serve sees the folder)}]
     "quality_ladder": "",  # the quality ladder every series downloads by (a service or a series can pick another)
     "sonarrs": [],  # other Sonarr instances (a 4K one): [{name, url, api_key, downloads, quality_ladder, download_only}]
     "after_download_url": "",  # each episode downloaded is posted there as JSON, for a script of yours
 }
 SETTINGS_FROM_ENV = {
-    "downloader_url": "DOWNSTREAM_DL_URL",
-    "downloader_api_key": "DOWNSTREAM_DL_API_KEY",
     "downloads": "DOWNLOADS",
     "downloader_downloads": "DOWNSTREAM_DOWNLOADS",
     "cookies_dir": "COOKIES_DIR",
@@ -236,8 +257,24 @@ SETTINGS_FROM_ENV = {
     "timezone": "TZ",
 }
 
-DOWNLOADER = Downloader(DATA)
+ENGINE: SyncEngine = SyncEngine(get_default_engine(), bridge=get_default_loop_bridge())
 PUSH = Push(DATA)  # the web app's own notifications, on the devices that allowed them
+
+
+def set_engine(engine: Engine | SyncEngine) -> SyncEngine:
+    """Bind the active Engine (live EmbeddedEngine or test FakeEngine) for scheduler and web callers."""
+    global ENGINE
+    previous = ENGINE
+    if isinstance(engine, SyncEngine):
+        ENGINE = engine
+    else:
+        ENGINE = SyncEngine(engine, bridge=get_default_loop_bridge())
+    return previous
+
+
+def async_engine() -> Engine:
+    """Return the async Engine seam for aiohttp handlers (zero thread-hop)."""
+    return ENGINE.async_engine
 
 
 _READ = {
@@ -275,8 +312,9 @@ def read_file() -> dict:
 
 def load_settings(config: dict | None = None) -> dict:
     config = read_file() if config is None else config
+    cleaned = strip_legacy_web_keys(config) if isinstance(config, dict) else {}
     from_env = {k: os.environ[v] for k, v in SETTINGS_FROM_ENV.items() if os.environ.get(v)}
-    own = {k: v for k, v in (config.get("settings") or {}).items() if v not in (None, "")}
+    own = {k: v for k, v in (cleaned.get("settings") or {}).items() if v not in (None, "")}
     return {**SETTINGS_DEFAULTS, **from_env, **own}
 
 
@@ -293,7 +331,6 @@ def apply_settings(settings: dict) -> None:
         RUNS_KEEP, \
         RUNS_MAX_DAYS, \
         DEBUG, \
-        BACKENDS, \
         SONARRS
     SETTINGS = settings
     DEBUG = settings.get("debug") in (True, "true", "on", 1)
@@ -310,22 +347,6 @@ def apply_settings(settings: dict) -> None:
         int(settings["history_keep"]),
         int(settings["history_days"]),
     )
-    DOWNLOADER.configure(settings)
-    # built aside, then swapped in at once: a download starting meanwhile finds its server and its Sonarr, never none
-    backends: dict[str, Downloader] = {}
-    for b in settings.get("backends") or []:
-        other = Downloader(DATA)
-        other.name = b["name"]
-        # its downloads folder empty: as the main serve sees it (both mount it alike), not as DownStream does
-        other.configure(
-            {
-                "downloader_mode": "remote",
-                "downloader_url": b.get("url"),
-                "downloader_api_key": b.get("api_key"),
-                "downloader_downloads": b.get("downloads") or settings.get("downloader_downloads"),
-            }
-        )
-        backends[b["name"]] = other
     sonarrs: dict[str, dict] = {}
     for i in settings.get("sonarrs") or []:
         sonarrs[i["name"]] = {
@@ -339,10 +360,9 @@ def apply_settings(settings: dict) -> None:
             "library_sonarr_root": str(i.get("library_sonarr_root") or ""),
             "library_local_root": str(i.get("library_local_root") or ""),
         }
-    BACKENDS, SONARRS = backends, sonarrs
+    SONARRS = sonarrs
 
 
-BACKENDS: dict[str, Downloader] = {}  # the other downloader serve, by name
 # Other Sonarr instances (a 4K one beside the 1080p one), by name: the series set up here are downloaded for each of
 # them too, when it has them, with its own quality ladder and import. While a download is for one, `on_instance`
 # says so to everything that talks to Sonarr or names a folder.
@@ -371,32 +391,6 @@ def sonarr_url() -> str:
 
 def sonarr_headers() -> dict:
     return {"X-Api-Key": instance()["api_key"]} if instance() else HEADERS
-
-
-def backend_named(name: str | None) -> Downloader:
-    return BACKENDS.get(name or "", DOWNLOADER)
-
-
-def has_service(backend: Downloader, tag: str) -> bool | None:
-    """Whether that serve lists the service; None when it can't be asked (down, a wrong key)."""
-    try:
-        return any(s["tag"] == tag for s in backend.services())
-    except DownloaderError:
-        return None
-
-
-def backend_for(tag: str, config: dict | None = None) -> Downloader:
-    """The downloader serve a service downloads with: the one Per service picks for it, else the main one, else
-    the first other one that has it."""
-    config = read_file() if config is None else config
-    chosen = ((config.get("service_defaults") or {}).get(tag) or {}).get("backend")
-    if chosen in BACKENDS:
-        return BACKENDS[chosen]
-    if (
-        BACKENDS and has_service(DOWNLOADER, tag) is False
-    ):  # down, it stays where it is set up: it fails there, saying why
-        return next((b for b in BACKENDS.values() if has_service(b, tag)), DOWNLOADER)
-    return DOWNLOADER
 
 
 SERVICE_BRANDS = {
@@ -452,17 +446,8 @@ def service_name(service: dict) -> str:
 
 
 def all_services() -> list[dict]:
-    """Every service a series can pick: the main downloader serve's, then those only another one has (with its name)."""
-    services = list(DOWNLOADER.services())
-    have = {s["tag"] for s in services}
-    for name, other in BACKENDS.items():
-        try:
-            extra = other.services()
-        except DownloaderError:
-            continue
-        services += [{**s, "backend": name} for s in extra if s["tag"] not in have]
-        have |= {s["tag"] for s in extra}
-    return services
+    """Every Service a series can pick from the embedded Engine."""
+    return list(ENGINE.catalogue.list_services().services)
 
 
 apply_settings(load_settings())
@@ -1173,7 +1158,6 @@ SUBMISSION_CLOCK_SKEW = timedelta(seconds=60)
 
 def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None = None) -> jobs.AttemptObservation:
     try:
-        backend = backend_named(submission.backend)
         records = job_store().load()
         claimed = {identifier for job in records for other in job.children for identifier in other.attempt_history}
         if child:
@@ -1191,7 +1175,7 @@ def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None 
         for path in RUNS_DIR.glob("*.json"):
             try:
                 card = read_json(path, {}, strict=True, invalid_raises=True)
-            except (OSError, DownloaderError, ValueError):
+            except (OSError, EngineError, ValueError):
                 continue
             if not isinstance(card, dict):
                 continue
@@ -1220,7 +1204,7 @@ def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None 
             if not child or owner != child.id:
                 claimed.add(unconfirmed_id)
         matches: list[jobs.AttemptObservation] = []
-        for record in backend.jobs():
+        for record in ENGINE.jobs.list():
             if record.get("service") != submission.service or record.get("title_id") != submission.title_id:
                 continue
             created = parse_time(record["created_time"])
@@ -1229,7 +1213,7 @@ def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None 
             attempt_id = str(record["job_id"])
             if attempt_id in claimed:
                 continue
-            detail = backend.job(attempt_id)
+            detail = ENGINE.jobs.get(attempt_id)
             parameters = detail.get("parameters")
             if not isinstance(parameters, dict):
                 return jobs.AttemptObservation("unreachable")
@@ -1246,7 +1230,7 @@ def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None 
                 ):
                     return jobs.AttemptObservation("unreachable")
                 matches.append(observe_attempt(detail, attempt_id))
-    except (OSError, DownloaderError, KeyError, TypeError, ValueError):
+    except (OSError, EngineError, KeyError, TypeError, ValueError):
         return jobs.AttemptObservation("unreachable")
     if len(matches) == 1:
         return matches[0]
@@ -1259,11 +1243,9 @@ def probe_attempt(child: jobs.JobChild, backend_name: str | None = None) -> jobs
     if not child.attempt_job_id:
         return jobs.AttemptObservation("missing")
     try:
-        record = backend_named(child.attempt_backend if child.attempt_backend is not None else backend_name).job(
-            child.attempt_job_id
-        )
-    except DownloaderError as error:
-        return jobs.AttemptObservation("missing" if error.status == 404 else "unreachable")
+        record = ENGINE.jobs.get(child.attempt_job_id)
+    except EngineError as error:
+        return jobs.AttemptObservation("missing" if _is_not_found(error) else "unreachable")
     return observe_attempt(record, child.attempt_job_id)
 
 
@@ -1689,40 +1671,14 @@ def _authentication_setup_lock(key: str) -> Iterator[None]:
                 authentication_session_locks[key] = (current_lock, users - 1)
 
 
-def _authentication_backend(name: str) -> Downloader:
-    if not name:
-        return DOWNLOADER
-    try:
-        return BACKENDS[name]
-    except KeyError:
-        raise ValueError("Authentication backend is no longer configured") from None
+def _authentication_engine(name: str) -> SyncEngine:
+    if name:
+        raise ValueError("Remote downloader backends are not supported in single-process DownStream")
+    return ENGINE
 
 
-def _authentication_backend_identity(backend: Downloader) -> str:
-    settings = getattr(backend, "settings", {})
-    url = str(settings.get("downloader_url") or "").rstrip("/")
-    mode = str(settings.get("downloader_mode") or ("remote" if url else "local"))
-    # A server replaced in place at the same transport location is indistinguishable without a core-issued ID.
-    location = url if mode == "remote" else str(settings.get("downloader_command") or "")
-    material = json.dumps([mode, location], separators=(",", ":"))
-    return hashlib.sha256(material.encode()).hexdigest()
-
-
-def _legacy_authentication_backend_identity(backend: Downloader, session_id: str) -> str:
-    settings = getattr(backend, "settings", {})
-    url = str(settings.get("downloader_url") or "").rstrip("/")
-    mode = str(settings.get("downloader_mode") or ("remote" if url else "local"))
-    material = json.dumps(
-        [
-            session_id,
-            mode,
-            url,
-            str(settings.get("downloader_api_key") or ""),
-            str(settings.get("downloader_command") or ""),
-        ],
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(material.encode()).hexdigest()
+def _authentication_engine_identity() -> str:
+    return IN_PROCESS_ENGINE_IDENTITY
 
 
 def _valid_authentication_session_id(value) -> bool:
@@ -1885,105 +1841,48 @@ def _remove_authentication_cleanup(cleanup_id: str, session_id: str) -> None:
             _write_authentication_checkpoint(sessions, cleanups)
 
 
-def _authentication_setup_backend(session: dict) -> Downloader:
-    backend_identity = session.get("backend_identity")
-    if not backend_identity:
-        raise ValueError("Authentication backend identity is unavailable")
-    try:
-        requested = _authentication_backend(session["backend"])
-    except ValueError:
-        requested = None
-    candidates = [candidate for candidate in [requested, DOWNLOADER, *BACKENDS.values()] if candidate is not None]
-    for backend in candidates:
-        current_identity = _authentication_backend_identity(backend)
-        if current_identity == backend_identity:
-            return backend
-        if _legacy_authentication_backend_identity(backend, session["session_id"]) == backend_identity:
-            session["backend_identity"] = current_identity
-            return backend
-    raise ValueError("Authentication backend is no longer configured")
-
-
-def _authentication_setup_prompt(key: str, session: dict) -> tuple[Downloader, dict]:
+def _authentication_setup_prompt(key: str, session: dict) -> tuple[SyncEngine, PromptState]:
+    engine = _authentication_engine(session["backend"])
     previous_identity = session.get("backend_identity")
     try:
-        backend = (
-            _authentication_setup_backend(session) if previous_identity else _authentication_backend(session["backend"])
-        )
-    except ValueError:
-        backend = _authentication_backend(session["backend"])
-        try:
-            payload = backend.call("GET", f"/api/session/{session['session_id']}/prompt", timeout=(2, 4))
-        except DownloaderError as error:
-            if error.status == 404:
-                raise ValueError("Authentication session is not on the configured backend") from error
-            raise
-        bound = {
-            **session,
-            "backend_identity": _authentication_backend_identity(backend),
-        }
+        prompt_state = engine.auth.get_prompt(session["session_id"], timeout=4.0)
+    except EngineError as error:
+        if _is_not_found(error) and previous_identity and previous_identity != _authentication_engine_identity():
+            raise ValueError("Authentication session is not on the configured Engine") from error
+        raise
+    current_identity = _authentication_engine_identity()
+    if previous_identity != current_identity:
+        bound = {**session, "backend_identity": current_identity}
         if not _checkpoint_authentication_setup(key, bound):
             raise ValueError("Authentication session is no longer available") from None
         session.update(bound)
-        return backend, payload if isinstance(payload, dict) else {}
-    if previous_identity and session["backend_identity"] != previous_identity:
-        if not _checkpoint_authentication_setup(key, session):
-            raise ValueError("Authentication session is no longer available")
-    payload = backend.call("GET", f"/api/session/{session['session_id']}/prompt", timeout=(2, 4))
-    payload = payload if isinstance(payload, dict) else {}
-    if previous_identity:
-        return backend, payload
-
-    bound = {
-        **session,
-        "backend_identity": _authentication_backend_identity(backend),
-    }
-    if not _checkpoint_authentication_setup(key, bound):
-        raise ValueError("Authentication session is no longer available")
-    session.update(bound)
-    return backend, payload
+    return engine, prompt_state
 
 
-def _authentication_setup_owner(key: str, session: dict) -> Downloader:
-    if session.get("backend_identity"):
-        previous_identity = session["backend_identity"]
-        try:
-            backend = _authentication_setup_backend(session)
-        except ValueError:
-            backend, _ = _authentication_setup_prompt(key, session)
-            return backend
-        if session["backend_identity"] != previous_identity and not _checkpoint_authentication_setup(key, session):
-            raise ValueError("Authentication session is no longer available")
-        return backend
-    backend, _ = _authentication_setup_prompt(key, session)
-    return backend
+def _authentication_setup_owner(key: str, session: dict) -> SyncEngine:
+    engine = _authentication_engine(session["backend"])
+    if session.get("backend_identity") == _authentication_engine_identity():
+        return engine
+    engine, _ = _authentication_setup_prompt(key, session)
+    return engine
 
 
-def _authentication_cleanup_owner(cleanup_id: str, cleanup: dict) -> Downloader:
-    if cleanup.get("backend_identity"):
-        previous_identity = cleanup["backend_identity"]
-        try:
-            backend = _authentication_setup_backend(cleanup)
-        except ValueError:
-            pass
-        else:
-            if cleanup["backend_identity"] != previous_identity and not _checkpoint_authentication_cleanup(
-                cleanup_id, cleanup
-            ):
-                raise ValueError("Authentication cleanup is no longer available")
-            return backend
-    backend = _authentication_backend(cleanup["backend"])
+def _authentication_cleanup_owner(cleanup_id: str, cleanup: dict) -> SyncEngine:
+    engine = _authentication_engine(cleanup["backend"])
+    current_identity = _authentication_engine_identity()
+    if cleanup.get("backend_identity") == current_identity:
+        return engine
     try:
-        backend.call("GET", f"/api/session/{cleanup['session_id']}/prompt", timeout=(2, 4))
-    except DownloaderError as error:
-        if error.status == 404:
-            raise ValueError("Authentication session is not on the configured backend") from error
+        engine.auth.get_prompt(cleanup["session_id"], timeout=4.0)
+    except EngineError as error:
+        if _is_not_found(error):
+            raise ValueError("Authentication session is not on the configured Engine") from error
         raise
-    bound = {**cleanup, "backend_identity": _authentication_backend_identity(backend)}
+    bound = {**cleanup, "backend_identity": current_identity}
     if not _checkpoint_authentication_cleanup(cleanup_id, bound):
         raise ValueError("Authentication cleanup is no longer available")
     cleanup.update(bound)
-    return backend
+    return engine
 
 
 def _retry_authentication_cleanups() -> None:
@@ -1991,7 +1890,7 @@ def _retry_authentication_cleanups() -> None:
     global authentication_cleanup_retry_index
     global authentication_cleanup_retry_owners
     now = time.monotonic()
-    owners = tuple(sorted({_authentication_backend_identity(backend) for backend in [DOWNLOADER, *BACKENDS.values()]}))
+    owners = (_authentication_engine_identity(),)
     with authentication_sessions_lock:
         cleanup_ids = list(_read_authentication_cleanups())
         if not cleanup_ids:
@@ -2011,11 +1910,11 @@ def _retry_authentication_cleanups() -> None:
             return
         try:
             owner = _authentication_cleanup_owner(cleanup_id, cleanup)
-            owner.call("DELETE", f"/api/session/{cleanup['session_id']}", timeout=(2, 4))
+            owner.auth.close_session(cleanup["session_id"], timeout=4.0)
         except (OSError, ValueError):
             return
-        except DownloaderError as error:
-            if error.status != 404 or not cleanup.get("backend_identity"):
+        except EngineError as error:
+            if not _is_not_found(error) or not cleanup.get("backend_identity"):
                 return
         try:
             _remove_authentication_cleanup(cleanup_id, cleanup["session_id"])
@@ -2023,12 +1922,13 @@ def _retry_authentication_cleanups() -> None:
             pass
 
 
-def _authentication_setup_error(session: dict, error: DownloaderError | None = None) -> dict:
+def _authentication_setup_error(session: dict, error: EngineError | None = None) -> dict:
+    is_network = error is not None and (error.code is APIErrorCode.NETWORK_ERROR or not error.status)
     return {
         "service": session["service"],
         "backend": session["backend"],
         "state": "error",
-        "failure": "network" if error is not None and not error.status else "application",
+        "failure": "network" if is_network else "application",
     }
 
 
@@ -2066,15 +1966,15 @@ def _record_terminal_authentication_setup(session: dict) -> None:
 
 def _finish_authentication_setup(key: str, session: dict) -> dict:
     try:
-        backend = _authentication_setup_owner(key, session)
-    except (DownloaderError, ValueError) as error:
+        engine = _authentication_setup_owner(key, session)
+    except (EngineError, ValueError) as error:
         if session["terminal"]["state"] == "cancelled":
             return _pending_authentication_cleanup(session)
-        return _authentication_setup_error(session, error if isinstance(error, DownloaderError) else None)
+        return _authentication_setup_error(session, error if isinstance(error, EngineError) else None)
     try:
-        backend.call("DELETE", f"/api/session/{session['session_id']}", timeout=(2, 4))
-    except DownloaderError as error:
-        if error.status != 404:
+        engine.auth.close_session(session["session_id"], timeout=4.0)
+    except EngineError as error:
+        if not _is_not_found(error):
             failed = {**session, "error": True}
             _checkpoint_authentication_setup(key, failed)
             return _authentication_setup_error(session, error)
@@ -2127,7 +2027,7 @@ def start_authentication_setup(service: str, backend: str = "") -> dict:
         backend and not AUTHENTICATION_BACKEND_RE.fullmatch(backend)
     ):
         raise ValueError("Invalid service or backend")
-    if backend and backend not in BACKENDS:
+    if backend:
         raise ValueError("Unknown backend")
     key = _authentication_setup_key(service, backend)
     with _authentication_setup_lock(key):
@@ -2140,8 +2040,7 @@ def start_authentication_setup(service: str, backend: str = "") -> dict:
                 result = _finish_authentication_setup(key, session)
                 if result["state"] != "error" or not _authentication_setup_session(key):
                     return result
-                current_owner = _authentication_backend(backend)
-                same_owner = session.get("backend_identity") == _authentication_backend_identity(current_owner)
+                same_owner = session.get("backend_identity") == _authentication_engine_identity()
                 if same_owner:
                     try:
                         _record_terminal_authentication_setup(session)
@@ -2157,35 +2056,31 @@ def start_authentication_setup(service: str, backend: str = "") -> dict:
         if session:
             try:
                 old_owner = _authentication_setup_owner(key, session)
-                old_owner.call("DELETE", f"/api/session/{session['session_id']}", timeout=(2, 4))
+                old_owner.auth.close_session(session["session_id"], timeout=4.0)
             except ValueError:
                 _orphan_authentication_setup(key, session)
-            except DownloaderError as error:
-                if error.status == 404 and session.get("backend_identity"):
+            except EngineError as error:
+                if _is_not_found(error) and session.get("backend_identity"):
                     _remove_authentication_setup(key, session["session_id"])
                 else:
                     _orphan_authentication_setup(key, session)
             else:
                 _remove_authentication_setup(key, session["session_id"])
-        owner = _authentication_backend(backend)
+        owner = _authentication_engine(backend)
         control, config = _authentication_setup_control(service)
-        response = owner.call(
-            "POST",
-            "/api/session/create",
-            json={
-                "service": service,
-                "auth_only": True,
-                **serve_params(control, config, owner),
-            },
+        created = owner.auth.create_session(
+            service,
+            auth_only=True,
+            options=serve_params(control, config, owner),
         )
-        session_id = response.get("session_id") if isinstance(response, dict) else None
+        session_id = created.session_id
         if not _valid_authentication_session_id(session_id):
-            raise DownloaderError("Downloader did not create an authentication session")
+            raise EngineError(APIErrorCode.SERVICE_ERROR, "Engine did not create an authentication session")
         session = {
             "service": service,
             "backend": backend,
             "session_id": session_id,
-            "backend_identity": _authentication_backend_identity(owner),
+            "backend_identity": _authentication_engine_identity(),
         }
         try:
             with authentication_sessions_lock:
@@ -2194,25 +2089,24 @@ def start_authentication_setup(service: str, backend: str = "") -> dict:
                 _write_authentication_checkpoint(sessions, cleanups)
         except BaseException:
             try:
-                owner.call("DELETE", f"/api/session/{session_id}", timeout=(2, 4))
-            except DownloaderError:
+                owner.auth.close_session(session_id, timeout=4.0)
+            except EngineError:
                 pass
             raise
     return {"service": service, "backend": backend, "state": "authenticating"}
 
 
-def _transient_authentication_setup(session: dict, payload: dict) -> tuple[dict, dict | None]:
-    observation = authentication_observation(payload.get("authentication"))
-    result = {"service": session["service"], "backend": session["backend"]}
+def _transient_authentication_setup(session: dict, prompt_state: PromptState) -> tuple[dict, dict | None]:
+    observation = authentication_observation(prompt_state.authentication)
+    result: dict = {"service": session["service"], "backend": session["backend"]}
     if observation:
         result.update(observation)
     else:
         result["state"] = "authenticating"
-    approval = payload.get("approval")
-    message = approval.get("message") if isinstance(approval, dict) else None
+    message = prompt_state.approval_message
     if isinstance(message, str) and message:
         result["approval"] = {"message": message[:2000]}
-    prompt = payload.get("prompt")
+    prompt = prompt_state.prompt
     if isinstance(prompt, str) and prompt:
         result["prompt"] = prompt[:500]
     return result, observation
@@ -2236,14 +2130,14 @@ def authentication_setups() -> list[dict]:
                 continue
             established_owner = bool(session.get("backend_identity"))
             try:
-                _, payload = _authentication_setup_prompt(key, session)
+                _, prompt_state = _authentication_setup_prompt(key, session)
             except ValueError:
                 _retain_authentication_setup_error(key, session)
                 results.append(_authentication_setup_error(session))
                 continue
-            except DownloaderError as error:
+            except EngineError as error:
                 result = _authentication_setup_error(session, error)
-                if error.status == 404 and established_owner:
+                if _is_not_found(error) and established_owner:
                     try:
                         observed_at = datetime.now(timezone.utc).isoformat()
                         record_authentication_observation(
@@ -2261,11 +2155,13 @@ def authentication_setups() -> list[dict]:
                     _retain_authentication_setup_error(key, session)
                 results.append(result)
                 continue
-            result, observation = _transient_authentication_setup(session, payload)
+            result, observation = _transient_authentication_setup(session, prompt_state)
             if observation and observation["state"] == "fallback":
                 session = {**session, "fallback": observation}
             session.pop("error", None)
-            session_status = payload.get("status")
+            session_status = (
+                prompt_state.status.value if hasattr(prompt_state.status, "value") else str(prompt_state.status)
+            )
             still_authenticating = session_status == "authenticating"
             if session_status == "failed" and (
                 not observation or observation["state"] not in ("error", "timed_out", "cancelled")
@@ -2302,11 +2198,7 @@ def answer_authentication_setup(service: str, response: str, backend: str = "") 
         session = _authentication_setup_session(key)
         if not session:
             raise ValueError("No authentication session is waiting")
-        _authentication_setup_owner(key, session).call(
-            "POST",
-            f"/api/session/{session['session_id']}/prompt",
-            json={"response": response},
-        )
+        _authentication_setup_owner(key, session).auth.submit_prompt(session["session_id"], response)
     return {"status": "accepted"}
 
 
@@ -2318,13 +2210,13 @@ def cancel_authentication_setup(service: str, backend: str = "") -> dict:
         if session:
             try:
                 owner = _authentication_setup_owner(key, session)
-            except (DownloaderError, ValueError):
+            except (EngineError, ValueError):
                 _orphan_authentication_setup(key, session)
                 return _pending_authentication_cleanup(session)
             try:
-                owner.call("DELETE", f"/api/session/{session['session_id']}")
-            except DownloaderError as error:
-                if error.status != 404:
+                owner.auth.close_session(session["session_id"])
+            except EngineError as error:
+                if not _is_not_found(error):
                     _orphan_authentication_setup(key, session)
                     return _pending_authentication_cleanup(session)
             _remove_authentication_setup(key, session["session_id"])
@@ -3244,13 +3136,11 @@ def run_job(
     poll: float = 0.5,
     job_id: str | None = None,
 ) -> list[str]:
-    """Hand the download to downloader serve (the run's own, when another one has its service) and follow it to
-    the end, drawing its progress in the run's log (the web page's terminal). Returns the files it made. With a
-    job_id: that job, already on serve, followed again instead of a new download."""
-    backend = backend_named(run.card.get("backend") if run else None)
-    with download_slot(backend.name or "", run):
+    """Hand the download to the embedded Engine and follow it to the end, drawing its progress in the
+    run's log. Returns the files it made. With a job_id: that Job, already on the Engine, followed again."""
+    with download_slot("", run):
         try:
-            return follow_job(backend, payload, run, poll, job_id)
+            return follow_job(ENGINE, payload, run, poll, job_id)
         finally:
             if run:
                 run.set_approval(None)
@@ -3258,19 +3148,17 @@ def run_job(
 
 
 def unconfirmed_still_on(run: EpisodeRun | None) -> str | None:
-    """Before a retry: the run's earlier job that serve never confirmed stopped (it didn't answer the cancel), when it
-    is still there, queued, downloading or completed: followed again rather than a second download into the same
-    folder. None when serve answers it has gone (404 no such job, failed, cancelled). Any other refusal, unreachable
-    or busy (429, 500, 401...) included, says nothing of it: the DownloaderError goes on, and the retry waits again (#10)."""
+    """Before a retry: the run's earlier Job that was never confirmed stopped, when it is still queued,
+    downloading or completed: followed again rather than a second download into the same folder."""
     pending = (run.card.get("unconfirmed_job") if run else None) or {}
     if not pending.get("job_id"):
         return None
     try:
-        status = backend_named(pending.get("backend") or None).job(pending["job_id"]).get("status")
-    except DownloaderError as e:
-        if e.status != 404:
+        status = ENGINE.jobs.get(pending["job_id"]).get("status")
+    except EngineError as e:
+        if not _is_not_found(e):
             raise
-        status = None  # serve answered 404: nothing of it runs any more
+        status = None
     if status in ("queued", "downloading", "completed"):
         return pending["job_id"]
     run.card.pop("unconfirmed_job", None)
@@ -3278,14 +3166,12 @@ def unconfirmed_still_on(run: EpisodeRun | None) -> str | None:
 
 
 def work_root() -> Path | None:
-    """Downloader's work folder (downstream.yaml's directories: temp) as DownStream sees it, where serve muxes the
-    file: DOWNSTREAM_TEMP_DIR (with Docker, that folder mounted read only), else the local Downloader's own. None when
-    unknown: the mux is then shown without how far it is."""
+    """Engine's work folder (downstream.yaml's directories: temp) as DownStream sees it."""
     if SETTINGS.get("downloader_temp_dir"):
         return Path(SETTINGS["downloader_temp_dir"])
     try:
-        return DOWNLOADER.paths().get("temp")
-    except (DownloaderError, OSError):
+        return ENGINE.system.paths().temp
+    except (EngineError, OSError):
         return None
 
 
@@ -3335,7 +3221,7 @@ def check_stop_before_submit(run: EpisodeRun | None) -> None:
             raise JobFailed("Stopped before it started", "cancelled")
 
 
-def submit_job(backend, payload: dict, run: EpisodeRun | None) -> str:
+def submit_job(engine: SyncEngine, payload: dict, run: EpisodeRun | None) -> str:
     batch = str(run.card.get("batch") or "") if isinstance(run, EpisodeRun) else ""
     child = run.durable_child() if batch and run is not None else None
     store = job_store() if child else None
@@ -3349,7 +3235,7 @@ def submit_job(backend, payload: dict, run: EpisodeRun | None) -> str:
     submission = None
     if store and child and payload.get("output_dir") and payload.get("title_id"):
         submission = jobs.Submission(
-            backend.name or "",
+            "",
             str(payload["service"]),
             str(payload["title_id"]),
             str(payload["output_dir"]),
@@ -3359,31 +3245,33 @@ def submit_job(backend, payload: dict, run: EpisodeRun | None) -> str:
         store.set_child_submission(batch, child.id, submission)
     check_stop_before_submit(run)
     try:
-        job_id = backend.download(payload)
-    except (KeyError, DownloaderError) as error:
+        opts = {k: v for k, v in payload.items() if k not in ("service", "title_id")}
+        started = engine.jobs.start(str(payload["service"]), str(payload["title_id"]), options=opts)
+        job_id = started.job_id
+    except (KeyError, EngineError) as error:
         if (
             store
             and child
             and submission
-            and isinstance(error, DownloaderError)
+            and isinstance(error, EngineError)
             and (error.retry_after or (error.status is not None and 400 <= error.status < 500))
         ):
             store.set_child_submission(batch, child.id, None)
         if isinstance(error, KeyError) and error.args == ("job_id",):
-            raise DownloaderError("Downloader did not return a download job ID") from error
+            raise EngineError(APIErrorCode.SERVICE_ERROR, "Engine did not return a download job ID") from error
         raise
     if not isinstance(job_id, str) or not job_id.strip():
-        raise DownloaderError("Downloader did not return a download job ID")
+        raise EngineError(APIErrorCode.SERVICE_ERROR, "Engine did not return a download job ID")
     job_id = job_id.strip()
     if store and child and run is not None:
         try:
-            store.start_child_attempt(batch, child.id, job_id, backend=backend.name or "")
+            store.start_child_attempt(batch, child.id, job_id, backend="")
         except jobs.JobStoreError:
             try:
-                backend.cancel(job_id)
-            except DownloaderError:
+                engine.jobs.cancel(job_id)
+            except EngineError:
                 run.card["unconfirmed_job"] = {
-                    "backend": backend.name or "",
+                    "backend": "",
                     "job_id": job_id,
                 }
                 run.save()
@@ -3392,25 +3280,25 @@ def submit_job(backend, payload: dict, run: EpisodeRun | None) -> str:
 
 
 def follow_job(
-    backend,
+    engine: SyncEngine,
     payload: dict,
     run: EpisodeRun | None,
     poll: float,
     job_id: str | None = None,
 ) -> list[str]:
-    root = work_root() if run and not backend.name else None  # another server's work folder is out of reach
+    root = work_root() if run else None
     before, work = task_folders(root), None
     asked = payload.get("vcodec") or []  # one codec asked: the video's, until the file says which came
     codec = CODEC_NAMES.get(str(asked[0]).replace(".", "").lower(), str(asked[0])) if len(asked) == 1 else ""
     followed = bool(job_id)  # a job already on serve, followed again: its folder was there before (job_id is set below)
     if job_id:
-        trace(f"downloader serve{f' {backend.name}' if backend.name else ''} still has job {job_id}: followed again")
+        trace(f"engine still has job {job_id}: followed again")
         if run:
             run.card.pop("unconfirmed_job", None)  # confirmed: it answers again
     else:
         check_stop_before_submit(run)
-        job_id = submit_job(backend, payload, run)
-        trace(f"downloader serve{f' {backend.name}' if backend.name else ''} took it as job {job_id}")
+        job_id = submit_job(engine, payload, run)
+        trace(f"engine took it as job {job_id}")
     if run:  # what Activity's Stop button cancels; the figures, this job's from now (an ended try's: not cancelled)
         run.card["job_id"], run.card["live"] = job_id, {}
         run.save()
@@ -3430,51 +3318,44 @@ def follow_job(
 
     def give_up() -> None:
         try:
-            backend.cancel(job_id)  # gone for good: nothing of it may go on behind a retry
-        except DownloaderError as refused:
-            # serve couldn't be reached, or refused even that: the job may go on there and finish (by mj23au, #10).
-            # Only 404 (no such job) means it is gone: nothing to keep
-            if run and refused.status != 404:
+            engine.jobs.cancel(job_id)  # gone for good: nothing of it may go on behind a retry
+        except EngineError as refused:
+            if run and not _is_not_found(refused):
                 run.card["unconfirmed_job"] = {
-                    "backend": backend.name or "",
+                    "backend": "",
                     "job_id": job_id,
                 }
                 run.save()
 
     while True:
         try:
-            job = backend.job(job_id)
+            job = engine.jobs.get(job_id)
             misses, busy_since = 0, None
-        except DownloaderError as e:
-            if e.retry_after:  # serve's limit of requests reached (Downloader 6): waited for, not counted as a miss
+        except EngineError as e:
+            if e.retry_after:
                 busy_since = time.monotonic() if busy_since is None else busy_since
-                if time.monotonic() - busy_since >= BUSY_GIVE_UP:  # timed, not counted: an hourly limit gets through
+                if time.monotonic() - busy_since >= BUSY_GIVE_UP:
                     give_up()
-                    # the cause, a retry's test, without the name: a server named "timeout" is no network stumble
                     raise JobFailed(
-                        f"downloader serve{f' {backend.name}' if backend.name else ''} stayed busy for "
-                        f"{BUSY_GIVE_UP // 3600} hours: its limit of "
-                        "requests for this key is still reached, the download is given up",
-                        cause=f"downloader serve stayed busy for {BUSY_GIVE_UP // 3600} hours: its limit of "
-                        "requests for this key is still reached, the download is given up",
+                        f"engine stayed busy for {BUSY_GIVE_UP // 3600} hours: its limit of "
+                        "requests is still reached, the download is given up",
+                        cause=f"engine stayed busy for {BUSY_GIVE_UP // 3600} hours: its limit of "
+                        "requests is still reached, the download is given up",
                     ) from e
                 time.sleep(min(e.retry_after, 120))
                 continue
-            # One status that didn't come is not a failed download: the job still runs on serve, and a
-            # retry now would start it a second time into the same folder.
             misses += 1
-            if misses >= POLL_MISSES or not (TRANSIENT.search(str(e)) or e.status == 500):
+            if misses >= POLL_MISSES or not (e.retryable or TRANSIENT.search(str(e)) or e.status == 500):
                 give_up()
                 raise
             time.sleep(max(poll, 5))
             continue
         status = job.get("status")
         if run and not stop_asked and status not in TERMINAL and run.id in stop_waiting:
-            # Stop pressed as it was handed to serve, before the card named its job: cancelled from here
             try:
-                backend.cancel(job_id)
+                engine.jobs.cancel(job_id)
                 stop_asked = True
-            except DownloaderError as e:  # asked again at the next look: it ends there if Activity's Stop got in first
+            except EngineError as e:
                 trace(f"cancelling job {job_id}: {no_credentials(e)}")
         if run and "authentication" in job:
             run.set_authentication(job.get("authentication"))
@@ -3787,7 +3668,7 @@ def run_job_retrying(
     while True:
         try:
             with (
-                download_slot(backend_named(run.card.get("backend")).name or "", run)
+                download_slot("", run)
                 if run
                 else contextlib.nullcontext()
             ):
@@ -3799,7 +3680,7 @@ def run_job_retrying(
             run.save()
             if not await_job_resume(run, error.batch):
                 raise JobFailed("Stopped before it started", "cancelled") from None
-        except (JobFailed, DownloaderError) as error:
+        except (JobFailed, EngineError) as error:
             batch = str(run.card.get("batch") or "") if isinstance(run, EpisodeRun) else ""
             child = run.durable_child() if batch and isinstance(run, EpisodeRun) else None
             if (
@@ -3830,7 +3711,7 @@ def retrying(payload: dict, run: EpisodeRun | None, sleep, *, job_id: str | None
                 elif child.submission:
                     job_id = reconcile_pending_submission(run, batch, child, child.submission)
             return run_job(payload, run, job_id=job_id) if job_id else run_job(payload, run)
-        except (JobFailed, DownloaderError) as e:
+        except (JobFailed, EngineError) as e:
             cause = getattr(e, "cause", str(e))
             if observing or (
                 isinstance(run, EpisodeRun) and (child := run.durable_child()) and child.interruption_count
@@ -4357,7 +4238,7 @@ def to_args(opts: dict) -> list[str]:
 def downloader_command(show: dict, config: dict, service_sxxeyy: str, out: Path) -> list[str]:
     """The `downloader dl` command line the download amounts to, as the Schedule shows it."""
     dl, own = stacked(show, config)
-    where = seen_by("downloader_downloads", out, backend_for(show["service"], config).settings)
+    where = seen_by("downloader_downloads", out, SETTINGS)
     return [
         "downloader",
         "dl",
@@ -4372,20 +4253,20 @@ def downloader_command(show: dict, config: dict, service_sxxeyy: str, out: Path)
     ]
 
 
-def service_entry(tag: str, config: dict | None = None, backend: Downloader | None = None) -> dict:
+def service_entry(tag: str, config: dict | None = None, engine: SyncEngine | None = None) -> dict:
     return next(
-        (s for s in (backend or backend_for(tag, config)).services() if s["tag"] == tag),
+        (s for s in (engine or ENGINE).catalogue.list_services().services if s["tag"] == tag),
         {},
     )
 
 
-def no_cdm(tag: str, config: dict | None = None, backend: Downloader | None = None) -> str:
-    """Why a service cannot be downloaded for want of a CDM: downstream.yaml gives it no device and has no
-    default one, so Downloader would fail on its first license. Empty when a device decrypts it, when it is
-    set to none for the service (no DRM), or when it can't be told (Downloader unreachable, no cdm: section read)."""
+def no_cdm(tag: str, config: dict | None = None, engine: SyncEngine | None = None) -> str:
+    """Why a Service cannot be downloaded for want of a CDM: downstream.yaml gives it no device and has no
+    default one, so Engine would fail on its first license. Empty when a device decrypts it, when it is
+    set to none for the Service (no DRM), or when it can't be told."""
     try:
-        mapping = (backend or backend_for(tag, config)).cdm_config()
-    except DownloaderError:
+        mapping = (engine or ENGINE).system.config().cdm
+    except EngineError:
         return ""
     if not mapping:
         return ""
@@ -4453,14 +4334,14 @@ def release_group_of(show: dict, config: dict) -> tuple[str, str]:
     if tag := str(dl.get("--tag") or dl.get("tag") or "").strip():  # saved by its flag, as the page adds it
         return tag, ""
     try:
-        backend = backend_for(show["service"], config)
-        tag = str(options.from_dl_config(backend.dl_config(), show["service"]).get("tag") or "").strip()
-    except (DownloaderError, requests.RequestException, ValueError):
+        dl_cfg = ENGINE.system.config().dl
+        tag = str(options.from_dl_config(dl_cfg, show["service"]).get("tag") or "").strip()
+    except (EngineError, requests.RequestException, ValueError):
         return "", ""
     if tag:
-        return tag, f"{backend.name or 'Downloader'}'s downstream.yaml (dl:)"
-    # its own tag: (serve's /api/config leaves it out): read from the file, when this is the Downloader whose folder is here
-    if backend is DOWNLOADER and (folder := str(SETTINGS.get("downloader_config_dir") or "")):
+        return tag, "Downloader's downstream.yaml (dl:)"
+    # its own tag: (config leaves it out): read from the file when a config folder is configured
+    if folder := str(SETTINGS.get("downloader_config_dir") or ""):
         try:
             own = yaml.safe_load((Path(folder) / "downstream.yaml").read_text(encoding="utf8")) or {}
         except (OSError, yaml.YAMLError):
@@ -4495,14 +4376,14 @@ def _drop_yaml_proxy(value) -> bool:
         return True
 
 
-def sign_in_params(show: dict, config: dict, backend: Downloader) -> dict:
+def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -> dict:
     """What picks a lookup's login and server: the series' profile, proxy and relay, over the profile and proxy of
     downstream.yaml's dl: (serve does not apply it). Its remote and server are not taken: only the series relays a lookup."""
     try:
-        raw_dl = backend.dl_config()
+        raw_dl = (engine or ENGINE).system.config().dl
         dl_config = raw_dl if isinstance(raw_dl, dict) else {}
-    except DownloaderError as e:
-        if getattr(e, "retry_after", None):
+    except EngineError as e:
+        if e.retry_after:
             raise
         dl_config = {}
     except (requests.RequestException, ValueError, KeyError):
@@ -4584,13 +4465,13 @@ def sign_in_params(show: dict, config: dict, backend: Downloader) -> dict:
     return params
 
 
-def serve_params(show: dict, config: dict, backend: Downloader | None = None) -> dict:
+def serve_params(show: dict, config: dict, engine: SyncEngine | None = None) -> dict:
     """A search's or listing's options: its sign-in options and the series' service options, as a download has them."""
-    backend = backend or backend_for(show["service"], config)
-    params = sign_in_params(show, config, backend)
+    eng = engine or ENGINE
+    params = sign_in_params(show, config, eng)
     if service := options.to_params(
         stacked(show, config)[1],
-        options.service_specs(service_entry(show["service"], config, backend)),
+        options.service_specs(service_entry(show["service"], config, eng)),
     ):
         params["service_params"] = service
     return params
@@ -4614,7 +4495,6 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
     if not pasted and not manual and time.time() - float(missed.get("at") or 0) < PROGRAMME_RETRY:
         raise Unmatched(missed.get("why") or "Not found on the service")  # searched less than a day ago: not again yet
     try:
-        backend = backend_for(show["service"], config)
         return find_programme(
             show,
             ep,
@@ -4622,8 +4502,8 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
             key,
             sxxeyy,
             pasted,
-            backend,
-            serve_params(show, config, backend),
+            ENGINE,
+            serve_params(show, config, ENGINE),
         )
     except Unmatched as e:
         if not pasted:
@@ -4643,21 +4523,15 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
 BRAND_LOOKS = 3  # search results looked inside when none has the episode's title: each is one listing on the service
 
 
-def episode_in_brands(show: dict, want: str, results: list[dict], backend, params: dict) -> tuple[dict, dict] | None:
-    """(result, title) for the one episode with the very title inside the first results' own listings: the search
-    answers a brand, not its episodes (iPlayer: "Fallen Women" finds the brand "Stacey Dooley", whose listing has it
-    as S01E27). None when no listing has it; Unmatched when two do (by mj23au)."""
+def episode_in_brands(show: dict, want: str, results: list[dict], engine: SyncEngine, params: dict) -> tuple[dict, dict] | None:
+    """(result, title) for the one episode with the very title inside the first results' own listings."""
     hits = []
     for r in results[:BRAND_LOOKS]:
         if not (rid := r.get("id") or r.get("url")):
             continue
         try:
-            titles = backend.call(
-                "POST",
-                "/api/list-titles",
-                json={**params, "service": show["service"], "title_id": str(rid)},
-            )["titles"]
-        except DownloaderError:
+            titles = engine.catalogue.list_titles(show["service"], str(rid), options=params).titles
+        except EngineError:
             continue  # one result the service can't list: the others still count
         hits += [(r, t) for t in titles if t.get("type") == "episode" and title_key(t.get("name")) == want]
     if len(hits) > 1:
@@ -4674,7 +4548,7 @@ def find_programme(
     key: str,
     sxxeyy: str,
     pasted: str | None,
-    backend,
+    engine: SyncEngine,
     params: dict,
 ) -> dict:
     """programme_for's search: the pasted URL, else the service's search by the episode's title."""
@@ -4688,21 +4562,14 @@ def find_programme(
     else:
         if not want:
             raise Unmatched(f"{sxxeyy} has no title in Sonarr to look for on {show['service']}")
-        results = (
-            backend.call(
-                "POST",
-                "/api/search",
-                json={**params, "service": show["service"], "query": ep["title"]},
-            ).get("results")
-            or []
-        )
+        results = engine.catalogue.search(show["service"], ep["title"], options=params).results
         exact = [r for r in results if title_key(r.get("title")) == want]
         longer = [r for r in results if title_key(r.get("title")).startswith(want + " ") and ":" in str(r.get("title"))]
         if len(exact) == 1:
             found, how = exact[0], "title"
         elif not exact and len(longer) == 1:
             found, how = longer[0], "title and subtitle"
-        elif not exact and not longer and (inside := episode_in_brands(show, want, results, backend, params)):
+        elif not exact and not longer and (inside := episode_in_brands(show, want, results, engine, params)):
             (found, chosen), how = inside, "title, in its series"
         else:
             several = len(exact) or len(longer)
@@ -4714,15 +4581,11 @@ def find_programme(
     titles = (
         [chosen]
         if chosen
-        else backend.call(
-            "POST",
-            "/api/list-titles",
-            json={
-                **params,
-                "service": show["service"],
-                "title_id": str(found.get("id") or found.get("url")),
-            },
-        )["titles"]
+        else engine.catalogue.list_titles(
+            show["service"],
+            str(found.get("id") or found.get("url")),
+            options=params,
+        ).titles
     )
     part = TITLE_PART.search(str(ep.get("title") or ""))
     if len(titles) == 1:
@@ -4772,17 +4635,17 @@ def download_request(
     config: dict,
     service_sxxeyy: str,
     out: Path,
-    backend: Downloader | None = None,
+    engine: SyncEngine | None = None,
 ) -> dict:
-    """The same download, as downloader serve's /api/download takes it."""
+    """The same download, as Engine.jobs.start takes it."""
     dl, own = stacked(show, config)
-    backend = backend or backend_for(show["service"], config)
+    eng = engine or ENGINE
     # A device named for the run needs no service-to-device mapping.
-    if not dl.get("--cdm") and (why := no_cdm(show["service"], config, backend)):
+    if not dl.get("--cdm") and (why := no_cdm(show["service"], config, eng)):
         raise ValueError(why)
-    service = options.to_params(own, options.service_specs(service_entry(show["service"], config, backend)))
+    service = options.to_params(own, options.service_specs(service_entry(show["service"], config, eng)))
     request = {
-        **options.from_dl_config(backend.dl_config(), show["service"]),
+        **options.from_dl_config(eng.system.config().dl, show["service"]),
         **options.to_params(dl, options.dl_specs()),
     }
     if asked := show.get("asked_audio"):  # this download's own language first, the series' own after it as fallbacks
@@ -4795,18 +4658,14 @@ def download_request(
         "service": show["service"],
         "title_id": str(show["title"]),
         "wanted": [service_sxxeyy],
-        "output_dir": seen_by("downloader_downloads", out, backend.settings),
+        "output_dir": seen_by("downloader_downloads", out, SETTINGS),
     }
 
 
-def setup_of(request: dict, backend: Downloader | None = None) -> dict:
-    """What Activity shows of a download before serve says more: where it runs, the proxy asked, the same as a command."""
-    backend = backend or DOWNLOADER
+def setup_of(request: dict, engine: SyncEngine | None = None) -> dict:
+    """What Activity shows of a download before the Engine says more: where it runs, the proxy asked, command."""
     if request.get("remote"):
         via = f"remote server {request['server']}" if request.get("server") else "remote server"
-    elif backend.name:
-        host = urlparse(str(backend.settings.get("downloader_url") or "")).hostname or "elsewhere"
-        via = f"{backend.name} ({host})" if backend.name else host
     else:
         via = "this computer"
     proxy = "none" if request.get("no_proxy") else options.HIDDEN.sub("//***@", str(request.get("proxy") or "")) or None
@@ -5415,12 +5274,12 @@ def ask_audio(ep: dict, show: dict, want: str, file: dict) -> None:
         (n.title() for c in (code, code.split("-")[0]) for n, k in SONARR_LANGUAGES.items() if k == c),
         want,
     )
-    try:  # Apple TV+, not ATVP, from the serve it downloads with; the tag when that has no service by it or doesn't answer
+    try:  # Apple TV+, not ATVP, from the Engine; the tag when that has no service by it or doesn't answer
         service = next(
-            (service_name(s) for s in backend_for(show["service"]).services() if s["tag"] == show["service"]),
+            (service_name(s) for s in ENGINE.catalogue.list_services().services if s["tag"] == show["service"]),
             show["service"],
         )
-    except DownloaderError:
+    except EngineError:
         service = show["service"]
     text = (
         f"The {language} audio is on {service}, but the file you have ({name}) doesn't say it comes from {service}. "
@@ -5485,14 +5344,14 @@ def abandon_retained_audio_attempt(
             return False
         if observed.attempt_id and observed.status in ("queued", "downloading"):
             try:
-                backend_named(child.submission.backend).cancel(observed.attempt_id)
-            except DownloaderError as error:
-                if error.status != 404:
+                ENGINE.jobs.cancel(observed.attempt_id)
+            except EngineError as error:
+                if not _is_not_found(error):
                     store.start_child_attempt(
                         batch,
                         child.id,
                         observed.attempt_id,
-                        backend=child.submission.backend,
+                        backend="",
                     )
                     return False
         store.set_child_submission(batch, child.id, None)
@@ -5502,11 +5361,9 @@ def abandon_retained_audio_attempt(
             return False
         if observed.status in ("queued", "downloading"):
             try:
-                backend_named(child.attempt_backend if child.attempt_backend is not None else backend_name).cancel(
-                    child.attempt_job_id
-                )
-            except DownloaderError as error:
-                if error.status != 404:
+                ENGINE.jobs.cancel(child.attempt_job_id)
+            except EngineError as error:
+                if not _is_not_found(error):
                     return False
         store.clear_child_attempt(batch, child.id, child.attempt_job_id)
     if out is not None:
@@ -5584,15 +5441,10 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
             (
                 out / AUDIO_ADD
             ).touch()  # until the joined file is whole: what a stop leaves here is cleared at the next start
-            backend = backend_for(show["service"], config)
-            run.card["backend"] = backend.name
+            run.card["backend"] = ""
             need_submit = True
             if batch and durable and observing:
-                backend_name = durable.attempt_backend
-                if backend_name is None:
-                    backend_name = durable.submission.backend if durable.submission else backend.name
-                run.card["backend"] = backend_name
-                resumed = resume_durable_attempt(run, batch, durable, backend_name)
+                resumed = resume_durable_attempt(run, batch, durable, "")
                 if resumed == "finished":
                     return "handled"
                 if resumed == "downloaded":
@@ -5612,11 +5464,11 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
                     run.finish("stopped")
                     return "handled"
             if need_submit:
-                run.card["backend"] = backend.name
+                run.card["backend"] = ""
                 shutil.rmtree(out, ignore_errors=True)
                 out.mkdir(parents=True, exist_ok=True)
                 (out / AUDIO_ADD).touch()
-                request = download_request(show, config, service_sxxeyy, out, backend)
+                request = download_request(show, config, service_sxxeyy, out, ENGINE)
                 for k in (
                     "video_only",
                     "subs_only",
@@ -5630,7 +5482,7 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
                     request.pop(k, None)
                 request.update(audio_only=True, a_lang=[want])
                 run_job_retrying(request, run)
-            run.observe_authentication(show["service"], backend.name, "validated")
+            run.observe_authentication(show["service"], "", "validated")
             got[:] = videos_in(out) + [f for f in out.rglob("*.mka")]
             if not got:
                 raise RuntimeError(f"No {want} audio came from {show['service']}")
@@ -5715,7 +5567,7 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
         except (
             RuntimeError,
             JobFailed,
-            DownloaderError,
+            EngineError,
             ValueError,
             OSError,
             subprocess.CalledProcessError,
@@ -5822,14 +5674,12 @@ def list_tracks(
     config: dict,
     request: dict,
     ladder: dict | None = None,
-    backend: Downloader | None = None,
+    engine: SyncEngine | None = None,
 ) -> list[dict]:
-    """The episode's tracks on the service, nothing downloaded: one entry per part ([] when the service has no such
-    episode). For a quality ladder, the ranges and codecs of its steps are asked for: a service lists only those."""
-    backend = backend or backend_for(show["service"], config)
+    """The episode's tracks on the Service, nothing downloaded: one entry per part ([] when the Service has no such
+    episode). For a quality ladder, the ranges and codecs of its steps are asked for: a Service lists only those."""
+    eng = engine or ENGINE
     keep = {
-        "service",
-        "title_id",
         "profile",
         "proxy",
         "no_proxy",
@@ -5848,28 +5698,33 @@ def list_tracks(
         asked["range_"] = sorted(listed)
         if "" not in codecs:
             asked["vcodec"] = sorted(codecs)
-    try:  # list-tracks as the official serve has it: the same episode, profile, proxy and service options
-        found = backend.call("POST", "/api/list-tracks", json={**asked, "wanted": request["wanted"]})
-    except DownloaderError as e:
-        if NOT_LISTED.search(str(e)):
+    try:
+        found = eng.catalogue.list_tracks(
+            str(request["service"]),
+            str(request["title_id"]),
+            wanted=request["wanted"],
+            options=asked,
+        )
+    except EngineError as e:
+        if e.code is APIErrorCode.NO_CONTENT or NOT_LISTED.search(str(e)):
             return []
         raise
-    return found.get("episodes") if "episodes" in found else [found]
+    return found.episodes
 
 
 def tracks_on_service(
     show: dict,
     config: dict,
     request: dict,
-    backend: Downloader | None = None,
+    engine: SyncEngine | None = None,
 ) -> dict[str, set[str]] | None:
     """The audio and subtitle languages the service offers for the episode, nothing downloaded (forced subtitles,
     a few lines only, left out); None when it can't tell (an error, no answer): the download then goes on, checked
     once it is in."""
     try:
-        episodes = list_tracks(show, config, request, backend=backend)
-    except DownloaderError as e:
-        if getattr(e, "error_code", "") == "AUTH_FAILED":
+        episodes = list_tracks(show, config, request, engine=engine)
+    except EngineError as e:
+        if e.code is APIErrorCode.AUTH_FAILED:
             raise
         trace(f"tracks before the download: not told ({e})")
         return None
@@ -5972,14 +5827,12 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
 
 def generate_dv_of(show: dict, config: dict) -> bool:
     """--generate-dv for the series' downloads, as download_request sets it: its download options (series, then
-    service, then every series), else the dl: in its Downloader's downstream.yaml. False when that can't be asked."""
+    service, then every series), else the dl: in downstream.yaml. False when that can't be asked."""
     try:
         if options.to_params(stacked(show, config)[0], options.dl_specs()).get("generate_dv"):
             return True
-        return bool(
-            options.from_dl_config(backend_for(show["service"], config).dl_config(), show["service"]).get("generate_dv")
-        )
-    except (DownloaderError, requests.RequestException, ValueError):
+        return bool(options.from_dl_config(ENGINE.system.config().dl, show["service"]).get("generate_dv"))
+    except (EngineError, requests.RequestException, ValueError):
         return False
 
 
@@ -6101,7 +5954,7 @@ def apply_ladder(
     show: dict,
     config: dict,
     request: dict,
-    backend: Downloader | None = None,
+    engine: SyncEngine | None = None,
 ) -> int | None:
     """The series' quality ladder, resolved against the episode's real tracks: the first step that has one sets
     the quality, codec and range asked for. None does: the episode fails, nothing outside the ladder downloaded.
@@ -6114,7 +5967,7 @@ def apply_ladder(
             **({"quality": [asked["quality"]]} if asked.get("quality") else {}),
             **({"vcodec": [asked["vcodec"]]} if asked.get("vcodec") else {}),
         )
-    episodes = list_tracks(show, config, request, ladder, backend)
+    episodes = list_tracks(show, config, request, ladder, engine)
     if not episodes:  # ponytail: not on the service (yet): the download finds nothing either, and says so as usual
         return None
     found, blind = climb(ladder, episodes, bool(request.get("generate_dv"))), None
@@ -7338,7 +7191,6 @@ def _submit_direct(
     request: jobs.NormalizedJobRequest,
     child: jobs.JobChild,
     out: Path,
-    backend: Downloader,
     *,
     require_video: bool,
 ) -> None:
@@ -7348,10 +7200,10 @@ def _submit_direct(
     effective = request.runtime_options()
     dl, own = effective["options"], effective["service_options"]
     assert isinstance(dl, dict) and isinstance(own, dict) and request.service
-    if "--cdm" not in dl and dl.get("--remote") is not True and (problem := no_cdm(request.service, backend=backend)):
+    if "--cdm" not in dl and dl.get("--remote") is not True and (problem := no_cdm(request.service)):
         run.failure_stage = "cdm"
         raise JobFailed(problem)
-    remote = seen_by("downloader_downloads", out, backend.settings)
+    remote = seen_by("downloader_downloads", out, SETTINGS)
     payload = {options.name_of(k): v for k, v in dl.items()}
     payload.update(
         service=request.service,
@@ -7380,15 +7232,14 @@ def run_direct_child(job: jobs.DownstreamJob, child: jobs.JobChild) -> None:
     try:
         dl = request.runtime_options()["options"]
         require_video = not (isinstance(dl, dict) and any(dl.get(flag) for flag in NON_VIDEO_FLAGS))
+        run.card["backend"] = ""
         if child.attempt_job_id or child.submission:
-            backend = backend_named(child.submission.backend if child.submission else child.attempt_backend)
-            run.card["backend"] = backend.name
-            recovered = resume_durable_attempt(run, batch, child, backend.name)
+            recovered = resume_durable_attempt(run, batch, child, "")
             if recovered == "finished":
                 return
             out = _prepare_direct_output(run, request)
             if recovered == "downloaded":
-                remote = seen_by("downloader_downloads", out, backend.settings)
+                remote = seen_by("downloader_downloads", out, SETTINGS)
                 if not _reported_direct_output(
                     run.card.get("output_files") or [],
                     out,
@@ -7400,12 +7251,11 @@ def run_direct_child(job: jobs.DownstreamJob, child: jobs.JobChild) -> None:
                 return
         else:
             out = _prepare_direct_output(run, request)
-            backend = backend_for(service)
-            run.card["backend"] = backend.name
-        _submit_direct(run, request, child, out, backend, require_video=require_video)
+        _submit_direct(run, request, child, out, require_video=require_video)
         run.finish("downloaded")
-    except (JobFailed, OSError, DownloaderError, ValueError) as error:
-        run.failure_code = getattr(error, "error_code", "")
+    except (JobFailed, OSError, EngineError, ValueError) as error:
+        raw_code = getattr(error, "error_code", "")
+        run.failure_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
         if getattr(error, "proxy_down", False):
             run.failure_code = "INVALID_PROXY"
         run.finish(
@@ -7801,14 +7651,7 @@ def run_episodes(
                 if numbering is not None or replace:
                     run.save()
                 if batch and durable and observing:
-                    backend_name = durable.attempt_backend
-                    if backend_name is None:
-                        backend_name = (
-                            durable.submission.backend
-                            if durable.submission
-                            else backend_for(show["service"], config).name
-                        )
-                    outcome = resume_durable_attempt(run, batch, durable, backend_name)
+                    outcome = resume_durable_attempt(run, batch, durable, "")
                     if outcome == "downloaded":
                         if videos_in(out):
                             finish(run, ep, show, out, label, sxxeyy)
@@ -7824,7 +7667,7 @@ def run_episodes(
                 if show.get(
                     "programmes"
                 ):  # each episode its own programme: found by its title, or its pasted URL (#17)
-                    run.card["backend"] = backend_for(show["service"], config).name
+                    run.card["backend"] = ""
                     run.save()
                     try:
                         match = programme_for(show, ep, config, manual)
@@ -7842,13 +7685,14 @@ def run_episodes(
                                 batch=batch,
                             )
                         continue
-                    except (DownloaderError, requests.RequestException) as e:
+                    except (EngineError, requests.RequestException) as e:
                         run.say(f"{label}: looking for its programme on {show['service']}: {e}")
-                        run.failure_code = getattr(e, "error_code", "")
+                        raw_code = getattr(e, "error_code", "")
+                        run.failure_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
                         run.finish(
                             "failed",
                             f"Looking for its programme on {show['service']}: {e}",
-                            auth_failed=getattr(e, "error_code", "") == "AUTH_FAILED",
+                            auth_failed=run.failure_code == "AUTH_FAILED",
                         )
                         continue
                     show = {
@@ -7898,26 +7742,25 @@ def run_episodes(
 
                 def ask(wanted: str, profile: str = "", use: dict | None = None) -> None:
                     use = use or show  # the series as it downloads: its own service, or its fallback
-                    backend = backend_for(use["service"], config)
-                    run.card["backend"] = backend.name
+                    run.card["backend"] = ""
                     try:
                         # saved before anything below can end the attempt: a Retry of it asks the same again
                         if use.get("asked_video"):
                             run.card["video_override"] = use["asked_video"]
                         if use.get("asked_audio"):
                             run.card["audio_override"] = use["asked_audio"]
-                        request = download_request(use, config, wanted, out, backend)
+                        request = download_request(use, config, wanted, out, ENGINE)
                         if profile:  # a fallback profile, its login refused with the series' own
                             request["profile"] = profile
                         if (
                             any(wanted_langs.values())
-                            and (tracks := tracks_on_service(use, config, request, backend)) is not None
+                            and (tracks := tracks_on_service(use, config, request, ENGINE)) is not None
                         ):
                             for kind, accepted in wanted_langs.items():
                                 if accepted and not speaks(tracks[kind], accepted):
                                     raise Missing(kind, accepted, tracks[kind])
                         if (
-                            apply_ladder(use, config, request, backend)
+                            apply_ladder(use, config, request, ENGINE)
                             and use is show
                             and ep.get("id")
                             and not use.get("asked_video")
@@ -7947,17 +7790,17 @@ def run_episodes(
                                 or "none"
                             )
                         )  # no proxy password in the log
-                        run.card["setup"] = setup_of(request, backend)
+                        run.card["setup"] = setup_of(request, ENGINE)
                         run.save()  # serve's run_job hands this to Activity, whose Stop action cancels it
                         run_job_retrying(request, run)
                     except Missing:
-                        run.observe_authentication(use["service"], backend.name, "validated")
+                        run.observe_authentication(use["service"], "", "validated")
                         raise
-                    except (JobFailed, DownloaderError, ValueError) as error:
+                    except (JobFailed, EngineError, ValueError) as error:
                         if getattr(error, "error_code", "") == "AUTH_FAILED":
-                            run.observe_authentication(use["service"], backend.name, "needs_user_action")
+                            run.observe_authentication(use["service"], "", "needs_user_action")
                         raise
-                    run.observe_authentication(use["service"], backend.name, "validated")
+                    run.observe_authentication(use["service"], "", "validated")
 
                 missed = None  # its own service has it in none of the languages accepted: the fallback's turn
                 asked_from = show  # the service last asked, its own or its fallback: a sign-in retry asks it again
@@ -8098,9 +7941,10 @@ def run_episodes(
                         no_credentials(e.cause),
                         e.error_code,
                     )
-                except (DownloaderError, ValueError) as e:
+                except (EngineError, ValueError) as e:
                     error = cause = no_credentials(e)
-                    error_code = getattr(e, "error_code", "")
+                    raw_code = getattr(e, "error_code", "")
+                    error_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
 
                 if error and batch and PROXY_DOWN.search(cause or "") and batch not in paused_jobs:
                     # the proxy failed on every try: its job waits for it to be fixed instead of failing all the rest
@@ -8152,9 +7996,10 @@ def run_episodes(
                             e.error_code,
                         )
                         authentication_failed = authentication_failed or error_code == "AUTH_FAILED"
-                    except (DownloaderError, ValueError) as e:
+                    except (EngineError, ValueError) as e:
                         error = cause = no_credentials(e)
-                        error_code = getattr(e, "error_code", "")
+                        raw_code = getattr(e, "error_code", "")
+                        error_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
                         authentication_failed = authentication_failed or error_code == "AUTH_FAILED"
                     if not login_failure(cause or ""):
                         break  # another failure than a login: another profile would not help
