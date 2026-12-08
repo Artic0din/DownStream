@@ -467,3 +467,145 @@ async def test_title_free_provider_access(aiohttp_client, make_app, tmp_path, mo
     result = await deleted.json()
     assert ("saved" in result.get("cache", {})) is (not local)
     assert cache_dir.exists() is local
+
+
+async def test_openapi_docs_match_registered_routes_from_yaml(aiohttp_client) -> None:
+    """/api/docs/swagger.json documents every active route from openapi.yaml (plus cdm_devices docstrings)."""
+    from downstream.downloader.core.api.openapi import OPENAPI_SPEC_PATH, build_openapi_spec, openapi_paths
+    from downstream.downloader.core.api.routes import DASHBOARD_ROUTES, ROUTES
+
+    assert OPENAPI_SPEC_PATH.is_file()
+    yaml_paths = openapi_paths()
+    for method, path, _handler, _remote in ROUTES + DASHBOARD_ROUTES:
+        if path.startswith("/api/cdm/devices"):
+            continue
+        assert method.lower() in yaml_paths.get(path, {}), f"Missing {method} {path} in openapi.yaml"
+
+    app = web.Application()
+    setup_routes(app, dashboard=True, docs=True)
+    client = await aiohttp_client(app)
+    resp = await client.get("/api/docs/swagger.json")
+    assert resp.status == 200
+    spec = await resp.json()
+    assert spec["openapi"] == "3.0.0"
+    for method, path, _handler, _remote in ROUTES + DASHBOARD_ROUTES:
+        assert method.lower() in spec["paths"].get(path, {}), f"Missing {method} {path} in /api/docs/swagger.json"
+
+    remote_spec = build_openapi_spec([entry for entry in ROUTES if entry[3]])
+    assert "/api/download" not in remote_spec["paths"]
+    assert "/api/health" in remote_spec["paths"]
+    assert "/api/session/create" in remote_spec["paths"]
+
+
+def test_core_api_domain_modules_have_zero_import_cycles() -> None:
+    """The split core/api domain modules, routes, handlers, openapi, and job_admission form an acyclic graph."""
+    import ast
+    from pathlib import Path
+
+    api_dir = Path(routes.__file__).parent
+    edges: dict[str, set[str]] = {}
+    for py_file in sorted(api_dir.glob("*.py")):
+        mod = py_file.stem
+        targets: set[str] = set()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and node.module.startswith("downstream.downloader.core.api")
+            ):
+                rest = node.module.removeprefix("downstream.downloader.core.api")
+                if rest.startswith("."):
+                    targets.add(rest[1:].split(".")[0])
+                else:
+                    for alias in node.names:
+                        targets.add(alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("downstream.downloader.core.api."):
+                        targets.add(alias.name.removeprefix("downstream.downloader.core.api.").split(".")[0])
+        edges[mod] = targets
+
+    guarded = {
+        "routes",
+        "handlers",
+        "openapi",
+        "http",
+        "auth_policy",
+        "request_cache",
+        "service_catalogue",
+        "service_options",
+        "service_launch",
+        "relay_pool",
+        "catalogue_handlers",
+        "job_handlers",
+        "session_handlers",
+        "session_licensing",
+        "dashboard_handlers",
+        "job_admission",
+        "cdm_devices",
+    }
+
+    cycles: list[list[str]] = []
+
+    def _walk(start: str, cur: str, path: list[str]) -> None:
+        for nxt in sorted(edges.get(cur, ())):
+            if nxt == start:
+                cycles.append([*path, nxt])
+            elif nxt not in path and nxt in edges and nxt > start:
+                _walk(start, nxt, [*path, nxt])
+
+    for mod in sorted(edges):
+        _walk(mod, mod, [mod])
+
+    bad = [" -> ".join(c) for c in cycles if set(c) & guarded]
+    assert not bad, f"Unexpected core/api import cycle(s): {bad}"
+
+
+async def test_compat_facade_patches_take_effect_across_domain_modules(
+    make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Patched routes/handlers compatibility attributes propagate cleanly to domain modules."""
+    import inspect
+
+    from downstream.downloader.core.api import handlers, relay_pool, service_launch
+
+    # 1. Patching routes.MAX_LOGIN_BODY_BYTES updates request-time limit in search and session_create.
+    monkeypatch.setattr(routes, "MAX_LOGIN_BODY_BYTES", 64)
+    client = await aiohttp_client(make_app())
+    for path, payload in (
+        ("/api/search", {"service": "EXAMPLE", "query": "x" * 100}),
+        ("/api/session/create", {"service": "EXAMPLE", "title_id": "x" * 100}),
+    ):
+        resp = await client.post(path, json=payload)
+        assert resp.status == 400
+        assert (await resp.json())["error_code"] == APIErrorCode.INVALID_INPUT.value
+
+    # 2. handlers.service_options stays callable, propagates to server_device_requested, and does not shadow module state.
+    import click
+    from types import SimpleNamespace
+
+    @click.command()
+    @click.option("--device", is_flag=True)
+    def fake_cli(device: bool) -> bool:
+        return device
+
+    fake_mod = SimpleNamespace(SERVER_DEVICE_OPTIONS=("device",), cli=fake_cli)
+    assert callable(handlers.service_options)
+    assert service_launch.server_device_requested(fake_mod, {"device": True}) is True
+    monkeypatch.setattr(handlers, "service_options", lambda *args, **kwargs: {})
+    assert service_launch.server_device_requested(fake_mod, {"device": True}) is False
+
+    # 3. handlers._remote_sweeper and _remote_pool proxy live state and survive monkeypatch teardown cleanly.
+    sentinel = object()
+    monkeypatch.setattr(relay_pool, "_remote_sweeper", sentinel)
+    assert handlers._remote_sweeper is sentinel
+    original_pool = relay_pool._remote_pool
+    with monkeypatch.context() as patch:
+        patch.setattr(handlers, "_remote_pool", {"tmp": 1})
+        assert relay_pool._remote_pool == {"tmp": 1}
+    assert relay_pool._remote_pool is original_pool
+
+    # 4. launch_served and run_service_search keep their request_cache keyword parameter.
+    assert "request_cache" in inspect.signature(service_launch.launch_served).parameters
+    assert "request_cache" in inspect.signature(service_launch.run_service_search).parameters

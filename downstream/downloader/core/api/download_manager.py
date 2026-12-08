@@ -438,7 +438,7 @@ def perform_download(
             log.warning(f"Ignoring '{banned}' in API download parameters; post-scripts are config-only")
 
     from downstream.downloader.core.api.api_proxy import job_providers
-    from downstream.downloader.core.api.handlers import DL_TRANSPORT_KEYS, instantiate_service, relay_label
+    from downstream.downloader.core.api.service_options import DL_TRANSPORT_KEYS, instantiate_service, relay_label
     from downstream.downloader.core.launch import launch
     from downstream.downloader.core.run_plan import RunStopped, api_plan
 
