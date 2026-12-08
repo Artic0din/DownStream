@@ -14,6 +14,7 @@ from typing import Any
 from .detect import is_playready_cdm, is_remote_cdm, is_widevine_cdm
 
 __all__ = [
+    "CdmRoute",
     "DecryptLabsRemoteCDM",
     "CustomRemoteCDM",
     "load_cdm",
@@ -24,6 +25,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "CdmRoute":
+        from .inventory import CdmRoute
+
+        return CdmRoute
     if name == "DecryptLabsRemoteCDM":
         from .decrypt_labs_remote_cdm import DecryptLabsRemoteCDM
 

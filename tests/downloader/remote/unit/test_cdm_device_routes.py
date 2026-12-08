@@ -170,3 +170,69 @@ async def test_maintenance_reprovision_keeps_a_private_backup(
     assert restored.read_bytes() == b"synthetic device"
     assert current.read_bytes() == b"replacement device"
     assert S_IMODE(restored.stat().st_mode) == S_IMODE(current.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_wvds_prd_fallback_is_listed_tested_and_reprovisioned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit Must-fix #4: .prd files in WVDs/ work identically across list, test, reprovision, and EmbeddedEngine."""
+    from downstream.downloader.core.cdm.loader import find_device
+    from downstream.downloader.core.engine import EmbeddedEngine
+
+    wvds, prds = tmp_path / "WVDs", tmp_path / "PRDs"
+    wvds.mkdir()
+    prds.mkdir()
+    fallback_prd = wvds / "fallback_tv.prd"
+    fallback_prd.write_bytes(b"wvds prd")
+    fallback_prd.chmod(0o600)
+    # Primary in PRDs shadows duplicate stem in WVDs
+    (prds / "dup.prd").write_bytes(b"prds dup")
+    (wvds / "dup.prd").write_bytes(b"wvds dup")
+
+    monkeypatch.setattr(config.directories, "wvds", wvds)
+    monkeypatch.setattr(config.directories, "prds", prds)
+    monkeypatch.setattr(config, "remote_cdm", [], raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}})
+
+    # Canonical discovery parity with loader.find_device
+    loaded = find_device("fallback_tv")
+    assert loaded is not None and loaded.system == "playready" and loaded.source == fallback_prd
+    assert cdm_devices.device_path("playready", "fallback_tv") == fallback_prd
+    assert cdm_devices.device_path("playready", "dup") == prds / "dup.prd"
+
+    # GET /api/cdm/devices lists WVDs/*.prd and deduplicates dup.prd
+    request = make_mocked_request("GET", "/api/cdm/devices")
+    response = await cdm_devices.list_cdm_devices(request)
+    names = [(row["kind"], row["name"]) for row in json.loads(response.body)["devices"]]
+    assert names == [("playready", "dup"), ("playready", "fallback_tv")]
+
+    # POST /api/cdm/devices/test resolves WVDs/*.prd instead of 404
+    seen_paths: list[Path] = []
+    monkeypatch.setattr(cdm_devices, "test_playready", lambda path: seen_paths.append(path) or {"ok": True, "keys": 1})
+    engine = EmbeddedEngine()
+    verdict = await engine.cdm.test_device("playready", "fallback_tv")
+    assert verdict.ok is True and verdict.keys == 1
+    assert seen_paths == [fallback_prd]
+
+    # POST /api/cdm/devices/reprovision resolves WVDs/*.prd and writes 0600 backup next to it in WVDs/
+    chain = Mock()
+    chain.get.return_value.get_type.return_value = cdm_devices.BCertCertType.DEVICE
+    device = SimpleNamespace(
+        group_key=object(),
+        group_certificate=chain,
+        dumps=lambda: b"reprovisioned wvds prd",
+    )
+    monkeypatch.setattr(cdm_devices.PlayReadyDevice, "load", lambda _: device)
+    monkeypatch.setattr(cdm_devices.ECCKey, "generate", lambda: object())
+    monkeypatch.setattr(cdm_devices.Certificate, "new_leaf_cert", lambda **_: object())
+    monkeypatch.setattr(cdm_devices, "describe_playready", lambda path: {"kind": "playready", "name": path.stem})
+
+    reprov = await engine.cdm.reprovision_playready("fallback_tv")
+    backup_file = wvds / reprov.backup
+    assert backup_file.read_bytes() == b"wvds prd"
+    assert fallback_prd.read_bytes() == b"reprovisioned wvds prd"
+    assert S_IMODE(backup_file.stat().st_mode) == S_IMODE(fallback_prd.stat().st_mode) == 0o600
+    # Backup (.bak) stays out of device discovery
+    listed_after = await engine.cdm.list_devices()
+    assert [row["name"] for row in listed_after] == ["dup", "fallback_tv"]

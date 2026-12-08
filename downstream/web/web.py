@@ -64,6 +64,7 @@ from downstream.web.files import (
     write_atomic,
 )
 from downstream.downloader.core.api.errors import EngineError
+from downstream.downloader.core.cdm.inventory import list_routable_device_names, scan_local_devices
 from downstream.downloader.core.engine import Engine
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import (
@@ -3915,10 +3916,13 @@ def check_alerts(now: datetime | None = None) -> None:
             if not test or now - datetime.fromisoformat(test["at"]) > CDM_TEST_EVERY:
                 before_secrets = _current_cdm_secrets()
                 try:
-                    result = sonarr_sync.ENGINE.cdm.test_device(d["kind"].lower(), d["name"]).to_dict()
-                except EngineError:
+                    wvds_dir, prds_dir = _resolve_cdm_dirs()
+                    result = sonarr_sync.ENGINE.cdm.test_device(
+                        d["kind"].lower(), d["name"], wvds=wvds_dir, prds=prds_dir
+                    ).to_dict()
+                except (EngineError, cdm.CdmError):
                     unknown.append(f"cdm:{d['kind']}:{d['name']}")
-                    continue  # Downloader down: told apart
+                    continue  # Downloader down or config broken: told apart
                 test = {k: result.get(k) for k in ("ok", "revoked", "error", "keys")} | {"at": now.isoformat()}
                 if test["error"]:
                     test["error"] = cdm.mask_diagnostic(str(test["error"]), before_secrets | _current_cdm_secrets())
@@ -4330,16 +4334,16 @@ def dl_options() -> list[dict]:
     the remote CDMs of downstream.yaml), when DownStream can see them."""
     try:
         path, wvds, prds = cdm_paths()
-        names = [p.stem for p in sorted(wvds.glob("*.wvd"))] + [p.stem for p in sorted(prds.glob("*.prd"))]
-        names += [
-            str(r["name"]) for r in cdm.read(path).get("remote_cdm") or [] if isinstance(r, dict) and r.get("name")
+        cfg = cdm.read(path)
+        secrets = cdm.config_secrets(cfg)
+        names = [
+            name
+            for name in list_routable_device_names(wvds, prds, cfg.get("remote_cdm") or [])
+            if not cdm.has_secret(name, secrets)
         ]
     except (EngineError, cdm.CdmError, OSError, yaml.YAMLError):
         names = []
-    return [
-        {**spec, "choices": list(dict.fromkeys(names))} if spec["flag"] == "--cdm" and names else spec
-        for spec in options.dl_specs()
-    ]
+    return [{**spec, "choices": names} if spec["flag"] == "--cdm" and names else spec for spec in options.dl_specs()]
 
 
 def cdm_paths() -> tuple[Path, Path, Path]:
@@ -4365,6 +4369,12 @@ def _current_cdm_secrets() -> set[str]:
             return set()
 
 
+def _resolve_cdm_dirs() -> tuple[Path, Path]:
+    with cdm.ROUTE_LOCK:
+        _, wvds, prds = cdm_paths()
+        return wvds, prds
+
+
 CDM_TESTS = (
     sonarr_sync.DATA / "cdm_tests.json"
 )  # each device's last test: "Widevine:name": {at, ok, revoked, error, keys}
@@ -4385,55 +4395,21 @@ def note_cdm_test(key: str, result: dict | None) -> None:
         write_atomic(CDM_TESTS, json.dumps(tests))
 
 
-def cdm_details() -> tuple[dict, str | None]:
-    """What each device's certificate says, asked to Downloader (it has the DRM libraries)."""
-    try:
-        found = sonarr_sync.ENGINE.cdm.list_devices()
-    except EngineError as e:
-        if e.http_status == 404 or "not found" in str(e).lower():
-            return (
-                {},
-                "This Downloader cannot describe or test its devices: it needs the /api/cdm routes (a newer Downloader)",
-            )
-        return {}, no_credentials(e)
-    return {(d["kind"], d["name"]): d for d in found}, None
-
-
-CDM_DEVICE_INFO = {
-    "kind",
-    "name",
-    "unreadable",
-    "company",
-    "model",
-    "level",
-    "system_id",
-    "type",
-    "product",
-    "architecture",
-    "cdm_version",
-    "patch_level",
-    "vmp",
-    "serial",
-    "created",
-    "expires",
-    "build",
-    "version",
-    "reprovisionable",
-    "certificates",
-    "chain",
-    "leaf_id",
-}
-
-
 def cdm_state() -> dict:
     with cdm.ROUTE_LOCK:
         conf, wvds, prds = cdm_paths()
-        state, secrets = cdm.state_with_secrets(conf, wvds, prds)
+        snapshot = cdm.snapshot_config(conf)
+    details_error: str | None = None
+    try:
+        local_devices = sonarr_sync.ENGINE.cdm.inventory(wvds=wvds, prds=prds)
+    except EngineError as e:
+        details_error = no_credentials(e)
+        local_devices = scan_local_devices(wvds, prds, inspect=False)
+    state, secrets = cdm.state_from_snapshot(snapshot, wvds, prds, local_devices=local_devices)
     try:
         services = sorted(s["tag"] for s in sonarr_sync.ENGINE.catalogue.list_services().services)
     except EngineError:
         services = []
-    details, details_error = cdm_details()
     tests = cdm_tests()
     diagnostic_secrets = secrets
     if details_error or any(test.get("error") for test in tests.values() if isinstance(test, dict)):
@@ -4441,18 +4417,6 @@ def cdm_state() -> dict:
     if details_error:
         details_error = cdm.mask_diagnostic(details_error, diagnostic_secrets)
     for d in state["devices"]:
-        info = details.get((d["kind"].lower(), d["name"]))
-        d["info"] = (
-            {
-                k: cdm.mask_secrets(v, secrets) if isinstance(v, str) else v
-                for k, v in info.items()
-                if k in CDM_DEVICE_INFO
-                and isinstance(v, (str, int, float))
-                and (isinstance(v, (str, bool)) or not cdm.contains_secret(str(v), secrets))
-            }
-            if info
-            else None
-        )
         test = tests.get(f"{d['kind']}:{d['name']}")
         d["test"] = (
             {
@@ -4477,18 +4441,19 @@ async def cdm_test(request):
     if kind not in ("Widevine", "PlayReady"):
         raise web.HTTPBadRequest(text="The kind is Widevine or PlayReady")
 
-    before_secrets = await asyncio.to_thread(_current_cdm_secrets)
+    before_secrets = await _run_ui_sync(_current_cdm_secrets)
     try:
-        tested = await _engine(request).cdm.test_device(kind.lower(), name)
-    except EngineError as e:
-        secrets = before_secrets | await asyncio.to_thread(_current_cdm_secrets)
+        wvds, prds = await _run_ui_sync(_resolve_cdm_dirs)
+        tested = await _engine(request).cdm.test_device(kind.lower(), name, wvds=wvds, prds=prds)
+    except (EngineError, cdm.CdmError) as e:
+        secrets = before_secrets | await _run_ui_sync(_current_cdm_secrets)
         raise web.HTTPBadGateway(text=cdm.mask_diagnostic(str(e), secrets))
     raw = tested.to_dict()
     result = {k: raw.get(k) for k in ("ok", "revoked", "error", "keys")} | {
         "at": datetime.now(timezone.utc).isoformat()
     }
     if result["error"]:
-        secrets = before_secrets | await asyncio.to_thread(_current_cdm_secrets)
+        secrets = before_secrets | await _run_ui_sync(_current_cdm_secrets)
         result["error"] = cdm.mask_diagnostic(str(result["error"]), secrets)
     await asyncio.to_thread(note_cdm_test, f"{kind}:{name}", result)
     return web.json_response(result)
@@ -4497,11 +4462,12 @@ async def cdm_test(request):
 async def cdm_reprovision(request):
     body = await json_object(request)
     name = str(body.get("name") or "")
-    before_secrets = await asyncio.to_thread(_current_cdm_secrets)
+    before_secrets = await _run_ui_sync(_current_cdm_secrets)
     try:
-        done = await _engine(request).cdm.reprovision_playready(name)
-    except EngineError as e:
-        secrets = before_secrets | await asyncio.to_thread(_current_cdm_secrets)
+        wvds, prds = await _run_ui_sync(_resolve_cdm_dirs)
+        done = await _engine(request).cdm.reprovision_playready(name, wvds=wvds, prds=prds)
+    except (EngineError, cdm.CdmError) as e:
+        secrets = before_secrets | await _run_ui_sync(_current_cdm_secrets)
         raise web.HTTPBadRequest(text=cdm.mask_diagnostic(str(e), secrets))
     await asyncio.to_thread(
         note_cdm_test, f"PlayReady:{name}", None
@@ -4518,7 +4484,13 @@ async def list_cdm(_):
 
 def cdm_routes() -> dict:
     with cdm.ROUTE_LOCK:
-        state = cdm.state(*cdm_paths())
+        conf, wvds, prds = cdm_paths()
+        snapshot = cdm.snapshot_config(conf)
+    try:
+        local_devices = sonarr_sync.ENGINE.cdm.inventory(wvds=wvds, prds=prds)
+    except EngineError:
+        local_devices = scan_local_devices(wvds, prds, inspect=False)
+    state, _ = cdm.state_from_snapshot(snapshot, wvds, prds, local_devices=local_devices)
     return cdm_routes_payload(state)
 
 
@@ -4567,7 +4539,7 @@ def cdm_routes_payload(state: dict, *, include_map: bool = False) -> dict:
 
 async def list_cdm_routes(_):
     try:
-        return web.json_response(await asyncio.to_thread(cdm_routes))
+        return web.json_response(await _run_ui_sync(cdm_routes))
     except (EngineError, cdm.CdmError) as e:
         raise web.HTTPBadRequest(text=no_credentials(e))
 

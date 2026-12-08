@@ -313,6 +313,97 @@ def test_atomic_writes_are_whole_and_keep_permissions(tmp_path):
     assert shared_or_private(folder) == PRIVATE
 
 
+def _real_wvd(security_level: int = 1) -> bytes:
+    from Cryptodome.PublicKey import RSA
+    from pywidevine.device import Device as WidevineDevice
+    from pywidevine.device import DeviceTypes
+    from pywidevine.license_protocol_pb2 import ClientIdentification, DrmCertificate, SignedDrmCertificate
+
+    key = RSA.generate(1024)
+    cert = DrmCertificate(system_id=22590)
+    signed = SignedDrmCertificate(drm_certificate=cert.SerializeToString())
+    cid = ClientIdentification(token=signed.SerializeToString())
+    return WidevineDevice(
+        type_=DeviceTypes.ANDROID,
+        security_level=security_level,
+        flags=None,
+        private_key=key.export_key("DER"),
+        client_id=cid.SerializeToString(),
+    ).dumps()
+
+
+def _real_prd(security_level: int = 3000) -> bytes:
+    from construct import Container, ListContainer
+    from pyplayready.crypto.ecc_key import ECCKey
+    from pyplayready.device import Device as PlayReadyDevice
+    from pyplayready.system.bcert import (
+        BCertCertType,
+        BCertFlag,
+        BCertObjFlag,
+        BCertObjType,
+        CertificateChain,
+        _BCertStructs,
+    )
+
+    group_key, enc_key, sign_key = ECCKey.generate(), ECCKey.generate(), ECCKey.generate()
+    basic = Container(
+        cert_id=b"\x01" * 16,
+        security_level=security_level,
+        flags=BCertFlag.EMPTY,
+        cert_type=BCertCertType.DEVICE,
+        public_key_digest=sign_key.public_sha256_digest(),
+        expiration_date=0xFFFFFFFF,
+        client_id=b"\x02" * 16,
+    )
+    basic_attr = Container(
+        flags=BCertObjFlag.MUST_UNDERSTAND,
+        tag=BCertObjType.BASIC,
+        length=len(_BCertStructs.BasicInfo.build(basic)) + 8,
+        attribute=basic,
+    )
+    mfr_name = b"TestCo\x00\x00"
+    mfr = Container(
+        flags=BCertFlag.EMPTY,
+        manufacturer_name_length=7,
+        manufacturer_name=mfr_name,
+        model_name_length=0,
+        model_name=b"",
+        model_number_length=0,
+        model_number=b"",
+    )
+    mfr_attr = Container(
+        flags=BCertFlag.EMPTY,
+        tag=BCertObjType.MANUFACTURER,
+        length=len(_BCertStructs.ManufacturerInfo.build(mfr)) + 8,
+        attribute=mfr,
+    )
+    cert_c = Container(
+        signature=b"CERT",
+        version=1,
+        total_length=0,
+        certificate_length=0,
+        attributes=ListContainer([basic_attr, mfr_attr]),
+    )
+    built = _BCertStructs.BCert.build(cert_c)
+    cert_c.certificate_length = len(built)
+    cert_c.total_length = len(built)
+    chain_c = Container(
+        signature=b"CHAI",
+        version=1,
+        total_length=0,
+        flags=0,
+        certificate_count=1,
+        certificates=ListContainer([cert_c]),
+    )
+    chain_c.total_length = len(_BCertStructs.BCertChain.build(chain_c))
+    return PlayReadyDevice(
+        group_key=group_key.dumps(),
+        encryption_key=enc_key.dumps(),
+        signing_key=sign_key.dumps(),
+        group_certificate=CertificateChain(chain_c).dumps(),
+    ).dumps(version=3)
+
+
 def test_cdm_devices_and_downloader_yaml_are_edited_safely(tmp_path):
     # devices, downstream.yaml rewritten with its comments, no path
     d = tmp_path
@@ -326,13 +417,13 @@ def test_cdm_devices_and_downloader_yaml_are_edited_safely(tmp_path):
     os.chmod(conf, 0o664)
     wvds, prds = folders(conf)
     assert (wvds, prds) == (base / "WVDs", base / "PRDs")
-    add(conf, wvds, prds, "old_l1.wvd", b"WVD\x02\x02\x01\x00" + b"k" * 40)
-    add(conf, wvds, prds, "tv_sl3000.prd", b"PRD\x03" + b"k" * 40)
+    add(conf, wvds, prds, "old_l1.wvd", _real_wvd(security_level=1))
+    add(conf, wvds, prds, "tv_sl3000.prd", _real_prd(security_level=3000))
     (prds / "folder_sl2000").mkdir()
     s = state(conf, wvds, prds)
     assert [(x["name"], x["kind"], x["level"], x["type"]) for x in s["devices"]] == [
         ("old_l1", "Widevine", "L1", "Android"),
-        ("folder_sl2000", "PlayReady", "SL2000", ""),
+        ("folder_sl2000", "PlayReady", "", ""),
         ("tv_sl3000", "PlayReady", "SL3000", ""),
     ]
     assert next(x for x in s["devices"] if x["name"] == "old_l1")["used_by"] == [
@@ -2243,11 +2334,12 @@ def test_cdm_route_uses_the_indentation_of_an_empty_top_level_section(cdm_routes
 def test_playready_certificate_folder_is_listed_and_deletable_without_being_routable(
     cdm_routes,
 ):
+    from downstream.downloader.core.cdm.inventory import scan_local_devices
     from downstream.web import cdm
 
     conf, wvds, prds = cdm_routes
     original = conf.read_bytes()
-    folder = next(d for d in cdm.devices(wvds, prds) if d["name"] == "tv_folder")
+    folder = next(d for d in scan_local_devices(wvds, prds) if d["name"] == "tv_folder")
     assert folder["kind"] == "PlayReady" and folder["folder"] and not folder["routable"]
     with pytest.raises(CdmError, match="Choose a PlayReady device"):
         cdm.set_route(*cdm_routes, "AMZN", playready="tv_folder")
@@ -2745,15 +2837,20 @@ def test_cdm_mounted_multi_document_yaml_keeps_a_redacted_read_only_inventory(tm
     from downstream.web import cdm
 
     conf = tmp_path / "downstream.yaml"
-    original = b"dl: {}\ndirectories: {wvds: ignored}\nauth: {headers: [q4]}\n---\nbrowse: {}\nauth: {headers: [z82]}\n"
+    original = (
+        b"dl: {}\ndirectories: {wvds: ignored}\nauth: {headers: [q4, 3000]}\n---\nbrowse: {}\nauth: {headers: [z82]}\n"
+    )
     conf.write_bytes(original)
     wvds, prds = tmp_path / "WVDs", tmp_path / "PRDs"
     assert cdm.folders(conf) == (wvds, prds)
     for name in ("q4", "z82", "local"):
         cdm.add(conf, wvds, prds, f"{name}.wvd", b"WVD")
+    cdm.add(conf, wvds, prds, "tv.prd", _real_prd(security_level=3000))
     inventory, secrets = cdm.state_with_secrets(conf, wvds, prds)
-    assert secrets == {"q4", "z82"}
-    assert [(device["name"], device["used_by"]) for device in inventory["devices"]] == [("local", [])]
+    assert secrets == {"q4", "z82", "3000"}
+    assert [(device["name"], device["used_by"]) for device in inventory["devices"]] == [("local", []), ("tv", [])]
+    tv = next(device for device in inventory["devices"] if device["name"] == "tv")
+    assert tv["level"] == "" and tv["info"]["level"] == "SL***"
     assert inventory["read_only"] is True
     assert inventory["remote"] == [] and inventory["map"] == inventory["routes"] == {}
     with pytest.raises(cdm.CdmError, match=cdm.UNSAFE_EDIT):

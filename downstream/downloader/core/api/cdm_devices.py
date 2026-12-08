@@ -30,25 +30,23 @@ from Cryptodome.Util import Padding
 from pyplayready import InvalidCertificateChain
 from pyplayready.crypto.ecc_key import ECCKey
 from pyplayready.device import Device as PlayReadyDevice
-from pyplayready.device.structs import DeviceStructs
 from pyplayready.misc.exceptions import OutdatedDevice
 from pyplayready.misc.revocation_list import RevocationList
 from pyplayready.system.bcert import BCertCertType, Certificate
 from pyplayready.system.pssh import PSSH as PlayReadyPSSH
-from pywidevine.device import Device as WidevineDevice
-from pywidevine.device import DeviceTypes
 from pywidevine.pssh import PSSH as WidevinePSSH
 
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.api.handlers import request_policy, require_admin
 from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.cdm import inventory as cdm_inventory
 from downstream.downloader.core.cdm.loader import load_local_cdm
 from downstream.downloader.core.config import config
 
 log = logging.getLogger(__name__)
 
-KINDS = ("widevine", "playready")
-NAME_MAX = 255  # bytes: the per-component filename limit on ext4, APFS and NTFS
+KINDS = cdm_inventory.KINDS
+NAME_MAX = cdm_inventory.NAME_MAX
 TEST_TIMEOUT = 30  # seconds; a vendor test server answering at all is quick
 TEST_SLOTS = asyncio.Semaphore(4)  # tests wait on a vendor: bound the executor threads they hold
 REPROVISION_LOCK = asyncio.Lock()  # rare and quick, but two at once would fight over the same files
@@ -87,27 +85,16 @@ PLAYREADY_TEST_URL = "https://test.playready.microsoft.com/service/rightsmanager
 PLAYREADY_REVOKED_MARKERS = ("device certificate revoked", "0x8004c065")
 
 
-def device_path(kind: str, name: str) -> Path:
-    """The device file a kind and name resolve to, or NOT_FOUND. Names never leave the folder."""
-    suffix = ".prd" if kind == "playready" else ".wvd"
-    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
-        raise APIError(APIErrorCode.INVALID_INPUT, f"Not a usable device name: {name!r}")
+def device_path(kind: str, name: str, *, wvds: Path | None = None, prds: Path | None = None) -> Path:
+    """The device file a kind and name resolve to (``PRDs/*.prd`` then ``WVDs/*.prd``, ``WVDs/*.wvd``), or NOT_FOUND."""
+    eff_wvds = wvds if wvds is not None else config.directories.wvds
+    eff_prds = prds if prds is not None else config.directories.prds
     try:
-        oversized = len(os.fsencode(f"{name}{suffix}")) > NAME_MAX
-    except UnicodeEncodeError:  # lone surrogates are not a filesystem name
-        raise APIError(APIErrorCode.INVALID_INPUT, f"Not a usable device name: {name!r}") from None
-    if oversized:
-        raise APIError(APIErrorCode.INVALID_INPUT, f"Device name is too long: {name!r}")
-    folder = config.directories.wvds if kind == "widevine" else config.directories.prds
-    path = folder / f"{name}{suffix}"
-    try:
-        if path.resolve().parent != folder.resolve():
-            raise APIError(APIErrorCode.INVALID_INPUT, f"Not a usable device name: {name!r}")
-        if not path.is_file():
-            raise APIError(APIErrorCode.NOT_FOUND, f"No {kind} device called {name!r}")
-    except (OSError, ValueError):
-        raise APIError(APIErrorCode.INVALID_INPUT, f"Not a usable device name: {name!r}") from None
-    return path
+        return cdm_inventory.resolve_device_path(kind, name, eff_wvds, eff_prds)
+    except cdm_inventory.InvalidDeviceNameError as exc:
+        raise APIError(APIErrorCode.INVALID_INPUT, str(exc)) from None
+    except cdm_inventory.DeviceNotFoundError as exc:
+        raise APIError(APIErrorCode.NOT_FOUND, str(exc)) from None
 
 
 def truncate_to_bytes(name: str, byte_budget: int) -> str:
@@ -147,73 +134,24 @@ def device_scope_allows(request: KeyPolicy | web.Request, kind: str, name: str) 
 
 def describe_widevine(path: Path) -> dict[str, Any]:
     """What a .wvd's certificate says, as the API shows it; unreadable files still list."""
-    found: dict[str, Any] = {"kind": "widevine", "name": path.stem}
-    try:
-        device = WidevineDevice.load(path)
-        info = (
-            {entry.name: entry.value for entry in device.client_id.client_info} if device.client_id is not None else {}
-        )
-        found |= {
-            "system_id": device.system_id,
-            "level": f"L{device.security_level}",
-            "type": {DeviceTypes.CHROME: "Chrome", DeviceTypes.ANDROID: "Android"}.get(device.type, str(device.type)),
-            # the FileHashes message exists even when empty; its payload is what matters (as `wvd parse` reads it)
-            "vmp": bool(device.client_id.vmp_data) if device.client_id is not None else False,
-        }
-        for key, field in (
-            ("company_name", "company"),
-            ("model_name", "model"),
-            ("product_name", "product"),
-            ("architecture", "architecture"),
-            ("widevine_cdm_version", "cdm_version"),
-            ("security_patch_level", "patch_level"),
-            ("build_info", "build"),
-        ):
-            if info.get(key):
-                found[field] = info[key]
-    except Exception as e:  # a corrupt or v1 file: listed, but nothing the API can say about it
-        found |= {"unreadable": True, "error": str(e)}
-    return found
+    return cdm_inventory.describe_widevine(path)
 
 
 def describe_playready(path: Path) -> dict[str, Any]:
     """What a .prd's certificate chain says, as the API shows it; unreadable files still list."""
-    found: dict[str, Any] = {"kind": "playready", "name": path.stem}
-    try:
-        device = PlayReadyDevice.load(path)
-        found |= {
-            "level": f"SL{device.security_level}",
-            "company": device.group_certificate.get_name(),
-            "certificates": device.group_certificate.count(),
-            "reprovisionable": device.group_key is not None,
-        }
-        try:
-            found["version"] = DeviceStructs.prd.parse(path.read_bytes())["version"]
-        except Exception:
-            pass  # version is nice to have; the chain above already loaded
-    except Exception as e:
-        found |= {"unreadable": True, "error": str(e)}
-    return found
+    return cdm_inventory.describe_playready(path)
 
 
 def list_devices(widevine_scope: frozenset[str] | None, playready_scope: frozenset[str] | None) -> dict[str, Any]:
-    """Describe the Widevine and PlayReady device files visible to this caller."""
-    devices: list[dict[str, Any]] = []
-    for kind, scope, folder, suffix, describe in (
-        ("widevine", widevine_scope, config.directories.wvds, ".wvd", describe_widevine),
-        ("playready", playready_scope, config.directories.prds, ".prd", describe_playready),
-    ):
-        if not folder.is_dir():
-            continue
-        for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
-            # exact suffix: what serve itself globs, and no recovery copies (.bak)
-            if path.suffix != suffix or (scope is not None and path.stem not in scope):
-                continue
-            try:
-                device = device_path(kind, path.stem)
-            except APIError:  # what test and reprovision refuse, such as a symlink out of the folder
-                continue
-            devices.append(describe(device))
+    """Describe the Widevine and PlayReady device files visible to this caller (including ``WVDs/*.prd``)."""
+    devices = cdm_inventory.list_devices(
+        config.directories.wvds,
+        config.directories.prds,
+        widevine_scope=widevine_scope,
+        playready_scope=playready_scope,
+        describe_wv=describe_widevine,
+        describe_pr=describe_playready,
+    )
     return {"devices": devices}
 
 
@@ -384,7 +322,47 @@ async def list_cdm_devices_for(policy: KeyPolicy) -> list[dict[str, Any]]:
     return list(payload["devices"])
 
 
-async def test_cdm_device_for(kind: str, name: str, policy: KeyPolicy) -> dict[str, Any]:
+def _policy_device_dirs(policy: KeyPolicy, wvds: Path | None, prds: Path | None) -> tuple[Path, Path]:
+    """Allow directory overrides only for internal in-process callers; external keys always use Engine dirs."""
+    if policy.is_internal:
+        return (
+            wvds if wvds is not None else config.directories.wvds,
+            prds if prds is not None else config.directories.prds,
+        )
+    return config.directories.wvds, config.directories.prds
+
+
+async def scan_cdm_inventory_for(
+    policy: KeyPolicy,
+    *,
+    wvds: Path | None = None,
+    prds: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Scan local CDM devices with real certificate inspection under ``policy``."""
+    if not policy.allows("server_cdm"):
+        raise APIError(APIErrorCode.FORBIDDEN, "This API key may not read the server's CDM devices")
+    widevine_scope = device_scope(policy, "widevine")
+    playready_scope = device_scope(policy, "playready")
+    eff_wvds, eff_prds = _policy_device_dirs(policy, wvds, prds)
+    return await asyncio.to_thread(
+        cdm_inventory.scan_local_devices,
+        eff_wvds,
+        eff_prds,
+        widevine_scope=widevine_scope,
+        playready_scope=playready_scope,
+        describe_wv=describe_widevine,
+        describe_pr=describe_playready,
+    )
+
+
+async def test_cdm_device_for(
+    kind: str,
+    name: str,
+    policy: KeyPolicy,
+    *,
+    wvds: Path | None = None,
+    prds: Path | None = None,
+) -> dict[str, Any]:
     """Test a CDM device against its DRM vendor's test server under ``policy``."""
     if not policy.allows("server_cdm"):
         raise APIError(APIErrorCode.FORBIDDEN, "This API key may not test the server's CDM devices")
@@ -397,7 +375,8 @@ async def test_cdm_device_for(kind: str, name: str, policy: KeyPolicy) -> dict[s
             APIErrorCode.FORBIDDEN,
             f"This API key's {normalized_kind} device allowlist does not cover {normalized_name!r}",
         )
-    path = device_path(normalized_kind, normalized_name)
+    eff_wvds, eff_prds = _policy_device_dirs(policy, wvds, prds)
+    path = device_path(normalized_kind, normalized_name, wvds=eff_wvds, prds=eff_prds)
     run = test_widevine if normalized_kind == "widevine" else test_playready
     try:
         async with TEST_SLOTS:  # each running test holds an executor thread on a vendor round-trip
@@ -411,13 +390,20 @@ async def test_cdm_device_for(kind: str, name: str, policy: KeyPolicy) -> dict[s
         return {"ok": False, "error": str(e)}
 
 
-async def reprovision_cdm_device_for(name: str, policy: KeyPolicy) -> dict[str, Any]:
+async def reprovision_cdm_device_for(
+    name: str,
+    policy: KeyPolicy,
+    *,
+    wvds: Path | None = None,
+    prds: Path | None = None,
+) -> dict[str, Any]:
     """Reprovision a PlayReady device from its group key under ``policy``."""
     require_admin(policy)  # replaces a device's credentials: a server_cdm grant alone is not enough
     normalized_name = str(name or "")
     if not device_scope_allows(policy, "playready", normalized_name):
         raise APIError(APIErrorCode.FORBIDDEN, "This API key may not reprovision the named PlayReady device")
-    path = device_path("playready", normalized_name)
+    eff_wvds, eff_prds = _policy_device_dirs(policy, wvds, prds)
+    path = device_path("playready", normalized_name, wvds=eff_wvds, prds=eff_prds)
     async with REPROVISION_LOCK:  # two at once would share backup names and a temp file
         return await asyncio.to_thread(reprovision_playready, path)
 
