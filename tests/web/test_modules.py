@@ -745,6 +745,19 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
     assert UI_EXCLUDED_DL_OPTIONS.keys() <= DEFAULT_DOWNLOAD_PARAMS.keys()
     assert options.WEB_ENVELOPE_OPTIONS.keys().isdisjoint(DEFAULT_DOWNLOAD_PARAMS.keys())
 
+    # Derived specs preserve kind, choices, since_6, and api_only metadata from core UiOption.
+    specs_by_flag = {s["flag"]: s for s in options.dl_specs()}
+    for name, opt in CORE_DL_OPTIONS.items():
+        if opt is None or opt.ui is None:
+            continue
+        spec = specs_by_flag[options.flag_of(name)]
+        assert spec["kind"] == opt.ui.kind
+        assert spec["choices"] == list(opt.ui.choices)
+        assert (name in options.SINCE_6) == opt.ui.since_6
+        assert (name in options.API_ONLY) == opt.ui.api_only
+        if opt.ui.since_6:
+            assert "Downloader 6.0 or later" in spec["help"]
+
     # Every non-envelope, non-API-only option flag matches dl.cli's long flag and round-trips through name_of().
     click_params = {p.name: p for p in dl.cli.params}
     for name in DEFAULT_DOWNLOAD_PARAMS.keys() - UI_EXCLUDED_DL_OPTIONS.keys():
@@ -786,6 +799,8 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
     assert options.convert([], "list") == []
     assert options.from_dl_config(
         {
+            "lang": "",
+            "s_lang": [],
             "quality": ["1080p,720p"],
             "a_lang": ["en,fr"],
             "range_priority": ["HDR10", "SDR"],
@@ -805,6 +820,10 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
         "subtitle_track_name_template": "",
         "subtitle_file_name_template": "",
         "license_first": True,
+    }
+    assert options.from_dl_config({"lang": "", "quality": [], "vcodec_priority": [], "acodec_priority": ""}, "NF") == {
+        "vcodec_priority": [],
+        "acodec_priority": [],
     }
     assert "--include-sample" not in {s["flag"] for s in options.dl_specs()}
     assert "--continuous-episodes" not in {s["flag"] for s in options.dl_specs()}
