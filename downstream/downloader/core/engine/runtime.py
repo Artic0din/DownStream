@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from downstream.downloader.core import config as core_config_module
 from downstream.downloader.core.api.errors import EngineError, categorize_exception
@@ -16,6 +16,9 @@ from downstream.downloader.core.api.handlers import RelayStop
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.engine.types import RelayServices
 from downstream.downloader.core.remote_protocol import APIErrorCode
+
+if TYPE_CHECKING:
+    from downstream.downloader.core.server_runtime import ServerRuntime
 
 log = logging.getLogger("downstream.engine")
 
@@ -38,14 +41,12 @@ class EngineRuntime:
         self,
         *,
         relay_stop: RelayStop | None = None,
-        check_reload_topology: Callable[[Any], list[str]] | None = None,
-        reload_serve_config: Callable[[], None] | None = None,
+        server_runtime: ServerRuntime | None = None,
     ) -> None:
         self.started_at: datetime = datetime.now(UTC)
         self.proxy_refused: str = ""
         self.relay_stop: RelayStop = relay_stop if relay_stop is not None else RelayStop()
-        self.check_reload_topology = check_reload_topology
-        self.reload_serve_config = reload_serve_config
+        self.server_runtime: ServerRuntime | None = server_runtime
         self._reload_lock: asyncio.Lock | None = None
         self._reload_lock_loop: asyncio.AbstractEventLoop | None = None
         self._relay_cache: tuple[float, list[RelayServices]] = (0.0, [])
@@ -64,16 +65,13 @@ class EngineRuntime:
         self,
         *,
         relay_stop: RelayStop | None = None,
-        check_reload_topology: Callable[[Any], list[str]] | None = None,
-        reload_serve_config: Callable[[], None] | None = None,
+        server_runtime: ServerRuntime | None = None,
     ) -> None:
-        """Bind server-level lifecycle hooks when the unified aiohttp app is assembled."""
+        """Bind server-level runtime hooks when an aiohttp server is assembled."""
         if relay_stop is not None:
             self.relay_stop = relay_stop
-        if check_reload_topology is not None:
-            self.check_reload_topology = check_reload_topology
-        if reload_serve_config is not None:
-            self.reload_serve_config = reload_serve_config
+        if server_runtime is not None:
+            self.server_runtime = server_runtime
 
     @property
     def relay_cache_generation(self) -> int:

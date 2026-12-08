@@ -49,7 +49,15 @@ def running(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[web.Applic
 
 
 def _write(path: Path, **serve: object) -> None:
-    path.write_text(yaml.safe_dump({"serve": {"api_secret": "api", **serve}}), encoding="utf8")
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "directories": {"wvds": str(path.parent / "wvds"), "prds": str(path.parent / "prds")},
+                "serve": {"api_secret": "api", **serve},
+            }
+        ),
+        encoding="utf8",
+    )
 
 
 def _reload(app: web.Application) -> bool:
@@ -131,3 +139,259 @@ def test_reload_with_a_limit_changes_the_job_share_only(running: tuple[web.Appli
     assert _reload(app) is True
     assert DownloadQueueManager(max_concurrent_downloads=2).worker_speed_limit() == 3_000_000
     assert requests_downloader.speed_limiter is None
+
+
+def test_reload_rejects_invalid_server_accounts_and_keeps_running_config(running: tuple[web.Application, Path]) -> None:
+    app, path = running
+    _write(path, users={"new": {"devices": ["dev"]}}, server_accounts={"NF": {"ghost": "invalid-region"}})
+
+    assert _reload(app) is False
+    assert set(app["config"]["users"]) == {"old", "api"}
+    assert config.serve["users"] == {"old": {"devices": ["dev"]}}
+
+
+def test_parse_refresh_interval_guards_invalid_values(caplog: pytest.LogCaptureFixture) -> None:
+    from downstream.downloader.core.server_runtime import parse_refresh_interval
+
+    with caplog.at_level(logging.WARNING, logger=LOG.name):
+        assert parse_refresh_interval({"services_refresh_interval": "not-a-number"}, logger=LOG) == 0
+        assert parse_refresh_interval({"services_refresh_interval": True}, logger=LOG) == 0
+        assert parse_refresh_interval({"services_refresh_interval": -30}, logger=LOG) == 0
+        assert parse_refresh_interval({"services_refresh_interval": "120"}, logger=LOG) == 120
+    assert "services_refresh_interval" in caplog.text
+
+
+def test_autoreview_r1_reload_and_runtime_edge_cases(
+    running: tuple[web.Application, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for Candidate 2 autoreview R1 findings (validation, topology, cache move, CWD precedence)."""
+    import time
+
+    from downstream.downloader.core.api.handlers import key_namespace
+    from downstream.downloader.core.server_runtime import (
+        ServerRuntime,
+        ServerRuntimeOptions,
+        prepare_serve_config,
+        resolve_device_paths,
+    )
+
+    app, path = running
+
+    # 1. Non-mapping serve, scalar devices, and list global_speed_limit are cleanly rejected without mutating live config.
+    orig_serve_snapshot = dict(config.serve)
+    path.write_text(yaml.safe_dump({"serve": "not-a-mapping"}), encoding="utf8")
+    assert _reload(app) is False
+    assert config.serve == orig_serve_snapshot
+    assert "devices" not in config.serve  # for_existing_app must not mutate live config.serve before validation
+
+    _write(path, devices="dev.wvd")
+    assert _reload(app) is False
+    assert config.serve == orig_serve_snapshot
+
+    _write(path, global_speed_limit=[1, 2])
+    assert _reload(app) is False
+    assert config.serve == orig_serve_snapshot
+
+    # 2. --no-key preserves configured serve.users CDM device grants (only omits api_secret default entry).
+    no_key_prepared = prepare_serve_config(
+        {"api_secret": "master", "users": {"client-key": {"username": "c", "devices": ["dev"]}}},
+        app_config=config,
+        no_key=True,
+        serve_widevine=True,
+        serve_playready=False,
+    )
+    assert "client-key" in no_key_prepared.serve_config["users"]
+    assert "master" not in no_key_prepared.serve_config["users"]
+
+    # 3. Relative device path resolves against WVDs folder before CWD so a CWD file cannot shadow it.
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    cwd_decoy = cwd_dir / "dev.wvd"
+    cwd_decoy.write_bytes(b"decoy")
+    monkeypatch.chdir(cwd_dir)
+    resolved = resolve_device_paths(None, ["dev.wvd"], tmp_path / "wvds", "*.wvd", allow_cwd_fallback=True)
+    assert resolved == [tmp_path / "wvds" / "dev.wvd"]
+
+    # 4. --remote-only CLI override permits SIGHUP reload when YAML omits remote_only.
+    cli_remote_app = web.Application()
+    cli_remote_runtime = ServerRuntime(
+        ServerRuntimeOptions(
+            no_key=False,
+            require_api_secret=True,
+            remote_only=True,
+            serve_widevine=False,
+            serve_playready=False,
+            enable_dashboard=False,
+        ),
+        strict_startup=False,
+    )
+    cli_remote_app["config"] = cli_remote_runtime.serve_config
+    cli_remote_runtime.attach(cli_remote_app, widevine_mounted=False, playready_mounted=False, dashboard_mounted=False)
+    _write(path, users={"reloaded-key": {"devices": []}})
+    assert cli_remote_runtime.reload_from_path(path).applied is True
+    assert "reloaded-key" in cli_remote_app["config"]["users"]
+
+    # 5. --cdm-only with positive services_refresh_interval and git service repo does not falsely demand restart.
+    monkeypatch.setattr(config, "serve", {"api_secret": "api", "services_refresh_interval": 300})
+    cdm_only_app = web.Application()
+    cdm_only_runtime = ServerRuntime(
+        ServerRuntimeOptions(
+            no_key=False,
+            require_api_secret=True,
+            validate_server_accounts=False,
+            cdm_only=True,
+            serve_widevine=True,
+            serve_playready=False,
+            enable_dashboard=False,
+        ),
+        strict_startup=False,
+    )
+    cdm_only_app["config"] = cdm_only_runtime.serve_config
+    cdm_only_runtime.attach(cdm_only_app, widevine_mounted=True, playready_mounted=False, dashboard_mounted=False)
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "directories": {
+                    "wvds": str(tmp_path / "wvds"),
+                    "prds": str(tmp_path / "prds"),
+                    "services": ["https://github.com/example/downstream-services.git"],
+                },
+                "serve": {"api_secret": "api", "services_refresh_interval": 300, "users": {"k2": {"devices": ["dev"]}}},
+            }
+        ),
+        encoding="utf8",
+    )
+    assert cdm_only_runtime.reload_from_path(path).applied is True
+
+    # 6. Rotating a key while moving directories.cache evicts the revoked key from the OLD cache root.
+    old_cache = tmp_path / "old_cache"
+    new_cache = tmp_path / "new_cache"
+    monkeypatch.setattr(config.directories, "cache", old_cache)
+    revoked_dir = old_cache / "_identity" / key_namespace("k2")
+    revoked_dir.mkdir(parents=True)
+    (revoked_dir / "state.txt").write_text("stale", encoding="utf8")
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "directories": {
+                    "cache": str(new_cache),
+                    "wvds": str(tmp_path / "wvds"),
+                    "prds": str(tmp_path / "prds"),
+                },
+                "serve": {"api_secret": "api", "services_refresh_interval": 300, "users": {}},
+            }
+        ),
+        encoding="utf8",
+    )
+    assert cdm_only_runtime.reload_from_path(path).applied is True
+    deadline = time.monotonic() + 5.0
+    while revoked_dir.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not revoked_dir.exists(), "Revoked key identity cache in old cache dir was not evicted"
+
+    # 7. Explicit serve_cfg override is preserved across disk reload while still validating disk YAML.
+    explicit_runtime = ServerRuntime(
+        ServerRuntimeOptions(
+            explicit_serve_cfg={"api_secret": "pinned-secret"},
+            serve_widevine=False,
+            serve_playready=False,
+        ),
+        strict_startup=False,
+    )
+    path.write_text(
+        yaml.safe_dump({"serve": {"api_secret": "disk-secret", "users": {"disk-u": {"username": "d"}}}}),
+        encoding="utf8",
+    )
+    assert explicit_runtime.reload_from_path(path).applied is True
+    assert set(explicit_runtime.serve_config["users"]) == {"pinned-secret"}
+    path.write_text(yaml.safe_dump({"serve": {"tiers": ["invalid"]}}), encoding="utf8")
+    assert explicit_runtime.reload_from_path(path).applied is False
+
+    # 8. Falsy non-mapping serve values ([], false, 0) are rejected cleanly by Config.from_yaml.
+    for bad_serve in ([], False, 0):
+        path.write_text(yaml.safe_dump({"serve": bad_serve}), encoding="utf8")
+        assert _reload(app) is False
+
+    # 9. List-valued user tier and non-list device grants are rejected cleanly without TypeError.
+    _write(path, users={"bad-tier-key": {"username": "u", "tier": ["gold"]}})
+    assert _reload(app) is False
+    _write(path, users={"bad-dev-key": {"username": "u", "devices": "dev"}})
+    assert _reload(app) is False
+
+    # 10. --remote-only CLI override detects later YAML remote_only toggles while allowing omitted YAML remote_only.
+    _write(path, remote_only=True, users={"reloaded-key": {"devices": []}})
+    toggle_outcome = cli_remote_runtime.reload_from_path(path)
+    assert toggle_outcome.applied is False
+    assert "serve.remote_only" in toggle_outcome.restart_required
+
+    # 11. Explicit serve_cfg override rediscovers devices cleanly after an auto-discovered WVD is removed.
+    wvd_ephemeral_dir = tmp_path / "ephemeral_wvds"
+    wvd_ephemeral_dir.mkdir()
+    ephemeral_wvd = wvd_ephemeral_dir / "temp_dev.wvd"
+    ephemeral_wvd.write_bytes(b"x")
+    monkeypatch.setattr(config.directories, "wvds", wvd_ephemeral_dir)
+    ephemeral_runtime = ServerRuntime(
+        ServerRuntimeOptions(
+            explicit_serve_cfg={"api_secret": "ephemeral-secret"},
+            serve_widevine=True,
+            serve_playready=False,
+        ),
+        strict_startup=False,
+    )
+    ephemeral_wvd.unlink()
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "directories": {"wvds": str(wvd_ephemeral_dir), "prds": str(tmp_path / "prds")},
+                "serve": {"api_secret": "disk-secret"},
+            }
+        ),
+        encoding="utf8",
+    )
+    assert ephemeral_runtime.reload_from_path(path).applied is True
+    assert ephemeral_runtime.prepared.wvd_devices == ()
+
+    # 12. Removing the last PlayReady device succeeds on unified server (restart_on_last_playready_removed=False)
+    #     and requires restart on standalone CLI (restart_on_last_playready_removed=True).
+    prd_toggle_dir = tmp_path / "prd_toggle"
+    prd_toggle_dir.mkdir()
+    prd_file = prd_toggle_dir / "only.prd"
+    prd_file.write_bytes(b"p")
+    monkeypatch.setattr(config.directories, "prds", prd_toggle_dir)
+    monkeypatch.setattr(config, "serve", {"api_secret": "api"})
+    unified_pr_rt = ServerRuntime(
+        ServerRuntimeOptions(serve_widevine=False, serve_playready=True, restart_on_last_playready_removed=False),
+        strict_startup=False,
+    )
+    standalone_pr_rt = ServerRuntime(
+        ServerRuntimeOptions(serve_widevine=False, serve_playready=True, restart_on_last_playready_removed=True),
+        strict_startup=False,
+    )
+    prd_file.unlink()
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "directories": {"wvds": str(wvd_ephemeral_dir), "prds": str(prd_toggle_dir)},
+                "serve": {"api_secret": "api"},
+            }
+        ),
+        encoding="utf8",
+    )
+    assert unified_pr_rt.reload_from_path(path).applied is True
+    cli_pr_outcome = standalone_pr_rt.reload_from_path(path)
+    assert cli_pr_outcome.applied is False
+    assert any("playready" in reason.lower() for reason in cli_pr_outcome.restart_required)
+
+    # 13. Null user entry is rejected as non-mapping, and unified reload skips missing listed PlayReady file.
+    _write(path, users={"null-key": None})
+    assert _reload(app) is False
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "directories": {"wvds": str(wvd_ephemeral_dir), "prds": str(prd_toggle_dir)},
+                "serve": {"api_secret": "api", "playready_devices": [str(prd_file)]},
+            }
+        ),
+        encoding="utf8",
+    )
+    assert unified_pr_rt.reload_from_path(path).applied is True
