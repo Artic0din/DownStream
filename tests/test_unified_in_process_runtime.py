@@ -753,14 +753,15 @@ async def test_in_process_sign_in_auth_only_loads_server_cookies_and_credentials
         encoding="utf-8",
     )
 
-    dl_secret = "in-process-auth-only-secret"
+    dl_secret = secrets.token_hex(12)
+    test_cred_value = secrets.token_hex(8)
     cfg_dir = tmp_path / "engine_cfg"
     cfg_dir.mkdir()
     cfg_file = cfg_dir / "downstream.yaml"
     cfg_file.write_text(
         yaml.safe_dump(
             {
-                "credentials": {"COOKIEAUTH": {"default": "member@example.test:server-pass"}},
+                "credentials": {"COOKIEAUTH": {"default": f"member@example.test:{test_cred_value}"}},
                 "directories": {
                     "cookies": str(cookies_dir),
                     "cache": str(tmp_path / "cache"),
@@ -846,7 +847,7 @@ async def test_in_process_sign_in_auth_only_loads_server_cookies_and_credentials
                 "title": "",
                 "cookies": {"NetflixId": "server-cookie-token"},
                 "username": "member@example.test",
-                "password": "server-pass",
+                "password": test_cred_value,
             }
             assert verified_proxies == [{"all": "http://127.0.0.1:8888"}]
             # Refreshed login cookies must be persisted back to the server cookie file.
@@ -864,6 +865,7 @@ async def test_in_process_sign_in_auth_only_loads_server_cookies_and_credentials
                 headers={"X-Secret-Key": dl_secret},
             )
             assert ext_resp.status == 403
+            assert "not a proxy URI" in (await ext_resp.text())
 
             # Contrast: a non-auth_only session with title_id must NOT receive server cookies/credentials.
             record_file.unlink()
