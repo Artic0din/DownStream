@@ -2265,7 +2265,13 @@ def authentication_setups() -> list[dict]:
             if observation and observation["state"] == "fallback":
                 session = {**session, "fallback": observation}
             session.pop("error", None)
-            still_authenticating = payload.get("status") == "authenticating"
+            session_status = payload.get("status")
+            still_authenticating = session_status == "authenticating"
+            if session_status == "failed" and (
+                not observation or observation["state"] not in ("error", "timed_out", "cancelled")
+            ):
+                observation = {"state": "error", "failure": "application"}
+                result = {"service": session["service"], "backend": session["backend"], **observation}
             if observation and observation["state"] in TERMINAL_AUTHENTICATION_STATES and not still_authenticating:
                 try:
                     terminal = {

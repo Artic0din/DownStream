@@ -2796,6 +2796,41 @@ def test_authentication_setup_waits_while_session_is_still_authenticating(tmp_pa
     assert sync.read_authentication_observations()[""]["RTLP"]["state"] == "validated"
 
 
+@pytest.mark.parametrize(
+    ("observation", "expected"),
+    [
+        (
+            {"state": "authenticated", "method": "cookies"},
+            {"service": "RTLP", "backend": "", "state": "error", "failure": "application"},
+        ),
+        (
+            {"state": "timed_out", "method": "pairing"},
+            {"service": "RTLP", "backend": "", "state": "timed_out", "method": "pairing"},
+        ),
+    ],
+)
+def test_authentication_setup_treats_failed_session_status_as_authoritative(
+    tmp_path, monkeypatch, observation, expected
+):
+    """If run_auth fails (e.g., saving refreshed cookies raises), a prior 'authenticated' observation must not win."""
+    sync = load(tmp_path, monkeypatch)
+    replies = iter(
+        [
+            {"session_id": "session-one", "status": "authenticating"},
+            {"status": "failed", "error": "read-only filesystem", "authentication": observation},
+            {"status": "ok"},
+        ]
+    )
+    monkeypatch.setattr(sync.DOWNLOADER, "call", lambda method, path, **kwargs: next(replies))
+    sync.start_authentication_setup("RTLP")
+
+    assert sync.authentication_setups() == [expected]
+    assert sync._read_authentication_setups() == {}
+    stored = sync.read_authentication_observations()[""]["RTLP"]
+    assert stored["state"] == "needs_user_action"
+    assert stored["authentication"] == {k: v for k, v in expected.items() if k not in ("service", "backend")}
+
+
 def test_authentication_setup_reuses_concurrent_start_and_cancels_without_retaining_input(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     calls = []
