@@ -92,6 +92,7 @@ class EmbeddedCatalogue:
                 if cached is not None:
                     return cached
 
+            gen = self._runtime.relay_cache_generation
             names = list(core_config_module.config.remote_services or {})
             allowed = eff_policy.services
             servers: list[RelayServices] = []
@@ -103,7 +104,7 @@ class EmbeddedCatalogue:
                 except EngineError:
                     keep_ttl = 60.0
             if eff_policy.is_internal:
-                self._runtime.set_cached_relay_services(servers, keep_ttl)
+                self._runtime.set_cached_relay_services(servers, keep_ttl, generation=gen)
             return servers
 
         return await self._runtime.run("list_relay_services", _op, policy=policy)
@@ -129,7 +130,9 @@ class EmbeddedCatalogue:
             if not query:
                 raise EngineError(APIErrorCode.INVALID_PARAMETERS, "Missing required 'query' field")
 
-            remote_match = await asyncio.to_thread(handlers.remote_server, data, eff_policy) if data.get("remote") else None
+            remote_match = (
+                await asyncio.to_thread(handlers.remote_server, data, eff_policy) if data.get("remote") else None
+            )
             if remote_match:
                 data = {**data, "service": remote_match[1]["tag"]}
                 try:
@@ -258,8 +261,22 @@ class EmbeddedCatalogue:
             data = self._runtime.resolve_relay_payload(options, remote)
             data["service"] = service
             data["title_id"] = title_id
-            if wanted is not None:
-                data["wanted"] = list(wanted) if not isinstance(wanted, str) else wanted
+            effective_wanted = wanted if wanted is not None else data.get("wanted")
+            if effective_wanted is not None:
+                if isinstance(effective_wanted, str):
+                    data["wanted"] = effective_wanted
+                elif (
+                    isinstance(effective_wanted, Sequence)
+                    and not isinstance(effective_wanted, (bytes, bytearray))
+                    and all(isinstance(item, str) for item in effective_wanted)
+                ):
+                    data["wanted"] = list(effective_wanted)
+                else:
+                    raise EngineError(
+                        APIErrorCode.INVALID_PARAMETERS,
+                        "Invalid wanted parameter: must be a string or sequence of strings",
+                        details={"service": service},
+                    )
             handlers.require_fields(data, "service", "title_id")
             profile = handlers.client_profile(data)
 
@@ -353,9 +370,7 @@ class EmbeddedCatalogue:
                         if len(matching_titles) > 1 and all(isinstance(t, Episode) for t in matching_titles):
                             episodes_data = []
                             failed_episodes = []
-                            sorted_titles = sorted(
-                                matching_titles, key=lambda t: (t.season, t.number, t.part or 0)
-                            )
+                            sorted_titles = sorted(matching_titles, key=lambda t: (t.season, t.number, t.part or 0))
                             for title in sorted_titles:
                                 try:
                                     tracks = await call(handlers.probed_tracks, service_instance, title)

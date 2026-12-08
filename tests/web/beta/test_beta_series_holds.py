@@ -102,7 +102,6 @@ def test_remote_login_question_is_answered_where_the_check_waits(downstream, tmp
             "prompt": "Enter the 6-digit code sent to your phone",
         }
     ]
-    server.web.DOWNLOADER.configure(server.web.DOWNLOADER.settings)  # its remote servers asked afresh
     server.log_in(screen)
     screen.goto(f"{server.url}/#/series/900001{where}")
     screen.get_by_role("button", name="Check", exact=True).click()
@@ -128,7 +127,6 @@ def test_the_series_own_question_comes_before_one_naming_no_service(downstream, 
         {"id": "a1", "service": "ATVP", "remote": "vault", "prompt": "Apple TV+ code"},
         {"id": "b2", "service": None, "remote": "vault", "prompt": "Another PIN"},
     ]  # told after: newer in the inbox
-    server.web.DOWNLOADER.configure(server.web.DOWNLOADER.settings)
     server.log_in(screen)
     screen.goto(f"{server.url}/#/series/900001")
     wait_until(

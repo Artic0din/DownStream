@@ -23,7 +23,32 @@ from playwright.sync_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
-from downstream.web.backend import DownloaderError
+from downstream.downloader.core.api.errors import EngineError
+from downstream.downloader.core.authentication import AuthenticationObservation
+from downstream.downloader.core.remote_protocol import APIErrorCode, AuthStatus
+from downstream.downloader.core.engine import (
+    AuthSessionCreated,
+    CancelOutcome,
+    CdmReprovisionResult,
+    CdmTestResult,
+    DependencyCheck,
+    EngineConfig,
+    EnginePaths,
+    FakeEngine,
+    HealthInfo,
+    JobStarted,
+    LogPage,
+    MaintenanceCleared,
+    PromptState,
+    RefreshResult,
+    RelayLogin,
+    RelayServices,
+    ReloadResult,
+    SearchResult,
+    ServiceCatalogue,
+    TitlesResult,
+    TrackList,
+)
 
 SONARR_URL = "http://sonarr.test:8989"
 DOWNSTREAM_DL_URL = "http://downloader.test:8786"
@@ -352,9 +377,9 @@ def airing(sonarr: FakeSonarr, sid: int, n: int, days: int, finale: str | None =
 
 
 class FakeDownloader:
-    """downloader serve: downloads wait on JOB_PROMPT until answered and run until stopped; sign-ins wait on SIGN_IN_PROMPT."""
+    """FakeEngine-backed test Engine: downloads wait on JOB_PROMPT until answered and run until stopped; sign-ins wait on SIGN_IN_PROMPT."""
 
-    def __init__(self):
+    def __init__(self, data_dir: Path | None = None):
         self.jobs: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
         self.answers: list[str] = []
@@ -364,128 +389,225 @@ class FakeDownloader:
         self.described: list[dict] | None = []  # the devices serve describes (GET /api/cdm/devices)
         self.tested: list[str] = []  # the devices serve was asked to test, then to reprovision, in order
         self.remotes: list[str] = []  # its remote_services: a listing through one may wait on a login
-        self.logins: list[
-            dict
-        ] = []  # remote logins waiting on the person: a listing waits until each prompt is answered
+        self.logins: list[dict] = []  # remote logins waiting on the person
+        self.session_answer_override: dict | None = None
 
-    def call(self, method: str, path: str, secret: str | None = None, **kwargs):
-        """Downloader.call, set on the class: its own self is not passed."""
-        body = kwargs.get("json") or {}
-        key, _, rest = path.removeprefix("/api/").partition("/")
-        if (method, path) == ("GET", "/api/health"):
-            return {"version": "6.1.0", "update_check": {"update_available": False}}
-        if (method, path) == ("GET", "/api/services"):
-            return {"services": SERVICES}
-        if (method, path) == ("GET", "/api/config"):
-            return {
-                "config": {
-                    "dl": {},
-                    "cdm": {},
-                    **({"remote_services": self.remotes} if self.remotes else {}),
-                }
+        paths = (
+            EnginePaths(
+                config=data_dir / "downloader" / "downstream.yaml",
+                cookies=data_dir / "cookies",
+                cache=data_dir / "cache",
+                wvds=data_dir / "downloader" / "WVDs",
+                prds=data_dir / "downloader" / "PRDs",
+                downloads=data_dir / "downloads",
+                temp=data_dir / "temp",
+            )
+            if data_dir is not None
+            else None
+        )
+        self.engine = FakeEngine(
+            paths=paths,
+            log_lines=[f"{NOW:%H:%M:%S} INFO downloader.serve: GET /api/download/jobs 200"],
+        )
+        self._wire_engine()
+
+    @property
+    def proxy_refused(self) -> str:
+        return self.engine._system._proxy_refused
+
+    @proxy_refused.setter
+    def proxy_refused(self, value: str) -> None:
+        self.engine._system._proxy_refused = value
+
+    def _wire_engine(self) -> None:
+        eng = self.engine
+        eng.on_call(
+            "system.health",
+            lambda *, policy=None: HealthInfo(status="ok", version="6.1.0", update_check={"update_available": False}),
+        )
+        eng.on_call(
+            "catalogue.list_services",
+            lambda *, remote=None, policy=None: ServiceCatalogue(services=list(SERVICES), load_errors=[]),
+        )
+        eng.on_call(
+            "catalogue.list_relay_services",
+            lambda *, force_refresh=False, policy=None: [
+                RelayServices(name=r, services=list(SERVICES)) for r in self.remotes
+            ],
+        )
+        eng.on_call(
+            "system.config",
+            lambda *, policy=None: EngineConfig(dl={}, cdm={}, remote_services=list(self.remotes)),
+        )
+        eng.on_call(
+            "system.env_check",
+            lambda *, policy=None: [
+                DependencyCheck(name="ffmpeg", installed=True, version=None, required=True),
+                DependencyCheck(name="dovi_tool", installed=False, version=None, required=False),
+            ],
+        )
+        eng.on_call("system.status", lambda *, policy=None: {"errors": {"DSNP": {"401": 3}}})
+        eng.on_call("system.sessions", lambda *, policy=None: [])
+        eng.on_call(
+            "system.logs",
+            lambda *, since=0, level=None, logger=None, policy=None: LogPage(
+                seq=1,
+                records=[
+                    {
+                        "ts": NOW.timestamp(),
+                        "level": "INFO",
+                        "logger": "downloader.serve",
+                        "msg": "GET /api/download/jobs 200",
+                    }
+                ],
+            ),
+        )
+        eng.on_call("system.reload", self._reload)
+        eng.on_call("system.clear_cache", self._clear_cache)
+        eng.on_call("system.clear_temp", self._clear_temp)
+        eng.on_call("catalogue.refresh_services", self._refresh_services)
+        eng.on_call("jobs.clear_finished", self._clear_finished)
+        eng.on_call("auth.list_relay_logins", self._list_relay_logins)
+        eng.on_call("auth.submit_relay_login_input", self._submit_relay_login_input)
+        eng.on_call("cdm.list_devices", self._list_cdm_devices)
+        eng.on_call("cdm.test_device", self._test_cdm_device)
+        eng.on_call("cdm.reprovision_playready", self._reprovision_cdm)
+        eng.on_call("catalogue.search", self._search)
+        eng.on_call("catalogue.list_titles", self._list_titles)
+        eng.on_call("catalogue.list_tracks", self._list_tracks)
+        eng.on_call("jobs.start", self._start_job)
+        eng.on_call("jobs.list", lambda **kw: list(self.jobs.values()))
+        eng.on_call("jobs.get", self._get_job)
+        eng.on_call("jobs.cancel", self._cancel_job)
+        eng.on_call("jobs.submit_input", self._submit_job_input)
+        eng.on_call("auth.create_session", self._create_session)
+        eng.on_call("auth.get_prompt", self._get_prompt)
+        eng.on_call("auth.submit_prompt", self._submit_prompt)
+        eng.on_call("auth.close_session", self._close_session)
+
+    def _reload(self, *, policy=None) -> ReloadResult:
+        if any(self.draining.values()):
+            raise EngineError(
+                APIErrorCode.CONFLICT,
+                "Downloader is still downloading: restart it once it is done",
+            )
+        return ReloadResult(reloaded_at=NOW)
+
+    def _clear_cache(self, *, policy=None) -> MaintenanceCleared:
+        self.maintenance.append("clear-cache")
+        return MaintenanceCleared(cleared=True, freed_bytes=0)
+
+    def _clear_temp(self, *, policy=None) -> MaintenanceCleared:
+        self.maintenance.append("clear-temp")
+        return MaintenanceCleared(cleared=True, freed_bytes=FREED)
+
+    def _refresh_services(self, *, policy=None) -> RefreshResult:
+        self.maintenance.append("refresh-services")
+        return RefreshResult(refreshed=True, repos=[])
+
+    def _clear_finished(self, *, policy=None) -> int:
+        self.maintenance.append("clear-finished")
+        return 0
+
+    def _list_relay_logins(self, *, policy=None) -> list[RelayLogin]:
+        out: list[RelayLogin] = []
+        for lg in self.logins:
+            raw_obs = lg.get("authentication")
+            obs = None
+            if isinstance(raw_obs, dict):
+                try:
+                    obs = AuthenticationObservation.from_dict(raw_obs)
+                except ValueError:
+                    obs = None
+            approval = lg.get("approval")
+            out.append(
+                RelayLogin(
+                    id=str(lg.get("id") or ""),
+                    service=str(lg.get("service") or ""),
+                    remote=str(lg.get("remote") or ""),
+                    prompt=lg.get("prompt"),
+                    approval=dict(approval) if isinstance(approval, dict) else None,
+                    authentication=obs,
+                )
+            )
+        return out
+
+    def _submit_relay_login_input(self, login_id: str, response: str, *, policy=None) -> None:
+        login = next((lg for lg in self.logins if lg["id"] == login_id), None)
+        if login is None:
+            raise self.error(404, "no such login")
+        self.answers.append(response)
+        login["prompt"] = None
+
+    def _list_cdm_devices(self, *, policy=None) -> list[dict]:
+        if self.described is None:
+            raise self.error(404, "no GET /api/cdm/devices in the fake Downloader")
+        return list(self.described)
+
+    def _test_cdm_device(self, kind: str, name: str, *, policy=None) -> CdmTestResult:
+        self.tested.append(name)
+        if name == REVOKED:
+            return CdmTestResult(
+                ok=False,
+                revoked=True,
+                error="The device is revoked: the licence server refused it",
+                keys=0,
+            )
+        return CdmTestResult(ok=True, revoked=False, error=None, keys=KEYS)
+
+    def _reprovision_cdm(self, name: str, *, policy=None) -> CdmReprovisionResult:
+        self.tested.append(f"reprovision {name}")
+        return CdmReprovisionResult(backup=f"{name}.prd.bak", device={"name": name})
+
+    def _search(self, service: str, query: str, *, options=None, remote=None, policy=None) -> SearchResult:
+        if service in self.unsearchable:
+            return SearchResult(results=[], count=0)
+        hits = [
+            {
+                "id": url.rsplit("/", 1)[1],
+                "title": title,
+                "url": url,
+                "type": "series",
             }
-        if (method, path) == ("GET", "/api/env/check"):
-            return {
-                "checks": [
-                    {"name": "ffmpeg", "installed": True, "required": True},
-                    {"name": "dovi_tool", "installed": False, "required": False},
-                ]
-            }
-        if key == "dashboard" and secret == DASHBOARD_KEY:
-            return (
+            for _, _, title, url, _ in SERIES
+            if query.lower() in title.lower()
+        ]
+        return SearchResult(results=hits, count=len(hits))
+
+    async def _list_titles(
+        self, service: str, title_id: str, *, options=None, remote=None, policy=None
+    ) -> TitlesResult:
+        import asyncio
+
+        end = time.monotonic() + 10
+        while any(lg.get("prompt") for lg in self.logins) and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        title, season = next(
+            ((t, s) for _, _, t, url, s in SERIES if title_id in (url, url.rsplit("/", 1)[1])),
+            (None, None),
+        )
+        if title is None:
+            raise self.error(404, "no such title")
+        return TitlesResult(
+            titles=[
                 {
-                    "status": {"errors": {"DSNP": {"401": 3}}},
-                    "sessions": {"sessions": []},
-                    "drain": {"jobs": self.draining},
-                    "logs": {
-                        "records": [
-                            {
-                                "ts": NOW.timestamp(),
-                                "level": "INFO",
-                                "logger": "downloader.serve",
-                                "msg": "GET /api/download/jobs 200",
-                            }
-                        ]
-                    },
-                }[rest]
-                if method != "DELETE"
-                else {}
-            )
-        if method == "POST" and key == "maintenance" or path == "/api/download/jobs/clear-finished":
-            self.maintenance.append(rest.removeprefix("jobs/"))
-            return {"freed_bytes": FREED} if rest == "clear-temp" else {}
-        if (method, path) == ("GET", "/api/remote/logins"):
-            return {"logins": self.logins}
-        if method == "POST" and key == "remote" and rest.startswith("logins/") and rest.endswith("/input"):
-            login = next((lg for lg in self.logins if lg["id"] == rest.split("/")[1]), None)
-            if login is None:
-                raise self.error(404, "no such login")
-            self.answers.append(body.get("response"))
-            login["prompt"] = None
-            return {}
-        if (method, path) == (
-            "GET",
-            "/api/cdm/devices",
-        ) and self.described is not None:  # None: an Downloader without the route
-            return {"devices": self.described}
-        if (method, path) == ("POST", "/api/cdm/devices/test"):
-            self.tested.append(body["name"])
-            if body["name"] == REVOKED:
-                return {
-                    "ok": False,
-                    "revoked": True,
-                    "error": "The device is revoked: the licence server refused it",
-                    "keys": 0,
+                    "type": "episode",
+                    "season": season,
+                    "number": n,
+                    "name": f"Episode {n}",
+                    "series_title": title,
                 }
-            return {"ok": True, "revoked": False, "error": None, "keys": KEYS}
-        if (method, path) == ("POST", "/api/cdm/devices/reprovision"):
-            self.tested.append(f"reprovision {body['name']}")
-            return {"backup": f"{body['name']}.prd.bak"}
-        if (method, path) == ("POST", "/api/search") and body.get("service") in self.unsearchable:
-            return {"results": []}
-        if (method, path) == ("POST", "/api/search"):
-            return {
-                "results": [
-                    {
-                        "id": url.rsplit("/", 1)[1],
-                        "title": title,
-                        "url": url,
-                        "type": "series",
-                    }
-                    for _, _, title, url, _ in SERIES
-                    if body.get("query", "").lower() in title.lower()
-                ]
-            }
-        if (method, path) == ("POST", "/api/list-titles"):
-            end = time.monotonic() + 10
-            while (
-                any(lg.get("prompt") for lg in self.logins) and time.monotonic() < end
-            ):  # the remote's login, then the listing
-                time.sleep(0.05)
-            title, season = next(
-                ((t, s) for _, _, t, url, s in SERIES if body.get("title_id") in (url, url.rsplit("/", 1)[1])),
-                (None, None),
-            )
-            if title is None:
-                raise self.error(404, "no such title")
-            return {
-                "titles": [
-                    {
-                        "type": "episode",
-                        "season": season,
-                        "number": n,
-                        "name": f"Episode {n}",
-                        "series_title": title,
-                    }
-                    for n, days in enumerate(AIRED_DAYS_AGO, 1)
-                    if days > 0
-                ]
-            }
-        if (method, path) == (
-            "POST",
-            "/api/list-tracks",
-        ):  # each episode asked, named by its number on the service
-            return {
+                for n, days in enumerate(AIRED_DAYS_AGO, 1)
+                if days > 0
+            ],
+        )
+
+    def _list_tracks(
+        self, service: str, title_id: str, *, wanted=None, options=None, remote=None, policy=None
+    ) -> TrackList:
+        keys = [wanted] if isinstance(wanted, str) else list(wanted or [])
+        return TrackList(
+            raw={
                 "episodes": [
                     {
                         "title": {"season": int(key[1:3]), "number": int(key[4:6])},
@@ -493,72 +615,114 @@ class FakeDownloader:
                         "audio": [{"language": "en"}],
                         "subtitles": [{"language": "en"}],
                     }
-                    for key in body.get("wanted") or []
+                    for key in keys
                 ]
             }
-        if (method, path) == ("POST", "/api/download"):
-            job_id = uuid.uuid4().hex
-            self.jobs[job_id] = {
-                "job_id": job_id,
-                "status": "downloading",
-                "progress": 10.0,
-                "service": body.get("service"),
-                "current_title": "Harbor Lights",
-                "input_prompt": JOB_PROMPT,
-                "wanted": body.get("wanted"),
-            }
-            return {"job_id": job_id}
-        if (method, path) == ("GET", "/api/download/jobs"):
-            return {"jobs": list(self.jobs.values())}
-        if key == "download" and rest.startswith("jobs/"):
-            return self.job(method, rest.removeprefix("jobs/"), body)
-        if (method, path) == ("POST", "/api/session/create"):
-            session_id = uuid.uuid4().hex
-            self.sessions[session_id] = {
-                "prompt": SIGN_IN_PROMPT,
-                "authentication": {"state": "waiting", "method": "credentials"},
-            }
-            return {"session_id": session_id}
-        if key == "session" and rest.split("/")[0] in self.sessions:
-            return self.session(method, rest, body)
-        raise self.error(404, f"no {method} {path} in the fake Downloader")
+        )
 
-    def job(self, method: str, rest: str, body: dict) -> dict:
-        job_id, _, action = rest.partition("/")
+    def _start_job(self, service: str, title_id: str, *, options=None, remote=None, policy=None) -> JobStarted:
+        body = options or {}
+        job_id = uuid.uuid4().hex
+        self.jobs[job_id] = {
+            "job_id": job_id,
+            "status": "downloading",
+            "progress": 10.0,
+            "service": service,
+            "current_title": "Harbor Lights",
+            "input_prompt": JOB_PROMPT,
+            "wanted": body.get("wanted"),
+        }
+        return JobStarted(job_id=job_id, status="downloading", created_time=NOW.isoformat())
+
+    def _get_job(self, job_id: str, *, policy=None) -> dict:
         job = self.jobs.get(job_id)
         if job is None:
             raise self.error(404, "no such job")
-        if method == "POST" and action == "input":
-            self.answers.append(body.get("response"))
-            job["input_prompt"] = None
-        elif method == "DELETE":
-            job["status"] = "cancelled"
         return job
 
-    def session(self, method: str, rest: str, body: dict) -> dict:
-        session_id = rest.split("/")[0]
-        if method == "DELETE":
-            del self.sessions[session_id]
-            return {}
-        if method == "POST":
-            self.answers.append(body.get("response"))
+    def _cancel_job(self, job_id: str, *, policy=None) -> CancelOutcome:
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise self.error(404, "no such job")
+        job["status"] = "cancelled"
+        return CancelOutcome(job_id=job_id, action="cancelled")
+
+    def _submit_job_input(self, job_id: str, response: str, *, policy=None) -> None:
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise self.error(404, "no such job")
+        self.answers.append(response)
+        job["input_prompt"] = None
+
+    def _create_session(
+        self, service: str, *, title_id=None, auth_only=False, options=None, policy=None
+    ) -> AuthSessionCreated:
+        session_id = uuid.uuid4().hex
+        self.sessions[session_id] = {
+            "prompt": SIGN_IN_PROMPT,
+            "authentication": {"state": "waiting", "method": "credentials"},
+        }
+        return AuthSessionCreated(
+            session_id=session_id,
+            service=service,
+            status=AuthStatus.PENDING_INPUT,
+        )
+
+    def _get_prompt(self, session_id: str, *, policy=None) -> PromptState:
+        raw = self.sessions.get(session_id)
+        if raw is None:
+            raise self.error(404, "no such session")
+        raw_obs = raw.get("authentication")
+        obs = None
+        if isinstance(raw_obs, dict):
+            try:
+                obs = AuthenticationObservation.from_dict(raw_obs)
+            except ValueError:
+                obs = None
+        approval = raw.get("approval")
+        state_val = (raw.get("authentication") or {}).get("state")
+        auth_status = (
+            AuthStatus.PENDING_INPUT
+            if raw.get("prompt") or state_val == "waiting"
+            else AuthStatus.AUTHENTICATED
+            if state_val == "authenticated"
+            else AuthStatus.FAILED
+            if state_val == "error"
+            else AuthStatus.AUTHENTICATING
+        )
+        return PromptState(
+            status=auth_status,
+            prompt=raw.get("prompt"),
+            ask_id=raw.get("ask_id"),
+            approval=dict(approval) if isinstance(approval, dict) else None,
+            authentication=obs,
+        )
+
+    def _submit_prompt(self, session_id: str, response: str, *, ask_id=None, policy=None) -> None:
+        if session_id not in self.sessions:
+            raise self.error(404, "no such session")
+        self.answers.append(response)
+        if self.session_answer_override is not None:
+            self.sessions[session_id] = dict(self.session_answer_override)
+        else:
             self.sessions[session_id] = {"authentication": {"state": "authenticated", "method": "credentials"}}
-        return self.sessions[session_id]
+
+    def _close_session(self, session_id: str, *, policy=None) -> dict[str, str]:
+        if session_id not in self.sessions:
+            raise self.error(404, "no such session")
+        del self.sessions[session_id]
+        return {"status": "closed"}
 
     @staticmethod
-    def error(status: int, message: str) -> DownloaderError:
-        e = DownloaderError(f"Downloader: HTTP {status}: {message}")
-        e.status = status
-        return e
+    def error(status: int, message: str) -> EngineError:
+        code = APIErrorCode.NOT_FOUND if status == 404 else APIErrorCode.SERVICE_ERROR
+        return EngineError(code, f"Downloader: HTTP {status}: {message}", http_status=status)
 
 
 CONNECTIONS = {
     "sonarr_url": SONARR_URL,
     "sonarr_api_key": SONARR_KEY,
     "sonarr_downloads": SONARR_DOWNLOADS,
-    "downloader_mode": "remote",
-    "downloader_url": DOWNSTREAM_DL_URL,
-    "downloader_api_key": DOWNLOADER_KEY,
 }
 
 
@@ -579,9 +743,6 @@ def configured(data: Path) -> dict:
             "sonarr_url": SONARR_URL,
             "sonarr_api_key": SONARR_KEY,
             "sonarr_downloads": SONARR_DOWNLOADS,
-            "downloader_mode": "remote",
-            "downloader_url": DOWNSTREAM_DL_URL,
-            "downloader_api_key": DOWNLOADER_KEY,
             "downloads": str(data / "downloads"),
             "cookies_dir": str(data / "cookies"),
             "downloader_config_dir": str(data / "downloader"),

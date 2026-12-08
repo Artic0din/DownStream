@@ -472,7 +472,7 @@ class JobOperations(Protocol):
     async def submit_input(
         self,
         job_id: str,
-        response: str,
+        response: str | None,
         *,
         policy: KeyPolicy | None = None,
     ) -> None: ...
@@ -511,9 +511,9 @@ class AuthOperations(Protocol):
     async def submit_prompt(
         self,
         session_id: str,
-        response: str,
+        response: str | None,
         *,
-        ask_id: str | None = None,
+        ask_id: Any = None,
         policy: KeyPolicy | None = None,
     ) -> None: ...
 
@@ -533,7 +533,7 @@ class AuthOperations(Protocol):
     async def submit_relay_login_input(
         self,
         login_id: str,
-        response: str,
+        response: str | None,
         *,
         policy: KeyPolicy | None = None,
     ) -> None: ...

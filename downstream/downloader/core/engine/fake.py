@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -151,6 +152,8 @@ class FakeCatalogue:
         res = self._core.record(
             "catalogue.list_titles", service, title_id, options=dict(options or {}), remote=remote, policy=policy
         )
+        if inspect.isawaitable(res):
+            res = await res
         if res is not _UNSET:
             return res
         found = list(self.titles.get((service, title_id), self.titles.get((service, "*"), [])))
@@ -291,7 +294,7 @@ class FakeJobs:
     async def submit_input(
         self,
         job_id: str,
-        response: str,
+        response: str | None,
         *,
         policy: KeyPolicy | None = None,
     ) -> None:
@@ -300,6 +303,8 @@ class FakeJobs:
             return
         if job_id not in self.jobs:
             raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+        if response is None:
+            raise EngineError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
         self.inputs.append((job_id, response))
 
     async def clear_finished(
@@ -389,9 +394,9 @@ class FakeAuth:
     async def submit_prompt(
         self,
         session_id: str,
-        response: str,
+        response: str | None,
         *,
-        ask_id: str | None = None,
+        ask_id: Any = None,
         policy: KeyPolicy | None = None,
     ) -> None:
         res = self._core.record("auth.submit_prompt", session_id, response, ask_id=ask_id, policy=policy)
@@ -399,6 +404,10 @@ class FakeAuth:
             return
         if session_id not in self.prompts:
             raise EngineError(APIErrorCode.SESSION_NOT_FOUND, "Session not found", details={"session_id": session_id})
+        if response is None:
+            raise EngineError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
+        if ask_id is not None and not isinstance(ask_id, str):
+            raise EngineError(APIErrorCode.INVALID_INPUT, "ask_id must be a string")
         self.submitted_prompts.append((session_id, response, ask_id))
 
     async def close_session(
@@ -427,13 +436,15 @@ class FakeAuth:
     async def submit_relay_login_input(
         self,
         login_id: str,
-        response: str,
+        response: str | None,
         *,
         policy: KeyPolicy | None = None,
     ) -> None:
         res = self._core.record("auth.submit_relay_login_input", login_id, response, policy=policy)
         if res is not _UNSET:
             return
+        if response is None:
+            raise EngineError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
         self.relay_inputs.append((login_id, response))
 
 
@@ -517,7 +528,9 @@ class FakeSystem:
             update_check={"update_available": False, "current_version": "test", "latest_version": None},
         )
         self.env_checks: list[DependencyCheck] = list(env_checks or [])
-        self.status_data: dict[str, Any] = dict(status_data or {"jobs": {}, "sessions": 0, "errors": {}, "draining": False})
+        self.status_data: dict[str, Any] = dict(
+            status_data or {"jobs": {}, "sessions": 0, "errors": {}, "draining": False}
+        )
         self.sessions_data: list[dict[str, Any]] = list(sessions_data or [])
         self.log_lines: list[str] = list(log_lines or [])
         self.reload_count = 0

@@ -69,7 +69,7 @@ def test_core_path_downloader_its_yaml_and_backups(downstream, tmp_path, screen:
     server = visit(downstream, tmp_path, page, "settings/downloader", backup=True)
     expect(page.get_by_role("heading", name="Downloader", level=1)).to_be_visible()
     expect(page.get_by_role("log", name="Downloader log")).to_contain_text(LOG_LINE)
-    expect(page.get_by_role("button", name="Restart")).to_have_count(0)  # the harness's Downloader is remote
+    expect(page.get_by_role("button", name="Restart")).to_be_visible()  # embedded Engine supports Restart
     expect(page.get_by_role("progressbar", name="Harbor Lights S01E03")).to_be_visible()
     expect(on_screen(page, "dovi_tool")).to_be_visible()
     assert_accessible(page)
@@ -97,7 +97,7 @@ def test_core_path_downloader_its_yaml_and_backups(downstream, tmp_path, screen:
     expect(on_screen(sheet, "api_secret: y")).to_be_visible()
     password(page, action="Save")
     expect(on_screen(page, re.compile(r"^Saved \d\d:\d\d$"))).to_be_visible()
-    expect(on_screen(page, "Restart Downloader where it runs to use the new serve: settings.")).to_be_visible()
+    expect(page.get_by_role("button", name="Restart")).to_be_visible()
     assert "api_secret: y" in (tmp_path / YAML_PATH).read_text()
 
     page.goto(f"{server.url}/#/settings/backups")
@@ -126,9 +126,8 @@ def test_core_path_downloader_its_yaml_and_backups(downstream, tmp_path, screen:
 
 
 def test_restart_is_refused_while_a_local_downloader_downloads(downstream, tmp_path, page: Page):
-    """#463's last Done-when: the harness's Downloader is remote, so Restart is proved on a local one, refused."""
+    """Restart is refused while the drain finds a download."""
     server = visit(downstream, tmp_path, page, "settings/downloader")
-    server.web.sonarr_sync.SETTINGS["downloader_mode"] = "local"
     server.downloader.draining = {"downloading": 1}
     page.reload()
     page.get_by_role("button", name="Restart").click()
@@ -143,11 +142,9 @@ def test_restart_is_refused_while_a_local_downloader_downloads(downstream, tmp_p
 
 
 def test_downloader_out_of_reach_and_a_log_it_cannot_give(downstream, tmp_path, page: Page):
-    server = visit(downstream, tmp_path, page, "settings/downloader", tools=False)  # no dashboard key: no log
-    words = page.request.get(f"{server.url}/api/downloader/log").text()
-    assert words.startswith("To view a remote Downloader log, set serve.dashboard.key")
-    expect(on_screen(page, words)).to_be_visible()
-    expect(page.get_by_role("link", name="Open downstream.yaml")).to_be_visible()
+    server = visit(downstream, tmp_path, page, "settings/downloader", tools=False)
+    log_payload = page.request.get(f"{server.url}/api/downloader/log").json()
+    assert "GET /api/download/jobs 200" in log_payload["log"]
     error = "downloader serve is unreachable at http://downloader.test:8786: Connection refused"
     page.route(
         re.compile(r"/api/status\?full=1$"),

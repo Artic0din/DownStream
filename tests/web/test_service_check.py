@@ -4,11 +4,9 @@ import asyncio
 import importlib
 import json
 import threading
-import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
-import responses
 
 from test_sync import load
 from downstream.downloader.core.api.errors import EngineError
@@ -214,7 +212,10 @@ def test_a_failed_search_does_not_skip_the_listing_or_the_tracks(check):
     result = check.run_check(NOW)["services"]["RTLP"]
 
     assert result["failed"] == ["search"]
-    assert result["stages"]["search"]["code"] == "SERVICE_ERROR" and "search is down" in result["stages"]["search"]["message"]
+    assert (
+        result["stages"]["search"]["code"] == "SERVICE_ERROR"
+        and "search is down" in result["stages"]["search"]["message"]
+    )
     assert result["stages"]["list"]["ok"] and result["stages"]["tracks"]["ok"]
 
 
@@ -286,7 +287,9 @@ def test_another_series_stands_in_when_the_first_is_not_the_services_problem(che
 
 def test_a_sign_in_failure_stops_at_once_it_is_the_session_not_the_title(check, tmp_path):
     several(tmp_path, (111, ""), (112, ""))
-    check.serve.by_title[("catalogue.list_tracks", "show-111")] = _err("HTTP 401: session expired", code=APIErrorCode.AUTH_FAILED)
+    check.serve.by_title[("catalogue.list_tracks", "show-111")] = _err(
+        "HTTP 401: session expired", code=APIErrorCode.AUTH_FAILED
+    )
 
     result = check.run_check(NOW)["services"]["RTLP"]
 
@@ -356,7 +359,9 @@ def test_the_next_run_starts_with_the_series_that_passed(check, tmp_path):
 
     assert (result["ok"], result["tvdb"], result["tried"]) == (True, 114, 1)
     assert len(asked_of(check, "catalogue.list_titles", 114)) == len(asked_of(check, "catalogue.list_tracks", 114)) == 1
-    assert [c for c in check.serve.calls if c[0] == "catalogue.list_tracks"] == asked_of(check, "catalogue.list_tracks", 114)
+    assert [c for c in check.serve.calls if c[0] == "catalogue.list_tracks"] == asked_of(
+        check, "catalogue.list_tracks", 114
+    )
 
 
 def test_a_failing_service_is_probed_with_one_series_and_told_once(check, tmp_path):
@@ -857,9 +862,7 @@ def test_a_bare_401_ends_the_tries_too(check, tmp_path):
         ("catalogue.list_tracks", {"video": [None], "audio": []}, "tracks"),
     ],
 )
-def test_a_malformed_reply_fails_its_stage_and_the_other_services_are_still_checked(
-    check, tmp_path, op, reply, stage
-):
+def test_a_malformed_reply_fails_its_stage_and_the_other_services_are_still_checked(check, tmp_path, op, reply, stage):
     check.serve.replies[op] = reply
 
     done = check.run_check(NOW)
@@ -1027,9 +1030,7 @@ def test_every_request_is_bounded_by_the_stage_timeout(check, monkeypatch):
 
     check.run_check(NOW)
 
-    assert check.serve.timeouts and all(
-        timeout is not None and timeout <= 30 for timeout in check.serve.timeouts
-    )
+    assert check.serve.timeouts and all(timeout is not None and timeout <= 30 for timeout in check.serve.timeouts)
 
 
 def test_remote_and_server_are_taken_out_of_every_request(check):
@@ -1039,7 +1040,9 @@ def test_remote_and_server_are_taken_out_of_every_request(check):
         "options": {"--remote": True, "--server": "far"},
     }
     config = check.sync.read_file()
-    assert check.sync.serve_params(control, config, check.serve.engine)["remote"] is True  # the series does ask for a relay
+    assert (
+        check.sync.serve_params(control, config, check.serve.engine)["remote"] is True
+    )  # the series does ask for a relay
 
     stages = check.check_series(check.serve.engine, "RTLP", control, config, "Show", True)
 

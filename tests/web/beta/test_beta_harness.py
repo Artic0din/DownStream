@@ -40,7 +40,6 @@ from beta_harness import (
     SONARR_DOWNLOADS,
     SONARR_KEY,
     SONARR_URL,
-    DOWNLOADER_KEY,
     DOWNSTREAM_DL_URL,
     WAITING_TO_DELETE,
     WAITING_TO_IMPORT,
@@ -107,10 +106,7 @@ def test_path_1_and_2_setup_and_sign_in(downstream, page):
         data={"setup_code": SETUP_CODE},
         headers=HEADERS,
     ).json()
-    assert (found["sonarr_url"], found["downloader_url"]) == (
-        SONARR_URL,
-        DOWNSTREAM_DL_URL,
-    )  # prefilled
+    assert found["sonarr_url"] == SONARR_URL  # prefilled
     r = page.request.post(
         f"{server.url}/api/setup",
         headers=HEADERS,
@@ -150,7 +146,7 @@ def test_path_1_setup_restores_a_backup(downstream, tmp_path, page):
     restored = connections(server)
     assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
     assert restored["sonarr_downloads"] == CONNECTIONS["sonarr_downloads"]
-    assert restored["sonarr_api_key"] is None and restored["downloader_api_key"] is None
+    assert restored["sonarr_api_key"] is None
 
 
 def test_path_3_series(downstream, tmp_path, page):
@@ -384,12 +380,10 @@ def test_path_6_services(downstream, tmp_path, page):
     wait_until(lambda: not checked()["running"] and checked()["services"].get("ATVP"), 15)
     assert checked()["services"]["ATVP"]["ok"] is True, checked()  # Passed
 
-    server.web.DOWNLOADER.proxy_refused = "2026-12-01T00:00:00+00:00"  # serve refused its proxies to this key
+    server.downloader.proxy_refused = "2026-12-01T00:00:00+00:00"
     refused = lambda: page.request.get(f"{server.url}/api/status?auth=1").json()["downloader"].get("proxy_refused")
-    assert refused()  # what the Services screen reads to offer Allow
-    assert page.request.post(f"{server.url}/api/downloader/allow-proxies", headers=HEADERS).ok
-    assert not refused()
-    assert "server_proxy: true" in (tmp_path / "downloader" / "downstream.yaml").read_text()
+    assert refused()
+    assert page.request.post(f"{server.url}/api/downloader/allow-proxies", headers=HEADERS).status == 400
 
 
 def test_path_7_settings(downstream, tmp_path, page):
@@ -438,7 +432,6 @@ def test_path_7_settings(downstream, tmp_path, page):
     assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
     assert restored["sonarr_api_key"] == CONNECTIONS["sonarr_api_key"]
     assert restored["sonarr_downloads"] == MOVED_DOWNLOADS
-    assert restored["downloader_api_key"] == CONNECTIONS["downloader_api_key"]
     assert page.request.post(f"{server.url}/api/login", data={"password": new}, headers=HEADERS).ok  # the password kept
 
 
@@ -554,7 +547,6 @@ def test_saving_a_series_then_settings_loses_no_key(downstream, tmp_path, page):
     assert r.ok, r.text()
     nothing_lost()
     assert "•••" not in (tmp_path / "config.yaml").read_text()
-    assert DOWNLOADER_KEY == server.config()["settings"]["downloader_api_key"]
 
 
 def test_path_upgrades_and_quality(downstream, tmp_path, page):
@@ -742,7 +734,7 @@ def test_path_8_downloader_tools_downloader_yaml_and_backups(downstream, tmp_pat
     post = lambda path, body=None: page.request.post(f"{server.url}{path}", data=body or {}, headers=HEADERS)
     downloader = page.request.get(f"{server.url}/api/status?full=1").json()["downloader"]
     assert (downloader["mode"], downloader["errors"], downloader["jobs"][0]["title"]) == (
-        "remote",
+        "local",
         {"DSNP": 3},
         "Harbor Lights S01E03",
     )
@@ -750,7 +742,7 @@ def test_path_8_downloader_tools_downloader_yaml_and_backups(downstream, tmp_pat
         c["name"] == "Dashboard" and c["ok"] for c in downloader["caps"]
     )
     assert LOG_LINE in page.request.get(f"{server.url}/api/downloader/log").json()["log"]
-    assert post("/api/downloader/maintenance/clear-temp").json() == {"freed_bytes": FREED}
+    assert post("/api/downloader/maintenance/clear-temp").json()["freed_bytes"] == FREED
     assert post("/api/downloader/maintenance/clear-finished").ok and server.downloader.maintenance == [
         "clear-temp",
         "clear-finished",
@@ -765,20 +757,15 @@ def test_path_8_downloader_tools_downloader_yaml_and_backups(downstream, tmp_pat
         and server.downloader.jobs["0f1e2d3c4b5a"]["status"] == "cancelled"
     )
     assert post("/api/downloader/cache/ATVP/clear").json() == {"freed_bytes": 0}
-    # Restart: refused for the harness's remote Downloader; for a local one, refused while the drain finds a download
-    r = post("/api/downloader/restart")
-    assert (r.status, r.text()) == (
-        502,
-        "A remote downloader serve is restarted where it runs",
-    )
-    server.web.sonarr_sync.SETTINGS["downloader_mode"] = "local"
+    # Restart: embedded Engine reloads directly; refused while the drain finds a download
     server.downloader.draining = {"downloading": 1}
     r = post("/api/downloader/restart")
     assert (r.status, r.text()) == (
         502,
         "Downloader is still downloading: restart it once it is done",
     )
-    server.web.sonarr_sync.SETTINGS["downloader_mode"] = "remote"
+    server.downloader.draining = {}
+    assert post("/api/downloader/restart").ok
 
     # downstream.yaml: the password with every open, version and save; a save carries the base it was opened with
     assert post("/api/downloader/config-file/open", {"password": "wrong"}).status == 403

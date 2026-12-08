@@ -69,8 +69,7 @@ class EmbeddedSystem:
     def tail(self, lines: int = 400, sep: str = "\n") -> str:
         records = ring.since(0)[-lines:]
         formatted = [
-            f"{r.get('ts', '')} {r.get('level', '')} {r.get('logger', '')}: {r.get('msg', '')}".strip()
-            for r in records
+            f"{r.get('ts', '')} {r.get('level', '')} {r.get('logger', '')}: {r.get('msg', '')}".strip() for r in records
         ]
         return sep.join(formatted)
 
@@ -262,8 +261,7 @@ class EmbeddedSystem:
                             if reasons:
                                 raise EngineError(
                                     APIErrorCode.CONFLICT,
-                                    "Restart the DownStream server process to apply changes to: "
-                                    + ", ".join(reasons),
+                                    "Restart the DownStream server process to apply changes to: " + ", ".join(reasons),
                                     details={"restart_required": list(reasons)},
                                 )
                         core_config_module.config.__dict__.update(reloaded.__dict__)
@@ -308,7 +306,20 @@ class EmbeddedSystem:
                                 services_module.reload_services(changed_tags)
                             return tuple(sorted(changed_tags))
 
-                    changed = await asyncio.to_thread(_reload_services_off_loop)
+                    reload_task = asyncio.ensure_future(asyncio.to_thread(_reload_services_off_loop))
+                    cancelled = False
+                    while not reload_task.done():
+                        try:
+                            await asyncio.shield(reload_task)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                        except Exception:
+                            if cancelled:
+                                break
+                            raise
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    changed = reload_task.result()
                     self._runtime.started_at = datetime.now(UTC)
                     return ReloadResult(reloaded_at=self._runtime.started_at, changed_services=changed)
                 finally:

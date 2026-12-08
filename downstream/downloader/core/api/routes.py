@@ -4,7 +4,10 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from downstream.downloader.core.engine import Engine
 
 import click
 from aiohttp import web
@@ -65,8 +68,8 @@ from downstream.downloader.core.api.handlers import (
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.api.session_channel import close_channels
+from downstream.downloader.core.api.session_store import refuse_while_draining
 from downstream.downloader.core.drm import cbcs
-from downstream.downloader.core.engine import EmbeddedEngine, Engine, get_default_engine
 from downstream.downloader.core.remote_protocol import (
     BAD_KEY_ROUTE,
     CHANNEL_ROUTE,
@@ -255,8 +258,10 @@ async def latest_release() -> str | None:
     return latest
 
 
-def _request_engine(request: web.Request) -> Engine:
+def _request_engine(request: web.Request) -> "Engine":
     """Resolve the Engine attached to *request.app*, creating one backed by app['relay_stop'] if needed."""
+    from downstream.downloader.core.engine import EmbeddedEngine, get_default_engine
+
     engine = request.app.get("engine")
     if engine is not None:
         return engine
@@ -917,10 +922,19 @@ async def list_tracks(request: web.Request) -> web.Response:
         description: The server stops, so it ends or does not start the remote login of the request (SERVER_DRAINING)
     """
     data = await json_body(request)
+    raw_wanted = data.get("wanted")
+    if raw_wanted is not None and not (
+        isinstance(raw_wanted, str)
+        or (isinstance(raw_wanted, list) and all(isinstance(item, str) for item in raw_wanted))
+    ):
+        raise APIError(
+            APIErrorCode.INVALID_PARAMETERS,
+            "Invalid wanted parameter: must be a string or list of strings",
+        )
     result = await _request_engine(request).catalogue.list_tracks(
         data.get("service") or "",
         data.get("title_id") or "",
-        wanted=data.get("wanted"),
+        wanted=raw_wanted,
         options=data,
         policy=request_policy(request),
     )
@@ -1917,10 +1931,10 @@ async def download_job_input(request: web.Request) -> web.Response:
     """
     job_id = request.match_info["job_id"]
     data = await json_body(request)
-    response_text = data.get("response")
-    if response_text is None:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
-    await _request_engine(request).jobs.submit_input(job_id, str(response_text), policy=request_policy(request))
+    raw_response = data.get("response")
+    await _request_engine(request).jobs.submit_input(
+        job_id, None if raw_response is None else str(raw_response), policy=request_policy(request)
+    )
     return web.json_response({"status": "accepted"})
 
 
@@ -2615,14 +2629,15 @@ async def session_create(request: web.Request) -> web.Response:
       '426':
         description: CLIENT_OUTDATED when the body has `cdm_relay`
     """
+    refuse_while_draining()
     data = await json_body(request, MAX_LOGIN_BODY_BYTES)
+    service = data.get("service")
     auth_only = data.get("auth_only", False)
+    title_id = data.get("title_id")
+    if not isinstance(service, str) or not service.strip():
+        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: service")
     if not isinstance(auth_only, bool):
         raise APIError(APIErrorCode.INVALID_INPUT, "auth_only must be a boolean")
-    service_tag = data.get("service")
-    if not isinstance(service_tag, str) or not service_tag.strip():
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: service")
-    title_id = data.get("title_id")
     if auth_only:
         if title_id is not None and (not isinstance(title_id, str) or title_id.strip()):
             raise APIError(APIErrorCode.INVALID_INPUT, "auth_only sessions must not provide title_id")
@@ -2630,7 +2645,7 @@ async def session_create(request: web.Request) -> web.Response:
     elif not isinstance(title_id, str) or not title_id.strip():
         raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: title_id")
     created = await _request_engine(request).auth.create_session(
-        service_tag,
+        service,
         title_id=title_id,
         auth_only=auth_only,
         options=data,
@@ -3350,14 +3365,12 @@ async def session_prompt_submit(request: web.Request) -> web.Response:
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    response_text = data.get("response")
-    if response_text is None:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
-    ask_id = data.get("ask_id")
-    if ask_id is not None and not isinstance(ask_id, str):
-        raise APIError(APIErrorCode.INVALID_INPUT, "ask_id must be a string")
+    raw_response = data.get("response")
     await _request_engine(request).auth.submit_prompt(
-        session_id, str(response_text), ask_id=ask_id, policy=request_policy(request)
+        session_id,
+        None if raw_response is None else str(raw_response),
+        ask_id=data.get("ask_id"),
+        policy=request_policy(request),
     )
     return web.json_response({"status": "accepted"})
 
@@ -4106,11 +4119,11 @@ async def remote_login_input(request: web.Request) -> web.Response:
         description: The login is not asking anything
     """
     data = await json_body(request)
-    response_text = data.get("response")
-    if response_text is None:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
+    raw_response = data.get("response")
     await _request_engine(request).auth.submit_relay_login_input(
-        request.match_info["login_id"], str(response_text), policy=request_policy(request)
+        request.match_info["login_id"],
+        None if raw_response is None else str(raw_response),
+        policy=request_policy(request),
     )
     return web.json_response({"status": "accepted"})
 
@@ -4212,6 +4225,8 @@ def setup_routes(
     app.on_shutdown.append(close_channels)
     app["relay_stop"] = RelayStop()
     if "engine" not in app:
+        from downstream.downloader.core.engine import EmbeddedEngine
+
         app["engine"] = EmbeddedEngine(relay_stop=app["relay_stop"])
     app.on_shutdown.append(end_remote_pool)
     app.on_shutdown.append(shutdown_download_manager)

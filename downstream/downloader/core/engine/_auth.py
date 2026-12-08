@@ -179,13 +179,15 @@ class EmbeddedAuth:
     async def submit_prompt(
         self,
         session_id: str,
-        response: str,
+        response: str | None,
         *,
-        ask_id: str | None = None,
+        ask_id: Any = None,
         policy: KeyPolicy | None = None,
     ) -> None:
         async def _op(eff_policy: KeyPolicy) -> None:
             session = await handlers.get_validated_session(session_id, eff_policy, needs_channel=False)
+            if response is None:
+                raise EngineError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
             if ask_id is not None and not isinstance(ask_id, str):
                 raise EngineError(APIErrorCode.INVALID_INPUT, "ask_id must be a string")
             bridge = session.input_bridge
@@ -211,9 +213,7 @@ class EmbeddedAuth:
             session.end()
             cache_tag = session.cache_tag
             cache_data = (
-                handlers.collect_cache_files(cache_tag)
-                if cache_tag and handlers.client_owns_login(session)
-                else {}
+                handlers.collect_cache_files(cache_tag) if cache_tag and handlers.client_owns_login(session) else {}
             )
             await store.delete(session_id)
             return dict(cache_data)
@@ -254,7 +254,7 @@ class EmbeddedAuth:
     async def submit_relay_login_input(
         self,
         login_id: str,
-        response: str,
+        response: str | None,
         *,
         policy: KeyPolicy | None = None,
     ) -> None:
@@ -262,6 +262,8 @@ class EmbeddedAuth:
             login = handlers._remote_logins.get(login_id)
             if login is None or not (eff_policy.admin or login.owner == eff_policy.owner_key):
                 raise EngineError(APIErrorCode.NOT_FOUND, "Remote login not found", details={"login_id": login_id})
+            if response is None:
+                raise EngineError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
             if not login.bridge.submit_response(str(response)):
                 raise EngineError(APIErrorCode.CONFLICT, "This remote login is not asking anything")
 

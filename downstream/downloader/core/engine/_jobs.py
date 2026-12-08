@@ -172,7 +172,7 @@ class EmbeddedJobs:
     async def submit_input(
         self,
         job_id: str,
-        response: str,
+        response: str | None,
         *,
         policy: KeyPolicy | None = None,
     ) -> None:
@@ -181,6 +181,8 @@ class EmbeddedJobs:
             job = manager.get_job(job_id)
             if not job or not handlers.owns_job(job, eff_policy):
                 raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+            if response is None:
+                raise EngineError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
             if not manager.submit_input(job, str(response)):
                 raise EngineError(
                     APIErrorCode.CONFLICT,

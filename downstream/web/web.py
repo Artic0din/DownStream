@@ -74,6 +74,10 @@ HERE = Path(__file__).parent
 SERIES_FILE = sonarr_sync.CONFIG_FILE
 
 
+_UI_BRIDGE_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="downstream-ui-sync")
+_DEFAULT_ALL_SERVICES = sonarr_sync.all_services
+
+
 def _engine(request: web.Request | None = None) -> Engine:
     """Return the active async Engine for a request (explicitly injected app engine or process default)."""
     if request is not None:
@@ -81,6 +85,21 @@ def _engine(request: web.Request | None = None) -> Engine:
         if explicit is not None:
             return explicit
     return sonarr_sync.async_engine()
+
+
+async def _run_ui_sync(fn: Callable[..., object], *args: object, **kwargs: object):
+    """Run sync UI helpers that may bridge back through SyncEngine on a dedicated pool, never the default executor."""
+    loop = asyncio.get_running_loop()
+    call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+    return await loop.run_in_executor(_UI_BRIDGE_EXECUTOR, call)
+
+
+async def _async_all_services(request: web.Request | None = None) -> list[dict]:
+    """Fetch services directly on the event loop unless tests monkeypatched ``sonarr_sync.all_services``."""
+    if sonarr_sync.all_services is not _DEFAULT_ALL_SERVICES:
+        return await _run_ui_sync(sonarr_sync.all_services)
+    return list((await _engine(request).catalogue.list_services()).services)
+
 
 UNKNOWN_JOB = "This job is no longer available. Reload the page to see its latest state."
 JOB_OVER = "This job has already finished. Reload the page to see its result."
@@ -1538,17 +1557,18 @@ def series_health(cards: list[dict]) -> dict[int, dict]:
     return health
 
 
-async def state(_):
-    def downloader_side():
+async def state(request):
+    async def downloader_side():
         try:  # the page still opens without Downloader, to fix its settings
-            entries = sonarr_sync.all_services()
+            entries = await _async_all_services(request)
             names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
+            cfg = await _engine(request).system.config()
             # a service with none of its own uses the default CDM; a link pasted on a series picks its service
             return (
                 sorted(s["tag"] for s in entries),
                 None,
                 names,
-                sonarr_sync.ENGINE.system.config().cdm,
+                cfg.cdm,
                 service_domains(entries),
                 entries,
             )
@@ -1563,13 +1583,13 @@ async def state(_):
         cdm,
         domains,
         service_entries,
-    ) = await asyncio.to_thread(downloader_side)
+    ) = await downloader_side()
     try:
         series = await sonarr_side
     except requests.RequestException as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e))
     cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
-    authentication_entries = await asyncio.to_thread(authentication_services, service_entries)
+    authentication_entries = await _run_ui_sync(authentication_services, service_entries)
     others, only_there = await asyncio.to_thread(sonarrs_of_series, {s["tvdbId"] for s in series})
     series = sorted(series + only_there, key=lambda s: s["title"].lower())
     return web.json_response(
@@ -1581,12 +1601,12 @@ async def state(_):
             "service_names": names,
             "authentication": authentication_status(cards, authentication_entries, service_entries),
             "authentication_methods": authentication_methods(authentication_entries),
-            "authentication_setups": await asyncio.to_thread(sonarr_sync.authentication_setups),
+            "authentication_setups": await _run_ui_sync(sonarr_sync.authentication_setups),
             "downloader_error": downloader_error,
             "version": __version__,
             "build": BUILD,
             "update": update_info(),
-            "dl_options": await asyncio.to_thread(dl_options),
+            "dl_options": await _run_ui_sync(dl_options),
             "cdm": {str(k): v for k, v in cdm.items()},
             "service_domains": domains,
             "builtin_ladders": sonarr_sync.BUILTIN_LADDERS,
@@ -1632,7 +1652,7 @@ def specs_of(tag: str) -> list[dict]:
 
 async def service_options(request):
     try:
-        return web.json_response(await asyncio.to_thread(specs_of, request.match_info["tag"]))
+        return web.json_response(await _run_ui_sync(specs_of, request.match_info["tag"]))
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
 
@@ -1725,7 +1745,7 @@ async def series_search(request):
     if not show.get("service") or not query:
         raise web.HTTPBadRequest(text="Pick a service and type a name first")
     try:
-        params = await asyncio.to_thread(sonarr_sync.sign_in_params, show, read_config())
+        params = await _run_ui_sync(sonarr_sync.sign_in_params, show, read_config())
         found = await _engine(request).catalogue.search(show["service"], query, options=params)
     except EngineError as e:
         if re.search(r"not (supported|implemented)|NotImplemented", str(e), re.IGNORECASE):
@@ -1786,7 +1806,7 @@ async def save_config(request):
     body = await json_object(request)
     if reauthed := "password" in body:  # sent only with a change of signing in through a reverse proxy (below)
         await reauth(request, str(body.pop("password") or ""))
-    known = await asyncio.to_thread(known_services)  # waited on first: a save from another tab meanwhile is read below
+    known = await _run_ui_sync(known_services)  # waited on first: a save from another tab meanwhile is read below
     with CONFIG_LOCK:  # read, merged, checked and written at once: nothing saved in between is written over
         previous = read_config()
         merge_page_changes(body, public_config(previous))
@@ -2717,7 +2737,7 @@ async def suggest(request):
         # Only links checked for the saved countries may stand in for a failed lookup: another region's mislead.
         kept = hit if hit and hit.get("countries") == countries else None
         try:
-            domains = await asyncio.to_thread(service_domains)
+            domains = await _run_ui_sync(service_domains)
             found = await asyncio.gather(*(asyncio.to_thread(tmdb_links, int(tmdb_id), c, domains) for c in countries))
         except EngineError as e:
             if not kept:
@@ -2729,8 +2749,8 @@ async def suggest(request):
             found = None  # keep the old links rather than show nothing
         if found is not None:
             links = without_covered_episodes(merge_countries(found))
-            links = await asyncio.to_thread(searched_in_place, links, int(tmdb_id))
-            links = await asyncio.to_thread(named_titles, links, int(tmdb_id))
+            links = await _run_ui_sync(searched_in_place, links, int(tmdb_id))
+            links = await _run_ui_sync(named_titles, links, int(tmdb_id))
             # Prefer at read time only: cache keeps Channel rows so a later-uninstalled home still leaves them.
             hit = {
                 "countries": countries,
@@ -2741,12 +2761,12 @@ async def suggest(request):
             # Read and merge off the event loop under lock: concurrent lookups never overwrite each other.
             await asyncio.to_thread(_merge_json_cache, TMDB_CACHE, TMDB_CACHE_LOCK, {tmdb_id: hit})
     try:
-        domains = await asyncio.to_thread(service_domains)
+        domains = await _run_ui_sync(service_domains)
     except EngineError:
         domains = {}
     lookups = _network_lookups.get(asyncio.get_running_loop())
     pending = lookups.pending.get(tmdb_id) if lookups is not None else None
-    shown = await asyncio.to_thread(
+    shown = await _run_ui_sync(
         lambda: prefer_download_links(
             installed_links(hit["links"]),
             series_network(tmdb_id, request.query.get("network", ""), pending=pending),
@@ -3977,22 +3997,22 @@ async def status(request):
     full = request.query.get("full")
     if full:
         health["downloader"] = {
-            **await asyncio.to_thread(downloader_health, True),
+            **await _run_ui_sync(downloader_health, True),
             "checked": datetime.now(timezone.utc).isoformat(),
         }
     result = dict(health)
     if request.query.get("auth") and not full:
-        result["downloader"] = await asyncio.to_thread(downloader_health, jobs=True)
+        result["downloader"] = await _run_ui_sync(downloader_health, jobs=True)
     if full or request.query.get("auth"):
         try:
-            main_services = await asyncio.to_thread(sonarr_sync.all_services)
+            main_services = await _async_all_services(request)
         except EngineError:
             main_services = []
-        services = await asyncio.to_thread(authentication_services, main_services)
+        services = await _run_ui_sync(authentication_services, main_services)
         cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
         result["authentication"] = authentication_status(cards, services, main_services)
         result["authentication_methods"] = authentication_methods(services)
-        result["authentication_setups"] = await asyncio.to_thread(sonarr_sync.authentication_setups)
+        result["authentication_setups"] = await _run_ui_sync(sonarr_sync.authentication_setups)
     return web.json_response(result)
 
 
@@ -4000,7 +4020,7 @@ async def start_authentication_setup(request):
     body = await json_object(request)
     backend = str(body.get("backend") or "")
     try:
-        result = await asyncio.to_thread(
+        result = await _run_ui_sync(
             sonarr_sync.start_authentication_setup,
             request.match_info["service"],
             backend,
@@ -4019,7 +4039,7 @@ async def answer_authentication_setup(request):
     backend = str(body.get("backend") or "")
     response = body.get("response")
     try:
-        result = await asyncio.to_thread(
+        result = await _run_ui_sync(
             sonarr_sync.answer_authentication_setup,
             request.match_info["service"],
             response,
@@ -4038,7 +4058,7 @@ async def cancel_authentication_setup(request):
     body = await json_object(request)
     backend = str(body.get("backend") or "")
     try:
-        result = await asyncio.to_thread(
+        result = await _run_ui_sync(
             sonarr_sync.cancel_authentication_setup,
             request.match_info["service"],
             backend,
@@ -4102,7 +4122,7 @@ async def restart_downloader(request):
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
     health["downloader"] = {
-        **await asyncio.to_thread(downloader_health, True),
+        **await _run_ui_sync(downloader_health, True),
         "checked": datetime.now(timezone.utc).isoformat(),
     }
     return web.json_response(health["downloader"])
@@ -4280,14 +4300,14 @@ def unwritable_files(cookies_dir: Path, most: int = 20) -> list[str]:
 
 async def list_cookies(_):
     try:
-        return web.json_response(await asyncio.to_thread(cookie_state))
+        return web.json_response(await _run_ui_sync(cookie_state))
     except (EngineError, cdm.CdmError) as e:
         return web.json_response(
             {
                 "folder": None,
                 "error": no_credentials(e),
                 "files": {},
-                "used": await asyncio.to_thread(services_in_use),
+                "used": await _run_ui_sync(services_in_use),
                 "wants": [],
             }
         )
@@ -4514,12 +4534,12 @@ async def cdm_reprovision(request):
     await asyncio.to_thread(
         note_cdm_test, f"PlayReady:{name}", None
     )  # a new certificate: its old test says nothing now
-    return web.json_response({"backup": done.backup, "state": await asyncio.to_thread(cdm_state)})
+    return web.json_response({"backup": done.backup, "state": await _run_ui_sync(cdm_state)})
 
 
 async def list_cdm(_):
     try:
-        return web.json_response(await asyncio.to_thread(cdm_state))
+        return web.json_response(await _run_ui_sync(cdm_state))
     except (EngineError, cdm.CdmError) as e:
         return web.json_response({"folder": None, "error": no_credentials(e)})
 
@@ -4667,7 +4687,7 @@ async def cdm_action(request):
         raise web.HTTPBadGateway(
             text=f"Could not save Downloader's files ({no_credentials(e)}). Check that DownStream can write to Downloader's config and CDM folders, then try again."
         )
-    return web.json_response(await asyncio.to_thread(cdm_state))
+    return web.json_response(await _run_ui_sync(cdm_state))
 
 
 # ---- DownStream's own settings, backed up and restored from the page: the password again ----
@@ -5306,8 +5326,7 @@ def clear_service_cache(tag: str) -> int:
     if tag not in services:
         raise web.HTTPNotFound(text="Unknown service. Reload the page or check Services.")
     if any(
-        j.get("service") == tag and j.get("status") in ("queued", "downloading")
-        for j in sonarr_sync.ENGINE.jobs.list()
+        j.get("service") == tag and j.get("status") in ("queued", "downloading") for j in sonarr_sync.ENGINE.jobs.list()
     ):
         raise web.HTTPConflict(
             text=f"{sonarr_sync.service_name(services[tag])} is downloading: clear its cache once it is done"
@@ -5610,7 +5629,7 @@ async def job_options(request):
     body = await json_object(request)
     service = str(body.get("service") or "")
     was = (stored if isinstance(stored, dict) else sonarr_sync.job_options.get(batch)) or {}
-    known = await asyncio.to_thread(known_services)
+    known = await _run_ui_sync(known_services)
     opts = check_options(
         real_options(
             body.get("options") if isinstance(body.get("options"), dict) else {},
@@ -5857,9 +5876,7 @@ def check_remote_logins() -> None:
     if not sonarr_sync.ENGINE.catalogue.list_relay_services():
         return
     try:
-        asking = {
-            str(lg.id): lg for lg in sonarr_sync.ENGINE.auth.list_relay_logins() if lg.prompt
-        }
+        asking = {str(lg.id): lg for lg in sonarr_sync.ENGINE.auth.list_relay_logins() if lg.prompt}
     except EngineError:
         return
     for lid, lg in asking.items():
@@ -6315,7 +6332,7 @@ async def networks(request):
         }
     logos = await asyncio.to_thread(brand_logos, country) if tmdb_key() else {}
     try:
-        domains = await asyncio.to_thread(service_domains)
+        domains = await _run_ui_sync(service_domains)
     except EngineError:
         domains = {}
     return web.json_response(
@@ -7438,9 +7455,7 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
 def list_titles(show: dict) -> list[dict]:
     """The series' titles on its service, with its profile, proxy and service options: nothing downloaded."""
     params = sonarr_sync.serve_params(show, read_config())
-    return sonarr_sync.ENGINE.catalogue.list_titles(
-        show["service"], str(show["title"]), options=params
-    ).titles
+    return sonarr_sync.ENGINE.catalogue.list_titles(show["service"], str(show["title"]), options=params).titles
 
 
 SEASON_MAP_FROM = 3  # episodes listed, at least, for a season map to be suggested
@@ -9218,7 +9233,7 @@ async def _download(request):
         raw_service = body.get("service")
         if raw_service is not None and not isinstance(raw_service, str):
             raise web.HTTPBadRequest(text="Expected a service name")
-        known = await asyncio.to_thread(known_services)
+        known = await _run_ui_sync(known_services)
         extra = {
             "options": check_options(real_options(raw_options or {}, {}), options.dl_specs(), "this download"),
             "service_options": check_options(
@@ -10896,7 +10911,7 @@ async def busy(request):
 
     remote_logins, setups, questions = await asyncio.gather(
         _relay_logins(),
-        asyncio.to_thread(sonarr_sync.authentication_setups),
+        _run_ui_sync(sonarr_sync.authentication_setups),
         asyncio.to_thread(audio_questions),
     )
     remote_approvals = [

@@ -16,7 +16,6 @@ import yaml
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.engine import (
     EmbeddedEngine,
-    EngineConfig,
     FakeEngine,
     RelayServices,
 )

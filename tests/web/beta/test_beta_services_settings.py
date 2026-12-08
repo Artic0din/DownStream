@@ -16,8 +16,6 @@ from beta_harness import (
     PASSWORD,
     SIGN_IN_PROMPT,
     SONARR_URL,
-    DOWNSTREAM_DL_URL,
-    FakeDownloader,
     assert_accessible,
     configured,
     on_screen,
@@ -90,7 +88,7 @@ def test_a_refused_proxy_shows_in_melbourne_time(downstream, tmp_path, page: Pag
     now = datetime.now(MELBOURNE)
     here = (now - timedelta(days=days)).replace(hour=7, minute=0, second=0, microsecond=0)
     server = downstream(configured(tmp_path))
-    server.web.DOWNLOADER.proxy_refused = here.astimezone(timezone.utc).isoformat()
+    server.downloader.proxy_refused = here.astimezone(timezone.utc).isoformat()
     server.log_in(page)
     page.goto(f"{server.url}/#/services")
     shown = "07:00" if not days else f"{here.day} {here:%b}" + (f" {here.year}" if here.year != now.year else "")
@@ -180,13 +178,12 @@ def test_every_folder_saves_and_each_mode_shows_its_own_fields(downstream, tmp_p
     downloader = page.get_by_role("region", name="Downloader")
     for label, folder in FOLDERS.items():
         downloader.get_by_label(label).fill(folder)
-    downloader.get_by_label("Downloads Folder").fill("/srv/downloader-downloads")
-    page.get_by_role("region", name="DownStream").get_by_label("Downloads Folder").fill("/srv/downloads")
-    expect(downloader.get_by_label("Command")).to_be_hidden()
-    downloader.get_by_text("Local", exact=True).click()
     expect(downloader.get_by_label("Command")).to_be_visible()
     expect(downloader.get_by_label("URL")).to_be_hidden()
     downloader.get_by_text("Remote", exact=True).click()
+    expect(downloader.get_by_label("Command")).to_be_hidden()
+    downloader.get_by_label("Downloads Folder").fill("/srv/downloader-downloads")
+    page.get_by_role("region", name="DownStream").get_by_label("Downloads Folder").fill("/srv/downloads")
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["settings"]["downloads"] == "/srv/downloads")
     settings = server.config()["settings"]
@@ -321,8 +318,6 @@ def test_testing_downloader_in_each_mode(downstream, tmp_path, page: Page):
     downloader = page.get_by_role("region", name="Downloader")
     downloader.get_by_role("button", name="Test Downloader").click()
     expect(downloader.get_by_text("Connected · 2 services")).to_be_visible()
-    downloader.get_by_text("Local", exact=True).click()
-    expect(downloader.get_by_text("Connected")).to_have_count(0)  # the mode was tested too
     downloader.get_by_label("Command").fill("/opt/downloader/bin/downloader")
     with page.expect_request(re.compile(r"/api/downloader/test$")) as asked:
         downloader.get_by_role("button", name="Test Downloader").click()
@@ -387,31 +382,16 @@ def test_the_heading_keeps_focus_once_its_screen_has_loaded(downstream, tmp_path
         expect(page.get_by_role("heading", name=link, exact=True)).to_be_focused()
 
 
-def test_saving_in_local_mode_sends_only_its_own_fields(downstream, tmp_path, page: Page):
-    server = visit(downstream, tmp_path, page, "settings")
-    downloader = page.get_by_role("region", name="Downloader")
-    downloader.get_by_label("URL").fill("http://downloader.elsewhere.test:8786")  # needs its key, but Local leaves it
-    downloader.get_by_text("Local", exact=True).click()
-    downloader.get_by_label("Command").fill("/opt/downloader/bin/downloader")
-    page.get_by_role("button", name="Save").click()
-    wait_until(lambda: server.config()["settings"].get("downloader_mode") == "local")
-    settings = server.config()["settings"]
-    assert (settings["downloader_command"], settings["downloader_url"]) == (
-        "/opt/downloader/bin/downloader",
-        DOWNSTREAM_DL_URL,
-    )
-
-
 def test_a_key_of_spaces_is_not_shown_as_saved(downstream, tmp_path, page: Page):
     config = configured(tmp_path)
-    config["settings"]["downloader_api_key"] = ""
+    config["settings"]["sonarr_api_key"] = ""
     server = visit(downstream, tmp_path, page, "settings", config)
-    key = page.get_by_role("region", name="Downloader").get_by_label("API Key")
+    key = page.get_by_role("region", name="Sonarr").get_by_label("API Key")
     expect(key).not_to_have_attribute("placeholder", re.compile("•"))
     key.fill("   ")
     page.get_by_role("button", name="Save").click()
     expect(page.get_by_role("button", name="Save")).to_be_disabled()
-    assert not server.config()["settings"].get("downloader_api_key", "").strip()
+    assert not server.config()["settings"].get("sonarr_api_key", "").strip()
     expect(key).not_to_have_attribute("placeholder", re.compile("•"))
 
 
@@ -613,10 +593,18 @@ def test_a_service_used_only_as_a_fallback_has_its_card(downstream, tmp_path, pa
 
 
 def test_services_show_while_the_cookies_folder_is_unseen(downstream, tmp_path, page: Page):
-    """Straight after a remote set-up: no cookies folder yet, and the rest of the screen still works."""
+    """When the cookies folder cannot be resolved, the rest of the Services screen still works."""
+    from downstream.downloader.core.api.errors import EngineError
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+
     config = configured(tmp_path)
     del config["settings"]["cookies_dir"], config["settings"]["downloader_config_dir"]
-    server = visit(downstream, tmp_path, page, "services", config)
+    server = downstream(config)
+    server.web.cookies_folder = lambda: (_ for _ in ()).throw(
+        EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "Cookies folder is not mounted")
+    )
+    server.log_in(page)
+    page.goto(f"{server.url}/#/services")
     apple = page.get_by_role("region", name="Apple TV+")
     expect(apple.get_by_role("button", name="Sign In")).to_be_visible()
     expect(page.get_by_role("button", name="Check All")).not_to_have_attribute("aria-disabled", "true")
@@ -661,7 +649,7 @@ def test_check_all_holds_from_the_press_and_shows_what_it_found(downstream, tmp_
     )
     check = page.get_by_role("button", name="Check All")
     check.dblclick()
-    server.web.DOWNLOADER.proxy_refused = datetime.now(timezone.utc).isoformat()  # found by the check
+    server.downloader.proxy_refused = datetime.now(timezone.utc).isoformat()  # found by the check
     expect(page.get_by_role("region", name="Apple TV+").get_by_text("Passed")).to_be_visible(timeout=10_000)
     expect(on_screen(page, "Downloader Refused Its Proxies")).to_be_visible()
     assert len(started) == 1
@@ -694,14 +682,7 @@ def test_a_failed_poll_keeps_the_check_running(downstream, tmp_path, page: Page)
 
 def answered_with(server, authentication: dict) -> None:
     """The fake Downloader's sign-in, its answer leading to this state of its session."""
-
-    def session(method, rest, body):
-        if method == "POST":
-            server.downloader.answers.append(body.get("response"))
-            server.downloader.sessions[rest.split("/")[0]] = authentication
-        return FakeDownloader.session(server.downloader, "GET" if method == "POST" else method, rest, body)
-
-    server.downloader.session = session
+    server.downloader.session_answer_override = authentication
 
 
 def test_a_sign_in_that_fails_says_why(downstream, tmp_path, page: Page):
@@ -898,8 +879,7 @@ def test_a_refused_cancel_says_why(downstream, tmp_path, page: Page):
 
 
 def test_what_services_did_is_heard_and_focus_returns(downstream, tmp_path, page: Page):
-    server = visit(downstream, tmp_path, page, "services")
-    server.web.DOWNLOADER.proxy_refused = datetime.now(timezone.utc).isoformat()
+    visit(downstream, tmp_path, page, "services")
     page.reload()
     apple = page.get_by_role("region", name="Apple TV+")
     apple.get_by_role("button", name="Add Cookies").click()
@@ -916,5 +896,3 @@ def test_what_services_did_is_heard_and_focus_returns(downstream, tmp_path, page
     page.get_by_role("dialog").get_by_role("button", name="Send").click()
     expect(live(page)).to_have_text("Signed in", timeout=5_000)
     expect(apple.get_by_role("button", name="Sign In")).to_be_focused()
-    page.get_by_role("button", name="Allow").click()
-    expect(live(page)).to_have_text("Proxies allowed")

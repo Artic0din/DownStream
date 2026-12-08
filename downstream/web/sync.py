@@ -126,11 +126,15 @@ def authentication_observation(value: object) -> dict | None:
 
 
 def _is_not_found(error: EngineError) -> bool:
-    return error.code in (
-        APIErrorCode.NOT_FOUND,
-        APIErrorCode.JOB_NOT_FOUND,
-        APIErrorCode.SESSION_NOT_FOUND,
-    ) or error.status == 404
+    return (
+        error.code
+        in (
+            APIErrorCode.NOT_FOUND,
+            APIErrorCode.JOB_NOT_FOUND,
+            APIErrorCode.SESSION_NOT_FOUND,
+        )
+        or error.status == 404
+    )
 
 
 def default_data_dir() -> Path:
@@ -320,18 +324,7 @@ def load_settings(config: dict | None = None) -> dict:
 
 def apply_settings(settings: dict) -> None:
     """Set the module's working values; the web page calls it again after a save."""
-    global \
-        SETTINGS, \
-        SONARR, \
-        HEADERS, \
-        DOWNLOADS, \
-        LOCAL, \
-        LATE_AFTER, \
-        AUTO_DAYS, \
-        RUNS_KEEP, \
-        RUNS_MAX_DAYS, \
-        DEBUG, \
-        SONARRS
+    global SETTINGS, SONARR, HEADERS, DOWNLOADS, LOCAL, LATE_AFTER, AUTO_DAYS, RUNS_KEEP, RUNS_MAX_DAYS, DEBUG, SONARRS
     SETTINGS = settings
     DEBUG = settings.get("debug") in (True, "true", "on", 1)
     SONARR = str(settings["sonarr_url"]).rstrip("/")
@@ -3667,11 +3660,7 @@ def run_job_retrying(
     # the slot held from try to try: a download serve never confirmed stopped may still run there (#118)
     while True:
         try:
-            with (
-                download_slot("", run)
-                if run
-                else contextlib.nullcontext()
-            ):
+            with download_slot("", run) if run else contextlib.nullcontext():
                 return retrying(payload, run, sleep, job_id=job_id)
         except PendingSubmissionUnreachable as error:
             if run is None:
@@ -4523,7 +4512,9 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
 BRAND_LOOKS = 3  # search results looked inside when none has the episode's title: each is one listing on the service
 
 
-def episode_in_brands(show: dict, want: str, results: list[dict], engine: SyncEngine, params: dict) -> tuple[dict, dict] | None:
+def episode_in_brands(
+    show: dict, want: str, results: list[dict], engine: SyncEngine, params: dict
+) -> tuple[dict, dict] | None:
     """(result, title) for the one episode with the very title inside the first results' own listings."""
     hits = []
     for r in results[:BRAND_LOOKS]:

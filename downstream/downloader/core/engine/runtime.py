@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
@@ -48,6 +49,8 @@ class EngineRuntime:
         self._reload_lock: asyncio.Lock | None = None
         self._reload_lock_loop: asyncio.AbstractEventLoop | None = None
         self._relay_cache: tuple[float, list[RelayServices]] = (0.0, [])
+        self._relay_cache_generation: int = 0
+        self._relay_cache_lock = threading.Lock()
 
     def reload_lock(self) -> asyncio.Lock:
         """Return an asyncio.Lock bound to the currently running event loop."""
@@ -72,17 +75,37 @@ class EngineRuntime:
         if reload_serve_config is not None:
             self.reload_serve_config = reload_serve_config
 
+    @property
+    def relay_cache_generation(self) -> int:
+        with self._relay_cache_lock:
+            return self._relay_cache_generation
+
     def invalidate_relay_cache(self) -> None:
-        self._relay_cache = (0.0, [])
+        from downstream.downloader.core.remote_service import reset_remote_lists
+
+        with self._relay_cache_lock:
+            self._relay_cache_generation += 1
+            self._relay_cache = (0.0, [])
+            reset_remote_lists()
 
     def get_cached_relay_services(self) -> list[RelayServices] | None:
-        until, items = self._relay_cache
-        if time.monotonic() < until:
-            return list(items)
-        return None
+        with self._relay_cache_lock:
+            until, items = self._relay_cache
+            if time.monotonic() < until:
+                return list(items)
+            return None
 
-    def set_cached_relay_services(self, items: list[RelayServices], ttl_seconds: float) -> None:
-        self._relay_cache = (time.monotonic() + ttl_seconds, list(items))
+    def set_cached_relay_services(
+        self,
+        items: list[RelayServices],
+        ttl_seconds: float,
+        *,
+        generation: int | None = None,
+    ) -> None:
+        with self._relay_cache_lock:
+            if generation is not None and generation != self._relay_cache_generation:
+                return
+            self._relay_cache = (time.monotonic() + ttl_seconds, list(items))
 
     def resolve_relay_payload(
         self,

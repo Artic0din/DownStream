@@ -435,6 +435,8 @@ def create_app(
         "debug_api": False,
         "engine": resolved_engine,
     }
+    if engine is not None:
+        shared_dl_state["_explicit_engine"] = resolved_engine
 
     dl_auth = _make_downloader_api_auth(no_key=no_key)
     dl_middlewares: list[Any] = [cors_middleware, no_5xx_middleware, stats_middleware, dl_auth]
@@ -752,13 +754,22 @@ def create_app(
             except Exception:
                 log.exception("Service refresh failed")
 
+    prev_engines: dict[str, Any] = {}
+
     async def _engine_startup(app: web.Application) -> None:
         import os
 
         from downstream.downloader.core.api.stats import stats
 
         loop = asyncio.get_running_loop()
-        set_default_engine(resolved_engine)
+        if engine is not None:
+            # Import before set_default_engine so a cold import captures the prior default Engine, not resolved_engine.
+            from downstream.web import sync as sonarr_sync
+
+            prev_engines["default"] = set_default_engine(resolved_engine)
+            prev_engines["sync"] = sonarr_sync.set_engine(resolved_engine)
+        else:
+            prev_engines["default"] = set_default_engine(resolved_engine)
         get_default_loop_bridge().bind(loop)
         _attach_ring_logger()
         from downstream.downloader.commands.serve import _MaskAccessKey
@@ -802,6 +813,13 @@ def create_app(
 
     async def _engine_cleanup(app: web.Application) -> None:
         await close_remote_pool(app)
+        if "sync" in prev_engines:
+            from downstream.web import sync as sonarr_sync
+
+            if sonarr_sync.async_engine() is resolved_engine:
+                sonarr_sync.set_engine(prev_engines.pop("sync"))
+        if "default" in prev_engines and get_default_engine() is resolved_engine:
+            set_default_engine(prev_engines.pop("default"))
         get_default_loop_bridge().unbind(asyncio.get_running_loop())
 
     root.on_startup.append(_engine_startup)

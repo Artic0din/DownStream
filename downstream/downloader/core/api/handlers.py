@@ -755,6 +755,7 @@ class RemoteLease:
     busy: int = 0
     used: float = 0.0
     dead: bool = False
+    setup_task: asyncio.Task[Any] | None = None
 
 
 _remote_pool: dict[tuple, RemoteLease] = {}
@@ -906,16 +907,39 @@ async def lease_remote_service(
             if lease.error is not None:
                 raise lease.error
             if lease.service is None:
-                skip_locale = remote_locale_option_names(info, data)
-                setup = partial(setup_remote_service, skip_locale=skip_locale, relay_stop=relay_stop)
-                lease.service = await asyncio.to_thread(setup, data, server, profile, title_id, request)
+                if lease.setup_task is None or lease.setup_task.done():
+                    skip_locale = remote_locale_option_names(info, data)
+                    kwargs: dict[str, Any] = {}
+                    if skip_locale:
+                        kwargs["skip_locale"] = skip_locale
+                    if relay_stop is not None:
+                        kwargs["relay_stop"] = relay_stop
+                    setup = partial(setup_remote_service, **kwargs) if kwargs else setup_remote_service
+                    lease.setup_task = asyncio.ensure_future(
+                        asyncio.to_thread(setup, data, server, profile, title_id, request)
+                    )
+
+                    def _finalize_setup(done: asyncio.Future[Any], _lease: RemoteLease = lease) -> None:
+                        if _lease.setup_task is done:
+                            _lease.setup_task = None
+                        if done.cancelled():
+                            return
+                        try:
+                            svc = done.result()
+                        except BaseException:
+                            return
+                        if svc is not None and (_lease.busy == 0 or _remote_pool.get(_lease.key) is not _lease):
+                            threading.Thread(target=close_remote_services, args=([svc],), daemon=True).start()
+
+                    lease.setup_task.add_done_callback(_finalize_setup)
+                lease.service = await asyncio.shield(lease.setup_task)
             elif fresh_titles:
                 lease.service._titles = None
     except BaseException as exc:
         if isinstance(exc, Exception):
             lease.error = exc
         lease.busy -= 1
-        if _remote_pool.get(key) is lease:
+        if (lease.busy == 0 or lease.error is not None) and _remote_pool.get(key) is lease:
             del _remote_pool[key]
         raise
     return lease
