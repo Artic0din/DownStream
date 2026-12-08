@@ -80,7 +80,9 @@ def test_log_preset_preserves_non_secret_query_params_while_public_strips_all_qu
     assert no_credentials(url) == public_out
 
 
-def test_public_preset_and_no_credentials_redact_local_filesystem_paths() -> None:
+def test_public_preset_and_no_credentials_redact_local_filesystem_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    from downstream.downloader.core.config import config
+
     root = str(Path(core_redact.__file__).resolve().parents[4])
     home = str(Path.home())
     message = f"failed reading {root}/temp/out.mp4 and {home}/.config/auth.json?token=tok Bearer bare-tok"
@@ -93,6 +95,12 @@ def test_public_preset_and_no_credentials_redact_local_filesystem_paths() -> Non
     assert "<downstream>/temp/out.mp4" in shown
     assert "~/.config/auth.json" in shown
     assert f"Bearer {REDACTED}" in shown
+
+    # Public errors still hide local paths even if operator disables log path redaction.
+    monkeypatch.setattr(config, "redact_paths", False, raising=False)
+    shown_opt_out = no_credentials(message)
+    assert root not in shown_opt_out and home not in shown_opt_out
+    assert "<downstream>/temp/out.mp4" in shown_opt_out
 
 
 def test_json_cookie_redaction_preserves_valid_json_structure() -> None:

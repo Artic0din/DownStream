@@ -259,6 +259,7 @@ HISTORY_FIELDS = (
     "error_message",
 )
 _history_appends_since_trim = 0  # guarded by _history_lock_path(path)
+HISTORY_LOCK_TIMEOUT_SECONDS = 5.0
 
 
 def _history_lock_path(path: Path) -> Path:
@@ -280,7 +281,7 @@ def record_job_history(job: DownloadJob) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(entry)
         limit = history_limit()
-        with exclusive_file_lock(_history_lock_path(path)):
+        with exclusive_file_lock(_history_lock_path(path), timeout=HISTORY_LOCK_TIMEOUT_SECONDS):
             with open(path, "a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
             # Appending is O(1); only pay the full read-rewrite once appends drift past a slack
@@ -340,7 +341,7 @@ def delete_job_history(job_id: str, allowed: set | None = None, owner: str | Non
     if not path.exists():
         return False
     try:
-        with exclusive_file_lock(_history_lock_path(path)):
+        with exclusive_file_lock(_history_lock_path(path), timeout=HISTORY_LOCK_TIMEOUT_SECONDS):
             try:
                 lines = path.read_text(encoding="utf-8").splitlines()
             except FileNotFoundError:

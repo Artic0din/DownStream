@@ -295,7 +295,7 @@ def redact(
 
     should_redact_paths = (resolved is RedactionPreset.PUBLIC) if redact_paths is None else redact_paths
     if should_redact_paths:
-        text = redact_path(text)
+        text = redact_path(text, force=(resolved is RedactionPreset.PUBLIC))
 
     return text
 
@@ -407,16 +407,17 @@ def path_redaction_enabled() -> bool:
 
 
 @overload
-def redact_path(text: str) -> str: ...
+def redact_path(text: str, *, force: bool = False) -> str: ...
 @overload
-def redact_path(text: None) -> None: ...
-def redact_path(text: str | None) -> str | None:
+def redact_path(text: None, *, force: bool = False) -> None: ...
+def redact_path(text: str | None, *, force: bool = False) -> str | None:
     """Replace local base-directory prefixes (install root, venv, home) in ``text`` with tokens.
 
     Idempotent and cheap. It touches only the strings that contain a known base dir, so URLs
-    and relative paths pass through unchanged. Disabled by ``config.redact_paths: false``.
+    and relative paths pass through unchanged. Disabled by ``config.redact_paths: false`` unless
+    ``force=True`` (used by the ``public`` preset so browser-facing errors never leak host paths).
     """
-    if not isinstance(text, str) or not text or not path_redaction_enabled():
+    if not isinstance(text, str) or not text or (not force and not path_redaction_enabled()):
         return text
     for base, token in PATH_BASES:
         if base in text:

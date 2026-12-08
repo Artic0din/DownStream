@@ -266,3 +266,18 @@ def test_write_atomic_retries_windows_replace_sharing_violation(
     write_atomic(target, "line1\n")
     assert attempts == 3
     assert target.read_text(encoding="utf-8") == "line1\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX lockf EACCES contention check")
+def test_posix_nonblocking_lock_fd_treats_eacces_as_contention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+
+    probe = tmp_path / "probe.lock"
+    fd = os.open(probe, os.O_CREAT | os.O_RDWR, PRIVATE)
+    try:
+        monkeypatch.setattr(
+            fcntl, "lockf", lambda _fd, _op: (_ for _ in ()).throw(PermissionError(errno.EACCES, "busy"))
+        )
+        assert lock_fd(fd, blocking=False, posix_backend="lockf") is False
+    finally:
+        os.close(fd)

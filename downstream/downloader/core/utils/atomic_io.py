@@ -166,8 +166,11 @@ def lock_fd(fd: int, *, blocking: bool = True, posix_backend: PosixLockBackend =
     try:
         lock_fn(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
-    except BlockingIOError:
-        return False
+    except OSError as error:
+        # POSIX lockf(3) may report contention as either EAGAIN or EACCES (PermissionError in Python).
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        raise
 
 
 def unlock_fd(fd: int, *, posix_backend: PosixLockBackend = "lockf") -> None:
@@ -327,6 +330,17 @@ _LOCKS_GUARD = threading.Lock()
 
 def _reset_locks_after_fork() -> None:
     global _LOCKS_GUARD
+    # Close inherited lock descriptors in the child without calling unlock_fd (which would release
+    # a parent's flock lock) so forked children never hold or manipulate the parent's lock fds.
+    for lock in list(_LOCKS.values()):
+        descriptor = lock._descriptor
+        lock._descriptor = None
+        lock._depth = 0
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
     _LOCKS.clear()
     _LOCKS_GUARD = threading.Lock()
 
