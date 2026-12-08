@@ -571,8 +571,7 @@ async def test_legacy_config_stripped_non_destructively_and_separate_dirs(
     for alias in LEGACY_ENV_ALIASES["DOWNSTREAM_DATA"]:
         monkeypatch.delenv(alias, raising=False)
     monkeypatch.setattr(web_mod.sonarr_sync, "legacy_web_config_path", lambda: legacy_web)
-    web_mod.config_read = ((), {})
-    web_mod.sonarr_sync._READ.update(stamp=None, config={})
+    web_mod.CONFIG_STORE.invalidate()
     assert web_mod.sonarr_sync.read_file()["auth"]["password"] == "hashed-legacy"
     assert web_mod.read_config()["auth"]["password"] == "hashed-legacy"
     web_mod.write_config({**web_mod.read_config(), "series": {1: {"service": "NF"}}})

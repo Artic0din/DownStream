@@ -65,10 +65,8 @@ it works whatever the service calls the show.
 
 import bisect
 import contextlib
-import copy
 import errno
 import hashlib
-import itertools
 import json
 import queue
 import os
@@ -80,12 +78,12 @@ import threading
 import unicodedata
 import uuid
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo as ZoneInfo
 
 import apprise
 import requests
@@ -104,10 +102,21 @@ from downstream.downloader.core.engine import (
     get_default_engine,
     get_default_loop_bridge,
 )
-from downstream.migration import legacy_web_config_path, resolve_env, strip_legacy_web_keys
+from downstream.migration import legacy_web_config_path, resolve_env
 from downstream.web import i18n, jobs, options
 from downstream.web.cdm import NO_CDM
-from downstream.web.files import file_stamp, no_credentials, read_json, write_atomic
+from downstream.web.config_store import (
+    SETTINGS_DEFAULTS as SETTINGS_DEFAULTS,
+)
+from downstream.web.config_store import (
+    SETTINGS_FROM_ENV as SETTINGS_FROM_ENV,
+)
+from downstream.web.config_store import (
+    ConfigStore,
+)
+from downstream.web.coordinator import RETRY_FIRST as RETRY_FIRST
+from downstream.web.coordinator import JobCoordinator
+from downstream.web.files import no_credentials, read_json, write_atomic
 from downstream.web.push import Push
 
 TERMINAL = {"completed", "failed", "cancelled"}
@@ -183,108 +192,16 @@ HELD_FILE = DATA / "notifications_held.json"  # what came in the quiet hours, se
 SENT_KEEP = 20
 sent_lock = threading.Lock()
 
-# Everything a user sets, from the web page's Settings (the `settings:` section of
-# config.yaml). The environment fills in only what that section leaves empty: a Docker
-# setup can start from it.
-SETTINGS_DEFAULTS = {
-    "downloads": "",  # the downloads folder, as DownStream sees it
-    "downloader_downloads": "",  # the same folder, as the Engine sees it (empty: the same path)
-    "cookies_dir": "",  # Engine's Cookies folder, as DownStream sees it
-    "cache_dir": "",  # Engine's Cache folder, as DownStream sees it
-    "downloader_config_dir": "",  # the folder of downstream.yaml, WVDs and PRDs, as DownStream sees it
-    "downloader_temp_dir": "",  # Engine's work folder (directories: temp), read only: how far a mux is
-    "sonarr_name": "",  # the main Sonarr's name where libraries are named (empty: Sonarr)
-    "sonarr_url": "",
-    "sonarr_public_url": "",  # Sonarr in the browser, for links (empty: sonarr_url, when a browser can reach it)
-    "sonarr_api_key": "",
-    "sonarr_downloads": "",  # the same folder, as Sonarr sees it (empty: the same path)
-    "country": "AU",  # where you watch: Schedule shows its services
-    "timezone": "Australia/Melbourne",  # release times and the sync clock
-    "language": "en",  # what notifications are written in (the page has its own, per browser)
-    "tmdb_api_key": "",
-    "sync_every_hours": 2,
-    "auto_days": 14,  # the automatic sync gives up on an episode this long after airing
-    "late_warning_hours": 24,  # a warning when an episode is still missing this long after airing; 0: never
-    "burst_every_seconds": 30,  # at a series' release time, a try every…
-    "burst_minutes": 10,  # … for this long
-    "leftovers_days": 14,  # what waits in the downloads folder goes after this long (0: never)
-    "downloads_at_once": 0,  # per Downloader server: episodes downloading together (0: as many as serve takes)
-    "history_keep": 300,
-    "history_days": 60,
-    "backup_every_days": 0,  # the settings saved in the data folder's backups/ this often, in days (0: never)
-    "backup_keep": 14,  # the newest so many automatic backups kept, older ones deleted
-    "backup_remote": "",  # each automatic backup also sent, encrypted, to: "webdav" or "s3" ("": nowhere)
-    "backup_remote_url": "",  # the WebDAV folder, or the S3 endpoint (https://s3.eu-west-1.amazonaws.com)
-    "backup_remote_user": "",  # the WebDAV user name, or the S3 access key
-    "backup_remote_secret": "",  # the WebDAV password, or the S3 secret key
-    "backup_remote_bucket": "",  # S3: the bucket, a folder in it allowed ("backups/downstream")
-    "backup_remote_region": "",  # S3: its region (empty: us-east-1; Cloudflare R2: auto)
-    "backup_passphrase": "",  # what encrypts the backups sent away, and decrypts them for a restore
-    "proxy_auth_header": "",  # a reverse proxy's login: this header names the user (Remote-User), believed only
-    "proxy_auth_from": "",  # from these addresses (172.18.0.0/16, 10.0.0.5): the proxy's own, also whose X-Real-IP is believed
-    "min_free_gb": 0,  # nothing is downloaded while the downloads folder has less room (GB); 0: never checked
-    "audio_accept": "",  # a download must have one of these audio languages ("fr, en"); empty: the first asked for
-    "audio_prefer": "",  # the audio language to upgrade to: an episode without it is got again once it comes
-    "upgrade_days": 30,  # for so many days after its download, checked once a day
-    "upgrade_recheck_days": 30,  # Upgrades: an episode's last answer is kept this long before it is asked again (0: always ask)
-    "upgrade_max_age_years": 0,  # Upgrades: only episodes aired in the last N years (0: all)
-    "upgrade_check_days": 7,  # Upgrades: a full check by itself every N days (0: only when Check is clicked)
-    "upgrade_recheck_spread": 25,  # Upgrades: each episode's answer kept up to this % less, so they don't all fall due at once
-    "upgrade_check_new": False,  # Upgrades: a series set up with files already on disk is checked once at its Save
-    "upgrade_other_groups": False,  # Upgrades: a file from another release group than ours is replaced by the same step too
-    "upgrade_mode": "redownload",  # once the preferred audio comes: download the episode again, or add_track (its audio only, added)
-    "library_sonarr_root": "",  # add_track reads the library's file: its folder as Sonarr sees it (/tv)…
-    "library_local_root": "",  # …and as DownStream sees it (/mnt/tv); both empty: the same path
-    "add_track_other_source": "ask",  # a file not named as from the series' service: ask in the bell, or "add" anyway
-    "release_learn": False,  # set a series' release time from when its episodes come out, once it is clear
-    "download_from": "",  # the automatic sync downloads only from…
-    "download_to": "",  # …to (local time, "01:00" to "07:00"); empty: any time
-    "download_window_bursts": False,  # release-time downloads follow the download window too
-    "spoiler_free": False,  # the page blurs episode titles until clicked (a series can say otherwise)
-    "subs_accept": "",  # and one of these subtitle languages, forced ones aside ("fr"); empty: not checked
-    "debug": False,  # Activity's output says more: every call to Sonarr, the job as serve reports it
-    "download_only": False,  # downloaded and tidied, never handed to Sonarr: imported by hand (a series can say otherwise)
-    "quality_ladder": "",  # the quality ladder every series downloads by (a service or a series can pick another)
-    "sonarrs": [],  # other Sonarr instances (a 4K one): [{name, url, api_key, downloads, quality_ladder, download_only}]
-    "after_download_url": "",  # each episode downloaded is posted there as JSON, for a script of yours
-}
-SETTINGS_FROM_ENV = {
-    "downloads": "DOWNLOADS",
-    "downloader_downloads": "DOWNSTREAM_DOWNLOADS",
-    "cookies_dir": "COOKIES_DIR",
-    "cache_dir": "CACHE_DIR",
-    "downloader_config_dir": "DOWNSTREAM_CONFIG_DIR",
-    "downloader_temp_dir": "DOWNSTREAM_TEMP_DIR",
-    "sonarr_url": "SONARR_URL",
-    "sonarr_api_key": "SONARR_API_KEY",
-    "sonarr_downloads": "SONARR_DOWNLOADS",
-    "timezone": "TZ",
-}
-
-ENGINE: SyncEngine = SyncEngine(get_default_engine(), bridge=get_default_loop_bridge())
-PUSH = Push(DATA)  # the web app's own notifications, on the devices that allowed them
+QUEUE_FILE = DATA / "queue.json"
+JOBS_FILE = DATA / "jobs.json"
+_DEFAULT_JOBS_FILE = JOBS_FILE
+UPGRADES_FILE = DATA / "upgrades.json"  # episode id -> the preferred language it waits for, since when
+pause_all_active = False
 
 
-def set_engine(engine: Engine | SyncEngine) -> SyncEngine:
-    """Bind the active Engine (live EmbeddedEngine or test FakeEngine) for scheduler and web callers."""
-    global ENGINE
-    previous = ENGINE
-    if isinstance(engine, SyncEngine):
-        ENGINE = engine
-    else:
-        ENGINE = SyncEngine(engine, bridge=get_default_loop_bridge())
-    return previous
-
-
-def async_engine() -> Engine:
-    """Return the async Engine seam for aiohttp handlers (zero thread-hop)."""
-    return ENGINE.async_engine
-
-
-_READ = {
-    "stamp": None,
-    "config": {},
-}  # the file parsed once per change: a read per series was 50 ms each
+def _set_pause_all_active(flag: bool) -> None:
+    global pause_all_active
+    pause_all_active = flag
 
 
 def resolve_web_config_read_path(canonical: Path | None = None) -> Path:
@@ -296,64 +213,83 @@ def resolve_web_config_read_path(canonical: Path | None = None) -> Path:
     return source
 
 
+def _default_job_store() -> jobs.JobStore:
+    path = (
+        JOBS_FILE
+        if JOBS_FILE != _DEFAULT_JOBS_FILE or JOBS_FILE.parent == QUEUE_FILE.parent
+        else QUEUE_FILE.with_name("jobs.json")
+    )
+    return jobs.JobStore(path)
+
+
+def job_store() -> jobs.JobStore:
+    return _default_job_store()
+
+
+ENGINE: SyncEngine = SyncEngine(get_default_engine(), bridge=get_default_loop_bridge())
+PUSH = Push(DATA)  # the web app's own notifications, on the devices that allowed them
+
+CONFIG_STORE = ConfigStore(
+    lambda: CONFIG_FILE,
+    data_dir=lambda: DATA,
+    resolve_read_path=resolve_web_config_read_path,
+    ladders_fn=lambda cfg: ladders(cfg),
+)
+
+COORDINATOR = JobCoordinator(
+    data_dir=lambda: DATA,
+    config_store=CONFIG_STORE,
+    engine=ENGINE,
+    timezone_provider=lambda: LOCAL,
+    runs_dir=lambda: RUNS_DIR,
+    jobs_file=lambda: JOBS_FILE,
+    queue_file=lambda: QUEUE_FILE,
+    upgrades_file=lambda: UPGRADES_FILE,
+    job_store_factory=lambda: job_store(),
+    pause_all_hook=(lambda: pause_all_active, _set_pause_all_active),
+)
+
+
+def set_engine(engine: Engine | SyncEngine) -> SyncEngine:
+    """Bind the active Engine (live EmbeddedEngine or test FakeEngine) for scheduler and web callers."""
+    global ENGINE
+    previous = ENGINE
+    COORDINATOR.set_engine(engine)
+    ENGINE = COORDINATOR.engine
+    return previous
+
+
+def async_engine() -> Engine:
+    """Return the async Engine seam for aiohttp handlers (zero thread-hop)."""
+    return ENGINE.async_engine
+
+
 def read_file() -> dict:
-    source = resolve_web_config_read_path()
-    try:
-        stamp = (str(source), file_stamp(source))
-    except FileNotFoundError:
-        return {}
-    if _READ["stamp"] != stamp:
-        text = source.read_text(encoding="utf8")
-        _READ.update(
-            stamp=stamp,
-            config=yaml.load(  # nosec B506 - explicitly uses CSafeLoader/SafeLoader
-                text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-            )
-            or {},
-        )
-    return copy.deepcopy(_READ["config"])  # the callers' own to change
+    return CONFIG_STORE.read_copy()
 
 
 def load_settings(config: dict | None = None) -> dict:
-    config = read_file() if config is None else config
-    cleaned = strip_legacy_web_keys(config) if isinstance(config, dict) else {}
-    from_env = {k: os.environ[v] for k, v in SETTINGS_FROM_ENV.items() if os.environ.get(v)}
-    own = {k: v for k, v in (cleaned.get("settings") or {}).items() if v not in (None, "")}
-    return {**SETTINGS_DEFAULTS, **from_env, **own}
+    resolved = read_file() if config is None else config
+    return CONFIG_STORE.load_settings(resolved)
 
 
 def apply_settings(settings: dict) -> None:
     """Set the module's working values; the web page calls it again after a save."""
     global SETTINGS, SONARR, HEADERS, DOWNLOADS, LOCAL, LATE_AFTER, AUTO_DAYS, RUNS_KEEP, RUNS_MAX_DAYS, DEBUG, SONARRS
-    SETTINGS = settings
-    DEBUG = settings.get("debug") in (True, "true", "on", 1)
-    SONARR = str(settings["sonarr_url"]).rstrip("/")
-    HEADERS = {"X-Api-Key": str(settings["sonarr_api_key"])}
-    DOWNLOADS = Path(str(settings["downloads"]) or DATA / "downloads")
-    try:
-        LOCAL = ZoneInfo(str(settings["timezone"]))
-    except (KeyError, ValueError):
-        LOCAL = ZoneInfo("Australia/Melbourne")
-    LATE_AFTER = timedelta(hours=float(settings["late_warning_hours"]))
-    AUTO_DAYS = float(settings["auto_days"])
-    RUNS_KEEP, RUNS_MAX_DAYS = (
-        int(settings["history_keep"]),
-        int(settings["history_days"]),
-    )
-    sonarrs: dict[str, dict] = {}
-    for i in settings.get("sonarrs") or []:
-        sonarrs[i["name"]] = {
-            "name": i["name"],
-            "url": str(i.get("url") or "").rstrip("/"),
-            "api_key": str(i.get("api_key") or ""),
-            "downloads": str(i.get("downloads") or ""),
-            "quality_ladder": str(i.get("quality_ladder") or ""),
-            "download_only": i.get("download_only"),
-            # its library, for Add audio track; both empty: the main Sonarr's
-            "library_sonarr_root": str(i.get("library_sonarr_root") or ""),
-            "library_local_root": str(i.get("library_local_root") or ""),
-        }
-    SONARRS = sonarrs
+    snap = CONFIG_STORE.apply_settings(settings)
+    SETTINGS = {
+        k: [dict(item) if isinstance(item, Mapping) else item for item in v] if isinstance(v, tuple) else v
+        for k, v in snap.values.items()
+    }
+    DEBUG = snap.debug
+    SONARR = snap.sonarr_url
+    HEADERS = dict(snap.sonarr_headers)
+    DOWNLOADS = snap.downloads
+    LOCAL = snap.timezone
+    LATE_AFTER = snap.late_after
+    AUTO_DAYS = snap.auto_days
+    RUNS_KEEP, RUNS_MAX_DAYS = snap.runs_keep, snap.runs_max_days
+    SONARRS = {name: dict(entry) for name, entry in snap.sonarrs.items()}
 
 
 # Other Sonarr instances (a 4K one beside the 1080p one), by name: the series set up here are downloaded for each of
@@ -972,47 +908,29 @@ def chosen_episodes(ids: list[int]):
 
 
 current = threading.local()  # the download attempt this thread works on: what trace() writes to
-# Episodes picked together wait for the one before them: its card's id (queued_id) -> a card for Activity, meanwhile
-waiting: dict[str, dict] = {}
-unqueued: set[tuple[str | None, str]] = (
-    set()
-)  # (job, card id) taken out of that job's queue from Activity: skipped when its turn comes
-
-
-# A job's episode list, while it runs: an episode queued again is added to it, until the last is taken
-running_jobs: dict[str, dict] = {}
-jobs_lock = threading.Lock()
-capacity_lock = threading.Lock()
-reserved_starts: set[str] = set()
+# Thin module-level compatibility aliases backed by COORDINATOR (single source of truth).
+waiting: dict[str, dict] = COORDINATOR.waiting
+unqueued: set[tuple[str | None, str]] = COORDINATOR.unqueued
+running_jobs: dict[str, dict] = COORDINATOR.running_jobs
+jobs_lock = COORDINATOR.jobs_lock
+capacity_lock = COORDINATOR.capacity_lock
+reserved_starts: set[str] = COORDINATOR.reserved_starts
+paused_jobs: set[str] = COORDINATOR.paused_jobs
+batch_jobs: dict[str, list[dict]] = COORDINATOR.batch_jobs
+job_options: dict[str, dict] = COORDINATOR.job_options
 
 
 def reserve_start(batch: str, limit: int) -> bool:
-    with capacity_lock:
-        if batch in reserved_starts or len(running_jobs) + len(reserved_starts) >= limit:
-            return False
-        reserved_starts.add(batch)
-        return True
+    return COORDINATOR.reserve_start(batch, limit)
 
 
 def release_reserved_start(batch: str) -> None:
-    with capacity_lock:
-        reserved_starts.discard(batch)
-
-
-paused_jobs: set[str] = set()  # jobs paused from Activity: the download going on ends, the next waits
-batch_jobs: dict[
-    str, list[dict]
-] = {}  # every sync running under a batch, oldest first: a retry with another Replace runs beside its job
-
-
-job_options: dict[
-    str, dict
-] = {}  # job -> {"options", "service_options"} set in Activity for its episodes still to come
+    COORDINATOR.release_reserved_start(batch)
 
 
 def with_job_options(show: dict, batch: str | None) -> dict:
     """The series as this job downloads it: the options set for the job over the series' own (false turns one off)."""
-    return with_options(show, job_options.get(batch) if batch else None)
+    return with_options(show, COORDINATOR.get_job_options(batch))
 
 
 def with_options(show: dict, extra: dict | None) -> dict:
@@ -1029,97 +947,26 @@ def with_options(show: dict, extra: dict | None) -> dict:
     }
 
 
-QUEUE_FILE = DATA / "queue.json"
-JOBS_FILE = DATA / "jobs.json"
-_DEFAULT_JOBS_FILE = JOBS_FILE
-pause_all_active = False
-
-
-def job_store() -> jobs.JobStore:
-    path = (
-        JOBS_FILE
-        if JOBS_FILE != _DEFAULT_JOBS_FILE or JOBS_FILE.parent == QUEUE_FILE.parent
-        else QUEUE_FILE.with_name("jobs.json")
-    )
-    return jobs.JobStore(path)
-
-
 def ensure_durable_store_migrated(
     store: jobs.JobStore,
 ) -> tuple[jobs.DownstreamJob, ...]:
-    return store.migrate_legacy_queue(QUEUE_FILE)
+    return COORDINATOR.ensure_migrated(store)
 
 
 def save_queue(last: str | None = None) -> str:
-    store = job_store()
-    records = ensure_durable_store_migrated(store)
-    with jobs_lock:
-        for job in records:
-            if job.state not in jobs.ACTIVE_JOB_STATES:
-                continue
-            if not pause_all_active and job.id in paused_jobs and job.state == "waiting":
-                store.set_job_paused(job.id, True)
-            if job.id in job_options:
-                override = job_options[job.id]
-                if job.request.runtime_options().get("options") != override:
-                    store.set_job_options(job.id, override)
-    try:
-        return store.path.read_text()
-    except FileNotFoundError:
-        return last or ""
-
-
-def set_durable_pause_all(paused: bool) -> tuple[jobs.DownstreamJob, ...]:
-    store = job_store()
-    try:
-        ensure_durable_store_migrated(store)
-    except jobs.LegacyQueueConversionError:
-        if store.path.exists():
-            raise
-        return ()
-    return store.pause_all() if paused else store.resume_all()
+    return COORDINATOR.save_queue(last)
 
 
 def pause_all() -> None:
-    global pause_all_active
-    with jobs_lock, slots:
-        held = set_durable_pause_all(True)
-        pause_all_active = True
-        paused_jobs.update(running_jobs)
-        paused_jobs.update(job.id for job in held)
-        for card in waiting.values():
-            card["paused"] = True
-        for batch in job_order:
-            if batch not in slot_active:
-                release_job(batch, keep_place=True)
-        slots.notify_all()
+    COORDINATOR.pause_all()
 
 
 def resume_all() -> None:
-    global pause_all_active
-    with jobs_lock, slots:
-        resumed = set_durable_pause_all(False)
-        pause_all_active = False
-        paused_jobs.difference_update(running_jobs)
-        paused_jobs.difference_update(job.id for job in resumed)
-        for card in waiting.values():
-            card["paused"] = False
-        for job in resumed:
-            if job.id not in job_order:
-                number_job(job.id, job.request.effective_options.get("kind") == "retry")
-        for line in slot_line.values():
-            line.sort(key=lambda batch: job_order.get(batch, float("inf")))
-        slots.notify_all()
+    COORDINATOR.resume_all()
 
 
 def durable_child(batch: str | None, episode_id: int | None, sonarr: str | None = None) -> jobs.JobChild | None:
-    if not batch or episode_id is None:
-        return None
-    job = job_store().get_job(batch)
-    if job is None:
-        return None
-    item_id = jobs.episode_item(sonarr or None, episode_id).id
-    return next((child for child in job.children if child.request.id == item_id), None)
+    return COORDINATOR.durable_child(batch, episode_id, sonarr)
 
 
 def observe_attempt(record: dict, attempt_id: str) -> jobs.AttemptObservation:
@@ -1149,9 +996,19 @@ def observe_attempt(record: dict, attempt_id: str) -> jobs.AttemptObservation:
 SUBMISSION_CLOCK_SKEW = timedelta(seconds=60)
 
 
-def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None = None) -> jobs.AttemptObservation:
+def recover_submission(
+    submission: jobs.Submission,
+    child: jobs.JobChild | None = None,
+    *,
+    store: jobs.JobStore | None = None,
+    runs_dir: Path | None = None,
+    engine: SyncEngine | None = None,
+) -> jobs.AttemptObservation:
+    active_store = store or job_store()
+    active_runs_dir = runs_dir or RUNS_DIR
+    active_engine = engine or ENGINE
     try:
-        records = job_store().load()
+        records = active_store.load()
         claimed = {identifier for job in records for other in job.children for identifier in other.attempt_history}
         if child:
             claimed.update(child.attempt_history)
@@ -1165,7 +1022,7 @@ def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None 
             for other in job.children
             if other.submission and child and other.id != child.id and other.state in jobs.ACTIVE_CHILD_STATES
         ]
-        for path in RUNS_DIR.glob("*.json"):
+        for path in active_runs_dir.glob("*.json"):
             try:
                 card = read_json(path, {}, strict=True, invalid_raises=True)
             except (OSError, EngineError, ValueError):
@@ -1197,7 +1054,7 @@ def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None 
             if not child or owner != child.id:
                 claimed.add(unconfirmed_id)
         matches: list[jobs.AttemptObservation] = []
-        for record in ENGINE.jobs.list():
+        for record in active_engine.jobs.list():
             if record.get("service") != submission.service or record.get("title_id") != submission.title_id:
                 continue
             created = parse_time(record["created_time"])
@@ -1206,7 +1063,7 @@ def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None 
             attempt_id = str(record["job_id"])
             if attempt_id in claimed:
                 continue
-            detail = ENGINE.jobs.get(attempt_id)
+            detail = active_engine.jobs.get(attempt_id)
             parameters = detail.get("parameters")
             if not isinstance(parameters, dict):
                 return jobs.AttemptObservation("unreachable")
@@ -1230,13 +1087,21 @@ def recover_submission(submission: jobs.Submission, child: jobs.JobChild | None 
     return jobs.AttemptObservation("unreachable" if matches else "missing")
 
 
-def probe_attempt(child: jobs.JobChild, backend_name: str | None = None) -> jobs.AttemptObservation:
+def probe_attempt(
+    child: jobs.JobChild,
+    backend_name: str | None = None,
+    *,
+    store: jobs.JobStore | None = None,
+    runs_dir: Path | None = None,
+    engine: SyncEngine | None = None,
+) -> jobs.AttemptObservation:
     if child.submission is not None:
-        return recover_submission(child.submission, child)
+        return recover_submission(child.submission, child, store=store, runs_dir=runs_dir, engine=engine)
     if not child.attempt_job_id:
         return jobs.AttemptObservation("missing")
+    active_engine = engine or ENGINE
     try:
-        record = ENGINE.jobs.get(child.attempt_job_id)
+        record = active_engine.jobs.get(child.attempt_job_id)
     except EngineError as error:
         return jobs.AttemptObservation("missing" if _is_not_found(error) else "unreachable")
     return observe_attempt(record, child.attempt_job_id)
@@ -1245,70 +1110,23 @@ def probe_attempt(child: jobs.JobChild, backend_name: str | None = None) -> jobs
 def pause_job(batch: str, pause: bool, reason: jobs.FailureClassification | None = None) -> None:
     """Pause a job (its next episode waits) or let it go on; its queued episodes say so in Activity, with why when it
     paused itself (reason, kept in jobs.json until it is resumed)."""
-    with jobs_lock:
-        store = job_store()
-        job = store.get_job(batch)
-        if job and job.state in jobs.ACTIVE_JOB_STATES:
-            store.set_job_paused(batch, pause, reason=reason)
-        (paused_jobs.add if pause or pause_all_active else paused_jobs.discard)(batch)
-        for card in list(waiting.values()):
-            if card.get("batch") == batch:
-                card["paused"] = pause or pause_all_active
-    with slots:  # checked and let go in one step: an episode of it starting in between keeps its slot
-        if pause and batch not in slot_active:  # paused between episodes: its slot goes to the next in line now (else
-            release_job(batch, keep_place=True)
-        slots.notify_all()
+    COORDINATOR.pause_job(batch, pause, reason=reason)
 
 
 def queued_cards() -> list[dict]:
     """The episodes waiting their turn; those of a job that paused itself say why (pause), as jobs.json has it."""
-    cards = list(waiting.values())
-    held = {card["batch"] for card in cards if card.get("paused") and card.get("batch")}
-    try:
-        reasons = {
-            job.id: {"scope": why.scope, "code": why.code}
-            for job in (job_store().load() if held else ())
-            if job.id in held and (why := job.pause_reason)
-        }  # Resume takes it away
-    except jobs.JobStoreError as error:  # unreadable: the queue is shown without its reasons
-        print(no_credentials(error), flush=True)
-        reasons = {}
-    return [
-        {**card, "pause": reasons[card["batch"]]} if card.get("paused") and card.get("batch") in reasons else card
-        for card in cards
-    ]
+    return COORDINATOR.queued_cards()
 
 
 def job_episodes(episodes: list, batch: str | None):
     """The episodes one after the other, ones added meanwhile included; closed under the lock at the end,
     so an episode queued again after that starts on its own instead of being lost."""
-    i = 0
-    while True:
-        with jobs_lock:
-            # the sync these episodes are of: another sync of the job (a retry with another Replace) may be the running one
-            job = next(
-                (j for j in batch_jobs.get(batch or "", []) if j["episodes"] is episodes),
-                None,
-            )
-            if i >= len(episodes):  # nothing left, paused or not: the job ends
-                if job:
-                    job["closed"] = True
-                return
-            ep = episodes[i]
-            if batch in paused_jobs or pause_all_active:
-                child = durable_child(batch, ep.get("id"), (instance() or {}).get("name"))
-                if not (
-                    child and (child.attempt_job_id or child.submission or child.state in jobs.TERMINAL_CHILD_STATES)
-                ):
-                    ep = None
-            if ep is not None and job:
-                next_episode_index = i + 1
-                job["at"] = next_episode_index
-        if ep is None:  # paused: the one before is done, this one waits
-            time.sleep(1)
-            continue
-        i += 1
-        yield ep
+    yield from COORDINATOR.iter_job_episodes(
+        episodes,
+        batch,
+        sonarr_name=lambda: (instance() or {}).get("name"),
+        sleep=lambda seconds: time.sleep(seconds),
+    )
 
 
 def queued_id(sonarr: str | None, episode_id: int) -> str:
@@ -1364,67 +1182,33 @@ def add_to_job(batch: str, ep: dict, show: dict, replace: bool = False, first: b
     before its turn, else at the end, one download at a time; first: next, before the episodes still to come (a retry). False when the job took its last episode, or
     replaces files and this one doesn't (or the other way round): then it starts on its own."""
     sonarr = (instance() or {}).get("name", "")
-    if record := job_store().get_job(
-        batch
-    ):  # read from Sonarr afresh: the file it was checked against, as main() sets it
-        ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
-    with jobs_lock:
-        candidates = [
-            j
-            for j in batch_jobs.get(batch, [])
-            if not j["closed"]
-            and bool(j.get("replace")) == replace
-            and j.get("extra") is None
-            and (j.get("sonarr") or "") == sonarr
-        ]
-        job = candidates[-1] if candidates else running_jobs.get(batch)
-        if (
-            not job
-            or job["closed"]
-            or bool(job.get("replace")) != replace
-            or job.get("extra") is not None
-            or (job.get("sonarr") or "") != sonarr
-        ):
-            return False
-        card = {
-            **queued_card(ep, show, "manual", batch, replace, audio=job.get("audio") or ""),
-            "paused": batch in paused_jobs,
-        }
-        if (batch, card["id"]) in unqueued:
-            unqueued.discard((batch, card["id"]))  # its turn has not come: it keeps its place
-        elif first:
-            job["episodes"].insert(job.get("at", 0), ep)
-        else:
-            job["episodes"].append(ep)
-        waiting[card["id"]] = job["stubs"][card["id"]] = card
-        return True
+    return COORDINATOR.add_to_running_job(
+        batch,
+        ep,
+        show,
+        sonarr=sonarr,
+        replace=replace,
+        first=first,
+        card_factory=queued_card,
+        checked_file_id_fn=checked_file_id,
+    )
 
 
 def take_out(card_id: str) -> dict | None:
     """A queued episode out of its job's queue, its card returned (None: it has started). One step under the lock:
     the job loop, taking its turn, sees it still queued or taken out, never the card gone without the mark."""
-    with jobs_lock:
-        card = waiting.get(card_id)
-        if card is not None:
-            batch = card.get("batch")
-            child = durable_child(batch, card["episodeId"], card.get("instance"))
-            if child and (child.attempt_job_id or child.submission):
-                return None
-            if batch and child and child.state in jobs.ACTIVE_CHILD_STATES:
-                job_store().cancel_child(batch, child.id, paused=batch in paused_jobs or pause_all_active)
-            waiting.pop(card_id)
-            unqueued.add((batch, card_id))
-    return card
+    return COORDINATOR.take_out(card_id)
 
 
-def cancel_queued(card: dict) -> None:
+def cancel_queued(card: dict, *, runs_dir: Path | None = None) -> None:
     """A queued episode that won't start: kept in its job and the history as "cancelled", not dropped."""
+    target_dir = runs_dir or RUNS_DIR
     now = datetime.now(timezone.utc)
     run_id = f"{now:%Y%m%d-%H%M%S-%f}-{card['tvdbId']}-{card['sxxeyy']}"
-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
     done = {k: v for k, v in card.items() if k != "waiting"}
     write_atomic(
-        RUNS_DIR / f"{run_id}.json",
+        target_dir / f"{run_id}.json",
         json.dumps({**done, "id": run_id, "outcome": "cancelled", "ended": now.isoformat()}),
     )
 
@@ -2539,8 +2323,7 @@ class EpisodeRun:
             # card without an end that no run follows was "interrupted", and stayed so on the page (by mj23au, #17).
             # Its end not written (a full disk): no longer running all the same, or it stays so until a restart
             EpisodeRun.active.discard(self.id)
-            with slots:
-                stop_waiting.discard(self.id)
+            COORDINATOR.clear_stop_waiting(self.id)
         prune_runs()
 
     def take_over_failures(self, batch: str | None = None, automatic: bool = False) -> None:
@@ -2979,27 +2762,20 @@ def ask_for_input(run: EpisodeRun, prompt: str | None) -> None:
         run.say(f"\r\n\x1b[32m{had['service']}: answered, going on\x1b[0m")
 
 
-slots = threading.Condition()
-slot_jobs: dict[str, list[str]] = {}  # by server name ("" the main one): the jobs holding its download slots
-slot_line: dict[str, list[str]] = {}  # by server name: the jobs waiting for one, in the order they asked
-stop_waiting: set[str] = set()  # runs stopped from Activity while they waited for a slot
-slot_active: dict[
-    str, int
-] = {}  # jobs with an episode downloading now: how many (a retry with another Replace runs beside its job)
-lent: dict[
-    str, str
-] = {}  # jobs that lent their slot to a retry between two episodes: the server whose line keeps their place
-job_order: dict[str, int] = {}  # job -> its place: numbered when picked, so the line keeps the order picks were made
-job_numbers = itertools.count()
-RETRY_FIRST = 10**9  # a retry's number: below every pick's, so it is first in line (in the order retries were asked)
+slots = COORDINATOR.slots
+slot_jobs: dict[str, list[str]] = COORDINATOR.slot_jobs
+slot_line: dict[str, list[str]] = COORDINATOR.slot_line
+stop_waiting: set[str] = COORDINATOR.stop_waiting
+slot_active: dict[str, int] = COORDINATOR.slot_active
+lent: dict[str, str] = COORDINATOR.lent
+job_order: dict[str, int] = COORDINATOR.job_order
 
 
 def number_job(job: str, retry: bool = False) -> None:
     """A job's place in the line for download slots, taken when it is picked (sync), not when its first episode is
     ready to download: an episode checks the service first, and a later pick's may be ready sooner (#10). A retry
     goes before the picks waiting."""
-    with slots:
-        job_order.setdefault(job, next(job_numbers) - (RETRY_FIRST if retry else 0))
+    COORDINATOR.number_job(job, retry=retry)
 
 
 def slot_job(run: EpisodeRun | None) -> str:
@@ -3008,22 +2784,7 @@ def slot_job(run: EpisodeRun | None) -> str:
 
 
 def stop_waiting_runs(run_ids: list[str]) -> None:
-    with slots:
-        stop_waiting.update(run_ids)
-        slots.notify_all()
-
-
-def waiting_for_slot(job: str, holders: list[str], line: list[str], run: EpisodeRun | None) -> tuple[bool, int]:
-    held = (pause_all_active or (isinstance(run, EpisodeRun) and job in paused_jobs)) and not (
-        run and run.card.get("job_id")
-    )
-    limit = int(SETTINGS.get("downloads_at_once") or 0)
-    full = (
-        limit
-        and job not in holders
-        and (len(holders) >= limit or next((j for j in line if j not in paused_jobs), job) != job)
-    )
-    return bool(held or full), 0 if held else limit
+    COORDINATOR.stop_waiting_runs(run_ids)
 
 
 @contextlib.contextmanager
@@ -3033,94 +2794,33 @@ def download_slot(server: str, run: EpisodeRun | None = None):
     A slot is a job's, not an episode's: a job keeps it from one episode to its next until it ends (release_job), so
     picks run whole, in the order they were made: Season 1 picked before Season 2 is done first (#10, by mj23au)."""
     job = slot_job(run)
-    with slots:
-        holders = slot_jobs.setdefault(server, [])
-        if job not in holders:  # its job doesn't hold a slot yet: in line, first asked, first served
-            line = slot_line.setdefault(server, [])
-            # an episode on its own: numbered as it comes, a retry first
-            job_order.setdefault(
-                job,
-                next(job_numbers) - (RETRY_FIRST if run and run.card.get("kind") == "retry" else 0),
+    batch = run.card.get("batch") if run else None
+    with COORDINATOR.download_slot(
+        server,
+        job=job,
+        batch=batch,
+        run_id=run.id if run else None,
+        kind=run.card.get("kind") if run else None,
+        has_job_id=bool(run and run.card.get("job_id")),
+        is_episode_run=isinstance(run, EpisodeRun),
+        limit_provider=lambda: int(SETTINGS.get("downloads_at_once") or 0),
+        on_wait=(
+            (
+                lambda limit: run.say(
+                    f"\r\n\x1b[90mWaiting: {limit} download{'s' if limit > 1 else ''} at once on this server\x1b[0m"
+                )
             )
-            told = False
-            try:
-                if lent.get(job) == server:  # a job that lent its slot to a retry is in line already, at its place
-                    del lent[job]
-                else:
-                    if (kept := lent.pop(job, None)) is not None:  # its place was kept on another server: no longer
-                        if job in slot_line.get(
-                            kept, []
-                        ):  # that one place only: another sync of the job may wait there
-                            slot_line[kept].remove(job)
-                    line.append(job)
-                # in the order picked, whenever each got here; a job paused while it waited lost its number: last
-                line.sort(key=lambda j: job_order.get(j, float("inf")))
-                # another sync of its batch may take the slot while it waits: it shares that one (#114)
-                while (wait := waiting_for_slot(job, holders, line, run))[0]:
-                    limit = wait[1]
-                    if run and run.id in stop_waiting:
-                        stop_waiting.discard(run.id)
-                        raise JobFailed("Stopped before it started", "cancelled")
-                    if limit and run and not told:
-                        run.say(
-                            f"\r\n\x1b[90mWaiting: {limit} download{'s' if limit > 1 else ''} at once on this server\x1b[0m"
-                        )
-                        told = True
-                    # waiting here, it keeps no idle slot elsewhere: two jobs holding each other's server would never
-                    # end (#45); checked on every wake, as its last download elsewhere may end while it waits
-                    for other, held in slot_jobs.items():
-                        if other != server and job not in slot_active and job in held:
-                            held.remove(job)
-                            slots.notify_all()
-                    slots.wait(2)
-                if run and run.id in stop_waiting:  # stopped, then its batch got in before it woke: still stopped
-                    stop_waiting.discard(run.id)
-                    raise JobFailed("Stopped before it started", "cancelled")
-            finally:
-                line.remove(job)
-                slots.notify_all()
-            if job not in holders:
-                holders.append(job)
-        slot_active[job] = slot_active.get(job, 0) + 1
-    try:
+            if run is not None
+            else None
+        ),
+        cancelled_error=JobFailed,
+    ):
         yield
-    finally:
-        batch = run.card.get("batch") if run else None
-        with slots:  # one step: another episode of the job starting in between keeps the slot it takes
-            if slot_active.get(job, 0) > 1:
-                slot_active[job] -= 1
-            else:
-                slot_active.pop(job, None)
-                slots.notify_all()  # its slots are idle now: a wait of its own elsewhere gives them back
-            # on its own (or the sync's), or its job paused: the slot goes with it; held around it (a run between its
-            # tries, run_job_retrying): kept till that ends
-            if job not in slot_active and (not batch or batch in paused_jobs):
-                release_job(job, keep_place=bool(batch))
-            elif job not in slot_active:  # held around it still (between tries): nothing to lend yet
-                # a retry waits: the job lends its slot between two episodes, and keeps its place in line
-                line = slot_line.setdefault(server, [])
-                if any(job_order.get(j, 0) < 0 for j in line):
-                    release_job(job, keep_place=True)
-                    line.append(job)  # its place kept: after the retry, before the jobs picked after it
-                    lent[job] = server
-                    line.sort(key=lambda j: job_order.get(j, float("inf")))
 
 
 def release_job(job: str | None, keep_place: bool = False) -> None:
     """A job's download slots, back for the next in line: when it ends, or is paused (#10), or lent to a retry."""
-    if not job:
-        return
-    with slots:
-        for holders in slot_jobs.values():
-            while job in holders:
-                holders.remove(job)
-        if not keep_place:
-            job_order.pop(job, None)
-            if lent.pop(job, None) is not None:  # and the place it kept after lending its slot, gone
-                for line in slot_line.values():
-                    while job in line:
-                        line.remove(job)
-        slots.notify_all()
+    COORDINATOR.release_slot(job, keep_place=keep_place)
 
 
 def run_job(
@@ -5207,8 +4907,7 @@ def lacks_preferred(out: Path, show: dict, config: dict) -> str:
     return prefer if langs and not speaks(langs, [prefer]) else ""
 
 
-UPGRADES_FILE = DATA / "upgrades.json"  # episode id -> the preferred language it waits for, since when
-upgrades_lock = threading.Lock()
+upgrades_lock = COORDINATOR.upgrades_lock
 
 
 def library_file(sonarr_path: str, roots: tuple[str, str] | None = None) -> Path:
@@ -7011,20 +6710,13 @@ def sync(
         for ep in episodes:
             show = series.get(ep["series"]["tvdbId"]) or {}
             if show.get("service") and (key := queued_id(job["sonarr"], ep["id"])) not in waiting:
-                with jobs_lock:
-                    waiting[key] = job["stubs"][key] = {
-                        **queued_card(ep, show, kind, batch, replace, proxy, video, audio),
-                        **({"paused": True} if batch in paused_jobs else {}),
-                    }  # picked up paused
+                card = {
+                    **queued_card(ep, show, kind, batch, replace, proxy, video, audio),
+                    **({"paused": True} if batch in paused_jobs else {}),
+                }  # picked up paused
+                COORDINATOR.enqueue_waiting(key, card, worker=job)
     if batch:
-        number_job(
-            batch, kind == "retry"
-        )  # its place for a download slot: the order it was picked in (#10), a retry first
-        with jobs_lock, capacity_lock:
-            reserved_starts.discard(batch)
-            if batch not in running_jobs or extra is None:
-                running_jobs[batch] = job  # a job's episode started again once it closed takes its place here
-            batch_jobs.setdefault(batch, []).append(job)
+        COORDINATOR.register_batch_worker(batch, job, retry=kind == "retry", extra=extra)
     try:
         return run_episodes(
             config,
@@ -7038,43 +6730,19 @@ def sync(
             extra=extra,
         )
     finally:
-        with jobs_lock:
-            for key in job["stubs"]:
-                waiting.pop(key, None)
-                unqueued.discard((batch, key))
-        with jobs_lock:
-            others = [j for j in batch_jobs.pop(batch, []) if j is not job] if batch else []
-            last = not others
-            if batch and others:
-                batch_jobs[batch] = others
-            with capacity_lock:
-                if batch and running_jobs.get(batch) is job:
-                    if others:
-                        running_jobs[batch] = others[-1]
-                    else:
-                        running_jobs.pop(batch)
-            durable = job_store().get_job(batch) if batch and last else None
-            active = durable and durable.state in jobs.ACTIVE_JOB_STATES
-            if batch and last and not active:
-                paused_jobs.discard(batch)
-                job_options.pop(batch, None)
-            if (
-                last
-            ):  # the job is over: its slot goes to the next pick in line (#10); not while another sync of it runs,
-                release_job(batch, keep_place=bool(active) or pause_all_active)
+        COORDINATOR.unregister_batch_worker(batch, job)
 
 
 def durable_work_pending(batch: str | None, episode_id: int, sonarr: str | None) -> bool:
-    child = durable_child(batch, episode_id, sonarr)
-    return child is not None and child.state in jobs.ACTIVE_CHILD_STATES
+    return COORDINATOR.durable_work_pending(batch, episode_id, sonarr)
 
 
 def await_job_resume(run: EpisodeRun, batch: str) -> bool:
-    with slots:
-        slots.wait_for(lambda: run.id in stop_waiting or (not pause_all_active and batch not in paused_jobs))
-        stopped = run.id in stop_waiting
-    child = run.durable_child()
-    return not stopped and bool(child and child.state in jobs.ACTIVE_CHILD_STATES)
+    return COORDINATOR.await_job_resume(
+        run.id,
+        batch,
+        lambda: bool((child := run.durable_child()) and child.state in jobs.ACTIVE_CHILD_STATES),
+    )
 
 
 def wait_for_attempt(
