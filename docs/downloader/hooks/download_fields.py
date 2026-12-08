@@ -1,9 +1,8 @@
-"""MkDocs hook that renders the POST /api/download request body table from the OpenAPI block in routes.py.
+"""MkDocs hook that renders the POST /api/download request body table from core/api/openapi.yaml.
 
-It reads routes.py with ast and never imports downstream, because the docs build installs only the docs requirements.
+It reads openapi.yaml with PyYAML and never imports downstream, because the docs build installs only the docs requirements.
 """
 
-import ast
 import json
 from pathlib import Path
 from typing import Any
@@ -12,16 +11,13 @@ import yaml
 
 MARKER = "<!-- download-fields -->"
 PAGE = "dev/rest-api/endpoints.md"
-ROUTES = Path(__file__).parents[3] / "downstream/downloader/core/api/routes.py"
+OPENAPI = Path(__file__).parents[3] / "downstream/downloader/core/api/openapi.yaml"
 
 
 def request_schema() -> dict[str, Any]:
-    """The JSON schema of the POST /api/download request body, read from the docstring of ``download`` after its last
-    ``---``, as aiohttp_swagger3 reads it."""
-    tree = ast.parse(ROUTES.read_text(encoding="utf-8"))
-    func = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "download")
-    spec = yaml.safe_load(str(ast.get_docstring(func)).rsplit("---", 1)[-1])
-    return spec["requestBody"]["content"]["application/json"]["schema"]
+    """The JSON schema of the POST /api/download request body, read from ``openapi.yaml``."""
+    spec = yaml.safe_load(OPENAPI.read_text(encoding="utf-8"))
+    return spec["paths"]["/api/download"]["post"]["requestBody"]["content"]["application/json"]["schema"]
 
 
 def type_text(schema: dict[str, Any]) -> str:

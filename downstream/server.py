@@ -32,8 +32,9 @@ from aiohttp.web_urldispatcher import MatchInfoError
 
 from downstream.downloader.core import __version__
 from downstream.downloader.core.api import cors_middleware, no_5xx_middleware
-from downstream.downloader.core.api.handlers import DASHBOARD_PREFIX
-from downstream.downloader.core.api.routes import DASHBOARD_ROUTES, ROUTES, generic_server_header, swagger_docs
+from downstream.downloader.core.api.http import DASHBOARD_PREFIX, generic_server_header
+from downstream.downloader.core.api.openapi import build_openapi_spec
+from downstream.downloader.core.api.routes import DASHBOARD_ROUTES, ROUTES
 from downstream.downloader.core.api.stats import cdm_log_middleware, stats_middleware
 from downstream.downloader.core.engine import Engine, get_default_engine
 from downstream.downloader.core.server_runtime import (
@@ -114,11 +115,7 @@ def _match_prefix(path: str, prefixes: Sequence[str]) -> str | None:
 
 
 def _build_openapi_spec(routes: Sequence[tuple[str, str, Any, bool]]) -> dict[str, Any]:
-    scratch = web.Application()
-    sw = swagger_docs(scratch)
-    for method, path, handler, _remote in routes:
-        getattr(sw, f"add_{method.lower()}")(path, handler)
-    return dict(sw.spec)
+    return build_openapi_spec(routes)
 
 
 def _make_docs_subapp(
