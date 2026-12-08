@@ -546,11 +546,21 @@ class CdmOperations(Protocol):
         policy: KeyPolicy | None = None,
     ) -> list[dict[str, Any]]: ...
 
+    async def inventory(
+        self,
+        wvds: Path | None = None,
+        prds: Path | None = None,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> list[dict[str, Any]]: ...
+
     async def test_device(
         self,
         kind: str,
         name: str,
         *,
+        wvds: Path | None = None,
+        prds: Path | None = None,
         policy: KeyPolicy | None = None,
     ) -> CdmTestResult: ...
 
@@ -558,6 +568,8 @@ class CdmOperations(Protocol):
         self,
         name: str,
         *,
+        wvds: Path | None = None,
+        prds: Path | None = None,
         policy: KeyPolicy | None = None,
     ) -> CdmReprovisionResult: ...
 

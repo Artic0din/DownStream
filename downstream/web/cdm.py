@@ -20,12 +20,21 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from downstream.downloader.core.cdm.loader import entry_system as _core_entry_system
+from downstream.downloader.core.cdm.inventory import (
+    NO_CDM,
+    CdmRoute,
+    describe_local_entry,
+    device_search_folders,
+    names_in,
+    remote_system,
+    resolve_inventory_winners,
+    resolve_route,
+    scan_local_devices,
+)
 from downstream.web.files import (
     mask_credentials,
     no_credentials,
@@ -37,7 +46,6 @@ NAME = re.compile(r"[A-Za-z0-9][\w.@ -]{0,150}")  # device names as seen: letter
 SERVICE = re.compile(r"[A-Za-z0-9][\w-]{0,39}")
 MAX_SIZE = 750_000  # its base64 in POST /api/cdm/add's JSON stays under aiohttp's 1 MiB body limit
 TOO_LARGE = f"A device file is at most {MAX_SIZE // 1000} KB"
-NO_CDM = "none"  # a service set to it uses no CDM at all (no DRM): Downloader's cdm: section, as the fork reads it
 # remote_cdm entries the page edits, by kind: {key: label}; custom_api and others stay in downstream.yaml
 REMOTE_KINDS = {
     "widevine": "Widevine, pywidevine serve",
@@ -68,31 +76,32 @@ UNSET = object()
 _UNSET = UNSET
 # This identifier is interpolated into the existing device-in-use message.
 _REDACTED_RULE = "a-configured-rule".replace("-", " ")
-DrmSystem = Literal["widevine", "playready"]
 _RouteInventory = tuple[list[dict], list[dict], dict[str, dict], dict[str, str], dict[str, set[str]]]
 _RouteValue = str | dict[str, str | None] | None
-
-
-@dataclass(frozen=True)
-class CdmRoute:
-    service: str
-    widevine: str | None = None
-    playready: str | None = None
-    preferred: DrmSystem | None = None
-    advanced: bool = False
-    no_cdm: bool = False
-    devices: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict:
-        return {
-            "service": self.service,
-            "widevine": self.widevine,
-            "playready": self.playready,
-            "preferred": self.preferred,
-            "advanced": self.advanced,
-            "no_cdm": self.no_cdm,
-            "devices": list(self.devices),
-        }
+CDM_DEVICE_INFO = {
+    "kind",
+    "name",
+    "unreadable",
+    "company",
+    "model",
+    "level",
+    "system_id",
+    "type",
+    "product",
+    "architecture",
+    "cdm_version",
+    "patch_level",
+    "vmp",
+    "serial",
+    "created",
+    "expires",
+    "build",
+    "version",
+    "reprovisionable",
+    "certificates",
+    "chain",
+    "leaf_id",
+}
 
 
 @dataclass(frozen=True)
@@ -155,99 +164,17 @@ def regular(path: Path) -> Path:
     return path
 
 
-def describe(path: Path, kind: str) -> dict:
-    """A device as the page shows it: its name (what downstream.yaml calls it), kind and level."""
-    level = kind_of = ""
-    if path.is_file() and path.suffix.lower() == ".wvd":
-        with path.open("rb") as f:
-            head = f.read(6)  # "WVD", version, type, security level
-        if head[:3] == b"WVD" and len(head) == 6:
-            kind_of = {1: "Chrome", 2: "Android"}.get(head[4], "")
-            level = f"L{head[5]}" if head[5] else ""
-    if kind == "PlayReady":
-        found = re.search(r"sl(\d{3,4})", path.name, re.IGNORECASE)  # the certificate is not read: its name says it
-        level = f"SL{found.group(1)}" if found else ""
-    folder = path.is_dir()
-    suffix = ".wvd" if kind == "Widevine" else ".prd"
+def sanitize_device_info(info: dict | None, secrets: set[str]) -> dict | None:
+    """Keep only allowlisted public certificate fields, with configured secrets redacted."""
+    if not isinstance(info, dict):
+        return None
     return {
-        "name": path.stem if not folder else path.name,
-        "kind": kind,
-        "level": level,
-        "type": kind_of,
-        "folder": folder,
-        "size": path.stat().st_size if not folder else None,
-        "routable": not folder and path.with_suffix(suffix).is_file(),
+        k: mask_secrets(v, secrets) if isinstance(v, str) else v
+        for k, v in info.items()
+        if k in CDM_DEVICE_INFO
+        and isinstance(v, (str, int, float))
+        and (isinstance(v, (str, bool)) or not contains_secret(str(v), secrets))
     }
-
-
-def devices(wvds: Path, prds: Path) -> list[dict]:
-    found: dict[tuple[str, bool, str], dict] = {}
-    for folder, kind, suffix in (
-        (wvds, "Widevine", ".wvd"),
-        (prds, "PlayReady", ".prd"),
-        (wvds, "PlayReady", ".prd"),
-    ):
-        if not folder.is_dir():
-            continue
-        for path in sorted(folder.iterdir(), key=lambda p: (p.name.lower(), p.suffix != suffix)):
-            is_device_file = path.is_file() and path.suffix.lower() == suffix
-            is_prd_folder = kind == "PlayReady" and folder == prds and path.is_dir() and not path.name.startswith(".")
-            if not (is_device_file or is_prd_folder):
-                continue
-            device = describe(path, kind)
-            key = (kind, device["folder"], device["name"])
-            # Only a resolvable primary PRD can shadow the fallback in WVDs.
-            if key not in found or (device["routable"] and not found[key]["routable"]):
-                found[key] = device
-    return list(found.values())
-
-
-def names_in(value) -> set[str]:
-    """The devices a cdm: entry names: one, or several in a rule by profile, quality or DRM."""
-    if isinstance(value, str):
-        return {value} if value else set()
-    if isinstance(value, dict):
-        return set().union(*(names_in(v) for v in value.values())) if value else set()
-    return set()
-
-
-def route_of(service: str, raw_value: object, kind_by_name: dict[str, str]) -> CdmRoute:
-    if raw_value is None or raw_value == "":
-        return CdmRoute(service)
-    if raw_value == NO_CDM:
-        return CdmRoute(service, no_cdm=True)
-    if isinstance(raw_value, str):
-        kind = kind_by_name.get(raw_value)
-        if kind == "PlayReady" or (kind is None and re.search(r"(?:^|[_\W])sl\d{3,4}\b", raw_value, re.IGNORECASE)):
-            return CdmRoute(
-                service,
-                playready=raw_value,
-                preferred="playready",
-                devices=(raw_value,),
-            )
-        return CdmRoute(service, widevine=raw_value, preferred="widevine", devices=(raw_value,))
-    if isinstance(raw_value, dict) and all(isinstance(k, str) for k in raw_value):
-        slots = {k.lower(): v for k, v in raw_value.items()}
-        if (
-            slots
-            and len(slots) == len(raw_value)
-            and slots.keys() <= {"widevine", "playready"}
-            and all(v is None or isinstance(v, str) and v != NO_CDM for v in slots.values())
-        ):
-            active = tuple(v for v in slots.values() if v)
-            if active:
-                first = next(iter(slots))
-                if first == "playready" and not slots["playready"]:
-                    return CdmRoute(service, widevine=slots["widevine"], devices=active)
-                return CdmRoute(
-                    service,
-                    slots.get("widevine") or None,
-                    slots.get("playready") or None,
-                    "widevine" if first == "widevine" and slots.get("widevine") else "playready",
-                    devices=active,
-                )
-            return CdmRoute(service)
-    return CdmRoute(service, advanced=True, devices=tuple(sorted(names_in(raw_value))))
 
 
 def _route_document(text: str) -> tuple[dict, _RouteSection | None]:
@@ -455,27 +382,22 @@ def mask_diagnostic(text: str, secrets: set[str]) -> str:
     return re.sub(rf"(?<![\w-])(?<!\w\.)(?:{alternatives})(?!(?:[\w-]|\.\w))", "***", masked)
 
 
-def _route_inventory(config: dict, wvds: Path, prds: Path, *, secrets: set[str]) -> _RouteInventory:
-    local = devices(wvds, prds)
+def _route_inventory(
+    config: dict,
+    wvds: Path,
+    prds: Path,
+    *,
+    secrets: set[str],
+    local_devices: Sequence[dict] | None = None,
+) -> _RouteInventory:
+    local = [dict(d) for d in local_devices] if local_devices is not None else scan_local_devices(wvds, prds)
     entries = config.get("remote_cdm")
     remote = [
         {"name": r["name"], "kind": remote_system(r), **remote_view(r, secrets)}
         for r in (entries if isinstance(entries, list) else [])
         if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"]
     ]
-    prd_files = [d for d in local if d["kind"] == "PlayReady" and not d["folder"]]
-    other_local = sorted(
-        (d for d in local if d["kind"] == "Widevine" or d["folder"]),
-        key=lambda d: d["folder"],
-    )
-    winners: dict[str, dict] = {}
-    all_kinds: dict[str, set[str]] = {}
-    for d in remote + prd_files + other_local:
-        if not d.get("routable", True):
-            continue
-        winners.setdefault(d["name"], d)
-        all_kinds.setdefault(d["name"], set()).add(d["kind"])
-    kinds = {name: d["kind"] for name, d in winners.items()}
+    winners, kinds, all_kinds = resolve_inventory_winners(local, remote)
     return local, remote, winners, kinds, all_kinds
 
 
@@ -502,7 +424,7 @@ def _configured_routes(
         if _has_secret(service, secrets):
             continue
         lower = service.lower()
-        route = route_of(service, value, kinds)
+        route = resolve_route(service, value, kinds)
         if (
             section is None
             or section.header is None
@@ -563,20 +485,60 @@ def _unsafe_route_nodes(section: _RouteSection, key: yaml.Node, node: yaml.Node)
     return False
 
 
-def state(yaml_file: Path, wvds: Path, prds: Path) -> dict:
+def state(yaml_file: Path, wvds: Path, prds: Path, *, local_devices: Sequence[dict] | None = None) -> dict:
     """Return devices, a normalized compatibility map, and structured routes."""
-    return state_with_secrets(yaml_file, wvds, prds)[0]
+    return state_with_secrets(yaml_file, wvds, prds, local_devices=local_devices)[0]
 
 
-def state_with_secrets(yaml_file: Path, wvds: Path, prds: Path) -> tuple[dict, set[str]]:
-    """Read the public state and its metadata redaction rules from one config snapshot."""
+def _redact_local_device(device: dict, secrets: set[str]) -> dict:
+    """Return *device* with top-level level/type and nested info fields redacted against *secrets*."""
+    return {
+        **device,
+        "level": ""
+        if isinstance(device.get("level"), str) and _has_secret(device["level"], secrets)
+        else device.get("level", ""),
+        "type": ""
+        if isinstance(device.get("type"), str) and _has_secret(device["type"], secrets)
+        else device.get("type", ""),
+        "info": sanitize_device_info(device.get("info"), secrets),
+    }
+
+
+@dataclass(frozen=True)
+class ConfigSnapshot:
+    """Parsed ``downstream.yaml`` snapshot captured under ``ROUTE_LOCK`` before async device inspection."""
+
+    text: str
+    config: dict | None
+    section: _RouteSection | None
+    secrets: set[str]
+    multi_doc: bool = False
+
+
+def snapshot_config(yaml_file: Path) -> ConfigSnapshot:
+    """Read and parse ``downstream.yaml`` once; raises :class:`BrokenYaml` on syntax errors."""
     text = regular(yaml_file).read_bytes().decode("utf8") if yaml_file.exists() else ""
     try:
         config, section = _route_document(text)
     except _MultipleDocuments:
-        secrets = _text_secrets(text)
+        return ConfigSnapshot(text=text, config=None, section=None, secrets=_text_secrets(text), multi_doc=True)
+    return ConfigSnapshot(text=text, config=config, section=section, secrets=_config_secrets(config))
+
+
+def state_from_snapshot(
+    snapshot: ConfigSnapshot,
+    wvds: Path,
+    prds: Path,
+    *,
+    local_devices: Sequence[dict] | None = None,
+) -> tuple[dict, set[str]]:
+    """Build the redacted CDM state from a pre-captured :class:`ConfigSnapshot` and device inventory."""
+    if snapshot.multi_doc:
+        raw_local = [dict(d) for d in local_devices] if local_devices is not None else scan_local_devices(wvds, prds)
         found = [
-            {**device, "used_by": []} for device in devices(wvds, prds) if not _has_secret(device["name"], secrets)
+            {**_redact_local_device(device, snapshot.secrets), "used_by": []}
+            for device in raw_local
+            if not _has_secret(device["name"], snapshot.secrets)
         ]
         return {
             "devices": found,
@@ -584,10 +546,29 @@ def state_with_secrets(yaml_file: Path, wvds: Path, prds: Path) -> tuple[dict, s
             "map": {},
             "routes": {},
             "read_only": True,
-        }, secrets
-    secrets = _config_secrets(config)
-    payload, _ = _state_from(config, section, wvds, prds, text=text, secrets=secrets)
-    return payload, secrets
+        }, snapshot.secrets
+    assert snapshot.config is not None
+    payload, _ = _state_from(
+        snapshot.config,
+        snapshot.section,
+        wvds,
+        prds,
+        text=snapshot.text,
+        secrets=snapshot.secrets,
+        local_devices=local_devices,
+    )
+    return payload, snapshot.secrets
+
+
+def state_with_secrets(
+    yaml_file: Path,
+    wvds: Path,
+    prds: Path,
+    *,
+    local_devices: Sequence[dict] | None = None,
+) -> tuple[dict, set[str]]:
+    """Read the public state and its metadata redaction rules from one config snapshot."""
+    return state_from_snapshot(snapshot_config(yaml_file), wvds, prds, local_devices=local_devices)
 
 
 def _rule_resolves(item: object, *, allow_quality: bool = True, allow_scalar_default: bool = False) -> bool:
@@ -624,13 +605,16 @@ def _state_from(
     *,
     text: str,
     inventory: _RouteInventory | None = None,
+    local_devices: Sequence[dict] | None = None,
     redact_inventory: bool = True,
     secrets: set[str] | None = None,
 ) -> tuple[dict, dict[str, CdmRoute]]:
     mapping = _cdm_mapping(config)
     secrets = _config_secrets(config) if secrets is None else secrets
     found, remote, winners, kinds, _ = (
-        inventory if inventory is not None else _route_inventory(config, wvds, prds, secrets=secrets)
+        inventory
+        if inventory is not None
+        else _route_inventory(config, wvds, prds, secrets=secrets, local_devices=local_devices)
     )
     routes = _configured_routes(config, section, kinds, secrets=secrets)
     for d in (*found, *remote):
@@ -675,7 +659,7 @@ def _state_from(
         else:
             legacy[name] = {"rule": False}
     if redact_inventory:
-        found = [d for d in found if not _has_secret(d["name"], secrets)]
+        found = [_redact_local_device(d, secrets) for d in found if not _has_secret(d["name"], secrets)]
         remote = [d for d in remote if not _has_secret(d["name"], secrets)]
     return {
         "devices": found,
@@ -746,7 +730,7 @@ def save_route(
 
 
 def _local_magic_ok(wvds: Path, prds: Path, kind: str, name: str) -> bool:
-    directories = (wvds,) if kind == "Widevine" else (prds, wvds)
+    directories = device_search_folders(kind.lower(), wvds, prds)
     suffix = ".wvd" if kind == "Widevine" else ".prd"
     magic = KINDS[suffix][1]
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOCTTY", 0)
@@ -986,7 +970,11 @@ def _route_value(
         return None
     if len(slots) == 1:
         name = next(iter(slots.values()))
-        return name if route_of(current.service, name, kinds) == route_of(current.service, slots, kinds) else slots
+        return (
+            name
+            if resolve_route(current.service, name, kinds) == resolve_route(current.service, slots, kinds)
+            else slots
+        )
     first = preferred or current.preferred or "widevine"
     return {
         first: slots[first],
@@ -1364,12 +1352,6 @@ def remote_kind(entry: dict) -> str:
     return "playready" if "PLAYREADY" in str(field(entry, "device_type") or "").upper() else "widevine"
 
 
-def remote_system(entry: dict) -> str:
-    if entry.get("type") == "custom_api" and not isinstance(entry.get("device"), dict):
-        return "Widevine"
-    return "PlayReady" if _core_entry_system(entry) == "playready" else "Widevine"
-
-
 def remote_view(entry: dict, secrets: set[str] | tuple[str, ...] = ()) -> dict:
     """A remote CDM as the page shows and edits it: never its secret, only whether it has one."""
     set_secrets = secrets if isinstance(secrets, set) else set(secrets)
@@ -1435,7 +1417,7 @@ def remote_save(yaml_file: Path, form: dict, was: str | None) -> str | None:
             old = {"type": remote_view(old, secrets)["type"] or "custom"}
             raise CdmError(f"{was} is a {remote_kind(old)} remote CDM: change it in downstream.yaml")
         taken = {str(e.get("name")) for e in entries if e is not old} | {
-            d["name"] for d in devices(*folders(yaml_file))
+            d["name"] for d in scan_local_devices(*folders(yaml_file), inspect=False)
         }
         if name in taken:
             raise CdmError(f"{name} is already a device's or a remote CDM's name")
@@ -1575,12 +1557,12 @@ def add(yaml_file: Path, wvds: Path, prds: Path, filename: str, content: bytes) 
             remote = None
         taken = {str(e.get("name")) for e in remote if isinstance(e, dict)} if isinstance(remote, list) else set()
         if path.stem in taken | {
-            d["name"] for d in devices(wvds, prds)
+            d["name"] for d in scan_local_devices(wvds, prds, inspect=False)
         }:  # cdm: routes by name alone, whatever the kind
             raise CdmError(f"{path.stem} is already a device's or a remote CDM's name")
         folder.mkdir(parents=True, exist_ok=True)
         write_atomic(target, content, shared_or_private(folder))  # a private key
-        return describe(target, kind)
+        return describe_local_entry(target, kind, folder=folder)
 
 
 def delete(
@@ -1601,7 +1583,15 @@ def delete(
     with ROUTE_LOCK:
         text = regular(yaml_file).read_bytes().decode("utf8") if yaml_file.exists() else ""
         config, section = _route_document(text)
-        inventory, _ = _state_from(config, section, wvds, prds, text=text, redact_inventory=False)
+        inventory, _ = _state_from(
+            config,
+            section,
+            wvds,
+            prds,
+            text=text,
+            local_devices=scan_local_devices(wvds, prds, inspect=False),
+            redact_inventory=False,
+        )
         matches = (
             d
             for d in inventory["devices"]
@@ -1616,7 +1606,7 @@ def delete(
         if device["folder"]:
             shutil.rmtree(prds / name)
             return
-        directories = (wvds,) if kind == "Widevine" else (prds, wvds)
+        directories = device_search_folders(kind.lower(), wvds, prds)
         suffix = ".wvd" if kind == "Widevine" else ".prd"
         paths = (
             p

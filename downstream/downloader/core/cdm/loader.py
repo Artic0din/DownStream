@@ -30,7 +30,9 @@ def entry_system(entry: dict) -> str:
     A serve entry names no level, so only its device type counts.
     """
     if entry.get("type") == "custom_api":
-        device = entry.get("device") or {}
+        device = entry.get("device")
+        if not isinstance(device, dict):
+            device = {}
         return system_of(device.get("type"), device.get("name"))
     if entry.get("type") == "decrypt_labs":
         return system_of(entry.get("device_type"), entry.get("device_name"))
@@ -57,13 +59,20 @@ def find_device(name: str, app_config: Any = None) -> Device | None:
     entry = next((e for e in getattr(app_config, "remote_cdm", None) or [] if e.get("name") == name), None)
     if entry:
         return Device(entry_system(entry), entry)
+    from downstream.downloader.core.cdm.inventory import (
+        DeviceNotFoundError,
+        InvalidDeviceNameError,
+        resolve_device_path,
+    )
+
     directories = app_config.directories
-    for path in (directories.prds / f"{name}.prd", directories.wvds / f"{name}.prd"):
-        if path.is_file():
-            return Device("playready", path)
-    path = directories.wvds / f"{name}.wvd"
-    if path.is_file():
-        return Device("widevine", path)
+    for system in ("playready", "widevine"):
+        try:
+            return Device(system, resolve_device_path(system, name, directories.wvds, directories.prds))
+        except InvalidDeviceNameError:
+            return None
+        except DeviceNotFoundError:
+            continue
     from downstream.downloader.core.plugins import plugins
 
     for plugin in plugins().values():

@@ -5,6 +5,7 @@ post reach it too, and TMDB's where-to-watch page with it; anything else asked o
 Downloader is faked at Downloader.call.
 """
 
+import functools
 import json
 import re
 import time
@@ -470,6 +471,7 @@ class FakeDownloader:
         eng.on_call("auth.list_relay_logins", self._list_relay_logins)
         eng.on_call("auth.submit_relay_login_input", self._submit_relay_login_input)
         eng.on_call("cdm.list_devices", self._list_cdm_devices)
+        eng.on_call("cdm.inventory", self._inventory_cdm_devices)
         eng.on_call("cdm.test_device", self._test_cdm_device)
         eng.on_call("cdm.reprovision_playready", self._reprovision_cdm)
         eng.on_call("catalogue.search", self._search)
@@ -544,7 +546,27 @@ class FakeDownloader:
             raise self.error(404, "no GET /api/cdm/devices in the fake Downloader")
         return list(self.described)
 
-    def _test_cdm_device(self, kind: str, name: str, *, policy=None) -> CdmTestResult:
+    def _inventory_cdm_devices(self, *, wvds=None, prds=None, policy=None) -> list[dict]:
+        if self.described is None:
+            raise self.error(503, "CDM device inspection is unavailable")
+        from downstream.downloader.core.cdm.inventory import scan_local_devices
+
+        found = scan_local_devices(wvds, prds) if wvds is not None and prds is not None else []
+        by_key = {(str(d["kind"]).lower(), d["name"]): dict(d) for d in self.described}
+        enriched: list[dict] = []
+        for item in found:
+            extra = by_key.get((item["kind"].lower(), item["name"]))
+            if extra is not None:
+                item = {
+                    **item,
+                    "level": str(extra.get("level") or item.get("level") or ""),
+                    "type": str(extra.get("type") or item.get("type") or ""),
+                    "info": extra,
+                }
+            enriched.append(item)
+        return enriched
+
+    def _test_cdm_device(self, kind: str, name: str, *, wvds=None, prds=None, policy=None) -> CdmTestResult:
         self.tested.append(name)
         if name == REVOKED:
             return CdmTestResult(
@@ -555,7 +577,7 @@ class FakeDownloader:
             )
         return CdmTestResult(ok=True, revoked=False, error=None, keys=KEYS)
 
-    def _reprovision_cdm(self, name: str, *, policy=None) -> CdmReprovisionResult:
+    def _reprovision_cdm(self, name: str, *, wvds=None, prds=None, policy=None) -> CdmReprovisionResult:
         self.tested.append(f"reprovision {name}")
         return CdmReprovisionResult(backup=f"{name}.prd.bak", device={"name": name})
 
@@ -814,9 +836,96 @@ def tooled(server) -> None:
     }
 
 
+@functools.lru_cache(maxsize=8)
 def device_file(kind: str, level: int = 3) -> bytes:
-    """A device file as cdm.add checks it: its magic, then (a .wvd) its version, type (Android) and security level."""
-    return b"WVD\x02\x02" + bytes([level]) + b"\0" * 64 if kind == "Widevine" else b"PRD\x03" + b"\0" * 64
+    """Build a minimal valid Widevine (.wvd) or PlayReady (.prd) device file for real certificate inspection."""
+    if kind == "Widevine":
+        from Cryptodome.PublicKey import RSA
+        from pywidevine.device import Device as WidevineDevice
+        from pywidevine.device import DeviceTypes
+        from pywidevine.license_protocol_pb2 import ClientIdentification, DrmCertificate, SignedDrmCertificate
+
+        key = RSA.generate(1024)
+        cert = DrmCertificate(system_id=22590)
+        signed = SignedDrmCertificate(drm_certificate=cert.SerializeToString())
+        cid = ClientIdentification(token=signed.SerializeToString())
+        return WidevineDevice(
+            type_=DeviceTypes.ANDROID,
+            security_level=level,
+            flags=None,
+            private_key=key.export_key("DER"),
+            client_id=cid.SerializeToString(),
+        ).dumps()
+    from construct import Container, ListContainer
+    from pyplayready.crypto.ecc_key import ECCKey
+    from pyplayready.device import Device as PlayReadyDevice
+    from pyplayready.system.bcert import (
+        BCertCertType,
+        BCertFlag,
+        BCertObjFlag,
+        BCertObjType,
+        CertificateChain,
+        _BCertStructs,
+    )
+
+    sl = 2000 if level == 3 else level
+    group_key, enc_key, sign_key = ECCKey.generate(), ECCKey.generate(), ECCKey.generate()
+    basic = Container(
+        cert_id=b"\x01" * 16,
+        security_level=sl,
+        flags=BCertFlag.EMPTY,
+        cert_type=BCertCertType.DEVICE,
+        public_key_digest=sign_key.public_sha256_digest(),
+        expiration_date=0xFFFFFFFF,
+        client_id=b"\x02" * 16,
+    )
+    basic_attr = Container(
+        flags=BCertObjFlag.MUST_UNDERSTAND,
+        tag=BCertObjType.BASIC,
+        length=len(_BCertStructs.BasicInfo.build(basic)) + 8,
+        attribute=basic,
+    )
+    mfr_name = b"Hisense\x00"
+    mfr = Container(
+        flags=BCertFlag.EMPTY,
+        manufacturer_name_length=len(mfr_name),
+        manufacturer_name=mfr_name,
+        model_name_length=0,
+        model_name=b"",
+        model_number_length=0,
+        model_number=b"",
+    )
+    mfr_attr = Container(
+        flags=BCertFlag.EMPTY,
+        tag=BCertObjType.MANUFACTURER,
+        length=len(_BCertStructs.ManufacturerInfo.build(mfr)) + 8,
+        attribute=mfr,
+    )
+    cert_c = Container(
+        signature=b"CERT",
+        version=1,
+        total_length=0,
+        certificate_length=0,
+        attributes=ListContainer([basic_attr, mfr_attr]),
+    )
+    built = _BCertStructs.BCert.build(cert_c)
+    cert_c.certificate_length = len(built)
+    cert_c.total_length = len(built)
+    chain_c = Container(
+        signature=b"CHAI",
+        version=1,
+        total_length=0,
+        flags=0,
+        certificate_count=1,
+        certificates=ListContainer([cert_c]),
+    )
+    chain_c.total_length = len(_BCertStructs.BCertChain.build(chain_c))
+    return PlayReadyDevice(
+        group_key=group_key.dumps(),
+        encryption_key=enc_key.dumps(),
+        signing_key=sign_key.dumps(),
+        group_certificate=CertificateChain(chain_c).dumps(),
+    ).dumps(version=3)
 
 
 def devised(server) -> None:
