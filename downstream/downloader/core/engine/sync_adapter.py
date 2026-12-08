@@ -82,16 +82,42 @@ class LoopBridge:
             return self._fallback_loop
 
     def run(self, coro: Awaitable[T], timeout: float | None = 120.0) -> T:
-        loop = self._ensure_loop()
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
-        if running is loop:
-            raise RuntimeError(
-                "SyncEngine called synchronously from the server event loop; await the async Engine directly"
+        future: concurrent.futures.Future[T] | None = None
+        for _attempt in range(2):
+            loop = self._ensure_loop()
+            if running is loop:
+                if hasattr(coro, "close"):
+                    coro.close()  # type: ignore[attr-defined]
+                raise RuntimeError(
+                    "SyncEngine called synchronously from the server event loop; await the async Engine directly"
+                )
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, loop)  # type: ignore[arg-type]
+                break
+            except RuntimeError as exc:
+                if loop.is_closed():
+                    continue
+                if hasattr(coro, "close"):
+                    coro.close()  # type: ignore[attr-defined]
+                raise EngineError(
+                    APIErrorCode.NETWORK_ERROR,
+                    f"Engine event loop unavailable: {exc}",
+                    http_status=0,
+                    retryable=True,
+                ) from exc
+        if future is None:
+            if hasattr(coro, "close"):
+                coro.close()  # type: ignore[attr-defined]
+            raise EngineError(
+                APIErrorCode.NETWORK_ERROR,
+                "Engine event loop closed before operation could start",
+                http_status=0,
+                retryable=True,
             )
-        future: concurrent.futures.Future[T] = asyncio.run_coroutine_threadsafe(coro, loop)  # type: ignore[arg-type]
         try:
             return future.result(timeout=timeout)
         except TimeoutError as exc:
@@ -99,6 +125,7 @@ class LoopBridge:
             raise EngineError(
                 APIErrorCode.NETWORK_ERROR,
                 "Engine operation timed out",
+                http_status=0,
                 retryable=True,
             ) from exc
 

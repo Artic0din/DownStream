@@ -1176,3 +1176,30 @@ async def test_devin_review_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         )
         assert r_remote.status == 400
         assert "no longer supported" in (await r_remote.text())
+
+    # 5. LoopBridge.run sets http_status=0 on timeout (so submit_job keeps pending submission) and recovers if loop closes.
+    from downstream.downloader.core.engine.sync_adapter import LoopBridge
+
+    bridge = LoopBridge()
+    try:
+
+        async def _hang() -> None:
+            await asyncio.sleep(5.0)
+
+        with pytest.raises(EngineError) as to_err:
+            await asyncio.to_thread(bridge.run, _hang(), 0.05)
+        assert to_err.value.code == APIErrorCode.NETWORK_ERROR
+        assert to_err.value.http_status == 0
+        assert to_err.value.retryable is True
+
+        # Closed server loop falls back cleanly on retry without RuntimeError / unawaited coroutine.
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        bridge.bind(closed_loop)
+
+        async def _ok() -> str:
+            return "recovered"
+
+        assert await asyncio.to_thread(bridge.run, _ok(), 5.0) == "recovered"
+    finally:
+        bridge.close_fallback()

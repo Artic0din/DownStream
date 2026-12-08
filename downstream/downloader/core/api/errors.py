@@ -53,7 +53,7 @@ class EngineError(Exception):
         self.retryable = retryable
         self.retry_after = max(0, int(retry_after))
         self.proxy_refused = proxy_refused
-        self.http_status = http_status or self.default_http_status(error_code)
+        self.http_status = self.default_http_status(error_code) if http_status is None else http_status
 
     @property
     def status(self) -> int:
@@ -121,7 +121,7 @@ def build_error_response(
         error_code = error.error_code.value
         message = redact_secrets(error.message) or ""
         details = error.details
-        http_status = error.http_status
+        http_status = error.http_status or APIError.default_http_status(error.error_code)
         retryable = error.retryable
     else:
         error_code = APIErrorCode.INTERNAL_ERROR.value

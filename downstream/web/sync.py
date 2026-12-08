@@ -3247,6 +3247,7 @@ def submit_job(engine: SyncEngine, payload: dict, run: EpisodeRun | None) -> str
             and child
             and submission
             and isinstance(error, EngineError)
+            and error.code != APIErrorCode.NETWORK_ERROR
             and (error.retry_after or (error.status is not None and 400 <= error.status < 500))
         ):
             store.set_child_submission(batch, child.id, None)
