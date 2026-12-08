@@ -163,7 +163,7 @@ stats = ServerStats()
 
 @web.middleware
 async def stats_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
-    from downstream.downloader.core.api.handlers import request_secret_key
+    from downstream.downloader.core.api.http import request_secret_key
     from downstream.downloader.core.api.sanitize import sanitize_log
 
     stats.requests_total += 1
@@ -370,7 +370,7 @@ async def _cdm_record(request: web.Request, drm: str, op: str, outcome: Any) -> 
     presented API key. The reply body is read only for a refusal and for the session id of an
     ``open``, so a challenge, a licence or a content key never passes through here.
     """
-    from downstream.downloader.core.api.handlers import request_secret_key
+    from downstream.downloader.core.api.http import request_secret_key
 
     reply: dict[str, Any] = {}
     if isinstance(outcome, web.StreamResponse):

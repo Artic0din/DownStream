@@ -9,7 +9,14 @@ from typing import Any
 import click
 from aiohttp import web
 
-from downstream.downloader.core.api import api_proxy, handlers, licence_cap
+from downstream.downloader.core.api import (
+    api_proxy,
+    auth_policy,
+    http,
+    licence_cap,
+    relay_pool,
+    service_options,
+)
 from downstream.downloader.core.api.download_manager import plan_keys, stamped_keys
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
@@ -64,14 +71,14 @@ class JobSpec:
 async def admit_job(data: dict[str, Any], request: KeyPolicy | web.Request | None = None) -> JobSpec:
     """The job that the request body ``data`` asks for, checked, merged with the server defaults and allowed for the
     caller's API key. Raises one APIError for the first refusal. A create and a retry both come here."""
-    handlers.require_fields(data, "service", "title_id")
+    http.require_fields(data, "service", "title_id")
     if not isinstance(data["title_id"], str):
         raise APIError(APIErrorCode.INVALID_INPUT, "title_id must be a string", details={"title_id": data["title_id"]})
-    if refusal := handlers.wanted_refusal(data.get("wanted")):
+    if refusal := service_options.wanted_refusal(data.get("wanted")):
         raise APIError(APIErrorCode.INVALID_INPUT, refusal, details={"wanted": data.get("wanted")})
 
-    server, info, data = await handlers.relay_target(data, request)
-    service = info["tag"] if info else handlers.validate_service(data["service"], request)
+    server, info, data = await relay_pool.relay_target(data, request)
+    service = info["tag"] if info else auth_policy.validate_service(data["service"], request)
     if not service:
         raise APIError(
             APIErrorCode.INVALID_SERVICE,
@@ -121,11 +128,13 @@ def job_spec(data: dict[str, Any], server: str | None, request: KeyPolicy | web.
     # when the worker builds the service. A remote service applies its own on the remote server.
     cli_params = None if server else getattr(getattr(Services.load(service), "cli", None), "params", None)
     if cli_params is not None:
-        options, ignored = handlers.requested_service_options(data, cli_params, handlers.DL_TRANSPORT_KEYS)
-        handlers.cast_or_refuse(cli_params, click.Context(click.Command(service)), options)
-        handlers.warn_ignored(ignored)
+        options, ignored = service_options.requested_service_options(
+            data, cli_params, service_options.DL_TRANSPORT_KEYS
+        )
+        service_options.cast_or_refuse(cli_params, click.Context(click.Command(service)), options)
+        service_options.warn_ignored(ignored)
         params["service_params"] = options
-    params.update(handlers.proxy_grant(request).stamps())
+    params.update(auth_policy.proxy_grant(request).stamps())
     return JobSpec(service, data["title_id"], params)
 
 
@@ -154,7 +163,7 @@ def check_parameters(data: dict[str, Any]) -> dict[str, Any]:
 
     # The worker reads cookies/{service}/{profile}.txt, so a profile must not be able to name a path.
     try:
-        handlers.client_profile(data)
+        http.client_profile(data)
     except APIError as e:
         raise invalid(e.message, data) from None
 
@@ -271,7 +280,7 @@ def enforce_download_gates(params: dict[str, Any], request: KeyPolicy | web.Requ
     ``serve.allow_job_credentials``.
     """
     service = params.get("service")
-    policy = handlers.request_policy(request)
+    policy = auth_policy.request_policy(request)
     if not policy.allows("server_cdm", service):
         raise APIError(
             APIErrorCode.FORBIDDEN,
@@ -286,7 +295,10 @@ def enforce_download_gates(params: dict[str, Any], request: KeyPolicy | web.Requ
 
     tag = service or ""
     api_proxy.admit(
-        handlers.proxy_grant(request), tag, params, server_account=lambda: handlers.server_account_for(policy, tag)
+        auth_policy.proxy_grant(request),
+        tag,
+        params,
+        server_account=lambda: auth_policy.server_account_for(policy, tag),
     )
 
     effective_serve = policy.serve

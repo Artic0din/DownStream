@@ -8,12 +8,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 from downstream.downloader.core import remote_channel, remote_lifetime
 from downstream.downloader.core import remote_protocol as protocol
 from downstream.downloader.core import remote_service
-from downstream.downloader.core.api import routes
+from downstream.downloader.core.api import openapi, routes
 from downstream.downloader.core.api.handlers import SESSION_TRANSPORT_KEYS
 
 ROUTE_NAMES = {name for name in vars(protocol) if name.endswith("_ROUTE")}
@@ -199,8 +198,9 @@ def properties(schema: dict | None) -> set[str]:
     ],
 )
 def test_the_openapi_yaml_names_only_protocol_keys(method, route, request_shape, reply_shape):
-    """The Swagger docs of a route list a subset of the keys its protocol shapes declare."""
-    spec = yaml.safe_load((SERVED[(method, route)].__doc__ or "").split("---", 1)[1])
+    """The OpenAPI spec of a route lists a subset of the keys its protocol shapes declare."""
+    assert (method, route) in SERVED
+    spec = openapi.openapi_paths()[route][method.lower()]
     if request_shape:
         assert properties(spec.get("requestBody")) <= keys(request_shape)
     if reply_shape:
