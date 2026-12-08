@@ -31,6 +31,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Private security reports.** A vulnerability is reported through GitHub Private Vulnerability Reporting. The steps are in SECURITY.md. (#151)
 - **The beta's Series screens show what holds a series' downloads.** When Sonarr numbers a series in another episode
   order than its numbering was set for, its page says new episodes are held, shows the numbering, and Keep Numbering
   lifts the hold, offsets and episode tables included. A series Sonarr does not monitor is marked so, and its episodes
