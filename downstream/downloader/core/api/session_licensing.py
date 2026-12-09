@@ -368,7 +368,7 @@ async def session_bad_key_handler(
 
     await asyncio.to_thread(vaults.flag_served, uuid.UUID(hex=kid), served_key, source)
     server_keys.CACHED_PAIRS.discard((service_name, kid, served_key))
-    async with session.work():
+    async with session.lock:
         if session.served_keys.get(kid) is served:
             session.served_keys.pop(kid, None)
     log.warning(

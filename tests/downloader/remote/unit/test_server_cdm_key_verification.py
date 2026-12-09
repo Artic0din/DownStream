@@ -238,6 +238,46 @@ async def test_bad_key_waits_for_in_flight_license_before_reading_served_keys(mo
     assert entry.served_keys == {KID.hex: ("fresh", "cdm")}
 
 
+async def test_bad_key_finishes_cleanup_when_session_ends_during_vault_flagging(monkeypatch):
+    """If the session ends while vault flagging is in flight, /bad-key still pops the stale entry and returns flagged."""
+    entry = session_entry(service_tag="SVC")
+    server_keys.note_served_keys(entry, {KID.hex: "stale"}, {KID.hex: "sqlite"})
+    monkeypatch.setattr(server_keys, "CACHED_PAIRS", {("SimpleNamespace", KID.hex, "stale")})
+
+    loop = asyncio.get_running_loop()
+    flag_started = asyncio.Event()
+    release_flag = threading.Event()
+
+    class BlockingVault(_Vault):
+        def flag_bad_key(self, service, kid, key, source):
+            loop.call_soon_threadsafe(flag_started.set)
+            assert release_flag.wait(timeout=5)
+            super().flag_bad_key(service, kid, key, source)
+
+    vault = BlockingVault()
+
+    async def validated(sid, req):
+        return entry
+
+    monkeypatch.setattr(handlers, "get_validated_session", validated)
+    monkeypatch.setattr(handlers, "require_authenticated", lambda s: None)
+    monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults_of(vault, service="SVC"))
+
+    bad_key_task = asyncio.create_task(handlers.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess"))
+    try:
+        await asyncio.wait_for(flag_started.wait(), timeout=5)
+        entry.end()
+    finally:
+        release_flag.set()
+
+    resp = await asyncio.wait_for(bad_key_task, timeout=5)
+    assert resp.status == 200
+    assert json.loads(resp.body) == {"flagged": True}
+    assert vault.flagged == [("SVC", KID, "stale", "sqlite")]
+    assert KID.hex not in entry.served_keys
+    assert not server_keys.CACHED_PAIRS
+
+
 class _WV:
     def __init__(self, b64, kids):
         self.pssh = SimpleNamespace(dumps=lambda: b64)
