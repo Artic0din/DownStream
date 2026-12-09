@@ -42,11 +42,13 @@ class RunStopped(SystemExit):
 
 @dataclass
 class RunOutcome:
-    """What a dl run gave back: the files it wrote, the subtitles it skipped, and a download failure it reported."""
+    """What a dl run gave back: written files, skipped outputs, archive hits, skipped subtitles, and any failure."""
 
     files: list[Path] = field(default_factory=list)
     skipped_subtitles: list[Any] = field(default_factory=list)
     error: BaseException | None = None
+    skipped_files: list[Path] = field(default_factory=list)
+    already_present: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

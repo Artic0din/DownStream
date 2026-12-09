@@ -253,6 +253,7 @@ HISTORY_FIELDS = (
     "created_time",
     "completed_time",
     "output_files",
+    "skipped_files",
     "skipped_titles",
     "already_present",
     "parameters",
@@ -523,8 +524,16 @@ def perform_download(
         code = next((c for c in named if isinstance(c, APIErrorCode)), APIErrorCode.WORKER_ERROR)
         raise APIError(code, f"download worker failed: {detail}")
 
-    if progress_callback and outcome.skipped_subtitles:
-        progress_callback({"skipped_subtitles": outcome.skipped_subtitles})
+    if progress_callback:
+        final_progress: dict[str, Any] = {}
+        if outcome.skipped_subtitles:
+            final_progress["skipped_subtitles"] = outcome.skipped_subtitles
+        if outcome.skipped_files:
+            final_progress["skipped_files"] = [str(p) for p in outcome.skipped_files]
+        if outcome.already_present:
+            final_progress["already_present"] = outcome.already_present
+        if final_progress:
+            progress_callback(final_progress)
 
     output_files = [str(p) for p in outcome.files]
     log.info(f"Download completed for job {job_id}, {len(output_files)} file(s) in {original_download_dir}")
@@ -965,6 +974,10 @@ class DownloadQueueManager:
             result = await worker.result()
             if result and returncode == 0 and result.status == "success":
                 job.error_traceback = result.traceback
+                if result.skipped_files:
+                    job.skipped_files = result.skipped_files
+                if result.already_present:
+                    job.already_present = result.already_present
                 return result.output_files
 
             message = result.message if result else ("unknown error" if returncode else "worker did not report success")

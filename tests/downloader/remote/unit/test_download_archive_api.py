@@ -148,3 +148,103 @@ def test_request_cannot_choose_archive_scope_or_credential_namespace(monkeypatch
         )
     assert seen == {"scope": scope, "cache": tmp_path / "cache"}
     assert Path(config.directories.cache) != tmp_path / "cache"
+
+
+@pytest.mark.parametrize("with_progress_file", [True, False], ids=["with-progress-file", "result-only"])
+def test_worker_carries_skipped_files_and_already_present_in_worker_result(monkeypatch, tmp_path, with_progress_file):
+    skipped = [str(tmp_path / "Example.S01E01.mkv")]
+
+    def perform(*args, **kwargs):
+        kwargs["progress_callback"]({"skipped_files": skipped, "already_present": PRESENT})
+        return []
+
+    monkeypatch.setattr(download_worker, "perform_download", perform)
+    monkeypatch.setattr(download_worker, "relay_prompts", lambda *a, **kw: None)
+    payload = tmp_path / "payload.json"
+    result_path = tmp_path / "result.json"
+    progress_path = tmp_path / "progress.json"
+    payload.write_text(json.dumps({"job_id": "test", "service": "EXAMPLE", "title_id": "example-1"}))
+    argv = ["worker", str(payload), str(result_path)]
+    if with_progress_file:
+        argv.append(str(progress_path))
+    assert download_worker.main(argv) == 0
+    saved_result = json.loads(result_path.read_text())
+    assert saved_result["status"] == "success"
+    assert saved_result["output_files"] == []
+    assert saved_result["skipped_files"] == skipped
+    assert saved_result["already_present"] == PRESENT
+    if with_progress_file:
+        saved_progress = json.loads(progress_path.read_text())
+        assert saved_progress["skipped_files"] == skipped
+        assert saved_progress["already_present"] == PRESENT
+
+
+def test_manager_keeps_skipped_files_from_worker_result_and_history(monkeypatch, tmp_path):
+    skipped = [str(tmp_path / "Example.S01E01.mkv")]
+
+    class FakeWorker:
+        returncode = 0
+
+        async def wait(self, timeout):
+            return True
+
+        def read_progress(self):
+            return None
+
+        def output(self):
+            return "", ""
+
+        async def result(self):
+            return WorkerResult(status="success", output_files=[], skipped_files=skipped, already_present=PRESENT)
+
+        async def close(self):
+            pass
+
+    async def spawn(payload):
+        return FakeWorker()
+
+    monkeypatch.setattr(dm.WorkerProcess, "spawn", spawn)
+    history = tmp_path / "api_history.jsonl"
+    monkeypatch.setattr(dm, "history_path", lambda: history)
+    manager = dm.DownloadQueueManager()
+    job = manager.create_job("EXAMPLE", "example-1", owner_key="test-owner")
+    assert asyncio.run(manager.run_download_async(job)) == []
+    assert job.to_dict()["skipped_files"] == skipped
+    assert job.to_dict(include_full_details=True)["skipped_files"] == skipped
+    assert job.to_dict()["already_present"] == PRESENT
+    job.status = dm.JobStatus.COMPLETED
+    dm.record_job_history(job)
+    saved = json.loads(history.read_text())
+    assert saved["skipped_files"] == skipped
+    assert saved["already_present"] == PRESENT
+
+
+def test_worker_result_keeps_skip_metadata_when_progress_file_write_fails(monkeypatch, tmp_path):
+    from downstream.downloader.core.api import job_channel
+
+    skipped = [str(tmp_path / "Example.S01E01.mkv")]
+
+    def perform(*args, **kwargs):
+        kwargs["progress_callback"]({"skipped_files": skipped, "already_present": PRESENT})
+        return []
+
+    real_write_json = job_channel.write_json
+    progress_path = tmp_path / "progress.json"
+
+    def flaky_write_json(path: Path, payload: dict):
+        if path == progress_path:
+            raise OSError("progress disk full")
+        real_write_json(path, payload)
+
+    monkeypatch.setattr(job_channel, "write_json", flaky_write_json)
+    monkeypatch.setattr(download_worker, "perform_download", perform)
+    monkeypatch.setattr(download_worker, "relay_prompts", lambda *a, **kw: None)
+    payload = tmp_path / "payload.json"
+    result_path = tmp_path / "result.json"
+    payload.write_text(json.dumps({"job_id": "test", "service": "EXAMPLE", "title_id": "example-1"}))
+
+    assert download_worker.main(["worker", str(payload), str(result_path), str(progress_path)]) == 0
+    saved_result = json.loads(result_path.read_text())
+    assert saved_result["status"] == "success"
+    assert saved_result["skipped_files"] == skipped
+    assert saved_result["already_present"] == PRESENT

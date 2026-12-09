@@ -780,6 +780,8 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
             "--sub-track-name-template": "{name} [{variant}]",
             "--sub-file-name-template": "{base}.{tag}",
             "--output-template": "{title}.{year?}",
+            "--existing-file-policy": "skip",
+            "--skip-existing": True,
         },
         options.dl_specs(),
     )
@@ -792,10 +794,14 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
         "subtitle_track_name_template": "{name} [{variant}]",
         "subtitle_file_name_template": "{base}.{tag}",
         "output_template": "{title}.{year?}",
+        "existing_file_policy": "skip",
+        "skip_existing": True,
     }
     cast = cast_dl_params(dl.cli, converted)
     assert cast["license_first"] is True
     assert cast["sdh_mode"] == "instead"
+    assert cast["existing_file_policy"] == "skip"
+    assert cast["skip_existing"] is True
     assert options.convert([], "list") == []
     assert options.from_dl_config(
         {
@@ -809,6 +815,8 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
             "subtitle_track_name_template": "",
             "subtitle_file_name_template": "",
             "license_first": True,
+            "existing_file_policy": "skip",
+            "skip_existing": True,
         },
         "NF",
     ) == {
@@ -820,6 +828,8 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
         "subtitle_track_name_template": "",
         "subtitle_file_name_template": "",
         "license_first": True,
+        "existing_file_policy": "skip",
+        "skip_existing": True,
     }
     assert options.from_dl_config({"lang": "", "quality": [], "vcodec_priority": [], "acodec_priority": ""}, "NF") == {
         "vcodec_priority": [],
@@ -827,8 +837,8 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
     }
     assert "--include-sample" not in {s["flag"] for s in options.dl_specs()}
     assert "--continuous-episodes" not in {s["flag"] for s in options.dl_specs()}
-    assert "--existing-file-policy" not in {s["flag"] for s in options.dl_specs()}
-    assert "--skip-existing" not in {s["flag"] for s in options.dl_specs()}
+    assert specs_by_flag["--existing-file-policy"]["choices"] == ["replace", "skip", "keep_both"]
+    assert specs_by_flag["--skip-existing"]["is_flag"] is True
 
 
 def test_relay_services_cache_and_invalidation(monkeypatch):

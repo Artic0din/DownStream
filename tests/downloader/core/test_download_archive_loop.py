@@ -175,6 +175,7 @@ def test_second_run_skips_and_force_downloads(run):
     assert len(run.downloads) == count
     assert not second.completed_files and not second.skipped_titles
     assert second.already_present[0]["reason"] == "already_present"
+    assert second.returned.already_present == second.already_present
     assert any(event.get("already_present") for event in progress)
     forced = run(force=True)
     assert len(run.downloads) > count
@@ -198,12 +199,29 @@ def test_new_best_quality_downloads_instead_of_skipping(run):
 
 
 def test_an_output_skipped_by_the_existing_file_policy_does_not_record(run):
-    run(height=720)
-    assert not run(height=1080, existing_file_policy="skip").completed_files
+    first = run(height=720)
+    progress = []
+    skipped = run(height=1080, existing_file_policy="skip", progress_sink=progress.append)
+    assert not skipped.completed_files
+    assert skipped.skipped_files == first.completed_files
+    assert skipped.returned.skipped_files == first.completed_files
+    assert any(event.get("skipped_files") == [str(p) for p in first.completed_files] for event in progress)
     count = len(run.downloads)
     replaced = run(height=1080, existing_file_policy="replace")
     assert replaced.completed_files and not replaced.already_present
+    assert not replaced.skipped_files
     assert len(run.downloads) > count
+
+
+def test_no_mux_skipped_outputs_are_reported_in_outcome_and_progress(run):
+    first = run(no_mux=True, skip_existing=False)
+    assert first.completed_files
+    progress = []
+    skipped = run(no_mux=True, skip_existing=False, existing_file_policy="skip", progress_sink=progress.append)
+    assert not skipped.completed_files
+    assert skipped.skipped_files == first.completed_files
+    assert skipped.returned.skipped_files == first.completed_files
+    assert any(event.get("skipped_files") == [str(p) for p in first.completed_files] for event in progress)
 
 
 def test_failed_publication_does_not_record(monkeypatch, run):

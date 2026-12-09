@@ -11,17 +11,20 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
+from typing import Any
 
 from downstream.downloader.core import process_exit
 from downstream.downloader.core import session as http_session
 from downstream.downloader.core.api.input_bridge import AUTH_INPUT_TIMEOUT
 from downstream.downloader.core.api.job_channel import (
     JobPayload,
+    JobProgress,
     ProgressFile,
     ProgressSink,
     WorkerResult,
+    apply_progress,
     decode_answer,
     write_result,
 )
@@ -113,7 +116,14 @@ def main(argv: list[str]) -> int:
 
     http_session.record_bodies = False
     result_path = Path(argv[2])
-    progress: ProgressSink = ProgressFile(Path(argv[3])) if len(argv) > 3 else (lambda update: None)
+    outcome_progress = JobProgress()
+    progress_file = ProgressFile(Path(argv[3])) if len(argv) > 3 else None
+
+    def progress(update: dict[str, Any]) -> None:
+        with suppress(ValueError):
+            apply_progress(outcome_progress, update)
+        if progress_file is not None:
+            progress_file(update)
 
     payload: JobPayload | None = None
     result: WorkerResult | None = None
@@ -130,8 +140,8 @@ def main(argv: list[str]) -> int:
         def parent_closed() -> None:
             # nobody reads this job any more: drop its files, which can hold an approval, and stop as on a cancel,
             # which also lets a stop already under way end the job's remote sessions
-            if isinstance(progress, ProgressFile):
-                progress.discard()
+            if progress_file is not None:
+                progress_file.discard()
             os.kill(os.getpid(), signal.SIGTERM)
 
         relay_prompts(progress, on_parent_close=parent_closed)
@@ -147,7 +157,12 @@ def main(argv: list[str]) -> int:
                 speed_limit=payload.speed_limit,
             )
 
-        result = WorkerResult(status="success", output_files=output_files)
+        result = WorkerResult(
+            status="success",
+            output_files=output_files,
+            skipped_files=list(outcome_progress.skipped_files),
+            already_present=list(outcome_progress.already_present),
+        )
 
     except Exception as exc:  # noqa: BLE001 - capture for parent process
         from downstream.downloader.core.api.errors import categorize_exception

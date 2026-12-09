@@ -1645,6 +1645,7 @@ class dl:
             if ctx.get_parameter_source(name) not in (None, ParameterSource.DEFAULT, ParameterSource.DEFAULT_MAP)
         )
         self.completed_files: list[Path] = []
+        self.skipped_files: list[Path] = []
         # Subtitles skipped under --skip-subtitle-errors, recorded so an embedding caller can
         # report which weren't available without parsing the console output. See SkippedSubtitle.
         self.skipped_subtitles: list[SkippedSubtitle] = []
@@ -1947,7 +1948,13 @@ class dl:
 
     def outcome(self) -> RunOutcome:
         """What the run gave back so far, for an embedding caller such as the API job."""
-        return RunOutcome(list(self.completed_files), list(self.skipped_subtitles), self.download_error)
+        return RunOutcome(
+            list(self.completed_files),
+            list(self.skipped_subtitles),
+            self.download_error,
+            list(getattr(self, "skipped_files", None) or ()),
+            list(getattr(self, "already_present", None) or ()),
+        )
 
     @with_task_temp
     @with_playback_scope
@@ -3201,6 +3208,8 @@ class dl:
                     title, no_mux, mux_video, mux_audio, subtitles_muxed=mux_subtitles and not skip_subtitle_mux
                 )
                 sidecar_subtitles: list[Subtitle] = []
+                # a receipt says this run wrote every output, sidecars too, so a file skip left blocks it
+                skipped_outputs: list[Path] = []
 
                 if skip_mux:
                     sample_track = next(iter(title.tracks.videos or title.tracks.audio or title.tracks.subtitles), None)
@@ -3223,6 +3232,7 @@ class dl:
                         )
                         placed = place_output(track.path, final_path, existing_file_policy)
                         if not placed:
+                            skipped_outputs.append(final_path)
                             self.log.info(f"Skipped {final_path.name}: it already exists")
                             continue
                         placement.used.add(placed)
@@ -3255,8 +3265,6 @@ class dl:
                 else:
                     outputs = [(track.path, None) for track in title.tracks.audio if track.path and track.path.exists()]
 
-                # a receipt says this run wrote every output, sidecars too, so a file skip left blocks it
-                skipped_outputs: list[Path] = []
                 if not skip_mux:
                     for muxed_path, audio_codec in outputs:
                         media_info = MediaInfo.parse(muxed_path)
@@ -3350,6 +3358,11 @@ class dl:
                 for temp_path in sidecar_original_paths.values():
                     temp_path.unlink(missing_ok=True)
 
+                if skipped_outputs:
+                    if not isinstance(getattr(self, "skipped_files", None), list):
+                        self.skipped_files = []
+                    self.skipped_files.extend(p for p in skipped_outputs if p not in self.skipped_files)
+
                 if archive and receipt_entries and not skip_mux and outputs and not skipped_outputs:
                     archive.record(receipt_entries)
 
@@ -3363,7 +3376,10 @@ class dl:
                 )
 
                 if progress_sink:
-                    progress_sink({"output_files": [str(p) for p in self.completed_files]})
+                    progress_update: dict[str, Any] = {"output_files": [str(p) for p in self.completed_files]}
+                    if getattr(self, "skipped_files", None):
+                        progress_update["skipped_files"] = [str(p) for p in self.skipped_files]
+                    progress_sink(progress_update)
             if skip_dl or len(self.completed_files) > published:
                 downloaded += 1
 
