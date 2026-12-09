@@ -12165,6 +12165,52 @@ def test_sonarr_archive_hit_finishes_kept_without_fallback(tmp_path, monkeypatch
         assert [s["service"] for s in submitted] == ["RTLP"]
 
 
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+def test_sonarr_multipart_partial_archive_hit_stays_unavailable(tmp_path, monkeypatch, resumed):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync, "notify_series", lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "wrong_number", lambda *a, **kw: None)
+
+    ep = episode(111, 2, 5)
+    show = {"service": "RTLP", "title": "show-1", "parts": 2, "options": {"--skip-existing": True}}
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    batch = "20261021-121226-33d6d0"
+    item = jobs.episode_item(None, ep["id"])
+    store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
+    if resumed:
+        store.start_child_attempt(batch, item.id, "attempt-1")
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="attempt-1", status="queued", created_time=""))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "output_files": [],
+            "already_present": [
+                {
+                    "service": "RTLP",
+                    "title_id": "show-1-p1",
+                    "title": "Show S02E05 Part 1",
+                    "reason": "already_present",
+                }
+            ],
+        },
+    )
+    sync.set_engine(fake.sync())
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    assert store.get_job(batch).state == "failed"
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    assert cards[0]["outcome"] == "unavailable"
+    assert cards[0]["cause"] == ("Not on RTLP yet" if resumed else "Not on RTLP yet (1 of 2 parts)")
+
+
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
     from downstream.web import jobs
 
