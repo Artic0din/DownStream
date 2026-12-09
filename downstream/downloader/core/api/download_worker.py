@@ -162,6 +162,7 @@ def main(argv: list[str]) -> int:
             output_files=output_files,
             skipped_files=list(outcome_progress.skipped_files),
             already_present=list(outcome_progress.already_present),
+            skipped_titles=list(outcome_progress.skipped_titles),
         )
 
     except Exception as exc:  # noqa: BLE001 - capture for parent process
@@ -182,6 +183,9 @@ def main(argv: list[str]) -> int:
 
         result = WorkerResult(
             status="error",
+            skipped_files=list(outcome_progress.skipped_files),
+            already_present=list(outcome_progress.already_present),
+            skipped_titles=list(outcome_progress.skipped_titles),
             message=str(exc),
             error_details=api_error.message,
             error_code=api_error.error_code.value,

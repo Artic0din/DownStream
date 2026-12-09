@@ -11922,6 +11922,7 @@ def test_direct_output_attribution(tmp_path, monkeypatch, scenario):
         ("existing-policy-skip", "completed", "kept", "Skipped: output already exists"),
         ("existing-policy-skip-subs-only", "completed", "kept", "Skipped: output already exists"),
         ("existing-policy-skip-no-mux-ts", "completed", "kept", "Skipped: output already exists"),
+        ("existing-policy-skip-server-no-mux-ts", "completed", "kept", "Skipped: output already exists"),
         (
             "existing-policy-skip-no-mux-audio-ts",
             "failed",
@@ -11931,6 +11932,12 @@ def test_direct_output_attribution(tmp_path, monkeypatch, scenario):
         ("existing-policy-partial-skip", "completed", "downloaded", ""),
         ("valid-video-with-invalid-skipped-sidecar", "completed", "downloaded", ""),
         ("archive-skip", "completed", "kept", "Skipped: already in completion archive"),
+        (
+            "archive-skip-with-missing-tracks",
+            "failed",
+            "failed",
+            "Skipped missing tracks: Film Part 2: missing en",
+        ),
         ("empty-output", "failed", "failed", "Downloader completed without reported output"),
         ("malformed-already-present", "failed", "failed", "Downloader completed without reported output"),
         ("blank-title-already-present", "failed", "failed", "Downloader completed without reported output"),
@@ -11975,7 +11982,7 @@ def test_direct_skip_reporting(
         "valid-video-with-invalid-skipped-sidecar",
     ):
         film.touch()
-    if scenario == "existing-policy-skip-no-mux-ts":
+    if scenario in ("existing-policy-skip-no-mux-ts", "existing-policy-skip-server-no-mux-ts"):
         ts_film.touch()
     if scenario == "existing-policy-skip-no-mux-audio-ts":
         ts_audio.touch()
@@ -12022,6 +12029,13 @@ def test_direct_skip_reporting(
             return {"status": "completed", "output_files": [], "skipped_files": [str(subs_file)]}
         if scenario == "existing-policy-skip-no-mux-ts":
             return {"status": "completed", "output_files": [], "skipped_files": [str(ts_film)]}
+        if scenario == "existing-policy-skip-server-no-mux-ts":
+            return {
+                "status": "completed",
+                "output_files": [],
+                "skipped_files": [str(ts_film)],
+                "parameters": {"no_mux": True},
+            }
         if scenario == "existing-policy-skip-no-mux-audio-ts":
             return {"status": "completed", "output_files": [], "skipped_files": [str(ts_audio)]}
         if scenario == "existing-policy-partial-skip":
@@ -12041,6 +12055,15 @@ def test_direct_skip_reporting(
                         "variants": [{"quality": 1080, "range": "SDR", "codec": "H.264"}],
                     }
                 ],
+            }
+        if scenario == "archive-skip-with-missing-tracks":
+            return {
+                "status": "completed",
+                "output_files": [],
+                "already_present": [
+                    {"service": "RTLP", "title_id": "movie-1", "title": "Film Part 1", "reason": "already_present"}
+                ],
+                "skipped_titles": [{"title": "Film Part 2", "reason": "missing en"}],
             }
         if scenario == "malformed-already-present":
             return {"status": "completed", "output_files": [], "already_present": [{"unexpected": True}]}
@@ -12100,6 +12123,15 @@ def test_sonarr_download_request_does_not_inherit_dl_skip_existing(tmp_path, mon
     )
     assert "skip_existing" not in req
     assert req["existing_file_policy"] == "skip"
+
+    multipart_req = sync.download_request(
+        {"service": "RTLP", "title": "show-1", "parts": 2, "options": {"--skip-existing": True}},
+        {"defaults": {}, "service_defaults": {}},
+        "S01E01",
+        tmp_path / "ep2",
+        fake.sync(),
+    )
+    assert "skip_existing" not in multipart_req
 
 
 @pytest.mark.parametrize("resumed", [False, True], ids=["fresh-with-fallback", "resumed"])

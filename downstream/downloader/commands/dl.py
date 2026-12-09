@@ -1954,6 +1954,7 @@ class dl:
             self.download_error,
             list(getattr(self, "skipped_files", None) or ()),
             list(getattr(self, "already_present", None) or ()),
+            list(getattr(self, "skipped_titles", None) or ()),
         )
 
     @with_task_temp

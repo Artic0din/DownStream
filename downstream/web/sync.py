@@ -3460,6 +3460,8 @@ def follow_job(
     files = job.get("output_files") or []
     skipped_files = [str(p) for p in (job.get("skipped_files") or []) if isinstance(p, str) and p]
     already_present = _valid_already_present(job.get("already_present"))
+    skipped_titles = [entry for entry in (job.get("skipped_titles") or []) if isinstance(entry, dict) and entry]
+    params = job.get("parameters")
     if run:
         if skipped_files:
             run.card["skipped_files"] = skipped_files
@@ -3469,6 +3471,14 @@ def follow_job(
             run.card["already_present"] = already_present
         else:
             run.card.pop("already_present", None)
+        if skipped_titles:
+            run.card["skipped_titles"] = skipped_titles
+        else:
+            run.card.pop("skipped_titles", None)
+        if isinstance(params, dict) and params.get("no_mux"):
+            run.card["effective_no_mux"] = True
+        else:
+            run.card.pop("effective_no_mux", None)
     if run and (made := codec_in(" ".join(Path(f).name for f in files))):  # the codec it came in, over the one asked
         run.card["tracks"] = [
             {
@@ -4676,6 +4686,8 @@ def download_request(
         **dl_config,
         **options.to_params(dl, options.dl_specs()),
     }
+    if int(show.get("parts") or 0) > 1:
+        request.pop("skip_existing", None)
     if asked := show.get("asked_audio"):  # this download's own language first, the series' own after it as fallbacks
         request["a_lang"] = list(dict.fromkeys([asked, *(request.get("a_lang") or request.get("lang") or [])]))
     return {
@@ -7356,6 +7368,7 @@ def _direct_output_outcome(
     *,
     require_video: bool,
     no_mux: bool = False,
+    skipped_titles: list[dict] | None = None,
 ) -> tuple[Literal["downloaded", "kept"], str, str]:
     if files:
         if _reported_direct_output(files, out, remote, require_video=require_video, no_mux=no_mux):
@@ -7376,6 +7389,13 @@ def _direct_output_outcome(
         return "kept", "Skipped: output already exists", names
     archived = _valid_already_present(already_present)
     if archived:
+        if skipped_titles:
+            reasons = "; ".join(
+                f"{t.get('title') or 'title'}: {t.get('reason') or 'missing required tracks'}"
+                for t in skipped_titles
+                if isinstance(t, dict)
+            )
+            raise JobFailed(f"Skipped missing tracks: {reasons or 'required tracks unavailable'}")
         return "kept", "Skipped: already in completion archive", _archive_titles(archived)
     raise JobFailed("Downloader completed without reported output")
 
@@ -7430,7 +7450,8 @@ def _submit_direct(
         out,
         remote,
         require_video=require_video,
-        no_mux=no_mux,
+        no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+        skipped_titles=run.card.get("skipped_titles") or [],
     )
 
 
@@ -7464,7 +7485,8 @@ def run_direct_child(
                         out,
                         remote,
                         require_video=require_video,
-                        no_mux=no_mux,
+                        no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+                        skipped_titles=run.card.get("skipped_titles") or [],
                     )
                     run.finish(outcome, cause, detail)
                     return

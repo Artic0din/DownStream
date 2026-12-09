@@ -207,10 +207,10 @@ def test_write_result_round_trips(tmp_path: Path) -> None:
 
 def test_a_job_shows_every_progress_field_and_the_full_view_adds_output_files() -> None:
     job = DownloadQueueManager().create_job("EXAMPLE", "t")
-    apply_progress(job, {"phase": "muxing", "output_files": ["a.mkv"]})
+    apply_progress(job, {"phase": "muxing", "output_files": ["a.mkv"], "skipped_files": ["b.mkv"]})
     short, full = job.to_dict(), job.to_dict(include_full_details=True)
-    assert set(PROGRESS_FIELDS) - set(short) == {"output_files"}
-    assert short["phase"] == "muxing" and full["output_files"] == ["a.mkv"]
+    assert set(PROGRESS_FIELDS) - set(short) == {"output_files", "skipped_files"}
+    assert short["phase"] == "muxing" and full["output_files"] == ["a.mkv"] and full["skipped_files"] == ["b.mkv"]
     assert {f.name for f in fields(JobProgress)} <= set(full)
 
 
