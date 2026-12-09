@@ -3451,10 +3451,19 @@ def try_add_audio(episode_id: int, want: str, anyway: bool = False) -> sonarr_sy
         return "fallback"
 
 
-def add_or_download(episode_id: int, want: str, anyway: bool = False) -> None:
+def add_or_download(
+    episode_id: int,
+    want: str,
+    anyway: bool = False,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> None:
     outcome = normalize_audio_outcome(try_add_audio(episode_id, want, anyway), episode_id)
     if outcome not in ("added", "asked"):
-        run_sync([episode_id], replace=True, kind="upgrade")
+        if _is_default_coord(coordinator):
+            run_sync([episode_id], replace=True, kind="upgrade")
+        else:
+            run_sync([episode_id], replace=True, kind="upgrade", coordinator=coordinator)
 
 
 audio_passes: dict[str, AudioPass] = COORDINATOR.audio_passes
@@ -3765,7 +3774,7 @@ async def confirm_audio(request):
 
                     def _run_add(ep_id: int, lang: str, anyway: bool) -> None:
                         with sonarr_sync.on_coordinator(coord):
-                            add_or_download(ep_id, lang, anyway)
+                            add_or_download(ep_id, lang, anyway, coordinator=coord)
 
                     threading.Thread(target=_run_add, args=(episode_id, want, True), daemon=True).start()
         except jobs.JobStoreError:
@@ -9064,11 +9073,26 @@ async def release_seen(request):
     return web.json_response({"suggestion": sonarr_sync.suggest_release(entries), "seen": len(entries)})
 
 
-async def list_leftovers(_):
+async def list_leftovers(request):
     """What waits in the downloads folder, with why: the last run of that episode says it."""
-    items = await asyncio.to_thread(sonarr_sync.leftovers)
-    config = read_config()
-    cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+
+    def _leftovers():
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return sonarr_sync.leftovers()
+
+    items = await asyncio.to_thread(sonarr_sync.leftovers if is_default else _leftovers)
+    config = read_config() if is_default else read_config(coord)
+    runs_dir = _coord_runs_dir(coord)
+    cards = (
+        await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
+        if runs_dir.exists()
+        else []
+    )
+    downloads = sonarr_sync.DOWNLOADS if is_default else coord.settings_snapshot().downloads
+    sonarrs_map = _coord_sonarrs(coord)
+    settings = _coord_settings(coord)
     for item in items:
         last = next(
             (
@@ -9081,38 +9105,44 @@ async def list_leftovers(_):
             ),
             None,
         )
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            sonarr_path = sonarr_sync.seen_by(
+                "sonarr_downloads",
+                downloads / item["folder"],
+                {"sonarr_downloads": sonarrs_map[item["instance"]]["downloads"]}
+                if item["instance"] in sonarrs_map
+                else None,
+            )
+            by_hand = sonarr_sync.waits_for_hand(item["tvdbId"], config, item["instance"])
         item.update(
             series=(last or {}).get("series"),
             outcome=(last or {}).get("outcome"),
             cause=(last or {}).get("cause"),
-            sonarr_path=sonarr_sync.seen_by(
-                "sonarr_downloads",
-                sonarr_sync.DOWNLOADS / item["folder"],
-                {"sonarr_downloads": sonarr_sync.SONARRS[item["instance"]]["downloads"]}
-                if item["instance"] in sonarr_sync.SONARRS
-                else None,
-            ),
-            by_hand=sonarr_sync.waits_for_hand(item["tvdbId"], config, item["instance"]),
+            sonarr_path=sonarr_path,
+            by_hand=by_hand,
         )
-    return web.json_response({"items": items, "days": sonarr_sync.SETTINGS.get("leftovers_days")})
+    return web.json_response({"items": items, "days": settings.get("leftovers_days")})
 
 
 async def leftover_action(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     body = await json_object(request)
     folder = str(body.get("folder") or "")
     delete = request.match_info["action"] == "delete"
 
     def act() -> bool:
         """False: a download uses the folder now (Sonarr emptied it, a new one started into it): left alone."""
-        path = sonarr_sync.leftover_path(folder)
-        with sonarr_sync.episode_lock(path) as mine:
-            if not mine:
-                return False
-            if delete:
-                sonarr_sync.shutil.rmtree(path, True)
-            else:
-                sonarr_sync.import_leftover(folder)
-        return True
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            path = sonarr_sync.leftover_path(folder)
+            with sonarr_sync.episode_lock(path) as mine:
+                if not mine:
+                    return False
+                if delete:
+                    sonarr_sync.shutil.rmtree(path, True)
+                else:
+                    sonarr_sync.import_leftover(folder)
+            return True
 
     try:
         done = await asyncio.to_thread(act)
@@ -12158,9 +12188,8 @@ def from_proxy(request) -> bool:
         peer = ipaddress.ip_address(request.remote or "")
     except ValueError:
         return False
-    return any(
-        peer in n for n in proxy_networks(sonarr_sync.SETTINGS.get("proxy_auth_from")) if n.version == peer.version
-    )
+    settings = _coord_settings(_coordinator(request))
+    return any(peer in n for n in proxy_networks(settings.get("proxy_auth_from")) if n.version == peer.version)
 
 
 def proxy_networks(sources) -> list:
@@ -12173,7 +12202,7 @@ def proxy_networks(sources) -> list:
 
 def proxy_user(request) -> str:
     """The user a reverse proxy vouches for: its header, only on a connection from the proxy. Empty otherwise."""
-    header = sonarr_sync.SETTINGS.get("proxy_auth_header")
+    header = _coord_settings(_coordinator(request)).get("proxy_auth_header")
     return request.headers.get(header, "").strip()[:200] if header and from_proxy(request) else ""
 
 

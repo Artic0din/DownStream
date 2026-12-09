@@ -1784,3 +1784,131 @@ def test_isolated_inbox_webhook_terminal_and_null_card_resilience(tmp_path: Path
             assert b"".join(chunks) == b"COORD-A-LOG"
 
     asyncio.run(exercise_http())
+
+
+def test_isolated_push_approvals_leftovers_audio_fallback_and_proxy_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+
+    coord_a, app_a, cookies_a = _make_isolated_app_env(
+        web,
+        tmp_path / "ext_a",
+        api_key="ext-a",
+        service_tag="ATVP",
+        tvdb_id=7001,
+        title_id="show-ext-a",
+        engine=FakeEngine(services=[{"tag": "ATVP"}]),
+    )
+    coord_b, app_b, cookies_b = _make_isolated_app_env(
+        web,
+        tmp_path / "ext_b",
+        api_key="ext-b",
+        service_tag="NF",
+        tvdb_id=7002,
+        title_id="show-ext-b",
+        engine=FakeEngine(services=[{"tag": "NF"}]),
+    )
+
+    # 1. Per-coordinator push() isolation and memoization.
+    assert coord_a.push() is coord_a.push()
+    assert coord_a.push() is not coord_b.push()
+    assert coord_a.push() is not sync.PUSH
+
+    # 2. Populated non-default run_approvals() and run_authentications() return scoped copies.
+    coord_a._approvals["run-a"] = {"run": "run-a", "service": "ATVP", "message": "Approve A"}
+    coord_a._authentications["run-a"] = {"service": "ATVP", "observation": {"state": "waiting"}}
+    coord_b._approvals["run-b"] = {"run": "run-b", "service": "NF", "message": "Approve B"}
+    coord_b._authentications["run-b"] = {"service": "NF", "observation": {"state": "error"}}
+
+    # Returned copies must not alias internal coordinator state.
+    a_approvals = coord_a.run_approvals()
+    a_auths = coord_a.run_authentications()
+    a_approvals[0]["message"] = "mutated"
+    a_auths[0]["observation"]["state"] = "mutated"
+    assert coord_a._approvals["run-a"]["message"] == "Approve A"
+    assert coord_a._authentications["run-a"]["observation"]["state"] == "waiting"
+
+    # 3. Leftover recovery reads and deletes within coord_a's downloads directory only.
+    folder_name = "downloader-7001-S01E01"
+    leftover_dir_a = coord_a.settings_snapshot().downloads / folder_name
+    leftover_dir_a.mkdir(parents=True, exist_ok=True)
+    (leftover_dir_a / "Show.S01E01.mkv").write_bytes(b"video-a")
+
+    # 4. add_or_download fallback preserves explicit coordinator when audio merge falls back.
+    fallback_calls: list[tuple[list[int], JobCoordinator | None]] = []
+    monkeypatch.setattr(web, "try_add_audio", lambda *_a, **_kw: "fallback")
+    monkeypatch.setattr(
+        web,
+        "run_sync",
+        lambda ids, **kw: fallback_calls.append((list(ids), kw.get("coordinator"))),
+    )
+    web.add_or_download(901, "fr", True, coordinator=coord_a)
+    assert fallback_calls == [([901], coord_a)]
+
+    # 5. Default proxy trust must not bypass isolated app sign-in.
+    sync.SETTINGS["proxy_auth_from"] = "127.0.0.1/32"
+    sync.SETTINGS["proxy_auth_header"] = "Remote-User"
+
+    async def exercise() -> None:
+        async with (
+            TestClient(TestServer(app_a)) as client_a,
+            TestClient(TestServer(app_b)) as client_b,
+        ):
+            # Default proxy header must be rejected on isolated app_a (proxy auth disabled there).
+            unauth = await client_a.get("/api/counts", headers={"Remote-User": "admin"})
+            assert unauth.status == 401
+
+            # Push subscribe via HTTP on app_a stays isolated from app_b and default sync.PUSH.
+            sub_resp = await client_a.post(
+                "/api/push/subscribe",
+                json={
+                    "subscription": {
+                        "endpoint": "https://push.example/sub-a",
+                        "keys": {"p256dh": "a" * 32, "auth": "b" * 16},
+                    },
+                    "label": "Device A",
+                },
+                headers={"X-DownStream": "1"},
+                cookies=cookies_a,
+            )
+            assert sub_resp.status == 200, await sub_resp.text()
+            assert (await sub_resp.json())["devices"] == 1
+            assert len(coord_a.push().subscriptions()) == 1
+            assert coord_b.push().subscriptions() == []
+            assert sync.PUSH.subscriptions() == []
+
+            # /api/counts and /api/busy report only each coordinator's approvals and authentications.
+            counts_a = await (await client_a.get("/api/counts", cookies=cookies_a)).json()
+            counts_b = await (await client_b.get("/api/counts", cookies=cookies_b)).json()
+            assert counts_a["approvals"] == [{"run": "run-a", "service": "ATVP", "message": "Approve A"}]
+            assert counts_b["approvals"] == [{"run": "run-b", "service": "NF", "message": "Approve B"}]
+
+            busy_a = await (await client_a.get("/api/busy", cookies=cookies_a)).json()
+            busy_b = await (await client_b.get("/api/busy", cookies=cookies_b)).json()
+            assert busy_a["approvals"] == [{"run": "run-a", "service": "ATVP", "message": "Approve A"}]
+            assert busy_a["authentication"] == [{"service": "ATVP", "observation": {"state": "waiting"}}]
+            assert busy_b["approvals"] == [{"run": "run-b", "service": "NF", "message": "Approve B"}]
+            assert busy_b["authentication"] == [{"service": "NF", "observation": {"state": "error"}}]
+            assert sync.EpisodeRun.approvals() == []
+            assert sync.EpisodeRun.authentications() == []
+
+            # /api/leftovers and /api/leftovers/delete operate on coord_a's downloads only.
+            left_a = await (await client_a.get("/api/leftovers", cookies=cookies_a)).json()
+            left_b = await (await client_b.get("/api/leftovers", cookies=cookies_b)).json()
+            assert [item["folder"] for item in left_a["items"]] == [folder_name]
+            assert left_b["items"] == []
+
+            del_left = await client_a.post(
+                "/api/leftovers/delete",
+                json={"folder": folder_name},
+                headers={"X-DownStream": "1"},
+                cookies=cookies_a,
+            )
+            assert del_left.status == 200, await del_left.text()
+            assert not leftover_dir_a.exists()
+
+    asyncio.run(exercise())

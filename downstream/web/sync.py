@@ -6520,13 +6520,14 @@ FOLDER = re.compile(r"downloader-(?:([A-Za-z][\w-]*)-)?(\d+)-S(\d+)E(\d+)")  # a
 
 def leftovers() -> list[dict]:
     """What waits in the downloads folder: DownStream's own episode folders still holding a video."""
+    coord = current_coordinator()
+    downloads = _coord_downloads(coord)
+    busy = busy_episodes if coord is COORDINATOR else coord.busy_episodes
     found = []
-    for d in sorted(DOWNLOADS.glob("downloader-*")) if DOWNLOADS.is_dir() else []:
+    for d in sorted(downloads.glob("downloader-*")) if downloads.is_dir() else []:
         m = FOLDER.fullmatch(d.name)
         files = videos_in(d) if m and d.is_dir() and not d.is_symlink() else []  # a link named like ours: not ours
-        if (
-            not files or d.name in busy_episodes or (d / AUDIO_ADD).exists()
-        ):  # an audio add cut short: its audio is no video
+        if not files or d.name in busy or (d / AUDIO_ADD).exists():  # an audio add cut short: its audio is no video
             continue
         found.append(
             {
@@ -6675,9 +6676,10 @@ def remove_partial_merges() -> int:
 
 
 def leftover_path(folder: str) -> Path:
-    if not FOLDER.fullmatch(folder or "") or (DOWNLOADS / folder).is_symlink():
+    downloads = _coord_downloads()
+    if not FOLDER.fullmatch(folder or "") or (downloads / folder).is_symlink():
         raise RuntimeError("Not one of DownStream's folders")
-    return DOWNLOADS / folder
+    return downloads / folder
 
 
 def import_leftover(folder: str) -> None:
@@ -6688,9 +6690,10 @@ def import_leftover(folder: str) -> None:
             "An audio track add stopped midway in this folder: it holds audio only, not a video to import"
         )
     m = FOLDER.fullmatch(folder)
-    if m.group(1) and m.group(1) not in SONARRS:
+    sonarrs_map = _coord_sonarrs()
+    if m.group(1) and m.group(1) not in sonarrs_map:
         raise RuntimeError(f"The Sonarr named {m.group(1)} is no longer set up")
-    with on_instance(SONARRS.get(m.group(1) or "")):
+    with on_instance(sonarrs_map.get(m.group(1) or "")):
         import_into_sonarr(out, m.group(1) or "", int(m.group(2)), int(m.group(3)), int(m.group(4)))
 
 
