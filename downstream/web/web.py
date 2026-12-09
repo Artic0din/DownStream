@@ -84,9 +84,45 @@ def _coordinator(request: web.Request | None = None) -> JobCoordinator:
     """Return the active JobCoordinator for a request (explicitly injected app coordinator or process default)."""
     if request is not None:
         app_map = getattr(request, "app", None)
-        if app_map is not None and (explicit := app_map.get("_coordinator")) is not None:
+        if isinstance(app_map, Mapping) and isinstance(explicit := app_map.get("_coordinator"), JobCoordinator):
             return explicit
     return sonarr_sync.COORDINATOR
+
+
+def _is_default_coord(coord: JobCoordinator | None) -> bool:
+    return coord is None or coord is sonarr_sync.COORDINATOR or coord is COORDINATOR
+
+
+def _coord_store(coord: JobCoordinator | None = None) -> jobs.JobStore:
+    return sonarr_sync.job_store() if _is_default_coord(coord) else coord.job_store()  # type: ignore[union-attr]
+
+
+def _coord_runs_dir(coord: JobCoordinator | None = None) -> Path:
+    return sonarr_sync.RUNS_DIR if _is_default_coord(coord) else coord.runs_dir()  # type: ignore[union-attr]
+
+
+def _coord_active_runs(coord: JobCoordinator | None = None) -> set[str]:
+    return sonarr_sync.EpisodeRun.active if _is_default_coord(coord) else coord.active_runs  # type: ignore[union-attr]
+
+
+def _coord_engine(coord: JobCoordinator | None = None):
+    return sonarr_sync.ENGINE if _is_default_coord(coord) else coord.engine  # type: ignore[union-attr]
+
+
+def _coord_upgrades_file(coord: JobCoordinator | None = None) -> Path:
+    return sonarr_sync.UPGRADES_FILE if _is_default_coord(coord) else coord.upgrades_file()  # type: ignore[union-attr]
+
+
+def _coord_sonarrs(coord: JobCoordinator | None = None):
+    return sonarr_sync.SONARRS if _is_default_coord(coord) else coord.settings_snapshot().sonarrs  # type: ignore[union-attr]
+
+
+def _coord_settings(coord: JobCoordinator | None = None):
+    return sonarr_sync.SETTINGS if _is_default_coord(coord) else coord.settings_snapshot().values  # type: ignore[union-attr]
+
+
+def _coord_downloads_dir(coord: JobCoordinator | None = None) -> Path:
+    return sonarr_sync.DOWNLOADS if _is_default_coord(coord) else coord.settings_snapshot().downloads  # type: ignore[union-attr]
 
 
 _UI_BRIDGE_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="downstream-ui-sync")
@@ -947,17 +983,20 @@ def _read_config_raw() -> Mapping[str, object]:
     return _load_config_cached()
 
 
-def read_auth() -> dict:
+def read_auth(coordinator: JobCoordinator | None = None) -> dict:
     """Read-only shallow copy of auth settings for per-request middleware without deep-copying all series."""
-    if read_config is not _READ_CONFIG_IMPL:
-        return dict(read_config().get("auth") or {})
-    return CONFIG_STORE.read_auth()
+    if _is_default_coord(coordinator):
+        if read_config is not _READ_CONFIG_IMPL:
+            return dict(read_config().get("auth") or {})
+        return CONFIG_STORE.read_auth()
+    return coordinator.config_store.read_auth()  # type: ignore[union-attr]
 
 
-def read_config() -> dict:
+def read_config(coordinator: JobCoordinator | None = None) -> dict:
     """The whole config, secrets included: only for the server's own use. Parsed again only when the
     file changed (every request reads it), a copy each time: callers change what they get."""
-    return CONFIG_STORE.read_normalized(ladders_fn=sonarr_sync.ladders)
+    store = CONFIG_STORE if _is_default_coord(coordinator) else coordinator.config_store  # type: ignore[union-attr]
+    return store.read_normalized(ladders_fn=sonarr_sync.ladders)
 
 
 _READ_CONFIG_IMPL = read_config
@@ -1282,7 +1321,7 @@ def tmdb_error(e: requests.RequestException) -> str:
 
 
 def tmdb_key() -> str:
-    return sonarr_sync.SETTINGS.get("tmdb_api_key") or ""
+    return _coord_settings(sonarr_sync.current_coordinator()).get("tmdb_api_key") or ""
 
 
 CONFIG_LOCK = CONFIG_STORE.lock  # a Save and the sync's own writes (a learned release time) read and write it whole
@@ -2780,11 +2819,15 @@ async def test_notification(request):
     return web.json_response({"results": [{"ok": not r["error"], "error": r["error"]} for r in results]})
 
 
-async def sent_notifications(_):
+async def sent_notifications(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    sent_file = sonarr_sync.SENT_FILE if is_default else coord.data_dir() / sonarr_sync.SENT_FILE.name
+    held_file = sonarr_sync.HELD_FILE if is_default else coord.data_dir() / sonarr_sync.HELD_FILE.name
     return web.json_response(
         {
-            "sent": read_json(sonarr_sync.SENT_FILE, []),
-            "held": len(read_json(sonarr_sync.HELD_FILE, [])),
+            "sent": read_json(sent_file, []),
+            "held": len(read_json(held_file, [])),
         }
     )
 
@@ -3446,39 +3489,72 @@ def durable_audio_question(owner: jobs.DownstreamJob, child: jobs.JobChild, watc
     )
 
 
-def dismiss_audio_question(watched: dict, episode_id: int) -> None:
+def dismiss_audio_question(watched: dict, episode_id: int, *, coordinator: JobCoordinator | None = None) -> None:
+    is_default = _is_default_coord(coordinator)
+    upgrades_path = _coord_upgrades_file(coordinator)
     if watched.get(str(episode_id), {}).pop("asked", None) is not None:
-        write_atomic(sonarr_sync.UPGRADES_FILE, json.dumps(watched))
-    sonarr_sync.close_question(f"audio:{episode_id}")
+        write_atomic(upgrades_path, json.dumps(watched))
+    if is_default:
+        sonarr_sync.close_question(f"audio:{episode_id}")
+    else:
+        with sonarr_sync.on_coordinator(coordinator):
+            sonarr_sync.close_question(f"audio:{episode_id}")
 
 
-def add_audio_soon(episode_ids: list[int], lang: str, *, batch: str, anyway: bool = False) -> threading.Thread:
-    with sonarr_sync.jobs_lock:
-        return start_audio_pass(episode_ids, lang, batch=batch, anyway=anyway)
+def add_audio_soon(
+    episode_ids: list[int],
+    lang: str,
+    *,
+    batch: str,
+    anyway: bool = False,
+    coordinator: JobCoordinator | None = None,
+) -> threading.Thread:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    with active.jobs_lock:
+        if is_default:
+            return start_audio_pass(episode_ids, lang, batch=batch, anyway=anyway)
+        return start_audio_pass(episode_ids, lang, batch=batch, anyway=anyway, coordinator=active)
 
 
-def start_audio_pass(episode_ids: list[int], lang: str, *, batch: str, anyway: bool) -> threading.Thread:
+def start_audio_pass(
+    episode_ids: list[int],
+    lang: str,
+    *,
+    batch: str,
+    anyway: bool,
+    coordinator: JobCoordinator | None = None,
+) -> threading.Thread:
     """Start or extend a batch's audio pass with jobs_lock held."""
-    if existing := audio_passes.get(batch):
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    passes = active.audio_passes
+    if existing := passes.get(batch):
         existing.pending.extend((episode_id, lang, anyway) for episode_id in episode_ids)
         return existing.thread
 
-    store = sonarr_sync.job_store()
+    store = _coord_store(active)
 
     def release(*, handoff: bool = False) -> bool:
-        return COORDINATOR.release_audio_pass(batch, audio, handoff=handoff)
+        return active.release_audio_pass(batch, audio, handoff=handoff)
 
     def wait_for_pending_episode(episode_id: int) -> bool:
         def pending() -> bool:
-            return sonarr_sync.durable_work_pending(batch, episode_id, None)
+            return (
+                sonarr_sync.durable_work_pending(batch, episode_id, None)
+                if is_default
+                else active.durable_work_pending(batch, episode_id, None)
+            )
 
         def paused() -> bool:
-            return batch in sonarr_sync.paused_jobs or sonarr_sync.pause_all_active
+            return batch in active.paused_jobs or active.pause_all_active
 
         while True:
-            with sonarr_sync.slots:
-                sonarr_sync.slots.wait_for(lambda: not paused() or not pending())
-            with sonarr_sync.jobs_lock:
+            with active.slots:
+                active.slots.wait_for(lambda: not paused() or not pending())
+            with active.jobs_lock:
                 if not pending():
                     return False
                 if not paused():
@@ -3488,74 +3564,80 @@ def start_audio_pass(episode_ids: list[int], lang: str, *, batch: str, anyway: b
         failures: dict[int, str] = {}
         fallback_groups: dict[str, list[int]] = {}
         reserved = False
-        try:
-            while True:
-                with sonarr_sync.jobs_lock:
-                    if not audio.pending:
-                        staged = store.stage_audio_fallback(batch, failures) if failures else []
-                        fallback = {episode_id: failures[episode_id] for episode_id in staged}
-                        fallback.update(audio.whole)
-                        for episode_id, language in fallback.items():
-                            fallback_groups.setdefault(language, []).append(episode_id)
-                        reserved = release(handoff=bool(fallback_groups))
-                        break
-                    episode_id, language, force_add = audio.pending.popleft()
-                if not wait_for_pending_episode(episode_id):
-                    continue
-                sonarr_sync.current.audio_batch = batch
-                try:
-                    outcome = try_add_audio(episode_id, language, force_add)
-                finally:
-                    del sonarr_sync.current.audio_batch
-                pause_retained = False
-                with sonarr_sync.upgrades_lock, sonarr_sync.jobs_lock:
-                    item_id = jobs.episode_item(None, episode_id).id
-                    outcome = normalize_audio_outcome(outcome, episode_id)
-                    record = store.get_job(batch)
-                    item = (
-                        next(
-                            (child for child in record.children if child.request.id == item_id),
-                            None,
+        with sonarr_sync.on_coordinator(None if is_default else active):
+            try:
+                while True:
+                    with active.jobs_lock:
+                        if not audio.pending:
+                            staged = store.stage_audio_fallback(batch, failures) if failures else []
+                            fallback = {episode_id: failures[episode_id] for episode_id in staged}
+                            fallback.update(audio.whole)
+                            for episode_id, language in fallback.items():
+                                fallback_groups.setdefault(language, []).append(episode_id)
+                            reserved = release(handoff=bool(fallback_groups))
+                            break
+                        episode_id, language, force_add = audio.pending.popleft()
+                    if not wait_for_pending_episode(episode_id):
+                        continue
+                    sonarr_sync.current.audio_batch = batch
+                    try:
+                        outcome = try_add_audio(episode_id, language, force_add)
+                    finally:
+                        del sonarr_sync.current.audio_batch
+                    pause_retained = False
+                    with active.upgrades_lock, active.jobs_lock:
+                        item_id = jobs.episode_item(None, episode_id).id
+                        outcome = normalize_audio_outcome(outcome, episode_id)
+                        record = store.get_job(batch)
+                        item = (
+                            next(
+                                (child for child in record.children if child.request.id == item_id),
+                                None,
+                            )
+                            if record
+                            else None
                         )
-                        if record
-                        else None
+                        if item and item.state in jobs.ACTIVE_CHILD_STATES and (item.attempt_job_id or item.submission):
+                            audio.pending.appendleft((episode_id, language, force_add))
+                            pause_retained = True
+                        elif not force_add:
+                            options = record.request.options_for_item(item_id) if record else {}
+                            if (
+                                options.get("asked") is True
+                                or options.get("kind") != "audio_add"
+                                or options.get("anyway") is True
+                            ):
+                                continue
+                            if outcome == "asked":
+                                store.stage_audio_question(batch, episode_id, language)
+                                continue
+                        if not pause_retained:
+                            if outcome == "added":
+                                if item and item.state in jobs.ACTIVE_CHILD_STATES:
+                                    store.complete_child(batch, item_id)
+                            elif outcome == "fallback":
+                                failures[episode_id] = language
+                    if pause_retained:
+                        (sonarr_sync.pause_job if is_default else active.pause_job)(batch, True)
+            except jobs.JobStoreError as error:
+                print(f"Could not update the audio job: {no_credentials(error)}", flush=True)
+            finally:
+                with active.jobs_lock:
+                    if passes.get(batch) is audio:
+                        release()
+            previous = None
+            for language, ids in fallback_groups.items():
+                if is_default:
+                    previous = launch_audio_fallback(batch, ids, audio=language, reserved=reserved, after=previous)
+                else:
+                    previous = launch_audio_fallback(
+                        batch, ids, audio=language, reserved=reserved, after=previous, coordinator=active
                     )
-                    if item and item.state in jobs.ACTIVE_CHILD_STATES and (item.attempt_job_id or item.submission):
-                        audio.pending.appendleft((episode_id, language, force_add))
-                        pause_retained = True
-                    elif not force_add:
-                        options = record.request.options_for_item(item_id) if record else {}
-                        if (
-                            options.get("asked") is True
-                            or options.get("kind") != "audio_add"
-                            or options.get("anyway") is True
-                        ):
-                            continue
-                        if outcome == "asked":
-                            store.stage_audio_question(batch, episode_id, language)
-                            continue
-                    if not pause_retained:
-                        if outcome == "added":
-                            if item and item.state in jobs.ACTIVE_CHILD_STATES:
-                                store.complete_child(batch, item_id)
-                        elif outcome == "fallback":
-                            failures[episode_id] = language
-                if pause_retained:
-                    sonarr_sync.pause_job(batch, True)
-        except jobs.JobStoreError as error:
-            print(f"Could not update the audio job: {no_credentials(error)}", flush=True)
-        finally:
-            with sonarr_sync.jobs_lock:
-                if audio_passes.get(batch) is audio:
-                    release()
-        previous = None
-        for language, ids in fallback_groups.items():
-            previous = launch_audio_fallback(batch, ids, audio=language, reserved=reserved, after=previous)
-            reserved = False
+                reserved = False
 
     audio = AudioPass(work)
     audio.pending.extend((episode_id, lang, anyway) for episode_id in episode_ids)
-    COORDINATOR.register_audio_pass(batch, audio)
+    active.register_audio_pass(batch, audio)
     try:
         audio.thread.start()
     except RuntimeError:
@@ -3571,9 +3653,14 @@ def launch_audio_fallback(
     audio: str,
     reserved: bool,
     after: threading.Thread | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> threading.Thread | None:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
     worker = None
     try:
+        coord_kw = {} if is_default else {"coordinator": active}
         worker = run_sync(
             episode_ids,
             replace=True,
@@ -3582,44 +3669,51 @@ def launch_audio_fallback(
             batch=batch,
             reserved_start=batch if reserved else None,
             after=after,
+            **coord_kw,
         )
         if isinstance(worker, jobs.Refused):
             raise admission_refusal(worker)
         return worker
     finally:
         if reserved and not isinstance(worker, threading.Thread):
-            sonarr_sync.release_reserved_start(batch)
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
 
 
 async def confirm_audio(request):
     """The bell's answer for a file from another source: add the audio to it anyway, or download the whole episode."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     episode_id = int(request.match_info["episode_id"])
     choice = (await json_object(request)).get("choice")
     if choice not in ("add", "whole"):
         raise web.HTTPBadRequest(text="Choose to add the audio or to download the whole episode")
 
     def answer():
-        store = sonarr_sync.job_store()
+        store = _coord_store(coord)
+        upgrades_path = _coord_upgrades_file(coord)
+        passes = coord.audio_passes
         reserved = False
         batch = None
         want = ""
         try:
-            with sonarr_sync.upgrades_lock:
-                with sonarr_sync.jobs_lock:
+            with coord.upgrades_lock:
+                with coord.jobs_lock:
                     waiting = waiting_audio_child(store.load(), episode_id)
-                    watched = read_json(sonarr_sync.UPGRADES_FILE, {})
+                    watched = read_json(upgrades_path, {})
                     if waiting is not None:
                         owner, child = waiting
                         if not durable_audio_question(owner, child, watched, episode_id):
-                            sonarr_sync.close_question(f"audio:{episode_id}")
+                            with sonarr_sync.on_coordinator(None if is_default else coord):
+                                sonarr_sync.close_question(f"audio:{episode_id}")
                             raise web.HTTPNotFound(text="That episode no longer waits for an answer")
                         options = owner.request.options_for_item(child.request.id)
                         want = options.get("audio") or owner.request.effective_options.get("audio")
                         if not isinstance(want, str) or not (want := want.strip()):
                             raise web.HTTPConflict(text="That episode no longer waits for an answer")
                         batch = owner.id
-                        if batch not in sonarr_sync.running_jobs:
-                            if not sonarr_sync.reserve_start(batch, ASKED_AT_ONCE):
+                        if batch not in coord.running_jobs:
+                            reserve = sonarr_sync.reserve_start if is_default else coord.reserve_start
+                            if not reserve(batch, _capacity_limit_for(coord)):
                                 raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
                             reserved = True
                         staged = (
@@ -3629,34 +3723,56 @@ async def confirm_audio(request):
                         )
                         if not staged:
                             raise web.HTTPConflict(text="That episode no longer waits for an answer")
-                        dismiss_audio_question(watched, episode_id)
+                        if is_default:
+                            dismiss_audio_question(watched, episode_id)
+                        else:
+                            dismiss_audio_question(watched, episode_id, coordinator=coord)
                         if choice == "add":
-                            start_audio_pass([episode_id], want, batch=batch, anyway=True)
+                            if is_default:
+                                start_audio_pass([episode_id], want, batch=batch, anyway=True)
+                            else:
+                                start_audio_pass([episode_id], want, batch=batch, anyway=True, coordinator=coord)
                             reserved = False
                             return
-                        if audio := audio_passes.get(batch):
+                        if audio := passes.get(batch):
                             audio.whole[episode_id] = want
                             return
                 if batch is None:
                     if not audio_confirmation_pending(watched, episode_id):
-                        sonarr_sync.close_question(f"audio:{episode_id}")
+                        with sonarr_sync.on_coordinator(None if is_default else coord):
+                            sonarr_sync.close_question(f"audio:{episode_id}")
                         raise web.HTTPNotFound(text="That episode no longer waits for an answer")
                     want = watched[str(episode_id)]["want"]
                     if choice == "whole":
-                        result = run_sync([episode_id], replace=True, kind="upgrade", audio=want)
+                        coord_kw = {} if is_default else {"coordinator": coord}
+                        result = run_sync([episode_id], replace=True, kind="upgrade", audio=want, **coord_kw)
                         if isinstance(result, jobs.Refused):
                             raise admission_refusal(result)
-                    dismiss_audio_question(watched, episode_id)
+                    if is_default:
+                        dismiss_audio_question(watched, episode_id)
+                    else:
+                        dismiss_audio_question(watched, episode_id, coordinator=coord)
             if batch is not None:
-                launch_audio_fallback(batch, [episode_id], audio=want, reserved=reserved)
+                if is_default:
+                    launch_audio_fallback(batch, [episode_id], audio=want, reserved=reserved)
+                else:
+                    launch_audio_fallback(batch, [episode_id], audio=want, reserved=reserved, coordinator=coord)
                 reserved = False
             elif choice == "add":
-                threading.Thread(target=add_or_download, args=(episode_id, want, True), daemon=True).start()
+                if is_default:
+                    threading.Thread(target=add_or_download, args=(episode_id, want, True), daemon=True).start()
+                else:
+
+                    def _run_add(ep_id: int, lang: str, anyway: bool) -> None:
+                        with sonarr_sync.on_coordinator(coord):
+                            add_or_download(ep_id, lang, anyway)
+
+                    threading.Thread(target=_run_add, args=(episode_id, want, True), daemon=True).start()
         except jobs.JobStoreError:
             raise admission_refusal(jobs.ADMISSION_PERSISTENCE_FAILURE) from None
         finally:
             if reserved and batch is not None:
-                sonarr_sync.release_reserved_start(batch)
+                (sonarr_sync.release_reserved_start if is_default else coord.release_reserved_start)(batch)
 
     await asyncio.to_thread(answer)
     return web.json_response({"ok": True})
@@ -3722,10 +3838,10 @@ health: dict = {"downloader": {"ok": None}, "sonarr": {"ok": None}}
 failures_in_a_row = {"downloader": 0, "sonarr": 0}
 
 
-def downloader_health(full: bool = False, jobs: bool = False) -> dict:
+def downloader_health(full: bool = False, jobs: bool = False, *, coordinator: JobCoordinator | None = None) -> dict:
     """Whether Downloader answers, and what the page shows about it. `full` adds tools;
     `full` or `jobs` adds the queue without rerunning tool diagnostics."""
-    eng = sonarr_sync.ENGINE
+    eng = _coord_engine(coordinator)
     state: dict = {
         "mode": "local",
         "ok": False,
@@ -4043,16 +4159,28 @@ def check_alerts(now: datetime | None = None) -> None:
     write_atomic(ALERTS_FILE, json.dumps(kept | {key: p[1] for key, p in problems.items()}))
 
 
-async def watch_alerts():
+async def watch_alerts(coordinator: JobCoordinator | None = None):
     """Every minute, what the quiet hours kept; every hour, cookies and CDM devices."""
+    is_default = _is_default_coord(coordinator)
     last = None
     while True:
         try:
-            if read_config()["auth"] and sonarr_sync.SONARR:
-                await asyncio.to_thread(sonarr_sync.send_held, read_config()["notifications"])
-                if not last or datetime.now(timezone.utc) - last > timedelta(hours=1):
-                    last = datetime.now(timezone.utc)
-                    await asyncio.to_thread(check_alerts)
+            if is_default:
+                if read_config()["auth"] and sonarr_sync.SONARR:
+                    await asyncio.to_thread(sonarr_sync.send_held, read_config()["notifications"])
+                    if not last or datetime.now(timezone.utc) - last > timedelta(hours=1):
+                        last = datetime.now(timezone.utc)
+                        await asyncio.to_thread(check_alerts)
+            else:
+                assert coordinator is not None
+                cfg = read_config(coordinator)
+                if cfg["auth"] and coordinator.settings_snapshot().sonarr_url:
+
+                    def _flush_held():
+                        with sonarr_sync.on_coordinator(coordinator):
+                            sonarr_sync.send_held(cfg["notifications"])
+
+                    await asyncio.to_thread(_flush_held)
         except Exception as e:
             print(f"Alerts: {e}", flush=True)
         await asyncio.sleep(60)
@@ -4060,37 +4188,81 @@ async def watch_alerts():
 
 async def status(request):
     """The header's lights; ?full=1 checks Downloader afresh, tools and queue included."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     full = request.query.get("full")
-    if full:
-        health["downloader"] = {
-            **await _run_ui_sync(downloader_health, True),
-            "checked": datetime.now(timezone.utc).isoformat(),
-        }
-    result = dict(health)
-    if request.query.get("auth") and not full:
-        result["downloader"] = await _run_ui_sync(downloader_health, jobs=True)
+    if is_default:
+        if full:
+            health["downloader"] = {
+                **await _run_ui_sync(downloader_health, True),
+                "checked": datetime.now(timezone.utc).isoformat(),
+            }
+        result = dict(health)
+        if request.query.get("auth") and not full:
+            result["downloader"] = await _run_ui_sync(downloader_health, jobs=True)
+    else:
+        result = {"downloader": {"ok": None}, "sonarr": {"ok": None}}
+        if full:
+            result["downloader"] = {
+                **await _run_ui_sync(functools.partial(downloader_health, True, coordinator=coord)),
+                "checked": datetime.now(timezone.utc).isoformat(),
+            }
+        elif request.query.get("auth"):
+            result["downloader"] = await _run_ui_sync(
+                functools.partial(downloader_health, jobs=True, coordinator=coord)
+            )
     if full or request.query.get("auth"):
         try:
             main_services = await _async_all_services(request)
         except EngineError:
             main_services = []
         services = await _run_ui_sync(authentication_services, main_services)
-        cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
-        result["authentication"] = authentication_status(cards, services, main_services)
-        result["authentication_methods"] = authentication_methods(services)
-        result["authentication_setups"] = await _run_ui_sync(sonarr_sync.authentication_setups)
+        runs_dir = _coord_runs_dir(coord)
+        cards = (
+            await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
+            if runs_dir.exists()
+            else []
+        )
+        if is_default:
+            result["authentication"] = authentication_status(cards, services, main_services)
+            result["authentication_methods"] = authentication_methods(services)
+            result["authentication_setups"] = await _run_ui_sync(sonarr_sync.authentication_setups)
+        else:
+
+            def _scoped_auth_status():
+                with sonarr_sync.on_coordinator(coord):
+                    return authentication_status(cards, services, main_services)
+
+            def _scoped_auth_setups():
+                with sonarr_sync.on_coordinator(coord):
+                    return sonarr_sync.authentication_setups()
+
+            result["authentication"] = await _run_ui_sync(_scoped_auth_status)
+            result["authentication_methods"] = authentication_methods(services)
+            result["authentication_setups"] = await _run_ui_sync(_scoped_auth_setups)
     return web.json_response(result)
 
 
 async def start_authentication_setup(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     body = await json_object(request)
     backend = str(body.get("backend") or "")
+    service = request.match_info["service"]
     try:
-        result = await _run_ui_sync(
-            sonarr_sync.start_authentication_setup,
-            request.match_info["service"],
-            backend,
-        )
+        if is_default:
+            result = await _run_ui_sync(
+                sonarr_sync.start_authentication_setup,
+                service,
+                backend,
+            )
+        else:
+
+            def _start():
+                with sonarr_sync.on_coordinator(coord):
+                    return sonarr_sync.start_authentication_setup(service, backend)
+
+            result = await _run_ui_sync(_start)
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error)) from None
     except EngineError as e:
@@ -4101,16 +4273,27 @@ async def start_authentication_setup(request):
 
 
 async def answer_authentication_setup(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     body = await json_object(request)
     backend = str(body.get("backend") or "")
     response = body.get("response")
+    service = request.match_info["service"]
     try:
-        result = await _run_ui_sync(
-            sonarr_sync.answer_authentication_setup,
-            request.match_info["service"],
-            response,
-            backend,
-        )
+        if is_default:
+            result = await _run_ui_sync(
+                sonarr_sync.answer_authentication_setup,
+                service,
+                response,
+                backend,
+            )
+        else:
+
+            def _answer():
+                with sonarr_sync.on_coordinator(coord):
+                    return sonarr_sync.answer_authentication_setup(service, response, backend)
+
+            result = await _run_ui_sync(_answer)
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error)) from None
     except EngineError as e:
@@ -4121,14 +4304,25 @@ async def answer_authentication_setup(request):
 
 
 async def cancel_authentication_setup(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     body = await json_object(request)
     backend = str(body.get("backend") or "")
+    service = request.match_info["service"]
     try:
-        result = await _run_ui_sync(
-            sonarr_sync.cancel_authentication_setup,
-            request.match_info["service"],
-            backend,
-        )
+        if is_default:
+            result = await _run_ui_sync(
+                sonarr_sync.cancel_authentication_setup,
+                service,
+                backend,
+            )
+        else:
+
+            def _cancel():
+                with sonarr_sync.on_coordinator(coord):
+                    return sonarr_sync.cancel_authentication_setup(service, backend)
+
+            result = await _run_ui_sync(_cancel)
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error)) from None
     except EngineError as e:
@@ -5608,20 +5802,24 @@ async def downloader_log(request):
 
 
 async def stop_run(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     run_id = request.match_info["run_id"]
     if not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
     try:
-        path = sonarr_sync.RUNS_DIR / f"{run_id}.json"
-        card = json.loads(await asyncio.to_thread(path.read_text))
+        path = _coord_runs_dir(coord) / f"{run_id}.json"
+        parsed = json.loads(await asyncio.to_thread(path.read_text))
+        card = parsed if isinstance(parsed, dict) else {}
     except (OSError, ValueError):
         card = {}
     job_id = card.get("job_id")
-    if run_id not in sonarr_sync.EpisodeRun.active:
+    if run_id not in _coord_active_runs(coord):
         raise web.HTTPConflict(text="This download has already finished. Reload the page to see its result.")
     # marked whatever it does now: it ends where it waits for a slot, or before its next download reaches serve
     # (between two tries, a later episode of its job, a fallback try)
-    await asyncio.to_thread(sonarr_sync.stop_waiting_runs, [run_id])
+    stop_waiting = sonarr_sync.stop_waiting_runs if is_default else coord.stop_waiting_runs
+    await asyncio.to_thread(stop_waiting, [run_id])
     if not job_id or (card.get("live") or {}).get("status") in sonarr_sync.TERMINAL:  # no job, or an ended try's
         return web.json_response({"stopping": True})
     eng = _engine(request)
@@ -5641,20 +5839,30 @@ async def stop_run(request):
 async def stop_job(request):
     """Stop a job: the one downloading is cancelled and its queued episodes are, as each one's cross does;
     one being joined, named or imported finishes (half an import in Sonarr is worse than one more episode)."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     batch = request.match_info["batch"]
     if not BATCH_ID.fullmatch(batch):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
-    await asyncio.to_thread(sonarr_sync.pause_job, batch, True)
-    for card_id, card in list(sonarr_sync.waiting.items()):
-        if card.get("batch") == batch and (taken := await asyncio.to_thread(sonarr_sync.take_out, card_id)):
-            await asyncio.to_thread(sonarr_sync.cancel_queued, taken)
+    do_pause = sonarr_sync.pause_job if is_default else coord.pause_job
+    do_take = sonarr_sync.take_out if is_default else coord.take_out
+    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
+    await asyncio.to_thread(do_pause, batch, True)
+    for card_id, card in list(waiting_map.items()):
+        if card.get("batch") == batch and (taken := await asyncio.to_thread(do_take, card_id)):
+            if is_default:
+                await asyncio.to_thread(sonarr_sync.cancel_queued, taken)
+            else:
+                await asyncio.to_thread(sonarr_sync.cancel_queued, taken, runs_dir=coord.runs_dir())
     cancelled = 0
     active_attempts: set[str] = set()
     failed_attempts: dict[str, web.HTTPBadGateway] = {}
     failed_items: set[str] = set()
     cards = [
         card
-        for card in await asyncio.to_thread(run_cards)
+        for card in await asyncio.to_thread(
+            run_cards if is_default else functools.partial(run_cards, coordinator=coord)
+        )
         if card.get("batch") == batch and card["outcome"] == "running" and not card.get("waiting")
     ]
     stoppable = [card for card in cards if not card.get("job_id") or card.get("step") in ("queued", "downloading")]
@@ -5668,7 +5876,10 @@ async def stop_job(request):
             if c.get("step") not in ("queued", "downloading"):
                 continue
             try:
-                await asyncio.to_thread(cancel_stop_attempt, c.get("backend"), c["job_id"])
+                if is_default:
+                    await asyncio.to_thread(cancel_stop_attempt, c.get("backend"), c["job_id"])
+                else:
+                    await asyncio.to_thread(cancel_stop_attempt, c.get("backend"), c["job_id"], coordinator=coord)
             except web.HTTPBadGateway as error:
                 failed_attempts[c["job_id"]] = error
                 if c.get("childId"):
@@ -5677,29 +5888,47 @@ async def stop_job(request):
                     failed_items.add(jobs.episode_item(c.get("instance"), c["episodeId"]).id)
             else:
                 cancelled += 1
-    cancelled += await asyncio.to_thread(
-        stop_durable_children,
-        batch,
-        active_items,
-        active_attempts,
-        failed_attempts,
-        failed_items,
-    )
+    if is_default:
+        cancelled += await asyncio.to_thread(
+            stop_durable_children,
+            batch,
+            active_items,
+            active_attempts,
+            failed_attempts,
+            failed_items,
+        )
+    else:
+        cancelled += await asyncio.to_thread(
+            stop_durable_children,
+            batch,
+            active_items,
+            active_attempts,
+            failed_attempts,
+            failed_items,
+            coordinator=coord,
+        )
     if failed_attempts:
         raise next(iter(failed_attempts.values()))
-    await asyncio.to_thread(sonarr_sync.stop_waiting_runs, [card["id"] for card in stoppable])
-    await asyncio.to_thread(sonarr_sync.pause_job, batch, False)
+    stop_waiting = sonarr_sync.stop_waiting_runs if is_default else coord.stop_waiting_runs
+    await asyncio.to_thread(stop_waiting, [card["id"] for card in stoppable])
+    await asyncio.to_thread(do_pause, batch, False)
     return web.json_response({"cancelled": cancelled})
 
 
-def cancel_stop_attempt(_backend_name: str | None, attempt_id: str) -> None:
+def cancel_stop_attempt(
+    _backend_name: str | None,
+    attempt_id: str,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> None:
+    eng = _coord_engine(coordinator)
     try:
-        sonarr_sync.ENGINE.jobs.cancel(attempt_id)
+        eng.jobs.cancel(attempt_id)
     except EngineError as error:
         if error.http_status == 404:
             return
         try:
-            status = sonarr_sync.ENGINE.jobs.get(attempt_id).get("status")
+            status = eng.jobs.get(attempt_id).get("status")
             if status in ("completed", "failed", "cancelled"):
                 return
         except EngineError as probe_error:
@@ -5717,17 +5946,25 @@ def finish_stopped_child(
     child: jobs.JobChild,
     *,
     stopped: bool,
+    coordinator: JobCoordinator | None = None,
 ) -> None:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
     finish = store.stop_child if stopped else store.cancel_child
     episode_id = child.request.sonarr_episode_id
     if episode_id is None or record.request.effective_options.get("kind") != "audio_add":
         finish(record.id, child.id)
         return
-    with sonarr_sync.upgrades_lock, sonarr_sync.jobs_lock:
+    upgrades_path = _coord_upgrades_file(active)
+    with active.upgrades_lock, active.jobs_lock:
         updated = finish(record.id, child.id)
-        watched = read_json(sonarr_sync.UPGRADES_FILE, {})
+        watched = read_json(upgrades_path, {})
         if durable_audio_question(updated, child, watched, episode_id):
-            dismiss_audio_question(watched, episode_id)
+            if is_default:
+                dismiss_audio_question(watched, episode_id)
+            else:
+                dismiss_audio_question(watched, episode_id, coordinator=active)
 
 
 def stop_durable_children(
@@ -5736,8 +5973,14 @@ def stop_durable_children(
     active_attempts: set[str],
     failed_attempts: dict[str, web.HTTPBadGateway],
     failed_items: set[str],
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> int:
-    store = sonarr_sync.job_store()
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    store = _coord_store(active)
+    runs_dir = _coord_runs_dir(active)
     record = store.get_job(batch)
     if not record or record.state not in jobs.ACTIVE_JOB_STATES:
         return 0
@@ -5749,16 +5992,31 @@ def stop_durable_children(
             if attempt in active_attempts:
                 continue
             name = child.attempt_backend
-            if name is None and sonarr_sync.RUNS_DIR.exists():
+            if name is None and runs_dir.exists():
+                disk_cards = cards_on_disk() if is_default else cards_on_disk(coordinator=active)
                 name = next(
-                    (card.get("backend") for card in cards_on_disk() if card.get("job_id") == attempt),
+                    (card.get("backend") for card in disk_cards if card.get("job_id") == attempt),
                     None,
                 )
-            cancel_stop_attempt(name, attempt)
-            finish_stopped_child(store, record, child, stopped=True)
+            if is_default:
+                cancel_stop_attempt(name, attempt)
+                finish_stopped_child(store, record, child, stopped=True)
+            else:
+                cancel_stop_attempt(name, attempt, coordinator=active)
+                finish_stopped_child(store, record, child, stopped=True, coordinator=active)
             cancelled += 1
         elif submission := child.submission:
-            observed = sonarr_sync.recover_submission(submission, child)
+            observed = (
+                sonarr_sync.recover_submission(submission, child)
+                if is_default
+                else sonarr_sync.recover_submission(
+                    submission,
+                    child,
+                    store=store,
+                    runs_dir=runs_dir,
+                    engine=active.engine,
+                )
+            )
             if observed.status == "unreachable":
                 raise web.HTTPBadGateway(text=STOP_UNCONFIRMED)
             if attempt := observed.attempt_id:
@@ -5769,18 +6027,33 @@ def stop_durable_children(
                 if attempt in failed_attempts:
                     continue
                 if observed.status in ("queued", "downloading") and attempt not in active_attempts:
-                    cancel_stop_attempt(submission.backend, attempt)
+                    if is_default:
+                        cancel_stop_attempt(submission.backend, attempt)
+                    else:
+                        cancel_stop_attempt(submission.backend, attempt, coordinator=active)
                     cancelled += 1
             if child.request.id in failed_items or child.id in failed_items:
                 continue
-            finish_stopped_child(store, record, child, stopped=True)
+            if is_default:
+                finish_stopped_child(store, record, child, stopped=True)
+            else:
+                finish_stopped_child(store, record, child, stopped=True, coordinator=active)
         else:
-            finish_stopped_child(
-                store,
-                record,
-                child,
-                stopped=child.request.id in active_items or child.id in active_items,
-            )
+            if is_default:
+                finish_stopped_child(
+                    store,
+                    record,
+                    child,
+                    stopped=child.request.id in active_items or child.id in active_items,
+                )
+            else:
+                finish_stopped_child(
+                    store,
+                    record,
+                    child,
+                    stopped=child.request.id in active_items or child.id in active_items,
+                    coordinator=active,
+                )
     return cancelled
 
 
@@ -5934,29 +6207,43 @@ async def pause_job(request):
                 current is not None
                 and current.state in jobs.ACTIVE_JOB_STATES
                 and not coord.has_worker_or_reservation(batch)
-                and (current.request.direct or _durable_record_groups(current, None, set())[0])
+                and (
+                    current.request.direct
+                    or _durable_record_groups(current, None, set(), coordinator=None if is_default else coord)[0]
+                )
             ):
                 with coord.jobs_lock:
                     if not coord.has_worker_or_reservation(batch):
                         reserve = sonarr_sync.reserve_start if is_default else coord.reserve_start
-                        if not reserve(batch, ASKED_AT_ONCE):
+                        if not reserve(batch, _capacity_limit_for(coord)):
                             raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
                         reserved = True
             do_pause(batch, False)
-            if is_default and not coord.pause_all_active:
+            if not coord.pause_all_active:
                 updated = get_store().get_job(batch)
                 if (
                     updated is not None
                     and updated.state in ("waiting", "running")
                     and not coord.has_worker_or_reservation(batch, allow_reserved=batch if reserved else None)
-                    and (updated.request.direct or _durable_record_groups(updated, None, set())[0])
+                    and (
+                        updated.request.direct
+                        or _durable_record_groups(updated, None, set(), coordinator=None if is_default else coord)[0]
+                    )
                 ):
                     handoff = reserved
-                    launch_durable_records(
-                        (updated,),
-                        mark_paused=False,
-                        reserved_batch=batch if reserved else None,
-                    )
+                    if is_default:
+                        launch_durable_records(
+                            (updated,),
+                            mark_paused=False,
+                            reserved_batch=batch if reserved else None,
+                        )
+                    else:
+                        launch_durable_records(
+                            (updated,),
+                            mark_paused=False,
+                            reserved_batch=batch if reserved else None,
+                            coordinator=coord,
+                        )
         finally:
             if reserved and not handoff:
                 (sonarr_sync.release_reserved_start if is_default else coord.release_reserved_start)(batch)
@@ -5975,14 +6262,17 @@ async def pause_all_jobs(request):
             (sonarr_sync.pause_all if is_default else coord.pause_all)()
             return
         (sonarr_sync.resume_all if is_default else coord.resume_all)()
-        if is_default and not coord.pause_all_active:
+        if not coord.pause_all_active:
             pending = [
                 record
-                for record in sonarr_sync.job_store().load()
+                for record in _coord_store(coord).load()
                 if record.state in ("waiting", "running") and not coord.has_worker_or_reservation(record.id)
             ]
             if pending:
-                launch_durable_records(pending, mark_paused=False)
+                if is_default:
+                    launch_durable_records(pending, mark_paused=False)
+                else:
+                    launch_durable_records(pending, mark_paused=False, coordinator=coord)
 
     await asyncio.to_thread(apply)
     return web.json_response({"paused": paused})
@@ -5994,42 +6284,54 @@ async def join_job(
     replace: bool = False,
     sonarr: str = "",
     first: bool = False,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> bool:
     """The episode at the end of its running job's queue (or in its place, if cancelled before its turn); first: next."""
-    if batch not in sonarr_sync.running_jobs:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    running_map = sonarr_sync.running_jobs if is_default else active.running_jobs
+    if batch not in running_map:
         return False
-    inst = sonarr_sync.SONARRS.get(sonarr) if sonarr else None
+    sonarrs_map = _coord_sonarrs(active)
+    inst = sonarrs_map.get(sonarr) if sonarr else None
     if sonarr and not inst:
         return False
 
     def chosen():
-        with sonarr_sync.on_instance(inst):
+        with sonarr_sync.on_coordinator(None if is_default else active), sonarr_sync.on_instance(inst):
             return sonarr_sync.chosen_episodes([episode_id])
 
     try:
         ep = (await asyncio.to_thread(chosen))[0]
     except (requests.RequestException, IndexError):
         return False
-    show = read_config()["series"].get(ep["series"]["tvdbId"]) or {}
-    with sonarr_sync.on_instance(inst):
-        return bool(show.get("service")) and sonarr_sync.add_to_job(batch, ep, show, replace, first)
+    show = (read_config() if is_default else read_config(active))["series"].get(ep["series"]["tvdbId"]) or {}
+    with sonarr_sync.on_coordinator(None if is_default else active), sonarr_sync.on_instance(inst):
+        if is_default:
+            return bool(show.get("service")) and sonarr_sync.add_to_job(batch, ep, show, replace, first)
+        return bool(show.get("service")) and sonarr_sync.add_to_job(batch, ep, show, replace, first, coordinator=active)
 
 
 async def requeue(request):
     """A cancelled episode queued again: back in its job's queue while the job takes episodes, else it starts
     on its own in that job."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     episode_id = int(request.match_info["episode_id"])
     body = await json_object(request)
     batch, run_id = str(body.get("batch") or ""), str(body.get("run") or "")
     if not BATCH_ID.fullmatch(batch) or not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
-    card = sonarr_sync.RUNS_DIR / f"{run_id}.json"
+    card = _coord_runs_dir(coord) / f"{run_id}.json"
     try:
         cancelled = json.loads(await asyncio.to_thread(card.read_text))
     except (OSError, ValueError):
         raise web.HTTPConflict(text="This episode is no longer cancelled. Reload the page to see its latest state.")
     if (
-        cancelled.get("outcome") != "cancelled"
+        not isinstance(cancelled, dict)
+        or cancelled.get("outcome") != "cancelled"
         or cancelled.get("episodeId") != episode_id
         or cancelled.get("batch") != batch
     ):
@@ -6045,7 +6347,7 @@ async def requeue(request):
     audio = (
         cancelled.get("audio_override") if isinstance(cancelled.get("audio_override"), str) else ""
     )  # audio language
-    store = await asyncio.to_thread(sonarr_sync.job_store)
+    store = await asyncio.to_thread(sonarr_sync.job_store if is_default else coord.job_store)
     if await asyncio.to_thread(store.get_job, batch):
         try:
             await asyncio.to_thread(
@@ -6060,9 +6362,13 @@ async def requeue(request):
                 text="This episode is no longer cancelled. Reload the page to see its latest state."
             ) from None
     await asyncio.to_thread(card.unlink, missing_ok=True)
-    if not await join_job(
-        batch, episode_id, replace, sonarr
-    ):  # its job took its last episode: it starts on its own, in that job
+    joined = (
+        await join_job(batch, episode_id, replace, sonarr)
+        if is_default
+        else await join_job(batch, episode_id, replace, sonarr, coordinator=coord)
+    )
+    if not joined:  # its job took its last episode: it starts on its own, in that job
+        coord_kw = {} if is_default else {"coordinator": coord}
         await run_sync_http(
             [episode_id],
             kind="manual",
@@ -6072,24 +6378,29 @@ async def requeue(request):
             **({"video": video} if video else {}),
             **({"audio": audio} if audio else {}),
             **({"sonarr": sonarr} if sonarr else {}),
+            **coord_kw,
         )
     return web.json_response({"queued": episode_id})
 
 
-def forget_runs(keep) -> int:
+def forget_runs(keep, *, coordinator: JobCoordinator | None = None) -> int:
     """Delete attempts from the history (card and log), all but those `keep` says; never a running one.
 
     A card with no end that is not running was cut off by a restart: it goes like a finished one.
     """
+    runs_dir = _coord_runs_dir(coordinator)
+    active_runs = _coord_active_runs(coordinator)
     gone = 0
-    for card in sonarr_sync.RUNS_DIR.glob("*.json"):
+    for card in runs_dir.glob("*.json"):
         try:
             c = json.loads(card.read_text())
         except (OSError, ValueError):
             continue
-        if card.stem in sonarr_sync.EpisodeRun.active or keep(c):
+        if not isinstance(c, dict):
             continue
-        for path in sonarr_sync.RUNS_DIR.glob(f"{card.stem}.*"):
+        if card.stem in active_runs or keep(c):
+            continue
+        for path in runs_dir.glob(f"{card.stem}.*"):
             path.unlink(missing_ok=True)
         gone += 1
     return gone
@@ -6097,6 +6408,7 @@ def forget_runs(keep) -> int:
 
 async def answer_run(request):
     """The person's answer to the question a running download asks (its input_prompt), passed to Downloader."""
+    coord = _coordinator(request)
     run_id = request.match_info["run_id"]
     if not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
@@ -6104,10 +6416,10 @@ async def answer_run(request):
     if not answer or len(answer) > 200:
         raise web.HTTPBadRequest(text="Type the answer first")
     try:
-        card = json.loads((sonarr_sync.RUNS_DIR / f"{run_id}.json").read_text())
+        card = json.loads((_coord_runs_dir(coord) / f"{run_id}.json").read_text())
     except (OSError, ValueError):
         raise web.HTTPNotFound(text=UNKNOWN_DOWNLOAD) from None
-    if run_id not in sonarr_sync.EpisodeRun.active or not card.get("prompt") or not card.get("job_id"):
+    if run_id not in _coord_active_runs(coord) or not card.get("prompt") or not card.get("job_id"):
         raise web.HTTPConflict(
             text="This download is no longer waiting for input. Reload the page to see its latest state."
         )
@@ -6185,12 +6497,19 @@ async def answer_remote_login(request):
 
 
 async def delete_run(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     run_id = request.match_info["run_id"]
     if not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
-    if run_id in sonarr_sync.EpisodeRun.active:
+    if run_id in _coord_active_runs(coord):
         raise web.HTTPConflict(text="This download is running: stop it first")
-    if not await asyncio.to_thread(forget_runs, lambda c: c["id"] != run_id):
+    deleted = (
+        await asyncio.to_thread(forget_runs, lambda c: c["id"] != run_id)
+        if is_default
+        else await asyncio.to_thread(forget_runs, lambda c: c["id"] != run_id, coordinator=coord)
+    )
+    if not deleted:
         raise web.HTTPNotFound(
             text="This download is no longer in the history. Reload the page to see the current history."
         )
@@ -6200,31 +6519,46 @@ async def delete_run(request):
 async def delete_job(request):
     """A job over, out of the history: every attempt of it, as each one's Delete does. One still running or queued in it:
     stop the job first."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     batch = request.match_info["batch"]
     if not BATCH_ID.fullmatch(batch):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
-    record = await asyncio.to_thread(lambda: sonarr_sync.job_store().get_job(batch))
+    record = await asyncio.to_thread(lambda: _coord_store(coord).get_job(batch))
+    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
+    cards = await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
     if (
         (record and record.state in jobs.ACTIVE_JOB_STATES)
-        or any(c.get("batch") == batch for c in sonarr_sync.waiting.values())
-        or any(c.get("batch") == batch and c["outcome"] == "running" for c in await asyncio.to_thread(run_cards))
+        or any(c.get("batch") == batch for c in waiting_map.values())
+        or any(c.get("batch") == batch and c["outcome"] == "running" for c in cards)
     ):
         raise web.HTTPConflict(text="This job is still going on: stop it first")
-    deleted = await asyncio.to_thread(forget_runs, lambda c: c.get("batch") != batch)
+    deleted = (
+        await asyncio.to_thread(forget_runs, lambda c: c.get("batch") != batch)
+        if is_default
+        else await asyncio.to_thread(forget_runs, lambda c: c.get("batch") != batch, coordinator=coord)
+    )
     if not deleted:
         raise web.HTTPNotFound(text="This job is no longer in the history. Reload the page to see the current history.")
     if record and record.request.effective_options.get("kind") == "audio_add":
-        await asyncio.to_thread(dismiss_deleted_audio_questions, record.id)
+        if is_default:
+            await asyncio.to_thread(dismiss_deleted_audio_questions, record.id)
+        else:
+            await asyncio.to_thread(dismiss_deleted_audio_questions, record.id, coordinator=coord)
     return web.json_response({"deleted": deleted})
 
 
-def dismiss_deleted_audio_questions(batch: str) -> None:
-    with sonarr_sync.upgrades_lock, sonarr_sync.jobs_lock:
-        records = sonarr_sync.job_store().load()
+def dismiss_deleted_audio_questions(batch: str, *, coordinator: JobCoordinator | None = None) -> None:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    upgrades_path = _coord_upgrades_file(active)
+    with active.upgrades_lock, active.jobs_lock:
+        records = _coord_store(active).load()
         record = next((job for job in records if job.id == batch), None)
         if record is None or record.state in jobs.ACTIVE_JOB_STATES:
             return
-        watched = read_json(sonarr_sync.UPGRADES_FILE, {})
+        watched = read_json(upgrades_path, {})
         for child in record.children:
             if (
                 child.state in ("cancelled", "stopped")
@@ -6232,15 +6566,25 @@ def dismiss_deleted_audio_questions(batch: str) -> None:
                 and waiting_audio_child(records, episode_id) is None
                 and durable_audio_question(record, child, watched, episode_id)
             ):
-                dismiss_audio_question(watched, episode_id)
+                if is_default:
+                    dismiss_audio_question(watched, episode_id)
+                else:
+                    dismiss_audio_question(watched, episode_id, coordinator=active)
 
 
 async def clear_runs(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     what = (await json_object(request)).get("what")
     if what not in ("failed", "all"):
         raise web.HTTPBadRequest(text="Clear either the failed downloads or all of them")
     keep = (lambda c: c.get("outcome") != "failed") if what == "failed" else (lambda c: False)
-    return web.json_response({"deleted": await asyncio.to_thread(forget_runs, keep)})
+    deleted = (
+        await asyncio.to_thread(forget_runs, keep)
+        if is_default
+        else await asyncio.to_thread(forget_runs, keep, coordinator=coord)
+    )
+    return web.json_response({"deleted": deleted})
 
 
 def latest_runs() -> dict[tuple[int, str], str]:
@@ -6606,16 +6950,31 @@ async def networks(request):
     )
 
 
-def running() -> bool:
+def running(coordinator: JobCoordinator | None = None) -> bool:
     """A sync of every missing episode going; a download asked by hand, by the API, a retry or an upgrade is not one."""
-    return COORDINATOR.is_whole_sync_running()
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    return active.is_whole_sync_running() or (
+        is_default and COORDINATOR is not active and COORDINATOR.is_whole_sync_running()
+    )
 
 
 ASKED_AT_ONCE = 20  # downloads asked by hand or by the API and not over yet: each is a thread
 
 
-def fail_unstarted_downloads(batch: str, episode_ids: list[int], sonarr: str, cause: str, error_code: str) -> None:
-    COORDINATOR.fail_unstarted(batch, episode_ids, sonarr, cause, error_code)
+def fail_unstarted_downloads(
+    batch: str,
+    episode_ids: list[int],
+    sonarr: str,
+    cause: str,
+    error_code: str,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> None:
+    active = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
+    assert active is not None
+    active.fail_unstarted(batch, episode_ids, sonarr, cause, error_code)
 
 
 def run_sync(
@@ -6632,9 +6991,13 @@ def run_sync(
     *,
     after: threading.Thread | None = None,
     reserved_start: str | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> threading.Thread | jobs.Refused | None:
     """A sync in the background: every missing episode, or the ones given. Each episode has
     its own lock, so these runs never download the same one twice."""
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
     if episode_ids and not batch and kind in ("manual", "retry", "upgrade"):
         overrides: dict[str, object] = {}
         if proxy:
@@ -6645,12 +7008,18 @@ def run_sync(
             overrides["audio"] = audio
         if extra is not None:
             overrides["extra"] = extra
-        store = sonarr_sync.job_store()
+        store = _coord_store(active)
         try:
-            sonarr_sync.ensure_durable_store_migrated(store)
+            if is_default:
+                sonarr_sync.ensure_durable_store_migrated(store)
+            else:
+                active.ensure_migrated(store)
             request = download_request(episode_ids, sonarr, kind, replace, numbering, **overrides)
             if reserved_start is None:
-                result = admit_download(store, request, jobs.generate_job_id())
+                if is_default:
+                    result = admit_download(store, request, jobs.generate_job_id())
+                else:
+                    result = admit_download(store, request, jobs.generate_job_id(), coordinator=active)
             else:
                 result = store.admit(request, job_id=reserved_start)
         except jobs.LegacyQueueConversionError:
@@ -6665,16 +7034,20 @@ def run_sync(
         batch = result.job_id
 
     if batch:
-        if sonarr_sync.pause_all_active:
-            with sonarr_sync.jobs_lock:
-                sonarr_sync.paused_jobs.add(batch)
-        sonarr_sync.number_job(batch, kind == "retry")
+        with active.jobs_lock:
+            if active.pause_all_active:
+                active.paused_jobs.add(batch)
+        if is_default:
+            sonarr_sync.number_job(batch, kind == "retry")
+        else:
+            active.number_job(batch, retry=kind == "retry")
 
     def work():
         global last_sync
         try:
             if after is not None:
                 after.join()
+            coord_kw = {} if is_default else {"coordinator": active}
             sonarr_sync.main(
                 episode_ids,
                 replace=replace,
@@ -6686,13 +7059,24 @@ def run_sync(
                 video=video,
                 audio=audio,
                 extra=extra,
+                **coord_kw,
             )
         except Exception as e:
             cause = no_credentials(e)
             print(f"Sync stopped: {type(e).__name__}: {cause}", flush=True)
             if batch and episode_ids:
                 try:
-                    fail_unstarted_downloads(batch, episode_ids, sonarr, cause, getattr(e, "error_code", ""))
+                    if is_default:
+                        fail_unstarted_downloads(batch, episode_ids, sonarr, cause, getattr(e, "error_code", ""))
+                    else:
+                        fail_unstarted_downloads(
+                            batch,
+                            episode_ids,
+                            sonarr,
+                            cause,
+                            getattr(e, "error_code", ""),
+                            coordinator=active,
+                        )
                 except jobs.JobStoreError as error:
                     print(
                         f"Could not record download startup failure: {no_credentials(error)}",
@@ -6700,25 +7084,37 @@ def run_sync(
                     )
         finally:
             if batch:
-                sonarr_sync.release_reserved_start(batch)
-            COORDINATOR.last_sync = last_sync = datetime.now(timezone.utc)
-            clear_sonarr_series_cache()
+                (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
+            now_ts = datetime.now(timezone.utc)
+            active.last_sync = now_ts
+            if is_default:
+                if COORDINATOR is not active:
+                    COORDINATOR.last_sync = now_ts
+                last_sync = now_ts
+                clear_sonarr_series_cache()
 
     thread = threading.Thread(target=work, daemon=True)
     try:
         thread.start()
     except RuntimeError:
         if batch:
-            sonarr_sync.release_reserved_start(batch)
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
         raise
-    COORDINATOR.track_sync_thread(thread, whole_sync=episode_ids is None)
+    active.track_sync_thread(thread, whole_sync=episode_ids is None)
+    if is_default and COORDINATOR is not active:
+        COORDINATOR.track_sync_thread(thread, whole_sync=episode_ids is None)
     return thread
 
 
-async def start_sync(_):
-    if running():
+async def start_sync(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    if running() if is_default else running(coord):
         raise web.HTTPConflict(text="A sync is already running")
-    run_sync()
+    if is_default:
+        run_sync()
+    else:
+        run_sync(coordinator=coord)
     return web.json_response({"running": True})
 
 
@@ -6905,13 +7301,14 @@ def sonarrs_of_series(
     return out, list(only.values())
 
 
-def sonarr_named(name: str) -> dict | None:
+def sonarr_named(name: str, *, coordinator: JobCoordinator | None = None) -> dict | None:
     """The other Sonarr a request names (?sonarr= or "sonarr"); None: the main one."""
     if not name:
         return None
-    if name not in sonarr_sync.SONARRS:
+    sonarrs_map = _coord_sonarrs(coordinator)
+    if name not in sonarrs_map:
         raise web.HTTPBadRequest(text=f"No Sonarr named {name}")
-    return sonarr_sync.SONARRS[name]
+    return dict(sonarrs_map[name])
 
 
 def on_sonarr(inst: dict | None, fn, *args, **kwargs):
@@ -7107,7 +7504,7 @@ def tmdb_episodes(tmdb_id: int) -> list[dict]:
     languages = dict.fromkeys(
         [
             show.get("original_language") or "en",
-            COUNTRY_LANGUAGE.get(sonarr_sync.SETTINGS.get("country", ""), "en"),
+            COUNTRY_LANGUAGE.get(_coord_settings(sonarr_sync.current_coordinator()).get("country", ""), "en"),
             "en",
         ]
     )
@@ -7250,10 +7647,14 @@ def tvdb_titles(tvdb_id: int) -> dict[str, str]:
     reads them for a series set to that language (SkyHook, Sonarr's metadata service; no key). TheTVDB's website now
     shows its English titles whatever language is asked. Sonarr's own come in the series' language: English, unless set
     otherwise in Sonarr 5. Nothing found, or SkyHook unreachable: nothing, never worse than without."""
-    language = TVDB_LANGUAGES.get(COUNTRY_LANGUAGE.get(sonarr_sync.SETTINGS.get("country", ""), ""))
+    coord = sonarr_sync.current_coordinator()
+    is_default = _is_default_coord(coord)
+    settings = _coord_settings(coord)
+    language = TVDB_LANGUAGES.get(COUNTRY_LANGUAGE.get(settings.get("country", ""), ""))
     if not language:
         return {}
-    cache = read_json(TVDB_TITLES, {})
+    cache_path = TVDB_TITLES if is_default else coord.data_dir() / "tvdb_titles.json"
+    cache = read_json(cache_path, {})
     key = f"{tvdb_id}:{language}:skyhook"  # since the website stopped giving translations
     hit = cache.get(key)
     if hit and datetime.now(timezone.utc) - datetime.fromisoformat(hit["checked"]) < timedelta(days=TVDB_TITLES_DAYS):
@@ -7283,7 +7684,7 @@ def tvdb_titles(tvdb_id: int) -> dict[str, str]:
         english = read("eng")
         titles = {code: name for code, name in titles.items() if name.casefold() != english.get(code, "").casefold()}
     cache[key] = {"checked": datetime.now(timezone.utc).isoformat(), "titles": titles}
-    write_atomic(TVDB_TITLES, json.dumps(cache))
+    write_atomic(cache_path, json.dumps(cache))
     return titles
 
 
@@ -7689,8 +8090,12 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
 
 def list_titles(show: dict) -> list[dict]:
     """The series' titles on its service, with its profile, proxy and service options: nothing downloaded."""
-    params = sonarr_sync.serve_params(show, read_config())
-    return sonarr_sync.ENGINE.catalogue.list_titles(show["service"], str(show["title"]), options=params).titles
+    coord = sonarr_sync.current_coordinator()
+    is_default = _is_default_coord(coord)
+    cfg = read_config() if is_default else read_config(coord)
+    eng = _coord_engine(coord)
+    params = sonarr_sync.serve_params(show, cfg, eng)
+    return eng.catalogue.list_titles(show["service"], str(show["title"]), options=params).titles
 
 
 SEASON_MAP_FROM = 3  # episodes listed, at least, for a season map to be suggested
@@ -8137,8 +8542,11 @@ def keep_service_list(
 ) -> str | None:
     """The listing, each season's best quality there (season_qualities) and the seasons found on other services
     (seasons_elsewhere): a listing without them keeps the last ones for the same service and URL."""
+    coord = sonarr_sync.current_coordinator()
+    is_default = _is_default_coord(coord)
+    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
     with service_lists_lock:
-        lists = read_json(SERVICE_LISTS, {})
+        lists = read_json(lists_path, {})
         now = datetime.now(timezone.utc).isoformat()
         was = lists.get(str(tvdb))
         if expected_checked is not None and (not same_listing(was, show) or was.get("checked") != expected_checked):
@@ -8178,7 +8586,7 @@ def keep_service_list(
             "matching": SERVICE_LIST_MATCHING,
             **kept,
         }
-        write_atomic(SERVICE_LISTS, json.dumps(lists))
+        write_atomic(lists_path, json.dumps(lists))
         return lists[str(tvdb)]["checked"]
 
 
@@ -8204,15 +8612,21 @@ sonarr_sync.find_by_title = title_matches
 
 def release_learned(tvdb: int, at: str, day: int) -> bool:
     """A release time the sync learnt (release_learn): in the series' settings, as if typed on its page. Whether it wrote it."""
-    with CONFIG_LOCK:
-        config = read_config()
+    coord = sonarr_sync.current_coordinator()
+    is_default = _is_default_coord(coord)
+    lock = CONFIG_LOCK if is_default else coord.config_store.lock
+    with lock:
+        config = read_config() if is_default else read_config(coord)
         show = config["series"].get(tvdb)
         if not show or show.get("release_time"):
             return False  # gone, or set meanwhile: never over one set by hand
         show["release_time"] = at
         if day:
             show["release_day"] = day
-        write_config(config)
+        if is_default:
+            write_config(config)
+        else:
+            coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
     return True
 
 
@@ -8249,10 +8663,14 @@ def same_listing(hit: dict | None, show: dict) -> bool:
 async def service_list(request):
     """The series' last check of what its service has, whatever its age (the page says it), for the service and
     URL it has now: the weekly refresh keeps it current."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     tvdb = request.match_info["tvdb"]
-    lists = await asyncio.to_thread(read_json_cached, SERVICE_LISTS, {})
+    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    lists = await asyncio.to_thread(read_json_cached, lists_path, {})
     hit = lists.get(tvdb)
-    show = (_read_config_raw().get("series") or {}).get(int(tvdb)) or {}
+    cfg = _read_config_raw() if is_default else coord.config_store.read_copy()
+    show = (cfg.get("series") or {}).get(int(tvdb)) or {}
     return web.json_response(hit if same_listing(hit, show) else None)
 
 
@@ -8524,6 +8942,8 @@ async def start_service_check(_):
 
 
 async def probe(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     body = await json_object(request)
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
@@ -8531,7 +8951,8 @@ async def probe(request):
     # the page holds a proxy's credentials masked: the saved series' are put back, as on save, a Sonarr renamed in the
     # page found by the Sonarr list it sends. Set Up's Check names it by savedTvdbId alone: a tvdbId also keeps the
     # listing and searches the other services
-    saved, config = body.get("tvdbId") or body.get("savedTvdbId"), read_config()
+    saved = body.get("tvdbId") or body.get("savedTvdbId")
+    config = read_config() if is_default else read_config(coord)
     real_series(
         show,
         config["series"].get(int(saved)) if saved else None,
@@ -8542,43 +8963,92 @@ async def probe(request):
         "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()},
     }
     inst = None
+    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+
+    def _run_scoped(fn, *args, **kwargs):
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return fn(*args, **kwargs)
+
     try:
-        inst = sonarr_named(str(body.get("sonarr") or ""))  # a series in another Sonarr only: its episodes there
-        found = await asyncio.to_thread(
-            on_sonarr,
-            inst,
-            probe_series,
-            show,
-            int(body.get("seriesId") or 0),
-            str(body.get("title") or ""),
-            True,
-        )
+        inst = sonarr_named(
+            str(body.get("sonarr") or ""),
+            **({} if is_default else {"coordinator": coord}),
+        )  # a series in another Sonarr only: its episodes there
+        if is_default:
+            found = await asyncio.to_thread(
+                on_sonarr,
+                inst,
+                probe_series,
+                show,
+                int(body.get("seriesId") or 0),
+                str(body.get("title") or ""),
+                True,
+            )
+        else:
+            found = await asyncio.to_thread(
+                _run_scoped,
+                on_sonarr,
+                inst,
+                probe_series,
+                show,
+                int(body.get("seriesId") or 0),
+                str(body.get("title") or ""),
+                True,
+            )
         if body.get("tvdbId"):
-            checked = await asyncio.to_thread(keep_service_list, int(body["tvdbId"]), show, found)
+            if is_default:
+                checked = await asyncio.to_thread(keep_service_list, int(body["tvdbId"]), show, found)
+            else:
+                checked = await asyncio.to_thread(_run_scoped, keep_service_list, int(body["tvdbId"]), show, found)
             try:
-                found["elsewhere"] = await asyncio.to_thread(
-                    on_sonarr,
-                    inst,
-                    seasons_elsewhere,
-                    show,
-                    {
-                        "id": int(body.get("seriesId") or 0),
-                        "title": str(body.get("title") or ""),
-                    },
-                    found,
-                )
+                if is_default:
+                    found["elsewhere"] = await asyncio.to_thread(
+                        on_sonarr,
+                        inst,
+                        seasons_elsewhere,
+                        show,
+                        {
+                            "id": int(body.get("seriesId") or 0),
+                            "title": str(body.get("title") or ""),
+                        },
+                        found,
+                    )
+                else:
+                    found["elsewhere"] = await asyncio.to_thread(
+                        _run_scoped,
+                        on_sonarr,
+                        inst,
+                        seasons_elsewhere,
+                        show,
+                        {
+                            "id": int(body.get("seriesId") or 0),
+                            "title": str(body.get("title") or ""),
+                        },
+                        found,
+                    )
             except (EngineError, requests.RequestException, ValueError) as err:
                 found["elsewhere_error"] = no_credentials(err)
-                found["elsewhere"] = read_json(SERVICE_LISTS, {}).get(str(body["tvdbId"]), {}).get("elsewhere", {})
+                found["elsewhere"] = read_json(lists_path, {}).get(str(body["tvdbId"]), {}).get("elsewhere", {})
             else:
-                await asyncio.to_thread(
-                    keep_service_list,
-                    int(body["tvdbId"]),
-                    show,
-                    found,
-                    elsewhere=found["elsewhere"],
-                    expected_checked=checked,
-                )
+                if is_default:
+                    await asyncio.to_thread(
+                        keep_service_list,
+                        int(body["tvdbId"]),
+                        show,
+                        found,
+                        elsewhere=found["elsewhere"],
+                        expected_checked=checked,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        _run_scoped,
+                        keep_service_list,
+                        int(body["tvdbId"]),
+                        show,
+                        found,
+                        elsewhere=found["elsewhere"],
+                        expected_checked=checked,
+                    )
         return web.json_response({**found, "checked": datetime.now(timezone.utc).isoformat()})
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
@@ -8656,20 +9126,24 @@ async def leftover_action(request):
 # ---- Web Push: this device's notifications ----
 
 
-async def push_key(_):
+async def push_key(request):
+    coord = _coordinator(request)
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
     return web.json_response(
         {
-            "key": await asyncio.to_thread(sonarr_sync.PUSH.public_key),
-            "devices": len(sonarr_sync.PUSH.subscriptions()),
+            "key": await asyncio.to_thread(push.public_key),
+            "devices": len(push.subscriptions()),
         }
     )
 
 
 async def push_subscribe(request):
+    coord = _coordinator(request)
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
     body = await json_object(request)
     try:
         await asyncio.to_thread(
-            sonarr_sync.PUSH.subscribe,
+            push.subscribe,
             body.get("subscription") or {},
             str(body.get("label") or ""),
         )
@@ -8677,25 +9151,34 @@ async def push_subscribe(request):
         raise web.HTTPBadRequest(text=no_credentials(e))
     except OSError as e:
         raise web.HTTPServiceUnavailable(text=f"Could not read the list of devices: {no_credentials(e)}")
-    return web.json_response({"devices": len(sonarr_sync.PUSH.subscriptions())})
+    return web.json_response({"devices": len(push.subscriptions())})
 
 
 async def push_unsubscribe(request):
+    coord = _coordinator(request)
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
     try:
         await asyncio.to_thread(
-            sonarr_sync.PUSH.unsubscribe,
+            push.unsubscribe,
             str((await json_object(request)).get("endpoint") or ""),
         )
     except OSError as e:
         raise web.HTTPServiceUnavailable(text=f"Could not read the list of devices: {no_credentials(e)}")
-    return web.json_response({"devices": len(sonarr_sync.PUSH.subscriptions())})
+    return web.json_response({"devices": len(push.subscriptions())})
 
 
 # ---- The bell: every notification, the actions waiting for the person first ----
 
 
-async def inbox(_):
-    box = await asyncio.to_thread(sonarr_sync.read_inbox)
+async def inbox(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+
+    def _read():
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return sonarr_sync.read_inbox()
+
+    box = await asyncio.to_thread(sonarr_sync.read_inbox if is_default else _read)
     read_at = box.get("read_at") or ""
     return web.json_response(
         {
@@ -8707,38 +9190,51 @@ async def inbox(_):
 
 
 async def inbox_action(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     if request.match_info["action"] == "read":
         change = lambda box: box.update(read_at=datetime.now(timezone.utc).isoformat())
     else:  # clear
         change = lambda box: box.update(
             items=[i for i in box["items"] if (i.get("action") and not i["action"].get("done"))]
         )
-    await asyncio.to_thread(sonarr_sync.change_inbox, change)
+    if is_default:
+        await asyncio.to_thread(sonarr_sync.change_inbox, change)
+    else:
+
+        def _mutate():
+            with sonarr_sync.on_coordinator(coord):
+                sonarr_sync.change_inbox(change)
+
+        await asyncio.to_thread(_mutate)
     return await inbox(request)
 
 
 async def push_test(request):
+    coord = _coordinator(request)
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
     endpoint = str((await json_object(request)).get("endpoint") or "")
     sent = await asyncio.to_thread(
-        sonarr_sync.PUSH.send,
+        push.send,
         "DownStream test",
         "Notifications will show up here.",
         endpoint or None,
     )
     if not sent:
         raise web.HTTPBadGateway(
-            text=f"The message did not go through ({sonarr_sync.PUSH.last_error or 'this device is no longer subscribed'}): turn notifications off and on again"
+            text=f"The message did not go through ({push.last_error or 'this device is no longer subscribed'}): turn notifications off and on again"
         )
     return web.json_response({"sent": sent})
 
 
-def last_attempts(ids: list[int], batch: str, instance: str):
+def last_attempts(ids: list[int], batch: str, instance: str, *, coordinator: JobCoordinator | None = None):
     """The cards of the episodes' last attempts in that Sonarr ("" the main one; its episode ids are its own),
     newest first: each episode's last one decides."""
-    if not sonarr_sync.RUNS_DIR.exists():
+    if not _coord_runs_dir(coordinator).exists():
         return
     seen = set()
-    for card in cards_on_disk():
+    disk_cards = cards_on_disk() if _is_default_coord(coordinator) else cards_on_disk(coordinator=coordinator)
+    for card in disk_cards:
         episode = card.get("episodeId")
         if (
             episode not in ids
@@ -8751,12 +9247,18 @@ def last_attempts(ids: list[int], batch: str, instance: str):
         yield card
 
 
-def retried_numbering(ids: list[int], batch: str, instance: str) -> dict | None:
+def retried_numbering(
+    ids: list[int], batch: str, instance: str, *, coordinator: JobCoordinator | None = None
+) -> dict | None:
     """The numbering a download was given for itself (from the page: by title, or set for it), which a retry
     of it repeats; None when its last attempt used the series' own. The episodes of one retry come from one
     job, given one numbering: the first found stands for them all."""
     numbering = next(
-        (card["numbering"] for card in last_attempts(ids, batch, instance) if card.get("numbering") is not None),
+        (
+            card["numbering"]
+            for card in last_attempts(ids, batch, instance, coordinator=coordinator)
+            if card.get("numbering") is not None
+        ),
         None,
     )
     return (
@@ -8764,51 +9266,67 @@ def retried_numbering(ids: list[int], batch: str, instance: str) -> dict | None:
     )  # JSON made its season numbers text
 
 
-def retried_replace(ids: list[int], batch: str, instance: str) -> bool:
+def retried_replace(ids: list[int], batch: str, instance: str, *, coordinator: JobCoordinator | None = None) -> bool:
     """Whether the attempts a retry repeats were picked with Replace anyway: the retry replaces too (an attempt
     the library kept the same file for is otherwise kept again)."""
-    return any(card.get("replace") is True for card in last_attempts(ids, batch, instance))
+    return any(card.get("replace") is True for card in last_attempts(ids, batch, instance, coordinator=coordinator))
 
 
-def retried_audio(ids: list[int], batch: str, instance: str) -> str:
+def retried_audio(ids: list[int], batch: str, instance: str, *, coordinator: JobCoordinator | None = None) -> str:
     """The audio language a download was asked in (the API's "audio"), which a retry of it asks again; "" for the series' own."""
     return next(
         (
             card["audio_override"]
-            for card in last_attempts(ids, batch, instance)
+            for card in last_attempts(ids, batch, instance, coordinator=coordinator)
             if isinstance(card.get("audio_override"), str)
         ),
         "",
     )
 
 
-def retried_alike(ids: list[int], instance: str) -> tuple[dict | None, bool, str] | None:
+def retried_alike(
+    ids: list[int], instance: str, *, coordinator: JobCoordinator | None = None
+) -> tuple[dict | None, bool, str] | None:
     """The numbering, Replace anyway and audio language an API retry repeats: its episodes' own last attempts',
     None when they differ (episodes of different jobs: one's numbering can't stand for another's)."""
+    is_default = _is_default_coord(coordinator)
     picks = [
         (
-            retried_numbering([i], "", instance),
-            retried_replace([i], "", instance),
-            retried_audio([i], "", instance),
+            retried_numbering([i], "", instance)
+            if is_default
+            else retried_numbering([i], "", instance, coordinator=coordinator),
+            retried_replace([i], "", instance)
+            if is_default
+            else retried_replace([i], "", instance, coordinator=coordinator),
+            retried_audio([i], "", instance)
+            if is_default
+            else retried_audio([i], "", instance, coordinator=coordinator),
         )
         for i in ids
     ]
     return picks[0] if all(p == picks[0] for p in picks) else None
 
 
-def cdm_refusal(ids: list[int]) -> str:
+def cdm_refusal(ids: list[int], *, coordinator: JobCoordinator | None = None) -> str:
     """Why these episodes can't be downloaded: a service among theirs has no CDM at all. Sonarr is asked
     which series they belong to only when a series' service lacks one."""
-    config = read_config()
+    is_default = _is_default_coord(coordinator)
+    config = read_config() if is_default else read_config(coordinator)
     shows = {tvdb: s for tvdb, s in config["series"].items() if s.get("service")}
     services = {s["service"] for s in shows.values()} | {
         p["service"] for s in shows.values() for p in (s.get("season_pages") or {}).values() if p.get("service")
     }
-    lacking = {svc: why for svc in services if (why := sonarr_sync.no_cdm(svc, config))}
+    eng = _coord_engine(coordinator)
+    lacking = {
+        svc: why
+        for svc in services
+        if (why := (sonarr_sync.no_cdm(svc, config) if is_default else sonarr_sync.no_cdm(svc, config, engine=eng)))
+    }
     if not lacking:
         return ""
     try:
-        episodes = sonarr_sync.chosen_episodes(ids)
+        with sonarr_sync.on_coordinator(None if is_default else coordinator):
+            episodes = sonarr_sync.chosen_episodes(ids)
     except requests.RequestException as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e, (sonarr_sync.instance() or {}).get("name", "")))
     pages = [
@@ -8908,27 +9426,46 @@ def admit_download(
     )
 
 
-def start_admitted_direct_download(result: jobs.Added) -> None:
+def start_admitted_direct_download(result: jobs.Added, *, coordinator: JobCoordinator | None = None) -> None:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
     try:
-        thread = sonarr_sync.start_direct_worker(result.job_id)
+        thread = (
+            sonarr_sync.start_direct_worker(result.job_id)
+            if is_default
+            else sonarr_sync.start_direct_worker(result.job_id, coordinator=active)
+        )
         if thread is not None:
-            COORDINATOR.track_sync_thread(thread)
+            active.track_sync_thread(thread)
+            if is_default and COORDINATOR is not active:
+                COORDINATOR.track_sync_thread(thread)
     finally:
-        sonarr_sync.release_reserved_start(result.job_id)
+        (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
 
 
-def start_admitted_download(result: jobs.Added, ids: list[int], **options) -> None:
+def start_admitted_download(
+    result: jobs.Added,
+    ids: list[int],
+    *,
+    coordinator: JobCoordinator | None = None,
+    **options,
+) -> None:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    coord_kw = {} if is_default else {"coordinator": active}
     thread = None
     try:
         if options.get("kind") == "audio_add":
-            thread = add_audio_soon(ids, options["audio"], batch=result.job_id)
+            thread = add_audio_soon(ids, options["audio"], batch=result.job_id, **coord_kw)
         else:
-            thread = run_sync(ids, batch=result.job_id, **options)
+            thread = run_sync(ids, batch=result.job_id, **options, **coord_kw)
         if isinstance(thread, jobs.Refused):
             raise admission_refusal(thread)
     finally:
         if not isinstance(thread, threading.Thread):
-            sonarr_sync.release_reserved_start(result.job_id)
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
 
 
 async def request_admission(
@@ -8938,12 +9475,15 @@ async def request_admission(
     ids: list[int],
     *,
     check_new_job: Callable[[], None],
+    coordinator: JobCoordinator | None = None,
     **options,
 ) -> jobs.AdmissionResult:
+    is_default = _is_default_coord(coordinator)
+    coord_kw = {} if is_default else {"coordinator": coordinator}
     launch = (
-        start_admitted_direct_download
+        functools.partial(start_admitted_direct_download, **coord_kw)
         if normalized.direct
-        else functools.partial(start_admitted_download, ids=ids, **options)
+        else functools.partial(start_admitted_download, ids=ids, **coord_kw, **options)
     )
     started_at = datetime.now(timezone.utc)
     candidate = batch or jobs.generate_job_id(started_at)
@@ -8960,6 +9500,7 @@ async def request_admission(
                 deadline=deadline,
                 cancel_event=cancelled,
                 check_new_job=check_new_job,
+                **coord_kw,
             ),
             timeout=ADMISSION_TIMEOUT,
         )
@@ -8987,8 +9528,9 @@ async def request_admission(
     return result
 
 
-async def run_sync_http(ids: list[int], **options) -> None:
-    result = await asyncio.to_thread(run_sync, ids, **options)
+async def run_sync_http(ids: list[int], *, coordinator: JobCoordinator | None = None, **options) -> None:
+    coord_kw = {} if _is_default_coord(coordinator) else {"coordinator": coordinator}
+    result = await asyncio.to_thread(run_sync, ids, **options, **coord_kw)
     if isinstance(result, jobs.Refused):
         raise admission_refusal(result)
 
@@ -9009,18 +9551,33 @@ def v1_download_request(ids: list[int], options: dict) -> jobs.NormalizedJobRequ
     )
 
 
-async def admit_v1_download(ids: list[int], check_new_job: Callable[[], None], **options) -> dict[str, str]:
+async def admit_v1_download(
+    ids: list[int],
+    check_new_job: Callable[[], None],
+    *,
+    coordinator: JobCoordinator | None = None,
+    **options,
+) -> dict[str, str]:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    coord_kw = {} if is_default else {"coordinator": active}
     normalized = v1_download_request(ids, options)
     try:
-        store = await asyncio.to_thread(sonarr_sync.job_store)
-        await asyncio.to_thread(sonarr_sync.ensure_durable_store_migrated, store)
+        store = await asyncio.to_thread(sonarr_sync.job_store if is_default else active.job_store)
+        await asyncio.to_thread(
+            sonarr_sync.ensure_durable_store_migrated if is_default else active.ensure_migrated,
+            store,
+        )
         if run_sync is _durable_run_sync:
-            result = await request_admission(store, normalized, "", ids, check_new_job=check_new_job, **options)
+            result = await request_admission(
+                store, normalized, "", ids, check_new_job=check_new_job, **coord_kw, **options
+            )
         else:
             result = await asyncio.to_thread(store.check_admission, normalized)
             if result is None:
                 await asyncio.to_thread(check_new_job)
-                result = await asyncio.to_thread(run_sync, ids, **options)
+                result = await asyncio.to_thread(run_sync, ids, **options, **coord_kw)
     except jobs.LegacyQueueConversionError:
         raise admission_refusal(jobs.ADMISSION_MIGRATION_REFUSAL) from None
     except jobs.JobStoreError:
@@ -9038,7 +9595,13 @@ def admit_v1_grouped_downloads(
     deadline: float,
     cancelled: threading.Event,
     audio_add: tuple[list[int], str] | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> dict:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    coord_kw = {} if is_default else {"coordinator": active}
     if audio_add is not None and add_audio_soon is _durable_add_audio_soon:
         ids, audio = audio_add
         groups = [*groups, (ids, {"kind": "audio_add", "audio": audio})]
@@ -9051,10 +9614,10 @@ def admit_v1_grouped_downloads(
     def check(
         records: tuple[jobs.DownstreamJob, ...],
     ) -> list[jobs.AlreadyQueued | None]:
-        active = [record for record in records if record.state in jobs.ACTIVE_JOB_STATES]
+        active_records = [record for record in records if record.state in jobs.ACTIVE_JOB_STATES]
         prior = []
         for request in requests:
-            result = jobs._existing_admission(active, request)
+            result = jobs._existing_admission(active_records, request)
             if isinstance(result, jobs.Refused):
                 raise admission_refusal(result)
             prior.append(result)
@@ -9095,9 +9658,9 @@ def admit_v1_grouped_downloads(
         slots = {result.job_id for result in results if isinstance(result, jobs.Added)}
         if audio_batch is not None:
             slots.add(audio_batch)
-        outcome = sonarr_sync.COORDINATOR.reserve_slots(
+        outcome = active.reserve_slots(
             slots,
-            limit=_capacity_limit_for(sonarr_sync.COORDINATOR),
+            limit=_capacity_limit_for(active),
             deadline=deadline,
             cancel_event=cancelled,
         )
@@ -9108,16 +9671,16 @@ def admit_v1_grouped_downloads(
         pending.update(slots)
 
     try:
-        store = sonarr_sync.job_store() if requests else None
+        store = _coord_store(active) if requests else None
         if store is not None:
-            snapshot = sonarr_sync.ensure_durable_store_migrated(store)
+            snapshot = sonarr_sync.ensure_durable_store_migrated(store) if is_default else active.ensure_migrated(store)
             results.extend(result for result in check(snapshot) if result is not None)
         if audio_add or len(results) != len(requests):
             try:
                 check_new_job()
             except web.HTTPException as error:
                 refusal = error
-        with sonarr_sync.jobs_lock:
+        with active.jobs_lock:
             if store is not None and len(results) != len(requests):
                 store._update(merge, before_write=reserve)
             if audio_batch is not None and audio_batch not in pending:
@@ -9125,16 +9688,16 @@ def admit_v1_grouped_downloads(
         for (ids, options), result in zip(groups, results):
             if isinstance(result, jobs.Added):
                 pending.remove(result.job_id)
-                start_admitted_download(result, ids, **options)
+                start_admitted_download(result, ids, **coord_kw, **options)
         if audio_add is not None and audio_batch is not None:
-            add_audio_soon(*audio_add, batch=audio_batch)
+            add_audio_soon(*audio_add, batch=audio_batch, **coord_kw)
     except jobs.LegacyQueueConversionError:
         raise admission_refusal(jobs.ADMISSION_MIGRATION_REFUSAL) from None
     except jobs.JobStoreError:
         raise admission_refusal(jobs.ADMISSION_PERSISTENCE_FAILURE) from None
     finally:
         for job_id in pending:
-            sonarr_sync.release_reserved_start(job_id)
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(job_id)
 
     if len(results) <= 1:
         return {"outcome": results[0].outcome, "job_id": results[0].job_id} if results else {}
@@ -9149,7 +9712,11 @@ async def admit_v1_audio_groups(
     groups: list[tuple[list[int], dict]],
     check_new_job: Callable[[], None],
     audio_add: tuple[list[int], str] | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> dict:
+    is_default = _is_default_coord(coordinator)
+    coord_kw = {} if is_default else {"coordinator": coordinator}
     durable = run_sync is _durable_run_sync and add_audio_soon is _durable_add_audio_soon
     if audio_add or (len(groups) > 1 and run_sync is _durable_run_sync):
         cancelled = threading.Event()
@@ -9162,6 +9729,7 @@ async def admit_v1_audio_groups(
                 deadline,
                 cancelled,
                 audio_add,
+                **coord_kw,
             )
         )
         try:
@@ -9175,7 +9743,7 @@ async def admit_v1_audio_groups(
                 await operation
             raise
         return result if durable else {}
-    results = [await admit_v1_download(ids, check_new_job, **options) for ids, options in groups]
+    results = [await admit_v1_download(ids, check_new_job, **coord_kw, **options) for ids, options in groups]
     return results[0] if len(results) == 1 else {}
 
 
@@ -9283,7 +9851,7 @@ def direct_options(raw: object, specs: list[dict]) -> dict[str, object]:
     return result
 
 
-def direct_request(body: dict) -> jobs.NormalizedJobRequest:
+def direct_request(body: dict, *, coordinator: JobCoordinator | None = None) -> jobs.NormalizedJobRequest:
     if body.keys() - DIRECT_FIELDS:
         raise web.HTTPBadRequest(text="Unknown direct request field")
     service, title, raw = body.get("service"), body.get("titleId"), body.get("items")
@@ -9307,14 +9875,15 @@ def direct_request(body: dict) -> jobs.NormalizedJobRequest:
         items.append(jobs.DirectItemRequest(identifier, selector, label))
     try:
         selected = jobs.DirectDownloadRequest(service, title, tuple(items), output_dir=body.get("outputDir"))
-        normalized = selected.to_normalized_request(sonarr_sync.DOWNLOADS)
+        normalized = selected.to_normalized_request(_coord_downloads_dir(coordinator))
     except jobs.DirectRequestValidationError as error:
         raise web.HTTPBadRequest(text=str(error)) from error
     dl = direct_options(body.get("options", {}), options.dl_specs())
     if "--server" in dl and dl.get("--remote") is not True:
         raise web.HTTPBadRequest(text="--server requires --remote")
+    eng = _coord_engine(coordinator)
     if dl.get("--remote") is True:
-        configured = list(sonarr_sync.ENGINE.system.config().remote_services)
+        configured = list(eng.system.config().remote_services)
         target = dl.get("--server") or (configured[0] if len(configured) == 1 else None)
         if not target:
             msg = (
@@ -9326,7 +9895,7 @@ def direct_request(body: dict) -> jobs.NormalizedJobRequest:
         if target not in configured:
             raise web.HTTPBadRequest(text="Unknown remote server")
         server = next(
-            (s for s in sonarr_sync.ENGINE.catalogue.list_relay_services() if s.name == target),
+            (s for s in eng.catalogue.list_relay_services() if s.name == target),
             None,
         )
         if server is None:
@@ -9334,7 +9903,7 @@ def direct_request(body: dict) -> jobs.NormalizedJobRequest:
         dl = {**dl, "--server": target}
         catalog = server.services
     else:
-        catalog = sonarr_sync.ENGINE.catalogue.list_services().services
+        catalog = eng.catalogue.list_services().services
     matched = next((s for s in catalog if s.get("tag") == normalized.service), None)
     if matched is None:
         raise web.HTTPBadRequest(text="Unknown service")
@@ -9348,20 +9917,35 @@ def direct_request(body: dict) -> jobs.NormalizedJobRequest:
     )
 
 
-def check_direct_job(request: jobs.NormalizedJobRequest) -> None:
+def check_direct_job(request: jobs.NormalizedJobRequest, *, coordinator: JobCoordinator | None = None) -> None:
+    is_default = _is_default_coord(coordinator)
     dl = request.effective_options["options"]
     if request.service and isinstance(dl, Mapping) and "--cdm" not in dl and dl.get("--remote") is not True:
-        if why := sonarr_sync.no_cdm(request.service):
+        why = (
+            sonarr_sync.no_cdm(request.service)
+            if is_default
+            else sonarr_sync.no_cdm(request.service, engine=_coord_engine(coordinator))
+        )
+        if why:
             raise web.HTTPBadRequest(text=why)
-    if why := still_on_serve([], direct=request):
+    why = (
+        still_on_serve([], direct=request)
+        if is_default
+        else still_on_serve([], direct=request, coordinator=coordinator)
+    )
+    if why:
         raise web.HTTPConflict(text=why)
 
 
-def direct_retry(body: dict) -> jobs.Added | jobs.AlreadyQueued:
+def direct_retry(body: dict, *, coordinator: JobCoordinator | None = None) -> jobs.Added | jobs.AlreadyQueued:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    coord_kw = {} if is_default else {"coordinator": active}
     batch = body.get("batch")
     if body.keys() - {"batch", "retry", "itemIds"} or not isinstance(batch, str) or not BATCH_ID.fullmatch(batch):
         raise web.HTTPBadRequest(text="Invalid direct retry")
-    store = sonarr_sync.job_store()
+    store = _coord_store(active)
     record = store.get_job(batch)
     if not record or not record.request.direct:
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
@@ -9381,36 +9965,44 @@ def direct_retry(body: dict) -> jobs.Added | jobs.AlreadyQueued:
     normalized = dataclasses.replace(record.request, items=tuple(c.request for c in children))
     if jobs.activity_retry_duplicate(record, normalized):
         return jobs.AlreadyQueued(batch)
-    check_direct_job(normalized)
-    staged = stage_activity_retry(store, batch, normalized)
+    check_direct_job(normalized, **coord_kw)
+    staged = stage_activity_retry(store, batch, normalized, **coord_kw)
     if isinstance(staged, jobs.AlreadyQueued):
         return staged
     reserved, before, updated = staged
     added = jobs.Added(batch)
     try:
-        start_admitted_direct_download(added)
+        start_admitted_direct_download(added, **coord_kw)
     except Exception:
-        rollback_activity_retry(store, before, updated, {i.id for i in normalized.items})
+        rollback_activity_retry(store, before, updated, {i.id for i in normalized.items}, **coord_kw)
         raise
     finally:
         if reserved:
-            sonarr_sync.release_reserved_start(batch)
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
     return added
 
 
-async def direct_download(body: dict) -> web.Response:
+async def direct_download(body: dict, *, coordinator: JobCoordinator | None = None) -> web.Response:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    coord_kw = {} if is_default else {"coordinator": active}
     if body.get("retry") is True:
-        result = await asyncio.to_thread(direct_retry, body)
+        result = await asyncio.to_thread(direct_retry, body, **coord_kw)
     else:
-        normalized = await asyncio.to_thread(direct_request, body)
-        store = await asyncio.to_thread(sonarr_sync.job_store)
-        await asyncio.to_thread(sonarr_sync.ensure_durable_store_migrated, store)
+        normalized = await asyncio.to_thread(direct_request, body, **coord_kw)
+        store = await asyncio.to_thread(sonarr_sync.job_store if is_default else active.job_store)
+        await asyncio.to_thread(
+            sonarr_sync.ensure_durable_store_migrated if is_default else active.ensure_migrated,
+            store,
+        )
         result = await request_admission(
             store,
             normalized,
             "",
             [],
-            check_new_job=functools.partial(check_direct_job, normalized),
+            check_new_job=functools.partial(check_direct_job, normalized, **coord_kw),
+            **coord_kw,
         )
     if isinstance(result, jobs.Refused):
         raise admission_refusal(result)
@@ -9435,11 +10027,14 @@ def file_changed(found_for: dict[int, int]) -> str:
 
 
 async def _download(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    coord_kw = {} if is_default else {"coordinator": coord}
     body = await json_object(request)
     if DIRECT_ONLY_KEYS.intersection(body) and SONARR_KEYS.intersection(body):
         raise web.HTTPBadRequest(text="Choose a direct or a Sonarr download")
     if not SONARR_KEYS.intersection(body) and (DIRECT_KEYS.intersection(body) or body.get("retry") is True):
-        return await direct_download(body)
+        return await direct_download(body, **coord_kw)
     ids = body.get("episodeIds")
     if not isinstance(ids, list) or not ids or not all(type(i) is int and i > 0 for i in ids):
         raise web.HTTPBadRequest(text="Pick at least one episode")
@@ -9475,7 +10070,9 @@ async def _download(request):
         raw_service = body.get("service")
         if raw_service is not None and not isinstance(raw_service, str):
             raise web.HTTPBadRequest(text="Expected a service name")
-        known = await _run_ui_sync(known_services)
+        known = await _run_ui_sync(
+            (lambda: known_services()) if is_default else (lambda: _known_services_for_coord(coord))
+        )
         extra = {
             "options": check_options(real_options(raw_options or {}, {}), options.dl_specs(), "this download"),
             "service_options": check_options(
@@ -9485,12 +10082,15 @@ async def _download(request):
                 free=True,
             ),
         }
-    store = await asyncio.to_thread(sonarr_sync.job_store)
-    await asyncio.to_thread(sonarr_sync.ensure_durable_store_migrated, store)
+    store = await asyncio.to_thread(sonarr_sync.job_store if is_default else coord.job_store)
+    await asyncio.to_thread(
+        sonarr_sync.ensure_durable_store_migrated if is_default else coord.ensure_migrated,
+        store,
+    )
     previous = await asyncio.to_thread(store.get_job, batch) if batch else None
     if previous and previous.request.direct:
         raise web.HTTPBadRequest(text="Use itemIds to retry a direct download")
-    inst = sonarr_named(sonarr_name)
+    inst = sonarr_named(sonarr_name, **coord_kw)
     found_for = body.get("episodeFileIds", {})  # Replace from upgrade finds: the file each was checked against (#535)
     if not isinstance(found_for, dict) or not all(
         k.isascii() and k.isdigit() and len(k) < 16 and type(v) is int and v > 0 for k, v in found_for.items()
@@ -9499,17 +10099,17 @@ async def _download(request):
     found_for = {int(k): v for k, v in found_for.items() if int(k) in ids}
 
     def check_new_job() -> None:
-        if why := on_sonarr(inst, cdm_refusal, ids):
+        if why := on_sonarr(inst, cdm_refusal, ids, **coord_kw):
             raise web.HTTPBadRequest(text=why)
-        if why := still_on_serve(ids, sonarr_name):
+        if why := still_on_serve(ids, sonarr_name, **coord_kw):
             raise web.HTTPConflict(text=why)
 
     retry = body.get("retry") is True
     if retry and numbering is None:
-        numbering = await asyncio.to_thread(retried_numbering, ids, batch, sonarr_name)
+        numbering = await asyncio.to_thread(retried_numbering, ids, batch, sonarr_name, **coord_kw)
     if retry and not replace:
-        replace = await asyncio.to_thread(retried_replace, ids, batch, sonarr_name)
-    audio = await asyncio.to_thread(retried_audio, ids, batch, sonarr_name) if retry else ""
+        replace = await asyncio.to_thread(retried_replace, ids, batch, sonarr_name, **coord_kw)
+    audio = await asyncio.to_thread(retried_audio, ids, batch, sonarr_name, **coord_kw) if retry else ""
     kind = "retry" if retry else "manual"
     normalized = download_request(
         ids,
@@ -9531,7 +10131,12 @@ async def _download(request):
         return web.json_response({"running": True, "outcome": prior.outcome, "job_id": prior.job_id})
     if found_for:
         try:
-            why = await asyncio.to_thread(on_sonarr, inst, file_changed, found_for)
+
+            def _check_file_changed() -> str:
+                with sonarr_sync.on_coordinator(None if is_default else coord):
+                    return on_sonarr(inst, file_changed, found_for)
+
+            why = await asyncio.to_thread(_check_file_changed)
         except requests.RequestException as e:
             raise web.HTTPBadGateway(text=sonarr_failure(e, sonarr_name)) from e
         if why:
@@ -9551,6 +10156,7 @@ async def _download(request):
                 sonarr_name,
                 audio,
                 extra,
+                **coord_kw,
             )
         )
         try:
@@ -9571,10 +10177,16 @@ async def _download(request):
         sonarr=sonarr_name,
         audio=audio,
         **({"extra": extra} if extra is not None else {}),
+        **coord_kw,
     )
     if isinstance(result, jobs.Refused):
         raise admission_refusal(result)
     return web.json_response({"running": True, "outcome": result.outcome, "job_id": result.job_id})
+
+
+def _known_services_for_coord(coord: JobCoordinator) -> dict | None:
+    with sonarr_sync.on_coordinator(coord):
+        return known_services()
 
 
 async def retry_download(
@@ -9587,8 +10199,14 @@ async def retry_download(
     sonarr_name: str,
     audio: str,
     extra: dict | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> web.Response:
-    staged = await asyncio.to_thread(stage_activity_retry, store, batch, normalized)
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    coord_kw = {} if is_default else {"coordinator": active}
+    staged = await asyncio.to_thread(stage_activity_retry, store, batch, normalized, **coord_kw)
     if isinstance(staged, jobs.AlreadyQueued):
         return web.json_response({"running": True, "outcome": staged.outcome, "job_id": batch})
     reserved, before, updated = staged
@@ -9596,13 +10214,13 @@ async def retry_download(
     try:
         remaining = []
         for i in reversed(ids):
-            if extra is None and await join_job(batch, i, replace, sonarr_name, first=True):
+            if extra is None and await join_job(batch, i, replace, sonarr_name, first=True, **coord_kw):
                 unstarted.discard(jobs.episode_item(sonarr_name or None, i).id)
             else:
                 remaining.append(i)
         if remaining:
             if not reserved:
-                reserved = await asyncio.to_thread(reserve_activity_retry, batch)
+                reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
             reserved = False
             await asyncio.to_thread(
                 start_admitted_download,
@@ -9614,43 +10232,56 @@ async def retry_download(
                 sonarr=sonarr_name,
                 audio=audio,
                 **({"extra": extra} if extra is not None else {}),
+                **coord_kw,
             )
     except Exception:
-        await asyncio.to_thread(rollback_activity_retry, store, before, updated, unstarted)
+        await asyncio.to_thread(rollback_activity_retry, store, before, updated, unstarted, **coord_kw)
         raise
     finally:
         if reserved:
-            sonarr_sync.release_reserved_start(batch)
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
     return web.json_response({"running": True, "outcome": "added", "job_id": batch})
 
 
-def reserve_activity_retry(batch: str) -> bool:
-    with sonarr_sync.jobs_lock:
-        if batch in sonarr_sync.running_jobs:
+def reserve_activity_retry(batch: str, *, coordinator: JobCoordinator | None = None) -> bool:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    with active.jobs_lock:
+        if batch in active.running_jobs:
             return False
-        if not sonarr_sync.reserve_start(batch, ASKED_AT_ONCE):
+        reserve = sonarr_sync.reserve_start if is_default else active.reserve_start
+        if not reserve(batch, _capacity_limit_for(active)):
             raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
         return True
 
 
 def stage_activity_retry(
-    store: jobs.JobStore, batch: str, normalized: jobs.NormalizedJobRequest
+    store: jobs.JobStore,
+    batch: str,
+    normalized: jobs.NormalizedJobRequest,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> tuple[bool, jobs.DownstreamJob, jobs.DownstreamJob] | jobs.AlreadyQueued:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
     reserved = False
 
     def reserve() -> None:
         nonlocal reserved
-        if batch not in sonarr_sync.running_jobs:
-            if not sonarr_sync.reserve_start(batch, ASKED_AT_ONCE):
+        if batch not in active.running_jobs:
+            res = sonarr_sync.reserve_start if is_default else active.reserve_start
+            if not res(batch, _capacity_limit_for(active)):
                 raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
             reserved = True
 
-    with sonarr_sync.jobs_lock:
+    with active.jobs_lock:
         try:
             staged = store.stage_activity_retry(batch, normalized, reserve=reserve)
         except Exception as error:
             if reserved:
-                sonarr_sync.release_reserved_start(batch)
+                (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
             if not isinstance(error, jobs.JobStoreError) or not isinstance(error.__cause__, ValueError):
                 raise
             raise admission_refusal(
@@ -9666,7 +10297,7 @@ def stage_activity_retry(
             raise admission_refusal(staged)
         before, updated = staged
         if updated.state == "paused":
-            sonarr_sync.paused_jobs.add(batch)
+            active.paused_jobs.add(batch)
         return reserved, before, updated
 
 
@@ -9675,11 +10306,16 @@ def rollback_activity_retry(
     before: jobs.DownstreamJob,
     staged: jobs.DownstreamJob,
     item_ids: set[str],
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> None:
-    with sonarr_sync.jobs_lock:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    with active.jobs_lock:
         restored = store.rollback_activity_retry(before, staged, item_ids)
         if restored is not None and restored.state in jobs.TERMINAL_JOB_STATES:
-            sonarr_sync.paused_jobs.discard(restored.id)
+            active.paused_jobs.discard(restored.id)
 
 
 MISSING_SERIES_TTL = 15.0  # statistics fresh enough to skip episode fetches for complete series
@@ -10863,24 +11499,34 @@ async def run_diagnostic(request):
 cards_read: tuple[int, list[dict]] = (0, [])
 
 
-def cards_on_disk() -> list[dict]:
+def cards_on_disk(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     """Every card in the history, newest first. Read again only once the folder changed (each card is
     written whole and renamed in, which changes it), and always within 2 s of a change: a coarse clock
     may not tell two saves apart. The page and the job terminal ask for them every few seconds."""
     global cards_read
+    is_default = _is_default_coord(coordinator)
+    runs_dir = _coord_runs_dir(coordinator)
     try:
-        stamp = sonarr_sync.RUNS_DIR.stat().st_mtime_ns
+        stamp = runs_dir.stat().st_mtime_ns
     except FileNotFoundError:
         return []
-    if stamp != cards_read[0] or time.time_ns() - stamp < 2_000_000_000:
+    cached = cards_read if is_default else coordinator._cards_cache  # type: ignore[union-attr]
+    if stamp != cached[0] or time.time_ns() - stamp < 2_000_000_000:
         cards = []
-        for path in sorted(sonarr_sync.RUNS_DIR.glob("*.json"), reverse=True):
+        for path in sorted(runs_dir.glob("*.json"), reverse=True):
             try:
-                cards.append(json.loads(path.read_text()))
+                parsed = json.loads(path.read_text())
+                if isinstance(parsed, dict):
+                    cards.append(parsed)
             except (OSError, ValueError):
                 continue  # gone meanwhile
-        cards_read = (stamp, cards)
-    return cards_read[1]
+        updated = (stamp, cards)
+        if is_default:
+            cards_read = updated
+        else:
+            coordinator._cards_cache = updated  # type: ignore[union-attr]
+        return cards
+    return cached[1]
 
 
 def still_on_serve(
@@ -10888,12 +11534,19 @@ def still_on_serve(
     instance: str = "",
     *,
     direct: jobs.NormalizedJobRequest | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> str | None:
     """An unconfirmed cancellation can leave an earlier download running or completed in the same folder."""
+    is_default = _is_default_coord(coordinator)
+    runs_dir = _coord_runs_dir(coordinator)
+    eng = _coord_engine(coordinator)
     latest: dict[int | str | None, dict] = {}
     targets = {i.selector for i in direct.items} if direct else set()
     title_prefix = direct.items[0].id.rsplit(":", 1)[0] + ":" if direct else ""
-    for c in cards_on_disk() if sonarr_sync.RUNS_DIR.exists() else []:  # newest first: keep the latest attempt per item
+    disk_cards = (
+        (cards_on_disk() if is_default else cards_on_disk(coordinator=coordinator)) if runs_dir.exists() else []
+    )
+    for c in disk_cards:  # newest first: keep the latest attempt per item
         if direct and (c.get("childId") or "").startswith(f"{c.get('batch')}:{title_prefix}"):
             selector = c.get("selector")
             if selector is not None:
@@ -10910,7 +11563,7 @@ def still_on_serve(
             continue
         label = c.get("sxxeyy") or c.get("series") or "title"
         try:
-            status = sonarr_sync.ENGINE.jobs.get(u["job_id"]).get("status")
+            status = eng.jobs.get(u["job_id"]).get("status")
         except EngineError as e:
             if (
                 e.http_status != 404
@@ -10926,18 +11579,22 @@ def still_on_serve(
     return None
 
 
-def run_cards() -> list[dict]:
+def run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     """Download attempts, newest first; one without an end that no run follows was cut off."""
+    is_default = _is_default_coord(coordinator)
+    active_runs = _coord_active_runs(coordinator)
+    disk_cards = cards_on_disk() if is_default else cards_on_disk(coordinator=coordinator)
     cards = [
         card
         if card.get("ended")
         else {
             **card,
-            "outcome": "running" if card["id"] in sonarr_sync.EpisodeRun.active else "interrupted",
+            "outcome": "running" if card["id"] in active_runs else "interrupted",
         }
-        for card in cards_on_disk()
+        for card in disk_cards
     ]
-    return sonarr_sync.queued_cards() + cards  # picked with others, waiting their turn
+    queued = sonarr_sync.queued_cards() if is_default else coordinator.queued_cards()  # type: ignore[union-attr]
+    return queued + cards  # picked with others, waiting their turn
 
 
 _RUN_CARDS_IMPL = run_cards
@@ -11120,17 +11777,18 @@ async def stats(_):
     return web.json_response(stats_of(cards, datetime.now(timezone.utc)))
 
 
-def audio_questions() -> int:
+def audio_questions(coordinator: JobCoordinator | None = None) -> int:
     """The audio questions (sync.py ask_audio) not answered yet: the page's Downloads badge counts them."""
+    is_default = _is_default_coord(coordinator)
+    with sonarr_sync.on_coordinator(None if is_default else coordinator):
+        items = sonarr_sync.read_inbox()["items"]
     return sum(
-        1
-        for i in sonarr_sync.read_inbox()["items"]
-        if (i.get("action") or {}).get("kind") == "confirm-audio" and not i["action"].get("done")
+        1 for i in items if (i.get("action") or {}).get("kind") == "confirm-audio" and not i["action"].get("done")
     )
 
 
 def _coordinator_running_count(coord: JobCoordinator) -> int:
-    return coord.running_download_count()
+    return len(coord.active_runs) if coord.active_runs else coord.running_download_count()
 
 
 async def counts(request):
@@ -11140,12 +11798,13 @@ async def counts(request):
     is_default = coord is sonarr_sync.COORDINATOR
     waiting_map = sonarr_sync.waiting if is_default else coord.waiting
     running_count = len(sonarr_sync.EpisodeRun.active) if is_default else _coordinator_running_count(coord)
+    questions = await asyncio.to_thread(audio_questions if is_default else functools.partial(audio_questions, coord))
     return web.json_response(
         {
             "running": running_count,
             "queued": len(waiting_map),
-            "approvals": sonarr_sync.EpisodeRun.approvals() if is_default else [],
-            "audio_questions": await asyncio.to_thread(audio_questions) if is_default else 0,
+            "approvals": sonarr_sync.EpisodeRun.approvals() if is_default else coord.run_approvals(),
+            "audio_questions": questions,
         }
     )
 
@@ -11163,10 +11822,14 @@ async def busy(request):
         except EngineError:
             return []
 
+    def _scoped_setups():
+        with sonarr_sync.on_coordinator(coord):
+            return sonarr_sync.authentication_setups()
+
     remote_logins, setups, questions = await asyncio.gather(
         _relay_logins(),
-        _run_ui_sync(sonarr_sync.authentication_setups) if is_default else asyncio.sleep(0, result=[]),
-        asyncio.to_thread(audio_questions) if is_default else asyncio.sleep(0, result=0),
+        _run_ui_sync(sonarr_sync.authentication_setups if is_default else _scoped_setups),
+        asyncio.to_thread(audio_questions if is_default else functools.partial(audio_questions, coord)),
     )
     remote_approvals = [
         {"service": login.service[:64], "message": login.approval_message[:2000]}
@@ -11178,8 +11841,12 @@ async def busy(request):
         for setup in setups
         if setup.get("approval")
     ]
-    approvals = (sonarr_sync.EpisodeRun.approvals() if is_default else []) + remote_approvals + setup_approvals
-    authentication = (sonarr_sync.EpisodeRun.authentications() if is_default else []) + [
+    approvals = (
+        (sonarr_sync.EpisodeRun.approvals() if is_default else coord.run_approvals())
+        + remote_approvals
+        + setup_approvals
+    )
+    authentication = (sonarr_sync.EpisodeRun.authentications() if is_default else coord.run_authentications()) + [
         {"service": login.service[:64], "observation": login.authentication.to_dict()}
         for login in remote_logins
         if login.service and login.authentication is not None
@@ -11202,15 +11869,21 @@ async def health_of_series(_):
     return web.json_response({str(k): v for k, v in series_health(cards).items()})
 
 
-def live_run_cards() -> list[dict]:
+def live_run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     """Queued and active running cards only, without reading completed history files."""
-    queued = [c for c in list(sonarr_sync.waiting.values()) if c.get("outcome") == "running"]
+    is_default = _is_default_coord(coordinator)
+    waiting_map = sonarr_sync.waiting if is_default else coordinator.waiting  # type: ignore[union-attr]
+    runs_dir = _coord_runs_dir(coordinator)
+    active_runs = _coord_active_runs(coordinator)
+    queued = [c for c in list(waiting_map.values()) if c.get("outcome") == "running"]
     active = []
-    if sonarr_sync.RUNS_DIR.exists():
-        for run_id in sorted(sonarr_sync.EpisodeRun.active, reverse=True):
+    if runs_dir.exists():
+        for run_id in sorted(active_runs, reverse=True):
             try:
-                card = json.loads((sonarr_sync.RUNS_DIR / f"{run_id}.json").read_text())
+                card = json.loads((runs_dir / f"{run_id}.json").read_text())
             except (OSError, ValueError):
+                continue
+            if not isinstance(card, dict):
                 continue
             if card.get("ended"):
                 if card.get("outcome") == "running":
@@ -11222,13 +11895,22 @@ def live_run_cards() -> list[dict]:
 
 async def runs(request):
     """The history's cards; ?live=1: only those going on (a series' page asks every few seconds)."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    active_runs = _coord_active_runs(coord)
+    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
+    runs_dir = _coord_runs_dir(coord)
     if request.query.get("live") and run_cards is _RUN_CARDS_IMPL:
-        if not sonarr_sync.EpisodeRun.active and not sonarr_sync.waiting:
+        if not active_runs and not waiting_map:
             return web.json_response([])
-        return web.json_response(await asyncio.to_thread(live_run_cards))
+        return web.json_response(
+            await asyncio.to_thread(
+                live_run_cards if is_default else functools.partial(live_run_cards, coordinator=coord)
+            )
+        )
     cards = (
-        await asyncio.to_thread(run_cards)
-        if sonarr_sync.RUNS_DIR.exists() or sonarr_sync.waiting or sonarr_sync.EpisodeRun.active
+        await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
+        if runs_dir.exists() or waiting_map or active_runs
         else []
     )
     if request.query.get("live"):
@@ -11238,6 +11920,10 @@ async def runs(request):
 
 async def runs_live(request):
     """The downloads going on now, pushed as they change (server-sent events): Activity's bars move in real time."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    active_runs = _coord_active_runs(coord)
+    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
     response = web.StreamResponse(
         headers={
             "Content-Type": "text/event-stream",
@@ -11257,15 +11943,19 @@ async def runs_live(request):
                 unchecked >= 5
             ):  # signed out, expired or a new password since it opened: the stream ends with the sign-in
                 if not await asyncio.to_thread(
-                    lambda: signed_in(request, read_auth(), by_proxy)
+                    lambda: signed_in(request, read_auth() if is_default else read_auth(coord), by_proxy)
                 ):  # config and revoked list off the loop
                     break
                 unchecked = 0.0
-            live = await asyncio.to_thread(live_cards) if sonarr_sync.EpisodeRun.active else []  # idle: no thread
+            live = (
+                await asyncio.to_thread(live_cards if is_default else functools.partial(live_cards, coordinator=coord))
+                if active_runs
+                else []
+            )  # idle: no thread
             data = json.dumps(live)
             # The waiting queue, which the cards leave out, as the message's id: a page reads the queue again when it
             # changes (an episode queued or taken out in another tab, #569). A hash: short, for the browser to send back
-            ids = ",".join(sorted(sonarr_sync.waiting))
+            ids = ",".join(sorted(waiting_map))
             mark = hashlib.sha256(ids.encode()).hexdigest()[:16] if ids else ""
             if data != last or mark != queue:
                 head = f"id: {mark}\n" if mark != queue else ""
@@ -11282,26 +11972,27 @@ async def runs_live(request):
     return response
 
 
-def live_cards() -> list[dict]:
+def live_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
+    runs_dir = _coord_runs_dir(coordinator)
+    active_runs = _coord_active_runs(coordinator)
     cards = []
-    for run_id in sorted(sonarr_sync.EpisodeRun.active, reverse=True):
+    for run_id in sorted(active_runs, reverse=True):
         try:
-            cards.append(
-                {
-                    **json.loads((sonarr_sync.RUNS_DIR / f"{run_id}.json").read_text()),
-                    "outcome": "running",
-                }
-            )
+            parsed = json.loads((runs_dir / f"{run_id}.json").read_text())
+            if isinstance(parsed, dict):
+                cards.append({**parsed, "outcome": "running"})
         except (OSError, ValueError):
             continue  # being written: the next tick
     return cards
 
 
-async def send_log(ws, run_id: str) -> None:
+async def send_log(ws, run_id: str, *, coordinator: JobCoordinator | None = None) -> None:
     """One attempt's log down the socket, raw ANSI and all: live while it runs, whole once done."""
+    runs_dir = _coord_runs_dir(coordinator)
+    active_runs = _coord_active_runs(coordinator)
     log, card = (
-        sonarr_sync.RUNS_DIR / f"{run_id}.log",
-        sonarr_sync.RUNS_DIR / f"{run_id}.json",
+        runs_dir / f"{run_id}.log",
+        runs_dir / f"{run_id}.json",
     )
     pos = max(0, log.stat().st_size - 3_000_000) if log.exists() else 0  # a long progress log: its end
     while not ws.closed:
@@ -11314,10 +12005,11 @@ async def send_log(ws, run_id: str) -> None:
             await ws.send_bytes(data)
             continue
         try:
-            ended = json.loads(card.read_text()).get("ended")
+            parsed = json.loads(card.read_text())
+            ended = parsed.get("ended") if isinstance(parsed, dict) else None
         except (OSError, ValueError):
             ended = None
-        if ended or not log.exists() or run_id not in sonarr_sync.EpisodeRun.active:
+        if ended or not log.exists() or run_id not in active_runs:
             return  # all of it sent (an attempt cut off by a restart never ends: its log is all there is)
         await asyncio.sleep(0.25)
 
@@ -11328,6 +12020,8 @@ BATCH_ID = jobs.BATCH_ID_PATTERN
 async def terminal(request):
     """Stream an attempt's log (?run=), or a job's: the logs of the episodes picked together (?batch=),
     one after the other as they come, until the last is done."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     origin = urlparse(request.headers.get("Origin", "")).netloc
     if origin != request.host:  # other sites open in the browser must not read it
         raise web.HTTPForbidden(
@@ -11338,16 +12032,24 @@ async def terminal(request):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
+    running_jobs = sonarr_sync.running_jobs if is_default else coord.running_jobs
+    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
     try:
         if run_id:
-            await send_log(ws, run_id)
+            if is_default:
+                await send_log(ws, run_id)
+            else:
+                await send_log(ws, run_id, coordinator=coord)
         sent: set[str] = set()
         over = False  # the job seen ended: one more read, its last card may have come since the one before
         while batch and not ws.closed:
+            disk_cards = await asyncio.to_thread(
+                run_cards if is_default else functools.partial(run_cards, coordinator=coord)
+            )
             cards = sorted(
                 (
                     c
-                    for c in await asyncio.to_thread(run_cards)
+                    for c in disk_cards
                     if c.get("batch") == batch and not c.get("waiting") and c["outcome"] != "cancelled"
                 ),
                 key=lambda c: c["id"],
@@ -11356,11 +12058,12 @@ async def terminal(request):
             if todo:
                 c = todo[0]
                 await ws.send_bytes(f"\r\n\x1b[1;36m━━━ {c['series']} {c['sxxeyy']} ━━━\x1b[0m\r\n".encode())
-                await send_log(ws, c["id"])
+                if is_default:
+                    await send_log(ws, c["id"])
+                else:
+                    await send_log(ws, c["id"], coordinator=coord)
                 sent.add(c["id"])
-            elif batch in sonarr_sync.running_jobs or any(
-                w.get("batch") == batch for w in list(sonarr_sync.waiting.values())
-            ):
+            elif batch in running_jobs or any(w.get("batch") == batch for w in list(waiting_map.values())):
                 await asyncio.sleep(0.5)  # the next one has not started yet (out of the queue, its log not yet made)
             elif not over:
                 over = True
@@ -11373,8 +12076,16 @@ async def terminal(request):
     return ws
 
 
-async def sync_log(_):
-    return web.json_response({"running": running(), "updated": last_sync.isoformat() if last_sync else None})
+async def sync_log(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    updated = last_sync if is_default else coord.last_sync
+    return web.json_response(
+        {
+            "running": running() if is_default else running(coord),
+            "updated": updated.isoformat() if updated else None,
+        }
+    )
 
 
 # ---- Password, session and first-run setup ----
@@ -11644,9 +12355,18 @@ def v1_download(card: dict) -> dict:
     }
 
 
-async def v1_status(_):
-    box = await asyncio.to_thread(sonarr_sync.read_inbox)
+async def v1_status(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+
+    def _read_box():
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return sonarr_sync.read_inbox()
+
+    box = await asyncio.to_thread(sonarr_sync.read_inbox if is_default else _read_box)
     read_at = box.get("read_at") or ""
+    last_ran = last_sync if is_default else coord.last_sync
+    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
     return web.json_response(
         {
             "version": __version__,
@@ -11655,12 +12375,12 @@ async def v1_status(_):
                 for name in ("sonarr", "downloader")
             },
             "sync": {
-                "running": running(),
-                "last": last_sync.isoformat() if last_sync else None,
+                "running": running() if is_default else running(coord),
+                "last": last_ran.isoformat() if last_ran else None,
             },
             "downloads": {
-                "running": len(sonarr_sync.EpisodeRun.active),
-                "queued": len(sonarr_sync.waiting),
+                "running": len(_coord_active_runs(coord)),
+                "queued": len(waiting_map),
             },
             "unread": sum(1 for i in box["items"] if i["at"] > read_at),
         }
@@ -11675,8 +12395,15 @@ def limit_of(request, default: int = 50) -> int:
 
 
 async def v1_downloads(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     limit = limit_of(request)
-    cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else list(sonarr_sync.waiting.values())
+    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
+    cards = (
+        await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
+        if _coord_runs_dir(coord).exists()
+        else list(waiting_map.values())
+    )
     return web.json_response([v1_download(c) for c in cards[:limit]])
 
 
@@ -11699,7 +12426,9 @@ def sonarr_codes_of_service(tvdb: int, codes: list[str]) -> tuple[dict[str, str]
     """The service's own episode codes (Disney+'s S04E05) as the main Sonarr numbers them (S17E45): by the series' last
     listing on the service first (an episode found there by its very title), else by its numbering read backwards.
     ({service code: Sonarr code}, the codes no Sonarr episode answers to, or more than one)."""
-    show = read_config()["series"].get(tvdb) or {}
+    coord = sonarr_sync.current_coordinator()
+    is_default = _is_default_coord(coord)
+    show = (read_config() if is_default else read_config(coord))["series"].get(tvdb) or {}
     series = sonarr_sync.sonarr_get("series", tvdbId=tvdb)
     if not series:
         raise web.HTTPNotFound(text=f"Sonarr has no series with TVDB id {tvdb}")
@@ -11709,7 +12438,8 @@ def sonarr_codes_of_service(tvdb: int, codes: list[str]) -> tuple[dict[str, str]
         if e["seasonNumber"] > 0 or e.get("episodeNumber")
     ]
     code_of = {e["id"]: f"S{e['seasonNumber']:02}E{e['episodeNumber']:02}" for e in eps}
-    hit = read_json(SERVICE_LISTS, {}).get(str(tvdb)) or {}
+    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    hit = read_json(lists_path, {}).get(str(tvdb)) or {}
     # of the series' service, URL and numbering now: a listing kept from before a numbering change maps the old way
     listed = hit.get("available") or {} if same_listing(hit, show) and hit.get("v") == SERVICE_LIST_FORMAT else {}
     found, missing = {}, []
@@ -11777,6 +12507,9 @@ async def v1_start_download(request):
     last listing there or the series' numbering. "audio": "fr", that language just came on the service: an episode with no
     file is downloaded, one whose file has it downloaded again (the service's is better), one whose file lacks it gets
     it as the audio upgrade setting says (the track added, or the episode again)."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    coord_kw = {} if is_default else {"coordinator": coord}
     body = await json_object(request)
     replace = body.get("replace") is True
     audio = str(body.get("audio") or "").strip().lower()
@@ -11792,10 +12525,11 @@ async def v1_start_download(request):
         raise web.HTTPBadRequest(text='"proxy" is a proxy provider and a region, such as "nordvpn:fr"')
     video = video_override(body)
     ids, tvdb = body.get("episodeIds"), body.get("tvdbId")
-    inst = sonarr_named(str(body.get("sonarr") or ""))  # None: the main Sonarr (by mj23au, #10)
+    inst = sonarr_named(str(body.get("sonarr") or ""), **coord_kw)  # None: the main Sonarr (by mj23au, #10)
     names = [str(x).upper() for x in body.get("episodes") or []] if isinstance(body.get("episodes"), list) else []
     if type(tvdb) is int and names and all(re.fullmatch(r"S\d+E\d+", x) for x in names):
-        if not (read_config()["series"].get(tvdb) or {}).get("service"):
+        cfg = read_config() if is_default else read_config(coord)
+        if not (cfg["series"].get(tvdb) or {}).get("service"):
             raise web.HTTPNotFound(
                 text=f"DownStream downloads no series with TVDB id {tvdb}: set it up on its page first"
             )
@@ -11805,13 +12539,29 @@ async def v1_start_download(request):
             if (
                 by_service
             ):  # the service's codes, as the main Sonarr numbers them (its listing holds the main one's ids)
-                found, missing = await asyncio.to_thread(sonarr_codes_of_service, tvdb, names)
+
+                def _service_codes():
+                    with sonarr_sync.on_coordinator(None if is_default else coord):
+                        return sonarr_codes_of_service(tvdb, names)
+
+                found, missing = await asyncio.to_thread(
+                    (lambda: sonarr_codes_of_service(tvdb, names)) if is_default else _service_codes
+                )
                 if missing:
-                    svc = (read_config()["series"].get(tvdb) or {}).get("service") or "the service"
+                    svc = ((read_config() if is_default else read_config(coord))["series"].get(tvdb) or {}).get(
+                        "service"
+                    ) or "the service"
                     raise web.HTTPNotFound(text=f"No episode of Sonarr is {svc}'s {', '.join(missing)} for this series")
                 names = [found[x] for x in names]
             failed_sonarr = inst["name"] if inst else ""
-            ids = await asyncio.to_thread(on_sonarr, inst, episode_ids_of, tvdb, names)
+
+            def _resolve_episode_ids():
+                with sonarr_sync.on_coordinator(None if is_default else coord):
+                    return on_sonarr(inst, episode_ids_of, tvdb, names)
+
+            ids = await asyncio.to_thread(
+                (lambda: on_sonarr(inst, episode_ids_of, tvdb, names)) if is_default else _resolve_episode_ids
+            )
         except requests.RequestException as e:
             raise web.HTTPBadGateway(text=sonarr_failure(e, failed_sonarr))
     if not ids or not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
@@ -11822,16 +12572,16 @@ async def v1_start_download(request):
 
     @functools.cache
     def check_new_job() -> None:
-        if why := on_sonarr(inst, cdm_refusal, ids):
+        if why := on_sonarr(inst, cdm_refusal, ids, **coord_kw):
             raise web.HTTPBadRequest(text=no_credentials(why))
-        if why := still_on_serve(ids, sonarr_name):
+        if why := still_on_serve(ids, sonarr_name, **coord_kw):
             raise web.HTTPConflict(text=no_credentials(why))
 
     numbering = None
     if (
         body.get("retry") is True
     ):  # the same numbering, and Replace anyway, as the attempt it retries: as the page's Retry
-        if not (alike := await asyncio.to_thread(retried_alike, ids, sonarr_name)):
+        if not (alike := await asyncio.to_thread(retried_alike, ids, sonarr_name, **coord_kw)):
             raise web.HTTPBadRequest(
                 text="These episodes were last tried with different numbering, Replace anyway, or audio language. Retry them separately."
             )
@@ -11844,14 +12594,20 @@ async def v1_start_download(request):
         **({"numbering": numbering} if numbering is not None else {}),
     }
     if not audio:
-        result = await admit_v1_download(ids, check_new_job, **common, **({"replace": True} if replace else {}))
+        result = await admit_v1_download(
+            ids, check_new_job, **coord_kw, **common, **({"replace": True} if replace else {})
+        )
         return web.json_response({"queued": len(ids), **result})
+
     # that language just came on the service: DownStream decides per episode from the file Sonarr has
-    eps = await asyncio.to_thread(
-        on_sonarr,
-        inst,
-        lambda: sonarr_sync.sonarr_get("episode", episodeIds=ids, includeSubresources="episodeFile"),
-    )
+    def _fetch_episodes():
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return on_sonarr(
+                inst,
+                lambda: sonarr_sync.sonarr_get("episode", episodeIds=ids, includeSubresources="episodeFile"),
+            )
+
+    eps = await asyncio.to_thread(_fetch_episodes)
     kinds = {e["id"]: file_speaks(e, audio) for e in eps}
     fresh, again, lacking = ([i for i in ids if kinds.get(i) is k] for k in (None, True, False))
     common["audio"] = audio  # each download asks it first, the series' own after it, and accepts it
@@ -11861,12 +12617,12 @@ async def v1_start_download(request):
     if again:
         groups.append((again, {**common, "replace": True}))
     add_track = (
-        lacking and sonarr_sync.SETTINGS.get("upgrade_mode") == "add_track" and not inst and not video and not proxy
+        lacking and _coord_settings(coord).get("upgrade_mode") == "add_track" and not inst and not video and not proxy
     )
     if lacking and not add_track:
         kind = "retry" if body.get("retry") is True else "upgrade"
         groups.append((lacking, {**common, "replace": True, "kind": kind}))
-    admission = await admit_v1_audio_groups(groups, check_new_job, (lacking, audio) if add_track else None)
+    admission = await admit_v1_audio_groups(groups, check_new_job, (lacking, audio) if add_track else None, **coord_kw)
     return web.json_response(
         {
             "queued": len(ids),
@@ -11880,19 +12636,32 @@ async def v1_start_download(request):
 
 async def v1_stop(request):
     """Stop a download: one running is cancelled, one still queued leaves the queue."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     if m := re.fullmatch(r"waiting-(?:([0-9a-f]+)-)?(\d+)", request.match_info["run_id"]):  # a queued card (queued_id)
         card_id = f"waiting-{m.group(1)}-{int(m.group(2))}" if m.group(1) else f"waiting-{int(m.group(2))}"
-        card = await asyncio.to_thread(sonarr_sync.take_out, card_id)
+        take = sonarr_sync.take_out if is_default else coord.take_out
+        card = await asyncio.to_thread(take, card_id)
         if card is None:
             raise web.HTTPConflict(text="This download has already started")
-        await asyncio.to_thread(sonarr_sync.cancel_queued, card)
+        if is_default:
+            await asyncio.to_thread(sonarr_sync.cancel_queued, card)
+        else:
+            await asyncio.to_thread(sonarr_sync.cancel_queued, card, runs_dir=coord.runs_dir())
         return web.json_response({"stopping": True})
     return await stop_run(request)
 
 
 async def v1_notifications(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     limit = limit_of(request)
-    box = await asyncio.to_thread(sonarr_sync.read_inbox)
+
+    def _read():
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return sonarr_sync.read_inbox()
+
+    box = await asyncio.to_thread(sonarr_sync.read_inbox if is_default else _read)
     read_at = box.get("read_at") or ""
     return web.json_response(
         {
@@ -11907,7 +12676,8 @@ async def v1_notifications(request):
 
 @web.middleware
 async def password_required(request, handler):
-    auth = read_auth()
+    coord = _coordinator(request)
+    auth = read_auth() if _is_default_coord(coord) else read_auth(coord)
     if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
         return await handler(request)
     if not auth.get("password"):
@@ -12412,13 +13182,27 @@ async def security_headers(request, response):
         response.headers.setdefault(name, value)
 
 
-def _batch_has_worker_or_reservation(batch: str, *, allow_reserved: str | None = None) -> bool:
-    return COORDINATOR.has_worker_or_reservation(batch, allow_reserved=allow_reserved)
+def _batch_has_worker_or_reservation(
+    batch: str,
+    *,
+    allow_reserved: str | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> bool:
+    active = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
+    assert active is not None
+    return active.has_worker_or_reservation(batch, allow_reserved=allow_reserved)
 
 
 def _durable_record_groups(
-    record: jobs.DownstreamJob, watched: dict | None, answered_audio: set[int]
+    record: jobs.DownstreamJob,
+    watched: dict | None,
+    answered_audio: set[int],
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> tuple[list[tuple[dict, list[int]]], dict | None]:
+    active = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
+    assert active is not None
+    upgrades_path = _coord_upgrades_file(active)
     effective = record.request.runtime_options()
     per_item = effective.pop("item_options", {})
     groups: list[tuple[dict, list[int]]] = []
@@ -12434,8 +13218,8 @@ def _durable_record_groups(
             if group.get("asked") is True:
                 continue
             if watched is None:
-                with sonarr_sync.upgrades_lock:
-                    loaded = read_json(sonarr_sync.UPGRADES_FILE, {})
+                with active.upgrades_lock:
+                    loaded = read_json(upgrades_path, {})
                     watched = loaded if isinstance(loaded, dict) else {}
             if audio_confirmation_pending(watched, episode_id):
                 if group.get("kind") == "audio_add" and group.get("anyway") is not True:
@@ -12454,7 +13238,14 @@ def launch_durable_records(
     *,
     mark_paused: bool = True,
     reserved_batch: str | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> int:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    coord_kw = {} if is_default else {"coordinator": active}
+    passes = active.audio_passes
+    upgrades_path = _coord_upgrades_file(active)
     count = 0
     grouped_jobs = []
     watched = None
@@ -12464,43 +13255,51 @@ def launch_durable_records(
         for record in records:
             if record.state not in jobs.ACTIVE_JOB_STATES:
                 continue
-            if mark_paused and (record.state == "paused" or sonarr_sync.pause_all_active):
-                sonarr_sync.paused_jobs.add(record.id)
-            if _batch_has_worker_or_reservation(record.id, allow_reserved=reserved_batch):
+            if mark_paused and (record.state == "paused" or active.pause_all_active):
+                active.paused_jobs.add(record.id)
+            if _batch_has_worker_or_reservation(record.id, allow_reserved=reserved_batch, **coord_kw):
                 continue
             if record.request.direct:
-                start_admitted_direct_download(jobs.Added(record.id))
+                start_admitted_direct_download(jobs.Added(record.id), **coord_kw)
                 count += sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
                 continue
             effective = record.request.runtime_options()
             if isinstance(override := effective.get("options"), dict):
-                sonarr_sync.job_options[record.id] = override
-            groups, watched = _durable_record_groups(record, watched, answered_audio)
+                active.job_options[record.id] = override
+            groups, watched = _durable_record_groups(record, watched, answered_audio, **coord_kw)
             if groups:
                 first_kind = groups[0][0].get("kind")
                 if first_kind != "audio_add":
-                    sonarr_sync.number_job(record.id, first_kind == "retry")
+                    if is_default:
+                        sonarr_sync.number_job(record.id, first_kind == "retry")
+                    else:
+                        active.number_job(record.id, retry=first_kind == "retry")
                 grouped_jobs.append((record.id, groups))
         if answered_audio:
-            with sonarr_sync.upgrades_lock:
-                watched = read_json(sonarr_sync.UPGRADES_FILE, {})
+            with active.upgrades_lock:
+                watched = read_json(upgrades_path, {})
                 for episode_id in answered_audio:
                     (watched.get(str(episode_id)) or {}).pop("asked", None)
-                write_atomic(sonarr_sync.UPGRADES_FILE, json.dumps(watched))
-            for episode_id in answered_audio:
-                sonarr_sync.close_question(f"audio:{episode_id}")
+                write_atomic(upgrades_path, json.dumps(watched))
+            with sonarr_sync.on_coordinator(None if is_default else active):
+                for episode_id in answered_audio:
+                    sonarr_sync.close_question(f"audio:{episode_id}")
         for batch, groups in grouped_jobs:
             holds_reservation = batch == pending_reservation
             if holds_reservation:
                 pending_reservation = None
             previous = None
             try:
-                if _batch_has_worker_or_reservation(batch, allow_reserved=batch if holds_reservation else None):
+                if _batch_has_worker_or_reservation(
+                    batch, allow_reserved=batch if holds_reservation else None, **coord_kw
+                ):
                     continue
                 audio_groups = [(group, ids) for group, ids in groups if group.get("kind") == "audio_add"]
                 if audio_groups:
-                    with sonarr_sync.jobs_lock:
-                        if _batch_has_worker_or_reservation(batch, allow_reserved=batch if holds_reservation else None):
+                    with active.jobs_lock:
+                        if _batch_has_worker_or_reservation(
+                            batch, allow_reserved=batch if holds_reservation else None, **coord_kw
+                        ):
                             continue
                         for group, ids in audio_groups:
                             previous = start_audio_pass(
@@ -12508,6 +13307,7 @@ def launch_durable_records(
                                 group["audio"],
                                 batch=batch,
                                 anyway=group.get("anyway") is True,
+                                **coord_kw,
                             )
                             holds_reservation = False
                             count += len(ids)
@@ -12523,7 +13323,7 @@ def launch_durable_records(
                                 **whole_group,
                                 "audio": language,
                             }:
-                                audio_passes[batch].whole.update(dict.fromkeys(ids, language))
+                                passes[batch].whole.update(dict.fromkeys(ids, language))
                                 count += len(ids)
                             else:
                                 remaining_groups.append((group, ids))
@@ -12532,7 +13332,7 @@ def launch_durable_records(
                     if group.get("kind") == "audio_add":
                         continue
                     if previous is None and not holds_reservation:
-                        if not COORDINATOR.try_claim_launch_reservation(batch):
+                        if not active.try_claim_launch_reservation(batch):
                             break
                         holds_reservation = True
                     extra_kw = {"extra": extra} if isinstance(extra := group.get("extra"), dict) else {}
@@ -12549,6 +13349,7 @@ def launch_durable_records(
                             audio=group.get("audio") or "",
                             after=previous,
                             **extra_kw,
+                            **coord_kw,
                         )
                     else:
                         started = run_sync(
@@ -12562,6 +13363,7 @@ def launch_durable_records(
                             video=group.get("video"),
                             audio=group.get("audio") or "",
                             **extra_kw,
+                            **coord_kw,
                         )
                     if holds_reservation and run_sync is _durable_run_sync and isinstance(started, threading.Thread):
                         holds_reservation = False
@@ -12569,10 +13371,10 @@ def launch_durable_records(
                     count += len(ids)
             finally:
                 if holds_reservation:
-                    sonarr_sync.release_reserved_start(batch)
+                    (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
     finally:
         if pending_reservation:
-            sonarr_sync.release_reserved_start(pending_reservation)
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(pending_reservation)
     return count
 
 
@@ -12585,19 +13387,15 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
         nonlocal backends
         if backends is None:
             backends = {}
-            if is_default:
-                disk_cards = cards_on_disk()
-            else:
-                disk_cards = []
-                runs_path = active.runs_dir()
-                if runs_path.exists():
-                    for path in runs_path.glob("*.json"):
-                        if isinstance(parsed := read_json(path, None), dict):
-                            disk_cards.append(parsed)
+            disk_cards = cards_on_disk() if is_default else cards_on_disk(coordinator=active)
             for card in disk_cards:
-                entry = card.get("unconfirmed_job") or card
-                if entry.get("job_id"):
-                    backends.setdefault(entry["job_id"], entry.get("backend") or "")
+                if not isinstance(card, dict):
+                    continue
+                unconfirmed = card.get("unconfirmed_job")
+                entry = unconfirmed if isinstance(unconfirmed, dict) else card
+                job_id = entry.get("job_id")
+                if isinstance(job_id, str) and job_id:
+                    backends.setdefault(job_id, str(entry.get("backend") or ""))
         if is_default:
             return sonarr_sync.probe_attempt(child, backends.get(child.attempt_job_id or ""))
         return sonarr_sync.probe_attempt(
@@ -12614,18 +13412,9 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
         print(f"Could not restore the download queue: {no_credentials(error)}", flush=True)
         return 0
 
-    if not is_default:
-        with active.jobs_lock:
-            for record in records:
-                if record.state == "paused" or active.pause_all_active:
-                    active.paused_jobs.add(record.id)
-        return sum(
-            sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
-            for record in records
-            if record.state in jobs.ACTIVE_JOB_STATES
-        )
-
-    return launch_durable_records(records, mark_paused=True)
+    if is_default:
+        return launch_durable_records(records, mark_paused=True)
+    return launch_durable_records(records, mark_paused=True, coordinator=active)
 
 
 async def restore_queue(app):
@@ -12850,6 +13639,8 @@ def register_background_loops(coordinator: JobCoordinator, *, overwrite: bool = 
             continue
         if loop_name == "watch_queue":
             coordinator.loops.register(loop_name, functools.partial(watch_queue, coordinator))
+        elif loop_name == "watch_alerts":
+            coordinator.loops.register(loop_name, functools.partial(watch_alerts, coordinator))
         else:
             coordinator.loops.register(loop_name, loop_fn)
 
@@ -12874,9 +13665,12 @@ def build_app(**options) -> web.Application:
     explicit_coordinator: JobCoordinator | None = options.pop("coordinator", None)
     register_loops: bool = options.pop("register_loops", True)
     coordinator = explicit_coordinator or sonarr_sync.COORDINATOR
-    if explicit_coordinator is not None and register_loops and "watch_queue" not in explicit_coordinator.loops.names():
+    if explicit_coordinator is not None and register_loops:
         # Isolated coordinators run coordinator-scoped loops only so they never dispatch against process globals.
-        explicit_coordinator.loops.register("watch_queue", functools.partial(watch_queue, explicit_coordinator))
+        if "watch_queue" not in explicit_coordinator.loops.names():
+            explicit_coordinator.loops.register("watch_queue", functools.partial(watch_queue, explicit_coordinator))
+        if "watch_alerts" not in explicit_coordinator.loops.names():
+            explicit_coordinator.loops.register("watch_alerts", functools.partial(watch_alerts, explicit_coordinator))
     explicit_engine = options.get("engine")
     if explicit_engine is None and explicit_coordinator is not None:
         explicit_engine = explicit_coordinator.async_engine

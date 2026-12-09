@@ -249,6 +249,135 @@ COORDINATOR = JobCoordinator(
     pause_all_hook=(lambda: pause_all_active, _set_pause_all_active),
 )
 
+_coordinator_ctx = threading.local()
+
+
+def current_coordinator(coordinator: JobCoordinator | None = None) -> JobCoordinator:
+    """Return the active JobCoordinator for the current worker thread or the process default."""
+    if coordinator is not None:
+        return coordinator
+    active = getattr(_coordinator_ctx, "active", None)
+    return active if active is not None else COORDINATOR
+
+
+@contextlib.contextmanager
+def on_coordinator(coordinator: JobCoordinator | None) -> Iterator[JobCoordinator]:
+    """Bind ``coordinator`` for the current thread's execution scope (no-op when None)."""
+    if coordinator is None:
+        yield current_coordinator()
+        return
+    previous = getattr(_coordinator_ctx, "active", None)
+    _coordinator_ctx.active = coordinator
+    try:
+        yield coordinator
+    finally:
+        _coordinator_ctx.active = previous
+
+
+def _coord_job_store(coordinator: JobCoordinator | None = None) -> jobs.JobStore:
+    active = current_coordinator(coordinator)
+    return job_store() if active is COORDINATOR else active.job_store()
+
+
+def _coord_runs_dir(coordinator: JobCoordinator | None = None) -> Path:
+    active = current_coordinator(coordinator)
+    return RUNS_DIR if active is COORDINATOR else active.runs_dir()
+
+
+def _coord_engine(coordinator: JobCoordinator | None = None) -> SyncEngine:
+    active = current_coordinator(coordinator)
+    return ENGINE if active is COORDINATOR else active.engine
+
+
+def _coord_settings(coordinator: JobCoordinator | None = None) -> Mapping:
+    active = current_coordinator(coordinator)
+    return SETTINGS if active is COORDINATOR else active.settings_snapshot().values
+
+
+def _coord_downloads(coordinator: JobCoordinator | None = None) -> Path:
+    active = current_coordinator(coordinator)
+    return DOWNLOADS if active is COORDINATOR else active.settings_snapshot().downloads
+
+
+def _coord_sonarrs(coordinator: JobCoordinator | None = None) -> Mapping[str, Mapping]:
+    active = current_coordinator(coordinator)
+    return SONARRS if active is COORDINATOR else active.settings_snapshot().sonarrs
+
+
+def _coord_local(coordinator: JobCoordinator | None = None) -> ZoneInfo:
+    active = current_coordinator(coordinator)
+    return LOCAL if active is COORDINATOR else active.local_timezone()
+
+
+def _coord_auto_days(coordinator: JobCoordinator | None = None) -> float:
+    active = current_coordinator(coordinator)
+    return AUTO_DAYS if active is COORDINATOR else active.settings_snapshot().auto_days
+
+
+def _coord_active_runs(coordinator: JobCoordinator | None = None) -> set[str]:
+    active = current_coordinator(coordinator)
+    return EpisodeRun.active if active is COORDINATOR else active.active_runs
+
+
+def _coord_data_path(filename: str, default_path: Path, coordinator: JobCoordinator | None = None) -> Path:
+    active = current_coordinator(coordinator)
+    return default_path if active is COORDINATOR else active.data_dir() / filename
+
+
+def _coord_upgrades_file(coordinator: JobCoordinator | None = None) -> Path:
+    active = current_coordinator(coordinator)
+    return UPGRADES_FILE if active is COORDINATOR else active.upgrades_file()
+
+
+def _coord_pause_job(
+    batch: str,
+    pause: bool,
+    reason: jobs.FailureClassification | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> None:
+    active = current_coordinator(coordinator)
+    if active is COORDINATOR:
+        if reason is None:
+            pause_job(batch, pause)
+        else:
+            pause_job(batch, pause, reason)
+    else:
+        active.pause_job(batch, pause, reason=reason)
+
+
+def _coord_await_job_resume(run: "EpisodeRun", batch: str, *, coordinator: JobCoordinator | None = None) -> bool:
+    active = current_coordinator(coordinator)
+    if active is COORDINATOR:
+        return await_job_resume(run, batch)
+    return await_job_resume(run, batch, coordinator=active)
+
+
+def _coord_durable_child(
+    batch: str | None,
+    episode_id: int | None,
+    sonarr: str | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> jobs.JobChild | None:
+    active = current_coordinator(coordinator)
+    if active is COORDINATOR:
+        return durable_child(batch, episode_id, sonarr)
+    return active.durable_child(batch, episode_id, sonarr)
+
+
+def _coord_durable_work_pending(
+    batch: str | None,
+    episode_id: int,
+    sonarr: str | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> bool:
+    active = current_coordinator(coordinator)
+    if active is COORDINATOR:
+        return durable_work_pending(batch, episode_id, sonarr)
+    return active.durable_work_pending(batch, episode_id, sonarr)
+
 
 def set_engine(engine: Engine | SyncEngine) -> SyncEngine:
     """Bind the active Engine (live EmbeddedEngine or test FakeEngine) for scheduler and web callers."""
@@ -264,8 +393,9 @@ def async_engine() -> Engine:
     return ENGINE.async_engine
 
 
-def read_file() -> dict:
-    return CONFIG_STORE.read_copy()
+def read_file(coordinator: JobCoordinator | None = None) -> dict:
+    active = current_coordinator(coordinator)
+    return CONFIG_STORE.read_copy() if active is COORDINATOR else active.config_store.read_copy()
 
 
 def load_settings(config: dict | None = None) -> dict:
@@ -315,11 +445,17 @@ def on_instance(inst: dict | None):
 
 
 def sonarr_url() -> str:
-    return instance()["url"] if instance() else SONARR
+    if inst := instance():
+        return inst["url"]
+    active = current_coordinator()
+    return SONARR if active is COORDINATOR else active.settings_snapshot().sonarr_url
 
 
 def sonarr_headers() -> dict:
-    return {"X-Api-Key": instance()["api_key"]} if instance() else HEADERS
+    if inst := instance():
+        return {"X-Api-Key": inst["api_key"]}
+    active = current_coordinator()
+    return HEADERS if active is COORDINATOR else dict(active.settings_snapshot().sonarr_headers)
 
 
 SERVICE_BRANDS = {
@@ -376,23 +512,26 @@ def service_name(service: dict) -> str:
 
 def all_services() -> list[dict]:
     """Every Service a series can pick from the embedded Engine."""
-    return list(ENGINE.catalogue.list_services().services)
+    return list(_coord_engine().catalogue.list_services().services)
 
 
 apply_settings(load_settings())
 
 
-def seen_by(setting: str, folder: Path, settings: dict | None = None) -> str:
+def seen_by(setting: str, folder: Path, settings: Mapping | None = None) -> str:
     """A folder of the downloads folder, as Downloader (its settings: another serve's) or Sonarr sees it."""
+    active_settings = _coord_settings()
     if (
         setting == "sonarr_downloads" and settings is None and (inst := instance())
     ):  # another Sonarr: as it sees the folder
-        settings = {"sonarr_downloads": inst["downloads"] or SETTINGS.get("sonarr_downloads")}  # empty: as the main one
-    configured = str((SETTINGS if settings is None else settings).get(setting) or "")
+        settings = {
+            "sonarr_downloads": inst["downloads"] or active_settings.get("sonarr_downloads")
+        }  # empty: as the main one
+    configured = str((active_settings if settings is None else settings).get(setting) or "")
     if not configured:
         return str(folder)
     base = configured.rstrip("/\\")
-    target, root = folder.resolve(), DOWNLOADS.resolve()
+    target, root = folder.resolve(), _coord_downloads().resolve()
     if target == root:
         return base or "/"
     suffix = target.relative_to(root).as_posix() if target.is_relative_to(root) else folder.name
@@ -478,17 +617,18 @@ def notification_urls(settings: dict) -> list[str]:
 
 
 def read_inbox(strict: bool = False) -> dict:
-    return read_json(INBOX_FILE, {"read_at": None, "items": []}, strict)
+    return read_json(_coord_data_path("inbox.json", INBOX_FILE), {"read_at": None, "items": []}, strict)
 
 
 def change_inbox(change) -> dict:
     """Read, change and write the inbox under its lock; what was written."""
+    inbox_path = _coord_data_path("inbox.json", INBOX_FILE)
     with inbox_lock:
         inbox = read_inbox(strict=True)
         change(inbox)
         too_old = (datetime.now(timezone.utc) - timedelta(days=INBOX_DAYS)).isoformat()
         inbox["items"] = [i for i in inbox["items"] if i["at"] >= too_old][:INBOX_KEEP]
-        write_atomic(INBOX_FILE, json.dumps(inbox))
+        write_atomic(inbox_path, json.dumps(inbox))
         return inbox
 
 
@@ -589,7 +729,7 @@ def in_quiet_hours(settings: dict, now: datetime | None = None) -> bool:
     start, end = quiet_time(quiet.get("from")), quiet_time(quiet.get("to"))
     if not start or not end or start == end:
         return False
-    now = (now or datetime.now(timezone.utc)).astimezone(LOCAL).strftime("%H:%M")
+    now = (now or datetime.now(timezone.utc)).astimezone(_coord_local()).strftime("%H:%M")
     return start <= now < end if start < end else now >= start or now < end
 
 
@@ -627,6 +767,7 @@ def send_to(url: str, level: str, title: str, message: str, details: dict | None
 
 
 def note_sent(level: str, title: str, to: list[dict]) -> None:
+    sent_path = _coord_data_path(SENT_FILE.name, SENT_FILE)
     with sent_lock:
         try:
             log = [
@@ -636,9 +777,9 @@ def note_sent(level: str, title: str, to: list[dict]) -> None:
                     "title": title,
                     "to": to,
                 },
-                *read_json(SENT_FILE, [], strict=True),
+                *read_json(sent_path, [], strict=True),
             ][:SENT_KEEP]
-            write_atomic(SENT_FILE, json.dumps(log))
+            write_atomic(sent_path, json.dumps(log))
         except OSError as e:
             print(f"Sent notifications not written: {e}", file=sys.stderr)
 
@@ -655,8 +796,10 @@ def deliver(
     """Out to this device (unless it has it already) and to each address that takes this level; what each said is kept.
     device_failed gets an item when the push to this device raised."""
     to = []
+    coord = current_coordinator()
+    push_client = PUSH if coord is COORDINATOR else coord.push()
     try:
-        if push and PUSH.send(title, message):
+        if push and push_client.send(title, message):
             to.append({"app": "This device", "ok": True})
     except Exception as e:
         print(f"Push notification not sent: {e}", file=sys.stderr)
@@ -710,13 +853,17 @@ def notify_series(
 def after_download(ep: dict, show: dict, run, files: list[str], imported: bool) -> None:  # run: an EpisodeRun
     """Settings, Notifications, After download: the episode just downloaded, posted as JSON for a script of yours (it
     moves, uploads or files it). Its file as Sonarr sees it: in the library once imported, else in the downloads."""
-    url = str(SETTINGS.get("after_download_url") or "")
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    url = str(_coord_settings(coord).get("after_download_url") or "")
     if not url:
         return
     if imported:  # where Sonarr put it
         try:
-            got = sonarr_get(f"episode/{ep['id']}")
-            files = [sonarr_get(f"episodefile/{got['episodeFileId']}")["path"]] if got.get("episodeFileId") else files
+            with on_coordinator(None if coord is COORDINATOR else coord):
+                got = sonarr_get(f"episode/{ep['id']}")
+                files = (
+                    [sonarr_get(f"episodefile/{got['episodeFileId']}")["path"]] if got.get("episodeFileId") else files
+                )
         except (requests.RequestException, KeyError, ValueError) as e:
             trace(f"After download: Sonarr's file not read ({type(e).__name__})")
     payload = {
@@ -775,17 +922,18 @@ def notify(
         print(f"Inbox not written: {e}", file=sys.stderr)
     if not settings.get(level, True):
         return False
-    lang = SETTINGS.get("language", "en")  # the bell above keeps English: the page translates it itself
+    lang = _coord_settings().get("language", "en")  # the bell above keeps English: the page translates it itself
     title, message = i18n.tr_lines(title, lang), i18n.tr_lines(message, lang)
     if in_quiet_hours(settings):  # kept for the end of the quiet hours; a question waiting for you goes at once
         if not action:
+            held_path = _coord_data_path(HELD_FILE.name, HELD_FILE)
             try:
                 with sent_lock:
                     write_atomic(
-                        HELD_FILE,
+                        held_path,
                         json.dumps(
                             [
-                                *read_json(HELD_FILE, [], strict=True),
+                                *read_json(held_path, [], strict=True),
                                 {"level": level, "title": title},
                             ]
                         ),
@@ -810,13 +958,22 @@ held_failures, held_tried = (
 def send_held(settings: dict) -> bool:
     """The quiet hours are over: what came meanwhile, in one message."""
     global held_pushed, held_failures, held_tried
+    coord = current_coordinator()
+    is_default = coord is COORDINATOR
     if in_quiet_hours(settings):
         return False
-    held = read_json(HELD_FILE, [])
+    held_file = _coord_data_path(HELD_FILE.name, HELD_FILE, coord)
+    held = read_json(held_file, [])
     if not held:
         return False
-    if held != held_tried:
-        held_failures, held_tried = 0, held
+    if is_default:
+        state_pushed, state_failures, state_tried = held_pushed, held_failures, held_tried
+    else:
+        state_pushed = coord.held_state["pushed"]
+        state_failures = coord.held_state["failures"]
+        state_tried = coord.held_state["tried"]
+    if held != state_tried:
+        state_failures, state_tried = 0, held
     worst = (
         "error"
         if any(h["level"] == "error" for h in held)
@@ -830,21 +987,22 @@ def send_held(settings: dict) -> bool:
     more = f"\n…and {len(held) - 30} more" if len(held) > 30 else ""
     title = f"During the quiet hours: {len(held)} message{'s' if len(held) > 1 else ''}"
     device_failed: list = []
+    lang = _coord_settings(coord).get("language", "en")
     delivered = deliver(
         settings,
         worst,
-        i18n.tr_lines(title, SETTINGS.get("language", "en")),
+        i18n.tr_lines(title, lang),
         "\n".join(lines) + more,
-        push=held != held_pushed,
+        push=held != state_pushed,
         device_failed=device_failed,
     )
     if not device_failed:  # a push that raised is tried again with the next attempt
-        held_pushed = held
+        state_pushed = held
     takes = any(
         worst in (ALL_LEVELS if t.get("levels") is None else t["levels"]) for t in notification_targets(settings)
     )
-    held_failures = 0 if delivered else held_failures + 1
-    given_up = takes and held_failures >= HELD_TRIES
+    state_failures = 0 if delivered else state_failures + 1
+    given_up = takes and state_failures >= HELD_TRIES
     if given_up:  # an address gone for good (a deleted webhook) must not be asked every minute forever
         print(
             f"Quiet hours: gave up sending the summary of {len(held)} held messages after {HELD_TRIES} tries",
@@ -853,21 +1011,29 @@ def send_held(settings: dict) -> bool:
     if delivered or not takes or given_up:  # sent, or no address takes it: else kept, tried again next minute
         with sent_lock:
             try:
-                current = read_json(HELD_FILE, [], strict=True)
+                current_held = read_json(held_file, [], strict=True)
             except OSError as e:  # unreadable for a moment: kept, and the devices not pushed it again next minute
                 print(
                     f"Quiet hours: could not read the held messages back: {no_credentials(e)}",
                     file=sys.stderr,
                 )
+                if is_default:
+                    held_pushed, held_failures, held_tried = state_pushed, state_failures, state_tried
+                else:
+                    coord.held_state.update(pushed=state_pushed, failures=state_failures, tried=state_tried)
                 return delivered
-            held_pushed, held_failures = None, 0
+            state_pushed, state_failures = None, 0
             rest = (
-                current[len(held) :] if current[: len(held)] == held else current
+                current_held[len(held) :] if current_held[: len(held)] == held else current_held
             )  # what came while it was going out stays
             if rest:
-                write_atomic(HELD_FILE, json.dumps(rest))
+                write_atomic(held_file, json.dumps(rest))
             else:
-                HELD_FILE.unlink(missing_ok=True)
+                held_file.unlink(missing_ok=True)
+    if is_default:
+        held_pushed, held_failures, held_tried = state_pushed, state_failures, state_tried
+    else:
+        coord.held_state.update(pushed=state_pushed, failures=state_failures, tried=state_tried)
     return delivered
 
 
@@ -877,7 +1043,7 @@ def missing_episodes(now: datetime | None = None) -> list[dict]:
     now = now or datetime.now(timezone.utc)
     episodes = sonarr_get(
         "calendar",
-        start=(now - timedelta(days=AUTO_DAYS + 1)).isoformat(),
+        start=(now - timedelta(days=_coord_auto_days() + 1)).isoformat(),
         end=now.isoformat(),
         includeSubresources="series",
         includeUnmonitored="false",
@@ -928,9 +1094,9 @@ def release_reserved_start(batch: str) -> None:
     COORDINATOR.release_reserved_start(batch)
 
 
-def with_job_options(show: dict, batch: str | None) -> dict:
+def with_job_options(show: dict, batch: str | None, *, coordinator: JobCoordinator | None = None) -> dict:
     """The series as this job downloads it: the options set for the job over the series' own (false turns one off)."""
-    return with_options(show, COORDINATOR.get_job_options(batch))
+    return with_options(show, current_coordinator(coordinator).get_job_options(batch))
 
 
 def with_options(show: dict, extra: dict | None) -> dict:
@@ -1118,10 +1284,10 @@ def queued_cards() -> list[dict]:
     return COORDINATOR.queued_cards()
 
 
-def job_episodes(episodes: list, batch: str | None):
+def job_episodes(episodes: list, batch: str | None, *, coordinator: JobCoordinator | None = None):
     """The episodes one after the other, ones added meanwhile included; closed under the lock at the end,
     so an episode queued again after that starts on its own instead of being lost."""
-    yield from COORDINATOR.iter_job_episodes(
+    yield from current_coordinator(coordinator).iter_job_episodes(
         episodes,
         batch,
         sonarr_name=lambda: (instance() or {}).get("name"),
@@ -1177,12 +1343,20 @@ def checked_file_id(record: jobs.DownstreamJob, sonarr: str | None, episode_id: 
     return (options.get("episode_file_ids") or {}).get(str(episode_id))
 
 
-def add_to_job(batch: str, ep: dict, show: dict, replace: bool = False, first: bool = False) -> bool:
+def add_to_job(
+    batch: str,
+    ep: dict,
+    show: dict,
+    replace: bool = False,
+    first: bool = False,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> bool:
     """An episode into a running job's queue (queued again, retried): in its place if it was cancelled
     before its turn, else at the end, one download at a time; first: next, before the episodes still to come (a retry). False when the job took its last episode, or
     replaces files and this one doesn't (or the other way round): then it starts on its own."""
     sonarr = (instance() or {}).get("name", "")
-    return COORDINATOR.add_to_running_job(
+    return current_coordinator(coordinator).add_to_running_job(
         batch,
         ep,
         show,
@@ -1307,7 +1481,7 @@ def read_authentication_observations(
     strict: bool = False,
 ) -> dict[str, dict[str, dict]]:
     """Latest redacted authentication result by backend and service."""
-    stored = read_json(AUTHENTICATION_FILE, {}, strict)
+    stored = read_json(_coord_data_path("authentication.json", AUTHENTICATION_FILE), {}, strict)
     if not isinstance(stored, dict):
         return {}
     observations = {}
@@ -1343,7 +1517,8 @@ def read_authentication_observations(
 
 def read_authentication_clears() -> dict[str, dict[str, str]]:
     """When each backend's saved sign-ins were cleared: by backend, then by service (ALL_SERVICES for all of them)."""
-    stored = read_json(AUTHENTICATION_CLEARS_FILE, {})
+    clears_path = _coord_data_path(AUTHENTICATION_CLEARS_FILE.name, AUTHENTICATION_CLEARS_FILE)
+    stored = read_json(clears_path, {})
     if not isinstance(stored, dict):
         return {}
     return {
@@ -1358,10 +1533,11 @@ def read_authentication_clears() -> dict[str, dict[str, str]]:
 def record_authentication_clear(service: str | None = None, backend: str = "") -> None:
     """Downloader's saved sign-ins were cleared, for one service or for all of a backend's: what was confirmed
     before is no longer evidence, and the services read "not checked yet" until a check or download confirms them."""
+    clears_path = _coord_data_path(AUTHENTICATION_CLEARS_FILE.name, AUTHENTICATION_CLEARS_FILE)
     with authentication_lock:
         clears = read_authentication_clears()
         clears.setdefault(backend, {})[service or ALL_SERVICES] = datetime.now(timezone.utc).isoformat()
-        write_atomic(AUTHENTICATION_CLEARS_FILE, json.dumps(clears))
+        write_atomic(clears_path, json.dumps(clears))
 
 
 def record_authentication_observations(
@@ -1389,7 +1565,7 @@ def record_authentication_observations(
             }
             changed = True
         if changed:
-            write_atomic(AUTHENTICATION_FILE, json.dumps(observations))
+            write_atomic(_coord_data_path("authentication.json", AUTHENTICATION_FILE), json.dumps(observations))
 
 
 def record_authentication_observation(
@@ -1412,6 +1588,7 @@ def record_authentication_observation(
         and fallback["state"] == "fallback"
     ):
         return
+    auth_path = _coord_data_path("authentication.json", AUTHENTICATION_FILE)
     with authentication_lock:
         observations = read_authentication_observations(strict=True)
         current = (observations.get(backend) or {}).get(service)
@@ -1421,7 +1598,7 @@ def record_authentication_observation(
             current["authentication"] = lifecycle
         if fallback and fallback["state"] == "fallback":
             current["fallback"] = fallback
-        write_atomic(AUTHENTICATION_FILE, json.dumps(observations))
+        write_atomic(auth_path, json.dumps(observations))
 
 
 def _authentication_setup_key(service: str, backend: str) -> str:
@@ -1451,7 +1628,7 @@ def _authentication_setup_lock(key: str) -> Iterator[None]:
 def _authentication_engine(name: str) -> SyncEngine:
     if name:
         raise ValueError("Remote downloader backends are not supported in single-process DownStream")
-    return ENGINE
+    return _coord_engine()
 
 
 def _authentication_engine_identity() -> str:
@@ -1504,7 +1681,8 @@ def _safe_authentication_record(session, *, active: bool) -> dict | None:
 def _read_authentication_checkpoint(
     strict: bool = False,
 ) -> tuple[dict[str, dict], dict[str, dict]]:
-    stored = read_json(AUTHENTICATION_SESSIONS_FILE, {}, strict)
+    sessions_path = _coord_data_path("authentication-sessions.json", AUTHENTICATION_SESSIONS_FILE)
+    stored = read_json(sessions_path, {}, strict)
     if not isinstance(stored, dict):
         return {}, {}
     sessions = {}
@@ -1539,7 +1717,8 @@ def _write_authentication_checkpoint(sessions: dict[str, dict], cleanups: dict[s
     stored = {**sessions}
     if cleanups:
         stored[AUTHENTICATION_CLEANUPS_KEY] = cleanups
-    write_atomic(AUTHENTICATION_SESSIONS_FILE, json.dumps(stored), mode=0o600)
+    sessions_path = _coord_data_path("authentication-sessions.json", AUTHENTICATION_SESSIONS_FILE)
+    write_atomic(sessions_path, json.dumps(stored), mode=0o600)
 
 
 def _authentication_setup_session(key: str) -> dict | None:
@@ -1666,21 +1845,39 @@ def _retry_authentication_cleanups() -> None:
     global authentication_cleanup_retry_at
     global authentication_cleanup_retry_index
     global authentication_cleanup_retry_owners
+    coord = current_coordinator()
+    is_default = coord is COORDINATOR
     now = time.monotonic()
     owners = (_authentication_engine_identity(),)
     with authentication_sessions_lock:
         cleanup_ids = list(_read_authentication_cleanups())
         if not cleanup_ids:
-            authentication_cleanup_retry_at = 0.0
-            authentication_cleanup_retry_index = 0
-            authentication_cleanup_retry_owners = ()
+            if is_default:
+                authentication_cleanup_retry_at = 0.0
+                authentication_cleanup_retry_index = 0
+                authentication_cleanup_retry_owners = ()
+            else:
+                coord.auth_cleanup_state.update(retry_at=0.0, retry_index=0, retry_owners=())
             return
-        if owners == authentication_cleanup_retry_owners and now < authentication_cleanup_retry_at:
+        if is_default:
+            retry_at = authentication_cleanup_retry_at
+            retry_index = authentication_cleanup_retry_index
+            retry_owners = authentication_cleanup_retry_owners
+        else:
+            retry_at = coord.auth_cleanup_state["retry_at"]
+            retry_index = coord.auth_cleanup_state["retry_index"]
+            retry_owners = coord.auth_cleanup_state["retry_owners"]
+        if owners == retry_owners and now < retry_at:
             return
-        cleanup_id = cleanup_ids[authentication_cleanup_retry_index % len(cleanup_ids)]
-        authentication_cleanup_retry_index += 1
-        authentication_cleanup_retry_at = now + AUTHENTICATION_CLEANUP_RETRY_SECONDS
-        authentication_cleanup_retry_owners = owners
+        cleanup_id = cleanup_ids[retry_index % len(cleanup_ids)]
+        next_index = retry_index + 1
+        next_at = now + AUTHENTICATION_CLEANUP_RETRY_SECONDS
+        if is_default:
+            authentication_cleanup_retry_index = next_index
+            authentication_cleanup_retry_at = next_at
+            authentication_cleanup_retry_owners = owners
+        else:
+            coord.auth_cleanup_state.update(retry_index=next_index, retry_at=next_at, retry_owners=owners)
     with _authentication_setup_lock(f"{AUTHENTICATION_CLEANUPS_KEY}:{cleanup_id}"):
         cleanup = _read_authentication_cleanups().get(cleanup_id)
         if not cleanup:
@@ -1791,7 +1988,8 @@ def configured_controls(config: dict):
 
 
 def _authentication_setup_control(service: str) -> tuple[dict, dict]:
-    config = read_file()
+    coord = current_coordinator()
+    config = read_file() if coord is COORDINATOR else read_file(coord)
     for _, control in configured_controls(config):
         if control.get("service") == service:
             return control, config
@@ -2009,11 +2207,12 @@ class EpisodeRun:
     history, their logs one after the other in its terminal.
     """
 
-    active: set[str] = set()  # ids of the runs going on now; any other without an end was cut off
-    _approvals: dict[str, dict[str, str]] = {}
-    _approval_lock = threading.Lock()
-    _authentications: dict[str, dict] = {}
-    _authentication_lock = threading.Lock()
+    active: set[str] = COORDINATOR.active_runs  # ids of the runs going on now; any other without an end was cut off
+    _approvals: dict[str, dict[str, str]] = COORDINATOR._approvals
+    _approval_lock = COORDINATOR._approval_lock
+    _authentications: dict[str, dict] = COORDINATOR._authentications
+    _authentication_lock = COORDINATOR._authentication_lock
+    coordinator: JobCoordinator = COORDINATOR
     ended_attempt: str | None = None
     failure_stage = ""
     failure_code = ""
@@ -2028,8 +2227,12 @@ class EpisodeRun:
         batch: str | None = None,
         *,
         direct_child: jobs.JobChild | None = None,
+        coordinator: JobCoordinator | None = None,
     ):
-        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        self.coordinator = current_coordinator(coordinator)
+        runs_dir = _coord_runs_dir(self.coordinator)
+        active_runs = _coord_active_runs(self.coordinator)
+        runs_dir.mkdir(parents=True, exist_ok=True)
         now = datetime.now(timezone.utc)
         if direct_child:
             series, tvdb = direct_child.request.label, None
@@ -2069,15 +2272,17 @@ class EpisodeRun:
             self.take_over_failures(batch)
         elif kind in AUTOMATIC:  # a sync or a release burst trying again: one card for its failures in a row
             self.take_over_failures(automatic=True)
-        self.log = (RUNS_DIR / f"{self.id}.log").open("ab")
-        self.raw(f"\x1b[90m── {now.astimezone(LOCAL):%a %d %b %H:%M:%S} · {kind} ──\x1b[0m\r\n".encode())
-        EpisodeRun.active.add(
+        self.log = (runs_dir / f"{self.id}.log").open("ab")
+        self.raw(
+            f"\x1b[90m── {now.astimezone(_coord_local(self.coordinator)):%a %d %b %H:%M:%S} · {kind} ──\x1b[0m\r\n".encode()
+        )
+        active_runs.add(
             self.id
         )  # before its first card is saved: the history never offers a card being born for deletion
         try:
             self.save()
         except BaseException:
-            EpisodeRun.active.discard(self.id)  # no card, no run
+            active_runs.discard(self.id)  # no card, no run
             self.log.close()
             raise
         current.run = self
@@ -2098,41 +2303,51 @@ class EpisodeRun:
     def set_approval(self, approval: dict | None) -> None:
         """Publish one approval only in memory for this run, or clear it."""
         message = approval.get("message") if isinstance(approval, dict) else None
-        with EpisodeRun._approval_lock:
+        is_default = self.coordinator is COORDINATOR
+        lock = EpisodeRun._approval_lock if is_default else self.coordinator._approval_lock
+        store = EpisodeRun._approvals if is_default else self.coordinator._approvals
+        with lock:
             if isinstance(message, str) and message:
-                EpisodeRun._approvals[self.id] = {
+                store[self.id] = {
                     "run": self.id,
                     "service": str(self.card.get("service") or ""),
                     "message": message[:2000],
                 }
             else:
-                EpisodeRun._approvals.pop(self.id, None)
+                store.pop(self.id, None)
 
     @classmethod
-    def approvals(cls) -> list[dict[str, str]]:
+    def approvals(cls, coordinator: JobCoordinator | None = None) -> list[dict[str, str]]:
+        if coordinator is not None and coordinator is not COORDINATOR:
+            return coordinator.run_approvals()
         with cls._approval_lock:
             return [dict(approval) for approval in cls._approvals.values()]
 
     def set_authentication(self, value: dict | None) -> None:
         """Publish one redacted lifecycle state for this run; keep only terminal states on disk."""
         observation = authentication_observation(value)
-        with EpisodeRun._authentication_lock:
+        is_default = self.coordinator is COORDINATOR
+        lock = EpisodeRun._authentication_lock if is_default else self.coordinator._authentication_lock
+        store = EpisodeRun._authentications if is_default else self.coordinator._authentications
+        with lock:
             if observation and observation["state"] not in TERMINAL_AUTHENTICATION_STATES:
-                EpisodeRun._authentications[self.id] = {
+                store[self.id] = {
                     "run": self.id,
                     "service": str(self.card.get("service") or ""),
                     "observation": observation,
                     **({"backend": self.card["backend"]} if self.card.get("backend") else {}),
                 }
                 return
-            EpisodeRun._authentications.pop(self.id, None)
+            store.pop(self.id, None)
         if observation and observation["state"] in TERMINAL_AUTHENTICATION_STATES:
             if self.card.get("authentication") != observation:
                 self.card["authentication"] = observation
                 self.save()
 
     @classmethod
-    def authentications(cls) -> list[dict]:
+    def authentications(cls, coordinator: JobCoordinator | None = None) -> list[dict]:
+        if coordinator is not None and coordinator is not COORDINATOR:
+            return coordinator.run_authentications()
         with cls._authentication_lock:
             return [{**item, "observation": dict(item["observation"])} for item in cls._authentications.values()]
 
@@ -2172,12 +2387,13 @@ class EpisodeRun:
 
     def durable_child(self) -> jobs.JobChild | None:
         if identifier := self.card.get("childId"):
-            job = job_store().get_job(self.card["batch"])
+            job = _coord_job_store(self.coordinator).get_job(self.card["batch"])
             return next((c for c in job.children if c.id == identifier), None) if job else None
-        return durable_child(
+        return _coord_durable_child(
             self.card.get("batch"),
             self.card.get("episodeId"),
             self.card.get("instance"),
+            coordinator=self.coordinator,
         )
 
     def finish_durable(self, outcome: str, cause: str, auth_failed: bool) -> None:
@@ -2185,8 +2401,9 @@ class EpisodeRun:
         child = self.durable_child()
         if not batch or not child or child.state not in jobs.ACTIVE_CHILD_STATES:
             return
-        store = job_store()
-        held = batch in paused_jobs or pause_all_active
+        coord = self.coordinator
+        store = _coord_job_store(coord)
+        held = batch in coord.paused_jobs or coord.pause_all_active
         if outcome in ("downloaded", "kept", "import"):
             store.complete_child(batch, child.id, paused=held)
         elif outcome == "stopped":
@@ -2196,7 +2413,7 @@ class EpisodeRun:
         elif outcome in ("failed", "unavailable"):
             if self.card.get("unconfirmed_job"):
                 if getattr(current, "audio_batch", None) != batch or not (child.attempt_job_id or child.submission):
-                    pause_job(batch, True)
+                    _coord_pause_job(batch, True, coordinator=coord)
                 return
             failure = jobs.classify_failure(
                 cause,
@@ -2205,15 +2422,26 @@ class EpisodeRun:
                 stage=self.failure_stage,
                 auth_failed=auth_failed,
             )
-            with jobs_lock:
+            with coord.jobs_lock:
                 job = store.fail_child(batch, child.id, failure, paused=held)
                 hold_siblings = failure.scope == "shared" and job.state in jobs.ACTIVE_JOB_STATES
                 if hold_siblings:
-                    paused_jobs.add(batch)
+                    coord.paused_jobs.add(batch)
             if hold_siblings:
-                pause_job(batch, True, failure)
+                _coord_pause_job(batch, True, failure, coordinator=coord)
 
     def finish(
+        self,
+        outcome: str,
+        cause: str = "",
+        detail: str = "",
+        *,
+        auth_failed: bool = False,
+    ) -> None:
+        with on_coordinator(self.coordinator):
+            self._finish_in_context(outcome, cause, detail, auth_failed=auth_failed)
+
+    def _finish_in_context(
         self,
         outcome: str,
         cause: str = "",
@@ -2232,8 +2460,8 @@ class EpisodeRun:
         except jobs.JobStoreError as error:
             print(no_credentials(error), flush=True)
             if batch := self.card.get("batch"):
-                with jobs_lock:
-                    paused_jobs.add(batch)
+                with self.coordinator.jobs_lock:
+                    self.coordinator.paused_jobs.add(batch)
         self.card.update(cause=no_credentials(cause), detail=no_credentials(detail))
         self.log.close()
         ended = datetime.now(timezone.utc).isoformat()
@@ -2288,7 +2516,9 @@ class EpisodeRun:
             "import",
             "kept",
         ):  # a new file: the release watch must not see it missing
-            _broadcast_episodes.clear()
+            (
+                _broadcast_episodes if self.coordinator is COORDINATOR else self.coordinator.broadcast_episodes_cache
+            ).clear()
         if outcome == "downloaded" and not self.card.get("childId"):
             drop_upgrade_find(
                 self.card.get("instance", ""),
@@ -2322,9 +2552,12 @@ class EpisodeRun:
             # Only once its end is on disk: the page, told a run ended, reads the history at once; read between the two, a
             # card without an end that no run follows was "interrupted", and stayed so on the page (by mj23au, #17).
             # Its end not written (a full disk): no longer running all the same, or it stays so until a restart
-            EpisodeRun.active.discard(self.id)
-            COORDINATOR.clear_stop_waiting(self.id)
-        prune_runs()
+            _coord_active_runs(self.coordinator).discard(self.id)
+            self.coordinator.clear_stop_waiting(self.id)
+        if self.coordinator is COORDINATOR:
+            prune_runs()
+        else:
+            prune_runs(coordinator=self.coordinator)
 
     def take_over_failures(self, batch: str | None = None, automatic: bool = False) -> None:
         """A retry takes the place of this episode's failed, stopped, cancelled or cut-off attempts (in a job,
@@ -2333,13 +2566,17 @@ class EpisodeRun:
         was stopped or picked by hand keeps its own card. The failure last told carries over: told once."""
         if self.card.get("childId"):
             return
+        runs_dir = _coord_runs_dir(self.coordinator)
+        active_runs = _coord_active_runs(self.coordinator)
         attempts = 1
-        for path in sorted(RUNS_DIR.glob(f"*-{self.card['tvdbId']}-{self.card['sxxeyy']}.json")):
+        for path in sorted(runs_dir.glob(f"*-{self.card['tvdbId']}-{self.card['sxxeyy']}.json")):
             try:
                 c = json.loads(path.read_text())
             except (OSError, ValueError):
                 continue
-            cut_off = not c.get("ended") and c["id"] not in EpisodeRun.active
+            if not isinstance(c, dict) or not isinstance(c.get("id"), str):
+                continue
+            cut_off = not c.get("ended") and c["id"] not in active_runs
             if c["id"] == self.id or not (cut_off or c.get("outcome") in ("failed", "stopped", "cancelled")):
                 continue
             if c.get("instance", "") != self.card.get("instance", ""):
@@ -2356,12 +2593,12 @@ class EpisodeRun:
             )
             if pending.get("job_id") and (child := self.durable_child()) and child.attempt_job_id == pending["job_id"]:
                 self.card.setdefault("unconfirmed_job", pending)
-            log = RUNS_DIR / f"{c['id']}.log"
+            log = runs_dir / f"{c['id']}.log"
             if log.exists():
-                with (RUNS_DIR / f"{self.id}.log").open("ab") as mine:
+                with (runs_dir / f"{self.id}.log").open("ab") as mine:
                     mine.write(log.read_bytes())
             attempts += c.get("attempts", 1)
-            for old in RUNS_DIR.glob(f"{c['id']}.*"):
+            for old in runs_dir.glob(f"{c['id']}.*"):
                 old.unlink(missing_ok=True)
         self.card["attempts"] = attempts
 
@@ -2369,14 +2606,17 @@ class EpisodeRun:
         """This episode's earlier "not out yet" cards, taken into this one: their count, and their logs before its own."""
         if self.card.get("childId"):
             return
+        runs_dir = _coord_runs_dir(self.coordinator)
         earlier = []
-        for path in sorted(RUNS_DIR.glob(f"*-{self.card['tvdbId']}-{self.card['sxxeyy']}.json")):
+        for path in sorted(runs_dir.glob(f"*-{self.card['tvdbId']}-{self.card['sxxeyy']}.json")):
             try:
                 c = json.loads(path.read_text())
             except (OSError, ValueError):
                 continue
             if (
-                c["id"] != self.id
+                isinstance(c, dict)
+                and isinstance(c.get("id"), str)
+                and c["id"] != self.id
                 and c.get("outcome") == "unavailable"
                 and c.get("ended")
                 and c.get("instance", "") == self.card.get("instance", "")
@@ -2385,10 +2625,10 @@ class EpisodeRun:
         if not earlier:
             self.card.setdefault("checks", 1)
             return
-        log = RUNS_DIR / f"{self.id}.log"
+        log = runs_dir / f"{self.id}.log"
         mine = log.read_bytes() if log.exists() else b""
         before = b"".join(
-            (RUNS_DIR / f"{c['id']}.log").read_bytes() for c in earlier if (RUNS_DIR / f"{c['id']}.log").exists()
+            (runs_dir / f"{c['id']}.log").read_bytes() for c in earlier if (runs_dir / f"{c['id']}.log").exists()
         )
         write_atomic(log, before + mine)
         for c in earlier:
@@ -2396,11 +2636,11 @@ class EpisodeRun:
         self.card["checks"] = sum(c.get("checks", 1) for c in earlier) + 1
         self.card["first_check"] = earlier[0].get("first_check") or earlier[0]["started"]
         for c in earlier:
-            for path in RUNS_DIR.glob(f"{c['id']}.*"):
+            for path in runs_dir.glob(f"{c['id']}.*"):
                 path.unlink(missing_ok=True)
 
     def save(self) -> None:
-        write_atomic(RUNS_DIR / f"{self.id}.json", json.dumps(self.card))
+        write_atomic(_coord_runs_dir(self.coordinator) / f"{self.id}.json", json.dumps(self.card))
 
 
 def tell_failure(run: EpisodeRun, cause: str, send) -> None:
@@ -2410,13 +2650,18 @@ def tell_failure(run: EpisodeRun, cause: str, send) -> None:
         run.card["told"] = cause
 
 
-def prune_runs() -> None:
-    cards = sorted(RUNS_DIR.glob("*.json"), reverse=True)  # ids start with the time: newest first
-    too_old = (datetime.now(timezone.utc) - timedelta(days=RUNS_MAX_DAYS)).strftime("%Y%m%d")
-    for card in cards[RUNS_KEEP:] + [c for c in cards[:RUNS_KEEP] if c.name[:8] < too_old]:
-        if card.stem in EpisodeRun.active:  # still running: its card and log are written to yet
+def prune_runs(coordinator: JobCoordinator | None = None) -> None:
+    active = current_coordinator(coordinator)
+    runs_dir = _coord_runs_dir(active)
+    active_runs = _coord_active_runs(active)
+    keep = RUNS_KEEP if active is COORDINATOR else active.settings_snapshot().runs_keep
+    max_days = RUNS_MAX_DAYS if active is COORDINATOR else active.settings_snapshot().runs_max_days
+    cards = sorted(runs_dir.glob("*.json"), reverse=True)  # ids start with the time: newest first
+    too_old = (datetime.now(timezone.utc) - timedelta(days=max_days)).strftime("%Y%m%d")
+    for card in cards[keep:] + [c for c in cards[:keep] if c.name[:8] < too_old]:
+        if card.stem in active_runs:  # still running: its card and log are written to yet
             continue
-        for path in RUNS_DIR.glob(f"{card.stem}.*"):
+        for path in runs_dir.glob(f"{card.stem}.*"):
             path.unlink(missing_ok=True)
 
 
@@ -2664,6 +2909,8 @@ def clean_approval_history() -> dict[str, int]:
             card = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
+        if not isinstance(card, dict):
+            continue
         notice, action = card.get("notice"), card.get("action")
         legacy_job = {"action_needed": action} if isinstance(action, dict) else {}
         legacy_approval = {"message": str(notice)} if notice else approval_from_job(legacy_job)
@@ -2788,14 +3035,15 @@ def stop_waiting_runs(run_ids: list[str]) -> None:
 
 
 @contextlib.contextmanager
-def download_slot(server: str, run: EpisodeRun | None = None):
+def download_slot(server: str, run: EpisodeRun | None = None, *, coordinator: JobCoordinator | None = None):
     """downloads_at_once: past that many on a server, a download waits for one to end
     (a small NAS kept to one; by mj23au, #10). 0: as many as serve takes, which queues the rest itself.
     A slot is a job's, not an episode's: a job keeps it from one episode to its next until it ends (release_job), so
     picks run whole, in the order they were made: Season 1 picked before Season 2 is done first (#10, by mj23au)."""
+    coord = coordinator or (run.coordinator if isinstance(run, EpisodeRun) else current_coordinator())
     job = slot_job(run)
     batch = run.card.get("batch") if run else None
-    with COORDINATOR.download_slot(
+    with coord.download_slot(
         server,
         job=job,
         batch=batch,
@@ -2803,7 +3051,7 @@ def download_slot(server: str, run: EpisodeRun | None = None):
         kind=run.card.get("kind") if run else None,
         has_job_id=bool(run and run.card.get("job_id")),
         is_episode_run=isinstance(run, EpisodeRun),
-        limit_provider=lambda: int(SETTINGS.get("downloads_at_once") or 0),
+        limit_provider=lambda: int(_coord_settings(coord).get("downloads_at_once") or 0),
         on_wait=(
             (
                 lambda limit: run.say(
@@ -2828,12 +3076,16 @@ def run_job(
     run: EpisodeRun | None = None,
     poll: float = 0.5,
     job_id: str | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> list[str]:
     """Hand the download to the embedded Engine and follow it to the end, drawing its progress in the
     run's log. Returns the files it made. With a job_id: that Job, already on the Engine, followed again."""
-    with download_slot("", run):
+    coord = coordinator or (run.coordinator if isinstance(run, EpisodeRun) else current_coordinator())
+    slot_ctx = download_slot("", run) if coord is COORDINATOR else download_slot("", run, coordinator=coord)
+    with slot_ctx:
         try:
-            return follow_job(ENGINE, payload, run, poll, job_id)
+            return follow_job(_coord_engine(coord), payload, run, poll, job_id)
         finally:
             if run:
                 run.set_approval(None)
@@ -2846,8 +3098,9 @@ def unconfirmed_still_on(run: EpisodeRun | None) -> str | None:
     pending = (run.card.get("unconfirmed_job") if run else None) or {}
     if not pending.get("job_id"):
         return None
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     try:
-        status = ENGINE.jobs.get(pending["job_id"]).get("status")
+        status = _coord_engine(coord).jobs.get(pending["job_id"]).get("status")
     except EngineError as e:
         if not _is_not_found(e):
             raise
@@ -2858,12 +3111,14 @@ def unconfirmed_still_on(run: EpisodeRun | None) -> str | None:
     return None
 
 
-def work_root() -> Path | None:
+def work_root(coordinator: JobCoordinator | None = None) -> Path | None:
     """Engine's work folder (downstream.yaml's directories: temp) as DownStream sees it."""
-    if SETTINGS.get("downloader_temp_dir"):
-        return Path(SETTINGS["downloader_temp_dir"])
+    coord = current_coordinator(coordinator)
+    settings = _coord_settings(coord)
+    if settings.get("downloader_temp_dir"):
+        return Path(settings["downloader_temp_dir"])
     try:
-        return ENGINE.system.paths().temp
+        return _coord_engine(coord).system.paths().temp
     except (EngineError, OSError):
         return None
 
@@ -2909,21 +3164,23 @@ def mux_progress(folder: Path) -> dict | None:
 
 
 def check_stop_before_submit(run: EpisodeRun | None) -> None:
-    with slots:
-        if run and run.id in stop_waiting:
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    with coord.slots:
+        if run and run.id in coord.stop_waiting:
             raise JobFailed("Stopped before it started", "cancelled")
 
 
 def submit_job(engine: SyncEngine, payload: dict, run: EpisodeRun | None) -> str:
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     batch = str(run.card.get("batch") or "") if isinstance(run, EpisodeRun) else ""
     child = run.durable_child() if batch and run is not None else None
-    store = job_store() if child else None
+    store = _coord_job_store(coord) if child else None
     if child and child.state in jobs.TERMINAL_CHILD_STATES:
         raise JobFailed("Stopped before it started", "cancelled")
     if isinstance(run, EpisodeRun) and run.direct_output_dir is not None:
         # The slot or a retry may have waited since this folder was first checked.
         run.failure_stage = "output_path"
-        jobs.direct_output_path(str(run.direct_output_dir), DOWNLOADS)
+        jobs.direct_output_path(str(run.direct_output_dir), _coord_downloads(coord))
         run.failure_stage = ""
     submission = None
     if store and child and payload.get("output_dir") and payload.get("title_id"):
@@ -2980,7 +3237,8 @@ def follow_job(
     poll: float,
     job_id: str | None = None,
 ) -> list[str]:
-    root = work_root() if run else None
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    root = (work_root() if coord is COORDINATOR else work_root(coord)) if run else None
     before, work = task_folders(root), None
     asked = payload.get("vcodec") or []  # one codec asked: the video's, until the file says which came
     codec = CODEC_NAMES.get(str(asked[0]).replace(".", "").lower(), str(asked[0])) if len(asked) == 1 else ""
@@ -3045,7 +3303,7 @@ def follow_job(
             time.sleep(max(poll, 5))
             continue
         status = job.get("status")
-        if run and not stop_asked and status not in TERMINAL and run.id in stop_waiting:
+        if run and not stop_asked and status not in TERMINAL and run.id in coord.stop_waiting:
             try:
                 engine.jobs.cancel(job_id)
                 stop_asked = True
@@ -3134,7 +3392,7 @@ def follow_job(
                     and (child := run.durable_child())
                     and child.state != "downloading"
                 ):
-                    job_store().mark_child_downloading(batch, child.id)
+                    _coord_job_store(coord).mark_child_downloading(batch, child.id)
                 run.card["step"] = "downloading"
             run.set_approval(active_approval)
             ask_for_input(run, job.get("input_prompt") if status not in TERMINAL else None)
@@ -3310,6 +3568,8 @@ class ResubmitAdoptedAttempt(Exception):
 
 
 def reconcile_unconfirmed_pause(run: EpisodeRun, batch: str) -> str | None:
+    coord = run.coordinator
+    store = _coord_job_store(coord)
     unconfirmed = run.card.get("unconfirmed_job") or {}
     child = run.durable_child()
     if child is None or child.state not in jobs.ACTIVE_CHILD_STATES:
@@ -3317,11 +3577,11 @@ def reconcile_unconfirmed_pause(run: EpisodeRun, batch: str) -> str | None:
     attempt_id = str(unconfirmed.get("job_id") or "")
     backend_name = str(unconfirmed.get("backend") or child.attempt_backend or "")
     if attempt_id and child.attempt_job_id is None:
-        updated = job_store().start_child_attempt(batch, child.id, attempt_id, backend=backend_name)
+        updated = store.start_child_attempt(batch, child.id, attempt_id, backend=backend_name)
         child = next(item for item in updated.children if item.id == child.id)
-    pause_job(batch, True)
+    _coord_pause_job(batch, True, coordinator=coord)
     run.save()
-    if not await_job_resume(run, batch):
+    if not _coord_await_job_resume(run, batch, coordinator=coord):
         raise JobFailed("Stopped before it started", "cancelled")
     child = run.durable_child()
     if child is None or child.state not in jobs.ACTIVE_CHILD_STATES:
@@ -3329,13 +3589,13 @@ def reconcile_unconfirmed_pause(run: EpisodeRun, batch: str) -> str | None:
     observed = wait_for_attempt(run, batch, child, backend_name)
     if observed is None:
         raise JobFailed("Stopped before it started", "cancelled")
-    updated = job_store().reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
+    updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
     current_child = next(item for item in updated.children if item.id == child.id)
     run.card.pop("unconfirmed_job", None)
     run.save()
     if current_child.state == "failed":
         if current_child.failure_scope == "shared" and updated.state in jobs.ACTIVE_JOB_STATES:
-            pause_job(batch, True)
+            _coord_pause_job(batch, True, coordinator=coord)
         raise JobFailed(
             "Download interrupted" if current_child.interruption_count else "Download failed",
             error_code="AUTH_FAILED"
@@ -3359,16 +3619,22 @@ def run_job_retrying(
     when subtitles asked for are missing. Other failures
     (not found, login, a language missing) end it."""
     # the slot held from try to try: a download serve never confirmed stopped may still run there (#118)
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     while True:
         try:
-            with download_slot("", run) if run else contextlib.nullcontext():
+            slot_ctx = (
+                (download_slot("", run) if coord is COORDINATOR else download_slot("", run, coordinator=coord))
+                if run
+                else contextlib.nullcontext()
+            )
+            with slot_ctx:
                 return retrying(payload, run, sleep, job_id=job_id)
         except PendingSubmissionUnreachable as error:
             if run is None:
                 raise
-            pause_job(error.batch, True)
+            _coord_pause_job(error.batch, True, coordinator=coord)
             run.save()
-            if not await_job_resume(run, error.batch):
+            if not _coord_await_job_resume(run, error.batch, coordinator=coord):
                 raise JobFailed("Stopped before it started", "cancelled") from None
         except (JobFailed, EngineError) as error:
             batch = str(run.card.get("batch") or "") if isinstance(run, EpisodeRun) else ""
@@ -3388,6 +3654,7 @@ def run_job_retrying(
 
 
 def retrying(payload: dict, run: EpisodeRun | None, sleep, *, job_id: str | None = None) -> list[str]:
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     subs_tried, tries, proxy_tries = False, 0, 0
     observing = job_id is not None
     while True:
@@ -3395,7 +3662,7 @@ def retrying(payload: dict, run: EpisodeRun | None, sleep, *, job_id: str | None
             job_id = job_id or unconfirmed_still_on(run)
             if isinstance(run, EpisodeRun) and (batch := run.card.get("batch")) and (child := run.durable_child()):
                 if child.attempt_job_id and child.attempt_job_id == run.ended_attempt:
-                    job_store().clear_child_attempt(batch, child.id, child.attempt_job_id)
+                    _coord_job_store(coord).clear_child_attempt(batch, child.id, child.attempt_job_id)
                 elif child.attempt_job_id:
                     job_id = child.attempt_job_id
                 elif child.submission:
@@ -3571,7 +3838,7 @@ def wanted_automatically(show: dict, ep: dict, now: datetime) -> bool:
         started = parse_time(str(since))
     except ValueError:  # a start date nobody can read: as none, so one series never stops the others
         return False
-    return aired >= started and now - aired <= timedelta(days=AUTO_DAYS)
+    return aired >= started and now - aired <= timedelta(days=_coord_auto_days())
 
 
 BROADCAST_DAYS_MAX = 3 * 366  # how far a series' own schedule is followed: its episodes then go undated
@@ -3596,6 +3863,7 @@ def broadcast_slots(show: dict, episodes: list[dict]) -> dict[int, tuple[date, i
     first_day = day = datetime.fromisoformat(str(plan["start"])).date()
     gap = int(plan.get("gap") or 0)
     out: dict[int, tuple[date, int, datetime]] = {}
+    local_tz = _coord_local()
     for _ in range(BROADCAST_DAYS_MAX):
         if not dated:
             break
@@ -3603,7 +3871,7 @@ def broadcast_slots(show: dict, episodes: list[dict]) -> dict[int, tuple[date, i
             plan.get("every") == "daily" or day.weekday() in days or day == first_day
         )  # its first evening, whatever the day
         count = int(evenings.get(day.isoformat(), plan.get("per_evening") or 1 if regular else 0))
-        at = datetime.combine(day, datetime.min.time(), LOCAL).replace(hour=hour, minute=minute)
+        at = datetime.combine(day, datetime.min.time(), local_tz).replace(hour=hour, minute=minute)
         for rank, ep in enumerate(dated[:count]):  # one after the other with a gap, else all at its time
             out[ep["id"]] = (day, rank, at + timedelta(minutes=gap * rank))
         dated = dated[count:]
@@ -3618,7 +3886,9 @@ def broadcast_dates(show: dict, episodes: list[dict]) -> dict[int, datetime]:
     return {eid: at for eid, (_, _, at) in broadcast_slots(show, episodes).items()}
 
 
-_broadcast_episodes: dict[tuple, tuple[float, list]] = {}  # (Sonarr, series id): (fetched, its episodes)
+_broadcast_episodes: dict[tuple, tuple[float, list]] = (
+    COORDINATOR.broadcast_episodes_cache
+)  # (Sonarr, series id): (fetched, its episodes)
 BROADCAST_KEEP = 300  # seconds: the release watch asks every 30 s, the Schedule per chunk
 
 
@@ -3638,32 +3908,42 @@ def broadcast_plans(config: dict, fresh: bool = False) -> list[tuple[dict, list[
 
 def series_episodes(series_id: int, fresh: bool = False) -> list[dict]:
     """A Sonarr series' episodes, kept 5 minutes (fresh: asked again)."""
+    coord = current_coordinator()
+    cache = _broadcast_episodes if coord is COORDINATOR else coord.broadcast_episodes_cache
     key = ((instance() or {}).get("name", ""), series_id)
-    fetched, episodes = _broadcast_episodes.get(key, (0.0, []))
+    fetched, episodes = cache.get(key, (0.0, []))
     if fresh or not fetched or time.monotonic() - fetched > BROADCAST_KEEP:
         episodes = sonarr_get("episode", seriesId=series_id)
-        _broadcast_episodes[key] = (time.monotonic(), episodes)
+        cache[key] = (time.monotonic(), episodes)
     return episodes
 
 
 _sonarr_series_lock = threading.RLock()
 _sonarr_series_generation = 0
-_series_by_tvdb: dict[str, tuple[float, dict]] = {}  # by Sonarr ("" the main one): (fetched, series by TVDB id)
-_series_connection: dict[str, tuple] = {}  # the address and key each other Sonarr's library came from
+_series_by_tvdb: dict[str, tuple[float, dict]] = (
+    COORDINATOR.series_by_tvdb
+)  # by Sonarr ("" the main one): (fetched, series by TVDB id)
+_series_connection: dict[str, tuple] = (
+    COORDINATOR.series_connection
+)  # the address and key each other Sonarr's library came from
 
 
 def sonarr_series(wanted: set, keep: float = 3600) -> dict[int, dict]:
     """Sonarr's series by TVDB id, kept an hour (or `keep` seconds): the whole library is one big answer, asked again
     sooner only for a series it did not have (added since), at most once a minute."""
+    coord = current_coordinator()
+    is_default = coord is COORDINATOR
+    by_tvdb = _series_by_tvdb if is_default else coord.series_by_tvdb
+    by_conn = _series_connection if is_default else coord.series_connection
     key = (instance() or {}).get("name", "")  # each Sonarr its own library: ids differ between them
     while True:
         with _sonarr_series_lock:
             generation = _sonarr_series_generation
             connection = (sonarr_url(), sonarr_headers())
-            fetched, known = _series_by_tvdb.get(key, (0.0, {}))
-            if (
-                key and _series_connection.get(key) != connection
-            ):  # another Sonarr edited since: its old ids are not these
+            fetched, known = by_tvdb.get(key, (0.0, {}))
+            if (key or not is_default) and by_conn.get(
+                key
+            ) != connection:  # another Sonarr edited since: its old ids are not these
                 fetched = 0.0
         age = time.monotonic() - fetched
         if fetched and age <= keep and (age <= 60 or wanted <= set(known)):
@@ -3673,8 +3953,8 @@ def sonarr_series(wanted: set, keep: float = 3600) -> dict[int, dict]:
             if (sonarr_url(), sonarr_headers()) != connection:
                 continue  # the connection changed while asking: the new Sonarr's ids, never the old one's
             if generation == _sonarr_series_generation:
-                _series_by_tvdb[key] = (time.monotonic(), known)
-                _series_connection[key] = connection
+                by_tvdb[key] = (time.monotonic(), known)
+                by_conn[key] = connection
         return known
 
 
@@ -3730,8 +4010,11 @@ def release_slot(show: dict, ep: dict) -> datetime | None:
         if show.get("broadcast") and ep.get("seriesId")
         else None
     )
-    aired = (scheduled[0] if scheduled else parse_time(ep["airDateUtc"]).astimezone(LOCAL).date()) + timedelta(days=day)
-    slot = datetime.combine(aired, datetime.min.time(), LOCAL).replace(hour=hour, minute=minute)
+    local_tz = _coord_local()
+    aired = (scheduled[0] if scheduled else parse_time(ep["airDateUtc"]).astimezone(local_tz).date()) + timedelta(
+        days=day
+    )
+    slot = datetime.combine(aired, datetime.min.time(), local_tz).replace(hour=hour, minute=minute)
     gap = int(show.get("release_gap") or (show.get("broadcast") or {}).get("gap") or 0)  # its own, else its broadcast's
     if not gap:
         return slot
@@ -3748,10 +4031,11 @@ def evening_rank(show: dict, ep: dict) -> int:
     planned = broadcast_slots(show, episodes)
     if ep.get("id") in planned:
         return planned[ep["id"]][1]
+    local_tz = _coord_local()
     evening = lambda e: (
         planned[e["id"]][0]
         if e["id"] in planned
-        else (e.get("airDateUtc") and parse_time(e["airDateUtc"]).astimezone(LOCAL).date())
+        else (e.get("airDateUtc") and parse_time(e["airDateUtc"]).astimezone(local_tz).date())
     )
     mine, number = evening(ep), (ep.get("seasonNumber", 0), ep.get("episodeNumber", 0))
     return sum(
@@ -3785,26 +4069,30 @@ def early_episodes(config: dict, now: datetime) -> list[dict]:
     return early
 
 
-busy_episodes: set[str] = set()
-busy_lock = threading.Condition()
+busy_episodes: set[str] = COORDINATOR.busy_episodes
+busy_lock = COORDINATOR.busy_lock
 
 
 @contextlib.contextmanager
 def episode_lock(out: Path, *, wait_until: Callable[[], bool] | None = None):
     """One download per episode at a time, whoever starts it: the sync, a burst, a click."""
-    with busy_lock:
-        while out.name in busy_episodes and wait_until is not None and wait_until():
-            busy_lock.wait(1)
-        mine = out.name not in busy_episodes and (wait_until is None or wait_until())
+    coord = current_coordinator()
+    is_default = coord is COORDINATOR
+    lock = busy_lock if is_default else coord.busy_lock
+    busy = busy_episodes if is_default else coord.busy_episodes
+    with lock:
+        while out.name in busy and wait_until is not None and wait_until():
+            lock.wait(1)
+        mine = out.name not in busy and (wait_until is None or wait_until())
         if mine:
-            busy_episodes.add(out.name)
+            busy.add(out.name)
     try:
         yield mine
     finally:
         if mine:
-            with busy_lock:
-                busy_episodes.discard(out.name)
-                busy_lock.notify_all()
+            with lock:
+                busy.discard(out.name)
+                lock.notify_all()
 
 
 # The series listed on its service, as the page's own lookup reads it (web.py sets it): {"available": Sonarr episode
@@ -3813,12 +4101,14 @@ def episode_lock(out: Path, *, wait_until: Callable[[], bool] | None = None):
 # episodes of a job ask the same.
 find_by_title = None
 TITLE_KEEP = 15 * 60  # ponytail: one listing per series every 15 min; a fresher one only from the page
-title_matches: dict[int, tuple[float, dict | None]] = {}
+title_matches: dict[tuple, tuple[float, dict | None]] = COORDINATOR.title_matches
 
 
 def service_listing(show: dict, ep: dict, run) -> dict | None:
     """The series' listing on its service, kept TITLE_KEEP; None when it can't be had (no hook, an error)."""
     # kept for the series as it is set up now: a numbering, a URL or a service changed since is listed afresh
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    cache = title_matches if coord is COORDINATOR else coord.title_matches
     tvdb = (
         (instance() or {}).get("name", ""),
         ep["series"]["tvdbId"],
@@ -3826,16 +4116,17 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
         str(show.get("title")),  # per Sonarr: its own ids
         json.dumps({k: show.get(k) for k in NUMBERING}, sort_keys=True, default=str),
     )
-    when, found = title_matches.get(tvdb, (None, None))
+    when, found = cache.get(tvdb, (None, None))
     if when is None or time.monotonic() - when > TITLE_KEEP:
         if find_by_title is None:
             return None
         try:
-            found = find_by_title(show, ep)
+            with on_coordinator(None if coord is COORDINATOR else coord):
+                found = find_by_title(show, ep)
         except Exception as e:  # a listing that fails changes nothing: the episode is asked for by its number
             run.say(f"Could not list {show['service']}'s episodes: {e}")
             found = None
-        title_matches[tvdb] = (time.monotonic(), found)
+        cache[tvdb] = (time.monotonic(), found)
     return found
 
 
@@ -3959,7 +4250,7 @@ def downloader_command(show: dict, config: dict, service_sxxeyy: str, out: Path)
 
 def service_entry(tag: str, config: dict | None = None, engine: SyncEngine | None = None) -> dict:
     return next(
-        (s for s in (engine or ENGINE).catalogue.list_services().services if s["tag"] == tag),
+        (s for s in (engine or _coord_engine()).catalogue.list_services().services if s["tag"] == tag),
         {},
     )
 
@@ -3969,7 +4260,7 @@ def no_cdm(tag: str, config: dict | None = None, engine: SyncEngine | None = Non
     default one, so Engine would fail on its first license. Empty when a device decrypts it, when it is
     set to none for the Service (no DRM), or when it can't be told."""
     try:
-        mapping = (engine or ENGINE).system.config().cdm
+        mapping = (engine or _coord_engine()).system.config().cdm
     except EngineError:
         return ""
     if not mapping:
@@ -4037,15 +4328,16 @@ def release_group_of(show: dict, config: dict) -> tuple[str, str]:
     dl = stacked(show, config)[0]
     if tag := str(dl.get("--tag") or dl.get("tag") or "").strip():  # saved by its flag, as the page adds it
         return tag, ""
+    coord = current_coordinator()
     try:
-        dl_cfg = ENGINE.system.config().dl
+        dl_cfg = _coord_engine(coord).system.config().dl
         tag = str(options.from_dl_config(dl_cfg, show["service"]).get("tag") or "").strip()
     except (EngineError, requests.RequestException, ValueError):
         return "", ""
     if tag:
         return tag, "Downloader's downstream.yaml (dl:)"
     # its own tag: (config leaves it out): read from the file when a config folder is configured
-    if folder := str(SETTINGS.get("downloader_config_dir") or ""):
+    if folder := str(_coord_settings(coord).get("downloader_config_dir") or ""):
         try:
             own = yaml.safe_load((Path(folder) / "downstream.yaml").read_text(encoding="utf8")) or {}
         except (OSError, yaml.YAMLError):
@@ -4171,7 +4463,7 @@ def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -
 
 def serve_params(show: dict, config: dict, engine: SyncEngine | None = None) -> dict:
     """A search's or listing's options: its sign-in options and the series' service options, as a download has them."""
-    eng = engine or ENGINE
+    eng = engine or _coord_engine()
     params = sign_in_params(show, config, eng)
     if service := options.to_params(
         stacked(show, config)[1],
@@ -4189,15 +4481,18 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
     "name", "how"}. Its URL pasted on the series (programme_map) first; else a search by the episode's title,
     taken only when one result has that very title, or one has it before a subtitle ("My Mom Jayne: A Film by...")
     and the year agrees. A match is kept; Unmatched when none is sure."""
+    coord = current_coordinator()
+    programmes_path = _coord_data_path("programmes.json", PROGRAMMES_FILE, coord)
     sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     key = f"{(instance() or {}).get('name', '')}:{show['service']}:{ep['id']}"
     pasted = (show.get("programme_map") or {}).get(sxxeyy)
-    known = read_json(PROGRAMMES_FILE, {})
+    known = read_json(programmes_path, {})
     if not pasted and (kept := known.get(key)):
         return kept
     missed = known.get(f"miss:{key}") or {}
     if not pasted and not manual and time.time() - float(missed.get("at") or 0) < PROGRAMME_RETRY:
         raise Unmatched(missed.get("why") or "Not found on the service")  # searched less than a day ago: not again yet
+    active_engine = _coord_engine(coord)
     try:
         return find_programme(
             show,
@@ -4206,13 +4501,13 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
             key,
             sxxeyy,
             pasted,
-            ENGINE,
-            serve_params(show, config, ENGINE),
+            active_engine,
+            serve_params(show, config, active_engine),
         )
     except Unmatched as e:
         if not pasted:
-            with jobs_lock:
-                known = read_json(PROGRAMMES_FILE, {})
+            with coord.jobs_lock:
+                known = read_json(programmes_path, {})
                 # a miss still wanted is looked for again daily, which renews it: one a week old is no longer wanted
                 known = {
                     k: v
@@ -4220,7 +4515,7 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
                     if not k.startswith("miss:") or time.time() - v.get("at", 0) < 7 * 86400
                 }
                 known[f"miss:{key}"] = {"at": time.time(), "why": str(e)}
-                write_atomic(PROGRAMMES_FILE, json.dumps(known))
+                write_atomic(programmes_path, json.dumps(known))
         raise
 
 
@@ -4260,7 +4555,9 @@ def find_programme(
     """programme_for's search: the pasted URL, else the service's search by the episode's title."""
     # Sonarr's own airDate first; else the UTC instant in local time (just after midnight on 1 January is still the old year in UTC)
     aired_utc = ep.get("airDateUtc")
-    year = str(ep.get("airDate") or "")[:4] or (str(parse_time(aired_utc).astimezone(LOCAL).year) if aired_utc else "")
+    year = str(ep.get("airDate") or "")[:4] or (
+        str(parse_time(aired_utc).astimezone(_coord_local()).year) if aired_utc else ""
+    )
     want = title_key(ep.get("title"))
     chosen = None  # the episode itself, when it was found inside its series' listing
     if pasted:
@@ -4328,11 +4625,13 @@ def find_programme(
         "how": how,
     }
     if not pasted:
-        with jobs_lock:
-            kept = read_json(PROGRAMMES_FILE, {})
+        coord = current_coordinator()
+        programmes_path = _coord_data_path("programmes.json", PROGRAMMES_FILE, coord)
+        with coord.jobs_lock:
+            kept = read_json(programmes_path, {})
             kept[key] = match
             kept.pop(f"miss:{key}", None)
-            write_atomic(PROGRAMMES_FILE, json.dumps(kept))
+            write_atomic(programmes_path, json.dumps(kept))
     return match
 
 
@@ -4345,7 +4644,7 @@ def download_request(
 ) -> dict:
     """The same download, as Engine.jobs.start takes it."""
     dl, own = stacked(show, config)
-    eng = engine or ENGINE
+    eng = engine or _coord_engine()
     # A device named for the run needs no service-to-device mapping.
     if not dl.get("--cdm") and (why := no_cdm(show["service"], config, eng)):
         raise ValueError(why)
@@ -4364,7 +4663,7 @@ def download_request(
         "service": show["service"],
         "title_id": str(show["title"]),
         "wanted": [service_sxxeyy],
-        "output_dir": seen_by("downloader_downloads", out, SETTINGS),
+        "output_dir": seen_by("downloader_downloads", out, _coord_settings()),
     }
 
 
@@ -4383,7 +4682,7 @@ def episode_folder(ep: dict) -> Path:
     is in it: the same episode for two of them is two downloads."""
     inst = instance()
     return (
-        DOWNLOADS
+        _coord_downloads()
         / f"downloader-{inst['name'] + '-' if inst else ''}{ep['series']['tvdbId']}-S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     )
 
@@ -4753,9 +5052,9 @@ def wanted_audio(show: dict, config: dict) -> str | None:
 def free_space_problem() -> str:
     """Why nothing may be downloaded now: the downloads folder has less room than the settings keep free. Empty
     when there is room, when it is not checked (0), or when the folder can't be read (its own error tells)."""
-    keep = float(SETTINGS.get("min_free_gb") or 0)
+    keep = float(_coord_settings().get("min_free_gb") or 0)
     try:
-        free = shutil.disk_usage(DOWNLOADS).free / 1e9
+        free = shutil.disk_usage(_coord_downloads()).free / 1e9
     except OSError:
         return ""
     if not keep or free >= keep:
@@ -4763,27 +5062,31 @@ def free_space_problem() -> str:
     return f"Only {free:.1f} GB free in the downloads folder, less than the {keep:g} GB to keep free: nothing is downloaded until there is room"
 
 
-_root_folders: dict[str, tuple[float, list]] = {}  # by Sonarr ("" the main one): (fetched, its root folders)
+_root_folders: dict[str, tuple[float, list]] = (
+    COORDINATOR.root_folders_cache
+)  # by Sonarr ("" the main one): (fetched, its root folders)
 
 
 def root_folders() -> list[dict]:
     """Sonarr's root folders with their free space, kept 10 minutes; none when Sonarr can't be asked."""
+    coord = current_coordinator()
+    cache = _root_folders if coord is COORDINATOR else coord.root_folders_cache
     key = (instance() or {}).get("name", "")
-    fetched, roots = _root_folders.get(key, (0.0, []))
+    fetched, roots = cache.get(key, (0.0, []))
     if not fetched or time.monotonic() - fetched > 600:
         try:
             found = sonarr_get("rootfolder")
         except (requests.RequestException, ValueError):
             return roots
         roots = [r for r in found if isinstance(r, dict) and r.get("path")] if isinstance(found, list) else []
-        _root_folders[key] = (time.monotonic(), roots)
+        cache[key] = (time.monotonic(), roots)
     return roots
 
 
 def library_space_problem(serie: dict) -> str:
     """Why nothing may be downloaded for this series now: the library folder Sonarr moves it into has less room than
     the settings keep free (Sonarr's own free space for it). Empty when there is room, or it is not checked."""
-    keep = float(SETTINGS.get("min_free_gb") or 0)
+    keep = float(_coord_settings().get("min_free_gb") or 0)
     path = str(serie.get("path") or "").replace("\\", "/")
     under = [
         r
@@ -4914,9 +5217,10 @@ def library_file(sonarr_path: str, roots: tuple[str, str] | None = None) -> Path
     """A library file, as Sonarr names it, where DownStream reads it (the two roots of Settings, or those given)."""
     inst = instance() or {}
     own = inst.get("library_sonarr_root") and inst.get("library_local_root")  # another Sonarr's library, when set
+    active_settings = _coord_settings()
     root, local = roots or (
-        (inst if own else SETTINGS).get("library_sonarr_root"),
-        (inst if own else SETTINGS).get("library_local_root"),
+        (inst if own else active_settings).get("library_sonarr_root"),
+        (inst if own else active_settings).get("library_local_root"),
     )
     root, local = str(root or "").rstrip("/\\"), str(local or "").rstrip("/\\")
     if (
@@ -4979,9 +5283,15 @@ def ask_audio(ep: dict, show: dict, want: str, file: dict) -> None:
         (n.title() for c in (code, code.split("-")[0]) for n, k in SONARR_LANGUAGES.items() if k == c),
         want,
     )
+    coord = current_coordinator()
+    upgrades_path = _coord_upgrades_file(coord)
     try:  # Apple TV+, not ATVP, from the Engine; the tag when that has no service by it or doesn't answer
         service = next(
-            (service_name(s) for s in ENGINE.catalogue.list_services().services if s["tag"] == show["service"]),
+            (
+                service_name(s)
+                for s in _coord_engine(coord).catalogue.list_services().services
+                if s["tag"] == show["service"]
+            ),
             show["service"],
         )
     except EngineError:
@@ -4991,15 +5301,15 @@ def ask_audio(ep: dict, show: dict, want: str, file: dict) -> None:
         "If its source is another one, the added audio may be a few seconds out of step; another team's release of the same "
         "stream is fine. Add the audio to it, or download the whole episode again?"
     )
-    with upgrades_lock:
+    with coord.upgrades_lock:
         if batch := getattr(current, "audio_batch", None):
-            with jobs_lock:
-                if not job_store().stage_audio_question(batch, ep["id"], want):
+            with coord.jobs_lock:
+                if not _coord_job_store(coord).stage_audio_question(batch, ep["id"], want):
                     return
-        watched = read_json(UPGRADES_FILE, {})
+        watched = read_json(upgrades_path, {})
         if str(ep["id"]) in watched:
             watched[str(ep["id"])]["asked"] = datetime.now(timezone.utc).isoformat()
-            write_atomic(UPGRADES_FILE, json.dumps(watched))
+            write_atomic(upgrades_path, json.dumps(watched))
         inbox_add(
             "warning",
             f"Audio to add: {label}",
@@ -5042,14 +5352,17 @@ def abandon_retained_audio_attempt(
 ) -> bool:
     if not batch or child is None or not (child.attempt_job_id or child.submission):
         return True
-    store = job_store()
+    coord = current_coordinator()
+    store = _coord_job_store(coord)
+    engine = _coord_engine(coord)
+    runs_dir = _coord_runs_dir(coord)
     if child.submission is not None:
-        observed = recover_submission(child.submission, child)
+        observed = recover_submission(child.submission, child, store=store, runs_dir=runs_dir, engine=engine)
         if observed.status == "unreachable":
             return False
         if observed.attempt_id and observed.status in ("queued", "downloading"):
             try:
-                ENGINE.jobs.cancel(observed.attempt_id)
+                engine.jobs.cancel(observed.attempt_id)
             except EngineError as error:
                 if not _is_not_found(error):
                     store.start_child_attempt(
@@ -5061,12 +5374,12 @@ def abandon_retained_audio_attempt(
                     return False
         store.set_child_submission(batch, child.id, None)
     elif child.attempt_job_id is not None:
-        observed = probe_attempt(child, backend_name)
+        observed = probe_attempt(child, backend_name, store=store, runs_dir=runs_dir, engine=engine)
         if observed.status == "unreachable":
             return False
         if observed.status in ("queued", "downloading"):
             try:
-                ENGINE.jobs.cancel(child.attempt_job_id)
+                engine.jobs.cancel(child.attempt_job_id)
             except EngineError as error:
                 if not _is_not_found(error):
                     return False
@@ -5080,11 +5393,13 @@ def abandon_retained_audio_attempt(
 
 def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> AudioAddOutcome:
     """Try to add audio to the library file, with confirmation for a file from another source."""
-    config = read_file()
+    coord = current_coordinator()
+    is_default = coord is COORDINATOR
+    config = read_file() if is_default else read_file(coord)
     ep = chosen_episodes([episode_id])[0]
     show = (config.get("series") or {}).get(ep["series"]["tvdbId"]) or {}
     batch = getattr(current, "audio_batch", None)
-    durable = durable_child(batch, episode_id)
+    durable = _coord_durable_child(batch, episode_id, coordinator=coord)
     observing = bool(durable and (durable.attempt_job_id or durable.submission))
     backend_hint = (
         durable.attempt_backend
@@ -5112,7 +5427,7 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
         not observing
         and not anyway
         and not same_source(file, show["service"])
-        and SETTINGS.get("add_track_other_source") != "add"
+        and _coord_settings(coord).get("add_track_other_source") != "add"
     ):
         ask_audio(ep, show, want, file)
         return "asked"
@@ -5128,7 +5443,9 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
     label = f"{ep['series']['title']} {sxxeyy}"
     with episode_lock(
         out,
-        wait_until=(lambda: durable_work_pending(batch, episode_id, None)) if durable else None,
+        wait_until=(lambda: _coord_durable_work_pending(batch, episode_id, None, coordinator=coord))
+        if durable
+        else None,
     ) as mine:
         if (
             not mine or out.is_symlink() or (not observing and videos_in(out))
@@ -5138,7 +5455,7 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
             shutil.rmtree(
                 out, ignore_errors=True
             )  # left without a video (an import done after its poll gave up, a crash): nothing to keep
-        run = EpisodeRun(ep, show, "upgrade", service_sxxeyy, batch)
+        run = EpisodeRun(ep, show, "upgrade", service_sxxeyy, batch, coordinator=coord)
         got: list[Path] = []
         try:
             run.say(f"{label}: adding the {want} audio from {show['service']} to the file it has")
@@ -5155,16 +5472,16 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
                 if resumed == "downloaded":
                     need_submit = False
             while not have.is_file():
-                if not batch or not durable_work_pending(batch, episode_id, None):
+                if not batch or not _coord_durable_work_pending(batch, episode_id, None, coordinator=coord):
                     print(
                         f"Add the audio: {have} is out of reach here, the episode is downloaded again",
                         flush=True,
                     )
                     return "fallback"
                 run.say(f"{label}: {have} is out of reach here; paused until the library file is reachable")
-                pause_job(batch, True)
+                _coord_pause_job(batch, True, coordinator=coord)
                 run.save()
-                if not await_job_resume(run, batch):
+                if not _coord_await_job_resume(run, batch, coordinator=coord):
                     run.say(f"\r\n{label}: stopped")
                     run.finish("stopped")
                     return "handled"
@@ -5173,7 +5490,7 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
                 shutil.rmtree(out, ignore_errors=True)
                 out.mkdir(parents=True, exist_ok=True)
                 (out / AUDIO_ADD).touch()
-                request = download_request(show, config, service_sxxeyy, out, ENGINE)
+                request = download_request(show, config, service_sxxeyy, out, _coord_engine(coord))
                 for k in (
                     "video_only",
                     "subs_only",
@@ -5321,8 +5638,10 @@ def note_upgrade(
     cleared_audio: str | None = None,
 ) -> None:
     """An episode imported without its preferred language is watched for it; one with it is no longer."""
-    with upgrades_lock:
-        watched = read_json(UPGRADES_FILE, {})
+    coord = current_coordinator()
+    upgrades_path = _coord_upgrades_file(coord)
+    with coord.upgrades_lock:
+        watched = read_json(upgrades_path, {})
         key = str(ep["id"])
         if not lacking:
             if cleared_audio is not None and (watched.get(key) or {}).get("want") != cleared_audio:
@@ -5343,7 +5662,7 @@ def note_upgrade(
                 "season": ep["seasonNumber"],
                 "checked": datetime.now(timezone.utc).isoformat(),
             }
-        write_atomic(UPGRADES_FILE, json.dumps(watched))
+        write_atomic(upgrades_path, json.dumps(watched))
 
 
 def accepted_subs(show: dict, config: dict) -> list[str]:
@@ -5758,8 +6077,10 @@ def apply_ladder(
 def drop_upgrade_find(name: str, tvdb, sxxeyy) -> None:
     """Take an episode off Activity, Upgrades once a download has replaced its file, for good: not worked out later
     from the history, which forgets it once pruned (by mj23au)."""
-    path = DATA / (f"upgrades_found-{name}.json" if name else "upgrades_found.json")
-    with upgrades_lock:
+    coord = current_coordinator()
+    filename = f"upgrades_found-{name}.json" if name else "upgrades_found.json"
+    path = _coord_data_path(filename, DATA / filename, coord)
+    with coord.upgrades_lock:
         found = read_json(path, {})
         items = found.get("items") or []
         kept = [i for i in items if not (i.get("tvdbId") == tvdb and i.get("sxxeyy") == sxxeyy)]
@@ -5771,10 +6092,12 @@ def note_download_answer(episode_id: int, show: dict, config: dict, generate_dv:
     """The service's best, just read for this download, kept as the episode's Upgrades answer: the file it brings is
     not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au).
     generate_dv: its request's, the one apply_ladder judged it with."""
+    coord = current_coordinator()
     name = (instance() or {}).get("name", "")
-    path = DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
-    ours = release_group_of(show, config)[0] if SETTINGS.get("upgrade_other_groups") else ""
-    with upgrades_lock:
+    filename = f"upgrades_seen-{name}.json" if name else "upgrades_seen.json"
+    path = _coord_data_path(filename, DATA / filename, coord)
+    ours = release_group_of(show, config)[0] if _coord_settings(coord).get("upgrade_other_groups") else ""
+    with coord.upgrades_lock:
         seen = read_json(path, {})
         seen[str(episode_id)] = {
             "checked": datetime.now(timezone.utc).isoformat(),
@@ -5789,9 +6112,11 @@ def note_download_answer(episode_id: int, show: dict, config: dict, generate_dv:
 
 def forget_download_answer(episode_id: int) -> None:
     """A download's answer still waiting for its file, dropped: Sonarr's next file is not the one it brings (#570)."""
+    coord = current_coordinator()
     name = (instance() or {}).get("name", "")
-    path = DATA / (f"upgrades_seen-{name}.json" if name else "upgrades_seen.json")
-    with upgrades_lock:
+    filename = f"upgrades_seen-{name}.json" if name else "upgrades_seen.json"
+    path = _coord_data_path(filename, DATA / filename, coord)
+    with coord.upgrades_lock:
         seen = read_json(path, {})
         if (seen.get(str(episode_id)) or {}).get("download"):
             del seen[str(episode_id)]
@@ -6101,13 +6426,14 @@ seen_lock = threading.Lock()
 def in_download_window(now: datetime | None = None) -> bool:
     """Within the hours the automatic sync downloads in (download_from to download_to, local time, over midnight or not);
     no window set: always."""
+    settings = _coord_settings()
     start, end = (
-        str(SETTINGS.get("download_from") or ""),
-        str(SETTINGS.get("download_to") or ""),
+        str(settings.get("download_from") or ""),
+        str(settings.get("download_to") or ""),
     )
     if not start or not end or start == end:
         return True
-    at = (now or datetime.now(timezone.utc)).astimezone(LOCAL).strftime("%H:%M")
+    at = (now or datetime.now(timezone.utc)).astimezone(_coord_local()).strftime("%H:%M")
     return start <= at < end if start < end else at >= start or at < end
 
 
@@ -6118,10 +6444,12 @@ on_release_learned = None  # web.py sets it: writes the series' release time in 
 def learn_release(ep: dict, show: dict, settings: dict) -> None:
     """A series with no release time gets one once its episodes are seen coming out at the same time (release_learn):
     the page's suggestion, applied and told once, when it was written. One set by hand is never changed."""
-    if not SETTINGS.get("release_learn") or show.get("release_time") or on_release_learned is None:
+    coord = current_coordinator()
+    if not _coord_settings(coord).get("release_learn") or show.get("release_time") or on_release_learned is None:
         return
     tvdb = ep["series"]["tvdbId"]
-    found = suggest_release([e for e in read_json(SEEN_FILE, {}).values() if e.get("tvdbId") == tvdb])
+    seen_path = _coord_data_path("availability.json", SEEN_FILE, coord)
+    found = suggest_release([e for e in read_json(seen_path, {}).values() if e.get("tvdbId") == tvdb])
     if not found or found["episodes"] < LEARN_AFTER:
         return
     if not on_release_learned(
@@ -6144,14 +6472,15 @@ def note_availability(ep: dict, out: Path, found: bool, when: datetime) -> None:
     that brackets the time the service publishes the series."""
     if not ep.get("airDateUtc"):
         return
+    seen_path = _coord_data_path("availability.json", SEEN_FILE)
     with seen_lock:
-        seen = read_json(SEEN_FILE, {})
+        seen = read_json(seen_path, {})
         entry = seen.setdefault(out.name, {"tvdbId": ep["series"]["tvdbId"], "aired": ep["airDateUtc"]})
         if found:
             entry.setdefault("available", when.isoformat())
         elif "available" not in entry:
             entry["not_yet"] = when.isoformat()
-        write_atomic(SEEN_FILE, json.dumps(seen))
+        write_atomic(seen_path, json.dumps(seen))
 
 
 def suggest_release(entries: list[dict]) -> dict | None:
@@ -6161,7 +6490,8 @@ def suggest_release(entries: list[dict]) -> dict | None:
     if not found:
         return None
     minutes = lambda t: t.hour * 60 + t.minute
-    local = lambda iso: parse_time(iso).astimezone(LOCAL)
+    local_tz = _coord_local()
+    local = lambda iso: parse_time(iso).astimezone(local_tz)
     days = [(local(e["available"]).date() - local(e["aired"]).date()).days for e in found]
     day = max(set(days), key=days.count)
     same = [e for e, d in zip(found, days) if d == day]
@@ -6380,8 +6710,13 @@ def import_into_sonarr(out: Path, inst: str, tvdb: int, season: int, number: int
         raise RuntimeError(f"Sonarr has no S{season:02}E{number:02} for this series")
     ep["series"] = series[0]
     import_episode(ep, out, replace=True)
-    for card in sorted(RUNS_DIR.glob(f"*-{tvdb}-S{season:02}E{number:02}.json"), reverse=True):
-        c = json.loads(card.read_text())
+    for card in sorted(_coord_runs_dir().glob(f"*-{tvdb}-S{season:02}E{number:02}.json"), reverse=True):
+        try:
+            c = json.loads(card.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(c, dict):
+            continue
         if c.get("instance", "") != inst:
             continue  # the same episode, for another Sonarr
         if c.get("outcome") in (
@@ -6431,12 +6766,14 @@ def clean_leftovers(now: float | None = None) -> list[str]:
     return gone
 
 
-sweep_lock = threading.Lock()
+sweep_lock = COORDINATOR.sweep_lock
 
 
 def automatic_episodes(config: dict) -> list[dict]:
     """What the automatic sync of the current Sonarr looks at: its missing episodes, the ones a service puts out
     before they air, and the ones a series' own schedule has air; Sonarr's own dates are set aside for the last."""
+    active = current_coordinator()
+    auto_days = AUTO_DAYS if active is COORDINATOR else active.settings_snapshot().auto_days
     now, plans = datetime.now(timezone.utc), broadcast_plans(config, fresh=True)
     dated = broadcast_dated(plans)
     own = lambda ep: ep["id"] in dated  # its own schedule dates it
@@ -6447,7 +6784,7 @@ def automatic_episodes(config: dict) -> list[dict]:
         ep
         for ep in broadcast_episodes(
             config,
-            now - timedelta(days=AUTO_DAYS + 1),
+            now - timedelta(days=auto_days + 1),
             now + timedelta(days=EARLY_DAYS_MAX + 1),
             plans,
         )
@@ -6467,74 +6804,89 @@ def main(
     video: dict | None = None,
     audio: str = "",
     extra: dict | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> int:
-    config = read_file()
-    settings = config.get("notifications") or {}
-    try:
-        if episode_ids:  # picked by hand or a release burst: the per-episode lock is enough
-            inst = SONARRS.get(sonarr) if sonarr else None  # picked in another Sonarr's episodes: its ids, its ladder
-            if sonarr and not inst:
-                raise RuntimeError(f"The Sonarr named {sonarr} is no longer set up")
-            if unset_ladder(inst):
-                raise RuntimeError(f"Choose a quality ladder for Sonarr {sonarr} first")
-            with on_instance(inst):
-                episodes = chosen_episodes(episode_ids)
-                if batch and (record := job_store().get_job(batch)):
-                    for ep in episodes:
-                        ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
-                    by_id = {ep["id"]: ep for ep in episodes}
-                    episodes = [by_id[episode_id] for episode_id in episode_ids if episode_id in by_id]
-                    for episode_id in dict.fromkeys(episode_ids):
-                        if episode_id not in by_id and (child := durable_child(batch, episode_id, sonarr)):
-                            job_store().fail_child(
-                                batch,
-                                child.id,
-                                jobs.FailureClassification("child", "title"),
-                            )
-                return sync(
-                    instance_config(inst, config) if inst else config,
-                    settings,
-                    episodes,
-                    manual=True,
-                    replace=replace,
-                    kind=kind,
-                    numbering=numbering,
-                    batch=batch,
-                    proxy=proxy,
-                    video=video,
-                    audio=audio,
-                    extra=extra,
-                )
-        if not sweep_lock.acquire(blocking=False):  # one automatic sweep at a time
-            print("A sync is already running, nothing to do.")
-            return 0
+    with on_coordinator(coordinator) as coord:
+        is_default = coord is COORDINATOR
+        config = read_file() if is_default else read_file(coord)
+        settings = config.get("notifications") or {}
+        sonarrs_map = _coord_sonarrs(coord)
         try:
-            if not in_download_window():
-                print("Outside the download window: the sync waits for it.", flush=True)
+            if episode_ids:  # picked by hand or a release burst: the per-episode lock is enough
+                inst = (
+                    sonarrs_map.get(sonarr) if sonarr else None
+                )  # picked in another Sonarr's episodes: its ids, its ladder
+                if sonarr and not inst:
+                    raise RuntimeError(f"The Sonarr named {sonarr} is no longer set up")
+                if unset_ladder(inst):
+                    raise RuntimeError(f"Choose a quality ladder for Sonarr {sonarr} first")
+                with on_instance(inst):
+                    episodes = chosen_episodes(episode_ids)
+                    store = _coord_job_store(coord)
+                    if batch and (record := store.get_job(batch)):
+                        for ep in episodes:
+                            ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
+                        by_id = {ep["id"]: ep for ep in episodes}
+                        episodes = [by_id[episode_id] for episode_id in episode_ids if episode_id in by_id]
+                        for episode_id in dict.fromkeys(episode_ids):
+                            if episode_id not in by_id and (
+                                child := _coord_durable_child(batch, episode_id, sonarr, coordinator=coord)
+                            ):
+                                store.fail_child(
+                                    batch,
+                                    child.id,
+                                    jobs.FailureClassification("child", "title"),
+                                )
+                    coord_kw = {} if is_default else {"coordinator": coord}
+                    return sync(
+                        instance_config(inst, config) if inst else config,
+                        settings,
+                        episodes,
+                        manual=True,
+                        replace=replace,
+                        kind=kind,
+                        numbering=numbering,
+                        batch=batch,
+                        proxy=proxy,
+                        video=video,
+                        audio=audio,
+                        extra=extra,
+                        **coord_kw,
+                    )
+            active_sweep_lock = sweep_lock if is_default else coord.sweep_lock
+            if not active_sweep_lock.acquire(blocking=False):  # one automatic sweep at a time
+                print("A sync is already running, nothing to do.")
                 return 0
-            try:  # the main Sonarr down: told once per cause, and the other Sonarrs still synced
-                failed = sync(config, settings, automatic_episodes(config), kind="auto")
-                instance_failed.pop("", None)
-            except Exception as e:
-                why = no_credentials(f"{type(e).__name__}: {e}")
-                if instance_failed.get("") != why:  # the same cause at the next sync: told already
-                    notify(settings, "error", "DownStream sync stopped", why)
-                instance_failed[""] = why
-                print(f"Sync stopped: {why}", flush=True)
-                failed = 1
-            for inst in list(SONARRS.values()):
-                failed |= sync_instance(inst, config, settings)
-            return failed
-        finally:
-            sweep_lock.release()
-    except Exception as e:
-        notify(
-            settings,
-            "error",
-            "DownStream sync stopped",
-            no_credentials(f"{type(e).__name__}: {e}"),
-        )
-        raise
+            try:
+                if not in_download_window():
+                    print("Outside the download window: the sync waits for it.", flush=True)
+                    return 0
+                coord_kw = {} if is_default else {"coordinator": coord}
+                failed_map = instance_failed if is_default else coord.instance_failed
+                try:  # the main Sonarr down: told once per cause, and the other Sonarrs still synced
+                    failed = sync(config, settings, automatic_episodes(config), kind="auto", **coord_kw)
+                    failed_map.pop("", None)
+                except Exception as e:
+                    why = no_credentials(f"{type(e).__name__}: {e}")
+                    if failed_map.get("") != why:  # the same cause at the next sync: told already
+                        notify(settings, "error", "DownStream sync stopped", why)
+                    failed_map[""] = why
+                    print(f"Sync stopped: {why}", flush=True)
+                    failed = 1
+                for inst in list(sonarrs_map.values()):
+                    failed |= sync_instance(dict(inst), config, settings, **coord_kw)
+                return failed
+            finally:
+                active_sweep_lock.release()
+        except Exception as e:
+            notify(
+                settings,
+                "error",
+                "DownStream sync stopped",
+                no_credentials(f"{type(e).__name__}: {e}"),
+            )
+            raise
 
 
 SAME_AS_SERIES = "series"  # another Sonarr's ladder chosen as each series' own; "" is none chosen yet
@@ -6582,34 +6934,44 @@ def off_in(inst: dict | None, show: dict) -> bool:
     return bool(((show.get("sonarrs") or {}).get(inst["name"]) or {}).get("off"))
 
 
-instance_failed: dict[str, str] = {}  # another Sonarr's last sync failure, told once
+instance_failed: dict[str, str] = COORDINATOR.instance_failed  # another Sonarr's last sync failure, told once
 
 
-def sync_instance(inst: dict, config: dict, settings: dict) -> int:
+def sync_instance(
+    inst: dict,
+    config: dict,
+    settings: dict,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> int:
     """The automatic sync for another Sonarr: the new episodes it misses of the series set up here (by their TVDB
     id), downloaded and imported into it. Its own failure is told and ends nothing else."""
-    if unset_ladder(inst):  # told once, then nothing downloads for it until a ladder is chosen
-        if first_warning(f"sonarr-unset:{inst['name']}"):
-            notify(
-                settings,
-                "warning",
-                f"Sonarr {inst['name']} has no quality ladder chosen",
-                "Nothing is downloaded for it until you choose one: a ladder, Off, or Same as each series.",
-            )
-        return 0
-    with on_instance(inst):
-        try:
-            series = {k: v for k, v in (config.get("series") or {}).items() if not off_in(inst, v)}
-            wanted = [ep for ep in automatic_episodes(config) if ep["series"].get("tvdbId") in series]
-            failed = sync(instance_config(inst, config), settings, wanted, kind="auto")
-            instance_failed.pop(inst["name"], None)
-            return failed
-        except Exception as e:
-            why = no_credentials(f"{type(e).__name__}: {e}")
-            if instance_failed.get(inst["name"]) != why:  # the same cause at the next sync: told already
-                notify(settings, "error", f"Sonarr {inst['name']}: sync stopped", why)
-            instance_failed[inst["name"]] = why
-            return 1
+    with on_coordinator(coordinator) as coord:
+        is_default = coord is COORDINATOR
+        failed_map = instance_failed if is_default else coord.instance_failed
+        if unset_ladder(inst):  # told once, then nothing downloads for it until a ladder is chosen
+            if first_warning(f"sonarr-unset:{inst['name']}"):
+                notify(
+                    settings,
+                    "warning",
+                    f"Sonarr {inst['name']} has no quality ladder chosen",
+                    "Nothing is downloaded for it until you choose one: a ladder, Off, or Same as each series.",
+                )
+            return 0
+        with on_instance(inst):
+            try:
+                series = {k: v for k, v in (config.get("series") or {}).items() if not off_in(inst, v)}
+                wanted = [ep for ep in automatic_episodes(config) if ep["series"].get("tvdbId") in series]
+                coord_kw = {} if is_default else {"coordinator": coord}
+                failed = sync(instance_config(inst, config), settings, wanted, kind="auto", **coord_kw)
+                failed_map.pop(inst["name"], None)
+                return failed
+            except Exception as e:
+                why = no_credentials(f"{type(e).__name__}: {e}")
+                if failed_map.get(inst["name"]) != why:  # the same cause at the next sync: told already
+                    notify(settings, "error", f"Sonarr {inst['name']}: sync stopped", why)
+                failed_map[inst["name"]] = why
+                return 1
 
 
 # A series' numbering and file names: what a download's own numbering replaces, whole
@@ -6639,106 +7001,113 @@ def sync(
     video: dict | None = None,
     audio: str = "",
     extra: dict | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> int:
-    series = config.get("series") or {}
-    if numbering is not None:  # this download's own, in place of the series': the file keeps its own
-        series = {
-            k: {**{o: v for o, v in show.items() if o not in NUMBERING}, **numbering} for k, show in series.items()
-        }
-        config = {**config, "series": series}
-    if (
-        proxy
-    ):  # this download's own proxy (provider:region), over the series' and its "no proxy"; the setup is untouched
-        series = {
-            k: {
-                **show,
-                "options": {
-                    **(show.get("options") or {}),
-                    "--proxy": proxy,
-                    "--no-proxy": False,
-                },
+    with on_coordinator(coordinator) as coord:
+        is_default = coord is COORDINATOR
+        series = config.get("series") or {}
+        if numbering is not None:  # this download's own, in place of the series': the file keeps its own
+            series = {
+                k: {**{o: v for o, v in show.items() if o not in NUMBERING}, **numbering} for k, show in series.items()
             }
-            for k, show in series.items()
-        }
-        config = {**config, "series": series}
-    if (
-        video
-    ):  # this download's own codec and height ({vcodec, quality}), over the series' ladder; the setup is untouched
-        series = {k: {**show, "asked_video": video} for k, show in series.items()}
-        config = {**config, "series": series}
-    if audio:  # this download's own audio language, asked first and accepted (download_request, accepted_audio)
-        # replacing a file, only that language is accepted: the series' own after it would put its file back
-        series = {
-            k: {
-                **show,
-                "asked_audio": audio,
-                **({"audio_accept": audio} if replace else {}),
+            config = {**config, "series": series}
+        if (
+            proxy
+        ):  # this download's own proxy (provider:region), over the series' and its "no proxy"; the setup is untouched
+            series = {
+                k: {
+                    **show,
+                    "options": {
+                        **(show.get("options") or {}),
+                        "--proxy": proxy,
+                        "--no-proxy": False,
+                    },
+                }
+                for k, show in series.items()
             }
-            for k, show in series.items()
-        }
-        config = {**config, "series": series}
-    if extra:  # a Retry's own options, over the series'; the setup is untouched
-        series = {k: with_options(show, extra) for k, show in series.items()}
-        config = {**config, "series": series}
-    episodes = list(episodes)
-    if kind in (
-        "auto",
-        "burst",
-    ):  # switched off for this Sonarr: none of its new episodes
-        episodes = [ep for ep in episodes if not off_in(instance(), series.get(ep["series"]["tvdbId"]) or {})]
-    # Episodes picked together are one job in Activity: their cards, and one output for them all
-    # (a job's episode queued again once the job was over goes on in that same job)
-    batch = batch or (
-        f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
-        if kind != "auto" and len(episodes) > 1
-        else None
-    )
-    job = {
-        "episodes": episodes,
-        "stubs": {},
-        "closed": False,
-        "replace": replace,  # the rest: to pick it up after a restart
-        "kind": kind,
-        "sonarr": (instance() or {}).get("name", ""),
-        "proxy": proxy,
-        "video": video,
-        "audio": audio,
-        "numbering": numbering,
-        "extra": extra,
-    }
-    if kind != "auto":  # picked by hand: the ones after the first show as queued in Activity
-        for ep in episodes:
-            show = series.get(ep["series"]["tvdbId"]) or {}
-            if show.get("service") and (key := queued_id(job["sonarr"], ep["id"])) not in waiting:
-                card = {
-                    **queued_card(ep, show, kind, batch, replace, proxy, video, audio),
-                    **({"paused": True} if batch in paused_jobs else {}),
-                }  # picked up paused
-                COORDINATOR.enqueue_waiting(key, card, worker=job)
-    if batch:
-        COORDINATOR.register_batch_worker(batch, job, retry=kind == "retry", extra=extra)
-    try:
-        return run_episodes(
-            config,
-            settings,
-            episodes,
-            manual,
-            replace,
-            kind,
-            batch,
-            numbering,
-            extra=extra,
+            config = {**config, "series": series}
+        if (
+            video
+        ):  # this download's own codec and height ({vcodec, quality}), over the series' ladder; the setup is untouched
+            series = {k: {**show, "asked_video": video} for k, show in series.items()}
+            config = {**config, "series": series}
+        if audio:  # this download's own audio language, asked first and accepted (download_request, accepted_audio)
+            # replacing a file, only that language is accepted: the series' own after it would put its file back
+            series = {
+                k: {
+                    **show,
+                    "asked_audio": audio,
+                    **({"audio_accept": audio} if replace else {}),
+                }
+                for k, show in series.items()
+            }
+            config = {**config, "series": series}
+        if extra:  # a Retry's own options, over the series'; the setup is untouched
+            series = {k: with_options(show, extra) for k, show in series.items()}
+            config = {**config, "series": series}
+        episodes = list(episodes)
+        if kind in (
+            "auto",
+            "burst",
+        ):  # switched off for this Sonarr: none of its new episodes
+            episodes = [ep for ep in episodes if not off_in(instance(), series.get(ep["series"]["tvdbId"]) or {})]
+        # Episodes picked together are one job in Activity: their cards, and one output for them all
+        # (a job's episode queued again once the job was over goes on in that same job)
+        batch = batch or (
+            f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+            if kind != "auto" and len(episodes) > 1
+            else None
         )
-    finally:
-        COORDINATOR.unregister_batch_worker(batch, job)
+        job = {
+            "episodes": episodes,
+            "stubs": {},
+            "closed": False,
+            "replace": replace,  # the rest: to pick it up after a restart
+            "kind": kind,
+            "sonarr": (instance() or {}).get("name", ""),
+            "proxy": proxy,
+            "video": video,
+            "audio": audio,
+            "numbering": numbering,
+            "extra": extra,
+        }
+        if kind != "auto":  # picked by hand: the ones after the first show as queued in Activity
+            for ep in episodes:
+                show = series.get(ep["series"]["tvdbId"]) or {}
+                if show.get("service") and (key := queued_id(job["sonarr"], ep["id"])) not in coord.waiting:
+                    card = {
+                        **queued_card(ep, show, kind, batch, replace, proxy, video, audio),
+                        **({"paused": True} if batch in coord.paused_jobs else {}),
+                    }  # picked up paused
+                    coord.enqueue_waiting(key, card, worker=job)
+        if batch:
+            coord.register_batch_worker(batch, job, retry=kind == "retry", extra=extra)
+        try:
+            coord_kw = {} if is_default else {"coordinator": coord}
+            return run_episodes(
+                config,
+                settings,
+                episodes,
+                manual,
+                replace,
+                kind,
+                batch,
+                numbering,
+                extra=extra,
+                **coord_kw,
+            )
+        finally:
+            coord.unregister_batch_worker(batch, job)
 
 
 def durable_work_pending(batch: str | None, episode_id: int, sonarr: str | None) -> bool:
     return COORDINATOR.durable_work_pending(batch, episode_id, sonarr)
 
 
-def await_job_resume(run: EpisodeRun, batch: str) -> bool:
-    return COORDINATOR.await_job_resume(
+def await_job_resume(run: EpisodeRun, batch: str, *, coordinator: JobCoordinator | None = None) -> bool:
+    coord = coordinator or (run.coordinator if isinstance(run, EpisodeRun) else current_coordinator())
+    return coord.await_job_resume(
         run.id,
         batch,
         lambda: bool((child := run.durable_child()) and child.state in jobs.ACTIVE_CHILD_STATES),
@@ -6748,15 +7117,29 @@ def await_job_resume(run: EpisodeRun, batch: str) -> bool:
 def wait_for_attempt(
     run: EpisodeRun, batch: str, child: jobs.JobChild, backend_name: str
 ) -> jobs.AttemptObservation | None:
-    while (observed := probe_attempt(child, backend_name)).status == "unreachable":
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    is_default = coord is COORDINATOR
+    while (
+        observed := (
+            probe_attempt(child, backend_name)
+            if is_default
+            else probe_attempt(
+                child,
+                backend_name,
+                store=coord.job_store(),
+                runs_dir=coord.runs_dir(),
+                engine=coord.engine,
+            )
+        )
+    ).status == "unreachable":
         if child.attempt_job_id:
             run.card["unconfirmed_job"] = {
                 "backend": backend_name,
                 "job_id": child.attempt_job_id,
             }
-        pause_job(batch, True)
+        _coord_pause_job(batch, True, coordinator=coord)
         run.save()
-        if not await_job_resume(run, batch):
+        if not _coord_await_job_resume(run, batch, coordinator=coord):
             return None
     return observed
 
@@ -6764,10 +7147,22 @@ def wait_for_attempt(
 def reconcile_pending_submission(
     run: EpisodeRun, batch: str, child: jobs.JobChild, submission: jobs.Submission
 ) -> str | None:
-    observed = recover_submission(submission, child)
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    is_default = coord is COORDINATOR
+    observed = (
+        recover_submission(submission, child)
+        if is_default
+        else recover_submission(
+            submission,
+            child,
+            store=coord.job_store(),
+            runs_dir=coord.runs_dir(),
+            engine=coord.engine,
+        )
+    )
     if observed.status == "unreachable":
         raise PendingSubmissionUnreachable(batch)
-    store = job_store()
+    store = _coord_job_store(coord)
     if observed.attempt_id:
         store.start_child_attempt(batch, child.id, observed.attempt_id, backend=submission.backend)
         run.card["backend"] = submission.backend
@@ -6779,17 +7174,18 @@ def reconcile_pending_submission(
 def resume_durable_attempt(
     run: EpisodeRun, batch: str, child: jobs.JobChild, backend_name: str
 ) -> Literal["submit", "finished", "downloaded"]:
+    coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     observed = wait_for_attempt(run, batch, child, backend_name)
     if observed is None:
         run.finish("stopped")
         return "finished"
-    store = job_store()
+    store = _coord_job_store(coord)
     updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
     current_child = next(item for item in updated.children if item.id == child.id)
     run.card.pop("unconfirmed_job", None)
     if current_child.state == "failed":
         if current_child.failure_scope == "shared" and updated.state in jobs.ACTIVE_JOB_STATES:
-            pause_job(batch, True)
+            _coord_pause_job(batch, True, coordinator=coord)
         run.finish(
             "failed",
             "Download interrupted" if current_child.interruption_count else "Download failed",
@@ -6800,7 +7196,7 @@ def resume_durable_attempt(
         run.finish("stopped")
         return "finished"
     if not current_child.attempt_job_id:
-        if await_job_resume(run, batch):
+        if _coord_await_job_resume(run, batch, coordinator=coord):
             return "submit"
         run.finish("stopped")
         return "finished"
@@ -6810,7 +7206,7 @@ def resume_durable_attempt(
         if run.card.get("childId") and files:
             run.card["output_files"] = files
     except ResubmitAdoptedAttempt:
-        if await_job_resume(run, batch):
+        if _coord_await_job_resume(run, batch, coordinator=coord):
             return "submit"
         run.finish("stopped")
         return "finished"
@@ -6853,7 +7249,7 @@ def _prepare_direct_output(run: EpisodeRun, request: jobs.NormalizedJobRequest) 
     run.failure_stage = "output_path"
     if not isinstance(path, str):
         raise jobs.DirectRequestValidationError("Missing output path")
-    out = jobs.direct_output_path(path, DOWNLOADS)
+    out = jobs.direct_output_path(path, _coord_downloads(run.coordinator))
     run.direct_output_dir = out
     out.mkdir(parents=True, exist_ok=True)
     run.failure_stage = ""
@@ -6877,7 +7273,7 @@ def _submit_direct(
     if "--cdm" not in dl and dl.get("--remote") is not True and (problem := no_cdm(request.service)):
         run.failure_stage = "cdm"
         raise JobFailed(problem)
-    remote = seen_by("downloader_downloads", out, SETTINGS)
+    remote = seen_by("downloader_downloads", out, _coord_settings(run.coordinator))
     payload = {options.name_of(k): v for k, v in dl.items()}
     payload.update(
         service=request.service,
@@ -6898,98 +7294,111 @@ def _submit_direct(
         )
 
 
-def run_direct_child(job: jobs.DownstreamJob, child: jobs.JobChild) -> None:
-    request, batch = job.request, job.id
-    service = request.service
-    assert service and request.title_id
-    run = EpisodeRun({}, {"service": service}, "direct", batch=batch, direct_child=child)
-    try:
-        dl = request.runtime_options()["options"]
-        require_video = not (isinstance(dl, dict) and any(dl.get(flag) for flag in NON_VIDEO_FLAGS))
-        run.card["backend"] = ""
-        if child.attempt_job_id or child.submission:
-            recovered = resume_durable_attempt(run, batch, child, "")
-            if recovered == "finished":
-                return
-            out = _prepare_direct_output(run, request)
-            if recovered == "downloaded":
-                remote = seen_by("downloader_downloads", out, SETTINGS)
-                if not _reported_direct_output(
-                    run.card.get("output_files") or [],
-                    out,
-                    remote,
-                    require_video=require_video,
-                ):
-                    raise JobFailed("Downloader completed without output")
-                run.finish("downloaded")
-                return
-        else:
-            out = _prepare_direct_output(run, request)
-        _submit_direct(run, request, child, out, require_video=require_video)
-        run.finish("downloaded")
-    except (JobFailed, OSError, EngineError, ValueError) as error:
-        raw_code = getattr(error, "error_code", "")
-        run.failure_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
-        if getattr(error, "proxy_down", False):
-            run.failure_code = "INVALID_PROXY"
-        run.finish(
-            "stopped" if getattr(error, "status", "") == "cancelled" else "failed",
-            getattr(error, "cause", str(error)),
-            auth_failed=run.failure_code == "AUTH_FAILED",
-        )
+def run_direct_child(
+    job: jobs.DownstreamJob,
+    child: jobs.JobChild,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> None:
+    with on_coordinator(coordinator) as coord:
+        request, batch = job.request, job.id
+        service = request.service
+        assert service and request.title_id
+        run = EpisodeRun({}, {"service": service}, "direct", batch=batch, direct_child=child, coordinator=coord)
+        try:
+            dl = request.runtime_options()["options"]
+            require_video = not (isinstance(dl, dict) and any(dl.get(flag) for flag in NON_VIDEO_FLAGS))
+            run.card["backend"] = ""
+            if child.attempt_job_id or child.submission:
+                recovered = resume_durable_attempt(run, batch, child, "")
+                if recovered == "finished":
+                    return
+                out = _prepare_direct_output(run, request)
+                if recovered == "downloaded":
+                    remote = seen_by("downloader_downloads", out, _coord_settings(coord))
+                    if not _reported_direct_output(
+                        run.card.get("output_files") or [],
+                        out,
+                        remote,
+                        require_video=require_video,
+                    ):
+                        raise JobFailed("Downloader completed without output")
+                    run.finish("downloaded")
+                    return
+            else:
+                out = _prepare_direct_output(run, request)
+            _submit_direct(run, request, child, out, require_video=require_video)
+            run.finish("downloaded")
+        except (JobFailed, OSError, EngineError, ValueError) as error:
+            raw_code = getattr(error, "error_code", "")
+            run.failure_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
+            if getattr(error, "proxy_down", False):
+                run.failure_code = "INVALID_PROXY"
+            run.finish(
+                "stopped" if getattr(error, "status", "") == "cancelled" else "failed",
+                getattr(error, "cause", str(error)),
+                auth_failed=run.failure_code == "AUTH_FAILED",
+            )
 
 
-def start_direct_worker(batch: str) -> threading.Thread | None:
-    store = job_store()
+def start_direct_worker(batch: str, *, coordinator: JobCoordinator | None = None) -> threading.Thread | None:
+    coord = current_coordinator(coordinator)
+    is_default = coord is COORDINATOR
+    store = _coord_job_store(coord)
     worker: dict = {"kind": "direct", "episodes": [], "stubs": {}, "closed": False}
 
     def release() -> None:
-        with capacity_lock:
-            running_jobs.pop(batch, None)
-        batch_jobs.pop(batch, None)
+        with coord.capacity_lock:
+            coord.running_jobs.pop(batch, None)
+        coord.batch_jobs.pop(batch, None)
         job = store.get_job(batch)
         active = bool(job and job.state in jobs.ACTIVE_JOB_STATES)
         if not active:
-            paused_jobs.discard(batch)
-        release_job(batch, keep_place=active and (batch in paused_jobs or pause_all_active))
+            coord.paused_jobs.discard(batch)
+        coord.release_slot(batch, keep_place=active and (batch in coord.paused_jobs or coord.pause_all_active))
 
     def work() -> None:
-        try:
-            while True:
-                with jobs_lock:
-                    job = store.get_job(batch)
-                    if not job or job.state not in jobs.ACTIVE_JOB_STATES:
-                        release()
-                        return
-                    held = job.state == "paused" or pause_all_active or batch in paused_jobs
-                    child = next(
-                        (
-                            c
-                            for c in job.children
-                            if c.state in jobs.ACTIVE_CHILD_STATES and (not held or c.attempt_job_id or c.submission)
-                        ),
-                        None,
-                    )
-                    if child is None:
-                        release()
-                        return
-                run_direct_child(job, child)
-        except Exception as error:
+        with on_coordinator(coord):
             try:
-                pause_job(batch, True)
-            finally:
-                with jobs_lock:
-                    release()
-            print(f"Direct job paused: {no_credentials(error)}", flush=True)
+                while True:
+                    with coord.jobs_lock:
+                        job = store.get_job(batch)
+                        if not job or job.state not in jobs.ACTIVE_JOB_STATES:
+                            release()
+                            return
+                        held = job.state == "paused" or coord.pause_all_active or batch in coord.paused_jobs
+                        child = next(
+                            (
+                                c
+                                for c in job.children
+                                if c.state in jobs.ACTIVE_CHILD_STATES
+                                and (not held or c.attempt_job_id or c.submission)
+                            ),
+                            None,
+                        )
+                        if child is None:
+                            release()
+                            return
+                    if is_default:
+                        run_direct_child(job, child)
+                    else:
+                        run_direct_child(job, child, coordinator=coord)
+            except Exception as error:
+                try:
+                    _coord_pause_job(batch, True, coordinator=coord)
+                finally:
+                    with coord.jobs_lock:
+                        release()
+                print(f"Direct job paused: {no_credentials(error)}", flush=True)
 
-    with jobs_lock:
-        if batch in running_jobs:
+    with coord.jobs_lock:
+        if batch in coord.running_jobs:
             return None
-        number_job(batch)
-        with capacity_lock:
-            reserved_starts.discard(batch)
-            running_jobs[batch] = worker
-        batch_jobs[batch] = [worker]
+        coord.number_job(batch)
+        with coord.capacity_lock:
+            coord.reserved_starts.discard(batch)
+            coord.running_jobs[batch] = worker
+        coord.batch_jobs[batch] = [worker]
         thread = threading.Thread(target=work, daemon=True)
         try:
             thread.start()
@@ -7009,7 +7418,38 @@ def run_episodes(
     batch: str | None = None,
     numbering: dict | None = None,
     extra: dict | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
 ) -> int:
+    with on_coordinator(coordinator) as coord:
+        return _run_episodes_in_context(
+            coord,
+            config,
+            settings,
+            episodes,
+            manual,
+            replace,
+            kind,
+            batch,
+            numbering,
+            extra,
+        )
+
+
+def _run_episodes_in_context(
+    coord: JobCoordinator,
+    config: dict,
+    settings: dict,
+    episodes: list,
+    manual: bool,
+    replace: bool,
+    kind: str,
+    batch: str | None = None,
+    numbering: dict | None = None,
+    extra: dict | None = None,
+) -> int:
+    is_default = coord is COORDINATOR
+    imported_map = imported_at if is_default else coord.imported_at
     series = config.get("series") or {}
     failures, started = 0, time.monotonic()
 
@@ -7140,7 +7580,7 @@ def run_episodes(
             )
         run.say(f"{label}: downloaded and imported by Sonarr")
         run.step("done")
-        imported_at[(instance() or {}).get("name", ""), ep["id"]] = time.monotonic()
+        imported_map[(instance() or {}).get("name", ""), ep["id"]] = time.monotonic()
         run.finish("downloaded", "", "Imported by Sonarr")
         after_download(ep, show, run, [], True)
         finale = FINALES.get(str(ep.get("finaleType") or ""), "")  # the end of a season or of the series: said
@@ -7160,27 +7600,28 @@ def run_episodes(
         """One episode at a time, in the order they were downloaded, while the next ones download."""
         nonlocal failures
         _instance.on = for_instance
-        while (job := finishing.get()) is not None:
-            run, lock = job[0], job[-1]
-            current.run = run
-            try:
-                finish(*job[:-1])
-            except Exception as e:  # never leave the next ones unfinished
-                with counted:
-                    failures += 1
-                if not run.card.get("ended"):
-                    run.say(f"{job[4]}: {type(e).__name__}: {e}")
-                    run.finish("failed", f"{type(e).__name__}: {e}")
-                    notify_series(
-                        job[2],
-                        settings,
-                        "error",
-                        f"Not imported: {job[4]}",
-                        f"{type(e).__name__}: {e}\nThe files are in {seen_by('sonarr_downloads', job[3])}.",
-                        batch=batch,
-                    )
-            finally:
-                lock.__exit__(None, None, None)
+        with on_coordinator(coord):
+            while (job := finishing.get()) is not None:
+                run, lock = job[0], job[-1]
+                current.run = run
+                try:
+                    finish(*job[:-1])
+                except Exception as e:  # never leave the next ones unfinished
+                    with counted:
+                        failures += 1
+                    if not run.card.get("ended"):
+                        run.say(f"{job[4]}: {type(e).__name__}: {e}")
+                        run.finish("failed", f"{type(e).__name__}: {e}")
+                        notify_series(
+                            job[2],
+                            settings,
+                            "error",
+                            f"Not imported: {job[4]}",
+                            f"{type(e).__name__}: {e}\nThe files are in {seen_by('sonarr_downloads', job[3])}.",
+                            batch=batch,
+                        )
+                finally:
+                    lock.__exit__(None, None, None)
 
     finishing: queue.Queue = queue.Queue()
     counted = threading.Lock()  # failures, counted by both
@@ -7188,22 +7629,23 @@ def run_episodes(
     finisher.start()
 
     try:
-        for ep in job_episodes(episodes, batch):
+        ep_iter = job_episodes(episodes, batch) if is_default else job_episodes(episodes, batch, coordinator=coord)
+        for ep in ep_iter:
             key = queued_id((instance() or {}).get("name"), ep["id"])
-            with jobs_lock:  # its turn; add_to_job must not slip in between
-                if (waiting.get(key) or {}).get("batch") == batch:  # its own stub, never another job's
-                    waiting.pop(key, None)
-                taken_out = (batch, key) in unqueued
-                unqueued.discard((batch, key))
+            with coord.jobs_lock:  # its turn; add_to_job must not slip in between
+                if (coord.waiting.get(key) or {}).get("batch") == batch:  # its own stub, never another job's
+                    coord.waiting.pop(key, None)
+                taken_out = (batch, key) in coord.unqueued
+                coord.unqueued.discard((batch, key))
             if taken_out:
                 continue  # taken out of the queue
-            durable = durable_child(batch, ep["id"], (instance() or {}).get("name"))
+            durable = _coord_durable_child(batch, ep["id"], (instance() or {}).get("name"), coordinator=coord)
             if durable and durable.state in jobs.TERMINAL_CHILD_STATES:
                 continue
             show = series.get(ep["series"]["tvdbId"])
             if not show or not show.get("service") or not (show.get("title") or show.get("programmes")):
                 if batch and durable:
-                    job_store().fail_child(batch, durable.id, jobs.FailureClassification("child", "title"))
+                    _coord_job_store(coord).fail_child(batch, durable.id, jobs.FailureClassification("child", "title"))
                 continue  # separate programmes need no series URL: each episode finds its own
             if not manual and not wanted_automatically(show, ep, datetime.now(timezone.utc)):
                 continue
@@ -7226,7 +7668,9 @@ def run_episodes(
                 continue
             show = season_page(show, ep["seasonNumber"])  # a season on a page of its own downloads from there
             show = (
-                with_options(show, extra) if extra is not None else with_job_options(show, batch)
+                with_options(show, extra)
+                if extra is not None
+                else (with_job_options(show, batch) if is_default else with_job_options(show, batch, coordinator=coord))
             )  # retry's own options or job options, over the series' own
 
             sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
@@ -7236,11 +7680,11 @@ def run_episodes(
             label = f"{ep['series']['title']} {sxxeyy}" + (f" ({instance()['name']})" if instance() else "")
             if not service_sxxeyy:
                 if batch and durable:
-                    job_store().fail_child(batch, durable.id, jobs.FailureClassification("child", "title"))
+                    _coord_job_store(coord).fail_child(batch, durable.id, jobs.FailureClassification("child", "title"))
                 if (
                     manual and kind not in AUTOMATIC
                 ):  # picked by hand: a card says why, where Catch-Up learns it is over (#509), not a silent skip
-                    EpisodeRun(ep, show, kind, sxxeyy, batch).finish(
+                    EpisodeRun(ep, show, kind, sxxeyy, batch, coordinator=coord).finish(
                         "failed",
                         f"The series' episode offset puts {sxxeyy} before the first episode on {show['service']}",
                         "Check the series' numbering",
@@ -7261,7 +7705,7 @@ def run_episodes(
                 print(f"{label}: already in the downloads folder ({out.name}), waiting for Sonarr to import it")
                 with episode_lock(out) as mine:
                     if manual and mine:  # asked for by hand: say why nothing happens, not a silent skip
-                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
+                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
                         run.say(f"{label}: a download already waits in {seen_by('sonarr_downloads', out)}")
                         run.finish(
                             "failed",
@@ -7273,7 +7717,9 @@ def run_episodes(
             lock = (
                 episode_lock(
                     out,
-                    wait_until=lambda: durable_work_pending(batch, ep["id"], (instance() or {}).get("name")),
+                    wait_until=lambda: _coord_durable_work_pending(
+                        batch, ep["id"], (instance() or {}).get("name"), coordinator=coord
+                    ),
                 )
                 if durable
                 else episode_lock(out)
@@ -7285,17 +7731,17 @@ def run_episodes(
             handed, run = False, None
             try:
                 if (
-                    imported_at.get(((instance() or {}).get("name", ""), ep["id"]), 0) > started and not replace
+                    imported_map.get(((instance() or {}).get("name", ""), ep["id"]), 0) > started and not replace
                 ):  # a release burst got it since the list was made
                     print(f"{label}: imported meanwhile, nothing to download")
                     if batch and durable:
-                        job_store().complete_child(batch, durable.id)
+                        _coord_job_store(coord).complete_child(batch, durable.id)
                     continue
                 observing = bool(durable and (durable.attempt_job_id or durable.submission))
                 if not observing:
                     clear_marked_audio_folder(out)
                 if durable and not observing and out.exists() and videos_in(out):
-                    run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
+                    run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
                     run.say(f"{label}: a download already waits in {seen_by('sonarr_downloads', out)}")
                     run.finish(
                         "failed",
@@ -7306,18 +7752,18 @@ def run_episodes(
                 if not observing and (full := free_space_problem()):
                     print(f"{label}: {full}", flush=True)
                     if manual:
-                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
+                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
                         run.failure_stage = "storage"
                         run.finish("failed", full, "Make room in the downloads folder")
                     continue
                 if not observing and (full := library_space_problem(ep["series"])):
                     print(f"{label}: {full}", flush=True)
                     if manual:
-                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
+                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
                         run.failure_stage = "storage"
                         run.finish("failed", full, "Make room in the library")
                     continue
-                run = EpisodeRun(ep, show, kind, service_sxxeyy, batch)
+                run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
                 if numbering is not None:  # this download's own numbering: a retry asks the service the same again
                     run.card["numbering"] = numbering
                 if replace:  # Replace anyway: a retry, or the episode queued again, replaces too
@@ -7335,7 +7781,13 @@ def run_episodes(
                         continue
                     if out.exists() and not videos_in(out):
                         shutil.rmtree(out, ignore_errors=True)
-                elif batch and durable and not await_job_resume(run, batch):
+                elif (
+                    batch
+                    and durable
+                    and not (
+                        await_job_resume(run, batch) if is_default else await_job_resume(run, batch, coordinator=coord)
+                    )
+                ):
                     run.finish("stopped")
                     continue
                 if show.get(
@@ -7423,18 +7875,19 @@ def run_episodes(
                             run.card["video_override"] = use["asked_video"]
                         if use.get("asked_audio"):
                             run.card["audio_override"] = use["asked_audio"]
-                        request = download_request(use, config, wanted, out, ENGINE)
+                        active_engine = _coord_engine(coord)
+                        request = download_request(use, config, wanted, out, active_engine)
                         if profile:  # a fallback profile, its login refused with the series' own
                             request["profile"] = profile
                         if (
                             any(wanted_langs.values())
-                            and (tracks := tracks_on_service(use, config, request, ENGINE)) is not None
+                            and (tracks := tracks_on_service(use, config, request, active_engine)) is not None
                         ):
                             for kind, accepted in wanted_langs.items():
                                 if accepted and not speaks(tracks[kind], accepted):
                                     raise Missing(kind, accepted, tracks[kind])
                         if (
-                            apply_ladder(use, config, request, ENGINE)
+                            apply_ladder(use, config, request, active_engine)
                             and use is show
                             and ep.get("id")
                             and not use.get("asked_video")
@@ -7464,7 +7917,7 @@ def run_episodes(
                                 or "none"
                             )
                         )  # no proxy password in the log
-                        run.card["setup"] = setup_of(request, ENGINE)
+                        run.card["setup"] = setup_of(request, active_engine)
                         run.save()  # serve's run_job hands this to Activity, whose Stop action cancels it
                         run_job_retrying(request, run)
                     except Missing:
@@ -7620,9 +8073,9 @@ def run_episodes(
                     raw_code = getattr(e, "error_code", "")
                     error_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
 
-                if error and batch and PROXY_DOWN.search(cause or "") and batch not in paused_jobs:
+                if error and batch and PROXY_DOWN.search(cause or "") and batch not in coord.paused_jobs:
                     # the proxy failed on every try: its job waits for it to be fixed instead of failing all the rest
-                    pause_job(batch, True, jobs.FailureClassification("shared", "proxy"))
+                    _coord_pause_job(batch, True, jobs.FailureClassification("shared", "proxy"), coordinator=coord)
                     run.say(
                         f"\r\n\x1b[33m{label}: the proxy failed {PROXY_RETRIES + 1} times: the job is paused. Resume it once the proxy works\x1b[0m"
                     )
@@ -7785,10 +8238,11 @@ def run_episodes(
                         if not instance():
                             note_availability(ep, out, False, datetime.now(timezone.utc))
                         aired = ep.get("airDateUtc")
+                        late_after = LATE_AFTER if is_default else coord.settings_snapshot().late_after
                         if (
-                            LATE_AFTER
+                            late_after
                             and aired
-                            and datetime.now(timezone.utc) - parse_time(aired) > LATE_AFTER
+                            and datetime.now(timezone.utc) - parse_time(aired) > late_after
                             and first_warning(out.name)
                         ):
                             notify_series(
@@ -7834,7 +8288,9 @@ def run_episodes(
     return 1 if failures else 0
 
 
-imported_at: dict[tuple, float] = {}  # (Sonarr's name, episode id) -> when this process had Sonarr import it
+imported_at: dict[tuple, float] = (
+    COORDINATOR.imported_at
+)  # (Sonarr's name, episode id) -> when this process had Sonarr import it
 warned_lock = threading.Lock()
 
 
@@ -7863,13 +8319,14 @@ def order_changed(show: dict, serie: dict) -> str:
 
 def first_warning(key: str) -> bool:
     """True the first time an episode is late, and noted at once: runs side by side, or one cut off, never warn twice."""
+    warned_path = _coord_data_path("warned.json", WARNED_FILE)
     with warned_lock:
         try:
-            warned = set(read_json(WARNED_FILE, [], strict=True))
+            warned = set(read_json(warned_path, [], strict=True))
         except OSError as e:  # never known as given: it waits for the next sync rather than the list written over
             print(f"Warnings already given not read: {e}", file=sys.stderr)
             return False
         if key in warned:
             return False
-        write_atomic(WARNED_FILE, json.dumps(sorted(warned | {key})))
+        write_atomic(warned_path, json.dumps(sorted(warned | {key})))
         return True
