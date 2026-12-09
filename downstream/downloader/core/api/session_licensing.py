@@ -353,7 +353,9 @@ async def session_bad_key_handler(
 
     kid = str(data.get("kid") or "").replace("-", "").lower()
     key = str(data.get("key") or "").lower()
-    served_key, source = session.served_keys.get(kid, ("", ""))
+    async with session.work():
+        served = session.served_keys.get(kid)
+    served_key, source = served if served is not None else ("", "")
     if not key or served_key.lower() != key:
         log.warning(f"Session {sanitize_log(session_id[:12])} reported a bad content key it was never served: {kid}")
         raise APIError(APIErrorCode.INVALID_INPUT, "This session was not served that KID:KEY pair")
@@ -365,8 +367,10 @@ async def session_bad_key_handler(
     vaults = server_keys.load_server_vaults(service_name)
 
     await asyncio.to_thread(vaults.flag_served, uuid.UUID(hex=kid), served_key, source)
-    session.served_keys.pop(kid, None)
     server_keys.CACHED_PAIRS.discard((service_name, kid, served_key))
+    async with session.work():
+        if session.served_keys.get(kid) is served:
+            session.served_keys.pop(kid, None)
     log.warning(
         f"Client proved {kid}:{served_key} from vault {sanitize_log(source)} wrong, flagged in the server vaults"
     )
@@ -438,12 +442,12 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
             ensure_track_drm(track, getattr(service, "session", None), bridge=service.fairplay_bridge() is not None)
         return {kid.hex for t in list(session.tracks.values()) for drm in t.drm or [] for kid in real_kids(drm)}
 
-    def store(named: set[str]) -> tuple[Any, dict[Any, str]]:
+    def store(named: set[str], served_keys: dict[str, tuple[str, str]]) -> tuple[Any, dict[Any, str]]:
         vaults = server_keys.load_server_vaults(service.__class__.__name__)
         uncached_licence = track_needs_decode_check(track)
         new: dict[Any, str] = {}
         for kid_hex, key in pairs.items():
-            served, source = session.served_keys.get(kid_hex, ("", ""))
+            served, source = served_keys.get(kid_hex, ("", ""))
             uncached = uncached_licence and source == "cdm"
             if kid_hex not in named or (served.lower() == key and not uncached):
                 continue
@@ -459,7 +463,8 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
     try:
         async with session.work():
             named = await asyncio.to_thread(named_kids)
-        vaults, new = await asyncio.to_thread(store, named)
+            served_keys = dict(session.served_keys)
+        vaults, new = await asyncio.to_thread(store, named, served_keys)
         if new:
             asyncio.get_running_loop().run_in_executor(None, partial(vaults.add_keys, new, local=False))
     except (Exception, SystemExit) as e:

@@ -6,8 +6,10 @@ the server. The client never learns which server vault answered: the server keep
 name on its served-key record and flags the row itself, only for a pair it served.
 """
 
+import asyncio
 import json
 import logging
+import threading
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -102,6 +104,138 @@ async def test_server_does_not_flag_a_pair_its_cdm_licensed(session):
     resp = await handlers.session_bad_key_handler({"kid": CDM_KID.hex, "key": "c"}, "sess")
     assert json.loads(resp.body) == {"flagged": False}
     assert vault.flagged == []
+
+
+@pytest.mark.parametrize(
+    ("replacement_key", "replacement_sources", "expected_source"),
+    [
+        ("fresh", {}, "cdm"),
+        ("stale", {}, "cdm"),
+        ("stale", {KID.hex: "sqlite"}, "sqlite"),
+    ],
+    ids=["new-key", "same-key-from-cdm", "same-key-same-vault"],
+)
+async def test_bad_key_preserves_concurrent_license_write_during_vault_flagging(
+    monkeypatch, replacement_key, replacement_sources, expected_source
+):
+    """A concurrent /license that replaces a served entry while /bad-key flags the vault must not be popped."""
+    track = SimpleNamespace(id="vid", drm=[_WV("manifest", [KID])], get_key_id=lambda init: KID)
+    entry = session_entry(service_tag="SVC", tracks={"vid": track})
+    server_keys.note_served_keys(entry, {KID.hex: "stale"}, {KID.hex: "sqlite"})
+    original_entry = entry.served_keys[KID.hex]
+    monkeypatch.setattr(server_keys, "CACHED_PAIRS", {("SimpleNamespace", KID.hex, "stale")})
+
+    loop = asyncio.get_running_loop()
+    flag_started = asyncio.Event()
+    release_flag = threading.Event()
+    lock_held_during_flag: list[bool] = []
+
+    class BlockingVault(_Vault):
+        def flag_bad_key(self, service, kid, key, source):
+            lock_held_during_flag.append(entry.lock.locked())
+            loop.call_soon_threadsafe(flag_started.set)
+            assert release_flag.wait(timeout=5)
+            super().flag_bad_key(service, kid, key, source)
+
+    vault = BlockingVault()
+
+    async def validated(sid, req):
+        return entry
+
+    def fake_single(service, title, track, pssh_str, drm_type, policy, sources=None, *args, **_):
+        if sources is not None:
+            sources.update(replacement_sources)
+        return {KID.hex: replacement_key}
+
+    monkeypatch.setattr(handlers, "get_validated_session", validated)
+    monkeypatch.setattr(handlers, "require_authenticated", lambda s: None)
+    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
+    monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg: "widevine")
+    monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
+    monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: b"init")
+    monkeypatch.setattr(server_keys, "handle_single_server_cdm", fake_single)
+    monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults_of(vault, service="SVC"))
+    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+
+    bad_key_task = asyncio.create_task(handlers.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess"))
+    try:
+        await asyncio.wait_for(flag_started.wait(), timeout=5)
+
+        license_resp = await asyncio.wait_for(
+            handlers.session_license_handler(
+                {"mode": "server_cdm", "track_ids": ["vid"], "drm_type": "widevine"}, "sess", None
+            ),
+            timeout=5,
+        )
+        assert license_resp.status == 200
+        assert entry.served_keys[KID.hex] == (replacement_key, expected_source)
+        assert entry.served_keys[KID.hex] is not original_entry
+    finally:
+        release_flag.set()
+
+    bad_key_resp = await asyncio.wait_for(bad_key_task, timeout=5)
+    assert bad_key_resp.status == 200
+    assert json.loads(bad_key_resp.body) == {"flagged": True}
+    assert lock_held_during_flag == [False]
+    assert vault.flagged == [("SVC", KID, "stale", "sqlite")]
+    assert entry.served_keys == {KID.hex: (replacement_key, expected_source)}
+    assert entry.served_keys[KID.hex] is not original_entry
+    assert not server_keys.CACHED_PAIRS
+
+
+async def test_bad_key_waits_for_in_flight_license_before_reading_served_keys(monkeypatch):
+    """/bad-key acquires session.work() before reading served_keys so it sees an in-flight /license update."""
+    track = SimpleNamespace(id="vid", drm=[_WV("manifest", [KID])], get_key_id=lambda init: KID)
+    entry = session_entry(service_tag="SVC", tracks={"vid": track})
+    server_keys.note_served_keys(entry, {KID.hex: "stale"}, {KID.hex: "sqlite"})
+
+    loop = asyncio.get_running_loop()
+    license_started = asyncio.Event()
+    release_license = threading.Event()
+    vault = _Vault()
+
+    async def validated(sid, req):
+        return entry
+
+    def fake_single(*args, **_):
+        loop.call_soon_threadsafe(license_started.set)
+        assert release_license.wait(timeout=5)
+        return {KID.hex: "fresh"}
+
+    monkeypatch.setattr(handlers, "get_validated_session", validated)
+    monkeypatch.setattr(handlers, "require_authenticated", lambda s: None)
+    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
+    monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg: "widevine")
+    monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
+    monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: b"init")
+    monkeypatch.setattr(server_keys, "handle_single_server_cdm", fake_single)
+    monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults_of(vault, service="SVC"))
+    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+
+    license_task = asyncio.create_task(
+        handlers.session_license_handler(
+            {"mode": "server_cdm", "track_ids": ["vid"], "drm_type": "widevine"}, "sess", None
+        )
+    )
+    bad_key_task: asyncio.Task | None = None
+    try:
+        await asyncio.wait_for(license_started.wait(), timeout=5)
+        bad_key_task = asyncio.create_task(handlers.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not bad_key_task.done()
+    finally:
+        release_license.set()
+
+    license_resp = await asyncio.wait_for(license_task, timeout=5)
+    assert license_resp.status == 200
+    assert bad_key_task is not None
+    with pytest.raises(APIError):
+        await asyncio.wait_for(bad_key_task, timeout=5)
+    assert vault.flagged == []
+    assert entry.served_keys == {KID.hex: ("fresh", "cdm")}
 
 
 class _WV:

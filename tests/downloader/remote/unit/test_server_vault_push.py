@@ -6,6 +6,7 @@ Over ``--cdm-only`` the session runs on the client's own device and asks the ser
 import asyncio
 import json
 import logging
+import threading
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -341,6 +342,63 @@ async def test_a_client_cannot_replace_a_content_key_a_local_vault_holds(server)
     await handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
     await settled()
     assert server.local.get_key(LICENSED, "EXAMPLE") == OTHER_KEY
+    assert server.remote.get_key(LICENSED, "EXAMPLE") is None
+
+
+async def test_keys_snapshots_served_keys_under_work_lock_while_vault_io_runs_unlocked(
+    server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/keys snapshots session.served_keys inside session.work() and runs vault I/O outside session.lock."""
+    loop = asyncio.get_running_loop()
+    store_started = asyncio.Event()
+    release_store = threading.Event()
+    lock_held_during_vault_io: list[bool] = []
+    real_load = server_keys.load_server_vaults
+
+    def blocking_load(name: str) -> Any:
+        lock_held_during_vault_io.append(server.entry.lock.locked())
+        loop.call_soon_threadsafe(store_started.set)
+        assert release_store.wait(timeout=5)
+        return real_load(name)
+
+    monkeypatch.setattr(server_keys, "load_server_vaults", blocking_load)
+
+    keys_task = asyncio.create_task(
+        handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
+    )
+    try:
+        await asyncio.wait_for(store_started.wait(), timeout=5)
+        async with asyncio.timeout(5):
+            async with server.entry.work():
+                server.entry.served_keys[LICENSED.hex] = (KEY, "cdm")
+    finally:
+        release_store.set()
+
+    resp = await asyncio.wait_for(keys_task, timeout=5)
+    await settled()
+
+    assert resp.status == 200
+    assert lock_held_during_vault_io == [False]
+    assert server.local.get_key(LICENSED, "EXAMPLE") == KEY
+    assert server.remote.get_key(LICENSED, "EXAMPLE") == KEY
+
+
+async def test_keys_waits_for_in_flight_work_before_snapshotting_served_keys(server) -> None:
+    """/keys waits on session.work() before snapshotting served_keys so concurrent /license writes are observed."""
+    async with server.entry.work():
+        keys_task = asyncio.create_task(
+            handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not keys_task.done()
+        server.entry.served_keys[LICENSED.hex] = (KEY, "cdm")
+
+    resp = await asyncio.wait_for(keys_task, timeout=5)
+    await settled()
+
+    assert resp.status == 200
+    assert server.local.get_key(LICENSED, "EXAMPLE") is None
     assert server.remote.get_key(LICENSED, "EXAMPLE") is None
 
 
