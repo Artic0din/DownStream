@@ -65,6 +65,7 @@ def discover_candidate_service_paths(service_entries: Any, *, data_dir: Path | N
     raw = list(service_entries) if isinstance(service_entries, (list, tuple)) else [service_entries]
     service_dirs: list[Path] = []
     base: Path | None = None
+    live_base: Path | None = None
     for entry in raw:
         if not entry:
             continue
@@ -75,6 +76,12 @@ def discover_candidate_service_paths(service_entries: Any, *, data_dir: Path | N
             dest = base / dest_name
             if dest.is_dir():
                 service_dirs.append(dest)
+            else:
+                if live_base is None:
+                    live_base = repos_base()
+                fallback_dest = live_base / dest_name
+                if fallback_dest != dest and fallback_dest.is_dir():
+                    service_dirs.append(fallback_dest)
         else:
             service_dirs.append(Path(entry).expanduser())
     paths, _ = _scan_service_dirs(service_dirs)
@@ -138,7 +145,7 @@ def _resolve_relative_module_file(source_file: Path, package_root: Path, level: 
         base = base.parent
     rel_parts = module.split(".") if module else []
     target = base.joinpath(*rel_parts)
-    candidates = [target.with_suffix(".py"), target / "__init__.py"] if rel_parts else [target / "__init__.py"]
+    candidates = [target / "__init__.py", target.with_suffix(".py")] if rel_parts else [target / "__init__.py"]
     try:
         root_resolved = package_root.resolve()
     except (OSError, RuntimeError):
@@ -179,23 +186,50 @@ def _collect_binding(stmt: ast.stmt, env: dict[str, Any]) -> None:
                 env[target.id] = evaluated
 
 
-def _stmt_writes_aliases(stmt: ast.stmt) -> bool:
-    """True when a compound statement writes or deletes ``ALIASES`` outside nested scopes."""
+def _bound_target_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(node, ast.Name):
+        names.add(node.id)
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            names.update(_bound_target_names(elt))
+    elif isinstance(node, ast.Starred):
+        names.update(_bound_target_names(node.value))
+    return names
+
+
+def _assigned_names_in_stmt(stmt: ast.stmt) -> set[str]:
+    """Collect names bound or deleted inside a compound statement outside nested scopes."""
+    names: set[str] = set()
     stack: list[ast.AST] = list(ast.iter_child_nodes(stmt))
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if getattr(node, "name", None):
+                names.add(node.name)
             continue
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ALIASES" for t in node.targets):
-            return True
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "ALIASES":
-            return True
-        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "ALIASES":
-            return True
-        if isinstance(node, ast.Delete) and any(isinstance(t, ast.Name) and t.id == "ALIASES" for t in node.targets):
-            return True
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                names.update(_bound_target_names(target))
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            names.update(_bound_target_names(node.target))
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                names.update(_bound_target_names(target))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            names.update(_bound_target_names(node.target))
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            names.update(_bound_target_names(node.optional_vars))
+        elif isinstance(node, ast.NamedExpr):
+            names.update(_bound_target_names(node.target))
         stack.extend(ast.iter_child_nodes(node))
-    return False
+    return names
 
 
 def _extract_aliases_from_source(
@@ -238,11 +272,21 @@ def _extract_aliases_from_source(
             dict[str, tuple[int, str | None, str]],
             dict[str, Any],
             frozenset[str],
+            frozenset[str],
         ],
     ] = {}
     module_env: dict[str, Any] = {}
     reexports: dict[str, tuple[int, str | None, str]] = {}
-    known_empty_bases: set[str] = {"object"}
+    no_aliases_bases: set[str] = {"object"}
+    empty_aliases_bases: set[str] = set()
+
+    def _invalidate_module_name(name: str) -> None:
+        classes.pop(name, None)
+        module_env.pop(name, None)
+        reexports.pop(name, None)
+        no_aliases_bases.discard(name)
+        empty_aliases_bases.discard(name)
+
     for stmt in tree.body:
         if isinstance(stmt, ast.ClassDef):
             classes[stmt.name] = (
@@ -250,40 +294,65 @@ def _extract_aliases_from_source(
                 dict(module_env),
                 dict(reexports),
                 dict(classes),
-                frozenset(known_empty_bases),
+                frozenset(no_aliases_bases),
+                frozenset(empty_aliases_bases),
             )
             module_env.pop(stmt.name, None)
             reexports.pop(stmt.name, None)
-            known_empty_bases.discard(stmt.name)
+            no_aliases_bases.discard(stmt.name)
+            empty_aliases_bases.discard(stmt.name)
         elif isinstance(stmt, ast.ImportFrom):
             if stmt.level > 0:
                 for alias in stmt.names:
                     if alias.name != "*":
                         bound = alias.asname or alias.name
+                        _invalidate_module_name(bound)
                         reexports[bound] = (stmt.level, stmt.module, alias.name)
-                        classes.pop(bound, None)
-                        module_env.pop(bound, None)
-                        known_empty_bases.discard(bound)
             elif stmt.module == "downstream.downloader.core.service":
                 for alias in stmt.names:
                     if alias.name == "Service":
                         bound = alias.asname or alias.name
-                        known_empty_bases.add(bound)
-                        classes.pop(bound, None)
-                        reexports.pop(bound, None)
-                        module_env.pop(bound, None)
-        else:
+                        _invalidate_module_name(bound)
+                        empty_aliases_bases.add(bound)
+                    elif alias.name != "*":
+                        _invalidate_module_name(alias.asname or alias.name)
+            else:
+                for alias in stmt.names:
+                    if alias.name != "*":
+                        _invalidate_module_name(alias.asname or alias.name)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                _invalidate_module_name(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             if isinstance(stmt, ast.Assign):
                 for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        classes.pop(target.id, None)
-                        reexports.pop(target.id, None)
-                        known_empty_bases.discard(target.id)
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
-                classes.pop(stmt.target.id, None)
-                reexports.pop(stmt.target.id, None)
-                known_empty_bases.discard(stmt.target.id)
+                    for bound in _bound_target_names(target):
+                        classes.pop(bound, None)
+                        reexports.pop(bound, None)
+                        no_aliases_bases.discard(bound)
+                        empty_aliases_bases.discard(bound)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                for bound in _bound_target_names(stmt.target):
+                    classes.pop(bound, None)
+                    reexports.pop(bound, None)
+                    no_aliases_bases.discard(bound)
+                    empty_aliases_bases.discard(bound)
+            elif isinstance(stmt, ast.AugAssign):
+                for bound in _bound_target_names(stmt.target):
+                    classes.pop(bound, None)
+                    reexports.pop(bound, None)
+                    no_aliases_bases.discard(bound)
+                    empty_aliases_bases.discard(bound)
             _collect_binding(stmt, module_env)
+        elif isinstance(stmt, ast.Delete):
+            for target in stmt.targets:
+                for bound in _bound_target_names(target):
+                    _invalidate_module_name(bound)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _invalidate_module_name(stmt.name)
+        else:
+            for bound in _assigned_names_in_stmt(stmt):
+                _invalidate_module_name(bound)
 
     def _from_class(
         entry: tuple[
@@ -292,10 +361,11 @@ def _extract_aliases_from_source(
             dict[str, tuple[int, str | None, str]],
             dict[str, Any],
             frozenset[str],
+            frozenset[str],
         ],
         visited: frozenset[int],
     ) -> tuple[str, ...] | None | object:
-        cls_node, env_at_def, reexports_at_def, classes_at_def, empty_bases_at_def = entry
+        cls_node, env_at_def, reexports_at_def, classes_at_def, no_aliases_at_def, empty_aliases_at_def = entry
         node_id = id(cls_node)
         if node_id in visited:
             return None
@@ -313,12 +383,13 @@ def _extract_aliases_from_source(
                 else:
                     class_env["ALIASES"] = result
                 continue
-            if isinstance(stmt, ast.Delete) and any(
-                isinstance(t, ast.Name) and t.id == "ALIASES" for t in stmt.targets
-            ):
-                assigned = True
-                result = None
-                class_env.pop("ALIASES", None)
+            if isinstance(stmt, ast.Delete):
+                deleted = {name for t in stmt.targets for name in _bound_target_names(t)}
+                for name in deleted:
+                    class_env.pop(name, None)
+                if "ALIASES" in deleted:
+                    assigned = True
+                    result = None
                 continue
             if isinstance(stmt, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == "ALIASES" for t in stmt.targets
@@ -333,29 +404,39 @@ def _extract_aliases_from_source(
             ):
                 assigned = True
                 result = _eval_static_strings(stmt.value, class_env)
-            elif not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and _stmt_writes_aliases(
-                stmt
-            ):
-                assigned = True
-                result = None
-                class_env.pop("ALIASES", None)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                class_env.pop(stmt.name, None)
+                continue
+            elif not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                written = _assigned_names_in_stmt(stmt)
+                for name in written:
+                    class_env.pop(name, None)
+                if "ALIASES" in written:
+                    assigned = True
+                    result = None
                 continue
             _collect_binding(stmt, class_env)
         if assigned:
             return result
-        explicit_bases = [b for b in cls_node.bases if not (isinstance(b, ast.Name) and b.id in empty_bases_at_def)]
+        explicit_bases = [b for b in cls_node.bases if not (isinstance(b, ast.Name) and b.id in no_aliases_at_def)]
         if len(explicit_bases) > 1:
             # Guard against diamond MRO divergence: only traverse flat multi-base mixins where no base has
-            # non-empty ancestors of its own; otherwise treat inherited ALIASES as unproven (None).
+            # non-object ancestors of its own; otherwise treat inherited ALIASES as unproven (None).
             for base in explicit_bases:
-                if not isinstance(base, ast.Name) or base.id not in classes_at_def:
+                if not isinstance(base, ast.Name):
                     return None
-                base_node, _, _, _, base_empty = classes_at_def[base.id]
-                if any(not (isinstance(gb, ast.Name) and gb.id in base_empty) for gb in base_node.bases):
+                if base.id in empty_aliases_at_def:
+                    continue
+                if base.id not in classes_at_def:
+                    return None
+                base_node, _, _, _, base_no_aliases, _ = classes_at_def[base.id]
+                if any(not (isinstance(gb, ast.Name) and gb.id in base_no_aliases) for gb in base_node.bases):
                     return None
         for base in explicit_bases:
             if not isinstance(base, ast.Name):
                 return None
+            if base.id in empty_aliases_at_def:
+                return ()
             if base.id in classes_at_def:
                 inherited = _from_class(classes_at_def[base.id], next_visited)
                 if inherited is not _UNSET:
@@ -440,20 +521,24 @@ class CandidateServiceMetadata:
         return cls(discover_candidate_service_paths(service_entries, data_dir=data_dir))
 
     @classmethod
-    def for_server_accounts(cls, directories: Any, serve: Any) -> CandidateServiceMetadata | None:
+    def for_server_accounts(cls, directories: Any, *serves: Any) -> CandidateServiceMetadata | None:
         """Discover and pre-resolve aliases for ``serve.server_accounts`` off the event loop."""
-        if getattr(directories, "services", None) is None or not isinstance(serve, Mapping):
+        if getattr(directories, "services", None) is None:
             return None
-        accounts = serve.get("server_accounts")
-        if not isinstance(accounts, Mapping):
-            return None
-        tags_to_resolve = [
-            str(tag) for tag, spec in accounts.items() if spec is not True and isinstance(spec, dict) and spec
-        ]
+        tags_to_resolve: list[str] = []
+        for serve in serves:
+            if not isinstance(serve, Mapping):
+                continue
+            accounts = serve.get("server_accounts")
+            if not isinstance(accounts, Mapping):
+                continue
+            tags_to_resolve.extend(
+                str(tag) for tag, spec in accounts.items() if spec is not True and isinstance(spec, dict) and spec
+            )
         if not tags_to_resolve:
             return None
         metadata = cls.from_directories(directories)
-        for tag in tags_to_resolve:
+        for tag in dict.fromkeys(tags_to_resolve):
             metadata.get_tag(tag)
         return metadata
 

@@ -541,7 +541,100 @@ def test_validate_server_accounts_ast_order_empty_base_loaded_local_and_symlink_
         candidate_services=precomputed,
     )
 
-    # 8. Startup prepare_serve_config defaults to live Services.get_tag (e.g. compiled/dynamic plugins).
+    # 8. Preserve Service's empty ALIASES before later mixins; invalidate module constants rebound inside
+    #    compound statements; fall back to an existing live git clone when adding the first local services dir.
+    from downstream.downloader.core import service_repo
+
+    (svc_dir / "SVCFIRST").mkdir()
+    (svc_dir / "SVCFIRST" / "__init__.py").write_text(
+        "from downstream.downloader.core.service import Service\n"
+        "class AliasMixin:\n    ALIASES = ('blocked_by_service',)\n"
+        "class SVCFIRST(Service, AliasMixin):\n    pass\n",
+        encoding="utf-8",
+    )
+    (svc_dir / "MIXINFIRST").mkdir()
+    (svc_dir / "MIXINFIRST" / "__init__.py").write_text(
+        "from downstream.downloader.core.service import Service\n"
+        "class AliasMixin:\n    ALIASES = ('allowed_before_service',)\n"
+        "class MIXINFIRST(AliasMixin, Service):\n    pass\n",
+        encoding="utf-8",
+    )
+    (svc_dir / "MODCOND").mkdir()
+    (svc_dir / "MODCOND" / "__init__.py").write_text(
+        "NAMES = ('stale_mod_alias',)\n"
+        "if True:\n    NAMES = ('real_mod_alias',)\n"
+        "class MODCOND:\n    ALIASES = NAMES\n",
+        encoding="utf-8",
+    )
+    validate_server_accounts(
+        SimpleNamespace(
+            serve={"server_accounts": {"allowed_before_service": {"p1": "us"}}},
+            credentials={"MIXINFIRST": {"p1": "u:p"}},
+            directories=dirs,
+        )
+    )
+    for rejected_alias, cred_tag in (
+        ("blocked_by_service", "SVCFIRST"),
+        ("stale_mod_alias", "MODCOND"),
+    ):
+        with pytest.raises(ValueError, match=rejected_alias):
+            validate_server_accounts(
+                SimpleNamespace(
+                    serve={"server_accounts": {rejected_alias: {"p1": "us"}}},
+                    credentials={cred_tag: {"p1": "u:p"}},
+                    directories=dirs,
+                )
+            )
+
+    reloc_spec = "https://github.com/example/relocated-plugins.git"
+    _, _, reloc_slug = service_repo.parse_spec(reloc_spec)
+    old_data_dir = tmp_path / "old_data"
+    old_clone = old_data_dir / "services_repos" / reloc_slug
+    (old_clone / "STREAMER").mkdir(parents=True)
+    (old_clone / "STREAMER" / "__init__.py").write_text(
+        "class STREAMER:\n    ALIASES = ('stream',)\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(handlers.config.directories, "services", [reloc_spec])
+    monkeypatch.setattr(handlers.config.directories, "data", old_data_dir)
+    first_local_dir = tmp_path / "first_local_services"
+    first_local_dir.mkdir()
+    validate_server_accounts(
+        SimpleNamespace(
+            serve={"server_accounts": {"stream": {"p1": "us"}}},
+            credentials={"STREAMER": {"p1": "u:p"}},
+            directories=SimpleNamespace(
+                services=[first_local_dir, reloc_spec],
+                cookies=cookies_dir,
+                data=old_data_dir,
+            ),
+        )
+    )
+
+    # 9. Package __init__.py takes precedence over sibling module .py on relative re-exports.
+    (svc_dir / "PKGWINS").mkdir()
+    (svc_dir / "PKGWINS" / "impl.py").write_text("class PKGWINS:\n    ALIASES = ('module_alias',)\n", encoding="utf-8")
+    (svc_dir / "PKGWINS" / "impl").mkdir()
+    (svc_dir / "PKGWINS" / "impl" / "__init__.py").write_text(
+        "class PKGWINS:\n    ALIASES = ('pkg_alias',)\n", encoding="utf-8"
+    )
+    (svc_dir / "PKGWINS" / "__init__.py").write_text("from .impl import PKGWINS\n", encoding="utf-8")
+    validate_server_accounts(
+        SimpleNamespace(
+            serve={"server_accounts": {"pkg_alias": {"p1": "us"}}},
+            credentials={"PKGWINS": {"p1": "u:p"}},
+            directories=dirs,
+        )
+    )
+    with pytest.raises(ValueError, match="module_alias"):
+        validate_server_accounts(
+            SimpleNamespace(
+                serve={"server_accounts": {"module_alias": {"p1": "us"}}},
+                credentials={"PKGWINS": {"p1": "u:p"}},
+                directories=dirs,
+            )
+        )
+
+    # 10. Startup prepare_serve_config defaults to live Services.get_tag (e.g. compiled/dynamic plugins).
     monkeypatch.setattr(services_mod.Services, "get_tag", staticmethod(lambda s: "COMPILED" if s == "comp" else s))
     startup_cfg = SimpleNamespace(
         serve={"server_accounts": {"comp": {"p1": "us"}}},
