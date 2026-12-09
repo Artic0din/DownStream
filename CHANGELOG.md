@@ -69,6 +69,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **Restored the parked-work log and the Stan Android TV contract.** A follow-up ablation, aimed at those decisions, put both documents at least two points above the checks-only baseline. The glossary stayed below that bar, so it remains pruned. (#150)
 - **Enforced CI/doc checks and pruned unverified agent-facing docs.** Added bidirectional CI parity verification for `AGENTS.md ## Checks` in `tests/web/test_ci_parity.py`, extended repo doc-path verification in `tests/services/test_adapter_conventions.py`, removed restated agent docs (`docs/web/agents/*.md`), and pruned docs that did not beat the checks-only baseline in a pre-registered blinded ablation eval (`eval/scorecard.md`).
 - **Error messages name places as the new interface shows them.** A message about the Unshackle connection points to
   Settings › Unshackle, one about cookies or a service's proxies to Services, and one about a decryption device to

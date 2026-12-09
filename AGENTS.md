@@ -1,5 +1,9 @@
 # DownStream
 
+Netflix TV pairing, PlayReady SL3000 licensing, Apple TV+ QR pairing, or Stan UHD profiles: read `docs/services/IMPOSSIBLE.md` before changing those adapters.
+
+Stan Android TV service discovery or device-pairing QR: read `docs/reference/stan-androidtv-contract.md` before changing the Stan adapter.
+
 ## Checks
 
 - `uv run ruff check conftest.py downstream tests tools`
