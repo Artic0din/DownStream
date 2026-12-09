@@ -887,7 +887,8 @@ paths:
                   - keep_both
                   - null
                   description: When an output file already exists, replace it, skip the new one, or keep both with a numbered
-                    name. Without a value, the `existing_file_policy` config option sets it, else `replace`.
+                    name. Without a value, the `existing_file_policy` config option sets it, else `replace`. Skipped paths
+                    are reported in `skipped_files` (so a completed job with intentional skips may have an empty `output_files`).
                 sample:
                   oneOf:
                   - type: boolean
@@ -1582,6 +1583,18 @@ paths:
                           type: array
                           items:
                             type: string
+                        skipped_files:
+                          type: array
+                          items:
+                            type: string
+                        skipped_titles:
+                          type: array
+                          items:
+                            type: object
+                        already_present:
+                          type: array
+                          items:
+                            type: object
                         error_message:
                           type: string
                           nullable: true

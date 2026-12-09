@@ -182,3 +182,18 @@ def test_a_receipt_needs_every_sidecar_written_by_the_run(run: Any, tmp_path: Pa
     replaced = run(existing_file_policy="replace", skip_existing=True)
     assert not replaced.already_present
     assert subtitle_ids(folder) == {"Example.S01E01.en.srt": "s1"}
+
+
+def test_output_mode_both_reports_skipped_video_without_counting_sidecar_as_completed(run: Any, tmp_path: Path) -> None:
+    config.subtitle["output_mode"] = "both"
+    folder = tmp_path / "out" / "Example"
+    folder.mkdir(parents=True)
+    existing_video = folder / "Example.S01E01.mkv"
+    existing_video.write_text("existing-video")
+
+    done = run(existing_file_policy="skip", skip_existing=False)
+    sidecar = folder / "Example.S01E01.en.srt"
+    assert sidecar.exists()
+    assert done.completed_files == []
+    assert done.skipped_files == [existing_video]
+    assert existing_video.read_text() == "existing-video"

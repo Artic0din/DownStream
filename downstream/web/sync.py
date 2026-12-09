@@ -3458,6 +3458,27 @@ def follow_job(
     if isinstance(run, EpisodeRun):
         run.ended_attempt = job_id
     files = job.get("output_files") or []
+    skipped_files = [str(p) for p in (job.get("skipped_files") or []) if isinstance(p, str) and p]
+    already_present = _valid_already_present(job.get("already_present"))
+    skipped_titles = [entry for entry in (job.get("skipped_titles") or []) if isinstance(entry, dict) and entry]
+    params = job.get("parameters")
+    if run:
+        if skipped_files:
+            run.card["skipped_files"] = skipped_files
+        else:
+            run.card.pop("skipped_files", None)
+        if already_present:
+            run.card["already_present"] = already_present
+        else:
+            run.card.pop("already_present", None)
+        if skipped_titles:
+            run.card["skipped_titles"] = skipped_titles
+        else:
+            run.card.pop("skipped_titles", None)
+        if isinstance(params, dict) and params.get("no_mux"):
+            run.card["effective_no_mux"] = True
+        else:
+            run.card.pop("effective_no_mux", None)
     if run and (made := codec_in(" ".join(Path(f).name for f in files))):  # the codec it came in, over the one asked
         run.card["tracks"] = [
             {
@@ -3469,6 +3490,16 @@ def follow_job(
     trace(
         f"Downloader made {len(files)} file{'s' if len(files) != 1 else ''}: " + ", ".join(Path(f).name for f in files)
     )
+    if skipped_files:
+        trace(
+            f"Downloader skipped {len(skipped_files)} existing file{'s' if len(skipped_files) != 1 else ''}: "
+            + ", ".join(Path(f).name for f in skipped_files)
+        )
+    if already_present:
+        trace(
+            f"Downloader skipped {len(already_present)} title{'s' if len(already_present) != 1 else ''} "
+            "already in completion archive"
+        )
     return files
 
 
@@ -4649,10 +4680,14 @@ def download_request(
     if not dl.get("--cdm") and (why := no_cdm(show["service"], config, eng)):
         raise ValueError(why)
     service = options.to_params(own, options.service_specs(service_entry(show["service"], config, eng)))
+    dl_config = options.from_dl_config(eng.system.config().dl, show["service"])
+    dl_config.pop("skip_existing", None)
     request = {
-        **options.from_dl_config(eng.system.config().dl, show["service"]),
+        **dl_config,
         **options.to_params(dl, options.dl_specs()),
     }
+    if int(show.get("parts") or 0) > 1:
+        request.pop("skip_existing", None)
     if asked := show.get("asked_audio"):  # this download's own language first, the series' own after it as fallbacks
         request["a_lang"] = list(dict.fromkeys([asked, *(request.get("a_lang") or request.get("lang") or [])]))
     return {
@@ -7206,8 +7241,11 @@ def resume_durable_attempt(
     run.card.update(backend=backend_name, job_id=current_child.attempt_job_id)
     try:
         files = run_job_retrying({}, run, job_id=current_child.attempt_job_id)
-        if run.card.get("childId") and files:
-            run.card["output_files"] = files
+        if run.card.get("childId"):
+            if files:
+                run.card["output_files"] = files
+            else:
+                run.card.pop("output_files", None)
     except ResubmitAdoptedAttempt:
         if _coord_await_job_resume(run, batch, coordinator=coord):
             return "submit"
@@ -7231,9 +7269,76 @@ def resume_durable_attempt(
 
 
 NON_VIDEO_FLAGS = ("--audio-only", "--subs-only", "--chapters-only", "--no-video")
+DIRECT_NO_MUX_VIDEO = (
+    *VIDEO,
+    ".ts",
+    ".m4v",
+    ".webm",
+    ".h264",
+    ".h265",
+    ".vc1",
+    ".vp8",
+    ".vp9",
+    ".av1",
+    ".lcevc",
+)
+_NO_MUX_AUDIO_TAG_RE = re.compile(
+    r"\.(?:aac|ac3|ec3|ac4|opus|ogg|dts|dtsx|dtshd|mpegh|av3a|alac|flac|mp3|pcm|audio)(?:\.\d+| \(\d+\))?$",
+    re.IGNORECASE,
+)
 
 
-def _reported_direct_output(files: list[str], out: Path, remote: str, *, require_video: bool = True) -> bool:
+def _is_direct_video_file(path: Path, *, no_mux: bool = False) -> bool:
+    suffix = path.suffix.lower()
+    if no_mux:
+        return suffix in DIRECT_NO_MUX_VIDEO and not (
+            suffix in (".ts", ".mp4") and _NO_MUX_AUDIO_TAG_RE.search(path.stem)
+        )
+    return suffix in VIDEO
+
+
+def _archive_entry_label(entry: dict) -> str:
+    for key in ("title", "title_id"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if type(value) is int:
+            return str(value)
+    return ""
+
+
+def _valid_already_present(entries: object) -> list[dict]:
+    if not isinstance(entries, list):
+        return []
+    return [
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("reason") == "already_present" and bool(_archive_entry_label(entry))
+    ]
+
+
+def _archive_titles(entries: list[dict]) -> str:
+    return ", ".join(label for entry in entries if (label := _archive_entry_label(entry)))
+
+
+def _sonarr_archive_hit(show: dict, service_sxxeyy: str, entries: object) -> list[dict]:
+    archived = _valid_already_present(entries)
+    if not archived:
+        return []
+    expected = int(show.get("parts") or 0)
+    if expected > 1 and "." not in service_sxxeyy and len(archived) < expected:
+        return []
+    return archived
+
+
+def _reported_direct_output(
+    files: list[str],
+    out: Path,
+    remote: str,
+    *,
+    require_video: bool = True,
+    no_mux: bool = False,
+) -> bool:
     if not files:
         return False
     found_video = False
@@ -7241,10 +7346,58 @@ def _reported_direct_output(files: list[str], out: Path, remote: str, *, require
         name = filename.replace("\\", "/")
         prefix = remote.replace("\\", "/").rstrip("/") + "/"
         path = out / (name.removeprefix(prefix) if name.startswith(prefix) else name)
-        if ".." in path.parts or not path.resolve().is_relative_to(out) or not path.is_file():
+        if ".." in path.parts:
             return False
-        found_video |= path.suffix.lower() in VIDEO
+        try:
+            resolved = path.resolve()
+            valid = resolved.is_relative_to(out) and path.is_file()
+        except (OSError, RuntimeError):
+            return False
+        if not valid:
+            return False
+        found_video |= _is_direct_video_file(path, no_mux=no_mux)
     return found_video if require_video else True
+
+
+def _direct_output_outcome(
+    files: list[str],
+    skipped_files: list[str],
+    already_present: list[dict],
+    out: Path,
+    remote: str,
+    *,
+    require_video: bool,
+    no_mux: bool = False,
+    skipped_titles: list[dict] | None = None,
+) -> tuple[Literal["downloaded", "kept"], str, str]:
+    if files:
+        if _reported_direct_output(files, out, remote, require_video=require_video, no_mux=no_mux):
+            return "downloaded", "", ""
+        if skipped_files and _reported_direct_output(
+            [*files, *skipped_files],
+            out,
+            remote,
+            require_video=require_video,
+            no_mux=no_mux,
+        ):
+            return "downloaded", "", ""
+        raise JobFailed("Downloader reported no expected file in the output directory")
+    if skipped_files:
+        if not _reported_direct_output(skipped_files, out, remote, require_video=require_video, no_mux=no_mux):
+            raise JobFailed("Downloader reported no expected file in the output directory")
+        names = ", ".join(Path(p).name for p in skipped_files)
+        return "kept", "Skipped: output already exists", names
+    archived = _valid_already_present(already_present)
+    if archived:
+        if skipped_titles:
+            reasons = "; ".join(
+                f"{t.get('title') or 'title'}: {t.get('reason') or 'missing required tracks'}"
+                for t in skipped_titles
+                if isinstance(t, dict)
+            )
+            raise JobFailed(f"Skipped missing tracks: {reasons or 'required tracks unavailable'}")
+        return "kept", "Skipped: already in completion archive", _archive_titles(archived)
+    raise JobFailed("Downloader completed without reported output")
 
 
 def _prepare_direct_output(run: EpisodeRun, request: jobs.NormalizedJobRequest) -> Path:
@@ -7266,7 +7419,8 @@ def _submit_direct(
     out: Path,
     *,
     require_video: bool,
-) -> None:
+    no_mux: bool = False,
+) -> tuple[Literal["downloaded", "kept"], str, str]:
     if problem := free_space_problem():
         run.failure_stage = "storage"
         raise JobFailed(problem)
@@ -7289,12 +7443,16 @@ def _submit_direct(
     run.card["command"] = options.command_line(payload)
     run.save()
     files = run_job_retrying(payload, run)
-    if not _reported_direct_output(files, out, remote, require_video=require_video):
-        raise JobFailed(
-            "Downloader completed without reported output"
-            if not files
-            else "Downloader reported no expected file in the output directory"
-        )
+    return _direct_output_outcome(
+        files,
+        run.card.get("skipped_files") or [],
+        run.card.get("already_present") or [],
+        out,
+        remote,
+        require_video=require_video,
+        no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+        skipped_titles=run.card.get("skipped_titles") or [],
+    )
 
 
 def run_direct_child(
@@ -7311,6 +7469,7 @@ def run_direct_child(
         try:
             dl = request.runtime_options()["options"]
             require_video = not (isinstance(dl, dict) and any(dl.get(flag) for flag in NON_VIDEO_FLAGS))
+            no_mux = bool(isinstance(dl, dict) and dl.get("--no-mux"))
             run.card["backend"] = ""
             if child.attempt_job_id or child.submission:
                 recovered = resume_durable_attempt(run, batch, child, "")
@@ -7319,19 +7478,24 @@ def run_direct_child(
                 out = _prepare_direct_output(run, request)
                 if recovered == "downloaded":
                     remote = seen_by("downloader_downloads", out, _coord_settings(coord))
-                    if not _reported_direct_output(
+                    outcome, cause, detail = _direct_output_outcome(
                         run.card.get("output_files") or [],
+                        run.card.get("skipped_files") or [],
+                        run.card.get("already_present") or [],
                         out,
                         remote,
                         require_video=require_video,
-                    ):
-                        raise JobFailed("Downloader completed without output")
-                    run.finish("downloaded")
+                        no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+                        skipped_titles=run.card.get("skipped_titles") or [],
+                    )
+                    run.finish(outcome, cause, detail)
                     return
             else:
                 out = _prepare_direct_output(run, request)
-            _submit_direct(run, request, child, out, require_video=require_video)
-            run.finish("downloaded")
+            outcome, cause, detail = _submit_direct(
+                run, request, child, out, require_video=require_video, no_mux=no_mux
+            )
+            run.finish(outcome, cause, detail)
         except (JobFailed, OSError, EngineError, ValueError) as error:
             raw_code = getattr(error, "error_code", "")
             run.failure_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
@@ -7778,6 +7942,10 @@ def _run_episodes_in_context(
                     if outcome == "downloaded":
                         if videos_in(out):
                             finish(run, ep, show, out, label, sxxeyy)
+                        elif archived := _sonarr_archive_hit(show, service_sxxeyy, run.card.get("already_present")):
+                            shutil.rmtree(out, ignore_errors=True)
+                            run.say(f"{label}: skipped (already in completion archive)")
+                            run.finish("kept", "Skipped: already in completion archive", _archive_titles(archived))
                         else:
                             run.finish("unavailable", f"Not on {show['service']} yet")
                     if outcome != "submit":
@@ -8009,6 +8177,7 @@ def _run_episodes_in_context(
                             # Nothing under its number: the service may have it under another, found by its title
                             if (
                                 not videos_in(out)
+                                and not _valid_already_present(run.card.get("already_present"))
                                 and int(show.get("parts") or 0) <= 1
                                 and (found := by_title(show, ep, service_sxxeyy, run))
                             ):
@@ -8038,6 +8207,7 @@ def _run_episodes_in_context(
                     # with its own URL and numbering
                     if (
                         not videos_in(out)
+                        and not _sonarr_archive_hit(show, service_sxxeyy, run.card.get("already_present"))
                         and (alt := fallback_show(show))
                         and (alt_sxxeyy := service_episode(alt, ep["seasonNumber"], ep["episodeNumber"]))
                     ):
@@ -8147,11 +8317,19 @@ def _run_episodes_in_context(
                 # Nothing is imported, and it is tried again like an episode not out yet.
                 missing = ""
                 expected = int(show.get("parts") or 0)
-                if expected > 1 and "." not in service_sxxeyy and videos_in(out):
-                    if (found := parts_in(out)) < expected:
-                        missing = f" ({found} of {expected} parts)"
-                        run.say(f"{label}: {found} of {expected} parts on {show['service']}, waiting for the rest")
-                        shutil.rmtree(out, ignore_errors=True)
+                if expected > 1 and "." not in service_sxxeyy:
+                    if videos_in(out):
+                        if (found := parts_in(out)) < expected:
+                            missing = f" ({found} of {expected} parts)"
+                            run.say(f"{label}: {found} of {expected} parts on {show['service']}, waiting for the rest")
+                            shutil.rmtree(out, ignore_errors=True)
+                    elif (archived_parts := _valid_already_present(run.card.get("already_present"))) and (
+                        len(archived_parts) < expected
+                    ):
+                        missing = f" ({len(archived_parts)} of {expected} parts)"
+                        run.say(
+                            f"{label}: {len(archived_parts)} of {expected} parts on {show['service']}, waiting for the rest"
+                        )
 
                 if error and any(PART.search(f.name) for f in videos_in(out)):
                     # some parts came, the rest failed: never imported as the whole episode, kept aside
@@ -8235,6 +8413,11 @@ def _run_episodes_in_context(
                                 ),
                             )
                             run.finish("failed", cause, auth_failed=authentication_failed)
+                    elif not missing and (
+                        archived := _sonarr_archive_hit(show, service_sxxeyy, run.card.get("already_present"))
+                    ):
+                        run.say(f"{label}: skipped (already in completion archive)")
+                        run.finish("kept", "Skipped: already in completion archive", _archive_titles(archived))
                     else:
                         run.say(f"{label}: not on {show['service']} yet{missing}")
                         run.finish("unavailable", f"Not on {show['service']} yet{missing}")

@@ -72,6 +72,7 @@ class JobProgress:
     skipped_subtitles: list[dict[str, Any]] = field(default_factory=list)
     skipped_titles: list[dict[str, Any]] = field(default_factory=list)
     already_present: list[dict[str, Any]] = field(default_factory=list)
+    skipped_files: list[str] = field(default_factory=list)
     output_files: list[str] = field(default_factory=list)
 
 
@@ -213,6 +214,9 @@ class WorkerResult:
 
     status: str
     output_files: list[str] = field(default_factory=list)
+    skipped_files: list[str] = field(default_factory=list)
+    already_present: list[dict[str, Any]] = field(default_factory=list)
+    skipped_titles: list[dict[str, Any]] = field(default_factory=list)
     message: str | None = None
     error_details: str | None = None
     error_code: str | None = None

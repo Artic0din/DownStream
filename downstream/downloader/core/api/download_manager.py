@@ -172,7 +172,7 @@ class DownloadJob(JobProgress):
             "created_time": self.created_time.isoformat(),
             "service": self.service,
             "title_id": self.title_id,
-            **{name: getattr(self, name) for name in PROGRESS_FIELDS if name != "output_files"},
+            **{name: getattr(self, name) for name in PROGRESS_FIELDS if name not in ("output_files", "skipped_files")},
             "speed_limit": self.speed_limit,
         }
 
@@ -195,6 +195,7 @@ class DownloadJob(JobProgress):
                     "started_time": self.started_time.isoformat() if self.started_time else None,
                     "completed_time": self.completed_time.isoformat() if self.completed_time else None,
                     "output_files": self.output_files,
+                    "skipped_files": self.skipped_files,
                     "error_code": self.error_code,
                     **self.redacted[1],
                 }
@@ -253,6 +254,7 @@ HISTORY_FIELDS = (
     "created_time",
     "completed_time",
     "output_files",
+    "skipped_files",
     "skipped_titles",
     "already_present",
     "parameters",
@@ -523,8 +525,18 @@ def perform_download(
         code = next((c for c in named if isinstance(c, APIErrorCode)), APIErrorCode.WORKER_ERROR)
         raise APIError(code, f"download worker failed: {detail}")
 
-    if progress_callback and outcome.skipped_subtitles:
-        progress_callback({"skipped_subtitles": outcome.skipped_subtitles})
+    if progress_callback:
+        final_progress: dict[str, Any] = {}
+        if outcome.skipped_subtitles:
+            final_progress["skipped_subtitles"] = outcome.skipped_subtitles
+        if outcome.skipped_files:
+            final_progress["skipped_files"] = [str(p) for p in outcome.skipped_files]
+        if outcome.already_present:
+            final_progress["already_present"] = outcome.already_present
+        if outcome.skipped_titles:
+            final_progress["skipped_titles"] = outcome.skipped_titles
+        if final_progress:
+            progress_callback(final_progress)
 
     output_files = [str(p) for p in outcome.files]
     log.info(f"Download completed for job {job_id}, {len(output_files)} file(s) in {original_download_dir}")
@@ -963,6 +975,13 @@ class DownloadQueueManager:
                     log.debug(f"Worker stderr for job {job.job_id}: {safe_stderr}")
 
             result = await worker.result()
+            if result:
+                if result.skipped_files:
+                    job.skipped_files = result.skipped_files
+                if result.already_present:
+                    job.already_present = result.already_present
+                if result.skipped_titles:
+                    job.skipped_titles = result.skipped_titles
             if result and returncode == 0 and result.status == "success":
                 job.error_traceback = result.traceback
                 return result.output_files

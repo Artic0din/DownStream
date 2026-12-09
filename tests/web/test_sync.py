@@ -11915,6 +11915,334 @@ def test_direct_output_attribution(tmp_path, monkeypatch, scenario):
         assert submitted == []
 
 
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+@pytest.mark.parametrize(
+    ("scenario", "expected_job_state", "expected_card_outcome", "expected_cause"),
+    [
+        ("existing-policy-skip", "completed", "kept", "Skipped: output already exists"),
+        ("existing-policy-skip-subs-only", "completed", "kept", "Skipped: output already exists"),
+        ("existing-policy-skip-no-mux-ts", "completed", "kept", "Skipped: output already exists"),
+        ("existing-policy-skip-server-no-mux-ts", "completed", "kept", "Skipped: output already exists"),
+        (
+            "existing-policy-skip-no-mux-audio-ts",
+            "failed",
+            "failed",
+            "Downloader reported no expected file in the output directory",
+        ),
+        ("existing-policy-partial-skip", "completed", "downloaded", ""),
+        ("valid-video-with-invalid-skipped-sidecar", "completed", "downloaded", ""),
+        ("archive-skip", "completed", "kept", "Skipped: already in completion archive"),
+        (
+            "archive-skip-with-missing-tracks",
+            "failed",
+            "failed",
+            "Skipped missing tracks: Film Part 2: missing en",
+        ),
+        ("empty-output", "failed", "failed", "Downloader completed without reported output"),
+        ("malformed-already-present", "failed", "failed", "Downloader completed without reported output"),
+        ("blank-title-already-present", "failed", "failed", "Downloader completed without reported output"),
+        ("bool-id-already-present", "failed", "failed", "Downloader completed without reported output"),
+        ("skipped-missing-file", "failed", "failed", "Downloader reported no expected file in the output directory"),
+        ("skipped-escape", "failed", "failed", "Downloader reported no expected file in the output directory"),
+        ("skipped-symlink-loop", "failed", "failed", "Downloader reported no expected file in the output directory"),
+    ],
+)
+def test_direct_skip_reporting(
+    tmp_path,
+    monkeypatch,
+    resumed,
+    scenario,
+    expected_job_state,
+    expected_card_outcome,
+    expected_cause,
+):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "selected"
+    out.mkdir(exist_ok=True)
+    film = out / "film.mkv"
+    ts_film = out / "film.AVC.ts"
+    ts_audio = out / "film.zh.AV3A.ts"
+    subs_file = out / "film.srt"
+
+    opts: dict[str, object] = {}
+    if scenario.startswith("existing-policy") or scenario == "valid-video-with-invalid-skipped-sidecar":
+        opts["--existing-file-policy"] = "skip"
+    if scenario == "existing-policy-skip-subs-only":
+        opts["--subs-only"] = True
+    if scenario in ("existing-policy-skip-no-mux-ts", "existing-policy-skip-no-mux-audio-ts"):
+        opts["--no-mux"] = True
+    if scenario == "archive-skip":
+        opts["--skip-existing"] = True
+
+    if scenario in (
+        "existing-policy-skip",
+        "existing-policy-partial-skip",
+        "valid-video-with-invalid-skipped-sidecar",
+    ):
+        film.touch()
+    if scenario in ("existing-policy-skip-no-mux-ts", "existing-policy-skip-server-no-mux-ts"):
+        ts_film.touch()
+    if scenario == "existing-policy-skip-no-mux-audio-ts":
+        ts_audio.touch()
+    if scenario in ("existing-policy-skip-subs-only", "existing-policy-partial-skip"):
+        subs_file.touch()
+    if scenario == "valid-video-with-invalid-skipped-sidecar":
+        outside = tmp_path / "outside.srt"
+        outside.touch()
+        subs_file.symlink_to(outside)
+    if scenario == "skipped-escape":
+        outside = tmp_path / "outside.mkv"
+        outside.touch()
+        film.symlink_to(outside)
+    if scenario == "skipped-symlink-loop":
+        film.symlink_to(film)
+
+    req = jobs.DirectDownloadRequest(
+        "RTLP",
+        "movie",
+        (jobs.DirectItemRequest("film", None, "Film"),),
+        options=opts,
+        output_dir=str(out),
+    )
+    store = sync.job_store()
+    batch = store.admit(req.to_normalized_request(tmp_path)).job_id
+    if resumed:
+        store.start_child_attempt(batch, "film", "attempt")
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+
+    submitted = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.start",
+        lambda service, title_id, *, options=None, **kw: (
+            submitted.append({"service": service, "title_id": title_id, **(options or {})})
+            or JobStarted(job_id="attempt", status="queued", created_time="")
+        ),
+    )
+
+    def observe(_, **kw):
+        if scenario == "existing-policy-skip":
+            return {"status": "completed", "output_files": [], "skipped_files": [str(film)]}
+        if scenario == "existing-policy-skip-subs-only":
+            return {"status": "completed", "output_files": [], "skipped_files": [str(subs_file)]}
+        if scenario == "existing-policy-skip-no-mux-ts":
+            return {"status": "completed", "output_files": [], "skipped_files": [str(ts_film)]}
+        if scenario == "existing-policy-skip-server-no-mux-ts":
+            return {
+                "status": "completed",
+                "output_files": [],
+                "skipped_files": [str(ts_film)],
+                "parameters": {"no_mux": True},
+            }
+        if scenario == "existing-policy-skip-no-mux-audio-ts":
+            return {"status": "completed", "output_files": [], "skipped_files": [str(ts_audio)]}
+        if scenario == "existing-policy-partial-skip":
+            return {"status": "completed", "output_files": [str(subs_file)], "skipped_files": [str(film)]}
+        if scenario == "valid-video-with-invalid-skipped-sidecar":
+            return {"status": "completed", "output_files": [str(film)], "skipped_files": [str(subs_file)]}
+        if scenario == "archive-skip":
+            return {
+                "status": "completed",
+                "output_files": [],
+                "already_present": [
+                    {
+                        "service": "RTLP",
+                        "title_id": "movie",
+                        "title": "Film",
+                        "reason": "already_present",
+                        "variants": [{"quality": 1080, "range": "SDR", "codec": "H.264"}],
+                    }
+                ],
+            }
+        if scenario == "archive-skip-with-missing-tracks":
+            return {
+                "status": "completed",
+                "output_files": [],
+                "already_present": [
+                    {"service": "RTLP", "title_id": "movie-1", "title": "Film Part 1", "reason": "already_present"}
+                ],
+                "skipped_titles": [{"title": "Film Part 2", "reason": "missing en"}],
+            }
+        if scenario == "malformed-already-present":
+            return {"status": "completed", "output_files": [], "already_present": [{"unexpected": True}]}
+        if scenario == "blank-title-already-present":
+            return {
+                "status": "completed",
+                "output_files": [],
+                "already_present": [{"reason": "already_present", "title": "   "}],
+            }
+        if scenario == "bool-id-already-present":
+            return {
+                "status": "completed",
+                "output_files": [],
+                "already_present": [{"reason": "already_present", "title_id": True}],
+            }
+        if scenario in ("skipped-missing-file", "skipped-escape", "skipped-symlink-loop"):
+            return {"status": "completed", "output_files": [], "skipped_files": [str(film)]}
+        return {"status": "completed", "output_files": []}
+
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
+    job = store.get_job(batch)
+    sync.run_direct_child(job, job.children[0])
+
+    assert store.get_job(batch).state == expected_job_state
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    assert cards[0]["outcome"] == expected_card_outcome
+    assert cards[0]["cause"] == expected_cause
+    if resumed:
+        assert submitted == []
+    else:
+        assert len(submitted) == 1
+        if scenario.startswith("existing-policy"):
+            assert submitted[0]["existing_file_policy"] == "skip"
+        if scenario == "archive-skip":
+            assert submitted[0]["skip_existing"] is True
+    if scenario == "existing-policy-skip":
+        assert cards[0]["skipped_files"] == [str(film)]
+    if scenario == "archive-skip":
+        assert cards[0]["already_present"][0]["reason"] == "already_present"
+
+
+def test_sonarr_download_request_does_not_inherit_dl_skip_existing(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    fake = FakeEngine(
+        services=SERVICES,
+        config=EngineConfig(dl={"skip_existing": True, "existing_file_policy": "skip"}, cdm={}),
+    )
+    req = sync.download_request(
+        {"service": "RTLP", "title": "show-1"},
+        {"defaults": {}, "service_defaults": {}},
+        "S01E01",
+        tmp_path / "ep",
+        fake.sync(),
+    )
+    assert "skip_existing" not in req
+    assert req["existing_file_policy"] == "skip"
+
+    multipart_req = sync.download_request(
+        {"service": "RTLP", "title": "show-1", "parts": 2, "options": {"--skip-existing": True}},
+        {"defaults": {}, "service_defaults": {}},
+        "S01E01",
+        tmp_path / "ep2",
+        fake.sync(),
+    )
+    assert "skip_existing" not in multipart_req
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh-with-fallback", "resumed"])
+def test_sonarr_archive_hit_finishes_kept_without_fallback(tmp_path, monkeypatch, resumed):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync, "notify_series", lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "wrong_number", lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "by_title", lambda *a, **kw: pytest.fail("Archive hit must not trigger title lookup"))
+
+    ep = episode(111, 2, 5)
+    show = {
+        "service": "RTLP",
+        "title": "show-1",
+        "options": {"--skip-existing": True},
+        "fallback": {"service": "DSNP", "title": "show-fallback"},
+    }
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    batch = "20261021-121225-33d6d0"
+    item = jobs.episode_item(None, ep["id"])
+    store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
+    if resumed:
+        store.start_child_attempt(batch, item.id, "attempt-1")
+
+    submitted = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "jobs.start",
+        lambda service, title_id, *, options=None, **kw: (
+            submitted.append({"service": service, "title_id": title_id, **(options or {})})
+            or JobStarted(job_id="attempt-1", status="queued", created_time="")
+        ),
+    )
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "output_files": [],
+            "already_present": [
+                {
+                    "service": "RTLP",
+                    "title_id": "show-1",
+                    "title": "Show S02E05",
+                    "reason": "already_present",
+                }
+            ],
+        },
+    )
+    sync.set_engine(fake.sync())
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    assert store.get_job(batch).state == "completed"
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    assert cards[0]["outcome"] == "kept"
+    assert cards[0]["cause"] == "Skipped: already in completion archive"
+    if resumed:
+        assert submitted == []
+    else:
+        assert [s["service"] for s in submitted] == ["RTLP"]
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+def test_sonarr_multipart_partial_archive_hit_stays_unavailable(tmp_path, monkeypatch, resumed):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync, "notify_series", lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "wrong_number", lambda *a, **kw: None)
+
+    ep = episode(111, 2, 5)
+    show = {"service": "RTLP", "title": "show-1", "parts": 2, "options": {"--skip-existing": True}}
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    batch = "20261021-121226-33d6d0"
+    item = jobs.episode_item(None, ep["id"])
+    store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
+    if resumed:
+        store.start_child_attempt(batch, item.id, "attempt-1")
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="attempt-1", status="queued", created_time=""))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "output_files": [],
+            "already_present": [
+                {
+                    "service": "RTLP",
+                    "title_id": "show-1-p1",
+                    "title": "Show S02E05 Part 1",
+                    "reason": "already_present",
+                }
+            ],
+        },
+    )
+    sync.set_engine(fake.sync())
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    assert store.get_job(batch).state == "failed"
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    assert cards[0]["outcome"] == "unavailable"
+    assert cards[0]["cause"] == ("Not on RTLP yet" if resumed else "Not on RTLP yet (1 of 2 parts)")
+
+
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
     from downstream.web import jobs
 

@@ -21464,6 +21464,8 @@ def test_direct_resume_follows_attempt_then_stop_cancels_only_live_child(tmp_pat
     ("field", "flag", "value"),
     [
         ("options", "--vcodec", ["unknown"]),
+        ("options", "--existing-file-policy", "overwrite"),
+        ("options", "--skip-existing", "yes"),
         ("options", "--vbitrate", True),
         ("options", "--channels", float("nan")),
         ("options", "--channels", float("inf")),
@@ -21492,6 +21494,17 @@ def test_direct_option_schema_refusals(tmp_path, monkeypatch, field, flag, value
         asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=direct_body() | {field: {flag: value}}))))
     assert refusal.value.headers["X-Admission-Code"] == "invalid_request"
     assert not web.sonarr_sync.job_store().load()
+
+
+def test_direct_accepts_existing_file_policy_and_skip_existing(tmp_path, monkeypatch):
+    from downstream.web import options
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    accepted = web.direct_options(
+        {"--existing-file-policy": "skip", "--skip-existing": True},
+        options.dl_specs(),
+    )
+    assert accepted == {"--existing-file-policy": "skip", "--skip-existing": True}
 
 
 @pytest.mark.parametrize(("kind", "value"), [("text", "a\nb"), ("list", ["a\tb"])])
