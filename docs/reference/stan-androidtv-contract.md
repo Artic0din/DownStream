@@ -102,7 +102,7 @@ Response `ConcurrencyStreamsEntity`:
   `_sequenceToken` (`lockSequenceToken`), `_encryptedLock`, `appName`, `jwToken`; header
   `common-access-token: {stored}` → `ConcurrencyUpdateEntity`.
   The next `_sequenceToken` is `updateResponse.lockSequenceToken`, and beats run every `updateInterval` seconds.
-- Release: `DELETE {concurrency_v1}/unlock` — same query params + `appName`, `jwToken`.
+- Release: `DELETE {concurrency_v1}/unlock` — same query params + `appName`, `jwToken`, and the stored `common-access-token` header.
 
 ### Deliberate differences in the adapter
 
