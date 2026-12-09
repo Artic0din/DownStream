@@ -324,7 +324,7 @@ def test_series_detail_desktop_layout_and_collapsed_seasons(downstream, tmp_path
     # Full desktop width on Episodes (no 860px cap)
     page.goto(f"{server.url}/#/series/900001/episodes")
     expect(page.get_by_role("heading", name="Episodes", level=1)).to_be_visible()
-    expect(page.locator(".eplist")).to_be_visible()
+    expect(page.locator(".eplist [data-ep]").first).to_be_visible()
     if page.viewport_size["width"] >= 1200:
         eplist_box = page.locator(".eplist").bounding_box()
         assert eplist_box and eplist_box["width"] > 900, f"Episodes capped narrow: {eplist_box}"
