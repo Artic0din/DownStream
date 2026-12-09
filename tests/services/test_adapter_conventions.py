@@ -29,6 +29,7 @@ TERMINAL_COMMANDS = {Path("DSNP/bootstrap.py")}
 REPO_DOCS = (
     REPO_ROOT / "README.md",
     REPO_ROOT / "AGENTS.md",
+    REPO_ROOT / "SECURITY.md",
 )
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
 # Nested paths under known roots, plus bare root filenames with a repo-file extension.
