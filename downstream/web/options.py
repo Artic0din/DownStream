@@ -81,6 +81,7 @@ SINCE_6: set[str] = {name for name, spec in _UI_OPTIONS if spec.since_6}
 EXCLUDED_DL_OPTIONS: dict[str, str] = dict(UI_EXCLUDED_DL_OPTIONS)
 EXPLICIT_EMPTY_OPTIONS: frozenset[str] = frozenset(EMPTY_IS_A_VALUE | PRIORITY_CONFIG.keys())
 EXPLICIT_EMPTY_FLAGS: frozenset[str] = frozenset(flag_of(n) for n in EXPLICIT_EMPTY_OPTIONS)
+EXPLICIT_EMPTY_LIST_FLAGS: frozenset[str] = frozenset(flag_of(n) for n in PRIORITY_CONFIG)
 EXPLICIT_EMPTY: Mapping[str, bool] = MappingProxyType({"clear": True})
 
 

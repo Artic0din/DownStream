@@ -12885,12 +12885,44 @@ def test_saved_settings_layering_explicit_clear_and_legacy_blank_strings(tmp_pat
 def test_direct_download_explicit_empty_clears_inherited_priority_and_subtitle_templates(tmp_path, monkeypatch):
     from dataclasses import replace
 
-    from downstream.downloader.commands.dl import dl
+    from downstream.downloader.commands import dl as dl_mod
+    from downstream.downloader.core.config import config as core_config
     from downstream.downloader.core.dl_options import cast_dl_params
     from downstream.downloader.core.tracks.subtitle_template import run_templates
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        core_config,
+        "video",
+        {**core_config.video, "range_priority": ["DV", "HDR10"], "codec_priority": ["HEVC", "AVC"]},
+    )
+    monkeypatch.setattr(
+        core_config,
+        "audio",
+        {**core_config.audio, "codec_priority": ["ATMOS", "EC3"]},
+    )
+    monkeypatch.setattr(
+        core_config,
+        "subtitle",
+        {
+            **core_config.subtitle,
+            "track_name_template": "{name} [{variant}]",
+            "file_name_template": "{base}.{tag}",
+        },
+    )
+    fake = FakeEngine(
+        services=SERVICES,
+        config=EngineConfig(
+            dl={
+                "range_priority": ["DV", "HDR10"],
+                "acodec_priority": ["ATMOS", "EC3"],
+                "subtitle_track_name_template": "{name} [{variant}]",
+            },
+            cdm={"default": "local_wvd"},
+        ),
+    )
+    sync.set_engine(fake.sync())
     out = tmp_path / "direct-out"
     out.mkdir()
     base = jobs.DirectDownloadRequest(
@@ -12937,10 +12969,9 @@ def test_direct_download_explicit_empty_clears_inherited_priority_and_subtitle_t
     assert "--range-priority ''" in command
     assert "--sub-track-name-template ''" in command
 
-    cast = cast_dl_params(dl.cli, payload)
+    cast = cast_dl_params(dl_mod.dl.cli, payload)
+    dl_mod.apply_priority_lists(cast, range_auto=True)
     assert cast["range_priority"] == []
     assert cast["acodec_priority"] == []
-    assert run_templates(
-        {"track_name_template": "{name} [{variant}]", "file_name_template": "{base}.{tag}"},
-        cast,
-    ) == {"track_name_template": "", "file_name_template": ""}
+    assert cast["vcodec_priority"] == ["HEVC", "AVC"]  # omitted: still inherits core config
+    assert run_templates(core_config.subtitle, cast) == {"track_name_template": "", "file_name_template": ""}

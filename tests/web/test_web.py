@@ -21634,15 +21634,53 @@ def test_check_options_and_saved_config_explicit_empty_round_trip(tmp_path, monk
                 },
             )
             assert saved.status == 200, await saved.text()
-            return await saved.json()
+            first = await saved.json()
 
-    after = asyncio.run(go())
+            # Legacy saved comma-only priority in an untouched scope normalizes on unrelated saves instead of blocking
+            # them, while a malformed remote_cdm in downstream.yaml does not break GET /api/ui/config recovery screens.
+            (tmp_path / "downstream.yaml").write_text("remote_cdm: 42\n", encoding="utf8")
+            web.write_config(
+                {
+                    **web.read_config(),
+                    "settings": {**web.read_config()["settings"], "downloader_config_dir": str(tmp_path)},
+                    "service_defaults": {
+                        "ATVP": {"options": {"--range-priority": " , "}, "service_options": {}},
+                    },
+                }
+            )
+            reloaded = await (await client.get("/api/ui/config")).json()
+            assert any(s["flag"] == "--range-priority" and s["explicit_empty"] is True for s in reloaded["dl_options"])
+            unrelated = await client.put(
+                "/api/ui/config",
+                headers=page,
+                json={
+                    "changed": ["defaults"],
+                    "base": reloaded["config"]["versions"],
+                    "defaults": {"--quality": "1080"},
+                },
+            )
+            assert unrelated.status == 200, await unrelated.text()
+            second = await unrelated.json()
+            new_bad = await client.put(
+                "/api/ui/config",
+                headers=page,
+                json={
+                    "changed": ["defaults"],
+                    "base": second["versions"],
+                    "defaults": {"--range-priority": " , "},
+                },
+            )
+            return first, second, new_bad.status
+
+    after, unrelated_saved, new_bad_status = asyncio.run(go())
     assert after["defaults"] == {
         "--range-priority": {"clear": True},
         "--sub-track-name-template": {"clear": True},
         "--acodec-priority": "",
     }
     assert after["service_defaults"]["ATVP"]["options"] == {"--vcodec-priority": {"clear": True}}
+    assert unrelated_saved["service_defaults"]["ATVP"]["options"] == {"--range-priority": {"clear": True}}
+    assert new_bad_status == 400
 
 
 @pytest.mark.parametrize(("kind", "value"), [("text", "a\nb"), ("list", ["a\tb"])])

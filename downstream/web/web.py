@@ -1061,6 +1061,15 @@ def real_options(opts: dict, saved: dict) -> dict:
             if not isinstance(old, str) or masked_options({k: old})[k] != v:
                 raise web.HTTPBadRequest(text=f"Type the proxy's credentials of {k} again")
             v = old
+        elif (
+            k in options.EXPLICIT_EMPTY_LIST_FLAGS
+            and isinstance(v, str)
+            and v.strip()
+            and not options.convert(v, "list")
+            and (saved or {}).get(k) == v
+        ):
+            # Legacy saved comma-only priority lists previously cleared the list; normalize them so unrelated saves succeed.
+            v = {"clear": True}
         out[k] = v
     return out
 
@@ -1931,7 +1940,7 @@ async def saved_config(_):
         {
             "config": public_config(await asyncio.to_thread(read_config)),
             "backups": backups,
-            "dl_options": await _run_ui_sync(dl_options),
+            "dl_options": options.dl_specs(),
         }
     )
 
