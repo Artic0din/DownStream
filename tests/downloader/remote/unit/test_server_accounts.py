@@ -634,7 +634,35 @@ def test_validate_server_accounts_ast_order_empty_base_loaded_local_and_symlink_
             )
         )
 
-    # 10. Startup prepare_serve_config defaults to live Services.get_tag (e.g. compiled/dynamic plugins).
+    # 10. Loaded git-backed service whose HEAD changed reloads, so disk ALIASES win over stale live ALIASES.
+    git_root = tmp_path / "git_svcs"
+    (git_root / ".git").mkdir(parents=True)
+    git_init = git_root / "GITSVC" / "__init__.py"
+    git_init.parent.mkdir(parents=True)
+    git_init.write_text("class GITSVC:\n    ALIASES = ('new_git_alias',)\n", encoding="utf-8")
+    monkeypatch.setattr(services_mod, "SERVICES", [*services_mod.SERVICES, git_init])
+    monkeypatch.setattr(services_mod, "MODULES", {**services_mod.MODULES, "GITSVC": object()})
+    monkeypatch.setattr(services_mod, "ALIASES", {**services_mod.ALIASES, "GITSVC": ("old_git_alias",)})
+    monkeypatch.setattr(services_mod, "LOADED_COMMITS", {**services_mod.LOADED_COMMITS, "GITSVC": "old-sha"})
+    monkeypatch.setattr(services_mod, "head", lambda dest: "new-sha" if dest == git_root else None)
+    git_dirs = SimpleNamespace(services=[git_root], cookies=cookies_dir, data=tmp_path / "data")
+    validate_server_accounts(
+        SimpleNamespace(
+            serve={"server_accounts": {"new_git_alias": {"p1": "us"}}},
+            credentials={"GITSVC": {"p1": "u:p"}},
+            directories=git_dirs,
+        )
+    )
+    with pytest.raises(ValueError, match="old_git_alias"):
+        validate_server_accounts(
+            SimpleNamespace(
+                serve={"server_accounts": {"old_git_alias": {"p1": "us"}}},
+                credentials={"GITSVC": {"p1": "u:p"}},
+                directories=git_dirs,
+            )
+        )
+
+    # 11. Startup prepare_serve_config defaults to live Services.get_tag (e.g. compiled/dynamic plugins).
     monkeypatch.setattr(services_mod.Services, "get_tag", staticmethod(lambda s: "COMPILED" if s == "comp" else s))
     startup_cfg = SimpleNamespace(
         serve={"server_accounts": {"comp": {"p1": "us"}}},

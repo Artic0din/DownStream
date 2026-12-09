@@ -1588,6 +1588,61 @@ async def test_reload_resolves_newly_added_service_alias_in_server_accounts_atom
         sa_result = await standalone.system.reload()
         assert "ALIASSVC" in sa_result.changed_services
         assert services_mod.Services.get_tag("alias-plus") == "ALIASSVC"
+
+        # 5. Attached ServerRuntime with explicit_serve_cfg pre-resolves candidate alias off-loop without mutating on failure.
+        services_mod.SERVICES[:] = orig_services
+        services_mod.MODULES.clear()
+        services_mod.MODULES.update(orig_modules)
+        services_mod.ALIASES.clear()
+        services_mod.ALIASES.update(orig_aliases)
+        services_mod.LOAD_ERRORS[:] = orig_load_errors
+        services_mod.SHADOWED[:] = orig_shadowed
+        services_mod.DIRTY_REPOS[:] = orig_dirty
+        services_mod.PENDING.clear()
+        services_mod.PENDING.update(orig_pending)
+        services_mod.PENDING_SINCE.clear()
+        services_mod.PENDING_SINCE.update(orig_pending_since)
+        services_mod.LOADED_COMMITS.clear()
+        services_mod.LOADED_COMMITS.update(orig_loaded_commits)
+        for mod_name in ("ALIASSVC", "downstream.services.ALIASSVC"):
+            sys.modules.pop(mod_name, None)
+        if hasattr(services_pkg, "ALIASSVC"):
+            delattr(services_pkg, "ALIASSVC")
+
+        _write_cfg(serve_section={"api_secret": "alias-master-key"})
+        explicit_app = create_app(
+            ui_routes=web_mod.UI_ROUTES,
+            v1_routes=web_mod.V1_ROUTES,
+            ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            ui_security_headers=web_mod.security_headers,
+            serve_cfg={
+                "api_secret": "explicit-master-key",
+                "server_accounts": {"alias-plus": {"main": "us"}},
+            },
+        )
+        async with TestClient(TestServer(explicit_app)):
+            explicit_eng = explicit_app["engine"]
+            before_explicit = _snapshot_registry()
+            _write_cfg(
+                service_dirs=[str(extra_svc_root)],
+                credentials={"ALIASSVC": {"other": "u:p"}},
+                serve_section={"api_secret": "disk-master-key"},
+            )
+            with pytest.raises(EngineError) as exp_err:
+                await explicit_eng.system.reload()
+            assert exp_err.value.code == APIErrorCode.INVALID_INPUT
+            assert "credentials.ALIASSVC" in exp_err.value.message
+            assert _snapshot_registry() == before_explicit
+
+            _write_cfg(
+                service_dirs=[str(extra_svc_root)],
+                credentials={"ALIASSVC": {"main": "u:p"}},
+                serve_section={"api_secret": "disk-master-key"},
+            )
+            exp_result = await explicit_eng.system.reload()
+            assert "ALIASSVC" in exp_result.changed_services
+            assert services_mod.Services.get_tag("alias-plus") == "ALIASSVC"
     finally:
         services_mod.SERVICES[:] = orig_services
         services_mod.MODULES.clear()
