@@ -1815,17 +1815,36 @@ def check_options(opts: dict, specs: list[dict] | None, where: str, free: bool =
     options are not known (Downloader unreachable), so only their shape is checked. free: a service's own options, any
     flag as written too (-B, a remote server's version of the service may have options this one lacks)."""
     by_flag = {s["flag"]: s for s in specs} if specs is not None else None
+    checked: dict[str, object] = {}
     for flag, value in opts.items():
         shape = r"-{1,2}[A-Za-z0-9][A-Za-z0-9-]*" if free else r"--[a-z0-9][a-z0-9-]*"
         if by_flag is not None and flag not in by_flag and not free:
             raise web.HTTPBadRequest(text=f"Unknown option {flag} in {where}")
-        if not re.fullmatch(shape, flag) or not isinstance(value, (bool, str, int, float)):
+        if not re.fullmatch(shape, flag):
             raise web.HTTPBadRequest(text=f"Invalid option {flag} in {where}")
+        if options.is_explicit_empty(value):
+            if free or by_flag is None or not (by_flag.get(flag) or {}).get("explicit_empty"):
+                raise web.HTTPBadRequest(text=f"Invalid option {flag} in {where}")
+            checked[flag] = {"clear": True}
+            continue
+        if not isinstance(value, (bool, str, int, float)):
+            raise web.HTTPBadRequest(text=f"Invalid option {flag} in {where}")
+        spec = by_flag.get(flag) if by_flag is not None else None
+        if (
+            spec
+            and spec.get("explicit_empty")
+            and spec.get("kind") in ("list", "int_list")
+            and isinstance(value, str)
+            and value.strip()
+            and not options.convert(value, spec["kind"])
+        ):
+            raise web.HTTPBadRequest(text=f"{flag} needs a value, or choose Clear (empty) in {where}")
+        checked[flag] = value
     try:
-        options.to_params(opts, specs or [])
+        options.to_params(checked, specs or [])
     except ValueError as e:
         raise web.HTTPBadRequest(text=f"{e} in {where}")
-    return opts
+    return checked
 
 
 def known_services() -> dict[str, list[dict]] | None:
@@ -1912,6 +1931,7 @@ async def saved_config(_):
         {
             "config": public_config(await asyncio.to_thread(read_config)),
             "backups": backups,
+            "dl_options": await _run_ui_sync(dl_options),
         }
     )
 
@@ -9849,6 +9869,7 @@ def direct_options(raw: object, specs: list[dict]) -> dict[str, object]:
         if not spec or RESERVED_FLAGS.intersection((flag, spec["flag"], spec.get("short"))):
             raise web.HTTPBadRequest(text="Unsupported download option")
         kind = spec["kind"]
+        explicit_empty = bool(spec.get("explicit_empty"))
         match kind:
             case "flag":
                 valid = isinstance(value, bool)
@@ -9859,7 +9880,7 @@ def direct_options(raw: object, specs: list[dict]) -> dict[str, object]:
             case "list" | "int_list":
                 valid = (
                     isinstance(value, list)
-                    and bool(value)
+                    and (bool(value) or (explicit_empty and kind == "list"))
                     and all(
                         type(v) is int
                         if kind == "int_list"
@@ -9868,10 +9889,16 @@ def direct_options(raw: object, specs: list[dict]) -> dict[str, object]:
                     )
                 )
             case _:
-                valid = isinstance(value, str) and value.isprintable() and bool(value.strip())
+                valid = (
+                    isinstance(value, str)
+                    and value.isprintable()
+                    and (bool(value.strip()) or (explicit_empty and value == ""))
+                )
         choices = spec.get("choices")
         if not valid or (
-            choices and any(str(v) not in choices for v in (value if isinstance(value, list) else [value]))
+            choices
+            and not (explicit_empty and value in ("", []))
+            and any(str(v) not in choices for v in (value if isinstance(value, list) else [value]))
         ):
             raise web.HTTPBadRequest(text=f"Invalid value for {flag}")
         canonical = options.flag_of(spec["name"]) if "name" in spec else spec["flag"]

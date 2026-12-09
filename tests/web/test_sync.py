@@ -12784,3 +12784,163 @@ def test_a_job_paused_by_hand_or_resumed_says_no_why(tmp_path, monkeypatch):
     sync.pause_job(PAUSED_JOB, True)  # then paused by hand
     assert queued(web)["paused"] is True and "pause" not in queued(web)
     sync.pause_job(PAUSED_JOB, False)
+
+
+def test_saved_settings_layering_explicit_clear_and_legacy_blank_strings(tmp_path, monkeypatch):
+    from downstream.downloader.commands.dl import dl
+    from downstream.downloader.core.dl_options import cast_dl_params
+    from downstream.downloader.core.tracks.subtitle_template import run_templates
+
+    sync = load(tmp_path, monkeypatch)
+    inherited_dl = {
+        "range_priority": ["DV", "HDR10"],
+        "vcodec_priority": ["HEVC", "AVC"],
+        "subtitle_track_name_template": "{name} [{variant}]",
+        "subtitle_file_name_template": "{base}.{tag}",
+    }
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl=inherited_dl, cdm={"default": "local_wvd"}))
+    sync.set_engine(fake.sync())
+    show = {"service": "RTLP", "title": "https://example.test/show", "options": {}}
+
+    # 1. Legacy blank strings in saved settings stay unset and inherit downstream.yaml defaults.
+    legacy_cfg = {
+        "defaults": {
+            "--range-priority": "",
+            "--vcodec-priority": "   ",
+            "--sub-track-name-template": "",
+            "--sub-file-name-template": "",
+        },
+        "service_defaults": {},
+    }
+    req_legacy = sync.download_request(show, legacy_cfg, "S01E01", tmp_path)
+    assert req_legacy["range_priority"] == ["DV", "HDR10"]
+    assert req_legacy["vcodec_priority"] == ["HEVC", "AVC"]
+    assert req_legacy["subtitle_track_name_template"] == "{name} [{variant}]"
+    assert req_legacy["subtitle_file_name_template"] == "{base}.{tag}"
+    assert "--range-priority" not in sync.downloader_command(show, legacy_cfg, "S01E01", tmp_path)
+
+    # 2. Explicit clear in defaults / service_defaults / series clears inherited non-empty values.
+    clear_cfg = {
+        "defaults": {
+            "--range-priority": "DV,HDR10,SDR",
+            "--sub-track-name-template": {"clear": True},
+        },
+        "service_defaults": {
+            "RTLP": {"options": {"--range-priority": {"clear": True}}},
+        },
+    }
+    show_clear = {
+        "service": "RTLP",
+        "title": "https://example.test/show",
+        "options": {"--sub-file-name-template": {"clear": True}},
+    }
+    req_clear = sync.download_request(show_clear, clear_cfg, "S01E01", tmp_path)
+    assert req_clear["range_priority"] == []
+    assert req_clear["vcodec_priority"] == ["HEVC", "AVC"]  # untouched: still inherited
+    assert req_clear["subtitle_track_name_template"] == ""
+    assert req_clear["subtitle_file_name_template"] == ""
+
+    cast = cast_dl_params(dl.cli, req_clear)
+    assert cast["range_priority"] == []
+    assert run_templates(
+        {"track_name_template": "{name} [{variant}]", "file_name_template": "{base}.{tag}"},
+        cast,
+    ) == {"track_name_template": "", "file_name_template": ""}
+
+    cmd = sync.downloader_command(show_clear, clear_cfg, "S01E01", tmp_path)
+    assert cmd[cmd.index("--range-priority") + 1] == ""
+    assert cmd[cmd.index("--sub-track-name-template") + 1] == ""
+    assert cmd[cmd.index("--sub-file-name-template") + 1] == ""
+
+    # 3. Series non-empty override beats a global clear, and job-level with_options clear beats series non-empty.
+    override_show = {
+        "service": "RTLP",
+        "title": "https://example.test/show",
+        "options": {"--range-priority": "HDR10,SDR"},
+    }
+    req_override = sync.download_request(override_show, clear_cfg, "S01E01", tmp_path)
+    assert req_override["range_priority"] == ["HDR10", "SDR"]
+
+    job_cleared = sync.with_options(override_show, {"options": {"--range-priority": {"clear": True}}})
+    req_job_cleared = sync.download_request(job_cleared, clear_cfg, "S01E01", tmp_path)
+    assert req_job_cleared["range_priority"] == []
+
+    # 4. Legacy blank service, series, and job overrides inherit non-empty web defaults instead of falling through to YAML.
+    legacy_shadow_cfg = {
+        "defaults": {"--range-priority": "HDR10"},
+        "service_defaults": {"RTLP": {"options": {"--range-priority": ""}}},
+    }
+    legacy_shadow_show = {
+        "service": "RTLP",
+        "title": "https://example.test/show",
+        "options": {"--range-priority": "   "},
+    }
+    assert sync.download_request(legacy_shadow_show, legacy_shadow_cfg, "S01E01", tmp_path)["range_priority"] == [
+        "HDR10"
+    ]
+    job_legacy_blank = sync.with_options(override_show, {"options": {"--range-priority": ""}})
+    assert sync.download_request(job_legacy_blank, clear_cfg, "S01E01", tmp_path)["range_priority"] == ["HDR10", "SDR"]
+
+
+def test_direct_download_explicit_empty_clears_inherited_priority_and_subtitle_templates(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from downstream.downloader.commands.dl import dl
+    from downstream.downloader.core.dl_options import cast_dl_params
+    from downstream.downloader.core.tracks.subtitle_template import run_templates
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "direct-out"
+    out.mkdir()
+    base = jobs.DirectDownloadRequest(
+        "RTLP",
+        "movie",
+        (jobs.DirectItemRequest("film", None, "Film"),),
+        output_dir=str(out),
+    ).to_normalized_request(tmp_path)
+    request = replace(
+        base,
+        effective_options={
+            **base.effective_options,
+            "options": {
+                "--range-priority": [],
+                "--acodec-priority": [],
+                "--sub-track-name-template": "",
+                "--sub-file-name-template": "",
+            },
+            "service_options": {},
+        },
+    )
+    store = sync.job_store()
+    batch = store.admit(request).job_id
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+
+    submitted = []
+
+    def fake_run(payload, run):
+        submitted.append((dict(payload), run.card.get("command", "")))
+        video = out / "Film.mkv"
+        video.write_bytes(b"mkv")
+        return [str(video)]
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_run)
+    job = store.get_job(batch)
+    sync.run_direct_child(job, job.children[0])
+
+    assert len(submitted) == 1
+    payload, command = submitted[0]
+    assert payload["range_priority"] == []
+    assert payload["acodec_priority"] == []
+    assert payload["subtitle_track_name_template"] == ""
+    assert payload["subtitle_file_name_template"] == ""
+    assert "--range-priority ''" in command
+    assert "--sub-track-name-template ''" in command
+
+    cast = cast_dl_params(dl.cli, payload)
+    assert cast["range_priority"] == []
+    assert cast["acodec_priority"] == []
+    assert run_templates(
+        {"track_name_template": "{name} [{variant}]", "file_name_template": "{base}.{tag}"},
+        cast,
+    ) == {"track_name_template": "", "file_name_template": ""}

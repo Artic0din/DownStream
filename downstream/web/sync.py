@@ -1105,7 +1105,10 @@ def with_options(show: dict, extra: dict | None) -> dict:
         return show
     return {
         **show,
-        "options": {**(show.get("options") or {}), **(extra.get("options") or {})},
+        "options": {
+            **options.drop_legacy_explicit_empty_blanks(show.get("options")),
+            **options.drop_legacy_explicit_empty_blanks(extra.get("options")),
+        },
         "service_options": {
             **(show.get("service_options") or {}),
             **(extra.get("service_options") or {}),
@@ -4237,9 +4240,9 @@ def stacked(show: dict, config: dict) -> tuple[dict, dict]:
     each level overrides the one before for the same flag."""
     service = (config.get("service_defaults") or {}).get(show["service"]) or {}
     dl = {
-        **(config.get("defaults") or {}),
-        **(service.get("options") or {}),
-        **(show.get("options") or {}),
+        **options.drop_legacy_explicit_empty_blanks(config.get("defaults")),
+        **options.drop_legacy_explicit_empty_blanks(service.get("options")),
+        **options.drop_legacy_explicit_empty_blanks(show.get("options")),
     }
     own = {
         **(service.get("service_options") or {}),
@@ -4253,7 +4256,11 @@ def to_args(opts: dict) -> list[str]:
     for flag, value in opts.items():
         if value is True:
             args.append(flag)
-        elif value not in (None, False, ""):
+        elif options.is_explicit_empty(value):
+            args += [flag, ""]
+        elif value not in (None, False, "") and not (
+            flag in options.EXPLICIT_EMPTY_FLAGS and isinstance(value, str) and not value.strip()
+        ):
             args += [
                 flag,
                 options.HIDDEN.sub("//***@", str(value)),
@@ -6952,7 +6959,14 @@ def instance_config(inst: dict, config: dict) -> dict:
             **v,
             **own,
             **{
-                level: {**(v.get(level) or {}), **per[level]}
+                level: (
+                    {
+                        **options.drop_legacy_explicit_empty_blanks(v.get(level)),
+                        **options.drop_legacy_explicit_empty_blanks(per[level]),
+                    }
+                    if level == "options"
+                    else {**(v.get(level) or {}), **per[level]}
+                )
                 for level in ("options", "service_options")
                 if per.get(level)
             },

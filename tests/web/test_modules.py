@@ -841,6 +841,84 @@ def test_web_options_derived_from_core_dl_options_with_zero_drift():
     assert specs_by_flag["--skip-existing"]["is_flag"] is True
 
 
+def test_web_options_explicit_empty_capability_and_legacy_blank_strings():
+    from downstream.downloader.commands.dl import dl
+    from downstream.downloader.core.dl_options import EMPTY_IS_A_VALUE, cast_dl_params
+    from downstream.downloader.core.tracks.priority import PRIORITY_CONFIG
+    from downstream.web import options
+
+    specs = options.dl_specs()
+    expected_flags = {options.flag_of(name) for name in (EMPTY_IS_A_VALUE | PRIORITY_CONFIG.keys())}
+    actual_flags = {s["flag"] for s in specs if s.get("explicit_empty")}
+    assert (
+        actual_flags
+        == expected_flags
+        == {
+            "--range-priority",
+            "--vcodec-priority",
+            "--acodec-priority",
+            "--audio-quality-priority",
+            "--sub-track-name-template",
+            "--sub-file-name-template",
+        }
+    )
+    assert all(isinstance(s["explicit_empty"], bool) for s in specs)
+
+    # Explicit clear sentinel produces [] for priority lists and "" for subtitle templates, round-tripping through cast_dl_params.
+    cleared = options.to_params({flag: {"clear": True} for flag in sorted(expected_flags)}, specs)
+    assert cleared == {
+        "range_priority": [],
+        "vcodec_priority": [],
+        "acodec_priority": [],
+        "audio_quality_priority": [],
+        "subtitle_track_name_template": "",
+        "subtitle_file_name_template": "",
+    }
+    cast = cast_dl_params(dl.cli, cleared)
+    assert cast["range_priority"] == []
+    assert cast["vcodec_priority"] == []
+    assert cast["acodec_priority"] == []
+    assert cast["audio_quality_priority"] == []
+    assert cast["subtitle_track_name_template"] == ""
+    assert cast["subtitle_file_name_template"] == ""
+
+    # Legacy blank and whitespace-only strings remain unset/dropped so saved settings keep inheriting defaults.
+    assert (
+        options.to_params(
+            {
+                "--range-priority": "",
+                "--vcodec-priority": "   ",
+                "--sub-track-name-template": "",
+                "--sub-file-name-template": "  ",
+                "--profile": "",
+            },
+            specs,
+        )
+        == {}
+    )
+
+    # Non-explicit-empty options refuse the clear sentinel, and whitespace on numeric options still fails.
+    for flag in ("--lang", "--quality", "--profile", "--output-template"):
+        with pytest.raises(ValueError, match="cannot be cleared explicitly"):
+            options.to_params({flag: {"clear": True}}, specs)
+    with pytest.raises(ValueError, match="needs a number"):
+        options.to_params({"--workers": "   "}, specs)
+    # Legacy already-saved comma-only priority lists still convert without crashing runtime requests.
+    assert options.to_params({"--range-priority": " , "}, specs) == {"range_priority": []}
+
+    # command_line renders explicit empties as empty quoted CLI arguments.
+    cmd = options.command_line(
+        {
+            "service": "NF",
+            "title_id": "123",
+            "range_priority": [],
+            "subtitle_track_name_template": "",
+        }
+    )
+    assert "--range-priority ''" in cmd
+    assert "--sub-track-name-template ''" in cmd
+
+
 def test_relay_services_cache_and_invalidation(monkeypatch):
     import asyncio
     from downstream.downloader.core import config as core_config_mod

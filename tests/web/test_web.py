@@ -21507,6 +21507,144 @@ def test_direct_accepts_existing_file_policy_and_skip_existing(tmp_path, monkeyp
     assert accepted == {"--existing-file-policy": "skip", "--skip-existing": True}
 
 
+def test_direct_options_explicit_empty_allowlist_and_refusals(tmp_path, monkeypatch):
+    from downstream.web import options
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    specs = options.dl_specs()
+    accepted = web.direct_options(
+        {
+            "--range-priority": [],
+            "--vcodec-priority": [],
+            "--acodec-priority": [],
+            "--audio-quality-priority": [],
+            "--sub-track-name-template": "",
+            "--sub-file-name-template": "",
+        },
+        specs,
+    )
+    assert accepted == {
+        "--range-priority": [],
+        "--vcodec-priority": [],
+        "--acodec-priority": [],
+        "--audio-quality-priority": [],
+        "--sub-track-name-template": "",
+        "--sub-file-name-template": "",
+    }
+    for flag, bad_value in (
+        ("--lang", []),
+        ("--vcodec", []),
+        ("--quality", []),
+        ("--profile", ""),
+        ("--output-template", ""),
+        ("--range-priority", ""),
+        ("--sub-track-name-template", "   "),
+        ("--sub-file-name-template", "   "),
+        ("--range-priority", {"clear": True}),
+    ):
+        with pytest.raises(web.web.HTTPBadRequest):
+            web.direct_options({flag: bad_value}, specs)
+
+
+def test_direct_download_admission_preserves_explicit_empty_options(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.sonarr_sync.set_engine(FakeEngine(services=[{"tag": "TEST", "cli_params": []}]))
+    monkeypatch.setattr(web, "start_admitted_direct_download", lambda *a, **kw: None)
+    body = direct_body() | {
+        "options": {
+            "--range-priority": [],
+            "--sub-track-name-template": "",
+        }
+    }
+    resp = asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=body))))
+    assert resp.status == 200
+    job_id = json.loads(resp.body)["job_id"]
+    stored = web.sonarr_sync.job_store().get_job(job_id)
+    assert stored is not None
+    assert stored.request.runtime_options()["options"] == {
+        "--range-priority": [],
+        "--sub-track-name-template": "",
+    }
+
+
+def test_check_options_and_saved_config_explicit_empty_round_trip(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from downstream.web import options
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    specs = options.dl_specs()
+    assert web.check_options(
+        {
+            "--range-priority": {"clear": True},
+            "--sub-track-name-template": {"clear": True},
+            "--vcodec-priority": "",
+        },
+        specs,
+        "defaults",
+    ) == {
+        "--range-priority": {"clear": True},
+        "--sub-track-name-template": {"clear": True},
+        "--vcodec-priority": "",
+    }
+    for flag, bad_val, free in (
+        ("--lang", {"clear": True}, False),
+        ("--profile", {"clear": True}, False),
+        ("--range-priority", {"clear": False}, False),
+        ("--range-priority", {"clear": True, "extra": 1}, False),
+        ("--range-priority", {}, False),
+        ("--range-priority", {"clear": True}, True),
+        ("--range-priority", " , ", False),
+    ):
+        with pytest.raises(web.web.HTTPBadRequest):
+            web.check_options({flag: bad_val}, specs, "defaults", free=free)
+
+    web.sonarr_sync.set_engine(FakeEngine(services=[{"tag": "ATVP", "cli_params": []}]))
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("password1"), "secret": "s1"},
+            "defaults": {"--acodec-priority": ""},
+        }
+    )
+    page = {"X-DownStream": "1"}
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "password1"}, headers=page)
+            loaded = await (await client.get("/api/ui/config")).json()
+            assert any(s["flag"] == "--range-priority" and s["explicit_empty"] is True for s in loaded["dl_options"])
+            saved = await client.put(
+                "/api/ui/config",
+                headers=page,
+                json={
+                    "changed": ["defaults", "service_defaults"],
+                    "base": loaded["config"]["versions"],
+                    "defaults": {
+                        "--range-priority": {"clear": True},
+                        "--sub-track-name-template": {"clear": True},
+                        "--acodec-priority": "",
+                    },
+                    "service_defaults": {
+                        "ATVP": {
+                            "options": {"--vcodec-priority": {"clear": True}},
+                            "service_options": {},
+                        }
+                    },
+                },
+            )
+            assert saved.status == 200, await saved.text()
+            return await saved.json()
+
+    after = asyncio.run(go())
+    assert after["defaults"] == {
+        "--range-priority": {"clear": True},
+        "--sub-track-name-template": {"clear": True},
+        "--acodec-priority": "",
+    }
+    assert after["service_defaults"]["ATVP"]["options"] == {"--vcodec-priority": {"clear": True}}
+
+
 @pytest.mark.parametrize(("kind", "value"), [("text", "a\nb"), ("list", ["a\tb"])])
 def test_direct_rejects_option_controls(tmp_path, monkeypatch, kind, value):
     web = reloaded_web(tmp_path, monkeypatch)

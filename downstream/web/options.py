@@ -6,7 +6,9 @@ come straight from ``downstream.downloader.core.dl_options.DL_OPTIONS`` so the w
 drift out of sync with the core API table. A Service's own options come from its ``cli_params``.
 """
 
+from collections.abc import Mapping
 import shlex
+from types import MappingProxyType
 
 from downstream.downloader.core.dl_options import (
     DL_OPTIONS as CORE_DL_OPTIONS,
@@ -77,6 +79,28 @@ API_ONLY: set[str] = {name for name, spec in _UI_OPTIONS if spec.api_only}
 # Taken by Downloader 6.0 and later only: an older serve ignores them without a word, so their help says so
 SINCE_6: set[str] = {name for name, spec in _UI_OPTIONS if spec.since_6}
 EXCLUDED_DL_OPTIONS: dict[str, str] = dict(UI_EXCLUDED_DL_OPTIONS)
+EXPLICIT_EMPTY_OPTIONS: frozenset[str] = frozenset(EMPTY_IS_A_VALUE | PRIORITY_CONFIG.keys())
+EXPLICIT_EMPTY_FLAGS: frozenset[str] = frozenset(flag_of(n) for n in EXPLICIT_EMPTY_OPTIONS)
+EXPLICIT_EMPTY: Mapping[str, bool] = MappingProxyType({"clear": True})
+
+
+def is_explicit_empty(value: object) -> bool:
+    """Whether a saved option value explicitly clears an inherited priority list or subtitle template."""
+    return isinstance(value, Mapping) and len(value) == 1 and value.get("clear") is True
+
+
+def drop_legacy_explicit_empty_blanks(opts: Mapping[str, object] | None) -> dict[str, object]:
+    """Treat legacy blank strings on explicit-empty flags as omitted so they inherit lower web layers."""
+    return {
+        k: v
+        for k, v in (opts or {}).items()
+        if not (k in EXPLICIT_EMPTY_FLAGS and isinstance(v, str) and not v.strip())
+    }
+
+
+def explicit_empty_value(kind: str) -> list[str] | str:
+    """The Downloader API value for an explicit clear: ``[]`` for lists, ``""`` for text."""
+    return [] if kind in ("list", "int_list") else ""
 
 
 def dl_specs() -> list[dict]:
@@ -88,6 +112,7 @@ def dl_specs() -> list[dict]:
             "is_flag": k == "flag",
             "choices": c,
             "kind": k,
+            "explicit_empty": n in EXPLICIT_EMPTY_OPTIONS,
         }
         for n, k, h, c in DL_OPTIONS
     ]
@@ -163,13 +188,21 @@ def from_dl_config(dl: dict, service: str) -> dict:
 
 
 def to_params(options: dict, specs: list[dict]) -> dict:
-    """{--flag: value} to {name: typed value}; an empty value or a flag set to false is left out."""
+    """{--flag: value} to {name: typed value}; blank strings and false flags are left out, while an explicit clear
+    sentinel on an explicit_empty option produces ``[]`` (lists) or ``""`` (text)."""
     by_flag = {s["flag"]: s for s in specs} | {s["short"]: s for s in specs if s.get("short")}  # -B: its spec's name
     params = {}
     for flag, value in options.items():
         if value in (None, False, ""):
             continue
         spec = by_flag.get(flag) or {"kind": "flag" if value is True else "text"}
+        if spec.get("explicit_empty") and isinstance(value, str) and not value.strip():
+            continue
+        if is_explicit_empty(value):
+            if not spec.get("explicit_empty"):
+                raise ValueError(f"{flag} cannot be cleared explicitly")
+            params[spec.get("name") or name_of(flag)] = explicit_empty_value(spec["kind"])
+            continue
         try:
             converted = convert(value, spec["kind"])
         except ValueError:

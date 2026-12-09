@@ -896,3 +896,151 @@ def test_what_services_did_is_heard_and_focus_returns(downstream, tmp_path, page
     page.get_by_role("dialog").get_by_role("button", name="Send").click()
     expect(live(page)).to_have_text("Signed in", timeout=5_000)
     expect(apple.get_by_role("button", name="Sign In")).to_be_focused()
+
+
+def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downstream, tmp_path, page: Page):
+    cfg = configured(tmp_path)
+    cfg["defaults"] = {
+        "--quality": "1080",
+        "--range-priority": "",  # legacy blank string must display as inherit, not explicit clear
+    }
+    server = visit(downstream, tmp_path, page, "settings/options", cfg)
+    global_sec = page.get_by_role("region", name="Global Defaults")
+    svc_sec = page.get_by_role("region", name="Per-Service Options")
+
+    expect(global_sec.get_by_label("Range Priority", exact=True)).to_have_value("inherit")
+    expect(global_sec.get_by_label("Range Priority value")).to_be_hidden()
+    expect(global_sec.get_by_label("Download Options (--flag value, one per line)")).to_have_value("--quality 1080")
+    assert_accessible(page)
+
+    # Custom mode with an empty or comma-only value refuses save cleanly instead of clearing inherited defaults.
+    global_sec.get_by_label("Subtitle Track Template", exact=True).select_option("custom")
+    expect(global_sec.get_by_label("Subtitle Track Template value")).to_be_visible()
+    page.get_by_role("button", name="Save").click()
+    expect(page.get_by_role("alert")).to_contain_text("Subtitle Track Template needs a value")
+    global_sec.get_by_label("Subtitle Track Template", exact=True).select_option("inherit")
+    global_sec.get_by_label("Range Priority", exact=True).select_option("custom")
+    global_sec.get_by_label("Range Priority value").fill(" , ")
+    page.get_by_role("button", name="Save").click()
+    expect(page.get_by_role("alert")).to_contain_text("Range Priority needs a value")
+    global_sec.get_by_label("Range Priority", exact=True).select_option("inherit")
+
+    # Pasting a managed flag into the freeform textarea is refused with guidance toward its dedicated control.
+    global_sec.get_by_label("Subtitle Track Template", exact=True).select_option("inherit")
+    global_sec.get_by_label("Download Options (--flag value, one per line)").fill(
+        "--quality 1080\n--range-priority DV,SDR"
+    )
+    page.get_by_role("button", name="Save").click()
+    expect(page.get_by_role("alert")).to_contain_text(
+        "Use the Range Priority control instead of typing --range-priority"
+    )
+    global_sec.get_by_label("Download Options (--flag value, one per line)").fill("--quality 1080")
+    global_sec.get_by_label("Subtitle Track Template", exact=True).select_option("custom")
+
+    # Save explicit clear + custom across global defaults and per-service options.
+    global_sec.get_by_label("Range Priority", exact=True).select_option("clear")
+    global_sec.get_by_label("Subtitle Track Template value").fill("{name} [{variant}]")
+    svc_sec.get_by_label("Service", exact=True).select_option("ATVP")
+    expect(svc_sec.get_by_label("Subtitle Track Template", exact=True)).to_have_value("inherit")
+    svc_sec.get_by_label("Subtitle Track Template", exact=True).select_option("clear")
+    svc_sec.get_by_label("Video Codec Priority", exact=True).select_option("custom")
+    svc_sec.get_by_label("Video Codec Priority value").fill("HEVC,AVC")
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["defaults"].get("--range-priority") == {"clear": True})
+
+    saved = server.config()
+    assert saved["defaults"] == {
+        "--quality": "1080",
+        "--range-priority": {"clear": True},
+        "--sub-track-name-template": "{name} [{variant}]",
+    }
+    assert saved["service_defaults"]["ATVP"]["options"] == {
+        "--sub-track-name-template": {"clear": True},
+        "--vcodec-priority": "HEVC,AVC",
+    }
+
+    # Reload confirms explicit clear round-trips cleanly without leaking [object Object] into the textarea.
+    page.reload()
+    expect(global_sec.get_by_label("Range Priority", exact=True)).to_have_value("clear")
+    expect(global_sec.get_by_label("Subtitle Track Template", exact=True)).to_have_value("custom")
+    expect(global_sec.get_by_label("Subtitle Track Template value")).to_have_value("{name} [{variant}]")
+    expect(global_sec.get_by_label("Download Options (--flag value, one per line)")).to_have_value("--quality 1080")
+    svc_sec.get_by_label("Service", exact=True).select_option("ATVP")
+    expect(svc_sec.get_by_label("Subtitle Track Template", exact=True)).to_have_value("clear")
+    expect(svc_sec.get_by_label("Video Codec Priority", exact=True)).to_have_value("custom")
+    expect(svc_sec.get_by_label("Video Codec Priority value")).to_have_value("HEVC,AVC")
+    assert_accessible(page)
+
+    # Switching back to Inherit default removes the override on save.
+    global_sec.get_by_label("Range Priority", exact=True).select_option("inherit")
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: "--range-priority" not in server.config()["defaults"])
+
+    # Per-series Settings sheet also supports explicit clear and round-trips cleanly.
+    page.goto(f"{server.url}/#/series/900001")
+    page.get_by_role("button", name="Settings").click()
+    sheet = page.get_by_role("dialog")
+    expect(sheet.get_by_label("Range Priority", exact=True)).to_have_value("inherit")
+    sheet.get_by_label("Range Priority", exact=True).select_option("clear")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).to_be_hidden()
+    wait_until(lambda: server.config()["series"][900001]["options"].get("--range-priority") == {"clear": True})
+    page.get_by_role("button", name="Settings").click()
+    expect(page.get_by_role("dialog").get_by_label("Range Priority", exact=True)).to_have_value("clear")
+    expect(page.get_by_role("dialog").get_by_label("Download Options (--flag value)")).to_have_value("")
+    page.wait_for_function(
+        "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+    )  # faded in
+    assert_accessible(page)
+
+
+def test_job_options_blocks_editing_when_option_metadata_fails(downstream, tmp_path, page: Page):
+    import json
+
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    live_card = {
+        "id": "20261205-100000-000000-900001-S01E03",
+        "series": "Harbor Lights",
+        "tvdbId": 900001,
+        "sxxeyy": "S01E03",
+        "title": "Episode 3",
+        "service": "ATVP",
+        "episodeId": 1003,
+        "batch": "job-ee",
+        "outcome": "running",
+        "step": "downloading",
+        "started": datetime.now(timezone.utc).isoformat(),
+    }
+    page.route(
+        re.compile(r"/api/runs/live$"),
+        lambda route: route.fulfill(body=f"data: {json.dumps([live_card])}\n\n", content_type="text/event-stream"),
+    )
+    page.route(re.compile(r"/api/runs$"), lambda route: route.fulfill(json=[live_card]))
+    page.route(re.compile(r"/api/leftovers$"), lambda route: route.fulfill(json={"items": [], "days": 7}))
+    page.route(re.compile(r"/api/log$"), lambda route: route.fulfill(json={"running": False, "updated": None}))
+    page.route(
+        re.compile(r"/api/jobs/job-ee/options$"),
+        lambda route: route.fulfill(json={"options": {"--range-priority": {"clear": True}}, "service_options": {}}),
+    )
+    page.route(
+        re.compile(r"/api/ui/config$"),
+        lambda route: route.fulfill(status=500, content_type="text/plain", body="config down"),
+    )
+    page.route(
+        re.compile(r"/api/state$"),
+        lambda route: route.fulfill(status=500, content_type="text/plain", body="state down"),
+    )
+    page.goto(f"{server.url}/#/downloads")
+    page.get_by_role("button", name=re.compile(r"^Options")).first.click()
+    expect(on_screen(page, "Can’t load download option definitions. Try again.")).to_be_visible()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+
+    # Once option metadata recovers, retrying Options clears the stale error and opens the sheet with the saved clear.
+    page.unroute(re.compile(r"/api/ui/config$"))
+    page.get_by_role("button", name=re.compile(r"^Options")).first.click()
+    sheet = page.get_by_role("dialog")
+    expect(sheet.get_by_label("Range Priority", exact=True)).to_have_value("clear")
+    sheet.get_by_role("button", name="Cancel").click()
+    expect(sheet).to_be_hidden()
+    expect(on_screen(page, "Can’t load download option definitions. Try again.")).to_have_count(0)

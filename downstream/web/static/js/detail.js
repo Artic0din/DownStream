@@ -4,6 +4,7 @@ import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph,
   turn, unmark, when } from 'app';
 import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, weekday } from './series.js';
+import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 
 const later = r => `${weekday(r.date)}${thisYear(r.date) ? '' : ` ${r.date.getFullYear()}`} · ${esc(r.time)}`;
 // What the service lists, from a check's titles ({key: "S01E02"}, and the season of a page of its own): "Seasons 1–3 · 24 episodes"
@@ -210,11 +211,6 @@ function remoteAsks(slot, s, services, waiting) {
 const parseKV = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean)
   .map(l => { const i = l.search(/[:=]/); return i > 0 ? [l.slice(0, i).trim(), l.slice(i + 1).trim()] : null; }).filter(Boolean));
 const fmtKV = obj => Object.entries(obj || {}).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n');
-const parseOpts = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean).map(l => {
-  const [k, ...rest] = l.split(/\s+/), v = rest.join(' ').trim();
-  return k.startsWith('-') ? [k, v === '' ? true : v] : null;
-}).filter(Boolean));
-const fmtOpts = obj => Object.entries(obj || {}).map(([k, v]) => v === true ? k : `${k} ${v}`).join('\n');
 
 async function seriesSettingsSheet(s, u, onSaved) {
   const [rel, profs, svcOpts] = await Promise.all([
@@ -222,6 +218,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
     u.service ? api(`/api/profiles/${encodeURIComponent(u.service)}`).catch(() => ({ profiles: [] })) : { profiles: [] },
     u.service ? api(`/api/services/${encodeURIComponent(u.service)}`).catch(() => []) : [],
   ]);
+  const eeSpecs = explicitEmptySpecs(S?.dl_options), eeSkip = new Set(eeSpecs.map(o => o.flag));
   const hidden = (S.config.hidden_series || []).includes(s.tvdbId);
   const ladders = [['', 'Same as Service / Default'], ['off', 'Off'], ...(S.config.quality_ladders || []).map(l => [l.name, l.name])];
   const svcs = [['', 'None'], ...[...(S.services || [])].sort((a, b) => svc(a).localeCompare(svc(b))).map(t => [t, svc(t)])];
@@ -273,7 +270,8 @@ async function seriesSettingsSheet(s, u, onSaved) {
     <div class="cell"><div><div class="t">Sonarr Episode Titles</div><div class="s">Switch titles to your country language</div></div>
       <button class="btn sm" type="button" data-local-lang>Use Local Titles</button></div></div></div>
     <div class="adv-sec"><h3>Options, Fallback & Sonarrs</h3><div class="group">
-    ${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(u.options) })}
+    ${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(u.options, eeSkip) })}
+    ${explicitEmptyFields('ser', u.options, eeSpecs)}
     ${field('service_options', 'Service Options (--flag value)', { type: 'textarea', value: fmtOpts(u.service_options), note: svcOptNote })}
     ${field('fallback_profiles', 'Fallback Profiles', { value: u.fallback_profiles || '', note: profNote })}
     ${sel('fb_service', 'Fallback Service', svcs, fb.service)}
@@ -330,7 +328,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
         programmes: form.elements.programmes.checked,
         programme_map: parseKV(g('programme_map')),
         season_pages,
-        options: parseOpts(g('options')),
+        options: collectOpts(form, g('options'), 'ser', eeSpecs),
         service_options: parseOpts(g('service_options')),
         fallback_profiles: g('fallback_profiles').trim(),
         fallback,
@@ -350,6 +348,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
       onSaved();
     },
   });
+  d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
   d.querySelector('form').addEventListener('click', async e => {
     const b = e.target.closest('button');
     if (b?.dataset.applyRel) {
