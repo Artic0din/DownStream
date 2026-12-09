@@ -1022,9 +1022,14 @@ def test_job_options_blocks_editing_when_option_metadata_fails(downstream, tmp_p
     page.route(re.compile(r"/api/runs$"), lambda route: route.fulfill(json=[live_card]))
     page.route(re.compile(r"/api/leftovers$"), lambda route: route.fulfill(json={"items": [], "days": 7}))
     page.route(re.compile(r"/api/log$"), lambda route: route.fulfill(json={"running": False, "updated": None}))
+    saved_job_opts = []
     page.route(
         re.compile(r"/api/jobs/job-ee/options$"),
-        lambda route: route.fulfill(json={"options": {"--range-priority": {"clear": True}}, "service_options": {}}),
+        lambda route: (
+            (saved_job_opts.append(route.request.post_data_json), route.fulfill(json=route.request.post_data_json))
+            if route.request.method == "POST"
+            else route.fulfill(json={"options": {"--range-priority": {"clear": True}}, "service_options": {}})
+        ),
     )
     page.route(
         re.compile(r"/api/ui/config$"),
@@ -1039,11 +1044,24 @@ def test_job_options_blocks_editing_when_option_metadata_fails(downstream, tmp_p
     expect(on_screen(page, "Can’t load download option definitions. Try again.")).to_be_visible()
     expect(page.get_by_role("dialog")).to_have_count(0)
 
-    # Once option metadata recovers, retrying Options clears the stale error and opens the sheet with the saved clear.
+    # Once option metadata recovers, retrying Options clears the stale error, opens with the saved clear,
+    # and submits explicit-empty controls through collectOpts.
     page.unroute(re.compile(r"/api/ui/config$"))
     page.get_by_role("button", name=re.compile(r"^Options")).first.click()
     sheet = page.get_by_role("dialog")
     expect(sheet.get_by_label("Range Priority", exact=True)).to_have_value("clear")
-    sheet.get_by_role("button", name="Cancel").click()
+    sheet.get_by_label("Subtitle Track Template", exact=True).select_option("custom")
+    sheet.get_by_label("Subtitle Track Template value").fill("{name}")
+    sheet.get_by_role("button", name="Save").click()
     expect(sheet).to_be_hidden()
     expect(on_screen(page, "Can’t load download option definitions. Try again.")).to_have_count(0)
+    assert saved_job_opts == [
+        {
+            "service": "ATVP",
+            "options": {
+                "--range-priority": {"clear": True},
+                "--sub-track-name-template": "{name}",
+            },
+            "service_options": {},
+        }
+    ]

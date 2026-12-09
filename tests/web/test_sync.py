@@ -12881,6 +12881,34 @@ def test_saved_settings_layering_explicit_clear_and_legacy_blank_strings(tmp_pat
     job_legacy_blank = sync.with_options(override_show, {"options": {"--range-priority": ""}})
     assert sync.download_request(job_legacy_blank, clear_cfg, "S01E01", tmp_path)["range_priority"] == ["HDR10", "SDR"]
 
+    # 5. Per-Sonarr instance_config overlays treat legacy blanks as omitted and preserve explicit clears.
+    multi_cfg = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {
+            1: {
+                "service": "RTLP",
+                "title": "https://example.test/show",
+                "options": {
+                    "--range-priority": "HDR10,SDR",
+                    "--sub-track-name-template": "{name}",
+                },
+                "sonarrs": {
+                    "sonarr-4k": {
+                        "options": {
+                            "--range-priority": "",
+                            "--sub-track-name-template": {"clear": True},
+                        }
+                    }
+                },
+            }
+        },
+    }
+    inst_cfg = sync.instance_config({"name": "sonarr-4k"}, multi_cfg)
+    req_inst = sync.download_request(inst_cfg["series"][1], inst_cfg, "S01E01", tmp_path)
+    assert req_inst["range_priority"] == ["HDR10", "SDR"]
+    assert req_inst["subtitle_track_name_template"] == ""
+
 
 def test_direct_download_explicit_empty_clears_inherited_priority_and_subtitle_templates(tmp_path, monkeypatch):
     from dataclasses import replace

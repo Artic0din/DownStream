@@ -29,7 +29,8 @@ function eeStateFromOptions(obj, specs) {
   for (const s of specs) {
     const raw = obj?.[s.flag];
     const isList = s.kind === 'list' || s.kind === 'int_list';
-    if (isExplicitEmpty(raw) || (isList && typeof raw === 'string' && raw.trim() !== '' && !raw.split(',').some(x => x.trim()))) {
+    if (isExplicitEmpty(raw) || (isList && ((Array.isArray(raw) && !raw.length)
+      || (typeof raw === 'string' && raw.trim() !== '' && !raw.split(',').some(x => x.trim()))))) {
       out[s.flag] = { mode: 'clear', val: '' };
     } else if (Array.isArray(raw) ? raw.length > 0 : typeof raw === 'string' ? raw.trim() !== '' : raw !== undefined && raw !== null && raw !== false) {
       out[s.flag] = { mode: 'custom', val: Array.isArray(raw) ? raw.join(',') : String(raw) };
