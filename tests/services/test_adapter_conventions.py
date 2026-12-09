@@ -29,6 +29,7 @@ TERMINAL_COMMANDS = {Path("DSNP/bootstrap.py")}
 REPO_DOCS = (
     REPO_ROOT / "README.md",
     REPO_ROOT / "AGENTS.md",
+    REPO_ROOT / "SECURITY.md",
     REPO_ROOT / "docs/services/IMPOSSIBLE.md",
     REPO_ROOT / "docs/reference/stan-androidtv-contract.md",
 )
