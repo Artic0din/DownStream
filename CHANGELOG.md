@@ -31,6 +31,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Explicit empty overrides in web download options.** Priority lists (`--range-priority`, `--vcodec-priority`, `--acodec-priority`, `--audio-quality-priority`) and subtitle naming templates (`--sub-track-name-template`, `--sub-file-name-template`) now distinguish inheriting defaults from explicitly clearing them across Download Options, per-series and job option forms, saved settings layering, and direct download requests while preserving legacy blank strings as unset. (#144)
 - **Direct download skip reporting and options.** Direct web downloads now recognize files intentionally skipped via `--existing-file-policy skip` or `--skip-existing` (completion archive) instead of marking them as failed, and both options are now exposed in the web UI. (#143)
 - **Private security reports.** A vulnerability is reported through GitHub Private Vulnerability Reporting. The steps are in SECURITY.md. (#151)
 - **The beta's Series screens show what holds a series' downloads.** When Sonarr numbers a series in another episode

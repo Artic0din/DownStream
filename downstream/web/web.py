@@ -1052,7 +1052,7 @@ def masked_options(opts: dict) -> dict:
     return {k: options.HIDDEN.sub(f"//{MASK}@", v) if isinstance(v, str) else v for k, v in (opts or {}).items()}
 
 
-def real_options(opts: dict, saved: dict) -> dict:
+def real_options(opts: dict, saved: dict, *, dl: bool = True) -> dict:
     """Options from the browser, a proxy's masked credentials put back from the saved value."""
     out = {}
     for k, v in (opts or {}).items():
@@ -1061,6 +1061,16 @@ def real_options(opts: dict, saved: dict) -> dict:
             if not isinstance(old, str) or masked_options({k: old})[k] != v:
                 raise web.HTTPBadRequest(text=f"Type the proxy's credentials of {k} again")
             v = old
+        elif (
+            dl
+            and k in options.EXPLICIT_EMPTY_LIST_FLAGS
+            and isinstance(v, str)
+            and v.strip()
+            and not options.convert(v, "list")
+            and (saved or {}).get(k) == v
+        ):
+            # Legacy saved comma-only priority lists previously cleared the list; normalize them so unrelated saves succeed.
+            v = {"clear": True}
         out[k] = v
     return out
 
@@ -1069,11 +1079,12 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
     """A series from the browser, its proxies' masked credentials put back from the saved series `before`. `was`: each
     Sonarr's saved name by the name the browser gives it (renamed), for the options the series adds for its copies."""
     for level in OPTION_LEVELS:
-        show[level] = real_options(show.get(level), (before or {}).get(level))
+        show[level] = real_options(show.get(level), (before or {}).get(level), dl=level == "options")
     if isinstance(show.get("fallback"), dict):
         show["fallback"]["service_options"] = real_options(
             show["fallback"].get("service_options"),
             ((before or {}).get("fallback") or {}).get("service_options"),
+            dl=False,
         )
     for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
         for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
@@ -1081,6 +1092,7 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
                 per[level] = real_options(
                     per.get(level),
                     (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level),
+                    dl=level == "options",
                 )
 
 
@@ -1115,6 +1127,7 @@ def real_config(body: dict, saved: dict) -> None:
             levels[level] = real_options(
                 levels.get(level),
                 (saved["service_defaults"].get(service) or {}).get(level),
+                dl=level == "options",
             )
     given = (body.get("settings") or {}).get("sonarrs") if isinstance(body.get("settings"), dict) else None
     was = sonarr_was(given, saved["settings"].get("sonarrs"))  # the list's shape is checked later, by check_sonarrs
@@ -1815,17 +1828,36 @@ def check_options(opts: dict, specs: list[dict] | None, where: str, free: bool =
     options are not known (Downloader unreachable), so only their shape is checked. free: a service's own options, any
     flag as written too (-B, a remote server's version of the service may have options this one lacks)."""
     by_flag = {s["flag"]: s for s in specs} if specs is not None else None
+    checked: dict[str, object] = {}
     for flag, value in opts.items():
         shape = r"-{1,2}[A-Za-z0-9][A-Za-z0-9-]*" if free else r"--[a-z0-9][a-z0-9-]*"
         if by_flag is not None and flag not in by_flag and not free:
             raise web.HTTPBadRequest(text=f"Unknown option {flag} in {where}")
-        if not re.fullmatch(shape, flag) or not isinstance(value, (bool, str, int, float)):
+        if not re.fullmatch(shape, flag):
             raise web.HTTPBadRequest(text=f"Invalid option {flag} in {where}")
+        if options.is_explicit_empty(value):
+            if free or by_flag is None or not (by_flag.get(flag) or {}).get("explicit_empty"):
+                raise web.HTTPBadRequest(text=f"Invalid option {flag} in {where}")
+            checked[flag] = {"clear": True}
+            continue
+        if not isinstance(value, (bool, str, int, float)):
+            raise web.HTTPBadRequest(text=f"Invalid option {flag} in {where}")
+        spec = by_flag.get(flag) if by_flag is not None else None
+        if (
+            spec
+            and spec.get("explicit_empty")
+            and spec.get("kind") in ("list", "int_list")
+            and isinstance(value, str)
+            and value.strip()
+            and not options.convert(value, spec["kind"])
+        ):
+            raise web.HTTPBadRequest(text=f"{flag} needs a value, or choose Clear (empty) in {where}")
+        checked[flag] = value
     try:
-        options.to_params(opts, specs or [])
+        options.to_params(checked, specs or [])
     except ValueError as e:
         raise web.HTTPBadRequest(text=f"{e} in {where}")
-    return opts
+    return checked
 
 
 def known_services() -> dict[str, list[dict]] | None:
@@ -1912,6 +1944,7 @@ async def saved_config(_):
         {
             "config": public_config(await asyncio.to_thread(read_config)),
             "backups": backups,
+            "dl_options": options.dl_specs(),
         }
     )
 
@@ -6175,6 +6208,7 @@ async def job_options(request):
         real_options(
             body.get("service_options") if isinstance(body.get("service_options"), dict) else {},
             was.get("service_options"),
+            dl=False,
         ),
         (known or {}).get(service) if known is not None else None,
         "this job",
@@ -9849,6 +9883,7 @@ def direct_options(raw: object, specs: list[dict]) -> dict[str, object]:
         if not spec or RESERVED_FLAGS.intersection((flag, spec["flag"], spec.get("short"))):
             raise web.HTTPBadRequest(text="Unsupported download option")
         kind = spec["kind"]
+        explicit_empty = bool(spec.get("explicit_empty"))
         match kind:
             case "flag":
                 valid = isinstance(value, bool)
@@ -9859,7 +9894,7 @@ def direct_options(raw: object, specs: list[dict]) -> dict[str, object]:
             case "list" | "int_list":
                 valid = (
                     isinstance(value, list)
-                    and bool(value)
+                    and (bool(value) or (explicit_empty and kind == "list"))
                     and all(
                         type(v) is int
                         if kind == "int_list"
@@ -9868,10 +9903,16 @@ def direct_options(raw: object, specs: list[dict]) -> dict[str, object]:
                     )
                 )
             case _:
-                valid = isinstance(value, str) and value.isprintable() and bool(value.strip())
+                valid = (
+                    isinstance(value, str)
+                    and value.isprintable()
+                    and (bool(value.strip()) or (explicit_empty and value == ""))
+                )
         choices = spec.get("choices")
         if not valid or (
-            choices and any(str(v) not in choices for v in (value if isinstance(value, list) else [value]))
+            choices
+            and not (explicit_empty and value in ("", []))
+            and any(str(v) not in choices for v in (value if isinstance(value, list) else [value]))
         ):
             raise web.HTTPBadRequest(text=f"Invalid value for {flag}")
         canonical = options.flag_of(spec["name"]) if "name" in spec else spec["flag"]
@@ -10106,7 +10147,7 @@ async def _download(request):
         extra = {
             "options": check_options(real_options(raw_options or {}, {}), options.dl_specs(), "this download"),
             "service_options": check_options(
-                real_options(raw_service_options or {}, {}),
+                real_options(raw_service_options or {}, {}, dl=False),
                 (known or {}).get(raw_service or "") if known is not None else None,
                 "this download",
                 free=True,

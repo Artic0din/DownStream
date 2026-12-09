@@ -3,6 +3,7 @@
 // change draws it again and the page is morphed into it, so a typed answer, focus and a busy button stay as they are.
 import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, when, img,
   epLine, goRow, badge, needing, applySyncLog, onSync, syncErr, isSyncing } from 'app';
+import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 
 const PAGE_SIZE = 20;
 const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, err: {} };
@@ -10,11 +11,6 @@ const LOG = { run: '', ws: null, done: '', tail: '' };
 let root = null, params = {};
 
 const videoTag = v => v ? [v.quality && `${v.quality}p`, { AVC: 'H.264', HEVC: 'H.265' }[v.vcodec] || v.vcodec].filter(Boolean).join(' ') : '';
-const parseOpts = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean).map(l => {
-  const [k, ...rest] = l.split(/\s+/), v = rest.join(' ').trim();
-  return k.startsWith('-') ? [k, v === '' ? true : v] : null;
-}).filter(Boolean));
-const fmtOpts = obj => Object.entries(obj || {}).map(([k, v]) => v === true ? k : `${k} ${v}`).join('\n');
 
 /* ---------- Words and figures ---------- */
 const gb = (bytes, digits = 1) => (bytes / 1e9).toFixed(digits);
@@ -305,20 +301,38 @@ const act = (button, label, key, call, done) => busy(button, label, async () => 
   if (button.isConnected) return LATE;
 });
 async function openJobOpts(batch, service) {
-  const cur = await api(`/api/jobs/${encodeURIComponent(batch)}/options`).catch(e => e);
+  const [cur, cfg] = await Promise.all([
+    api(`/api/jobs/${encodeURIComponent(batch)}/options`).catch(e => e),
+    Array.isArray(library?.dl_options) ? null : api('/api/ui/config').catch(() => null),
+  ]);
   if (cur instanceof Error) {
     S.err[`jp:${batch}`] = cur.message;
     draw();
     return say(cur.message);
   }
-  sheet('Job Options', `<div class="group">${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.options) })}
+  const dlOpts = Array.isArray(library?.dl_options) ? library.dl_options : cfg?.dl_options;
+  if (!Array.isArray(dlOpts)) {
+    S.err[`jp:${batch}`] = 'Can’t load download option definitions. Try again.';
+    draw();
+    return say(S.err[`jp:${batch}`]);
+  }
+  if (S.err[`jp:${batch}`]) {
+    delete S.err[`jp:${batch}`];
+    draw();
+  }
+  const eeSpecs = explicitEmptySpecs(dlOpts), eeSkip = new Set(eeSpecs.map(o => o.flag));
+  const d = sheet('Job Options', `<div class="group">${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.options, eeSkip) })}
+    ${explicitEmptyFields('job', cur.options, eeSpecs)}
     ${field('service_options', 'Service Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.service_options) })}</div>`, {
     action: 'Save',
     submit: async form => {
-      await api(`/api/jobs/${encodeURIComponent(batch)}/options`, { service, options: parseOpts(form.options.value), service_options: parseOpts(form.service_options.value) });
+      await api(`/api/jobs/${encodeURIComponent(batch)}/options`, {
+        service, options: collectOpts(form, form.options.value, 'job', eeSpecs), service_options: parseOpts(form.service_options.value),
+      });
       say('Job options saved');
     },
   });
+  d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
 }
 function onClick(e) {
   const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {};
