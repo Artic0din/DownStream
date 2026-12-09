@@ -21644,7 +21644,10 @@ def test_check_options_and_saved_config_explicit_empty_round_trip(tmp_path, monk
                     **web.read_config(),
                     "settings": {**web.read_config()["settings"], "downloader_config_dir": str(tmp_path)},
                     "service_defaults": {
-                        "ATVP": {"options": {"--range-priority": " , "}, "service_options": {}},
+                        "ATVP": {
+                            "options": {"--range-priority": " , "},
+                            "service_options": {"--range-priority": " , "},
+                        },
                     },
                 }
             )
@@ -21680,6 +21683,7 @@ def test_check_options_and_saved_config_explicit_empty_round_trip(tmp_path, monk
     }
     assert after["service_defaults"]["ATVP"]["options"] == {"--vcodec-priority": {"clear": True}}
     assert unrelated_saved["service_defaults"]["ATVP"]["options"] == {"--range-priority": {"clear": True}}
+    assert unrelated_saved["service_defaults"]["ATVP"]["service_options"] == {"--range-priority": " , "}
     assert new_bad_status == 400
 
 

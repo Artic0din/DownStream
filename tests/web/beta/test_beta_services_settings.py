@@ -903,6 +903,7 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     cfg["defaults"] = {
         "--quality": "1080",
         "--range-priority": "",  # legacy blank string must display as inherit, not explicit clear
+        "--acodec-priority": " , ",  # legacy comma-only priority must initialize as explicit clear
     }
     server = visit(downstream, tmp_path, page, "settings/options", cfg)
     global_sec = page.get_by_role("region", name="Global Defaults")
@@ -910,6 +911,7 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
 
     expect(global_sec.get_by_label("Range Priority", exact=True)).to_have_value("inherit")
     expect(global_sec.get_by_label("Range Priority value")).to_be_hidden()
+    expect(global_sec.get_by_label("Audio Codec Priority", exact=True)).to_have_value("clear")
     expect(global_sec.get_by_label("Download Options (--flag value, one per line)")).to_have_value("--quality 1080")
     assert_accessible(page)
 
@@ -951,6 +953,7 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     saved = server.config()
     assert saved["defaults"] == {
         "--quality": "1080",
+        "--acodec-priority": {"clear": True},
         "--range-priority": {"clear": True},
         "--sub-track-name-template": "{name} [{variant}]",
     }

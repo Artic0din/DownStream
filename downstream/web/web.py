@@ -1052,7 +1052,7 @@ def masked_options(opts: dict) -> dict:
     return {k: options.HIDDEN.sub(f"//{MASK}@", v) if isinstance(v, str) else v for k, v in (opts or {}).items()}
 
 
-def real_options(opts: dict, saved: dict) -> dict:
+def real_options(opts: dict, saved: dict, *, dl: bool = True) -> dict:
     """Options from the browser, a proxy's masked credentials put back from the saved value."""
     out = {}
     for k, v in (opts or {}).items():
@@ -1062,7 +1062,8 @@ def real_options(opts: dict, saved: dict) -> dict:
                 raise web.HTTPBadRequest(text=f"Type the proxy's credentials of {k} again")
             v = old
         elif (
-            k in options.EXPLICIT_EMPTY_LIST_FLAGS
+            dl
+            and k in options.EXPLICIT_EMPTY_LIST_FLAGS
             and isinstance(v, str)
             and v.strip()
             and not options.convert(v, "list")
@@ -1078,11 +1079,12 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
     """A series from the browser, its proxies' masked credentials put back from the saved series `before`. `was`: each
     Sonarr's saved name by the name the browser gives it (renamed), for the options the series adds for its copies."""
     for level in OPTION_LEVELS:
-        show[level] = real_options(show.get(level), (before or {}).get(level))
+        show[level] = real_options(show.get(level), (before or {}).get(level), dl=level == "options")
     if isinstance(show.get("fallback"), dict):
         show["fallback"]["service_options"] = real_options(
             show["fallback"].get("service_options"),
             ((before or {}).get("fallback") or {}).get("service_options"),
+            dl=False,
         )
     for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
         for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
@@ -1090,6 +1092,7 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
                 per[level] = real_options(
                     per.get(level),
                     (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level),
+                    dl=level == "options",
                 )
 
 
@@ -1124,6 +1127,7 @@ def real_config(body: dict, saved: dict) -> None:
             levels[level] = real_options(
                 levels.get(level),
                 (saved["service_defaults"].get(service) or {}).get(level),
+                dl=level == "options",
             )
     given = (body.get("settings") or {}).get("sonarrs") if isinstance(body.get("settings"), dict) else None
     was = sonarr_was(given, saved["settings"].get("sonarrs"))  # the list's shape is checked later, by check_sonarrs
@@ -6204,6 +6208,7 @@ async def job_options(request):
         real_options(
             body.get("service_options") if isinstance(body.get("service_options"), dict) else {},
             was.get("service_options"),
+            dl=False,
         ),
         (known or {}).get(service) if known is not None else None,
         "this job",
@@ -10142,7 +10147,7 @@ async def _download(request):
         extra = {
             "options": check_options(real_options(raw_options or {}, {}), options.dl_specs(), "this download"),
             "service_options": check_options(
-                real_options(raw_service_options or {}, {}),
+                real_options(raw_service_options or {}, {}, dl=False),
                 (known or {}).get(raw_service or "") if known is not None else None,
                 "this download",
                 free=True,
