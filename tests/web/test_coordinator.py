@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import importlib
+import json
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -583,6 +584,14 @@ def test_build_app_isolated_coordinators_restore_distinct_stores_and_independent
     admitted_b = coord_b.job_store().admit(req_b, job_id="20260601-100000-bbbbbb")
     assert isinstance(admitted_b, jobs.Added)
 
+    launched: list[tuple[JobCoordinator | None, str | None, list[int] | None]] = []
+
+    def fake_run_sync(ids=None, **kw):
+        launched.append((kw.get("coordinator"), kw.get("batch"), ids))
+        return None
+
+    monkeypatch.setattr(web, "run_sync", fake_run_sync)
+
     # Register a single lightweight test loop on each coordinator to verify independent server teardown.
     async def idle_loop() -> None:
         await asyncio.sleep(60)
@@ -599,9 +608,12 @@ def test_build_app_isolated_coordinators_restore_distinct_stores_and_independent
         await server_a.start_server()
         await server_b.start_server()
         try:
+            assert (coord_a, admitted_a.job_id, [101]) in launched
+            assert (coord_b, admitted_b.job_id, [202]) in launched
             assert admitted_a.job_id in coord_a.paused_jobs
             assert admitted_a.job_id not in coord_b.paused_jobs
             assert admitted_a.job_id not in web.COORDINATOR.paused_jobs
+            assert not web.sonarr_sync.running_jobs
             assert coord_a.loops.active_count() == 1
             assert coord_b.loops.active_count() == 1
 
@@ -858,3 +870,1045 @@ def test_admit_download_honors_custom_coordinator_capacity_limit(tmp_path: Path,
     assert isinstance(web.admit_download(store, req1, "20260601-100000-000001", coordinator=custom), jobs.Added)
     refused = web.admit_download(store, req2, "20260601-100000-000002", coordinator=custom)
     assert isinstance(refused, jobs.Refused)
+
+
+# ---- Per-coordinator execution isolation tests (Issue #139) ----
+
+
+def _make_isolated_app_env(
+    web,
+    root: Path,
+    *,
+    api_key: str,
+    service_tag: str,
+    tvdb_id: int,
+    title_id: str,
+    engine: FakeEngine,
+):
+    import hashlib
+
+    auth = {
+        "password": web.hash_password("password1234"),
+        "secret": f"secret-{api_key}",
+        "api_key": hashlib.sha256(api_key.encode()).hexdigest(),
+    }
+    coord = JobCoordinator(data_dir=root, engine=engine)
+    coord.config_store.write(
+        {
+            "auth": auth,
+            "settings": {
+                "downloads": str(root / "downloads"),
+                "sonarr_url": f"http://sonarr-{service_tag.lower()}.local",
+                "sonarr_api_key": f"key-{service_tag.lower()}",
+                "download_only": True,
+            },
+            "series": {
+                tvdb_id: {
+                    "service": service_tag,
+                    "title": title_id,
+                    "download_only": True,
+                }
+            },
+        }
+    )
+    app = web.build_app(coordinator=coord, register_loops=False)
+    cookie = web.session_value(auth)
+    return coord, app, {web.SESSION_COOKIE: cookie}
+
+
+def _wait_until(predicate, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    assert predicate()
+
+
+def test_two_isolated_apps_admit_execute_pause_resume_stop_and_delete_independently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+
+    gate_a_started = threading.Event()
+    gate_a_release = threading.Event()
+    gate_b_started = threading.Event()
+    gate_b_cancelled = threading.Event()
+
+    def make_engine(
+        tag: str,
+        *,
+        on_start: threading.Event,
+        release: threading.Event | None = None,
+        on_cancel: threading.Event | None = None,
+    ) -> FakeEngine:
+        eng = FakeEngine(services=[{"tag": tag, "options": []}])
+        jobs_state: dict[str, dict] = {}
+        counter = [0]
+
+        def start_job(service: str, title_id: str, options: dict | None = None, **_kw):
+            counter[0] += 1
+            jid = f"{tag.lower()}-job-{counter[0]}"
+            opts = dict(options or {})
+            jobs_state[jid] = {
+                "job_id": jid,
+                "service": service,
+                "title_id": title_id,
+                "status": "downloading",
+                "output_dir": opts.get("output_dir", ""),
+                "wanted": list(opts.get("wanted") or []),
+                "output_files": [],
+            }
+            on_start.set()
+            return SimpleNamespace(job_id=jid)
+
+        def get_job(job_id: str, **_kw):
+            rec = jobs_state[job_id]
+            if rec["status"] == "cancelled":
+                return dict(rec)
+            if release is not None and release.is_set() and rec["status"] != "completed":
+                out_dir = Path(rec["output_dir"])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                wanted = (rec["wanted"] or ["S01E01"])[0]
+                video = out_dir / f"Show.{wanted}.mkv"
+                video.write_bytes(b"fake-mkv-payload")
+                rec["output_files"] = [str(video)]
+                rec["status"] = "completed"
+            return dict(rec)
+
+        def cancel_job(job_id: str, **_kw):
+            jobs_state[job_id]["status"] = "cancelled"
+            if on_cancel is not None:
+                on_cancel.set()
+            return {"status": "cancelled"}
+
+        eng.on_call("jobs.start", start_job)
+        eng.on_call("jobs.get", get_job)
+        eng.on_call("jobs.cancel", cancel_job)
+        return eng
+
+    engine_a = make_engine("ATVP", on_start=gate_a_started, release=gate_a_release)
+    engine_b = make_engine("NF", on_start=gate_b_started, on_cancel=gate_b_cancelled)
+
+    coord_a, app_a, cookies_a = _make_isolated_app_env(
+        web, tmp_path / "coord_a", api_key="key-a", service_tag="ATVP", tvdb_id=1001, title_id="show-a", engine=engine_a
+    )
+    coord_b, app_b, cookies_b = _make_isolated_app_env(
+        web, tmp_path / "coord_b", api_key="key-b", service_tag="NF", tvdb_id=2002, title_id="show-b", engine=engine_b
+    )
+
+    episode_catalog = {
+        101: {
+            "id": 101,
+            "seriesId": 1,
+            "seasonNumber": 1,
+            "episodeNumber": 1,
+            "title": "A1",
+            "series": {"tvdbId": 1001, "title": "Alpha Show"},
+        },
+        102: {
+            "id": 102,
+            "seriesId": 1,
+            "seasonNumber": 1,
+            "episodeNumber": 2,
+            "title": "A2",
+            "series": {"tvdbId": 1001, "title": "Alpha Show"},
+        },
+        103: {
+            "id": 103,
+            "seriesId": 1,
+            "seasonNumber": 1,
+            "episodeNumber": 3,
+            "title": "A3",
+            "series": {"tvdbId": 1001, "title": "Alpha Show"},
+        },
+        201: {
+            "id": 201,
+            "seriesId": 2,
+            "seasonNumber": 1,
+            "episodeNumber": 1,
+            "title": "B1",
+            "series": {"tvdbId": 2002, "title": "Beta Show"},
+        },
+        202: {
+            "id": 202,
+            "seriesId": 2,
+            "seasonNumber": 1,
+            "episodeNumber": 2,
+            "title": "B2",
+            "series": {"tvdbId": 2002, "title": "Beta Show"},
+        },
+    }
+
+    monkeypatch.setattr(sync, "chosen_episodes", lambda ids: [dict(episode_catalog[i]) for i in ids])
+    monkeypatch.setattr(sync, "root_folders", lambda: [])
+    monkeypatch.setattr(sync, "wrong_number", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sync, "by_title", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sync, "finalize", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sync, "check_audio", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sync, "check_subs", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sync, "lacks_preferred", lambda *_a, **_kw: "")
+    monkeypatch.setattr(sync, "after_download", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sync, "notify_series", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *_a, **_kw: "")
+
+    ui_headers = {"X-DownStream": "1"}
+
+    async def exercise() -> None:
+        async with (
+            TestClient(TestServer(app_a)) as client_a,
+            TestClient(TestServer(app_b)) as client_b,
+        ):
+            # 1. Admit and launch a 2-episode download on each isolated app simultaneously.
+            resp_a = await client_a.post(
+                "/api/ui/download",
+                json={"episodeIds": [101, 102]},
+                headers=ui_headers,
+                cookies=cookies_a,
+            )
+            assert resp_a.status == 200, await resp_a.text()
+            batch_a = (await resp_a.json())["job_id"]
+
+            resp_b = await client_b.post(
+                "/api/ui/download",
+                json={"episodeIds": [201, 202]},
+                headers=ui_headers,
+                cookies=cookies_b,
+            )
+            assert resp_b.status == 200, await resp_b.text()
+            batch_b = (await resp_b.json())["job_id"]
+
+            await asyncio.to_thread(_wait_until, lambda: gate_a_started.is_set() and gate_b_started.is_set())
+            await asyncio.to_thread(
+                _wait_until, lambda: len(coord_a.active_runs) == 1 and len(coord_b.active_runs) == 1
+            )
+
+            # Verify strict isolation while both workers are actively running.
+            assert batch_a in coord_a.running_jobs and batch_a not in coord_b.running_jobs
+            assert batch_b in coord_b.running_jobs and batch_b not in coord_a.running_jobs
+            assert not sync.running_jobs
+            assert not sync.waiting
+            assert not sync.EpisodeRun.active
+            assert not list(sync.RUNS_DIR.glob("*.json")) if sync.RUNS_DIR.exists() else True
+
+            counts_a = await (await client_a.get("/api/counts", cookies=cookies_a)).json()
+            counts_b = await (await client_b.get("/api/counts", cookies=cookies_b)).json()
+            assert counts_a["running"] == 1 and counts_a["queued"] == 1
+            assert counts_b["running"] == 1 and counts_b["queued"] == 1
+
+            runs_a_live = await (await client_a.get("/api/runs?live=1", cookies=cookies_a)).json()
+            runs_b_live = await (await client_b.get("/api/runs?live=1", cookies=cookies_b)).json()
+            assert {c["batch"] for c in runs_a_live} == {batch_a}
+            assert {c["batch"] for c in runs_b_live} == {batch_b}
+
+            # 2. join_job adds episode 103 only to coord_a's running batch (never coord_b or default).
+            assert await web.join_job(batch_a, 103, coordinator=coord_a) is True
+            assert await web.join_job(batch_a, 103, coordinator=coord_b) is False
+            assert "waiting-103" in coord_a.waiting
+            assert "waiting-103" not in coord_b.waiting
+            assert "waiting-103" not in sync.waiting
+
+            # 3. Pause and resume batch_a on app_a without affecting coord_b or process globals.
+            pause_resp = await client_a.post(f"/api/jobs/{batch_a}/pause", headers=ui_headers, cookies=cookies_a)
+            assert pause_resp.status == 200
+            assert (await pause_resp.json())["paused"] is True
+            assert batch_a in coord_a.paused_jobs
+            assert batch_b not in coord_b.paused_jobs
+            assert not sync.paused_jobs
+
+            resume_resp = await client_a.post(f"/api/jobs/{batch_a}/resume", headers=ui_headers, cookies=cookies_a)
+            assert resume_resp.status == 200
+            assert (await resume_resp.json())["paused"] is False
+            assert batch_a not in coord_a.paused_jobs
+
+            # 4. Stop batch_b on app_b; batch_a on app_a stays running unaffected.
+            stop_resp = await client_b.post(f"/api/jobs/{batch_b}/stop", headers=ui_headers, cookies=cookies_b)
+            assert stop_resp.status == 200, await stop_resp.text()
+            await asyncio.to_thread(_wait_until, lambda: gate_b_cancelled.is_set())
+            await asyncio.to_thread(
+                _wait_until, lambda: batch_b not in coord_b.running_jobs and not coord_b.active_runs
+            )
+            assert batch_a in coord_a.running_jobs
+            assert len(coord_a.active_runs) == 1
+
+            # 5. Let batch_a finish cleanly across all 3 episodes (101, 102, 103).
+            gate_a_release.set()
+            await asyncio.to_thread(
+                _wait_until, lambda: batch_a not in coord_a.running_jobs and not coord_a.active_runs
+            )
+            for t in list(coord_a.sync_threads) + list(coord_b.sync_threads):
+                await asyncio.to_thread(t.join, 5)
+
+            assert coord_a.job_store().get_job(batch_a).state == "completed"
+            assert coord_b.job_store().get_job(batch_b).state in jobs.TERMINAL_JOB_STATES
+            assert len(list(coord_a.runs_dir().glob("*.json"))) == 3
+            assert len(list(coord_b.runs_dir().glob("*.json"))) >= 2
+
+            # 6. Delete batch_b on app_b leaves batch_a's history intact, then delete batch_a on app_a.
+            del_b = await client_b.delete(f"/api/jobs/{batch_b}", headers=ui_headers, cookies=cookies_b)
+            assert del_b.status == 200, await del_b.text()
+            assert not list(coord_b.runs_dir().glob("*.json"))
+            assert len(list(coord_a.runs_dir().glob("*.json"))) == 3
+
+            del_a = await client_a.delete(f"/api/jobs/{batch_a}", headers=ui_headers, cookies=cookies_a)
+            assert del_a.status == 200, await del_a.text()
+            assert not list(coord_a.runs_dir().glob("*.json"))
+
+            # Default process globals stayed completely clean throughout.
+            assert not sync.running_jobs
+            assert not sync.waiting
+            assert not sync.paused_jobs
+            assert not sync.reserved_starts
+            assert not sync.EpisodeRun.active
+            assert not (sync.RUNS_DIR.exists() and list(sync.RUNS_DIR.glob("*.json")))
+
+    asyncio.run(exercise())
+
+
+def test_two_isolated_apps_v1_downloads_grouped_audio_and_start_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+
+    coord_a, app_a, cookies_a = _make_isolated_app_env(
+        web,
+        tmp_path / "v1_a",
+        api_key="v1-key-a",
+        service_tag="ATVP",
+        tvdb_id=3001,
+        title_id="show-v1-a",
+        engine=FakeEngine(services=[{"tag": "ATVP"}]),
+    )
+    coord_b, app_b, cookies_b = _make_isolated_app_env(
+        web,
+        tmp_path / "v1_b",
+        api_key="v1-key-b",
+        service_tag="NF",
+        tvdb_id=3002,
+        title_id="show-v1-b",
+        engine=FakeEngine(services=[{"tag": "NF"}]),
+    )
+
+    sync_a_entered = threading.Event()
+    sync_a_release = threading.Event()
+    sync_b_entered = threading.Event()
+    sync_b_release = threading.Event()
+    main_calls: list[tuple[JobCoordinator, list[int] | None, str | None, bool, str]] = []
+
+    def fake_main(episode_ids=None, **kw):
+        coord = kw.get("coordinator") or sync.COORDINATOR
+        main_calls.append((coord, episode_ids, kw.get("batch"), bool(kw.get("replace")), kw.get("audio", "")))
+        if episode_ids is None:
+            if coord is coord_a:
+                sync_a_entered.set()
+                assert sync_a_release.wait(5)
+            elif coord is coord_b:
+                sync_b_entered.set()
+                assert sync_b_release.wait(5)
+        return 0
+
+    def fake_sonarr_get(path: str, **params):
+        assert path == "episode"
+        eps = []
+        for ep_id in params.get("episodeIds") or []:
+            if ep_id == 501:
+                eps.append({"id": 501, "hasFile": False})
+            else:
+                eps.append(
+                    {
+                        "id": ep_id,
+                        "hasFile": True,
+                        "episodeFile": {"mediaInfo": {"audioStreams": [{"language": "fr"}]}},
+                    }
+                )
+        return eps
+
+    monkeypatch.setattr(sync, "main", fake_main)
+    monkeypatch.setattr(sync, "sonarr_get", fake_sonarr_get)
+    monkeypatch.setattr(sync, "no_cdm", lambda *_a, **_kw: "")
+
+    async def exercise() -> None:
+        async with (
+            TestClient(TestServer(app_a)) as client_a,
+            TestClient(TestServer(app_b)) as client_b,
+        ):
+            # Cross-coordinator API key must be rejected.
+            bad_auth = await client_a.post(
+                "/api/v1/downloads",
+                json={"episodeIds": [501]},
+                headers={"X-Api-Key": "v1-key-b"},
+            )
+            assert bad_auth.status == 401
+
+            # 1. Single v1 download admission (admit_v1_download) on app_a only.
+            v1_single = await client_a.post(
+                "/api/v1/downloads",
+                json={"episodeIds": [601]},
+                headers={"X-Api-Key": "v1-key-a"},
+            )
+            assert v1_single.status == 200, await v1_single.text()
+            single_body = await v1_single.json()
+            assert single_body["outcome"] == "added"
+            assert coord_a.job_store().get_job(single_body["job_id"]) is not None
+            assert coord_b.job_store().get_job(single_body["job_id"]) is None
+            assert sync.job_store().get_job(single_body["job_id"]) is None
+
+            # 2. Grouped audio v1 download (admit_v1_grouped_downloads) on app_b only.
+            v1_grouped = await client_b.post(
+                "/api/v1/downloads",
+                json={"episodeIds": [501, 502], "audio": "fr"},
+                headers={"X-Api-Key": "v1-key-b"},
+            )
+            assert v1_grouped.status == 200, await v1_grouped.text()
+            grouped_body = await v1_grouped.json()
+            assert grouped_body["outcome"] == "added"
+            assert len(grouped_body["job_ids"]) == 2
+            for jid in grouped_body["job_ids"]:
+                assert coord_b.job_store().get_job(jid) is not None
+                assert coord_a.job_store().get_job(jid) is None
+                assert sync.job_store().get_job(jid) is None
+
+            # 3. Concurrent /api/sync (start_sync) on both isolated apps independently.
+            sync_a = await client_a.post("/api/sync", headers={"X-DownStream": "1"}, cookies=cookies_a)
+            assert sync_a.status == 200
+            await asyncio.to_thread(_wait_until, sync_a_entered.is_set)
+
+            # Second /api/sync on app_a conflicts (409), while app_b starts independently (200) and default stays idle.
+            sync_a_dup = await client_a.post("/api/sync", headers={"X-DownStream": "1"}, cookies=cookies_a)
+            assert sync_a_dup.status == 409
+            assert web.running() is False
+            assert web.running(coord_a) is True
+            assert web.running(coord_b) is False
+
+            sync_b = await client_b.post("/api/sync", headers={"X-DownStream": "1"}, cookies=cookies_b)
+            assert sync_b.status == 200
+            await asyncio.to_thread(_wait_until, sync_b_entered.is_set)
+            assert web.running(coord_b) is True
+            assert web.running() is False
+
+            sync_a_release.set()
+            sync_b_release.set()
+            for t in list(coord_a.sync_threads) + list(coord_b.sync_threads):
+                await asyncio.to_thread(t.join, 5)
+
+            assert any(c is coord_a and ids == [601] for c, ids, *_ in main_calls)
+            assert any(c is coord_b and ids == [501] and audio == "fr" for c, ids, _b, _r, audio in main_calls)
+            assert any(c is coord_b and ids == [502] and rep and audio == "fr" for c, ids, _b, rep, audio in main_calls)
+            assert all(c is not sync.COORDINATOR for c, *_ in main_calls)
+            assert not sync.running_jobs
+
+    asyncio.run(exercise())
+
+
+def test_isolated_resume_queue_and_pause_resume_launch_durable_records_per_coordinator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+
+    def make_direct_engine(tag: str) -> FakeEngine:
+        eng = FakeEngine(services=[{"tag": tag, "options": []}])
+        jobs_state: dict[str, dict] = {}
+
+        def start_job(service: str, title_id: str, options: dict | None = None, **_kw):
+            jid = f"direct-{tag.lower()}-1"
+            out_dir = Path((options or {})["output_dir"])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            video = out_dir / "movie.mkv"
+            video.write_bytes(b"video")
+            jobs_state[jid] = {
+                "job_id": jid,
+                "status": "completed",
+                "output_files": [str(video)],
+            }
+            return SimpleNamespace(job_id=jid)
+
+        eng.on_call("jobs.start", start_job)
+        eng.on_call("jobs.get", lambda jid, **_kw: dict(jobs_state[jid]))
+        return eng
+
+    coord_a, app_a, cookies_a = _make_isolated_app_env(
+        web,
+        tmp_path / "resume_a",
+        api_key="res-a",
+        service_tag="ATVP",
+        tvdb_id=4001,
+        title_id="show-res-a",
+        engine=FakeEngine(services=[{"tag": "ATVP"}]),
+    )
+    coord_b, _app_b, _cookies_b = _make_isolated_app_env(
+        web,
+        tmp_path / "resume_b",
+        api_key="res-b",
+        service_tag="NF",
+        tvdb_id=4002,
+        title_id="show-res-b",
+        engine=make_direct_engine("NF"),
+    )
+
+    # Pre-seed coord_a with a paused Sonarr job, and coord_b with an active direct download job.
+    req_a = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 701),), {"kind": "manual"}, None)
+    admitted_a = coord_a.job_store().admit(req_a, job_id="20260601-120000-111111")
+    assert isinstance(admitted_a, jobs.Added)
+    coord_a.job_store().set_job_paused(admitted_a.job_id, True)
+
+    direct_req = jobs.DirectDownloadRequest(
+        "NF",
+        "title-99",
+        (jobs.DirectItemRequest("item-1", None, "Movie"),),
+        output_dir=str(coord_b.settings_snapshot().downloads / "direct-out"),
+    ).to_normalized_request(coord_b.settings_snapshot().downloads)
+    direct_req = __import__("dataclasses").replace(
+        direct_req,
+        effective_options={**direct_req.effective_options, "options": {}, "service_options": {}},
+    )
+    admitted_b = coord_b.job_store().admit(direct_req, job_id="20260601-120000-222222")
+    assert isinstance(admitted_b, jobs.Added)
+
+    monkeypatch.setattr(sync, "no_cdm", lambda *_a, **_kw: "")
+
+    # 1. resume_queue(coord_b) launches the direct worker strictly on coord_b and completes into coord_b's runs_dir.
+    assert web.resume_queue(coord_b) == 1
+    for t in list(coord_b.sync_threads):
+        t.join(timeout=5)
+    assert coord_b.job_store().get_job(admitted_b.job_id).state == "completed"
+    assert len(list(coord_b.runs_dir().glob("*.json"))) == 1
+    assert not list(coord_a.runs_dir().glob("*.json")) if coord_a.runs_dir().exists() else True
+    assert not (sync.RUNS_DIR.exists() and list(sync.RUNS_DIR.glob("*.json")))
+    assert not sync.running_jobs
+    assert not sync.EpisodeRun.active
+
+    # 2. Resuming coord_a's paused job via HTTP launches its durable worker on coord_a (not default).
+    resumed_calls: list[tuple[JobCoordinator, list[int] | None, str | None]] = []
+    resumed_done = threading.Event()
+
+    def fake_main(episode_ids=None, **kw):
+        coord = kw.get("coordinator") or sync.COORDINATOR
+        resumed_calls.append((coord, episode_ids, kw.get("batch")))
+        resumed_done.set()
+        return 0
+
+    monkeypatch.setattr(sync, "main", fake_main)
+    coord_a.paused_jobs.add(admitted_a.job_id)
+
+    async def exercise_resume() -> None:
+        async with TestClient(TestServer(app_a)) as client_a:
+            # First pause_all then resume_all shouldn't touch default coordinator.
+            r_pause_all = await client_a.post("/api/jobs/pause-all", headers={"X-DownStream": "1"}, cookies=cookies_a)
+            assert r_pause_all.status == 200
+            assert coord_a.pause_all_active is True
+            assert sync.pause_all_active is False
+
+            r_resume_all = await client_a.post("/api/jobs/resume-all", headers={"X-DownStream": "1"}, cookies=cookies_a)
+            assert r_resume_all.status == 200
+            assert coord_a.pause_all_active is False
+            await asyncio.to_thread(_wait_until, resumed_done.is_set)
+            for t in list(coord_a.sync_threads):
+                await asyncio.to_thread(t.join, 5)
+
+    asyncio.run(exercise_resume())
+    assert (coord_a, [701], admitted_a.job_id) in resumed_calls
+    assert all(c is coord_a for c, *_ in resumed_calls)
+    assert not sync.running_jobs
+
+
+def test_isolated_audio_add_adopts_retained_attempt_without_resubmitting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+
+    submitted_default: list[tuple[str, str]] = []
+    submitted_a: list[tuple[str, str]] = []
+    fetched_a: list[str] = []
+
+    default_engine = FakeEngine(services=[{"tag": "ATVP"}])
+    default_engine.on_call(
+        "jobs.start",
+        lambda service, title_id, **_kw: submitted_default.append((service, title_id)),
+    )
+    monkeypatch.setattr(sync, "ENGINE", default_engine)
+
+    engine_a = FakeEngine(services=[{"tag": "ATVP"}])
+    engine_a.on_call(
+        "jobs.start",
+        lambda service, title_id, **_kw: submitted_a.append((service, title_id)),
+    )
+
+    coord_a, _app_a, _cookies_a = _make_isolated_app_env(
+        web,
+        tmp_path / "audio_a",
+        api_key="aud-a",
+        service_tag="ATVP",
+        tvdb_id=5001,
+        title_id="show-audio-a",
+        engine=engine_a,
+    )
+    coord_b, _app_b, _cookies_b = _make_isolated_app_env(
+        web,
+        tmp_path / "audio_b",
+        api_key="aud-b",
+        service_tag="NF",
+        tvdb_id=5002,
+        title_id="show-audio-b",
+        engine=FakeEngine(services=[{"tag": "NF"}]),
+    )
+
+    # Set up library path mapping on coord_a's config so library_file resolves inside tmp_path.
+    lib_root = tmp_path / "audio_a" / "library"
+    lib_root.mkdir(parents=True, exist_ok=True)
+    existing_video = lib_root / "Show.S01E01.ATVP.mkv"
+    existing_video.write_bytes(b"original-video")
+    cfg_a = coord_a.config_store.read_copy()
+    cfg_a["settings"]["library_sonarr_root"] = "/tv"
+    cfg_a["settings"]["library_local_root"] = str(lib_root)
+    coord_a.config_store.write(cfg_a)
+
+    ep = {
+        "id": 801,
+        "seriesId": 51,
+        "seasonNumber": 1,
+        "episodeNumber": 1,
+        "episodeFileId": 9001,
+        "series": {"id": 51, "tvdbId": 5001, "title": "Audio Show"},
+    }
+    ep_file = {
+        "id": 9001,
+        "path": "/tv/Show.S01E01.ATVP.mkv",
+        "sceneName": "Show.S01E01.ATVP.WEB-DL.mkv",
+    }
+
+    # Pre-seed durable audio_add job on coord_a with a retained attempt_job_id.
+    item = jobs.episode_item(None, 801)
+    req = jobs.NormalizedJobRequest(
+        None,
+        None,
+        (item,),
+        {"kind": "audio_add", "audio": "fr"},
+        None,
+    )
+    batch = "20260602-120000-111111"
+    admitted = coord_a.job_store().admit(req, job_id=batch)
+    assert isinstance(admitted, jobs.Added)
+    coord_a.job_store().start_child_attempt(batch, item.id, "retained-audio-1", backend="")
+
+    with sync.on_coordinator(coord_a):
+        out_dir = sync.episode_folder(ep)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    audio_file = out_dir / "track.mka"
+    audio_file.write_bytes(b"french-audio")
+    (out_dir / sync.AUDIO_ADD).touch()
+
+    def get_job_a(jid: str, **_kw):
+        fetched_a.append(jid)
+        assert jid == "retained-audio-1"
+        return {
+            "job_id": jid,
+            "status": "completed",
+            "output_files": [str(audio_file)],
+        }
+
+    engine_a.on_call("jobs.get", get_job_a)
+
+    def fake_sonarr_get(path: str, **params):
+        if path == "episodefile/9001":
+            return ep_file
+        if path == "episode":
+            return [ep]
+        raise AssertionError(f"Unexpected sonarr_get({path!r}, {params!r})")
+
+    def fake_mkv_run(cmd, *_a, **_kw):
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_bytes(b"muxed-video-with-fr")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    imported: list[tuple[int, Path, bool]] = []
+    monkeypatch.setattr(sync, "sonarr_get", fake_sonarr_get)
+    monkeypatch.setattr(sync, "chosen_episodes", lambda ids: [ep] if ids == [801] else [])
+    monkeypatch.setattr(sync, "duration_of", lambda _p: 1200.0)
+    monkeypatch.setattr(sync, "mkv_tracks", lambda _p: [])
+    monkeypatch.setattr(sync, "default_flags", lambda _m, _t, _w: ([], []))
+    monkeypatch.setattr(sync, "mkv_run", fake_mkv_run)
+    monkeypatch.setattr(
+        sync,
+        "import_episode",
+        lambda episode, folder, *, replace=False: imported.append((episode["id"], folder, replace)),
+    )
+    monkeypatch.setattr(sync, "note_upgrade", lambda *_a, **_kw: None)
+
+    thread = web.add_audio_soon([801], "fr", batch=batch, coordinator=coord_a)
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    # Adopted retained attempt on coord_a without submitting a replacement on either engine.
+    assert "retained-audio-1" in fetched_a
+    assert submitted_a == []
+    assert submitted_default == []
+    assert imported == [(801, out_dir, True)]
+    assert coord_a.job_store().get_job(batch).state == "completed"
+    assert len(list(coord_a.runs_dir().glob("*.json"))) == 1
+    assert not (coord_b.runs_dir().exists() and list(coord_b.runs_dir().glob("*.json")))
+    assert not (sync.RUNS_DIR.exists() and list(sync.RUNS_DIR.glob("*.json")))
+    assert not sync.running_jobs
+
+
+def test_isolated_inbox_webhook_terminal_and_null_card_resilience(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+
+    engine_a = FakeEngine(services=[{"tag": "ATVP", "name": "Apple TV+"}])
+    coord_a, app_a, cookies_a = _make_isolated_app_env(
+        web,
+        tmp_path / "iso_a",
+        api_key="iso-a",
+        service_tag="ATVP",
+        tvdb_id=6001,
+        title_id="show-iso-a",
+        engine=engine_a,
+    )
+    coord_b, app_b, cookies_b = _make_isolated_app_env(
+        web,
+        tmp_path / "iso_b",
+        api_key="iso-b",
+        service_tag="NF",
+        tvdb_id=6002,
+        title_id="show-iso-b",
+        engine=FakeEngine(services=[{"tag": "NF", "name": "Netflix"}]),
+    )
+
+    # 1. after_download webhook reads URL from run's coordinator, not default settings.
+    default_cfg = sync.COORDINATOR.config_store.read_copy()
+    default_cfg.setdefault("settings", {})["after_download_url"] = "http://default.example/hook"
+    sync.COORDINATOR.config_store.write(default_cfg)
+    sync.SETTINGS["after_download_url"] = "http://default.example/hook"
+
+    cfg_a = coord_a.config_store.read_copy()
+    cfg_a.setdefault("settings", {})["after_download_url"] = "http://coord-a.example/hook"
+    coord_a.config_store.write(cfg_a)
+
+    posted_hooks: list[tuple[str, dict]] = []
+    hook_done = threading.Event()
+
+    def fake_post(url: str, *, json=None, **_kw):
+        posted_hooks.append((url, json))
+        hook_done.set()
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(sync.requests, "post", fake_post)
+    monkeypatch.setattr(sync, "sonarr_get", lambda *_a, **_kw: {"path": "/tv/Show/S01E01.mkv"})
+
+    ep_a = {
+        "id": 601,
+        "seriesId": 61,
+        "seasonNumber": 1,
+        "episodeNumber": 1,
+        "title": "Pilot",
+        "series": {"id": 61, "tvdbId": 6001, "title": "Iso Show A"},
+    }
+    run_a = sync.EpisodeRun(ep_a, {"service": "ATVP"}, "manual", "S01E01", None, coordinator=coord_a)
+    run_a.finish("downloaded")
+    sync.after_download(ep_a, {"service": "ATVP"}, run_a, ["/tv/Show/S01E01.mkv"], True)
+    assert hook_done.wait(timeout=5)
+    assert len(posted_hooks) == 1
+    assert posted_hooks[0][0] == "http://coord-a.example/hook"
+
+    # 2. Isolated inbox / audio-question visibility and mutation across /api/inbox, /api/v1/notifications, /api/counts.
+    with sync.on_coordinator(coord_a):
+        sync.ask_audio(ep_a, {"service": "ATVP"}, "fr", {"sceneName": "Other.Release.mkv"})
+
+    # 3. Terminal log isolation: write distinct logs for the same run_id in default vs coord_a.
+    today = datetime.now(timezone.utc).strftime("%Y%m%d")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    shared_run_id = f"{today}-120000-000001-6001-S01E01"
+    sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    (sync.RUNS_DIR / f"{shared_run_id}.log").write_bytes(b"DEFAULT-LOG-SECRET")
+    (sync.RUNS_DIR / f"{shared_run_id}.json").write_text(
+        json.dumps({"id": shared_run_id, "outcome": "downloaded", "ended": now_iso})
+    )
+    coord_a.runs_dir().mkdir(parents=True, exist_ok=True)
+    (coord_a.runs_dir() / f"{shared_run_id}.log").write_bytes(b"COORD-A-LOG")
+    (coord_a.runs_dir() / f"{shared_run_id}.json").write_text(
+        json.dumps({"id": shared_run_id, "outcome": "downloaded", "ended": now_iso})
+    )
+
+    # 4. Null JSON run-card file must not abort startup reconciliation probe OR EpisodeRun fold_attempts/fold_checks.
+    (coord_a.runs_dir() / f"{today}-120001-000002-6001-S01E01.json").write_text("null")
+    null_item = jobs.episode_item(None, 601)
+    null_req = jobs.NormalizedJobRequest(None, None, (null_item,), {"kind": "manual"}, None)
+    null_batch = "20260602-120500-111111"
+    admitted_null = coord_a.job_store().admit(null_req, job_id=null_batch)
+    assert isinstance(admitted_null, jobs.Added)
+    coord_a.job_store().start_child_attempt(null_batch, null_item.id, "retained-null-1", backend="")
+    coord_a.job_store().set_job_paused(null_batch, True)
+    engine_a.on_call(
+        "jobs.get",
+        lambda jid, **_kw: {"job_id": jid, "status": "downloading"} if jid == "retained-null-1" else {},
+    )
+    monkeypatch.setattr(web, "launch_durable_records", lambda records, **_kw: len(records))
+    assert web.resume_queue(coord_a) == 1
+    # EpisodeRun construction (take_over_failures via retry) and finish (fold_checks) also tolerate the null card cleanly.
+    run_null = sync.EpisodeRun(ep_a, {"service": "ATVP"}, "retry", "S01E01", null_batch, coordinator=coord_a)
+    run_null.finish("downloaded")
+    assert run_null.card["outcome"] == "downloaded"
+
+    # Episode locks are isolated per coordinator even when the folder basename matches.
+    same_folder = tmp_path / "downloader-6001-S01E01"
+    with sync.on_coordinator(coord_a), sync.episode_lock(same_folder) as mine_a:
+        assert mine_a is True
+        with sync.on_coordinator(coord_b), sync.episode_lock(same_folder) as mine_b:
+            assert mine_b is True
+
+    # Broadcast episode cache invalidation on EpisodeRun.finish clears only the owning coordinator's cache.
+    sync._broadcast_episodes[("", 1)] = (time.monotonic(), [{"id": 1}])
+    coord_a.broadcast_episodes_cache[("", 1)] = (time.monotonic(), [{"id": 2}])
+    run_cache = sync.EpisodeRun(ep_a, {"service": "ATVP"}, "manual", "S01E01", None, coordinator=coord_a)
+    run_cache.finish("downloaded")
+    assert coord_a.broadcast_episodes_cache == {}
+    assert ("", 1) in sync._broadcast_episodes
+    sync._broadcast_episodes.clear()
+
+    # 5. Sonarr series cache, release_slot timezone, and service listing / sent notifications stay coordinator-scoped.
+    cfg_a_tz = coord_a.config_store.read_copy()
+    cfg_a_tz["settings"]["timezone"] = "Australia/Melbourne"
+    coord_a.config_store.write(cfg_a_tz)
+    monkeypatch.setattr(sync, "LOCAL", ZoneInfo("UTC"))
+    with sync.on_coordinator(coord_a):
+        slot_a = sync.release_slot(
+            {"release_time": "22:00"},
+            {"airDateUtc": "2026-06-02T10:00:00Z"},
+        )
+    assert slot_a is not None
+    assert str(slot_a.tzinfo) == "Australia/Melbourne"
+    assert (slot_a.hour, slot_a.minute) == (22, 0)
+
+    def fake_series_get(path: str, *, connection=None, **_kw):
+        assert path == "series"
+        url = connection[0] if connection else ""
+        if "coord-a" in url:
+            return [{"id": 11, "tvdbId": 7777}]
+        return [{"id": 22, "tvdbId": 7777}]
+
+    cfg_a_url = coord_a.config_store.read_copy()
+    cfg_a_url["settings"]["sonarr_url"] = "http://coord-a.sonarr"
+    coord_a.config_store.write(cfg_a_url)
+    cfg_b_url = coord_b.config_store.read_copy()
+    cfg_b_url["settings"]["sonarr_url"] = "http://coord-b.sonarr"
+    coord_b.config_store.write(cfg_b_url)
+    monkeypatch.setattr(sync, "sonarr_get", fake_series_get)
+    with sync.on_coordinator(coord_a):
+        series_a = sync.sonarr_series({7777})
+    with sync.on_coordinator(coord_b):
+        series_b = sync.sonarr_series({7777})
+    assert series_a[7777]["id"] == 11
+    assert series_b[7777]["id"] == 22
+
+    # Service list written on coord_a is served by /api/probe/6001 on app_a and NOT on app_b.
+    with sync.on_coordinator(coord_a):
+        web.keep_service_list(
+            6001,
+            {"service": "ATVP", "title": "show-iso-a"},
+            {"available": {}, "titles": [{"key": "S01E01", "name": "Pilot"}]},
+        )
+
+    async def exercise_http() -> None:
+        async with (
+            TestClient(TestServer(app_a)) as client_a,
+            TestClient(TestServer(app_b)) as client_b,
+        ):
+            inbox_a = await (await client_a.get("/api/inbox", cookies=cookies_a)).json()
+            inbox_b = await (await client_b.get("/api/inbox", cookies=cookies_b)).json()
+            assert len(inbox_a["items"]) == 1
+            assert inbox_a["unread"] == 1
+            assert inbox_b["items"] == []
+            assert sync.read_inbox()["items"] == []
+
+            counts_a = await (await client_a.get("/api/counts", cookies=cookies_a)).json()
+            counts_b = await (await client_b.get("/api/counts", cookies=cookies_b)).json()
+            assert counts_a["audio_questions"] == 1
+            assert counts_b["audio_questions"] == 0
+
+            v1_notif_a = await (await client_a.get("/api/v1/notifications", headers={"X-Api-Key": "iso-a"})).json()
+            v1_notif_b = await (await client_b.get("/api/v1/notifications", headers={"X-Api-Key": "iso-b"})).json()
+            assert v1_notif_a["unread"] == 1
+            assert len(v1_notif_a["items"]) == 1
+            assert v1_notif_b["items"] == []
+
+            # Marking read on app_a updates only app_a.
+            marked_a = await (
+                await client_a.post("/api/inbox/read", headers={"X-DownStream": "1"}, cookies=cookies_a)
+            ).json()
+            assert marked_a["unread"] == 0
+
+            # /api/probe/{tvdb} and /api/notifications/sent are isolated per coordinator.
+            probe_a = await (await client_a.get("/api/probe/6001", cookies=cookies_a)).json()
+            probe_b = await (await client_b.get("/api/probe/6001", cookies=cookies_b)).json()
+            assert probe_a is not None and probe_a["title"] == "show-iso-a"
+            assert probe_b is None
+
+            # Quiet-hours notification written via sync.notify() is seen by /api/notifications/sent and flushed by send_held().
+            local_now = datetime.now(ZoneInfo("Australia/Melbourne"))
+            quiet_from = (local_now - timedelta(hours=1)).strftime("%H:%M")
+            quiet_to = (local_now + timedelta(hours=1)).strftime("%H:%M")
+            with sync.on_coordinator(coord_a):
+                sync.notify(
+                    {"success": True, "quiet": {"from": quiet_from, "to": quiet_to}},
+                    "success",
+                    "Queued A",
+                    "Body A",
+                )
+            sent_a = await (await client_a.get("/api/notifications/sent", cookies=cookies_a)).json()
+            sent_b = await (await client_b.get("/api/notifications/sent", cookies=cookies_b)).json()
+            assert sent_a["held"] == 1
+            assert sent_b["held"] == 0
+            with sync.on_coordinator(coord_a):
+                sync.send_held({"success": True})
+            sent_a_after = await (await client_a.get("/api/notifications/sent", cookies=cookies_a)).json()
+            assert sent_a_after["held"] == 0
+
+            # Terminal streams coord_a's log, never default's log.
+            origin = f"http://{client_a.host}:{client_a.port}"
+            cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies_a.items())
+            async with client_a.ws_connect(
+                f"/api/terminal?run={shared_run_id}",
+                headers={"Origin": origin, "Cookie": cookie_hdr},
+            ) as ws:
+                chunks = [msg.data async for msg in ws if msg.type == web.web.WSMsgType.BINARY]
+            assert b"".join(chunks) == b"COORD-A-LOG"
+
+    asyncio.run(exercise_http())
+
+
+def test_isolated_push_approvals_leftovers_audio_fallback_and_proxy_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+
+    coord_a, app_a, cookies_a = _make_isolated_app_env(
+        web,
+        tmp_path / "ext_a",
+        api_key="ext-a",
+        service_tag="ATVP",
+        tvdb_id=7001,
+        title_id="show-ext-a",
+        engine=FakeEngine(services=[{"tag": "ATVP"}]),
+    )
+    coord_b, app_b, cookies_b = _make_isolated_app_env(
+        web,
+        tmp_path / "ext_b",
+        api_key="ext-b",
+        service_tag="NF",
+        tvdb_id=7002,
+        title_id="show-ext-b",
+        engine=FakeEngine(services=[{"tag": "NF"}]),
+    )
+
+    # 1. Per-coordinator push() isolation and memoization.
+    assert coord_a.push() is coord_a.push()
+    assert coord_a.push() is not coord_b.push()
+    assert coord_a.push() is not sync.PUSH
+
+    # 2. Populated non-default run_approvals() and run_authentications() return scoped copies.
+    coord_a._approvals["run-a"] = {"run": "run-a", "service": "ATVP", "message": "Approve A"}
+    coord_a._authentications["run-a"] = {"service": "ATVP", "observation": {"state": "waiting"}}
+    coord_b._approvals["run-b"] = {"run": "run-b", "service": "NF", "message": "Approve B"}
+    coord_b._authentications["run-b"] = {"service": "NF", "observation": {"state": "error"}}
+
+    # Returned copies must not alias internal coordinator state.
+    a_approvals = coord_a.run_approvals()
+    a_auths = coord_a.run_authentications()
+    a_approvals[0]["message"] = "mutated"
+    a_auths[0]["observation"]["state"] = "mutated"
+    assert coord_a._approvals["run-a"]["message"] == "Approve A"
+    assert coord_a._authentications["run-a"]["observation"]["state"] == "waiting"
+
+    # 3. Leftover recovery reads and deletes within coord_a's downloads directory only.
+    folder_name = "downloader-7001-S01E01"
+    leftover_dir_a = coord_a.settings_snapshot().downloads / folder_name
+    leftover_dir_a.mkdir(parents=True, exist_ok=True)
+    (leftover_dir_a / "Show.S01E01.mkv").write_bytes(b"video-a")
+
+    # 4. add_or_download fallback preserves explicit coordinator when audio merge falls back.
+    fallback_calls: list[tuple[list[int], JobCoordinator | None]] = []
+    monkeypatch.setattr(web, "try_add_audio", lambda *_a, **_kw: "fallback")
+    monkeypatch.setattr(
+        web,
+        "run_sync",
+        lambda ids, **kw: fallback_calls.append((list(ids), kw.get("coordinator"))),
+    )
+    web.add_or_download(901, "fr", True, coordinator=coord_a)
+    assert fallback_calls == [([901], coord_a)]
+
+    # 5. Default proxy trust must not bypass isolated app sign-in.
+    sync.SETTINGS["proxy_auth_from"] = "127.0.0.1/32"
+    sync.SETTINGS["proxy_auth_header"] = "Remote-User"
+
+    async def exercise() -> None:
+        async with (
+            TestClient(TestServer(app_a)) as client_a,
+            TestClient(TestServer(app_b)) as client_b,
+        ):
+            # Default proxy header must be rejected on isolated app_a (proxy auth disabled there).
+            unauth = await client_a.get("/api/counts", headers={"Remote-User": "admin"})
+            assert unauth.status == 401
+
+            # Push subscribe via HTTP on app_a stays isolated from app_b and default sync.PUSH.
+            sub_resp = await client_a.post(
+                "/api/push/subscribe",
+                json={
+                    "subscription": {
+                        "endpoint": "https://push.example/sub-a",
+                        "keys": {"p256dh": "a" * 32, "auth": "b" * 16},
+                    },
+                    "label": "Device A",
+                },
+                headers={"X-DownStream": "1"},
+                cookies=cookies_a,
+            )
+            assert sub_resp.status == 200, await sub_resp.text()
+            assert (await sub_resp.json())["devices"] == 1
+            assert len(coord_a.push().subscriptions()) == 1
+            assert coord_b.push().subscriptions() == []
+            assert sync.PUSH.subscriptions() == []
+
+            # /api/counts and /api/busy report only each coordinator's approvals and authentications.
+            counts_a = await (await client_a.get("/api/counts", cookies=cookies_a)).json()
+            counts_b = await (await client_b.get("/api/counts", cookies=cookies_b)).json()
+            assert counts_a["approvals"] == [{"run": "run-a", "service": "ATVP", "message": "Approve A"}]
+            assert counts_b["approvals"] == [{"run": "run-b", "service": "NF", "message": "Approve B"}]
+
+            busy_a = await (await client_a.get("/api/busy", cookies=cookies_a)).json()
+            busy_b = await (await client_b.get("/api/busy", cookies=cookies_b)).json()
+            assert busy_a["approvals"] == [{"run": "run-a", "service": "ATVP", "message": "Approve A"}]
+            assert busy_a["authentication"] == [{"service": "ATVP", "observation": {"state": "waiting"}}]
+            assert busy_b["approvals"] == [{"run": "run-b", "service": "NF", "message": "Approve B"}]
+            assert busy_b["authentication"] == [{"service": "NF", "observation": {"state": "error"}}]
+            assert sync.EpisodeRun.approvals() == []
+            assert sync.EpisodeRun.authentications() == []
+
+            # /api/leftovers and /api/leftovers/delete operate on coord_a's downloads only.
+            left_a = await (await client_a.get("/api/leftovers", cookies=cookies_a)).json()
+            left_b = await (await client_b.get("/api/leftovers", cookies=cookies_b)).json()
+            assert [item["folder"] for item in left_a["items"]] == [folder_name]
+            assert left_b["items"] == []
+
+            del_left = await client_a.post(
+                "/api/leftovers/delete",
+                json={"folder": folder_name},
+                headers={"X-DownStream": "1"},
+                cookies=cookies_a,
+            )
+            assert del_left.status == 200, await del_left.text()
+            assert not leftover_dir_a.exists()
+
+    asyncio.run(exercise())

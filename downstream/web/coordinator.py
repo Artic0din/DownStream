@@ -38,6 +38,7 @@ from downstream.downloader.core.engine import (
 from downstream.web import jobs
 from downstream.web.config_store import ConfigStore, SettingsSnapshot
 from downstream.web.files import no_credentials
+from downstream.web.push import Push
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
 DEFAULT_ASKED_AT_ONCE = 20
@@ -242,6 +243,28 @@ class JobCoordinator:
         self.whole_syncs: list[threading.Thread] = []
         self.last_sync: datetime | None = None
 
+        # Per-coordinator active EpisodeRun tracking and sweep isolation.
+        self.active_runs: set[str] = set()
+        self._approvals: dict[str, dict[str, str]] = {}
+        self._approval_lock = threading.Lock()
+        self._authentications: dict[str, dict[str, Any]] = {}
+        self._authentication_lock = threading.Lock()
+        self.sweep_lock = threading.Lock()
+        self.instance_failed: dict[str, str] = {}
+        self.imported_at: dict[tuple[str, int], float] = {}
+        self.title_matches: dict[tuple[Any, ...], tuple[float, dict[str, Any] | None]] = {}
+        self.root_folders_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self.broadcast_episodes_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
+        self.series_by_tvdb: dict[str, tuple[float, dict[int, dict[str, Any]]]] = {}
+        self.series_connection: dict[str, tuple[Any, ...]] = {}
+        self.held_state: dict[str, Any] = {"pushed": None, "failures": 0, "tried": None}
+        self.auth_cleanup_state: dict[str, Any] = {"retry_at": 0.0, "retry_index": 0, "retry_owners": ()}
+        self.busy_episodes: set[str] = set()
+        self.busy_lock = threading.Condition()
+        self._cards_cache: tuple[int, list[dict[str, Any]]] = (0, [])
+        self._push_lock = threading.Lock()
+        self._push: Push | None = None
+
         # Per-server download slot fairness state (guarded by slots Condition).
         self.slot_jobs: dict[str, list[str]] = {}
         self.slot_line: dict[str, list[str]] = {}
@@ -291,6 +314,13 @@ class JobCoordinator:
 
     def settings_snapshot(self) -> SettingsSnapshot:
         return self.config_store.settings_snapshot()
+
+    def push(self) -> Push:
+        """Return this coordinator's scoped web-push subscription store."""
+        with self._push_lock:
+            if self._push is None:
+                self._push = Push(self.data_dir())
+            return self._push
 
     @property
     def engine(self) -> SyncEngine:
@@ -594,6 +624,16 @@ class JobCoordinator:
         with self.slots:
             active = self.slot_active
             return sum(active.values()) if isinstance(active, dict) else len(active)
+
+    def run_approvals(self) -> list[dict[str, str]]:
+        """Return active in-memory approval notices for runs owned by this coordinator."""
+        with self._approval_lock:
+            return [dict(approval) for approval in self._approvals.values()]
+
+    def run_authentications(self) -> list[dict[str, Any]]:
+        """Return active in-memory authentication lifecycle notices for runs owned by this coordinator."""
+        with self._authentication_lock:
+            return [{**item, "observation": dict(item["observation"])} for item in self._authentications.values()]
 
     # ---- Pause / resume / options / queue commands ----
 
