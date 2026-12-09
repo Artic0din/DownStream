@@ -20,7 +20,7 @@ from downstream.downloader.core.api.http import DASHBOARD_PREFIX, request_secret
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import HEALTH_ROUTE, APIErrorCode
-from downstream.downloader.core.services import Services
+from downstream.downloader.core.services import CandidateServiceMetadata, Services
 
 _account_counters: dict[str, int] = {}
 
@@ -172,18 +172,43 @@ def shared_key_client(request: KeyPolicy | web.Request) -> str | None:
     return request.headers.get("X-Client-Id", "")[:64] or None
 
 
-def validate_server_accounts(app_config: Any = None) -> dict[str, Any]:
+def validate_server_accounts(
+    app_config: Any = None,
+    *,
+    resolve_candidate_services: bool | None = None,
+    candidate_services: CandidateServiceMetadata | None = None,
+) -> dict[str, Any]:
     """Check ``serve.server_accounts`` at startup or reload; raise ValueError on a bad shape or unknown profile."""
     cfg = config if app_config is None else app_config
     accounts = (cfg.serve or {}).get("server_accounts") or {}
     if not isinstance(accounts, dict):
         raise ValueError("serve.server_accounts must be a mapping of service tag to accounts")
+    candidate_metadata: CandidateServiceMetadata | None = candidate_services
+    has_candidate_dirs = getattr(getattr(cfg, "directories", None), "services", None) is not None
+    if candidate_services is not None:
+        use_candidate = True
+    elif resolve_candidate_services is False:
+        use_candidate = False
+    elif resolve_candidate_services is True:
+        use_candidate = has_candidate_dirs
+    else:
+        use_candidate = (
+            app_config is not None
+            and getattr(cfg, "directories", None) is not config.directories
+            and has_candidate_dirs
+        )
     for tag, spec in accounts.items():
         if spec is True:
             continue
         if not isinstance(spec, dict) or not spec:
             raise ValueError(f"serve.server_accounts.{tag}: expected true or a mapping of profile to regions")
-        creds = (cfg.credentials or {}).get(Services.get_tag(str(tag)))
+        if use_candidate:
+            if candidate_metadata is None:
+                candidate_metadata = CandidateServiceMetadata.from_directories(cfg.directories)
+            canonical_tag = candidate_metadata.get_tag(str(tag))
+        else:
+            canonical_tag = Services.get_tag(str(tag))
+        creds = (cfg.credentials or {}).get(canonical_tag)
         for profile, regions in spec.items():
             members = [regions] if isinstance(regions, str) else regions if isinstance(regions, list) else []
             if not members or not all(
@@ -193,10 +218,10 @@ def validate_server_accounts(app_config: Any = None) -> dict[str, Any]:
                     f"serve.server_accounts.{tag}.{profile}: expected a two-letter country code, a list of them, "
                     "or global (quote codes like 'no')"
                 )
-            cookie_file = cfg.directories.cookies / Services.get_tag(str(tag)) / f"{profile}.txt"
+            cookie_file = cfg.directories.cookies / canonical_tag / f"{profile}.txt"
             if not (isinstance(creds, dict) and profile in creds) and not cookie_file.exists():
                 raise ValueError(
-                    f"serve.server_accounts.{tag}.{profile}: no such profile under credentials.{tag} "
+                    f"serve.server_accounts.{tag}.{profile}: no such profile under credentials.{canonical_tag} "
                     f"and no cookie file at {cookie_file}"
                 )
     return accounts

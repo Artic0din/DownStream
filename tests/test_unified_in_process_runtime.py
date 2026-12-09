@@ -1378,3 +1378,234 @@ async def test_unified_reload_validates_serve_config_and_evicts_revoked_key_cach
     finally:
         core_config_mod.config.__dict__.clear()
         core_config_mod.config.__dict__.update(orig_cfg_dict)
+
+
+async def test_reload_resolves_newly_added_service_alias_in_server_accounts_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Issue #136: single downstream.yaml edit adding directories.services + serve.server_accounts.<alias> reloads cleanly without mutating live Services on failure."""
+    import sys
+
+    import downstream.services as services_pkg
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core import services as services_mod
+    from downstream.downloader.core.api import auth_policy
+    from downstream.downloader.core.engine import EmbeddedEngine
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    cfg_dir = tmp_path / "alias_reload_cfg"
+    cfg_dir.mkdir()
+    cfg_file = cfg_dir / "downstream.yaml"
+    cookies_dir = tmp_path / "alias_cookies"
+    (cookies_dir / "ALIASSVC").mkdir(parents=True)
+    (cookies_dir / "ALIASSVC" / "cookie_prof.txt").write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    extra_svc_root = tmp_path / "alias_extra_services"
+    new_svc_dir = extra_svc_root / "ALIASSVC"
+    new_svc_dir.mkdir(parents=True)
+    (new_svc_dir / "__init__.py").write_text(
+        "from downstream.downloader.core.service import Service\n"
+        "class ALIASSVC(Service):\n"
+        "    ALIASES = ('aliassvc', 'alias-plus')\n",
+        encoding="utf-8",
+    )
+
+    def _write_cfg(
+        *,
+        service_dirs: list[str] | None = None,
+        credentials: dict[str, Any] | None = None,
+        serve_section: dict[str, Any],
+    ) -> None:
+        directories: dict[str, Any] = {
+            "cache": str(tmp_path / "cache"),
+            "cookies": str(cookies_dir),
+            "downloads": str(tmp_path / "downloads"),
+            "temp": str(tmp_path / "temp"),
+            "logs": str(tmp_path / "logs"),
+            "wvds": str(tmp_path / "wvds"),
+            "prds": str(tmp_path / "prds"),
+        }
+        if service_dirs is not None:
+            directories["services"] = service_dirs
+        payload: dict[str, Any] = {"directories": directories, "serve": serve_section}
+        if credentials is not None:
+            payload["credentials"] = credentials
+        cfg_file.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    def _snapshot_registry() -> dict[str, Any]:
+        return {
+            "SERVICES": list(services_mod.SERVICES),
+            "MODULES": dict(services_mod.MODULES),
+            "ALIASES": dict(services_mod.ALIASES),
+            "LOAD_ERRORS": list(services_mod.LOAD_ERRORS),
+            "SHADOWED": list(services_mod.SHADOWED),
+            "DIRTY_REPOS": list(services_mod.DIRTY_REPOS),
+            "PENDING": set(services_mod.PENDING),
+            "PENDING_SINCE": dict(services_mod.PENDING_SINCE),
+            "LOADED_COMMITS": dict(services_mod.LOADED_COMMITS),
+            "pkg_has_aliassvc": hasattr(services_pkg, "ALIASSVC"),
+            "sys_has_aliassvc": "downstream.services.ALIASSVC" in sys.modules or "ALIASSVC" in sys.modules,
+        }
+
+    _write_cfg(serve_section={"api_secret": "alias-master-key"})
+    monkeypatch.setenv("DOWNSTREAM_CONFIG_DIR", str(cfg_file))
+    initial_cfg = core_config_mod.Config.from_yaml(cfg_file)
+    orig_cfg_dict = dict(core_config_mod.config.__dict__)
+    core_config_mod.config.__dict__.update(initial_cfg.__dict__)
+    monkeypatch.setattr(core_config_mod, "config_path", cfg_file)
+    monkeypatch.setattr(core_config_mod, "config_load_error", None)
+
+    orig_services = list(services_mod.SERVICES)
+    orig_modules = dict(services_mod.MODULES)
+    orig_aliases = dict(services_mod.ALIASES)
+    orig_load_errors = list(services_mod.LOAD_ERRORS)
+    orig_shadowed = list(services_mod.SHADOWED)
+    orig_dirty = list(services_mod.DIRTY_REPOS)
+    orig_pending = set(services_mod.PENDING)
+    orig_pending_since = dict(services_mod.PENDING_SINCE)
+    orig_loaded_commits = dict(services_mod.LOADED_COMMITS)
+
+    try:
+        app = create_app(
+            ui_routes=web_mod.UI_ROUTES,
+            v1_routes=web_mod.V1_ROUTES,
+            ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            ui_security_headers=web_mod.security_headers,
+        )
+
+        async with TestClient(TestServer(app)):
+            eng = app["engine"]
+            before_registry = _snapshot_registry()
+            assert "ALIASSVC" not in services_mod.Services.get_tags()
+            assert services_mod.Services.get_tag("alias-plus") == "alias-plus"
+
+            # 1. Failing validation (missing profile under distinct new alias) leaves live Services registry unmutated.
+            _write_cfg(
+                service_dirs=[str(extra_svc_root)],
+                credentials={"ALIASSVC": {"main": "u:p"}},
+                serve_section={
+                    "api_secret": "alias-master-key",
+                    "server_accounts": {"alias-plus": {"missing_prof": "us"}},
+                },
+            )
+            with pytest.raises(EngineError) as missing_err:
+                await eng.system.reload()
+            assert missing_err.value.code == APIErrorCode.INVALID_INPUT
+            assert "credentials.ALIASSVC" in missing_err.value.message
+            assert _snapshot_registry() == before_registry
+            assert services_mod.Services.get_tag("alias-plus") == "alias-plus"
+
+            # 2. Valid new-alias server_accounts paired with a restart-only topology change leaves live Services unmutated.
+            _write_cfg(
+                service_dirs=[str(extra_svc_root)],
+                credentials={"ALIASSVC": {"main": "u:p"}},
+                serve_section={
+                    "api_secret": "alias-master-key",
+                    "remote_only": True,
+                    "server_accounts": {"alias-plus": {"main": "us"}},
+                },
+            )
+            with pytest.raises(EngineError) as restart_err:
+                await eng.system.reload()
+            assert restart_err.value.code == APIErrorCode.CONFLICT
+            assert _snapshot_registry() == before_registry
+            assert services_mod.Services.get_tag("alias-plus") == "alias-plus"
+
+            # 3. Config-only SIGHUP reload (which does not reload Services) must not accept an unregistered alias.
+            _write_cfg(
+                service_dirs=[str(extra_svc_root)],
+                credentials={"ALIASSVC": {"main": "u:p"}},
+                serve_section={
+                    "api_secret": "alias-master-key",
+                    "server_accounts": {"alias-plus": {"main": "us"}},
+                },
+            )
+            sighup_outcome = app["server_runtime"].reload_from_path(cfg_file)
+            assert sighup_outcome.applied is False
+            assert _snapshot_registry() == before_registry
+
+            # 4. Single valid downstream.yaml edit adding directories.services + serve.server_accounts.<alias> succeeds via Engine.system.reload().
+            _write_cfg(
+                service_dirs=[str(extra_svc_root)],
+                credentials={"ALIASSVC": {"main": "u:p"}},
+                serve_section={
+                    "api_secret": "alias-master-key",
+                    "server_accounts": {"alias-plus": {"main": "us", "cookie_prof": "au"}},
+                },
+            )
+            result = await eng.system.reload()
+            assert "ALIASSVC" in result.changed_services
+            assert "ALIASSVC" in services_mod.Services.get_tags()
+            assert services_mod.Services.get_tag("alias-plus") == "ALIASSVC"
+            assert auth_policy.server_account_pool("ALIASSVC", "us") == ["main"]
+            assert auth_policy.server_account_pool("ALIASSVC", "au") == ["cookie_prof"]
+
+        # 4. Standalone EmbeddedEngine (no attached ServerRuntime) also resolves candidate aliases and preserves non-mutation on failure.
+        services_mod.SERVICES[:] = orig_services
+        services_mod.MODULES.clear()
+        services_mod.MODULES.update(orig_modules)
+        services_mod.ALIASES.clear()
+        services_mod.ALIASES.update(orig_aliases)
+        services_mod.LOAD_ERRORS[:] = orig_load_errors
+        services_mod.SHADOWED[:] = orig_shadowed
+        services_mod.DIRTY_REPOS[:] = orig_dirty
+        services_mod.PENDING.clear()
+        services_mod.PENDING.update(orig_pending)
+        services_mod.PENDING_SINCE.clear()
+        services_mod.PENDING_SINCE.update(orig_pending_since)
+        services_mod.LOADED_COMMITS.clear()
+        services_mod.LOADED_COMMITS.update(orig_loaded_commits)
+        for mod_name in ("ALIASSVC", "downstream.services.ALIASSVC"):
+            sys.modules.pop(mod_name, None)
+        if hasattr(services_pkg, "ALIASSVC"):
+            delattr(services_pkg, "ALIASSVC")
+
+        standalone = EmbeddedEngine()
+        before_standalone = _snapshot_registry()
+        _write_cfg(
+            service_dirs=[str(extra_svc_root)],
+            credentials={"ALIASSVC": {"main": "u:p"}},
+            serve_section={
+                "api_secret": "alias-master-key",
+                "server_accounts": {"alias-plus": {"nope": "us"}},
+            },
+        )
+        with pytest.raises(EngineError) as sa_err:
+            await standalone.system.reload()
+        assert sa_err.value.code == APIErrorCode.INVALID_INPUT
+        assert _snapshot_registry() == before_standalone
+
+        _write_cfg(
+            service_dirs=[str(extra_svc_root)],
+            credentials={"ALIASSVC": {"main": "u:p"}},
+            serve_section={
+                "api_secret": "alias-master-key",
+                "server_accounts": {"alias-plus": {"main": "us"}},
+            },
+        )
+        sa_result = await standalone.system.reload()
+        assert "ALIASSVC" in sa_result.changed_services
+        assert services_mod.Services.get_tag("alias-plus") == "ALIASSVC"
+    finally:
+        services_mod.SERVICES[:] = orig_services
+        services_mod.MODULES.clear()
+        services_mod.MODULES.update(orig_modules)
+        services_mod.ALIASES.clear()
+        services_mod.ALIASES.update(orig_aliases)
+        services_mod.LOAD_ERRORS[:] = orig_load_errors
+        services_mod.SHADOWED[:] = orig_shadowed
+        services_mod.DIRTY_REPOS[:] = orig_dirty
+        services_mod.PENDING.clear()
+        services_mod.PENDING.update(orig_pending)
+        services_mod.PENDING_SINCE.clear()
+        services_mod.PENDING_SINCE.update(orig_pending_since)
+        services_mod.LOADED_COMMITS.clear()
+        services_mod.LOADED_COMMITS.update(orig_loaded_commits)
+        for mod_name in ("ALIASSVC", "downstream.services.ALIASSVC"):
+            sys.modules.pop(mod_name, None)
+        if hasattr(services_pkg, "ALIASSVC"):
+            delattr(services_pkg, "ALIASSVC")
+        core_config_mod.config.__dict__.clear()
+        core_config_mod.config.__dict__.update(orig_cfg_dict)

@@ -388,6 +388,8 @@ def prepare_serve_config(
     explicit_wvd_devices: Sequence[Path] | None = None,
     explicit_prd_devices: Sequence[Path] | None = None,
     validate: bool = True,
+    resolve_candidate_services: bool = False,
+    candidate_services: services_module.CandidateServiceMetadata | None = None,
     log_policies: bool = False,
     logger: logging.Logger | None = None,
 ) -> PreparedServeConfig:
@@ -485,7 +487,11 @@ def prepare_serve_config(
                     directories=cfg.directories,
                 )
             )
-            server_accounts = validate_server_accounts(check_cfg)
+            server_accounts = validate_server_accounts(
+                check_cfg,
+                resolve_candidate_services=resolve_candidate_services,
+                candidate_services=candidate_services,
+            )
     else:
         raw_accounts = serve.get("server_accounts")
         if isinstance(raw_accounts, dict):
@@ -860,6 +866,8 @@ def apply_standalone_config_reload(
     config_path: Path | None = None,
     require_api_secret: bool = False,
     validate_accounts: bool = True,
+    resolve_candidate_services: bool = False,
+    candidate_services: services_module.CandidateServiceMetadata | None = None,
     strict_devices: bool = True,
     logger: logging.Logger | None = None,
 ) -> ConfigReloadOutcome:
@@ -877,6 +885,8 @@ def apply_standalone_config_reload(
             no_key=False,
             require_api_secret=require_api_secret,
             validate_accounts=validate_accounts,
+            resolve_candidate_services=resolve_candidate_services,
+            candidate_services=candidate_services,
             strict_devices=strict_devices,
             validate=True,
             logger=active_log,
@@ -1257,6 +1267,8 @@ class ServerRuntime:
         candidate_config: Any,
         *,
         config_path: Path | None = None,
+        resolve_candidate_services: bool = False,
+        candidate_services: services_module.CandidateServiceMetadata | None = None,
         logger: logging.Logger | None = None,
     ) -> ConfigReloadOutcome:
         """Validate ``candidate_config``, verify topology, swap live state atomically, and evict revoked keys."""
@@ -1281,6 +1293,8 @@ class ServerRuntime:
                     no_key=self._options.no_key,
                     require_api_secret=self._options.require_api_secret,
                     validate_accounts=self._options.validate_server_accounts,
+                    resolve_candidate_services=resolve_candidate_services,
+                    candidate_services=candidate_services,
                     strict_devices=self._options.strict_devices,
                     serve_widevine=self._options.serve_widevine,
                     serve_playready=self._options.serve_playready,
@@ -1295,6 +1309,8 @@ class ServerRuntime:
                 no_key=self._options.no_key,
                 require_api_secret=self._options.require_api_secret,
                 validate_accounts=self._options.validate_server_accounts,
+                resolve_candidate_services=resolve_candidate_services,
+                candidate_services=candidate_services,
                 strict_devices=self._options.strict_devices,
                 serve_widevine=self._options.serve_widevine,
                 serve_playready=self._options.serve_playready,

@@ -209,3 +209,350 @@ def test_profile_reaches_the_parent_ctx_params(monkeypatch):
     monkeypatch.setattr(handlers.Services, "load", staticmethod(lambda s: _lang_option_module()))
     svc = launch_session("OTHER", "t", {}, "work").service
     assert svc.parent_params["profile"] == "work"
+
+
+def _snapshot_services_registry():
+    import sys
+
+    import downstream.services as services_pkg
+    from downstream.downloader.core import services as services_mod
+
+    return {
+        "SERVICES": list(services_mod.SERVICES),
+        "MODULES": dict(services_mod.MODULES),
+        "ALIASES": dict(services_mod.ALIASES),
+        "LOAD_ERRORS": list(services_mod.LOAD_ERRORS),
+        "SHADOWED": list(services_mod.SHADOWED),
+        "DIRTY_REPOS": list(services_mod.DIRTY_REPOS),
+        "PENDING": set(services_mod.PENDING),
+        "PENDING_SINCE": dict(services_mod.PENDING_SINCE),
+        "LOADED_COMMITS": dict(services_mod.LOADED_COMMITS),
+        "pkg_attrs": set(vars(services_pkg)),
+        "service_sys_modules": {k for k in sys.modules if k.startswith("downstream.services.")},
+    }
+
+
+def test_validate_server_accounts_resolves_candidate_service_alias_without_mutating_registry(tmp_path):
+    from downstream.downloader.core.api.auth_policy import validate_server_accounts
+    from downstream.downloader.core.services import Services
+
+    extra_dir = tmp_path / "extra_services"
+    svc_dir = extra_dir / "CANDSVC"
+    svc_dir.mkdir(parents=True)
+    (svc_dir / "__init__.py").write_text(
+        "class CANDSVC:\n    ALIASES = ('candalias', 'Cand-Plus')\n",
+        encoding="utf-8",
+    )
+    cookies_dir = tmp_path / "cookies"
+    (cookies_dir / "CANDSVC").mkdir(parents=True)
+    (cookies_dir / "CANDSVC" / "cookie_prof.txt").write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    before = _snapshot_services_registry()
+    candidate_cfg = SimpleNamespace(
+        serve={
+            "server_accounts": {
+                "candalias": {"us_main": "us", "cookie_prof": "au"},
+                "CAND-PLUS": {"us_main": "global"},
+            }
+        },
+        credentials={"CANDSVC": {"us_main": "user:pass"}},
+        directories=SimpleNamespace(services=[extra_dir], cookies=cookies_dir, data=tmp_path / "data"),
+    )
+
+    result = validate_server_accounts(candidate_cfg)
+    assert result == candidate_cfg.serve["server_accounts"]
+    assert _snapshot_services_registry() == before
+
+    # Failing validation resolves the canonical tag for error reporting and never mutates live registry.
+    bad_cfg = SimpleNamespace(
+        serve={"server_accounts": {"candalias": {"ghost": "us"}}},
+        credentials={"CANDSVC": {"us_main": "user:pass"}},
+        directories=SimpleNamespace(services=[extra_dir], cookies=cookies_dir, data=tmp_path / "data"),
+    )
+    with pytest.raises(ValueError, match=r"credentials\.CANDSVC"):
+        validate_server_accounts(bad_cfg)
+    assert _snapshot_services_registry() == before
+    assert "CANDSVC" not in Services.get_tags()
+    assert Services.get_tag("candalias") == "candalias"
+
+
+def test_validate_server_accounts_candidate_alias_precedence_reexport_and_broken_sibling(tmp_path, monkeypatch):
+    from downstream.downloader.core import service_repo
+    from downstream.downloader.core import services as services_mod
+    from downstream.downloader.core.api.auth_policy import validate_server_accounts
+
+    # 1. Higher-priority candidate dir shadows a lower-priority dir and updates aliases;
+    #    a real tag beats another service's alias; broken siblings are skipped safely.
+    high_dir = tmp_path / "high"
+    low_dir = tmp_path / "low"
+    for d in (high_dir, low_dir):
+        d.mkdir()
+
+    (low_dir / "SVCA").mkdir()
+    (low_dir / "SVCA" / "__init__.py").write_text(
+        "class SVCA:\n    ALIASES = ('old_a', 'SVCB')\n",
+        encoding="utf-8",
+    )
+    (high_dir / "SVCA").mkdir()
+    (high_dir / "SVCA" / "__init__.py").write_text(
+        "EXTRA = ('new_a',)\n"
+        "class _Base:\n"
+        "    ALIASES: tuple[str, ...] = ('base_a',) + EXTRA\n"
+        "class SVCA(_Base):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (low_dir / "SVCB").mkdir()
+    (low_dir / "SVCB" / "__init__.py").write_text("class SVCB:\n    ALIASES = ()\n", encoding="utf-8")
+
+    # Re-exported service class from sibling module inside the same service package.
+    (high_dir / "REEXP").mkdir()
+    (high_dir / "REEXP" / "impl.py").write_text(
+        "class ReexpImpl:\n    ALIASES = ('reexp_alias',)\n",
+        encoding="utf-8",
+    )
+    (high_dir / "REEXP" / "__init__.py").write_text(
+        "from .impl import ReexpImpl as REEXP\n",
+        encoding="utf-8",
+    )
+
+    # Broken sibling services (syntax error and sys.exit) must not break validation or pollute LOAD_ERRORS.
+    (high_dir / "BROKEN_SYNTAX").mkdir()
+    (high_dir / "BROKEN_SYNTAX" / "__init__.py").write_text("def oops(:\n", encoding="utf-8")
+    (high_dir / "BROKEN_EXIT").mkdir()
+    (high_dir / "BROKEN_EXIT" / "__init__.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+
+    # Pre-cloned git repo spec under candidate repos_base resolves without invoking git.
+    repo_spec = "https://github.com/example/cand-services.git"
+    _, _, repo_slug = service_repo.parse_spec(repo_spec)
+    repo_clone = high_dir / "_repos" / repo_slug
+    (repo_clone / "REPOSVC").mkdir(parents=True)
+    (repo_clone / "REPOSVC" / "__init__.py").write_text(
+        "class REPOSVC:\n    ALIASES = ('repo_alias',)\n",
+        encoding="utf-8",
+    )
+
+    # Also test a service present in live registry but absent from candidate directories.services.
+    monkeypatch.setattr(services_mod, "SERVICES", [*services_mod.SERVICES, tmp_path / "LIVEONLY" / "__init__.py"])
+    monkeypatch.setattr(services_mod, "ALIASES", {**services_mod.ALIASES, "LIVEONLY": ("live_alias",)})
+
+    before = _snapshot_services_registry()
+    cookies_dir = tmp_path / "cookies"
+    cookies_dir.mkdir()
+    candidate_dirs = SimpleNamespace(
+        services=[high_dir, repo_spec, low_dir], cookies=cookies_dir, data=tmp_path / "data"
+    )
+
+    valid_cfg = SimpleNamespace(
+        serve={
+            "server_accounts": {
+                "new_a": {"p1": "us"},
+                "base_a": {"p1": "gb"},
+                "svcb": {"pb": "au"},
+                "reexp_alias": {"pr": "ca"},
+                "repo_alias": {"pg": "de"},
+            }
+        },
+        credentials={
+            "SVCA": {"p1": "u:p"},
+            "SVCB": {"pb": "u:p"},
+            "REEXP": {"pr": "u:p"},
+            "REPOSVC": {"pg": "u:p"},
+        },
+        directories=candidate_dirs,
+    )
+    validate_server_accounts(valid_cfg)
+    assert _snapshot_services_registry() == before
+
+    # Shadowed lower-priority alias 'old_a' no longer resolves to SVCA.
+    shadowed_cfg = SimpleNamespace(
+        serve={"server_accounts": {"old_a": {"p1": "us"}}},
+        credentials={"SVCA": {"p1": "u:p"}},
+        directories=candidate_dirs,
+    )
+    with pytest.raises(ValueError, match=r"old_a"):
+        validate_server_accounts(shadowed_cfg)
+
+    # Removed live-only service alias must NOT resolve against candidate directories.services.
+    removed_cfg = SimpleNamespace(
+        serve={"server_accounts": {"live_alias": {"p1": "us"}}},
+        credentials={"LIVEONLY": {"p1": "u:p"}},
+        directories=candidate_dirs,
+    )
+    with pytest.raises(ValueError, match=r"live_alias"):
+        validate_server_accounts(removed_cfg)
+    assert _snapshot_services_registry() == before
+
+
+def test_validate_server_accounts_ast_order_empty_base_loaded_local_and_symlink_loop(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from downstream.downloader.core import services as services_mod
+    from downstream.downloader.core.api.auth_policy import validate_server_accounts
+    from downstream.downloader.core.server_runtime import prepare_serve_config
+
+    svc_dir = tmp_path / "svcs"
+    svc_dir.mkdir()
+    cookies_dir = tmp_path / "cookies"
+    cookies_dir.mkdir()
+
+    # 1. Module constant rebound after class definition: only the pre-class value applies.
+    (svc_dir / "REBIND").mkdir()
+    (svc_dir / "REBIND" / "__init__.py").write_text(
+        "X = ('before_alias',)\nclass REBIND:\n    ALIASES = X\nX = ('after_alias',)\n",
+        encoding="utf-8",
+    )
+
+    # 2. First base explicitly defines empty ALIASES = (), shadowing second base's ALIASES.
+    (svc_dir / "EMPTYBASE").mkdir()
+    (svc_dir / "EMPTYBASE" / "__init__.py").write_text(
+        "class BaseEmpty:\n    ALIASES = ()\n"
+        "class BaseSecond:\n    ALIASES = ('blocked_alias',)\n"
+        "class EMPTYBASE(BaseEmpty, BaseSecond):\n    pass\n",
+        encoding="utf-8",
+    )
+
+    # 3. Already-loaded local plugin edited in place stays validated against its loaded class.
+    (svc_dir / "LOADED").mkdir()
+    loaded_init = svc_dir / "LOADED" / "__init__.py"
+    loaded_init.write_text("class LOADED:\n    ALIASES = ('disk_only_alias',)\n", encoding="utf-8")
+    monkeypatch.setattr(services_mod, "SERVICES", [*services_mod.SERVICES, loaded_init])
+    monkeypatch.setattr(services_mod, "MODULES", {**services_mod.MODULES, "LOADED": object()})
+    monkeypatch.setattr(services_mod, "ALIASES", {**services_mod.ALIASES, "LOADED": ("loaded_alias",)})
+
+    # 4. Symlink loop RuntimeError (Python 3.11 behavior) on one service does not abort scanning others.
+    (svc_dir / "ALOOP").mkdir()
+    loop_init = svc_dir / "ALOOP" / "__init__.py"
+    loop_init.write_text("from .loop import ALOOP\n", encoding="utf-8")
+    real_resolve = Path.resolve
+
+    def _resolve_with_loop(self, strict=False):
+        if self.name == "loop.py":
+            raise RuntimeError("Symlink loop from loop.py")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _resolve_with_loop)
+
+    dirs = SimpleNamespace(services=[svc_dir], cookies=cookies_dir, data=tmp_path / "data")
+    validate_server_accounts(
+        SimpleNamespace(
+            serve={"server_accounts": {"before_alias": {"p1": "us"}, "loaded_alias": {"p2": "gb"}}},
+            credentials={"REBIND": {"p1": "u:p"}, "LOADED": {"p2": "u:p"}},
+            directories=dirs,
+        )
+    )
+
+    for rejected_alias, cred_tag in (
+        ("after_alias", "REBIND"),
+        ("blocked_alias", "EMPTYBASE"),
+        ("disk_only_alias", "LOADED"),
+    ):
+        with pytest.raises(ValueError, match=rejected_alias):
+            validate_server_accounts(
+                SimpleNamespace(
+                    serve={"server_accounts": {rejected_alias: {"p1": "us"}}},
+                    credentials={cred_tag: {"p1": "u:p"}},
+                    directories=dirs,
+                )
+            )
+
+    # 5. Conditional ALIASES override in class body and diamond multiple inheritance are treated as unresolved.
+    (svc_dir / "CONDCLS").mkdir()
+    (svc_dir / "CONDCLS" / "__init__.py").write_text(
+        "class CONDCLS:\n    ALIASES = ('stale_cond',)\n    if True:\n        ALIASES = ('real_cond',)\n",
+        encoding="utf-8",
+    )
+    (svc_dir / "DIAMOND").mkdir()
+    (svc_dir / "DIAMOND" / "__init__.py").write_text(
+        "class Root:\n    ALIASES = ('root_alias',)\n"
+        "class Left(Root):\n    pass\n"
+        "class Right(Root):\n    ALIASES = ('right_alias',)\n"
+        "class DIAMOND(Left, Right):\n    pass\n",
+        encoding="utf-8",
+    )
+    for unproven_alias, cred_tag in (("stale_cond", "CONDCLS"), ("root_alias", "DIAMOND")):
+        with pytest.raises(ValueError, match=unproven_alias):
+            validate_server_accounts(
+                SimpleNamespace(
+                    serve={"server_accounts": {unproven_alias: {"p1": "us"}}},
+                    credentials={cred_tag: {"p1": "u:p"}},
+                    directories=dirs,
+                )
+            )
+
+    # 6. Switching an already-loaded service to a symlinked services dir triggers reload, so candidate source wins.
+    symlink_root = tmp_path / "svcs_link"
+    symlink_root.symlink_to(svc_dir)
+    validate_server_accounts(
+        SimpleNamespace(
+            serve={"server_accounts": {"disk_only_alias": {"p2": "gb"}}},
+            credentials={"LOADED": {"p2": "u:p"}},
+            directories=SimpleNamespace(services=[symlink_root], cookies=cookies_dir, data=tmp_path / "data"),
+        )
+    )
+
+    # 7. Flat first mixin without ALIASES falls through to second mixin; ALIASES += preserves class_env binding;
+    #    unchanged failed plugin in LOAD_ERRORS does not steal a working plugin's alias.
+    (svc_dir / "MIXINOK").mkdir()
+    (svc_dir / "MIXINOK" / "__init__.py").write_text(
+        "class EmptyMixin:\n    pass\n"
+        "class AliasMixin:\n    ALIASES = ('mixin_alias',)\n"
+        "class MIXINOK(EmptyMixin, AliasMixin):\n    pass\n",
+        encoding="utf-8",
+    )
+    (svc_dir / "AUGCHAIN").mkdir()
+    (svc_dir / "AUGCHAIN" / "__init__.py").write_text(
+        "class AUGCHAIN:\n    ALIASES = ('aug1',)\n    ALIASES += ('aug2',)\n    ALIASES = (*ALIASES, 'aug3')\n",
+        encoding="utf-8",
+    )
+    (svc_dir / "AAFAILED").mkdir()
+    failed_init = svc_dir / "AAFAILED" / "__init__.py"
+    failed_init.write_text("class AAFAILED:\n    ALIASES = ('shared_alias',)\n", encoding="utf-8")
+    (svc_dir / "ZZGOOD").mkdir()
+    (svc_dir / "ZZGOOD" / "__init__.py").write_text(
+        "class ZZGOOD:\n    ALIASES = ('shared_alias',)\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(services_mod, "SERVICES", [*services_mod.SERVICES, failed_init])
+    monkeypatch.setattr(services_mod, "LOAD_ERRORS", [*services_mod.LOAD_ERRORS, "AAFAILED: failed to import - boom"])
+
+    precomputed = services_mod.CandidateServiceMetadata.for_server_accounts(
+        dirs,
+        {
+            "server_accounts": {
+                "mixin_alias": {"p1": "us"},
+                "aug3": {"p2": "us"},
+                "shared_alias": {"p3": "us"},
+            }
+        },
+    )
+    assert precomputed is not None
+    validate_server_accounts(
+        SimpleNamespace(
+            serve={
+                "server_accounts": {
+                    "mixin_alias": {"p1": "us"},
+                    "aug3": {"p2": "us"},
+                    "shared_alias": {"p3": "us"},
+                }
+            },
+            credentials={"MIXINOK": {"p1": "u:p"}, "AUGCHAIN": {"p2": "u:p"}, "ZZGOOD": {"p3": "u:p"}},
+            directories=dirs,
+        ),
+        candidate_services=precomputed,
+    )
+
+    # 8. Startup prepare_serve_config defaults to live Services.get_tag (e.g. compiled/dynamic plugins).
+    monkeypatch.setattr(services_mod.Services, "get_tag", staticmethod(lambda s: "COMPILED" if s == "comp" else s))
+    startup_cfg = SimpleNamespace(
+        serve={"server_accounts": {"comp": {"p1": "us"}}},
+        credentials={"COMPILED": {"p1": "u:p"}},
+        directories=SimpleNamespace(
+            wvds=tmp_path / "wvds",
+            prds=tmp_path / "prds",
+            cookies=cookies_dir,
+            services=[svc_dir],
+            data=tmp_path / "data",
+        ),
+    )
+    prepared = prepare_serve_config(dict(startup_cfg.serve), app_config=startup_cfg, validate=True)
+    assert prepared.server_accounts == {"comp": {"p1": "us"}}

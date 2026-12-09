@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import inspect
 import logging
 import platform
@@ -7,7 +8,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,9 @@ from downstream.downloader.core.service_repo import (
     DirtyServiceRepo,
     head,
     is_repo_spec,
+    parse_spec,
     refresh_repo,
+    repos_base,
     resolve_service_repo,
 )
 from downstream.downloader.core.utilities import import_module_by_path
@@ -34,6 +37,443 @@ log = logging.getLogger("services")
 
 DIRTY_REPOS: list[str] = []
 SHADOWED: list[str] = []
+
+
+def _scan_service_dirs(service_dirs: Iterable[Path]) -> tuple[list[Path], list[str]]:
+    seen: dict[str, Path] = {}
+    shadowed: list[str] = []
+    for service_dir in service_dirs:
+        if not service_dir.is_dir():
+            continue
+        for path in service_dir.glob("*/__init__.py"):
+            if not path.is_file():
+                continue
+            tag = path.parent.stem
+            if tag.startswith("_"):
+                continue
+            if tag in seen:
+                shadowed.append(
+                    f"{tag}: using {redact_path(str(seen[tag]))}, ignoring duplicate {redact_path(str(path))}"
+                )
+            else:
+                seen[tag] = path
+    return sorted(seen.values(), key=lambda x: x.parent.stem), shadowed
+
+
+def discover_candidate_service_paths(service_entries: Any, *, data_dir: Path | None = None) -> list[Path]:
+    """Discover candidate ``TAG/__init__.py`` paths without cloning repos or mutating live globals."""
+    raw = list(service_entries) if isinstance(service_entries, (list, tuple)) else [service_entries]
+    service_dirs: list[Path] = []
+    base: Path | None = None
+    for entry in raw:
+        if not entry:
+            continue
+        if isinstance(entry, str) and is_repo_spec(entry):
+            if base is None:
+                base = repos_base(raw, data_dir=data_dir)
+            _, _, dest_name = parse_spec(entry)
+            dest = base / dest_name
+            if dest.is_dir():
+                service_dirs.append(dest)
+        else:
+            service_dirs.append(Path(entry).expanduser())
+    paths, _ = _scan_service_dirs(service_dirs)
+    return paths
+
+
+def _eval_static_str(node: ast.AST, env: Mapping[str, Any]) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        val = env.get(node.id)
+        return val if isinstance(val, str) else None
+    return None
+
+
+def _eval_static_strings(node: ast.AST, env: Mapping[str, Any]) -> tuple[str, ...] | None:
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        out: list[str] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                unpacked = _eval_static_strings(elt.value, env)
+                if unpacked is None:
+                    return None
+                out.extend(unpacked)
+            else:
+                item = _eval_static_str(elt, env)
+                if item is None:
+                    return None
+                out.append(item)
+        return tuple(out)
+    if isinstance(node, ast.Name):
+        val = env.get(node.id)
+        return val if isinstance(val, tuple) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_static_strings(node.left, env)
+        right = _eval_static_strings(node.right, env)
+        if left is None or right is None:
+            return None
+        return left + right
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"tuple", "list", "set", "frozenset"}
+        and not node.keywords
+    ):
+        if not node.args:
+            return ()
+        if len(node.args) == 1:
+            return _eval_static_strings(node.args[0], env)
+    return None
+
+
+_UNSET = object()
+
+
+def _resolve_relative_module_file(source_file: Path, package_root: Path, level: int, module: str | None) -> Path | None:
+    if level <= 0:
+        return None
+    base = source_file.parent
+    for _ in range(level - 1):
+        base = base.parent
+    rel_parts = module.split(".") if module else []
+    target = base.joinpath(*rel_parts)
+    candidates = [target.with_suffix(".py"), target / "__init__.py"] if rel_parts else [target / "__init__.py"]
+    try:
+        root_resolved = package_root.resolve()
+    except (OSError, RuntimeError):
+        return None
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved.is_relative_to(root_resolved) and resolved.is_file():
+            return resolved
+    return None
+
+
+def _collect_binding(stmt: ast.stmt, env: dict[str, Any]) -> None:
+    targets: list[ast.expr] = []
+    value: ast.expr | None = None
+    if isinstance(stmt, ast.Assign):
+        targets = stmt.targets
+        value = stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        targets = [stmt.target]
+        value = stmt.value
+    elif isinstance(stmt, ast.AugAssign):
+        if isinstance(stmt.target, ast.Name):
+            env.pop(stmt.target.id, None)
+        return
+    if value is None:
+        return
+    evaluated: Any = _eval_static_strings(value, env)
+    if evaluated is None:
+        evaluated = _eval_static_str(value, env)
+    for target in targets:
+        if isinstance(target, ast.Name):
+            if evaluated is None:
+                env.pop(target.id, None)
+            else:
+                env[target.id] = evaluated
+
+
+def _stmt_writes_aliases(stmt: ast.stmt) -> bool:
+    """True when a compound statement writes or deletes ``ALIASES`` outside nested scopes."""
+    stack: list[ast.AST] = list(ast.iter_child_nodes(stmt))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ALIASES" for t in node.targets):
+            return True
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "ALIASES":
+            return True
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "ALIASES":
+            return True
+        if isinstance(node, ast.Delete) and any(isinstance(t, ast.Name) and t.id == "ALIASES" for t in node.targets):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _extract_aliases_from_source(
+    path: Path,
+    class_name: str,
+    *,
+    package_root: Path | None = None,
+    _seen_files: frozenset[Path] = frozenset(),
+    _allow_unset: bool = False,
+) -> tuple[str, ...] | None | object:
+    """Statically extract ``ALIASES`` from a Service source file without executing it.
+
+    Returns a ``tuple[str, ...]`` when statically proven, ``()`` on unreadable/broken source
+    or when the class declares no aliases (or ``_UNSET`` when ``_allow_unset=True``), and
+    ``None`` when ``ALIASES`` or the class definition is dynamic/compiled/unprovable.
+    """
+    pkg_root = path.parent if package_root is None else package_root
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return ()
+    if resolved in _seen_files:
+        return None
+    seen_files = _seen_files | {resolved}
+
+    try:
+        source = resolved.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return ()
+    try:
+        tree = ast.parse(source, filename=str(resolved))
+    except (SyntaxError, ValueError):
+        return ()
+
+    classes: dict[
+        str,
+        tuple[
+            ast.ClassDef,
+            dict[str, Any],
+            dict[str, tuple[int, str | None, str]],
+            dict[str, Any],
+            frozenset[str],
+        ],
+    ] = {}
+    module_env: dict[str, Any] = {}
+    reexports: dict[str, tuple[int, str | None, str]] = {}
+    known_empty_bases: set[str] = {"object"}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            classes[stmt.name] = (
+                stmt,
+                dict(module_env),
+                dict(reexports),
+                dict(classes),
+                frozenset(known_empty_bases),
+            )
+            module_env.pop(stmt.name, None)
+            reexports.pop(stmt.name, None)
+            known_empty_bases.discard(stmt.name)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level > 0:
+                for alias in stmt.names:
+                    if alias.name != "*":
+                        bound = alias.asname or alias.name
+                        reexports[bound] = (stmt.level, stmt.module, alias.name)
+                        classes.pop(bound, None)
+                        module_env.pop(bound, None)
+                        known_empty_bases.discard(bound)
+            elif stmt.module == "downstream.downloader.core.service":
+                for alias in stmt.names:
+                    if alias.name == "Service":
+                        bound = alias.asname or alias.name
+                        known_empty_bases.add(bound)
+                        classes.pop(bound, None)
+                        reexports.pop(bound, None)
+                        module_env.pop(bound, None)
+        else:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        classes.pop(target.id, None)
+                        reexports.pop(target.id, None)
+                        known_empty_bases.discard(target.id)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+                classes.pop(stmt.target.id, None)
+                reexports.pop(stmt.target.id, None)
+                known_empty_bases.discard(stmt.target.id)
+            _collect_binding(stmt, module_env)
+
+    def _from_class(
+        entry: tuple[
+            ast.ClassDef,
+            dict[str, Any],
+            dict[str, tuple[int, str | None, str]],
+            dict[str, Any],
+            frozenset[str],
+        ],
+        visited: frozenset[int],
+    ) -> tuple[str, ...] | None | object:
+        cls_node, env_at_def, reexports_at_def, classes_at_def, empty_bases_at_def = entry
+        node_id = id(cls_node)
+        if node_id in visited:
+            return None
+        next_visited = visited | {node_id}
+        class_env = dict(env_at_def)
+        assigned = False
+        result: tuple[str, ...] | None = None
+        for stmt in cls_node.body:
+            if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "ALIASES":
+                rhs = _eval_static_strings(stmt.value, class_env) if isinstance(stmt.op, ast.Add) else None
+                result = result + rhs if assigned and result is not None and rhs is not None else None
+                assigned = True
+                if result is None:
+                    class_env.pop("ALIASES", None)
+                else:
+                    class_env["ALIASES"] = result
+                continue
+            if isinstance(stmt, ast.Delete) and any(
+                isinstance(t, ast.Name) and t.id == "ALIASES" for t in stmt.targets
+            ):
+                assigned = True
+                result = None
+                class_env.pop("ALIASES", None)
+                continue
+            if isinstance(stmt, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "ALIASES" for t in stmt.targets
+            ):
+                assigned = True
+                result = _eval_static_strings(stmt.value, class_env)
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "ALIASES"
+                and stmt.value is not None
+            ):
+                assigned = True
+                result = _eval_static_strings(stmt.value, class_env)
+            elif not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and _stmt_writes_aliases(
+                stmt
+            ):
+                assigned = True
+                result = None
+                class_env.pop("ALIASES", None)
+                continue
+            _collect_binding(stmt, class_env)
+        if assigned:
+            return result
+        explicit_bases = [b for b in cls_node.bases if not (isinstance(b, ast.Name) and b.id in empty_bases_at_def)]
+        if len(explicit_bases) > 1:
+            # Guard against diamond MRO divergence: only traverse flat multi-base mixins where no base has
+            # non-empty ancestors of its own; otherwise treat inherited ALIASES as unproven (None).
+            for base in explicit_bases:
+                if not isinstance(base, ast.Name) or base.id not in classes_at_def:
+                    return None
+                base_node, _, _, _, base_empty = classes_at_def[base.id]
+                if any(not (isinstance(gb, ast.Name) and gb.id in base_empty) for gb in base_node.bases):
+                    return None
+        for base in explicit_bases:
+            if not isinstance(base, ast.Name):
+                return None
+            if base.id in classes_at_def:
+                inherited = _from_class(classes_at_def[base.id], next_visited)
+                if inherited is not _UNSET:
+                    return inherited
+            elif base.id in reexports_at_def:
+                level, mod, orig = reexports_at_def[base.id]
+                target = _resolve_relative_module_file(resolved, pkg_root, level, mod)
+                if target is None:
+                    return None
+                inherited = _extract_aliases_from_source(
+                    target, orig, package_root=pkg_root, _seen_files=seen_files, _allow_unset=True
+                )
+                if inherited is not _UNSET:
+                    return inherited
+            else:
+                return None
+        return _UNSET
+
+    if class_name in classes:
+        resolved_aliases = _from_class(classes[class_name], frozenset())
+        if resolved_aliases is _UNSET and not _allow_unset:
+            return ()
+        return resolved_aliases
+    if class_name in reexports:
+        level, mod, orig = reexports[class_name]
+        target_path = _resolve_relative_module_file(resolved, pkg_root, level, mod)
+        if target_path is None:
+            return None
+        return _extract_aliases_from_source(
+            target_path, orig, package_root=pkg_root, _seen_files=seen_files, _allow_unset=_allow_unset
+        )
+    return None
+
+
+def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] | None:
+    """Return live ``ALIASES[tag]`` (or ``()`` for a failed plugin) when reload will leave ``tag`` untouched."""
+    with RELOAD_LOCK:
+        is_loaded = tag in MODULES and tag in ALIASES
+        is_failed = not is_loaded and tag in failed_tags(LOAD_ERRORS)
+        if not is_loaded and not is_failed:
+            return None
+        # Match EmbeddedSystem.reload()'s path-equality check (old_paths[t] != new_paths[t]):
+        # switching to a symlink path triggers a reimport, so only exact Path equality keeps the live state.
+        live_match = next((live_path for live_path in SERVICES if live_path.parent.stem == tag), None)
+        if live_match != path:
+            return None
+        loaded_commit = LOADED_COMMITS.get(tag)
+        live_aliases: tuple[str, ...] = tuple(ALIASES[tag]) if is_loaded else ()
+    if loaded_commit:
+        source = path.parent.parent
+        if (source / ".git").exists():
+            cur_head = head(source)
+            if cur_head and cur_head != loaded_commit:
+                return None
+    return live_aliases
+
+
+def _candidate_service_aliases(path: Path) -> tuple[str, ...]:
+    tag = path.parent.stem
+    unchanged_live = _live_aliases_if_unchanged_reload(tag, path)
+    if unchanged_live is not None:
+        return unchanged_live
+    extracted = _extract_aliases_from_source(path, tag)
+    if isinstance(extracted, tuple):
+        return extracted
+    return ()
+
+
+class CandidateServiceMetadata:
+    """Read-only Service tag/alias view discovered from candidate ``directories.services`` paths."""
+
+    def __init__(self, paths: Iterable[Path]) -> None:
+        self._paths: tuple[Path, ...] = tuple(paths)
+        self._aliases_cache: dict[str, tuple[str, ...]] = {}
+
+    @classmethod
+    def from_directories(cls, directories: Any) -> CandidateServiceMetadata:
+        service_entries = getattr(directories, "services", None)
+        if service_entries is None:
+            return cls(())
+        data_dir = getattr(directories, "data", None)
+        return cls(discover_candidate_service_paths(service_entries, data_dir=data_dir))
+
+    @classmethod
+    def for_server_accounts(cls, directories: Any, serve: Any) -> CandidateServiceMetadata | None:
+        """Discover and pre-resolve aliases for ``serve.server_accounts`` off the event loop."""
+        if getattr(directories, "services", None) is None or not isinstance(serve, Mapping):
+            return None
+        accounts = serve.get("server_accounts")
+        if not isinstance(accounts, Mapping):
+            return None
+        tags_to_resolve = [
+            str(tag) for tag, spec in accounts.items() if spec is not True and isinstance(spec, dict) and spec
+        ]
+        if not tags_to_resolve:
+            return None
+        metadata = cls.from_directories(directories)
+        for tag in tags_to_resolve:
+            metadata.get_tag(tag)
+        return metadata
+
+    def get_tag(self, value: str) -> str:
+        value_lower = value.lower()
+        for path in self._paths:
+            tag = path.parent.stem
+            if value_lower == tag.lower():
+                return tag
+
+        for path in self._paths:
+            tag = path.parent.stem
+            aliases = self._aliases_cache.get(tag)
+            if aliases is None:
+                aliases = _candidate_service_aliases(path)
+                self._aliases_cache[tag] = aliases
+            if any(value_lower == alias.lower() for alias in aliases):
+                return tag
+
+        return value
 
 
 def discover_services() -> tuple[list[Path], list[str]]:
@@ -62,20 +502,7 @@ def discover_services() -> tuple[list[Path], list[str]]:
         else:
             service_dirs.append(Path(entry))
 
-    seen: dict[str, Path] = {}
-    shadowed: list[str] = []
-    for service_dir in service_dirs:
-        for path in service_dir.glob("*/__init__.py"):
-            tag = path.parent.stem
-            if tag.startswith("_"):
-                continue
-            if tag in seen:
-                shadowed.append(
-                    f"{tag}: using {redact_path(str(seen[tag]))}, ignoring duplicate {redact_path(str(path))}"
-                )
-            else:
-                seen[tag] = path
-    return sorted(seen.values(), key=lambda x: x.parent.stem), shadowed
+    return _scan_service_dirs(service_dirs)
 
 
 SERVICES, SHADOWED = discover_services()
@@ -678,4 +1105,4 @@ class Services(click.Group):
         return getattr(service, "VAULT_TAG", None) or tag
 
 
-__all__ = ("Services",)
+__all__ = ("CandidateServiceMetadata", "Services")
