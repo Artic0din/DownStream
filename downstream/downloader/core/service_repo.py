@@ -6,6 +6,7 @@ import shutil
 import subprocess  # nosec B404 - git is resolved via binaries.find, args are composed locally
 import time
 from pathlib import Path
+from typing import Any
 
 from downstream.downloader.core import binaries
 
@@ -82,24 +83,27 @@ def slug(url: str) -> str:
     return "__".join(p for p in cleaned.split("/") if p)
 
 
-def repos_base() -> Path:
+def repos_base(service_entries: Any = None, *, data_dir: Path | None = None) -> Path:
     """Where clones live: <first configured override services dir>/_repos, else <data>/services_repos."""
     from downstream.downloader.core.config import Config, config  # lazy: avoid config <-> service_repo import cycle
 
     builtin = Config._Directories.builtin_services.resolve()
-    entries = config.directories.services
-    if not isinstance(entries, list):
+    entries = config.directories.services if service_entries is None else service_entries
+    if not isinstance(entries, (list, tuple)):
         entries = [entries]
     for entry in entries:
+        if not entry:
+            continue
         if not (isinstance(entry, str) and is_repo_spec(entry)):
             candidate = Path(entry).expanduser()
             try:
                 if candidate.resolve() == builtin:
                     continue
-            except OSError:
+            except (OSError, RuntimeError):
                 pass
             return candidate / "_repos"
-    return config.directories.data / "services_repos"
+    resolved_data = Path(config.directories.data if data_dir is None else data_dir).expanduser()
+    return resolved_data / "services_repos"
 
 
 def resolve_service_repo(spec: str, *, ttl: int = DEFAULT_TTL, force: bool = False) -> Path | None:

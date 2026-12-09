@@ -258,10 +258,29 @@ class EmbeddedSystem:
 
                     if reloaded is not None:
                         server_runtime = self._runtime.server_runtime
+                        explicit_serve = (
+                            server_runtime.options.explicit_serve_cfg if server_runtime is not None else None
+                        )
+                        candidate_services = await asyncio.to_thread(
+                            services_module.CandidateServiceMetadata.for_server_accounts,
+                            reloaded.directories,
+                            reloaded.serve,
+                            explicit_serve,
+                        )
                         if server_runtime is not None:
-                            outcome = server_runtime.apply_config_reload(reloaded, config_path=cfg_path)
+                            outcome = server_runtime.apply_config_reload(
+                                reloaded,
+                                config_path=cfg_path,
+                                resolve_candidate_services=True,
+                                candidate_services=candidate_services,
+                            )
                         else:
-                            outcome = apply_standalone_config_reload(reloaded, config_path=cfg_path)
+                            outcome = apply_standalone_config_reload(
+                                reloaded,
+                                config_path=cfg_path,
+                                resolve_candidate_services=True,
+                                candidate_services=candidate_services,
+                            )
                         if not outcome.applied:
                             if outcome.restart_required:
                                 raise EngineError(
