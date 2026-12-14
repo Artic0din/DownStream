@@ -10472,6 +10472,68 @@ def test_a_title_tmdb_dates_to_an_episode_is_not_its_when_another_is_itself_titl
     ) == {"S09E01": 2}
 
 
+def test_a_title_tmdb_dates_to_the_wrong_episode_does_not_keep_it_from_its_own_title():
+    from downstream.web.web import match_by_title
+
+    ep = lambda id_, title, date: {
+        "id": id_,
+        "seasonNumber": 1,
+        "episodeNumber": id_,
+        "title": title,
+        "airDate": date,
+    }
+    got = lambda names, sonarr, tmdb: {
+        k: m["episodeId"]
+        for k, m in match_by_title(
+            [{"season": 9, "number": n, "name": name} for n, name in enumerate(names, 1)],
+            sonarr,
+            tmdb,
+        ).items()
+    }
+    rbt = [
+        ep(1, "Passed in Not Passed Out", "2024-05-01"),
+        ep(2, "Pretty Little Penny", "2026-11-05"),
+        ep(3, "Not Old and Silly", "2026-11-12"),
+    ]
+    dated = lambda name: [{"names": [name], "air_date": "2026-11-05", "season": 21, "number": 6}]  # episode 2's day
+    # TMDB dates Sonarr's "Not Old and Silly" (episode 3) to episode 2: the story title is still episode 2, not the
+    # 2024 episode its second story names, and "Not Old and Silly" is still episode 3 (#103)
+    listing = ["Pretty Little Penny/Passed in Not Passed Out", "Not Old and Silly"]
+    assert got(listing, rbt, dated("Not Old and Silly")) == {"S09E01": 2, "S09E02": 3}
+    assert got(listing[::-1], rbt, dated("Not Old and Silly")) == {"S09E01": 3, "S09E02": 2}  # in either order
+    assert got(listing, rbt, []) == {"S09E01": 2, "S09E02": 3}  # as without TMDB's title
+    # the same where only the first story, its number not the whole name's, fits the episode's own title
+    numbered = [ep(1, "Mobbed 5", "2024-05-01"), ep(2, "Night Shift 2", "2026-11-05"), rbt[2]]
+    assert got(["Night Shift 2/Mobbed 5", "Not Old and Silly"], numbered, dated("Not Old and Silly")) == {
+        "S09E01": 2,
+        "S09E02": 3,
+    }
+    # a title TMDB dates to an episode that Sonarr gives no other still keeps it from a name it only partly fits
+    assert got(
+        ["Pretty Little Penny/Passed in Not Passed Out", "Brand New Day"],
+        rbt,
+        dated("Brand New Day"),
+    ) == {"S09E01": 1, "S09E02": 2}
+    # one fitting a name only through a title TMDB dates to it is still kept from it by the title Sonarr gives another
+    shift = [ep(1, "Night Shift/Mobbed", "2026-11-01"), ep(2, "Something Else", "2026-11-05")]
+    assert got(
+        ["Night Shift / Mobbed", "Mobbed / Night Shift"],
+        shift,
+        dated("Night Shift/Mobbed"),
+    ) == {"S09E01": 1}
+    # a title only alike to the service's is no fit by Sonarr's own title: "Back in the Psych Ward", a third
+    # episode's title TMDB dates to it, does not keep Sonarr's exact "Back on the Psych Ward" from its title
+    ward = [
+        ep(1, "Back in the Psych Ward", "2026-11-05"),
+        ep(2, "Back on the Psych Ward", "2026-11-12"),
+        ep(3, "Not Old and Silly", "2026-11-19"),
+    ]
+    assert got(["Back on the Psych Ward", "Not Old and Silly"], ward, dated("Not Old and Silly")) == {
+        "S09E01": 2,
+        "S09E02": 3,
+    }
+
+
 def test_the_story_rules_never_replace_what_the_whole_title_finds():
     from downstream.web.web import match_by_title, stories
 
@@ -22902,6 +22964,84 @@ def test_bulk_retry_preserves_distinct_per_episode_settings(tmp_path, monkeypatc
         "audio": "fr",
         "extra": extra,
     }
+
+
+def _last_attempts_on_disk(web, cards: list[dict]) -> None:
+    runs_dir = web.sonarr_sync.RUNS_DIR
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for n, card in enumerate(cards):
+        (runs_dir / f"20261214-01{n:04}-001-111-S01E{n + 1:02}.json").write_text(json.dumps({"instance": "", **card}))
+
+
+def _fake_retry_starts(web, monkeypatch) -> tuple[list, list]:
+    import threading
+
+    starts, threads = [], []
+
+    def fake_run_sync(ids, **kw):
+        threads.append(threading.Thread())
+        starts.append((ids, kw["batch"], kw["numbering"], kw["replace"], kw["audio"], kw.get("after")))
+        return threads[-1]
+
+    monkeypatch.setattr(web, "run_sync", fake_run_sync)
+    monkeypatch.setattr(web, "cdm_refusal", lambda ids: "")
+    monkeypatch.setattr(web, "still_on_serve", lambda ids, name: "")
+    return starts, threads
+
+
+def test_a_series_retry_downloads_each_episode_as_its_own_last_attempt_asked(tmp_path, monkeypatch):
+    # "Retry every missing episode": its episodes come from different jobs, or none (#108)
+    web = reloaded_web(tmp_path, monkeypatch)
+    numbering = {"episode_map": {"S01E01": "S02E01"}}
+    _last_attempts_on_disk(
+        web,
+        [
+            {"episodeId": 70, "batch": "20261214-010000-aaaaaa", "numbering": numbering},
+            {"episodeId": 71, "batch": "20261214-020000-bbbbbb", "replace": True, "audio_override": "fr"},
+        ],
+    )
+    starts, threads = _fake_retry_starts(web, monkeypatch)
+
+    body = {"episodeIds": [70, 71, 72], "retry": True}
+    answer = json.loads(asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=body)))).body)
+
+    assert answer["outcome"] == "added"
+    batch = answer["job_id"]
+    assert starts == [
+        ([70], batch, numbering, False, "", None),
+        ([71], batch, None, True, "fr", threads[0]),
+        ([72], batch, None, False, "", threads[1]),  # never tried: the series' own numbering
+    ]
+    request = web.sonarr_sync.job_store().get_job(batch).request
+    assert [item.id for item in request.items] == ["sonarr:70", "sonarr:71", "sonarr:72"]
+    assert dict(request.options_for_item("sonarr:70")) == {"kind": "retry", "replace": False, "numbering": numbering}
+    assert dict(request.options_for_item("sonarr:71")) == {"kind": "retry", "replace": True, "audio": "fr"}
+    assert dict(request.options_for_item("sonarr:72")) == {"kind": "retry", "replace": False}
+
+
+def test_a_retry_of_more_episodes_than_asked_at_once_takes_one_slot(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    limit = web.ASKED_AT_ONCE
+    ids = list(range(100, 100 + limit + 5))
+    numbering = {"episode_map": {"S01E01": "S03E01"}}
+    _last_attempts_on_disk(web, [{"episodeId": ids[0], "batch": "20261214-010000-aaaaaa", "numbering": numbering}])
+    starts, threads = _fake_retry_starts(web, monkeypatch)
+    coordinator = web.sonarr_sync.COORDINATOR
+    for n in range(limit - 1):  # every slot but one already taken
+        assert coordinator.reserve_start(f"other-{n}", limit)
+
+    body = {"episodeIds": ids, "retry": True}
+    answer = json.loads(asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=body)))).body)
+
+    assert answer["outcome"] == "added"
+    batch = answer["job_id"]
+    assert starts == [
+        ([ids[0]], batch, numbering, False, "", None),
+        (ids[1:], batch, None, False, "", threads[0]),  # alike: one group, not a slot each
+    ]
+    request = web.sonarr_sync.job_store().get_job(batch).request
+    assert [item.id for item in request.items] == [f"sonarr:{i}" for i in ids]
+    assert not coordinator.reserve_start("one-more", limit)  # the whole retry took the last slot
 
 
 def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):

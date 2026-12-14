@@ -401,16 +401,25 @@ def test_episodes_redownload_on_disk_and_show_full_and_probed_quality(downstream
     expect(ep1_row).to_contain_text("HDR10")
     expect(ep1_row).to_contain_text("E-AC-3")
     expect(ep1_row).to_contain_text("5.1")
-    # Any on-disk episode can be selected and redownloaded with replace: true
+    # Any on-disk episode can be selected and redownloaded with replace: true, once the file it replaces is confirmed (#193)
     ep1_tick = ep1_row.locator('input[type="checkbox"]')
     expect(ep1_tick).to_be_visible()
     ep1_tick.check()
-    page.get_by_role("button", name="Download").click()
+    replace = page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode")
+    replace.click()
+    confirm = page.get_by_role("alertdialog", name="Replace 1 Episode?")
+    expect(confirm).to_contain_text("Replaces the file on disk of S01E01")
+    confirm.get_by_role("button", name="Cancel").click()
+    page.wait_for_timeout(300)
+    assert not dl_calls  # cancelled: nothing sent
+    replace.click()
+    confirm.get_by_role("button", name="Replace").click()
     for _ in range(100):
         if dl_calls:
             break
         page.wait_for_timeout(50)
     assert any(call.get("replace") is True and 1001 in (call.get("episodeIds") or []) for call in dl_calls), dl_calls
+    expect(confirm).to_have_count(0)
     assert_accessible(page)
 
 
@@ -444,6 +453,9 @@ def test_floating_bars_leave_what_they_reveal_clear_at_375px(downstream, tmp_pat
     last.click()
     pressable(page, page.get_by_role("button", name="Check"))
     page.get_by_role("button", name="Check").click()
+    pressable(page, page.get_by_role("radio", name="Use Suggested Numbering"))  # the choice the check asks for (#193)
+    page.get_by_role("radio", name="Use Suggested Numbering").check()
+    page.get_by_role("button", name="Start Managing").focus()  # scrolled to, as a Tab to it is
     pressable(page, page.get_by_role("button", name="Start Managing"))
 
     page.goto(f"{server.url}/#/settings/connections")

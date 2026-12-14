@@ -53,6 +53,9 @@ def test_where_to_watch_fills_in_set_up_and_saves_nothing_by_itself(downstream, 
 
     screen.get_by_role("button", name="Check").click()
     expect(on_screen(screen, re.compile(r"\d+ episodes"))).to_be_visible()  # the probe found it there
+    screen.get_by_role(
+        "radio", name="Keep Original Numbering"
+    ).check()  # numbered there otherwise: a choice, never assumed
     screen.get_by_role("button", name="Start Managing").click()
     managed = lambda: server.config()["series"].get(900002) or {}
     wait_until(lambda: (managed().get("service"), managed().get("title")) == ("ATVP", ADDRESS))
@@ -60,6 +63,7 @@ def test_where_to_watch_fills_in_set_up_and_saves_nothing_by_itself(downstream, 
 
 def test_a_brand_without_a_link_takes_its_service_and_leaves_the_address_to_paste(downstream, tmp_path, screen):
     set_up(downstream, tmp_path, screen)
+    region(screen).get_by_role("button", name="Use Apple TV+").click()
     screen.get_by_label("Series", exact=True).fill("something typed")
     region(screen).get_by_role("button", name="Use Disney+").click()
     expect(screen.get_by_role("button", name=re.compile("^Service")).get_by_text("Disney+")).to_be_visible()
