@@ -120,7 +120,7 @@ create request, for the whole remote session:
 | Server CDM | `server_cdm` | The server's device, live, up to the licence cap of the API key. The server vault answers first. |
 | Client device | `client_device` | The client's own device, through the licence relay. The service sees a stand-in for that device. With `server_vault`, the server vault answers first. |
 | Lent device | `lent_device` | Nobody licenses live: the service runs on the server's device, and the content keys come only from a vault. |
-| No device | `no_device` | No server CDM, and no client device that the service can see: the create had no `cdm_type`. A client with a CDM licenses through the licence relay. |
+| No device | `no_device` | No server CDM, and no client device that the service can see: the create had no `cdm_type` and no `cdm_clients`. A client with a CDM licenses through the licence relay. |
 
 The create response gives the mode in four fields, and the client reads them back:
 
@@ -134,10 +134,11 @@ The create response gives the mode in four fields, and the client reads them bac
 The client reads the no-device mode as the client-device mode.
 
 The server picks the server CDM when the API key has the `server_cdm` grant for the service, unless
-the client sends `server_cdm: false` with a `cdm_type`, or `quality` asks for more than the licence
-cap with a `cdm_type`. Above the licence cap without a `cdm_type`, the server refuses the create
+the client sends `server_cdm: false` with a client device, or `quality` asks for more than the licence
+cap with a client device. A create names a client device with `cdm_type`, or with `cdm_clients` alone when
+its device loads only once the service picks its client kind. Above the licence cap without one, the server refuses the create
 with `403 SERVER_CDM_CAPPED`. A request that sets one of the service's `SERVER_DEVICE_OPTIONS` keeps the
-server CDM. Without the server CDM, a create with `cdm_type` gets the client-device mode, and any other
+server CDM. Without the server CDM, a create with a client device gets the client-device mode, and any other
 create gets the no-device mode. A service
 that calls `lend_server_device()` turns a client-device mode into the lent-device mode.
 
@@ -220,6 +221,7 @@ the background, and answers at once with the login state `authenticating`. The b
 | `server_cdm` | `false` when the client declines the server CDM. |
 | `cdm_type` | The DRM system of the client's CDM (`widevine`, `playready`), or the id of a DRM plugin. |
 | `cdm_security_level`, `cdm_system_id`, `cdm_device_type` | The device facts of the client's CDM. `cdm_system_id` and `cdm_device_type` are for Widevine only. |
+| `cdm_clients` | The client kinds of the client's `cdm` entry, at most 32. Without `cdm_type`, the client loads its device for the kind the service picks, through a `follow` CDM call. |
 | `service_config` | The identity config keys that the service lists in `client_config`, and the client's `preferences` block. At most 16384 bytes of JSON. |
 | `plugins` | The DRM plugins of the client: id to `{version, device?}`. `device` holds the plain values of the device attributes that the plugin names in `device_facts`. At most 16384 bytes of JSON. |
 | `range_`, `vcodec`, `quality`, `best_available`, `generate_dv`, `range_fallback` | The `dl` track selection, so that the service fetches the right manifests. `range_fallback` is `true` when `range_` comes from a range priority list, so the server skips a listed range the title lacks. |
@@ -317,7 +319,7 @@ keys from track data, and keeps the cache on the server.
 | `400` | `INVALID_INPUT` | No `service` or `title_id`, an `auth_only` that is not a boolean or that comes with a `title_id`, a `session_id` that is not the canonical text of a version 4 UUID, a bad `cache`, `plugins` or `preferences` value, or a `proxy_region` that is not a country code. |
 | `400` | `INVALID_PARAMETERS` | A bad `range_`, `vcodec`, `quality`, `dl_params` or service option value. |
 | `400` | `INVALID_PROXY` | A proxy that the API key may not use, or a region that differs from the server's. |
-| `403` | `SERVER_CDM_CAPPED` | `quality` asks for more than the licence cap, and the create has no `cdm_type`. |
+| `403` | `SERVER_CDM_CAPPED` | `quality` asks for more than the licence cap, and the create has no `cdm_type` or `cdm_clients`. |
 | `400` | `INVALID_SERVICE` | An unknown service, or one that the API key may not use. |
 | `403` | `FORBIDDEN` | Another API key or another IP address has the `session_id`, or a full-mode `auth_only` login lacks the `server_accounts` grant. |
 | `404` | `SESSION_NOT_FOUND` | A `DELETE` or a newer create with the same `session_id` ended this create. |
@@ -436,10 +438,12 @@ text. A session that ends replaces an unfinished state with its end.
 
 #### CDM calls
 
-A `cdm_call` comes first, in any login state. Its `op` is `challenge`, `keys` (parse a licence and return its keys) or `close`. The
-client answers it with a JSON object in `response`: `{"session": "...", "challenge": "<base64>"}` for
-`challenge`, `{"keys": [{"kid", "type", "key", "permissions"}]}` for `keys`, `{}` for `close`, or
-`{"error": "..."}` when its CDM refuses. A `keys` answer holds only the Widevine `OPERATOR_SESSION` and
+A `cdm_call` comes first, in any login state. Its `op` is `challenge`, `keys` (parse a licence and return its keys), `close` or
+`follow` (load the device of the client kind in `client`, a string or null). The client answers it with a JSON object in
+`response`: `{"session": "...", "challenge": "<base64>"}` for `challenge`, `{"keys": [{"kid", "type", "key", "permissions"}]}`
+for `keys`, `{}` for `close`, the device's `cdm_type`, `cdm_security_level`, `cdm_system_id` and `cdm_device_type` for
+`follow`, or `{"error": "..."}` when its CDM refuses. The server sends `follow` when the service reports a new
+`cdm_client`, and from then on describes the device in the answer; a client that refuses keeps its device. A `keys` answer holds only the Widevine `OPERATOR_SESSION` and
 `SIGNING` keys, never a content key, and the client refuses a PlayReady `keys` call. An answered call
 stops waiting at once, so a client that polls again at once does not get it two times.
 

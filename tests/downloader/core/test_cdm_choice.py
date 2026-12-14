@@ -729,6 +729,21 @@ def test_a_client_kind_with_no_device_leaves_the_run_with_no_device(
     assert cmd.title_source.ctx.obj.cdm == ("start" if remote else None)
 
 
+def test_a_follow_the_server_asks_for_moves_the_device_the_remote_session_relays(
+    monkeypatch: pytest.MonkeyPatch, devices: None
+) -> None:
+    """#191 review: a client-device session relays ctx.obj.cdm, so the server's follow must move it, not only dl's."""
+    monkeypatch.setattr(dl_config, "cdm", {"EXAMPLE": {"tv": "pr_tv"}})
+    cmd = follower(None, remote=True)
+    remote = cmd._remote_service = cmd.title_source
+    remote.cdm_client = "tv"
+
+    cmd.follow_service_client(remote)
+
+    assert cmd.cdm == "pr_tv"
+    assert remote.ctx.obj.cdm == "pr_tv"
+
+
 def test_the_run_gives_the_service_the_client_kinds_without_profile_names(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dl_config, "cdm", {"EXAMPLE": {"tv": "pr_tv", "Alice": "wv_alice", "default": "wv_def"}})
     monkeypatch.setattr(dl_config, "credentials", {"example": {"alice": "user:pass"}})

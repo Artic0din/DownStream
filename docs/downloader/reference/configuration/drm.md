@@ -78,6 +78,28 @@ A quality key that holds one device name applies to both DRM systems. When a tra
 other system, downstream uses the `widevine` / `playready` config key of the entry. `dl --all-drm`
 needs a device for each system from one of these shapes.
 
+An entry with no `widevine` / `playready` keys can pick a device by **client kind**: the way the
+service signs in. downstream loads that device once the service picks its client, locally and over
+`--remote`. An entry with no client keys behaves as before.
+
+| Service | Client kinds |
+| ------- | ------------ |
+| `NF` | `android` (account credentials; needs an Android Widevine device), `web` (browser cookies) |
+| `AMZN` | `tv` (paired TV session from `session_file`), `web` (browser cookies) |
+
+```yaml
+cdm:
+  NF:
+    android: android_l3
+    web: chromecdm_l3
+  AMZN:
+    tv: android_tv_l3
+    web: chromecdm_l3
+```
+
+`NF` uses browser cookies when it has them. With credentials as well, an entry that lists
+`android` and not `web` makes it sign in with the credentials.
+
 downstream finds the resolved name in [`remote_cdm`](#remote_cdm) by `name` first. If no entry
 matches, downstream loads it as a local device file, in this order: `<name>.prd` in
 `directories.prds`, `<name>.prd` in `directories.wvds`, then `<name>.wvd` in

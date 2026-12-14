@@ -16,6 +16,7 @@ from downstream.downloader.core.api.input_bridge import NO_USER_MESSAGE, NoUserB
 from downstream.downloader.core.session import TimeoutHTTPAdapter
 from downstream.downloader.core.titles import Title_T
 
+from downstream.downloader.core.cdm.choice import reported_client
 from downstream.services.AMZN import AMZN, TVAuthenticationRejected, TV_REQUEST_TIMEOUT_SECONDS
 
 COOKIE = {
@@ -1452,3 +1453,51 @@ def test_a_failed_session_store_warns_and_the_pairing_run_continues(
         "or re-pairs: disk full"
     ]
     assert not session_file.exists()
+
+
+def test_saved_pairing_reports_the_tv_cdm_client(tmp_path: Path) -> None:
+    session_file = tmp_path / "amazon.json"
+    write_saved_session(session_file, AMZN._normalize_paired_session(paired_payload()))
+    service = make_service(session_file)
+    service.cdm_clients = ("tv", "web")
+
+    service._ensure_fresh_paired_session()
+
+    assert service.cdm_client == "tv"
+    assert reported_client(service) == "tv"
+
+
+def test_cookie_fallback_reports_the_web_cdm_client(tmp_path: Path) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.cdm_clients = ("tv", "web")
+    service.cdm_client = "tv"
+    service._retain_cookie_fallback(browser_cookies())
+
+    assert service._install_cookie_fallback() is True
+
+    assert reported_client(service) == "web"
+
+
+def test_tv_fallback_retries_playback_on_the_web_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authentication_observations: list[object]
+) -> None:
+    # #191 review: the retried browser request asked for the TV device's Widevine while the web device is PlayReady.
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service.cdm_clients = ("tv", "web")
+    service.cdm_client = "tv"
+    service._retain_cookie_fallback(browser_cookies())
+    devices = {"tv": SimpleNamespace(is_playready=False), "web": SimpleNamespace(is_playready=True)}
+
+    def follow(served: AMZN) -> None:
+        served.ctx.obj.cdm = devices[cast(str, reported_client(served))]
+
+    service.ctx = SimpleNamespace(obj=SimpleNamespace(cdm=devices["tv"], follow_client=follow))
+    asked: list[str] = []
+    monkeypatch.setattr(service, "_configure_account", lambda: None)
+    monkeypatch.setattr(service, "_request_playback", lambda title: (asked.append(service.drm_type), "envelope"))
+
+    service._fallback_from_tv_authentication(cast(Title_T, SimpleNamespace(id="title")))
+
+    assert asked == ["PlayReady"]
+    assert service.ctx.obj.cdm is devices["web"]
