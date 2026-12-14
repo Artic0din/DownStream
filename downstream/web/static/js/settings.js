@@ -1,5 +1,5 @@
 // Settings: the connections to Sonarr and Downloader and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, values, withPassword } from 'app';
+import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, signOuts, values, withPassword } from 'app';
 
 const KEYS = ['sonarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
 const BOOLS = ['release_learn', 'download_window_bursts', 'download_only', 'debug'];
@@ -21,6 +21,7 @@ const passed = a => `<span class="status ok">${glyph('ok', 'check')}${esc(connec
 const PARTS = [['connections', 'Connections'], ['downloads', 'Downloads'], ['automation', 'Automation'], ['maintenance', 'Maintenance'],
   ['account', 'Account & Security']];
 const drafts = {};  // a place's unsaved edits while the user is elsewhere: the index marks it, and opening it again puts them back
+let draftsFrom = 0;  // the sign-in they were typed in: another one never sees them
 
 function modes(form) {
   if (!form.downloader_mode) return;
@@ -66,7 +67,9 @@ function needs(d, ready = () => true) {
 }
 
 export function render(root, { part }) {
-  let config, session, services = [], serviceNames = {}, alive = true, pending = drafts[part];
+  if (draftsFrom !== signOuts) for (const p in drafts) delete drafts[p];
+  draftsFrom = signOuts;
+  let config, session, services = [], serviceNames = {}, alive = true, pending = drafts[part], left = null;
   delete drafts[part];
   const svcLabel = tag => serviceNames[tag] || tag, name = PARTS.find(([p]) => p === part)?.[1] || 'Settings';
   const back = part ? `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>` : '';
@@ -101,7 +104,7 @@ export function render(root, { part }) {
   // What differs from the saved config, to keep while the user is elsewhere; null when nothing does
   function draft(form) {
     const fields = edits(form, config.settings), routes = workerRoutes(form, config);
-    return Object.keys(fields).length || Object.keys(routes).length ? { fields, routes: Object.fromEntries([...form.querySelectorAll('[data-svc-worker]')]
+    return Object.keys(fields).length || Object.keys(routes).length ? { fields, base: config.versions, routes: Object.fromEntries([...form.querySelectorAll('[data-svc-worker]')]
       .filter(el => el.dataset.svcWorker in routes).map(el => [el.dataset.svcWorker, el.value])) } : null;
   }
 
@@ -194,6 +197,7 @@ export function render(root, { part }) {
     if (pending) {  // what was typed here before leaving, back in its fields
       for (const [k, x] of Object.entries(pending.fields)) if (form.elements[k]) form.elements[k][BOOLS.includes(k) ? 'checked' : 'value'] = x;
       for (const el of form.querySelectorAll('[data-svc-worker]')) if (el.dataset.svcWorker in pending.routes) el.value = pending.routes[el.dataset.svcWorker];
+      config.versions = pending.base;  // saved against what the draft was typed over: a change made elsewhere since is a conflict, not lost
       pending = null;
       modes(form);
       form.querySelector('.savebar .btn').disabled = !hasChanges(form, config);
@@ -411,6 +415,7 @@ export function render(root, { part }) {
           throw e;
         }
         say('Backup restored');
+        for (const p in drafts) delete drafts[p];  // typed over the settings the backup replaced
         await load();
       },
     });
@@ -539,6 +544,9 @@ export function render(root, { part }) {
       drawn(form, asked, askedRoutes);
       button.disabled = !hasChanges(form, config);
       if (alive) say('Saved');
+      else if (drafts[part] === left && signOuts === draftsFrom) {  // left before it was saved: the draft keeps only what still differs
+        if ((left = draft(form))) drafts[part] = left; else delete drafts[part];
+      }
     };
     if ('proxy_auth_header' in changed || 'proxy_auth_from' in changed) {
       return withPassword('Confirm Password', 'Save', pw => finish({ password: pw }),
@@ -559,7 +567,8 @@ export function render(root, { part }) {
   load();
   return () => {  // what is typed and not saved stays for the next visit
     alive = false;
-    const form = root.querySelector('form.settings'), kept = form && config ? draft(form) : pending;
-    if (kept) drafts[part] = kept;
+    const form = root.querySelector('form.settings');
+    left = form && config ? draft(form) : pending;
+    if (left && signOuts === draftsFrom) drafts[part] = left;
   };
 }

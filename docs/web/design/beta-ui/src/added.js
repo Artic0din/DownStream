@@ -157,7 +157,7 @@ function lateRows(sch) {
 }
 // The week pager has a row of its own under the title, so at 390 nothing wraps above the heading
 const schedHead = (start, { later = false, off = false } = {}) => `${pageHead('Schedule', `<button type="button" class="btn" data-sheet2="hidden" ${off ? 'disabled' : ''}>
-  Hidden <span class="num">${C.hidden_series.length}</span></button>`, true)}<div class="weekbar"><div class="pager" role="group" aria-label="Week">
+  Hidden Series <span class="num">${C.hidden_series.length}</span></button>`, true)}<div class="weekbar"><div class="pager" role="group" aria-label="Week">
   <button type="button" class="icon-btn" data-week="-1" aria-label="Earlier Week" ${off ? 'disabled' : ''}>${ic('back', 'b')}</button>
   <span class="pg num" aria-live="polite">${weekSpan(start)}</span>
   <button type="button" class="icon-btn" data-week="1" aria-label="Later Week" ${off ? 'disabled' : ''}>${ic('fwd', 'b')}</button></div>
@@ -366,10 +366,10 @@ function ladderCard(l, i) {
 function quality({ dirty = false, refused = '' } = {}) {
   const services = S.services.slice().sort((a, b) => svcName(a).localeCompare(svcName(b)));
   const series = S.series.filter(managed);
-  const svcRows = services.map(t => `<div class="cell"><span>${svcName(t)}</span>${inlineSel(`Ladder for ${svcName(t)}`, ladderOpts('Same as Default'), (C.service_defaults[t] || {}).ladder || '')}</div>`).join('');
+  const svcRows = services.map(t => `<div class="cell"><span>${svcName(t)}</span>${inlineSel(`Quality Priority for ${svcName(t)}`, ladderOpts('Same as Default'), (C.service_defaults[t] || {}).ladder || '')}</div>`).join('');
   const serRows = series.map(s => { const u = S.config.series[s.tvdbId], eff = ladderOf(s.tvdbId);
     return `<div class="cell lead serrow">${mini(s)}<div><div class="t ell" ${ko(s)}>${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${eff.name ? esc(eff.name) : 'Off'}</div>`}
-      <div class="ser-ctl">${inlineSel(`Ladder for ${s.title}`, ladderOpts(`Same as ${svcName(u.service)}`), u.ladder || '')}
+      <div class="ser-ctl">${inlineSel(`Quality Priority for ${s.title}`, ladderOpts(`Same as ${svcName(u.service)}`), u.ladder || '')}
       <label class="chk"><input class="tick sm" type="checkbox" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div></div></div>`; }).join('');
   const G = DATA.groups, groups = G.groups.map(g => `<div class="cell"><div><div class="t mt">${esc(g.group)}</div><div class="s">${esc(g.where)}</div>
     <div class="s clamp2">${g.series.map(id => esc(byTvdb(id).title)).join(', ')}</div></div><span class="trail num">${g.series.length}</span></div>`).join('')

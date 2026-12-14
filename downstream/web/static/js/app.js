@@ -408,6 +408,7 @@ async function triggerSync() {
 
 /* ---------- Shell and routes ---------- */
 export let turn = 0;
+export let signOuts = 0;  // what a screen kept for later is the signed-in user's: settings.js drops it when this moves
 let leave = () => {};
 
 function shell(hash) {
@@ -539,7 +540,7 @@ addEventListener('hashchange', () => shown === 'app' && route());
 /* ---------- Sign-in ---------- */
 function signIn(err = '', password = '') {
   shown = 'signin';
-  turn++;
+  turn++, signOuts++;
   syncing = synced = syncPosting = false, syncErr = '';
   clearTimeout(syncTimer);
   leave();

@@ -590,6 +590,60 @@ def test_the_index_sums_up_each_place_and_keeps_what_was_typed(downstream, tmp_p
     assert_accessible(page)
 
 
+def test_signing_out_forgets_what_was_typed_and_not_saved(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings/connections")
+    main = page.get_by_role("main")
+    main.get_by_label("Sonarr API Key").fill("typed-by-the-last-user")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    connections = main.get_by_role("link", name=re.compile(r"^Connections\b"))
+    expect(connections).to_contain_text("Unsaved")
+    main.get_by_role("button", name="Sign Out", exact=True).click()
+    page.get_by_label("Password").fill(PASSWORD)
+    page.get_by_role("button", name="Sign In", exact=True).click()
+    expect(connections).not_to_contain_text("Unsaved")
+    connections.click()
+    expect(main.get_by_label("Sonarr API Key")).to_have_value("")
+
+
+def test_a_save_answered_after_leaving_leaves_nothing_unsaved(downstream, tmp_path, page: Page):
+    held = []
+    page.route(
+        re.compile(r"/api/ui/config$"),
+        lambda route: held.append(route) if route.request.method == "PUT" else route.fallback(),
+    )
+    server = visit(downstream, tmp_path, page, "settings/connections")
+    main = page.get_by_role("main")
+    main.get_by_label("Cache Folder").fill("/srv/cache-1")
+    page.get_by_role("button", name="Save").click()
+    while not held:
+        page.wait_for_timeout(20)
+    main.get_by_role("link", name="Settings", exact=True).click()  # left while the save is on its way
+    connections = main.get_by_role("link", name=re.compile(r"^Connections\b"))
+    expect(connections).to_contain_text("Unsaved")
+    held[0].continue_()
+    wait_until(lambda: server.config()["settings"].get("cache_dir") == "/srv/cache-1")
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Services\b")).click()
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Settings\b")).click()
+    expect(connections).not_to_contain_text("Unsaved")
+    connections.click()
+    expect(main.get_by_label("Cache Folder")).to_have_value("/srv/cache-1")
+    expect(page.get_by_role("button", name="Save")).to_be_disabled()
+
+
+def test_a_kept_draft_does_not_overwrite_a_change_made_elsewhere(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/automation")
+    main = page.get_by_role("main")
+    main.get_by_label("Late Warning (hours)").fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    settings = page.request.get(f"{server.url}/api/state").json()["config"]["settings"]
+    assert save_config(page, server.url, {"settings": {**settings, "late_warning_hours": 50}}).ok  # another tab
+    main.get_by_role("link", name=re.compile(r"^Automation\b")).click()
+    expect(main.get_by_label("Late Warning (hours)")).to_have_value("37")
+    page.get_by_role("button", name="Save").click()
+    expect(main.get_by_text("changed elsewhere since this page was loaded")).to_be_visible()
+    assert server.config()["settings"]["late_warning_hours"] == 50
+
+
 def test_the_fields_of_each_section_are_named_by_it(downstream, tmp_path, page: Page):
     visit(downstream, tmp_path, page, "settings/connections")
     for name in (

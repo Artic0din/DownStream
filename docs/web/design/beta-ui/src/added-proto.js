@@ -27,7 +27,7 @@ const ADDED_ROUTES = [
   [/^#\/downloads\/languages$/, 1, () => [languages({ sel: [...PS.sel], q: PS.q, checkRefused: PS.checkRefused, refused: PS.refused }), 'Languages']],
   [/^#\/downloads\/stats$/, 1, () => [stats(), 'Stats']],
   [/^#\/settings\/quality$/, 1, () => [quality(), 'Quality']],
-  [/^#\/settings\/quality\/(new|\d+)$/, 2, m => [ladderView(m[1]), m[1] === 'new' ? 'New Quality Priority' : C.quality_ladders[+m[1]]?.name || 'Ladder']],
+  [/^#\/settings\/quality\/(new|\d+)$/, 2, m => [ladderView(m[1]), m[1] === 'new' ? 'New Quality Priority' : C.quality_ladders[+m[1]]?.name || 'Quality Priority']],
   [/^#\/settings\/audio$/, 1, () => [audio({ mode: PS.mode, check: PS.lib, typed: PS.au || {}, dirty: !!PS.au }), 'Audio']],
   [/^#\/settings\/downloader$/, 1, () => [downloader({ cache: PS.cache, maint: PS.maint, restarting: PS.restarting, restartErr: PS.restartErr }), 'Downloader']],
   [/^#\/settings\/downloader\/yaml$/, 2, () => [yamlView(), 'downstream.yaml']],
