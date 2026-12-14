@@ -885,11 +885,12 @@ def _make_isolated_app_env(
     tvdb_id: int,
     title_id: str,
     engine: FakeEngine,
+    password: str = "password1234",
 ):
     import hashlib
 
     auth = {
-        "password": web.hash_password("password1234"),
+        "password": web.hash_password(password),
         "secret": f"secret-{api_key}",
         "api_key": hashlib.sha256(api_key.encode()).hexdigest(),
     }
@@ -1914,3 +1915,177 @@ def test_isolated_push_approvals_leftovers_audio_fallback_and_proxy_trust(
             assert not leftover_dir_a.exists()
 
     asyncio.run(exercise())
+
+
+# ---- Per-coordinator auth, session revocation and account settings (Issue #160) ----
+
+
+def test_two_isolated_apps_sign_in_revoke_and_change_account_independently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import hashlib
+    import hmac
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+    web.write_config({"auth": {"password": web.hash_password("default-pass"), "secret": "default-secret"}})
+    default_before = web.read_config()["auth"]
+
+    coord_a, app_a, cookies_a = _make_isolated_app_env(
+        web,
+        tmp_path / "auth_a",
+        api_key="auth-a",
+        service_tag="ATVP",
+        tvdb_id=8001,
+        title_id="show-auth-a",
+        engine=FakeEngine(services=[{"tag": "ATVP"}]),
+        password="pass-a-1234",
+    )
+    coord_b, app_b, cookies_b = _make_isolated_app_env(
+        web,
+        tmp_path / "auth_b",
+        api_key="auth-b",
+        service_tag="NF",
+        tvdb_id=8002,
+        title_id="show-auth-b",
+        engine=FakeEngine(services=[{"tag": "NF"}]),
+        password="pass-b-1234",
+    )
+    write = {"X-DownStream": "1"}
+
+    def secret(coord) -> str:
+        return coord.config_store.read_auth()["secret"]
+
+    def signed_with(cookie: str, key: str) -> bool:
+        _, signed, signature = web.read_session(cookie)
+        return hmac.compare_digest(signature, hmac.new(key.encode(), signed.encode(), "sha256").hexdigest())
+
+    async def subscribe(client, cookies, endpoint: str) -> None:
+        resp = await client.post(
+            "/api/push/subscribe",
+            json={"subscription": {"endpoint": endpoint, "keys": {"p256dh": "a" * 32, "auth": "b" * 16}}},
+            headers=write,
+            cookies=cookies,
+        )
+        assert resp.status == 200, await resp.text()
+
+    async def login(client, password: str):
+        resp = await client.post("/api/login", json={"password": password}, headers=write)
+        client.session.cookie_jar.clear()  # every request names its own cookie
+        return resp
+
+    async def logged_in(client, cookies) -> bool:
+        return (await (await client.get("/api/session", cookies=cookies)).json())["logged_in"]
+
+    async def exercise() -> None:
+        async with TestClient(TestServer(app_a)) as client_a, TestClient(TestServer(app_b)) as client_b:
+            # 1. Browser login checks and signs with each app's own password and secret.
+            assert (await login(client_a, "pass-b-1234")).status == 401
+            assert (await login(client_a, "default-pass")).status == 401
+            resp = await login(client_a, "pass-a-1234")
+            assert resp.status == 200, await resp.text()
+            session_a = resp.cookies[web.SESSION_COOKIE].value
+            assert signed_with(session_a, "secret-auth-a")
+            assert not signed_with(session_a, "secret-auth-b")
+            resp = await login(client_b, "pass-b-1234")
+            assert resp.status == 200, await resp.text()
+            session_b = resp.cookies[web.SESSION_COOKIE].value
+            assert signed_with(session_b, "secret-auth-b")
+            assert web.failed_logins == {}  # the default app's tries are untouched
+
+            # 2. GET /api/session reads each app's own auth.
+            assert await logged_in(client_a, {web.SESSION_COOKIE: session_a})
+            assert not await logged_in(client_a, {web.SESSION_COOKIE: session_b})
+            assert await logged_in(client_b, {web.SESSION_COOKIE: session_b})
+
+            # 3. POST /api/logout revokes into A's own logged_out.json and drops A's push device only.
+            await subscribe(client_a, cookies_a, "https://push.example/a")
+            await subscribe(client_b, cookies_b, "https://push.example/b")
+            resp = await client_a.post(
+                "/api/logout",
+                json={"endpoint": "https://push.example/a"},
+                headers=write,
+                cookies={web.SESSION_COOKIE: session_a},
+            )
+            assert resp.status == 200, await resp.text()
+            signature_a = web.read_session(session_a)[2]
+            assert signature_a in json.loads(coord_a.logged_out_file().read_text())
+            assert not coord_b.logged_out_file().exists()
+            assert not web.LOGGED_OUT_FILE.exists()
+            assert not await logged_in(client_a, {web.SESSION_COOKIE: session_a})
+            assert await logged_in(client_b, {web.SESSION_COOKIE: session_b})
+            assert coord_a.push().subscriptions() == []
+            assert len(coord_b.push().subscriptions()) == 1
+
+            # 4. POST /api/logout-others rotates B's secret and clears B's push devices only.
+            await subscribe(client_a, cookies_a, "https://push.example/a2")
+            resp = await client_b.post("/api/logout-others", headers=write, cookies={web.SESSION_COOKIE: session_b})
+            assert resp.status == 200, await resp.text()
+            assert secret(coord_b) != "secret-auth-b"
+            assert secret(coord_a) == "secret-auth-a"
+            assert coord_b.push().subscriptions() == []
+            assert len(coord_a.push().subscriptions()) == 1
+            assert sync.PUSH.subscriptions() == []
+            assert not await logged_in(client_b, {web.SESSION_COOKIE: session_b})
+            session_b2 = resp.cookies[web.SESSION_COOKIE].value
+            assert signed_with(session_b2, secret(coord_b))
+
+            # 5. POST /api/password checks and changes A's password only.
+            resp = await client_a.post(
+                "/api/password", json={"current": "pass-b-1234", "new": "new-pass-a"}, headers=write, cookies=cookies_a
+            )
+            assert resp.status == 403
+            resp = await client_a.post(
+                "/api/password", json={"current": "pass-a-1234", "new": "new-pass-a"}, headers=write, cookies=cookies_a
+            )
+            assert resp.status == 200, await resp.text()
+            assert web.password_ok("new-pass-a", coord_a.config_store.read_auth()["password"])
+            assert web.password_ok("pass-b-1234", coord_b.config_store.read_auth()["password"])
+            cookies_a2 = {web.SESSION_COOKIE: resp.cookies[web.SESSION_COOKIE].value}
+
+            # 6. POST /api/api-key/* writes A's key only.
+            resp = await client_a.post(
+                "/api/api-key/new", json={"password": "new-pass-a"}, headers=write, cookies=cookies_a2
+            )
+            assert resp.status == 200, await resp.text()
+            key = (await resp.json())["key"]
+            assert coord_a.config_store.read_auth()["api_key"] == hashlib.sha256(key.encode()).hexdigest()
+            assert coord_b.config_store.read_auth()["api_key"] == hashlib.sha256(b"auth-b").hexdigest()
+            resp = await client_b.post("/api/api-key/delete", headers=write, cookies={web.SESSION_COOKIE: session_b2})
+            assert resp.status == 200, await resp.text()
+            assert "api_key" not in coord_b.config_store.read_auth()
+            assert coord_a.config_store.read_auth()["api_key"] == hashlib.sha256(key.encode()).hexdigest()
+
+            # 7. POST /api/language saves into B's config only.
+            resp = await client_b.post(
+                "/api/language", json={"language": "en"}, headers=write, cookies={web.SESSION_COOKIE: session_b2}
+            )
+            assert resp.status == 200, await resp.text()
+            assert coord_b.config_store.read_copy()["settings"]["language"] == "en"
+            assert "language" not in coord_a.config_store.read_copy()["settings"]
+
+            # 8. A lost revocation list on A restarts A's sessions only.
+            coord_a.logged_out_file().write_text("{")
+            secret_b = secret(coord_b)
+            resp = await login(client_a, "new-pass-a")
+            assert resp.status == 200, await resp.text()
+            assert secret(coord_a) not in ("secret-auth-a", "")
+            assert json.loads(coord_a.logged_out_file().read_text()) == {}
+            assert secret(coord_b) == secret_b
+            assert signed_with(resp.cookies[web.SESSION_COOKIE].value, secret(coord_a))
+
+            # 9. Wrong passwords lock out only the app they were tried on.
+            for _ in range(web.LOGIN_TRIES):
+                assert (await login(client_a, "wrong-password")).status == 401
+            assert (await login(client_a, "new-pass-a")).status == 429
+            assert (await login(client_b, "pass-b-1234")).status == 200
+            assert web.failed_logins == {}
+
+    asyncio.run(exercise())
+
+    # The process-default app saw none of it.
+    assert web.read_config()["auth"] == default_before
+    assert not web.LOGGED_OUT_FILE.exists()
+    assert "language" not in (web.read_config().get("settings") or {})
