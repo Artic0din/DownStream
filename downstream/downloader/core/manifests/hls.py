@@ -827,6 +827,7 @@ class HLS:
             },
         )
 
+        strip_packed = packed and (session_drm is None or bool(segment_decrypter))
         merger, decrypted_init = fetch_segments(
             track,
             ctx,
@@ -838,7 +839,7 @@ class HLS:
             store,
             rolling=use_rolling_merge,
             init=map_data[1] if map_data else None,
-            append=append_packed_audio if packed else None,
+            append=append_packed_audio if strip_packed else None,
             decrypter=segment_decrypter,
         )
 

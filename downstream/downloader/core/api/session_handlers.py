@@ -535,9 +535,10 @@ async def session_tracks_handler(
 
             snapshot = await asyncio.to_thread(capture, tracks, config.serve.get("compression_level", 1))
             session_headers, session_cookies = client_session_auth(session)
+            kind = reported_client(service_instance)
+            session.title_cdm_clients[str(title_id)] = kind
 
         policy = session_policy(session, request)
-        kind = reported_client(service_instance)
         candidates = await asyncio.to_thread(
             server_keys.server_drm_candidates,
             session.service_tag,

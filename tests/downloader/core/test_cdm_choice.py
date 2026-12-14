@@ -817,3 +817,19 @@ def test_a_service_with_no_client_kinds_logs_only_a_quality_key(caplog: pytest.L
     assert [r.getMessage() for r in caplog.records] == [
         "EXAMPLE reports CDM client >=720, which is a quality key in a cdm entry, not a client kind"
     ]
+
+
+def test_nested_client_kinds_inside_quality_tiers_are_collected_and_selected(
+    monkeypatch: pytest.MonkeyPatch, devices: None
+) -> None:
+    cdm = {"EXAMPLE": {"1080": {"tv": "pr_tv", "web": "wv_web", "alice": "wv_alice"}, "default": "wv_def"}}
+    monkeypatch.setattr(dl_config, "cdm", cdm)
+    monkeypatch.setattr(dl_config, "credentials", {"example": {"alice": "u:p"}})
+    cmd = dl.__new__(dl)
+    cmd.vaults, cmd.log, cmd.cdm_override = None, logging.getLogger("test"), None
+    kinds = service_clients(cdm, "EXAMPLE", dl_config.credentials)
+    cmd.title_source = SimpleNamespace(cdm_client="tv", cdm_clients=kinds)
+
+    assert kinds == ("tv", "web")
+    assert cmd.get_cdm("EXAMPLE", quality=1080) == "pr_tv"
+    assert cmd.get_cdm("EXAMPLE", quality=720) == "wv_def"

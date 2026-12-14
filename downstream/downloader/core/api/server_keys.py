@@ -168,8 +168,22 @@ def server_drm_candidates(
     return candidates
 
 
+_UNSET: Any = object()
+
+
+def _session_track_cdm_client(session: Any, track: Any) -> str | None:
+    if hasattr(session, "track_cdm_client"):
+        return session.track_cdm_client(str(getattr(track, "id", "")))
+    return reported_client(session.service_instance)
+
+
 def licence_candidates(
-    session: Any, policy: KeyPolicy, client_drm_type: str, track: Any, warn: Callable[[str], None] = log.warning
+    session: Any,
+    policy: KeyPolicy,
+    client_drm_type: str,
+    track: Any,
+    warn: Callable[[str], None] = log.warning,
+    cdm_client: Any = _UNSET,
 ) -> list[str]:
     """The DRM systems to license ``track`` with in ``session``, in the order to try them.
 
@@ -178,13 +192,14 @@ def licence_candidates(
     """
     if session.licensing.vault_only:
         return vault_candidates(client_drm_type)
+    resolved_client = _session_track_cdm_client(session, track) if cdm_client is _UNSET else cdm_client
     candidates = server_drm_candidates(
         session.service_tag,
         policy,
         client_drm_type,
         [track],
         loaded_cdm_system(session),
-        reported_client(session.service_instance),
+        resolved_client,
     )
     preferred = drm_preference_name(track)
     if preferred:
@@ -389,6 +404,7 @@ def handle_single_server_cdm(
     vault_only: bool = False,
     shared: dict[str, Any] | None = None,
     track_kid: uuid.UUID | None = None,
+    cdm_client: Any = _UNSET,
 ) -> dict[str, str]:
     """Do the single-track server_cdm licensing with the DRM class get_content_keys() flow.
 
@@ -406,7 +422,7 @@ def handle_single_server_cdm(
 
     shared = {} if shared is None else shared
     service_name = service.__class__.__name__
-    cdm_client = reported_client(service)
+    resolved_client = reported_client(service) if cdm_client is _UNSET else cdm_client
 
     if not pssh_b64:
         pssh_b64 = track_pssh(track, drm_type)
@@ -436,7 +452,7 @@ def handle_single_server_cdm(
             pr_drm.absorb(*siblings)
 
         # Gate on the caller's CDM device first: no device, no keys from the vault or CDM.
-        device_name = resolve_device_name(policy, drm_type, service_name, cdm_client)
+        device_name = resolve_device_name(policy, drm_type, service_name, resolved_client)
 
         if track_kid and (vault_keys := from_vaults(pr_drm.kids)):
             return vault_keys
@@ -463,7 +479,7 @@ def handle_single_server_cdm(
 
         # Gate on the caller's CDM device first so a caller with no device cannot
         # harvest server-side keys from the vault fallback below.
-        device_name = resolve_device_name(policy, drm_type, service_name, cdm_client)
+        device_name = resolve_device_name(policy, drm_type, service_name, resolved_client)
 
         if vault_keys := from_vaults(wv_drm.kids):
             return vault_keys
@@ -601,7 +617,8 @@ class ServerKeys:
         candidate, pssh_str = picked
 
         # the system is in the key: a PlayReady-only header licenses under either device
-        cache_key = (candidate, pssh_str, pssh_set(track))
+        cdm_client = _session_track_cdm_client(self.session, track)
+        cache_key = (candidate, pssh_str, pssh_set(track), cdm_client)
         cached = self.keys_by_pssh.get(cache_key)
         from_vault = bool(cached) and set(cached or {}) <= set(self.sources_by_pssh.get(cache_key, {}))
         if cached is None or (track_kid and track_kid.hex not in cached and from_vault):
@@ -619,6 +636,7 @@ class ServerKeys:
                     vault_only=self.session.licensing.vault_only,
                     shared=self.shared,
                     track_kid=track_kid,
+                    cdm_client=cdm_client,
                 )
                 if keys:
                     self.keys_by_pssh[cache_key] = {**(cached or {}), **keys}

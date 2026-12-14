@@ -20,9 +20,9 @@ from downstream.downloader.core.api import session_store as store_mod
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.cdm.choice import choose_cdm, reported_client
-from downstream.downloader.core.remote_protocol import APIErrorCode, Licensor
+from downstream.downloader.core.remote_protocol import APIErrorCode, LicensingMode, Licensor
 from downstream.downloader.core.service import Service
-from downstream.downloader.core.tracks import Tracks
+from downstream.downloader.core.tracks import Audio, Tracks
 from downstream.downloader.core.utils.click_types import ContextData
 
 pytestmark = pytest.mark.unit
@@ -412,3 +412,73 @@ def test_a_plugin_session_does_not_follow_the_kind(monkeypatch: pytest.MonkeyPat
     service = served_follow(monkeypatch, lambda *a, **k: "plugin_dev", Licensor.NO_DEVICE, {"cdm_type": "example"})
 
     assert service.ctx.obj.follow_client is None
+
+
+def test_title_cdm_client_is_captured_under_work_and_survives_other_title_tracks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import downstream.downloader.core.cdm as cdm_mod
+
+    monkeypatch.setattr(store_mod.bus, "publish", lambda topic, data: None)
+    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(server_keys, "device_system", lambda name, _: {"wv": "widevine", "pr": "playready"}[name[:2]])
+    monkeypatch.setattr(cdm_mod, "load_cdm", lambda *a, **k: pytest.fail("Should not load CDM"))
+    policy = KeyPolicy(
+        {"devices": ["wv_web"], "playready_devices": ["pr_tv"], "cdm": {"EXAMPLE": {"tv": "pr_tv", "web": "wv_web"}}}
+    )
+    t1_track = Audio(id_="a-t1", url="https://example.invalid/t1.m3u8", language="en", codec=Audio.Codec.AAC)
+    t2_track = Audio(id_="a-t2", url="https://example.invalid/t2.m3u8", language="en", codec=Audio.Codec.AAC)
+
+    class TwoTitleService:
+        cdm_client = None
+        cdm_clients = ("tv", "web")
+        LICENSE_FIRST = False
+        session = requests.Session()
+        ctx = SimpleNamespace(obj=SimpleNamespace(cdm_for=None))
+
+        def fairplay_bridge(self) -> Any:
+            return None
+
+        def decrypts_samples(self, track: Any) -> bool:
+            return False
+
+        def get_tracks(self, title: Any) -> Tracks:
+            self.cdm_client = "tv" if title == "t1" else "web"
+            return Tracks([t1_track if title == "t1" else t2_track])
+
+        def get_chapters(self, title: Any) -> list[Any]:
+            return []
+
+    service = TwoTitleService()
+
+    async def run() -> tuple[dict[str, Any], dict[str, Any]]:
+        store = store_mod.get_session_store()
+        entry = await store.create(service_tag="EXAMPLE", service_instance=service, session_id="multi", policy=policy)
+        entry.licensing = LicensingMode(Licensor.SERVER_CDM, True)
+        entry.presence.attached()
+        entry.title_map = {"t1": "t1", "t2": "t2"}
+        try:
+            r1 = await handlers.session_tracks_handler({"title_id": "t1"}, "multi")
+            r2 = await handlers.session_tracks_handler({"title_id": "t2"}, "multi")
+            assert r1.status == 200 and json.loads(r1.body)["cdm_client"] == "tv"
+            assert r2.status == 200 and json.loads(r2.body)["cdm_client"] == "web"
+            assert entry.title_cdm_clients == {"t1": "tv", "t2": "web"}
+            assert server_keys.licence_candidates(entry, policy, "", t1_track) == ["playready"]
+            assert server_keys.licence_candidates(entry, policy, "", t2_track) == ["widevine"]
+
+            seen: list[str | None] = []
+
+            def fake_handle(*args: Any, **kwargs: Any) -> dict[str, str]:
+                seen.append(kwargs["cdm_client"])
+                return {"0" * 32: "1" * 32}
+
+            monkeypatch.setattr(server_keys, "pick_server_pssh", lambda track, candidates: (candidates[0], "AAAA"))
+            monkeypatch.setattr(server_keys, "handle_single_server_cdm", fake_handle)
+            res_t1 = server_keys.ServerKeys(entry, policy).license_pssh(t1_track, "t1", ["playready"], None)
+            return {"seen": seen, "keys": res_t1.keys}, {}
+        finally:
+            await store.delete("multi")
+
+    first, _ = asyncio.run(run())
+    assert first["seen"] == ["tv"]
+    assert first["keys"] == {"0" * 32: "1" * 32}

@@ -96,6 +96,22 @@ def quality_key(entry: dict[Any, Any], quality: int) -> str | None:
     return found if found and entry[found] else None
 
 
+def _entry_clients(entry: dict[Any, Any]) -> tuple[str, ...]:
+    """Client kinds declared by ``entry``, recursing into quality tiers and ignoring DRM systems and defaults."""
+    lower = {str(key).lower(): value for key, value in entry.items()}
+    has_systems = any(key in SYSTEMS or plugins.get(key) for key in lower)
+    found: list[str] = []
+    for k, v in lower.items():
+        if not v or k == "default":
+            continue
+        if is_quality_key(k):
+            if isinstance(v, dict):
+                found.extend(_entry_clients(v))
+        elif not has_systems:
+            found.append(k)
+    return tuple(dict.fromkeys(found))
+
+
 def choose_cdm(
     cdm: dict[str, Any],
     service: str,
@@ -123,7 +139,7 @@ def choose_cdm(
     lower = {key.lower(): value for key, value in entry.items()}
     systems = tuple(key for key in lower if key in SYSTEMS or plugins.get(key))
     both = set(SYSTEMS) <= {key.lower() for key, value in entry.items() if value}
-    clients = () if systems else tuple(k for k, v in lower.items() if v and k != "default" and not is_quality_key(k))
+    clients = _entry_clients(entry)
     by_client = lower.get(client.lower()) if isinstance(client, str) and not systems else None
     if view == "licence":
         # an entry that names a system leaves the others to the API key's devices, not to cdm.default

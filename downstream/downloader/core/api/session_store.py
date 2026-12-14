@@ -29,6 +29,7 @@ from downstream.downloader.core.api.events import bus
 from downstream.downloader.core.api.input_bridge import AUTH_INPUT_TIMEOUT, InputBridge
 from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.api.session_channel import SessionChannel, drain_message
+from downstream.downloader.core.cdm.choice import reported_client
 from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import APIErrorCode, AuthStatus, ClientPlugin, LicensingMode, Licensor
 from downstream.downloader.core.tracks import Track, Tracks
@@ -96,6 +97,7 @@ class SessionEntry:
     _service_closed: bool = field(default=False, init=False, repr=False, compare=False)
     active_titles: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
     track_owners: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
+    title_cdm_clients: dict[str, str | None] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.input_bridge is not None:
@@ -135,6 +137,18 @@ class SessionEntry:
         title = self.title_map.get(title_id)
         if title is not None:
             self.mark_title_active(title_id, title)
+
+    def track_cdm_client(self, track_id: str) -> str | None:
+        """The validated ``cdm_client`` captured when ``track_id``'s title fetched tracks."""
+        title_id = self.track_owners.get(track_id)
+        if title_id is None:
+            title_id = next(
+                (tid for tid, tracks_dict in reversed(list(self.tracks_by_title.items())) if track_id in tracks_dict),
+                None,
+            )
+        if title_id is not None and title_id in self.title_cdm_clients:
+            return self.title_cdm_clients[title_id]
+        return reported_client(self.service_instance)
 
     def clear_active_title(self, title_id: str) -> None:
         """Forget a title the client has already released."""
