@@ -52,7 +52,7 @@ function recovery(h) {
   const r = recoveryAction(h);
   if (r?.href) return `<a class="btn sm primary" href="${esc(r.href)}" ${r.label === 'Enter Code' ? `data-enter-code="${esc(h.service || '')}"` : ''}>${r.label}</a>`;
   if (!r || r.href !== undefined || !free(h) || again(h)) return '';  // a run Retry already offers to try again needs no second button
-  return h.retry_at ? `<span class="status">${glyph('', 'clock')}${retriesAt(h.retry_at)}</span>`  // put off already (POST /api/ui/download defer)
+  return h.retry_at ? `<span class="status">${glyph('', 'clock')}${esc(retriesAt(h.retry_at))}</span>`  // put off already (POST /api/ui/download defer)
     : `<button class="btn sm primary" type="button" data-retry-later="${esc(h.id)}">${ic('retry')}${r.label}</button>`;
 }
 const retriesAt = at => `Retries at ${time(at * 1000)}`;
