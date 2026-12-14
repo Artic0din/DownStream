@@ -874,6 +874,31 @@ def test_a_download_that_failed_before_any_video_shows_failed_with_its_cause_and
 
 
 @responses.activate
+def test_a_failed_download_is_compared_with_the_newest_thing_told_not_the_first_kind(env):
+    sync, movies, downloads, fake, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    failed_job(sync, movies, downloads, fake, cause="Licence refused")
+    key = movies.setup_key(entry_of(sync))
+    later = time.time() + 60
+    movies.change_state(coord, 603, failed={"why": "Radarr's import failed: old", "at": 1})
+    movies.change_state(coord, 603, stopped={"why": "Radarr has no new file", "for": key, "at": later})
+    assert [m["why"] for m in movies.listing(URL, KEY, coord)] == ["Radarr has no new file"]  # newer than the job
+
+
+@responses.activate
+def test_a_run_card_whose_batch_is_no_id_is_passed_over(env):
+    sync, movies, downloads, fake, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    failed_job(sync, movies, downloads, fake)
+    sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    card = {"id": "20990102-000000-000000-direct-y", "batch": {"id": "x"}, "outcome": "failed", "cause": "odd"}
+    (sync.RUNS_DIR / f"{card['id']}.json").write_text(json.dumps(card), encoding="utf-8")
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", "The download failed")]
+
+
+@responses.activate
 def test_a_failed_download_without_its_cause_still_shows_failed_until_imported_or_downloading_again(env):
     sync, movies, downloads, fake, _ = env
     coord = sync.COORDINATOR
@@ -1070,13 +1095,24 @@ def test_a_movies_languages_take_downloaders_exclusions_and_nothing_option_like(
             (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
             for codes in (["-"], ["--quality"], ["--a-lang=en"], ["-e n"], "en, --x")
         ]
+        # codes Downloader can't match: a second region, an unregistered language, leaving out every language
+        unknown = [
+            (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
+            for codes in ("all, -en-US-GB", ["-zzz"], ["zzz"], ["en-US-GB"], ["-all"], ["-best"], ["und"])
+        ]
+        fine = [
+            (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
+            for codes in ("en, es, fr, en-US, pt-BR, zh-Hans", "orig, -orig, best", "all, -en-US")
+        ]
         saved = await browser.put(
             "/api/movies/603", headers=PAGE, json={"audio": "all, -es", "subtitles": ["en", "-fr"]}
         )
-        return bad, saved.status, await saved.json()
+        return bad, unknown, fine, saved.status, await saved.json()
 
-    bad, status, saved = run(steps)
+    bad, unknown, fine, status, saved = run(steps)
     assert bad == [400] * 5
+    assert unknown == [400] * 7
+    assert fine == [200] * 3
     assert status == 200 and (saved["audio"], saved["subtitles"]) == (["all", "-es"], ["en", "-fr"])
     assert yaml.safe_load(sync.CONFIG_FILE.read_text())["movies"][603]["audio"] == ["all", "-es"]
 

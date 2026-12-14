@@ -124,8 +124,9 @@ function open(root, tmdb, again, mine = turn) {  // mine: the screen's turn, not
 export function render(root, { tmdb }) {
   if (!tmdb) return shelf(root);
   root.innerHTML = `<h1 class="sr" id="view-h">Movies</h1><div class="sk feature-sk" aria-hidden="true"></div>${skeleton(3)}`;
-  seen = null;
+  let ids = seen = null;  // ids: the runs', as the shelf has them: a download that starts, ends or fails changes where it stands (#259)
   open(root, tmdb);
-  // an import that ends after /api/movies answered: the movie shown as Radarr has it now, without leaving (#257)
-  return live((_, queue) => { if ((last = +ended(queue)) !== (seen ?? last)) seen = last, open(root, tmdb, true); });
+  // that, or an import that ends after /api/movies answered: the movie shown as it stands now, without leaving (#257)
+  return live((cards, queue) => { const now = cards.map(c => c.id).join(), more = (last = +ended(queue)) !== (seen ?? last);
+    if (more || ids !== null && now !== ids) { if (more) seen = last; open(root, tmdb, true); } ids = now; });
 }

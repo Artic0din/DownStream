@@ -38,6 +38,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlencode, parse_qs, unquote, urlparse
 
 import apprise
+import langcodes
 import requests
 import yaml
 from aiohttp import web
@@ -3090,8 +3091,18 @@ async def movie_list(request):
     return web.json_response({"radarr": True, "movies": found, "ended": ended})
 
 
-# a code with a leading '-' leaves that language out (all, -es), as Downloader's --a-lang and --s-lang take it
-MOVIE_LANGUAGE = re.compile(r"-?[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|orig|all|best")
+MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
+
+
+def movie_language(code) -> bool:
+    """A code Downloader's --a-lang and --s-lang take: orig, all, best or a registered tag (en, pt-BR, zh-Hans); one
+    with a leading '-' leaves that language out (all, -es), though never every language or the best."""
+    if not isinstance(code, str):
+        return False
+    tag = code.removeprefix("-")
+    if tag in ("orig", "all", "best"):
+        return tag == code or tag == "orig"
+    return bool(MOVIE_LANGUAGE.fullmatch(tag)) and langcodes.tag_is_valid(tag) and not tag.lower().startswith("und")
 
 
 def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int) -> dict:
@@ -3106,7 +3117,7 @@ def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int
     for name in ("audio", "subtitles"):
         given = body.get(name) or []
         codes = [c for c in re.split(r"[,\s]+", given) if c] if isinstance(given, str) else given
-        if not isinstance(codes, list) or not all(isinstance(c, str) and MOVIE_LANGUAGE.fullmatch(c) for c in codes):
+        if not isinstance(codes, list) or not all(movie_language(c) for c in codes):
             raise web.HTTPBadRequest(
                 text=f"The {name} languages of {where} must be codes like en, fr (-es leaves one out)"
             )

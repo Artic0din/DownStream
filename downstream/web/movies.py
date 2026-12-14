@@ -339,8 +339,9 @@ def failed_downloads(coord) -> dict[int, tuple[float, str]]:
     if failed:
         for path in sorted(sonarr_sync._coord_runs_dir(coord).glob("*.json"), reverse=True):  # newest run first
             card = read_json(path, {})
-            if isinstance(card, dict) and card.get("batch") in failed and card.get("cause"):
-                causes.setdefault(card["batch"], str(card["cause"]))
+            batch = card.get("batch") if isinstance(card, dict) else None
+            if isinstance(batch, str) and batch in failed and card.get("cause"):  # a card's batch may be anything
+                causes.setdefault(batch, str(card["cause"]))
     return {
         tmdb: (newest[tmdb].updated_at.timestamp(), causes.get(job_id) or "The download failed")
         for job_id, tmdb in failed.items()
@@ -618,13 +619,14 @@ def where(
     tmdb, key = int(movie["tmdbId"]), setup_key(entry)
     if movie.get("hasFile"):
         return "imported", ""
-    told = next(
+    told: dict = max(  # the newest told: what the job's failure is newer than, or not
         (
             own[k]
             for k in ("failed", "stopped", "miss")
             if (own.get(k) or {}).get("why") and (k == "failed" or own[k].get("for") == key)
         ),
-        {},
+        key=lambda record: float(record.get("at") or 0),
+        default={},
     )
     why = told.get("why") or ""
     if job_failed and not (own.get("pending") or waiting(tmdb, downloads)) and job_failed[0] > (told.get("at") or 0):
