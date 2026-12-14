@@ -21,14 +21,30 @@ class RadarrProtocolError(ValueError):
     """Radarr answered, but not with the Radarr v3 API payload expected."""
 
 
+class RadarrKeyError(ValueError):
+    """The API key holds characters no request header can carry. Its message never repeats the key."""
+
+
 def _call(method: str, url: str, key: str, path: str, *, timeout: float = READ_TIMEOUT, **kwargs: Any) -> Any:
-    r = requests.request(
-        method,
-        f"{url.rstrip('/')}/{RADARR_API}/{path}",
-        headers={"X-Api-Key": key},
-        timeout=timeout,
-        **kwargs,
-    )
+    try:
+        r = requests.request(
+            method,
+            f"{url.rstrip('/')}/{RADARR_API}/{path}",
+            headers={"X-Api-Key": key},
+            timeout=timeout,
+            allow_redirects=False,  # a redirect to another host would carry the key there
+            **kwargs,
+        )
+    except (requests.exceptions.InvalidHeader, UnicodeEncodeError):
+        # Their messages quote the header's value, which is the key itself
+        raise RadarrKeyError(
+            "The Radarr API key holds characters a request can't carry. "
+            "Copy it again from Radarr's Settings › General, then try again."
+        ) from None
+    if 300 <= r.status_code < 400:
+        raise RadarrProtocolError(
+            f"Radarr's address redirects (HTTP {r.status_code}): enter the address it ends at in Settings › Radarr"
+        )
     r.raise_for_status()
     return r.json()
 
@@ -45,7 +61,10 @@ def radarr_status(url: str, key: str) -> str:
         raise
     if not isinstance(body, dict):
         raise RadarrProtocolError("Radarr returned an unexpected JSON reply")
-    return str(body.get("version") or "?")
+    version = body.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise RadarrProtocolError("Radarr's status names no version: is this address Radarr?")
+    return version
 
 
 def radarr_movies(url: str, key: str, *, monitored: bool | None = None, missing: bool | None = None) -> list[dict]:
@@ -95,6 +114,8 @@ def radarr_answered(error: Exception) -> bool:
 
 def radarr_failure(error: Exception) -> str:
     """Why a request to Radarr failed, in words to act on, with no credentials in them."""
+    if isinstance(error, RadarrKeyError):
+        return str(error)
     detail = no_credentials(error)
     if not radarr_answered(error):
         return (

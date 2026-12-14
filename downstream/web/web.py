@@ -2902,6 +2902,16 @@ def check_offsite(body: dict, previous: dict) -> dict:
     return settings
 
 
+def checked_url(url: str, what: str) -> str:
+    """url without its trailing slash, refused unless http(s) with no user name or password in it."""
+    url = url.strip().rstrip("/")
+    if url and not URL.fullmatch(url):
+        raise web.HTTPBadRequest(text=f"The {what} URL must start with http:// or https://")
+    if "@" in urlparse(url).netloc:  # it would show in every error message: a proxy's own login stays in the proxy
+        raise web.HTTPBadRequest(text=f"The {what} URL cannot hold a user name or password")
+    return url
+
+
 def check_settings(body: dict, previous: dict) -> dict:
     """Validated settings; an API key left empty keeps the one already saved."""
     settings = {}
@@ -2910,12 +2920,7 @@ def check_settings(body: dict, previous: dict) -> dict:
         ("sonarr_public_url", "Sonarr in the browser"),
         ("radarr_url", "Radarr"),
     ):
-        url = str(body.get(name) or "").strip().rstrip("/")
-        if url and not URL.fullmatch(url):
-            raise web.HTTPBadRequest(text=f"The {what} URL must start with http:// or https://")
-        if "@" in urlparse(url).netloc:  # it would show in every error message: a proxy's own login stays in the proxy
-            raise web.HTTPBadRequest(text=f"The {what} URL cannot hold a user name or password")
-        settings[name] = url
+        settings[name] = checked_url(str(body.get(name) or ""), what)
     for key in SECRET_SETTINGS:
         settings[key] = str(body.get(key) or "").strip() or previous.get(key, "")
     effective = sonarr_sync.load_settings({"settings": previous})  # with the keys and URLs from the environment
@@ -4196,11 +4201,12 @@ def sonarr_get_version() -> str:
 
 def radarr_health() -> dict:
     """Whether Radarr answers: its version, or why not. ok None: no Radarr is set up."""
-    url = str(sonarr_sync.SETTINGS.get("radarr_url") or "")
+    settings = sonarr_sync.SETTINGS  # one snapshot: a save between two reads would send the new key to the old URL
+    url = str(settings.get("radarr_url") or "")
     if not url:
         return {"ok": None}
     try:
-        return {"ok": True, "version": radarr.radarr_status(url, str(sonarr_sync.SETTINGS.get("radarr_api_key") or ""))}
+        return {"ok": True, "version": radarr.radarr_status(url, str(settings.get("radarr_api_key") or ""))}
     except (requests.RequestException, ValueError) as e:
         return {"ok": False, "error": radarr.radarr_failure(e), "answered": radarr.radarr_answered(e)}
 
@@ -4234,8 +4240,6 @@ def check_health() -> None:
         for name, state, _ in sonarrs
     }
     servers += sonarrs
-    # Shown in Settings, not notified: no download waits on Radarr yet (#107)
-    health["radarr"] = {**radarr_health(), "checked": datetime.now(timezone.utc).isoformat()}
     for name, state, label in [
         ("downloader", downloader_health(), "Downloader"),
         ("sonarr", sonarr_health(), "Sonarr"),
@@ -4257,6 +4261,8 @@ def check_health() -> None:
             )
         elif was_down and state["ok"]:
             sonarr_sync.notify(settings, "success", f"{label} is back", "Downloads carry on.")
+    # Last, so a slow Radarr never holds up the others. Shown in Settings, not notified: no download waits on it yet (#107)
+    health["radarr"] = {**radarr_health(), "checked": datetime.now(timezone.utc).isoformat()}
 
 
 async def health_check(request):
@@ -14217,6 +14223,7 @@ async def test_radarr(request):
     url = str(body.get("radarr_url") or "").strip()
     if not URL.fullmatch(url.rstrip("/")):
         raise web.HTTPBadRequest(text="The address must start with http:// or https://")
+    url = checked_url(url, "Radarr")  # as a save checks it: no login in the address, sent as Basic auth
     key = str(body.get("radarr_api_key") or "").strip() or stored_key_for(url, "radarr")
     if not key:
         raise web.HTTPBadRequest(text="Enter the API key to test this Radarr")

@@ -217,3 +217,77 @@ def test_health_reports_radarr_only_once_set_up_and_never_notifies(tmp_path, mon
     state = web.health["radarr"]
     assert state["ok"] is False and state["answered"] is True and "refused the API key" in state["error"]
     assert sent == []  # shown in Settings; nothing waits on Radarr yet
+
+
+@responses.activate
+def test_a_redirect_is_refused_so_the_key_never_follows_it():
+    responses.get(
+        f"{URL}/api/v3/system/status", status=301, headers={"Location": "http://evil:7878/api/v3/system/status"}
+    )
+    responses.get("http://evil:7878/api/v3/system/status", json={"version": "5.14.0.9383"})
+    with pytest.raises(radarr.RadarrProtocolError, match=r"redirects \(HTTP 301\)") as refused:
+        radarr.radarr_status(URL, KEY)
+    assert [c.request.url for c in responses.calls] == [f"{URL}/api/v3/system/status"]
+    assert "Settings › Radarr" in radarr.radarr_failure(refused.value)
+
+
+@pytest.mark.parametrize("reply", [{}, {"version": ""}, {"version": None}, {"version": 5}])
+@responses.activate
+def test_a_status_without_a_version_is_not_radarr(reply):
+    responses.get(f"{URL}/api/v3/system/status", json=reply)
+    with pytest.raises(radarr.RadarrProtocolError, match="names no version"):
+        radarr.radarr_status(URL, KEY)
+
+
+@pytest.mark.parametrize("key", ["radarr-secret-0001\nX-Other: 1", "radarr-secret-0001’"])
+def test_a_key_no_header_can_carry_is_never_repeated(key, tmp_path, monkeypatch):
+    with pytest.raises(radarr.RadarrKeyError) as refused:
+        radarr.radarr_status(URL, key)
+    said = radarr.radarr_failure(refused.value)
+    assert "radarr-secret" not in said and "Copy it again" in said
+    web = reloaded_web(tmp_path, monkeypatch)
+    signed_in(web)
+    [(status, text)] = post_tests(web, [{"radarr_url": URL, KEY_FIELD: key}])
+    assert status == 502 and "radarr-secret" not in text and "Copy it again" in text
+    monkeypatch.setattr(web.sonarr_sync, "SETTINGS", {"radarr_url": URL, KEY_FIELD: key})
+    state = web.radarr_health()  # what /api/status shows
+    assert state["ok"] is False and "radarr-secret" not in json.dumps(state)
+
+
+@responses.activate
+def test_the_connection_test_refuses_a_login_in_the_address_as_a_save_does(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    signed_in(web)
+    responses.get("http://radarr:7878/api/v3/system/status", json={"version": "5.14.0.9383"})
+    [answer] = post_tests(web, [{"radarr_url": "http://admin:hunter2@radarr:7878", KEY_FIELD: KEY}])
+    assert answer == (400, "The Radarr URL cannot hold a user name or password")
+    assert not [c for c in responses.calls if ":7878/" in c.request.url]
+
+
+def test_health_reads_the_url_and_key_from_one_settings_snapshot(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    old = "old-radarr-key-0001"
+
+    class SavedMeanwhile(dict):
+        def get(self, name, default=None):
+            if name == "radarr_url":  # a Settings save lands right after the URL is read
+                monkeypatch.setattr(web.sonarr_sync, "SETTINGS", {"radarr_url": "http://new:7878", KEY_FIELD: KEY})
+            return super().get(name, default)
+
+    monkeypatch.setattr(web.sonarr_sync, "SETTINGS", SavedMeanwhile({"radarr_url": URL, KEY_FIELD: old}))
+    asked = []
+    monkeypatch.setattr(web.radarr, "radarr_status", lambda url, key: asked.append((url, key)) or "5.14.0.9383")
+    assert web.radarr_health() == {"ok": True, "version": "5.14.0.9383"}
+    assert asked == [(URL, old)]  # never the new key to the old address
+
+
+def test_health_checks_radarr_after_downloader_and_sonarr_are_updated(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web.sonarr_sync, "notify", lambda *a: None)
+    monkeypatch.setattr(web, "downloader_health", lambda: {"ok": True, "version": "d"})
+    monkeypatch.setattr(web, "sonarr_health", lambda: {"ok": True, "version": "s"})
+    seen = {}
+    monkeypatch.setattr(web, "radarr_health", lambda: seen.update(web.health) or {"ok": None})
+    web.health.update({"downloader": {"ok": None}, "sonarr": {"ok": None}})
+    web.check_health()
+    assert (seen["downloader"]["ok"], seen["sonarr"]["ok"]) == (True, True)
