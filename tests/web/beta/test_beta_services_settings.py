@@ -392,6 +392,129 @@ def test_an_option_typed_while_saving_is_still_to_save(downstream, tmp_path, pag
     expect(save).to_be_disabled()
 
 
+def hold_saves(page: Page) -> list:
+    """Each config save the page sends, held until the test answers it."""
+    held = []
+    page.route(
+        re.compile(r"/api/ui/config$"),
+        lambda route: held.append(route) if route.request.method == "PUT" else route.fallback(),
+    )
+    return held
+
+
+def held_one(page: Page, held: list):
+    while not held:
+        page.wait_for_timeout(20)
+    page.unroute(re.compile(r"/api/ui/config$"))  # the saves after it go through
+    return held[0]
+
+
+UNLOADING = "() => !dispatchEvent(new Event('beforeunload', { cancelable: true }))"  # true: the browser asks first
+
+
+def test_a_save_refused_after_settings_was_left_comes_back_as_a_draft(downstream, tmp_path, page: Page):
+    held = hold_saves(page)
+    server = visit(downstream, tmp_path, page, "settings")
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    cache.fill("/srv/cache-1")
+    page.get_by_role("button", name="Save").click()
+    sent = held_one(page, held)
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Services\b")).click()
+    expect(
+        page.get_by_role("region", name="Apple TV+")
+    ).to_be_visible()  # left at once: a save on its way is not asked about
+    assert not page.evaluate(UNLOADING)
+    sent.fulfill(status=502, content_type="text/plain", body="DownStream is restarting")
+    wait_until(lambda: page.evaluate(UNLOADING))  # refused: still to save
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Settings\b")).click()
+    expect(cache).to_have_value("/srv/cache-1")
+    expect(on_screen(page, "DownStream is restarting")).to_be_visible()
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["settings"].get("cache_dir") == "/srv/cache-1")
+
+
+def test_an_edit_undone_while_saving_is_asked_about_on_leaving(downstream, tmp_path, page: Page):
+    held = hold_saves(page)
+    server = visit(downstream, tmp_path, page, "settings")
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    cache.fill("/srv/cache-1")
+    page.get_by_role("button", name="Save").click()
+    sent = held_one(page, held)
+    cache.fill("")  # back to what is saved, while the save that sets it is on its way
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b")).click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_role("button", name="Save Changes").click()  # waits for the save on its way, then saves over it
+    sent.continue_()
+    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    wait_until(lambda: not server.config()["settings"].get("cache_dir"))
+
+
+def test_a_draft_typed_over_a_value_changed_elsewhere_says_so(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings")
+    downloader = page.get_by_role("region", name="Downloader")
+    cache = downloader.get_by_label("Cache Folder")
+    cache.fill("/srv/cache-1")
+    page.get_by_role("link", name="Download Options").click()
+    expect(page.get_by_role("heading", name="Download Options")).to_be_visible()
+    settings = page.request.get(f"{server.url}/api/state").json()["config"]["settings"]
+    assert save_config(page, server.url, {"settings": {**settings, "cache_dir": "/srv/elsewhere"}}).ok  # another tab
+    page.get_by_role("main").get_by_role("link", name="Settings").click()
+    expect(cache).to_have_value("/srv/cache-1")
+    expect(on_screen(downloader, "Changed elsewhere since you typed this")).to_be_visible()
+    expect(cache).to_have_attribute("aria-invalid", "true")
+
+
+def test_a_leave_prompt_save_on_its_way_is_answered_before_another_prompt(downstream, tmp_path, page: Page):
+    held = hold_saves(page)
+    server = visit(downstream, tmp_path, page, "settings")
+    page.get_by_role("region", name="Downloader").get_by_label("Cache Folder").fill("/srv/cache-1")
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b")).click()
+    page.get_by_role("dialog").get_by_role("button", name="Save Changes").click()
+    sent = held_one(page, held)
+    page.evaluate(
+        "location.hash = '#/downloads'"
+    )  # a second place asked for while the first prompt's save is on its way
+    page.wait_for_timeout(200)
+    expect(page.get_by_role("dialog")).to_have_count(1)
+    sent.continue_()
+    expect(page.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    assert server.config()["settings"]["cache_dir"] == "/srv/cache-1"
+    assert not page.evaluate(UNLOADING)
+
+
+def test_service_routing_and_worker_saves_keep_the_draft(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"]["workers"] = [{"name": "eu-worker", "url": "http://eu-worker.test:8788", "enabled": True}]
+    server = visit(downstream, tmp_path, page, "settings", config)
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    route = page.get_by_role("region", name="Service Routing").get_by_label("Apple TV+")
+    route.select_option("eu-worker")
+    expect(page.locator("#set-wk-svc")).to_have_attribute("data-edited", "")
+    expect(page.get_by_role("button", name="Save")).to_be_enabled()
+    cache.fill("/srv/cache-1")
+    page.get_by_role("region", name="Workers").get_by_role("button", name="Add Worker").click()
+    sheet = page.get_by_role("dialog", name="Add Worker")
+    sheet.get_by_label("Name").fill("us-worker")
+    sheet.get_by_label("URL").fill("http://us-worker.test:8788")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).to_have_count(0)
+    expect(
+        page.get_by_role("region", name="Workers").get_by_role("button", name=re.compile("us-worker"))
+    ).to_be_visible()
+    expect(cache).to_have_value("/srv/cache-1")
+    expect(route).to_have_value("eu-worker")
+    page.get_by_role("link", name="Download Options").click()
+    expect(page.get_by_role("heading", name="Download Options")).to_be_visible()
+    page.get_by_role("main").get_by_role("link", name="Settings").click()
+    expect(route).to_have_value("eu-worker")
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b")).click()
+    page.get_by_role("dialog").get_by_role("button", name="Save Changes").click()
+    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    assert server.config()["service_defaults"]["ATVP"]["worker"] == "eu-worker"
+    assert server.config()["settings"]["cache_dir"] == "/srv/cache-1"
+
+
 def test_settings_open_while_sonarr_is_down(downstream, tmp_path, page: Page):
     page.route(
         re.compile(r"/api/state$"),

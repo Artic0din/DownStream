@@ -31,6 +31,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Optional independent download workers.** Keep using the built-in downloader by default, or add external Downloader worker instances under **Settings › Workers**, test their health and capabilities, and route individual services to them with shared path mapping, atomic staging, stale-result rejection, and restart recovery. (#169)
 - **Downloader updates from upstream.** (#170)
   - A service can let `dl --list-titles` and `POST /api/list-titles` list titles without signing in, by setting
     `ANONYMOUS_LIST_TITLES`. No adapter sets it yet. The API key check on the route is unchanged.
@@ -267,8 +268,12 @@ Every change worth knowing, newest first. The format follows
 ### Fixed
 
 - **Settings keeps edits you have not saved yet.** Visiting another Settings screen, or adding, editing or removing
-  an extra Sonarr, no longer clears them, and leaving Settings asks whether to save or discard them. Download Options
+  an extra Sonarr or a worker, no longer clears them or your Service Routing choices, and leaving Settings asks whether
+  to save or discard them. A save refused after you left Settings keeps its edits for your return. Download Options
   keeps what you type while a save is on its way. (#145)
+- **On a phone, floating bars no longer cover what you need to press, and larger text fits.** Picking a search result
+  scrolls Check into view, Settings' Save takes the tab bar's place, and at 150% text the tab bar's labels wrap instead
+  of running together or past the screen. On Episodes, Tab moves from the last episode straight to Download. (#192)
 - Improved the contrast of Stop Job and other red buttons when hovered in light mode. (#175)
 - Fixed episode matching on dedicated season pages, mixed-language listings and crossover episodes. (#163)
 - **Episode matching no longer downloads by number when a service page lists a different programme.** If a service page has enough titled episodes in the same language as Sonarr and almost none of the titles agree, DownStream stops trusting its episode numbers and refuses number-based downloads instead of saving the wrong show; real title matches and hand-set episode mappings still work. (#324)

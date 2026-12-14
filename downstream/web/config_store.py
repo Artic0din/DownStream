@@ -89,6 +89,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "debug": False,
     "download_only": False,
     "quality_ladder": "",
+    "workers": [],
     "sonarrs": [],
     "after_download_url": "",
 }

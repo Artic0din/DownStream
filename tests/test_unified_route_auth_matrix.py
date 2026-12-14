@@ -313,6 +313,15 @@ async def test_cross_family_auth_cors_csrf_and_5xx_isolation(tmp_path: Path, mon
 
         # C. CSRF (same_origin_only) applies to UI mutations, NEVER blocks Downloader REST.
         assert (await browser.post("/api/ui/config", json={})).status == 403
+        assert (await browser.post("/api/workers/test", json={"url": "http://127.0.0.1:8786"})).status == 403
+        assert (
+            await api_client.post(
+                "/api/workers/test", json={}, headers={"X-Secret-Key": dl_secret, "X-DownStream": "1"}
+            )
+        ).status == 401
+        assert (
+            await api_client.post("/api/workers/test", json={}, headers={"X-Api-Key": v1_key, "X-DownStream": "1"})
+        ).status == 401
         # Downloader POST with X-Secret-Key and NO X-DownStream header reaches the handler (not 403 CSRF).
         r_dl_post = await api_client.post(
             "/api/search",
