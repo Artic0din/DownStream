@@ -49,6 +49,7 @@ from downstream.web import (
     files,
     i18n,
     jobs,
+    movies,
     offsite,
     options,
     radarr,
@@ -1246,6 +1247,12 @@ def public_config(config: dict) -> dict:
         }
         for key, show in config["series"].items()
     }
+    movies = {
+        key: {**film, **{level: masked_options(film.get(level)) for level in OPTION_LEVELS if level in film}}
+        if isinstance(film, dict)
+        else film
+        for key, film in (config.get("movies") or {}).items()
+    }
     public = {
         **{k: v for k, v in config.items() if k not in ("auth", "settings")},
         "settings": shown,
@@ -1253,6 +1260,7 @@ def public_config(config: dict) -> dict:
         "defaults": masked_options(config["defaults"]),
         "service_defaults": service_defaults,
         "series": series,
+        "movies": movies,
     }
     return {**public, "versions": unit_versions(public)}
 
@@ -1429,6 +1437,7 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
                     "defaults",
                     "service_defaults",
                     "series",
+                    "movies",
                     "notifications",
                     "tmdb_countries",
                     "hidden_series",
@@ -2286,6 +2295,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         },
         "tmdb_countries": countries or [sonarr_sync.load_settings(previous)["country"]],
         "hidden_series": previous["hidden_series"],  # saved at once by hide_series, never by Save
+        "movies": previous.get("movies") or {},  # set in config.yaml, never by Save: the page sees them masked
         "quality_ladders": ladders,
     }
     return config
@@ -3431,6 +3441,11 @@ async def run_automatic_syncs():
                     )
         except Exception as e:  # one bad round must not end the automatic syncs
             print(f"Automatic sync: {type(e).__name__}: {e}", flush=True)
+        try:  # Radarr's movies on their own: a Sonarr down never holds them up, nor they it
+            if sonarr_sync.SETTINGS.get("radarr_url") and read_config()["auth"]:
+                await asyncio.to_thread(movies.sync_movies)
+        except Exception as e:
+            print(f"Automatic movie sync: {type(e).__name__}: {no_credentials(e)}", flush=True)
         await asyncio.sleep(1)
 
 
@@ -4273,7 +4288,7 @@ def check_health() -> None:
             )
         elif was_down and state["ok"]:
             sonarr_sync.notify(settings, "success", f"{label} is back", "Downloads carry on.")
-    # Last, so a slow Radarr never holds up the others. Shown in Settings, not notified: no download waits on it yet (#107)
+    # Last, so a slow Radarr never holds up the others. Shown in Settings, not notified: the movie sync tells its own
     health["radarr"] = {**radarr_health(), "checked": datetime.now(timezone.utc).isoformat()}
 
 
@@ -5246,6 +5261,7 @@ BACKUP_KEYS = (
     "defaults",
     "service_defaults",
     "series",
+    "movies",
     "notifications",
     "tmdb_countries",
     "hidden_series",
@@ -5263,6 +5279,7 @@ def backup_problem(data) -> str | None:
         "defaults": dict,
         "service_defaults": dict,
         "series": dict,
+        "movies": dict,
         "notifications": dict,
         "tmdb_countries": list,
         "hidden_series": list,
@@ -5276,6 +5293,11 @@ def backup_problem(data) -> str | None:
             return f"Its series entry {key!r} is not in the format DownStream writes"
     if len({int(k) for k in data.get("series") or {}}) != len(data.get("series") or {}):  # 71663 and '71663'
         return "It lists the same series twice"
+    for key, film in (data.get("movies") or {}).items():
+        if not re.fullmatch(r"[0-9]+", str(key)) or not isinstance(film, dict):
+            return f"Its movies entry {key!r} is not in the format DownStream writes"
+    if len({int(k) for k in data.get("movies") or {}}) != len(data.get("movies") or {}):
+        return "It lists the same movie twice"
     settings = data.get("settings") or {}
     for (
         key,
@@ -5366,7 +5388,7 @@ def redact_backup_config(config: dict) -> dict:
     if isinstance(notifications, dict):
         for key in BACKUP_SECRET_NOTIFICATIONS:
             notifications.pop(key, None)
-    for section in ("defaults", "service_defaults", "series"):
+    for section in ("defaults", "service_defaults", "series", "movies"):
         if section in portable:
             portable[section] = _sanitize_backup_tree(portable[section])
     return portable
@@ -5479,6 +5501,11 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
                 for sname, s_entry in show["sonarrs"].items():
                     if isinstance(s_entry, dict) and isinstance(prev_show["sonarrs"].get(sname), dict):
                         _restore_nested_option_secrets(s_entry, prev_show["sonarrs"][sname])
+    old_movies = existing.get("movies") or {}
+    for tmdb, film in (merged.get("movies") or {}).items():
+        prev_film = old_movies.get(tmdb) or old_movies.get(str(tmdb))
+        if isinstance(film, dict) and isinstance(prev_film, dict):
+            _restore_nested_option_secrets(film, prev_film)
     return merged
 
 
@@ -5535,8 +5562,9 @@ def backup_data(text: str, passphrase: str = "") -> dict:
         raise web.HTTPBadRequest(text="Not a DownStream backup: cyclic YAML references are not allowed") from None
     data = strip_legacy_web_keys({k: data[k] for k in BACKUP_KEYS if k in data})
     # series by number, as the sync looks them up: a hand-edited '71663' is the same series (backup_problem checked them)
-    if "series" in data and data["series"] is not None:
-        data["series"] = {int(k): v for k, v in data["series"].items()}
+    for section in ("series", "movies"):
+        if data.get(section) is not None:
+            data[section] = {int(k): v for k, v in data[section].items()}
     # Validate a temporary copy; redacted backups omit secrets (extra Sonarr api_key, offsite passphrase),
     # so seed validation-only placeholders where redacted without mutating the returned dict.
     validation = {

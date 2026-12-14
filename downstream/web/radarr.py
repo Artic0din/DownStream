@@ -67,9 +67,12 @@ def radarr_status(url: str, key: str) -> str:
     return version
 
 
-def radarr_movies(url: str, key: str, *, monitored: bool | None = None, missing: bool | None = None) -> list[dict]:
-    """Radarr's movies, from /api/v3/movie. monitored and missing (no file yet) filter when given."""
-    movies = _call("GET", url, key, "movie")
+def radarr_movies(
+    url: str, key: str, *, monitored: bool | None = None, missing: bool | None = None, tmdb_id: int | None = None
+) -> list[dict]:
+    """Radarr's movies, from /api/v3/movie (the one of a TMDB id, given tmdb_id). monitored and missing (no file yet)
+    filter when given."""
+    movies = _call("GET", url, key, "movie", **({"params": {"tmdbId": int(tmdb_id)}} if tmdb_id else {}))
     if not isinstance(movies, list):
         raise RadarrProtocolError("Radarr returned an unexpected movie list")
     return [
@@ -79,6 +82,22 @@ def radarr_movies(url: str, key: str, *, monitored: bool | None = None, missing:
         and (monitored is None or bool(m.get("monitored")) == monitored)
         and (missing is None or (not m.get("hasFile")) == missing)
     ]
+
+
+def radarr_movie(url: str, key: str, movie_id: int) -> dict:
+    """One of Radarr's movies, from /api/v3/movie/{id}: whether it has its file now (hasFile, movieFile)."""
+    movie = _call("GET", url, key, f"movie/{int(movie_id)}")
+    if not isinstance(movie, dict):
+        raise RadarrProtocolError("Radarr returned an unexpected movie")
+    return movie
+
+
+def radarr_command(url: str, key: str, command_id: int) -> dict:
+    """A command Radarr queued, from /api/v3/command/{id}: its status, and its message when it ended."""
+    command = _call("GET", url, key, f"command/{int(command_id)}")
+    if not isinstance(command, dict):
+        raise RadarrProtocolError("Radarr returned an unexpected command reply")
+    return command
 
 
 def downloaded_movies_scan(url: str, key: str, path: str, *, import_mode: str = "Move") -> dict:
