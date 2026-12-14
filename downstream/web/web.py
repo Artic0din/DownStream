@@ -7568,6 +7568,20 @@ async def episodes(request):
         )
     except requests.RequestException as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else ""))
+    combined = {}
+    if tvdb := request.query.get("tvdb"):
+        if not re.fullmatch(r"[0-9]{1,10}", tvdb):
+            raise web.HTTPBadRequest(text="Invalid TVDB ID")
+        config = await asyncio.to_thread(read_config, _coordinator(request))
+        show = (config.get("series") or {}).get(int(tvdb)) or {}
+        for e in eps:
+            season = e["seasonNumber"]
+            page = sonarr_sync.season_page(show, season)
+            numbers = sonarr_sync.combined_numbers(page, season, e["episodeNumber"])
+            if len(numbers) > 1:
+                combined[e["id"]] = sonarr_sync.multi_sxxeyy(
+                    [{"seasonNumber": season, "episodeNumber": n} for n in numbers]
+                )
     return web.json_response(
         [
             {
@@ -7585,6 +7599,7 @@ async def episodes(request):
                         "runtime",
                     )
                 },
+                **({"combined": combined[e["id"]]} if e["id"] in combined else {}),
                 "still": next(
                     (i.get("remoteUrl") for i in e.get("images") or [] if i.get("coverType") == "screenshot"),
                     None,

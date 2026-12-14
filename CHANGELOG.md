@@ -35,6 +35,8 @@ Every change worth knowing, newest first. The format follows
   install it from the browser. The Inbox shows questions waiting for you first, then every notification, with Mark All
   Read and Clear. Settings › Notifications edits where notifications go, which ones go and quiet hours, and turns this
   device's push notifications on or off. A new password or Sign Out Other Devices turns push off on every device. (#168)
+- Combined episodes now share one download and one Sonarr file when their mappings point to the same episode. (#165)
+- Enabling Try unlisted codecs now gives a higher quality step priority over a lower listed one. (#165)
 - **Instant updates from Sonarr** let each connected Sonarr tell DownStream when its library changes.
   Set them up in Settings under Sonarr. Scheduled syncs still run if an update does not arrive. (#167)
 
