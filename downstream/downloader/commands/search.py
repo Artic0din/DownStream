@@ -11,6 +11,7 @@ from rich.rule import Rule
 from rich.tree import Tree
 
 from downstream.downloader.core import login, process_exit
+from downstream.downloader.core.cdm.choice import service_clients
 from downstream.downloader.core.config import config
 from downstream.downloader.core.console import console
 from downstream.downloader.core.constants import context_settings
@@ -130,7 +131,14 @@ def search(
             log.info(resolved.line)
             keys["proxy_query"] = resolved.query
 
-    launch(ctx, keys, ContextData(config=service_config, cdm=None, proxy_providers=proxy_providers, profile=profile))
+    cdm_clients = service_clients(config.cdm, service, config.credentials)
+    launch(
+        ctx,
+        keys,
+        ContextData(
+            config=service_config, cdm=None, proxy_providers=proxy_providers, profile=profile, cdm_clients=cdm_clients
+        ),
+    )
 
 
 @search.result_callback()

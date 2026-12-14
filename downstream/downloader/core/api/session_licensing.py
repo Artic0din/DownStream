@@ -246,7 +246,8 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
 
         if mode == "server_cdm":
             policy = session_handlers.session_policy(session, request)
-            candidates = server_keys.licence_candidates(session, policy, drm_type, track)
+            track_client = server_keys._session_track_cdm_client(session, track)
+            candidates = server_keys.licence_candidates(session, policy, drm_type, track, cdm_client=track_client)
             picked = server_keys.pick_server_pssh(track, candidates)
             if not picked:
                 raise APIError(
@@ -277,6 +278,7 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
                 server_keys.live_licence_refusal(session, track),
                 vault_only=vault_only,
                 track_kid=asked_kid,
+                cdm_client=track_client,
             )
             log.info(f"Server CDM resolved {len(keys)} key(s) for track {track_log_label(track)}")
             server_keys.note_served_keys(session, keys, key_sources)

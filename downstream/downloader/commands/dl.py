@@ -29,7 +29,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 
 from downstream.downloader.core import binaries, login, notifications, plugins, process_exit
-from downstream.downloader.core.cdm.choice import choose_cdm
+from downstream.downloader.core.cdm.choice import choose_cdm, quality_key, reported_client, service_clients
 from downstream.downloader.core.cdm.detect import cdm_label, cdm_system, cdm_type_stub, is_remote_cdm
 from downstream.downloader.core.cdm.loader import default_device
 from downstream.downloader.core.config import (
@@ -302,7 +302,7 @@ def remux_music_tracks(title: Any, log: logging.Logger, sample: tuple[int, int] 
     for track in title.tracks.audio:
         window = (max(sample[0] - track.sample_start, 0), sample[1] - sample[0]) if sample else (0.0, None)
         try:
-            track.to_music_container(*window)
+            track.to_music_container(*window, chapters=title.tracks.chapters)
         except Exception as e:  # noqa: BLE001
             log.warning(f"Could not remux audio track {track.id} for music: {e}")
 
@@ -645,6 +645,8 @@ class DiskCheck:
 
 class dl:
     playback: PlaybackScope
+    title_source: TitleSource | None = None
+    followed_client: str | None = None
 
     def find_custom_font(self, font_name: str) -> Path | None:
         """
@@ -1854,20 +1856,9 @@ class dl:
                     self.log.debug("No vaults are currently active")
 
         with console.status("Loading DRM CDM...", spinner="dots"):
-            try:
-                self.cdm = self.get_cdm(self.service, self.profile)
-            except ValueError as e:
-                if self.debug_logger:
-                    self.debug_logger.log_error("load_cdm", e, service=self.service)
-                raise click.ClickException(f"Failed to load CDM, {e}") from None
-
+            self.cdm = self.load_run_cdm()
             if self.cdm:
-                cdm_info = cdm_summary(self.cdm)
-                where = " Remote" if cdm_info["remote"] else ""
-                level = cdm_info.get("security_level")
-                tier = f" (L{level})" if isinstance(level, int) else f" ({level})" if level else ""
-                self.log.info(f"Loaded {cdm_info['drm_type']}{where} CDM: {cdm_info['device']}{tier}")
-                log_event("load_cdm", level="INFO", service=self.service, context={"cdm": cdm_info})
+                self.log_loaded_cdm(self.cdm)
 
         if ctx.params.get("local_proxy"):
             require_alone_local_proxy(ctx)
@@ -1918,6 +1909,7 @@ class dl:
                 profile=self.profile,
                 cdm_entry=self.cdm_from_service_entry(),
                 cdm_for=self.cdm_for,
+                cdm_clients=self.run_cdm_clients(),
             ),
         )
 
@@ -2073,6 +2065,8 @@ class dl:
         if self.cdm_override and service.key_arrival is KeyArrival.EXPORT:
             self.log.warning("--cdm is ignored: an import uses the keys in the export")
         self._remote_service = service.key_source
+        self.title_source = service
+        self.follow_cdm_client()
         start_time = time.monotonic()
 
         lang, lang_excl = partition_exclusions(lang)
@@ -2210,37 +2204,39 @@ class dl:
             },
         )
 
-        with console.status(
-            "Preparing Remote Service Session..." if self.is_remote else "Preparing Service Session...",
-            spinner="dots",
-        ):
-            try:
-                cookies = login.get_cookie_jar(self.service, self.profile)
-                # the cookies before authenticate, so each save writes only the cookies this run changed; Firefox
-                # cookies, which the file may not hold, also seed the rows it lacks
-                cookie_baseline = login.snapshot_login_cookies(cookies)
-                cookie_seed = not getattr(cookies, "filename", None)
-                credential = login.get_credentials(self.service, self.profile)
-                service.authenticate(cookies, credential)
-                service.cookie_file = getattr(cookies, "filename", None)
-                if cookies or credential:
-                    self.log.info("Authenticated with Service")
-                    log_event(
-                        "authenticate",
-                        level="INFO",
-                        service=self.service,
-                        context={
-                            "has_cookies": bool(cookies),
-                            "has_credentials": bool(credential),
-                            "profile": self.profile,
-                        },
-                    )
-            except Exception as e:
-                if self.debug_logger:
-                    self.debug_logger.log_error(
-                        "authenticate", e, service=self.service, context={"profile": self.profile}
-                    )
-                raise
+        if not (list_titles and getattr(service, "ANONYMOUS_LIST_TITLES", False)):
+            with console.status(
+                "Preparing Remote Service Session..." if self.is_remote else "Preparing Service Session...",
+                spinner="dots",
+            ):
+                try:
+                    cookies = login.get_cookie_jar(self.service, self.profile)
+                    # the cookies before authenticate, so each save writes only the cookies this run changed; Firefox
+                    # cookies, which the file may not hold, also seed the rows it lacks
+                    cookie_baseline = login.snapshot_login_cookies(cookies)
+                    cookie_seed = not getattr(cookies, "filename", None)
+                    credential = login.get_credentials(self.service, self.profile)
+                    service.authenticate(cookies, credential)
+                    self.follow_cdm_client()
+                    service.cookie_file = getattr(cookies, "filename", None)
+                    if cookies or credential:
+                        self.log.info("Authenticated with Service")
+                        log_event(
+                            "authenticate",
+                            level="INFO",
+                            service=self.service,
+                            context={
+                                "has_cookies": bool(cookies),
+                                "has_credentials": bool(credential),
+                                "profile": self.profile,
+                            },
+                        )
+                except Exception as e:
+                    if self.debug_logger:
+                        self.debug_logger.log_error(
+                            "authenticate", e, service=self.service, context={"profile": self.profile}
+                        )
+                    raise
 
         with console.status(
             "Fetching Remote Title Metadata..." if self.is_remote else "Fetching Title Metadata...", spinner="dots"
@@ -2793,6 +2789,8 @@ class dl:
                     self.log.info(f"Using server CDM ({cdm_label(self.cdm)}); no local CDM required")
 
             video_tracks = title.tracks.videos
+            if not server_cdm_type:
+                self.follow_cdm_client()
             if video_tracks and not server_cdm_type:
                 highest_quality = max((track.height for track in video_tracks if track.height), default=0)
                 system = cdm_system(self.cdm)
@@ -3568,6 +3566,55 @@ class dl:
             cdm = self.load_named_cdm(self.service, self.profile, name)
         return cdm
 
+    @property
+    def cdm_client(self) -> str | None:
+        """The client kind the service reports in ``cdm_client``, read live; it keys the device of a ``cdm`` entry."""
+        return reported_client(self.title_source)
+
+    def follow_cdm_client(self) -> None:
+        """Load the device for the client kind the service reports, when the kind changed since the last call.
+
+        Over ``--remote`` only the licence device of dl follows: ``ctx.obj.cdm`` stays the first device of the
+        remote session, which the stand-in device of the server describes.
+        """
+        client = self.cdm_client
+        if self.cdm_override or client == self.followed_client:
+            return
+        self.followed_client = client
+        cdm = self.load_run_cdm()
+        if cdm is self.cdm:
+            return
+        if cdm:
+            self.log_loaded_cdm(cdm, client)
+        else:
+            self.log.debug(f"The cdm entry of {self.service} gives no device for service client {client}")
+        self.cdm = cdm
+        if not self._remote_service and self.title_source and (ctx := self.title_source.ctx) and ctx.obj:
+            ctx.obj.cdm = cdm
+
+    def run_cdm_clients(self) -> tuple[str, ...]:
+        """The client kinds of the service's ``cdm`` entry, without its credential profile names; none with ``--cdm``."""
+        return () if self.cdm_override else service_clients(config.cdm, self.service, config.credentials)
+
+    def load_run_cdm(self) -> Any:
+        """The device of the run with no quality known; raises a ClickException when it does not load."""
+        try:
+            return self.get_cdm(self.service, self.profile)
+        except ValueError as e:
+            if self.debug_logger:
+                self.debug_logger.log_error("load_cdm", e, service=self.service)
+            raise click.ClickException(f"Failed to load CDM, {e}") from None
+
+    def log_loaded_cdm(self, cdm: Any, client: str | None = None) -> None:
+        """Log the loaded device, with the service client kind that picked it."""
+        cdm_info = cdm_summary(cdm)
+        where = " Remote" if cdm_info["remote"] else ""
+        level = cdm_info.get("security_level")
+        tier = f" (L{level})" if isinstance(level, int) else f" ({level})" if level else ""
+        picked = f" for service client {client}" if client else ""
+        self.log.info(f"Loaded {cdm_info['drm_type']}{where} CDM{picked}: {cdm_info['device']}{tier}")
+        log_event("load_cdm", level="INFO", service=self.service, context={"cdm": cdm_info, "cdm_client": client})
+
     def cdm_from_service_entry(self) -> bool:
         """Whether the service's own ``cdm`` entry named the loaded device, not ``--cdm`` or the ``default`` entry."""
         return (
@@ -3596,68 +3643,12 @@ class dl:
             return None
 
         if isinstance(cdm_name, dict):
-            if quality:
-                quality_match = None
-                quality_keys = []
-
-                for key in cdm_name.keys():
-                    if (
-                        isinstance(key, str)
-                        and any(op in key for op in [">=", ">", "<=", "<"])
-                        or (isinstance(key, str) and key.isdigit())
-                    ):
-                        quality_keys.append(key)
-
-                def sort_quality_key(key: str) -> tuple[int, int]:
-                    if key.isdigit():
-                        return (0, int(key))  # Exact matches first
-                    elif key.startswith(">="):
-                        return (1, -int(key[2:]))  # >= descending
-                    elif key.startswith(">"):
-                        return (1, -int(key[1:]))  # > descending
-                    elif key.startswith("<="):
-                        return (2, int(key[2:]))  # <= ascending
-                    elif key.startswith("<"):
-                        return (2, int(key[1:]))  # < ascending
-                    return (3, 0)  # Other keys last
-
-                quality_keys.sort(key=sort_quality_key)
-
-                for key in quality_keys:
-                    if key.isdigit() and quality == int(key):
-                        quality_match = cdm_name[key]
-                        self.log.debug(f"Selected CDM based on exact quality match {quality}p: {quality_match}")
-                        break
-                    elif key.startswith(">="):
-                        threshold = int(key[2:])
-                        if quality >= threshold:
-                            quality_match = cdm_name[key]
-                            self.log.debug(f"Selected CDM based on quality {quality}p >= {threshold}p: {quality_match}")
-                            break
-                    elif key.startswith(">"):
-                        threshold = int(key[1:])
-                        if quality > threshold:
-                            quality_match = cdm_name[key]
-                            self.log.debug(f"Selected CDM based on quality {quality}p > {threshold}p: {quality_match}")
-                            break
-                    elif key.startswith("<="):
-                        threshold = int(key[2:])
-                        if quality <= threshold:
-                            quality_match = cdm_name[key]
-                            self.log.debug(f"Selected CDM based on quality {quality}p <= {threshold}p: {quality_match}")
-                            break
-                    elif key.startswith("<"):
-                        threshold = int(key[1:])
-                        if quality < threshold:
-                            quality_match = cdm_name[key]
-                            self.log.debug(f"Selected CDM based on quality {quality}p < {threshold}p: {quality_match}")
-                            break
-
-                if quality_match:
-                    cdm_name = quality_match
+            if quality and (key := quality_key(cdm_name, quality)):
+                cdm_name = cdm_name[key]
+                self.log.debug(f"Selected CDM for quality {quality}p by its quality key {key}: {cdm_name}")
 
             if isinstance(cdm_name, dict):
-                cdm_name = choose_cdm(config.cdm, service, profile, drm, entry=cdm_name).device
+                cdm_name = choose_cdm(config.cdm, service, profile, drm, entry=cdm_name, client=self.cdm_client).device
                 if not cdm_name:
                     return None
 

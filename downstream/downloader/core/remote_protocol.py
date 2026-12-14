@@ -170,6 +170,7 @@ class SessionCreate(ClientLogin, total=False):
     range_fallback: bool
     dl_params: dict[str, Any]
     plugins: dict[str, ClientPlugin]
+    cdm_clients: list[str]
     client: ClientInfo
 
 
@@ -301,6 +302,7 @@ class TracksReply(TypedDict, total=False):
     sample_decrypt_tracks: list[str]
     fairplay_bridge: bool
     license_first: bool
+    cdm_client: str
 
 
 class SegmentsRequest(TypedDict):

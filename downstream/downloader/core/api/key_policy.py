@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import copy
 import logging
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from downstream.downloader.core.api import licence_cap
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.api.sanitize import sanitize_log
-from downstream.downloader.core.cdm.choice import drm_system
+from downstream.downloader.core.cdm.choice import drm_system, is_quality_key, quality_key
 from downstream.downloader.core.cdm.loader import device_system
 from downstream.downloader.core.config import config, normalize_service_locale
 from downstream.downloader.core.launch import load_service_config
@@ -88,6 +89,7 @@ class KeyPolicy:
     a call with no request, or an in-process internal caller (``is_internal=True``).
     An unconfigured external key holds every grant except ``server_proxy``; an internal policy
     holds every grant including ``server_proxy`` with zero per-call disk scans.
+    ``quality`` is the tallest height a remote session asked for, pinned at its create; None outside of one.
     """
 
     entry: dict[str, Any] | None = None
@@ -97,6 +99,7 @@ class KeyPolicy:
     remote_addr: str | None = field(default=None, repr=False, compare=False)
     client_id: str | None = field(default=None, repr=False, compare=False)
     debug_api: bool = field(default=False, repr=False, compare=False)
+    quality: int | None = None
 
     @classmethod
     def internal(cls, serve: dict[str, Any] | None = None) -> KeyPolicy:
@@ -240,15 +243,28 @@ class KeyPolicy:
         return own if isinstance(own, dict) else {}
 
     def cdm_config(self) -> Any:
-        """The config the CDM lookups read: ``config`` itself unless the API key maps a device of its own.
+        """The config the CDM lookups read: ``config`` itself unless the API key maps a device or ``quality`` is set.
 
-        Each service entry of the key's own ``cdm`` replaces the server's whole entry for that service.
+        Each service entry of the key's own ``cdm`` replaces the server's whole entry for that service. With
+        ``quality``, the value of the quality key that covers it replaces the entry, so every lookup agrees.
         """
         own = self._own_cdm
-        if not own:
+        if not own and not self.quality:
             return config
         tags = {str(tag).lower() for tag in own}
-        return KeyCdmConfig({**{t: e for t, e in (config.cdm or {}).items() if str(t).lower() not in tags}, **own})
+        cdm = {**{t: e for t, e in (config.cdm or {}).items() if str(t).lower() not in tags}, **own}
+        return KeyCdmConfig({tag: self._at_quality(entry) for tag, entry in cdm.items()})
+
+    def _at_quality(self, entry: Any) -> Any:
+        """What a ``cdm`` entry gives at ``quality``; the entry itself when no quality key covers it.
+
+        A malformed quality key, which serve logs when it loads the config, also gives the entry itself.
+        """
+        key = None
+        if self.quality and isinstance(entry, dict):
+            with suppress(ValueError):
+                key = quality_key(entry, self.quality)
+        return entry[key] if key else entry
 
     def service_config(self, service: str) -> dict[str, Any]:
         """The key's own ``service_config`` block for ``service``; empty when it sets none."""
@@ -344,16 +360,24 @@ def _identity_error(where: str, entry: dict[str, Any], app_config: Any) -> str |
     for tag, value in cdm.items():
         named = {"default": value} if isinstance(value, str) else value if isinstance(value, dict) else {}
         named = {str(system).lower(): device for system, device in named.items()}
+        systems = [system for system in named if system != "default" and drm_system(system)]
+        kinds = [system for system in named if system != "default" and system not in systems]
         if (
             not named
-            or not all(system == "default" or drm_system(system) == system for system in named)
+            or (systems and kinds)
+            or any(drm_system(system) != system for system in systems)
+            or any(map(is_quality_key, kinds))
             or not all(isinstance(device, str) for device in named.values())
         ):
-            return f"{where}.cdm.{tag} must be a device name or a mapping of DRM system or default to device names"
+            return (
+                f"{where}.cdm.{tag} must be a device name, or a mapping of DRM system or client kind, and default, "
+                "to device names"
+            )
         for system, device in named.items():
             found = device_system(device, app_config)
-            if found is None or system != "default" and found != system:
-                return f"{where}.cdm.{tag}: no {'CDM' if system == 'default' else system} device named '{device}'"
+            wanted = drm_system(system)
+            if found is None or wanted and found != wanted:
+                return f"{where}.cdm.{tag}: no {wanted or 'CDM'} device named '{device}'"
     for tag, value in service_config.items():
         if not isinstance(value, dict):
             return f"{where}.service_config.{tag} must be a mapping of config key to value"

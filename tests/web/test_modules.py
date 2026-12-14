@@ -3617,3 +3617,10 @@ def test_save_route_state_structured_errors_and_strict_validation(cdm_routes):
         verify_local_magic=True,
     )
     assert kept_remote.widevine == "new" and kept_remote.playready == "remote_wv"
+
+
+def test_cdm_rule_resolves_bare_integer_quality_keys():
+    from downstream.web import cdm
+
+    assert cdm._rule_resolves({1080: "wv_l1", "widevine": ""}) is True
+    assert cdm._rule_resolves({True: "wv_l1", "widevine": ""}) is False

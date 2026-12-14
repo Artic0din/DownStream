@@ -256,7 +256,7 @@ paths:
   /api/list-titles:
     post:
       summary: Show titles
-      description: Get available titles for a service and title ID
+      description: Get available titles for a service and title ID. A service that sets ANONYMOUS_LIST_TITLES lists its titles with no login, and ignores credentials and cookies.
       requestBody:
         required: true
         content:
@@ -1948,7 +1948,21 @@ paths:
 
                     cdm entry for the service names both systems, unless the request sets one
 
-                    of the service''s SERVER_DEVICE_OPTIONS: then the entry''s first-listed device
+                    of the service''s SERVER_DEVICE_OPTIONS: then the entry''s first-listed device.
+
+                    Quality-keyed entries such as `">=1080"` or `"720"` are matched against the
+
+                    requested session quality before outer defaults
+
+                    '
+                cdm_clients:
+                  type: array
+                  maxItems: 32
+                  items:
+                    type: string
+                  description: 'Client kinds (such as `tv` or `web`) defined in the client''s `cdm` entry
+
+                    for this service; omitted when none are configured so older servers stay compatible
 
                     '
                 cdm_security_level:

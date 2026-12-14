@@ -14,7 +14,7 @@ from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.progress import track_log_label
 from downstream.downloader.core.api.sanitize import sanitize_log
-from downstream.downloader.core.cdm.choice import SYSTEMS, choose_cdm
+from downstream.downloader.core.cdm.choice import SYSTEMS, choose_cdm, reported_client
 from downstream.downloader.core.cdm.detect import cdm_system, plugin_device
 from downstream.downloader.core.cdm.loader import device_system
 from downstream.downloader.core.drm import (
@@ -71,14 +71,14 @@ def drm_preference_name(track: Any) -> str | None:
     return {"wv": "widevine", "pr": "playready"}.get(preference, preference)
 
 
-def detect_cdm_type_for_service(service: str, app_config: Any) -> str | None:
+def detect_cdm_type_for_service(service: str, app_config: Any, cdm_client: str | None = None) -> str | None:
     """The DRM system config.cdm settles for a service; None when the mapping leaves it open.
 
     A mapping that names one system gets that system. A device name gets the type of the
     device ``resolve_device_name`` returns for it, so the routes plan with the device they
-    load. A mapping that names a device for both systems settles nothing.
+    load. A mapping that names a device for both systems settles nothing. ``cdm_client`` is the service's ``cdm_client``.
     """
-    choice = choose_cdm(app_config.cdm, service, view="licence")
+    choice = choose_cdm(app_config.cdm, service, view="licence", client=cdm_client)
     if choice.systems:
         return choice.system
     if choice.name:
@@ -96,25 +96,23 @@ def find_title_for_track(track_id: str, session: Any) -> Any:
     return None
 
 
-def resolve_device_name(policy: KeyPolicy, drm_type: str, service_tag: str = "") -> str:
+def resolve_device_name(policy: KeyPolicy, drm_type: str, service_tag: str = "", cdm_client: str | None = None) -> str:
     """Get the CDM device name, checking the service's cdm mapping first.
 
     Resolution order:
-    1. the key's own ``cdm`` entry for the service, else ``config.cdm[service_tag]``
+    1. the key's own ``cdm`` entry for the service, else ``config.cdm[service_tag]``, keyed by the service's
+       ``cdm_client`` when the entry names no DRM system
     2. the key's ``devices`` / ``playready_devices``
     """
-    cdm_name = choose_cdm(policy.cdm_config().cdm, service_tag, drm=drm_type, view="licence").name
+    cdm_name = choose_cdm(policy.cdm_config().cdm, service_tag, drm=drm_type, view="licence", client=cdm_client).name
     if cdm_name:
         return cdm_name
 
-    if drm_type == "playready":
-        device_name = next(iter(policy.devices("playready_devices")), None)
-        if not device_name:
-            raise APIError(APIErrorCode.INVALID_INPUT, "No PlayReady device configured for this API key")
-    else:
-        device_name = next(iter(policy.devices("devices")), None)
-        if not device_name:
-            raise APIError(APIErrorCode.INVALID_INPUT, "No Widevine device configured for this API key")
+    name = "PlayReady" if drm_type == "playready" else "Widevine"
+    device_name = next(iter(policy.devices("playready_devices" if drm_type == "playready" else "devices")), None)
+    if not device_name:
+        where = f" for {service_tag} client {cdm_client}" if cdm_client else ""
+        raise APIError(APIErrorCode.INVALID_INPUT, f"No {name} device configured{where} for this API key")
     return device_name
 
 
@@ -132,7 +130,12 @@ def loaded_cdm_system(session: Any) -> str | None:
 
 
 def server_drm_candidates(
-    service_tag: str, policy: KeyPolicy, client_drm_type: str, tracks: Sequence[Any], loaded: str | None = None
+    service_tag: str,
+    policy: KeyPolicy,
+    client_drm_type: str,
+    tracks: Sequence[Any],
+    loaded: str | None = None,
+    cdm_client: str | None = None,
 ) -> list[str]:
     """The DRM systems the server can license ``tracks`` with, in the order to try them.
 
@@ -140,11 +143,12 @@ def server_drm_candidates(
     the ``loaded`` device first, else the client's choice. Otherwise, or with neither known, the client's choice
     goes first when the tracks carry it, then a system they carry, PlayReady before Widevine. A system
     stays only when the device the server would load for it is of that system, so the route never
-    plans a licence that fails on the wrong device type.
+    plans a licence that fails on the wrong device type. ``cdm_client`` is the service's ``cdm_client``, read at licence
+    time.
     """
     app_config = policy.cdm_config()
     client = client_drm_type if client_drm_type in SYSTEMS else None
-    settled = detect_cdm_type_for_service(service_tag, app_config)
+    settled = detect_cdm_type_for_service(service_tag, app_config, cdm_client)
     if settled:
         order = [settled]
     elif (loaded or client) and choose_cdm(app_config.cdm, service_tag).both:
@@ -156,7 +160,7 @@ def server_drm_candidates(
     candidates: list[str] = []
     for drm_type in dict.fromkeys([*order, *SYSTEMS]):
         try:
-            device_name = resolve_device_name(policy, drm_type, service_tag)
+            device_name = resolve_device_name(policy, drm_type, service_tag, cdm_client)
         except APIError:
             continue
         if device_system(device_name, app_config) in (None, drm_type):
@@ -164,8 +168,22 @@ def server_drm_candidates(
     return candidates
 
 
+_UNSET: Any = object()
+
+
+def _session_track_cdm_client(session: Any, track: Any) -> str | None:
+    if hasattr(session, "track_cdm_client"):
+        return session.track_cdm_client(str(getattr(track, "id", "")))
+    return reported_client(session.service_instance)
+
+
 def licence_candidates(
-    session: Any, policy: KeyPolicy, client_drm_type: str, track: Any, warn: Callable[[str], None] = log.warning
+    session: Any,
+    policy: KeyPolicy,
+    client_drm_type: str,
+    track: Any,
+    warn: Callable[[str], None] = log.warning,
+    cdm_client: Any = _UNSET,
 ) -> list[str]:
     """The DRM systems to license ``track`` with in ``session``, in the order to try them.
 
@@ -174,8 +192,14 @@ def licence_candidates(
     """
     if session.licensing.vault_only:
         return vault_candidates(client_drm_type)
+    resolved_client = _session_track_cdm_client(session, track) if cdm_client is _UNSET else cdm_client
     candidates = server_drm_candidates(
-        session.service_tag, policy, client_drm_type, [track], loaded_cdm_system(session)
+        session.service_tag,
+        policy,
+        client_drm_type,
+        [track],
+        loaded_cdm_system(session),
+        resolved_client,
     )
     preferred = drm_preference_name(track)
     if preferred:
@@ -380,6 +404,7 @@ def handle_single_server_cdm(
     vault_only: bool = False,
     shared: dict[str, Any] | None = None,
     track_kid: uuid.UUID | None = None,
+    cdm_client: Any = _UNSET,
 ) -> dict[str, str]:
     """Do the single-track server_cdm licensing with the DRM class get_content_keys() flow.
 
@@ -397,6 +422,7 @@ def handle_single_server_cdm(
 
     shared = {} if shared is None else shared
     service_name = service.__class__.__name__
+    resolved_client = reported_client(service) if cdm_client is _UNSET else cdm_client
 
     if not pssh_b64:
         pssh_b64 = track_pssh(track, drm_type)
@@ -426,7 +452,7 @@ def handle_single_server_cdm(
             pr_drm.absorb(*siblings)
 
         # Gate on the caller's CDM device first: no device, no keys from the vault or CDM.
-        device_name = resolve_device_name(policy, drm_type, service_name)
+        device_name = resolve_device_name(policy, drm_type, service_name, resolved_client)
 
         if track_kid and (vault_keys := from_vaults(pr_drm.kids)):
             return vault_keys
@@ -453,7 +479,7 @@ def handle_single_server_cdm(
 
         # Gate on the caller's CDM device first so a caller with no device cannot
         # harvest server-side keys from the vault fallback below.
-        device_name = resolve_device_name(policy, drm_type, service_name)
+        device_name = resolve_device_name(policy, drm_type, service_name, resolved_client)
 
         if vault_keys := from_vaults(wv_drm.kids):
             return vault_keys
@@ -591,7 +617,8 @@ class ServerKeys:
         candidate, pssh_str = picked
 
         # the system is in the key: a PlayReady-only header licenses under either device
-        cache_key = (candidate, pssh_str, pssh_set(track))
+        cdm_client = _session_track_cdm_client(self.session, track)
+        cache_key = (candidate, pssh_str, pssh_set(track), cdm_client)
         cached = self.keys_by_pssh.get(cache_key)
         from_vault = bool(cached) and set(cached or {}) <= set(self.sources_by_pssh.get(cache_key, {}))
         if cached is None or (track_kid and track_kid.hex not in cached and from_vault):
@@ -609,6 +636,7 @@ class ServerKeys:
                     vault_only=self.session.licensing.vault_only,
                     shared=self.shared,
                     track_kid=track_kid,
+                    cdm_client=cdm_client,
                 )
                 if keys:
                     self.keys_by_pssh[cache_key] = {**(cached or {}), **keys}

@@ -585,10 +585,11 @@ def test_download_track_decrypts_real_media_to_the_clear_frames(
     output = ctx.save_path.read_bytes()
     assert server.requests.count("/k1") == 1
     if not name.endswith(".ts"):
-        assert output == b"".join(clear)
-    # FFmpeg reports errors at an ID3 tag inside an elementary audio stream, so packed audio decodes without them
-    paths = {}
-    for label, data in (("output", output), ("clear", b"".join(clear)), ("encrypted", b"".join(encrypted))):
+        assert output == without_id3(b"".join(clear))
+    # FFmpeg reports errors at an ID3 tag inside an elementary audio stream, so the merge drops them from packed audio
+    paths = {"output": tmp_path / f"output{suffix}"}
+    paths["output"].write_bytes(output)
+    for label, data in (("clear", b"".join(clear)), ("encrypted", b"".join(encrypted))):
         paths[label] = tmp_path / f"{label}{suffix}"
         paths[label].write_bytes(without_id3(data))
     assert decode_errors(paths["output"]) == ""

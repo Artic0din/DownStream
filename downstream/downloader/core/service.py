@@ -5,7 +5,7 @@ from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from http.cookiejar import CookieJar
-from typing import TYPE_CHECKING, Any, Final, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Self, TypeVar
 
 if TYPE_CHECKING:
     from downstream.downloader.core.api.input_bridge import InputBridge
@@ -170,6 +170,8 @@ class Service(TitleSource):
             outside them, the service fetches a proxy to the first one that `GEOBLOCK` allows.
         GEOBLOCK: Region codes where the service refuses to work; it works in every other region.
         ANONYMOUS_SEARCH: `search()` needs no login, so a search skips the cookies and `authenticate()`.
+        ANONYMOUS_LIST_TITLES: `get_titles()` needs no login, so `dl --list-titles` and the list-titles endpoint skip the
+            cookies and `authenticate()`. Over `--remote` the login stays.
         VAULT_TAG: The key vault namespace, when it is not the tag of the service, such as to share one vault.
         AUTH_METHODS: The accepted logins (`"cookies"`, `"credentials"`, `"pairing"`); when None, the REST
             `/services` endpoint reads cookies or credentials from `authenticate()`. Pairing is never inferred:
@@ -189,6 +191,11 @@ class Service(TitleSource):
         DAILY: The catalogue is date-based, so dl names episodes by air date. `Title.daily` overrides it.
         LICENSE_FIRST: Every run of the service licenses each track of a title before any track downloads, as with
             `dl --license-first`, locally and over `--remote`. The user cannot turn it off; `--skip-dl` skips it.
+        cdm_client: The client kind the service uses, such as `"tv"` or `"web"`; it picks the device of a `cdm` entry
+            keyed by it. Set it when the service knows it: in `__init__`, `authenticate()` or `get_tracks()`.
+        cdm_clients: The client kinds the run can license with, in lower case, such as `("tv", "web")`: the client keys
+            of the `cdm` entry that the licence reads. Core sets it before `__init__` runs. Read it to pick a client
+            path, then set `cdm_client` to the kind of that path.
         config (dict): The `config.yaml` of the service with the `services.<TAG>` block of `downstream.yaml`
             merged over it.
         log (logging.Logger): A logger named after the service class.
@@ -211,6 +218,7 @@ class Service(TitleSource):
     GEOFENCE: tuple[str, ...] = ()
     GEOBLOCK: tuple[str, ...] = ()
     ANONYMOUS_SEARCH: bool = False
+    ANONYMOUS_LIST_TITLES: bool = False
     default_language: str | None = None
     default_country: str | None = None
     VAULT_TAG: str | None = None
@@ -218,6 +226,13 @@ class Service(TitleSource):
     CLIENT_CONFIG: tuple[str, ...] = ()
     SERVER_DEVICE_OPTIONS: tuple[str, ...] = ()
     IDENTITY_CACHE: tuple[str, ...] = ()
+    cdm_client: str | None = None
+    cdm_clients: tuple[str, ...] = ()
+
+    def __new__(cls, ctx: click.Context | None = None, *args: Any, **kwargs: Any) -> Self:
+        service = super().__new__(cls)
+        service.cdm_clients = tuple(getattr(getattr(ctx, "obj", None), "cdm_clients", ()))
+        return service
 
     def __init__(self, ctx: click.Context) -> None:
         console.print(Padding(Rule(f"[rule.text]Service: {self.__class__.__name__}"), (1, 2)))
@@ -518,8 +533,8 @@ class Service(TitleSource):
 
         This is effectively a login() function. Any API calls or object initializations
         needing to be made, should be made here. downstream operates this method before
-        any of the following abstract functions. The one exception is a search on a
-        Service that sets ``ANONYMOUS_SEARCH``, which does not operate this method.
+        any of the following abstract functions. The exceptions are a search on a Service
+        that sets ``ANONYMOUS_SEARCH`` and a title list on one that sets ``ANONYMOUS_LIST_TITLES``.
 
         You should avoid storing or using the Credential outside this function.
         Make any calls you need for any Cookies, Tokens, or such, then use those.

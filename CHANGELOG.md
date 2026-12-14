@@ -31,6 +31,20 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Downloader updates from upstream.** (#170)
+  - A service can let `dl --list-titles` and `POST /api/list-titles` list titles without signing in, by setting
+    `ANONYMOUS_LIST_TITLES`. No adapter sets it yet. The API key check on the route is unchanged.
+  - A `cdm` entry can pick a device by height, with keys such as `">=1080"` or `"720"`. It can also pick one by
+    client kind, with keys such as `tv` or `web`, for a service that reports the kind it uses. Remote sessions follow
+    both. A server tells the client which kind it used, and a client sends `cdm_clients` only when its own `cdm` entry
+    defines client kinds, keeping older servers compatible.
+  - An audio variant that a service marks is kept beside the best audio track of its language.
+  - A song keeps its chapters in the music container.
+  - Packed HLS audio merges without the ID3 tags at the start of each segment, which mkvmerge and FFmpeg read as bad
+    data.
+  - When CCExtractor exits with an internal error, the download goes on without closed captions.
+  - Each segment racer keeps its partial download at one `.!dev` name.
+  - Choosing a CDM skips clear tracks, and the key message says whether the keys came from an export or the server.
 - **DownStream installs as an app again, with its inbox and push notifications.** Add it to a phone's Home Screen or
   install it from the browser. The Inbox shows questions waiting for you first, then every notification, with Mark All
   Read and Clear. Settings › Notifications edits where notifications go, which ones go and quiet hours, and turns this
@@ -42,7 +56,6 @@ Every change worth knowing, newest first. The format follows
 - Enabling Try unlisted codecs now gives a higher quality step priority over a lower listed one. (#165)
 - **Instant updates from Sonarr** let each connected Sonarr tell DownStream when its library changes.
   Set them up in Settings under Sonarr. Scheduled syncs still run if an update does not arrive. (#167)
-
 - **Explicit empty overrides in web download options.** Priority lists (`--range-priority`, `--vcodec-priority`, `--acodec-priority`, `--audio-quality-priority`) and subtitle naming templates (`--sub-track-name-template`, `--sub-file-name-template`) now distinguish inheriting defaults from explicitly clearing them across Download Options, per-series and job option forms, saved settings layering, and direct download requests while preserving legacy blank strings as unset. (#144)
 - **Direct download skip reporting and options.** Direct web downloads now recognize files intentionally skipped via `--existing-file-policy skip` or `--skip-existing` (completion archive) instead of marking them as failed, and both options are now exposed in the web UI. (#143)
 - **Private security reports.** A vulnerability is reported through GitHub Private Vulnerability Reporting. The steps are in SECURITY.md. (#151)

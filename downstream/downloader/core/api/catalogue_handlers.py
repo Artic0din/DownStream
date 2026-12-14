@@ -23,7 +23,6 @@ from downstream.downloader.core.api.request_cache import RequestCache
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.downloader.core.titles import Episode, Song
 from downstream.downloader.core.utils.click_types import SEASON_RANGE
-from downstream.downloader.core.utils.hdr10plus import probed_tracks
 from downstream.downloader.core.wire import serialize_title, serialize_tracks
 
 log = logging.getLogger("api")
@@ -225,7 +224,7 @@ async def list_titles_handler(data: dict[str, Any], request: web.Request | None 
         else:
             launched = await asyncio.to_thread(
                 service_launch.launch_served,
-                service_launch.LIST,
+                service_launch.LIST_TITLES,
                 data,
                 normalized_service,
                 title_id,
@@ -349,7 +348,7 @@ async def list_tracks_handler(data: dict[str, Any], request: web.Request | None 
                     sorted_titles = sorted(matching_titles, key=lambda t: (t.season, t.number, t.part or 0))
                     for title in sorted_titles:
                         try:
-                            tracks = await call(probed_tracks, service_instance, title)
+                            tracks = await call(service_launch.followed_tracks, service_instance, title)
                             episodes_data.append(
                                 {"title": serialize_title(title, service_instance), **serialize_tracks(tracks, title)}
                             )
@@ -385,7 +384,7 @@ async def list_tracks_handler(data: dict[str, Any], request: web.Request | None 
         else:
             first_title = titles
 
-        tracks = await call(probed_tracks, service_instance, first_title)
+        tracks = await call(service_launch.followed_tracks, service_instance, first_title)
         response = {"title": serialize_title(first_title, service_instance), **serialize_tracks(tracks, first_title)}
         return await req_cache.json_response(response)
     except APIError:

@@ -63,6 +63,7 @@ from downstream.downloader.core.api.key_policy import (
 from downstream.downloader.core.api.session_channel import close_channels
 from downstream.downloader.core.api.session_store import get_session_store
 from downstream.downloader.core.api.stats import cdm_log_middleware, key_id, ring, stats, stats_middleware
+from downstream.downloader.core.cdm.choice import quality_key
 from downstream.downloader.core.downloaders import parse_speed_limit
 from downstream.downloader.core.proxies.proxy import CATALOGUES
 from downstream.downloader.core.remote_protocol import HEALTH_ROUTE
@@ -454,6 +455,12 @@ def prepare_serve_config(
                 raise ValueError(f"serve.tiers.{tier_name} must be a mapping of setting to value")
             if problem := rate_limit_error(f"serve.tiers.{tier_name}", tier_cfg.get("rate_limit")):
                 raise ValueError(problem)
+        for tag, cdm_entry in (getattr(cfg, "cdm", None) or {}).items():
+            if isinstance(cdm_entry, dict):
+                try:
+                    quality_key(cdm_entry, 1)
+                except ValueError as e:
+                    active_log.warning(f"Remote sessions ignore the quality keys of cdm.{tag}: {e}")
 
         raw_users = serve.get("users") or {}
         for user_key in api_keys(serve):

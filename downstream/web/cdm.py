@@ -578,8 +578,10 @@ def _rule_resolves(item: object, *, allow_quality: bool = True, allow_scalar_def
         return False
     # A truthy quality match takes precedence over the outer DRM slots in Downloader.
     if allow_quality and any(
-        isinstance(key, str)
-        and re.fullmatch(r"(?:>=|<=|>|<)?\d+", key)
+        (
+            (isinstance(key, int) and not isinstance(key, bool) and key >= 0)
+            or (isinstance(key, str) and re.fullmatch(r"(?:>=|<=|>|<)?\d+", key))
+        )
         and value
         and _rule_resolves(value, allow_quality=False, allow_scalar_default=allow_scalar_default)
         for key, value in item.items()
