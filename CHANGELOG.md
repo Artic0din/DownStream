@@ -34,9 +34,12 @@ Every change worth knowing, newest first. The format follows
 - **Services lists every service, and Series remembers how you left it.** Services shows what is connected and the services
   you can add cookies or sign in to; Series keeps its search, filters, list view and place, and says "3 missing". (#194)
 - **Optional independent download workers.** Keep using the built-in downloader by default, or add external Downloader worker instances under **Settings › Workers**, test their health and capabilities, and route individual services to them with shared path mapping, atomic staging, stale-result rejection, and restart recovery. (#169)
+- **ABC iview, Binge, hayu, 9Now and 7plus list titles without signing in.** `dl --list-titles` and
+  `POST /api/list-titles` read their public catalogues with no login. Listing tracks and downloading still sign in.
+  10 Play still signs in to list titles. (#189)
 - **Downloader updates from upstream.** (#170)
   - A service can let `dl --list-titles` and `POST /api/list-titles` list titles without signing in, by setting
-    `ANONYMOUS_LIST_TITLES`. No adapter sets it yet. The API key check on the route is unchanged.
+    `ANONYMOUS_LIST_TITLES`. The API key check on the route is unchanged.
   - A `cdm` entry can pick a device by height, with keys such as `">=1080"` or `"720"`. It can also pick one by
     client kind, with keys such as `tv` or `web`, for a service that reports the kind it uses. Remote sessions follow
     both. A server tells the client which kind it used, and a client sends `cdm_clients` only when its own `cdm` entry
@@ -273,6 +276,9 @@ Every change worth knowing, newest first. The format follows
   Retry on a series page asked for each episode by itself, so after 20 the rest were refused with "Too many downloads
   requested at once". It now sends them together: each is downloaded with its own last numbering, Replace anyway and
   audio language, as one download that takes one place in the queue. (#108)
+- **Instant updates follow a Sonarr you rename, move or remove in Settings.** Renaming another Sonarr or changing its
+  address no longer needs Set Up Instant Updates again, and removing one takes DownStream's webhook out of that Sonarr
+  instead of leaving it failing. (#182)
 - **On a phone, floating bars no longer cover what you need to press, and larger text fits.** Picking a search result
   scrolls Check into view, Settings' Save takes the tab bar's place, and at 150% text the tab bar's labels wrap instead
   of running together or past the screen. On Episodes, Tab moves from the last episode straight to Download. (#192)
