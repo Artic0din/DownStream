@@ -518,6 +518,10 @@ async function signOut(button) {
       await api('/api/logout', sub ? { endpoint: sub.endpoint } : {});
     } catch (e) {
       if (mine !== turn) return LATE;
+      if (e.status === 503) {  // signed out here; the server couldn't keep the sign-out, which the sign-in page says
+        await sub?.unsubscribe().catch(() => {});
+        return signIn('', '', e.message);
+      }
       leave?.();
       leave = () => {};
       const main = app.querySelector('main');
@@ -553,7 +557,7 @@ addEventListener('hashchange', async () => {
 });
 
 /* ---------- Sign-in ---------- */
-function signIn(err = '', password = '') {
+function signIn(err = '', password = '', note = '') {
   shown = 'signin';
   place = '';
   turn++;
@@ -569,7 +573,7 @@ function signIn(err = '', password = '') {
   syncing = synced = syncPosting = false, syncErr = '';
   watchers.clear();
   auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',
-    { type: 'password', value: password, err, attrs: 'autocomplete="current-password"' })}${primary('Sign In')}`, {
+    { type: 'password', value: password, err, note, attrs: 'autocomplete="current-password"' })}${primary('Sign In')}`, {
     submit: (form, button) => busy(button, 'Signing in', async () => {
       const typed = values(form).password;
       try {

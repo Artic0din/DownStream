@@ -14274,15 +14274,23 @@ def restart_sessions(coord: JobCoordinator | None = None) -> None:
         _invalidate_json_cache(path)
 
 
+LOGOUT_NOT_SAVED = (
+    "Signed out of this browser, but DownStream couldn’t save the sign-out, so a copy of this sign-in still works "
+    "until it expires. Sign in, then use Sign Out Other Devices to end it."
+)
+
+
 async def logout(request):
     coord = _coordinator(request)
     is_default = _is_default_coord(coord)
     auth = read_auth() if is_default else read_auth(coord)
+    saved = True
     if logged_in(request, auth):
         try:
             await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE], coord)
-        except OSError:
-            pass  # the list can't be written now: the cookie still goes from this browser
+        except OSError as e:  # the cookie still goes from this browser, but the answer says the sign-out wasn't kept
+            saved = False
+            print(f"Logout: could not save the sign-out: {no_credentials(e)}", flush=True)
         if getattr(request, "can_read_body", False):
             raw = await request.read()
             if raw:
@@ -14297,7 +14305,7 @@ async def logout(request):
                         await asyncio.to_thread(push.unsubscribe, endpoint)
                     except OSError as e:
                         print(f"Push: could not drop device on logout: {no_credentials(e)}", flush=True)
-    response = web.json_response({"logged_in": False})
+    response = web.json_response({"logged_in": False}) if saved else web.Response(status=503, text=LOGOUT_NOT_SAVED)
     response.del_cookie(SESSION_COOKIE, path="/")
     return response
 

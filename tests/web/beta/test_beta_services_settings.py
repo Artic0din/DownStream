@@ -998,6 +998,21 @@ def test_signing_out_forgets_what_was_typed_and_not_saved(downstream, tmp_path, 
     expect(main.get_by_label("Sonarr API Key")).to_have_value("")
 
 
+def test_a_sign_out_the_server_could_not_keep_lands_on_sign_in_and_says_so(downstream, tmp_path, page: Page):
+    not_kept = "Signed out of this browser, but DownStream couldn’t save the sign-out."
+    page.route(
+        re.compile(r"/api/logout$"),
+        lambda route: route.fulfill(status=503, content_type="text/plain", body=not_kept),
+    )
+    visit(downstream, tmp_path, page, "settings")
+    page.get_by_role("main").get_by_role("button", name="Sign Out", exact=True).click()
+    expect(page.get_by_role("button", name="Sign In", exact=True)).to_be_visible()
+    password = page.get_by_label("Password")
+    expect(password).to_have_accessible_description(not_kept)  # a note on the screen, not a wrong password
+    expect(password).not_to_have_attribute("aria-invalid", "true")
+    assert_accessible(page)
+
+
 def test_a_save_answered_after_leaving_leaves_nothing_unsaved(downstream, tmp_path, page: Page):
     held = []
     page.route(
