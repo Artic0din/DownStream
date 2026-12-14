@@ -5506,7 +5506,7 @@ def test_logout_says_so_when_the_revocation_cannot_be_saved(tmp_path, monkeypatc
     status, body, max_age = logout_with(web, cookie)
 
     assert (status, body, max_age) == (503, web.LOGOUT_NOT_SAVED, "0")
-    assert "this browser" in body and "until it expires" in body
+    assert "this browser" in body and "until it expires" in body and "Sign Out Other Devices" in body
     assert not web.LOGGED_OUT_FILE.exists()
     assert "Logout: could not save the sign-out: [Errno 28] No space left on device" in capsys.readouterr().out
 
