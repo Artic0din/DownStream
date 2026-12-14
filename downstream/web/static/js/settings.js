@@ -1,12 +1,12 @@
-// Settings: the connections to Sonarr and Downloader and the folders each sees, the account, and backups
+// Settings: the connections to Sonarr, Radarr and Downloader and the folders each sees, the account, and backups
 import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, values, withPassword } from 'app';
 
-const KEYS = ['sonarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
+const KEYS = ['sonarr_api_key', 'radarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
 const BOOLS = ['release_learn', 'download_window_bursts', 'download_only', 'debug'];
 const NUMS = ['sync_every_hours', 'auto_days', 'burst_every_seconds', 'burst_minutes', 'late_warning_hours', 'downloads_at_once',
   'min_free_gb', 'leftovers_days', 'history_days', 'history_keep'];
-const TESTED = { sonarr: ['sonarr_url', 'sonarr_api_key'], downloader: ['downloader_mode', 'downloader_url', 'downloader_api_key', 'downloader_command'] };
-const TEST_URL = { sonarr: '/api/sonarr/test', downloader: '/api/downloader/test' };
+const TESTED = { sonarr: ['sonarr_url', 'sonarr_api_key'], radarr: ['radarr_url', 'radarr_api_key'], downloader: ['downloader_mode', 'downloader_url', 'downloader_api_key', 'downloader_command'] };
+const TEST_URL = { sonarr: '/api/sonarr/test', radarr: '/api/radarr/test', downloader: '/api/downloader/test' };
 const MASK = '••••••••••';
 const password = (label = 'Password') => field('password', label, { type: 'password', attrs: 'autocomplete="current-password"' });
 const title = '<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Settings</h1></div>';
@@ -93,9 +93,9 @@ export function render(root) {
     const key = (name, of, label = 'API Key') => put(name, label, { of, type: 'password', attrs: C[`${name}_set`] ? `placeholder="${MASK}"` : '' });
     const tog = (name, label) => `<label class="cell"><span>${label}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${
       C[name] ? 'checked' : ''}></label>`;
-    const test = (what, name) => `<div class="cell"><div data-tested>${health[what].ok === false ? `<div class="s bad">${esc(health[what].error)}</div>`
+    const test = (what, name) => `<div class="cell"><div data-tested>${health[what]?.ok === false ? `<div class="s bad">${esc(health[what].error)}</div>`
       : '<span class="quiet">Connection</span>'}</div><div class="trail"><button class="btn sm" type="button" data-test="${what}" aria-label="Test ${name}">Test</button></div></div>`;
-    const ok = what => health[what].ok ? passed(health[what]) : '';
+    const ok = what => health[what]?.ok ? passed(health[what]) : '';
     const extraSonarrs = (C.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div><div class="t">${esc(inst.name)}</div>
       <div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
     const workers = (C.workers || []).map((w, i) => `<button class="cell go" type="button" data-worker-edit="${i}">
@@ -117,6 +117,8 @@ export function render(root) {
         ${test('sonarr', 'Sonarr')}<button class="cell go" type="button" data-connect-sonarr><span>Set Up Instant Updates</span>
         <span class="trail">${ic('chev', 'chev')}</span></button>${extraSonarrs}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
         <span class="trail">${ic('plus')}</span></button></div></section>
+      <section aria-labelledby="set-radarr">${sec('set-radarr', 'Radarr', ok('radarr'))}<div class="group">${put('radarr_url', 'URL', { type: 'url', of: 'Radarr' })}
+        ${key('radarr_api_key', 'Radarr')}${put('radarr_downloads', 'Downloads Folder', { of: 'Radarr' })}${test('radarr', 'Radarr')}</div></section>
       <section aria-labelledby="set-downloader">${sec('set-downloader', 'Downloader', ok('downloader'))}<div class="group"><fieldset class="fcell"><legend>Runs</legend>
         <div class="seg">${['Remote', 'Local'].map(l => `<label><input type="radio" name="downloader_mode" value="${l.toLowerCase()}"
           ${C.downloader_mode === l.toLowerCase() ? 'checked' : ''}>${l}</label>`).join('')}</div></fieldset>

@@ -51,6 +51,7 @@ from downstream.web import (
     jobs,
     offsite,
     options,
+    radarr,
     servicecheck,
     sonarr_events,
 )
@@ -1035,6 +1036,7 @@ _READ_CONFIG_IMPL = read_config
 
 SECRET_SETTINGS = (
     "sonarr_api_key",
+    "radarr_api_key",
     "tmdb_api_key",
     "backup_remote_secret",
     "backup_passphrase",
@@ -2901,6 +2903,7 @@ def check_settings(body: dict, previous: dict) -> dict:
     for name, what in (
         ("sonarr_url", "Sonarr"),
         ("sonarr_public_url", "Sonarr in the browser"),
+        ("radarr_url", "Radarr"),
     ):
         url = str(body.get(name) or "").strip().rstrip("/")
         if url and not URL.fullmatch(url):
@@ -2911,7 +2914,7 @@ def check_settings(body: dict, previous: dict) -> dict:
     for key in SECRET_SETTINGS:
         settings[key] = str(body.get(key) or "").strip() or previous.get(key, "")
     effective = sonarr_sync.load_settings({"settings": previous})  # with the keys and URLs from the environment
-    for name, key, what in (("sonarr_url", "sonarr_api_key", "Sonarr"),):
+    for name, key, what in (("sonarr_url", "sonarr_api_key", "Sonarr"), ("radarr_url", "radarr_api_key", "Radarr")):
         url = settings[name]
         if (
             url
@@ -2927,6 +2930,7 @@ def check_settings(body: dict, previous: dict) -> dict:
         "downloads",
         "downloader_downloads",
         "sonarr_downloads",
+        "radarr_downloads",
         "cookies_dir",
         "cache_dir",
         "downloader_config_dir",
@@ -4107,7 +4111,7 @@ async def watch_releases():
 # ---- Health: Downloader and Sonarr, checked in the background for the header's lights ----
 
 HEALTH_EVERY = 120  # seconds
-health: dict = {"downloader": {"ok": None}, "sonarr": {"ok": None}}
+health: dict = {"downloader": {"ok": None}, "sonarr": {"ok": None}, "radarr": {"ok": None}}
 failures_in_a_row = {"downloader": 0, "sonarr": 0}
 
 
@@ -4185,6 +4189,17 @@ def sonarr_get_version() -> str:
     return sonarr_status(sonarr_sync.SONARR, sonarr_sync.HEADERS["X-Api-Key"])
 
 
+def radarr_health() -> dict:
+    """Whether Radarr answers: its version, or why not. ok None: no Radarr is set up."""
+    url = str(sonarr_sync.SETTINGS.get("radarr_url") or "")
+    if not url:
+        return {"ok": None}
+    try:
+        return {"ok": True, "version": radarr.radarr_status(url, str(sonarr_sync.SETTINGS.get("radarr_api_key") or ""))}
+    except (requests.RequestException, ValueError) as e:
+        return {"ok": False, "error": radarr.radarr_failure(e), "answered": radarr.radarr_answered(e)}
+
+
 def other_sonarr_health(inst: dict) -> dict:
     """Whether another Sonarr answers: its version, or why not."""
     try:
@@ -4214,6 +4229,8 @@ def check_health() -> None:
         for name, state, _ in sonarrs
     }
     servers += sonarrs
+    # Shown in Settings, not notified: no download waits on Radarr yet (#107)
+    health["radarr"] = {**radarr_health(), "checked": datetime.now(timezone.utc).isoformat()}
     for name, state, label in [
         ("downloader", downloader_health(), "Downloader"),
         ("sonarr", sonarr_health(), "Sonarr"),
@@ -4474,7 +4491,7 @@ async def status(request):
         if request.query.get("auth") and not full:
             result["downloader"] = await _run_ui_sync(downloader_health, jobs=True)
     else:
-        result = {"downloader": {"ok": None}, "sonarr": {"ok": None}}
+        result = {"downloader": {"ok": None}, "sonarr": {"ok": None}, "radarr": {"ok": None}}
         if full:
             result["downloader"] = {
                 **await _run_ui_sync(functools.partial(downloader_health, True, coordinator=coord)),
@@ -5263,6 +5280,7 @@ def backup_problem(data) -> str | None:
 BACKUP_SECRET_SETTINGS = frozenset(
     {
         "sonarr_api_key",
+        "radarr_api_key",
         "tmdb_api_key",
         "downloader_api_key",
         "backup_remote_user",
@@ -5369,6 +5387,7 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
     merged["settings"] = new_settings
     url_bound: dict[str, tuple[str, ...]] = {
         "sonarr_url": ("sonarr_api_key",),
+        "radarr_url": ("radarr_api_key",),
         "backup_remote_url": ("backup_remote_user", "backup_remote_secret", "backup_passphrase"),
     }
     bound_keys = {k for keys in url_bound.values() for k in keys}
@@ -13885,12 +13904,15 @@ def sonarr_status(url: str, key: str) -> str:
 
 
 def stored_key_for(url: str, what: str = "sonarr") -> str:
-    """The saved (or environment) key of Sonarr, only for the address it belongs to:
+    """The saved (or environment) key of Sonarr or Radarr, only for the address it belongs to:
     a key is never sent to a URL someone typed, or the first request to a test
     could carry it off to any server."""
-    if what != "sonarr":
+    if what not in ("sonarr", "radarr"):
         return ""
     settings = sonarr_sync.load_settings()
+    if what == "radarr":
+        saved_radarr = str(settings["radarr_url"]).strip().rstrip("/")
+        return settings["radarr_api_key"] if saved_radarr and url.strip().rstrip("/") == saved_radarr else ""
     saved = str(settings["sonarr_url"]).strip().rstrip("/")
     if saved and url.strip().rstrip("/") == saved:
         return settings["sonarr_api_key"]
@@ -13927,6 +13949,22 @@ async def test_sonarr(request):
             if sonarr_answered(e)
             else f"Can't reach Sonarr. Check its address and API key, and that Sonarr is running, then try again. ({no_credentials(e)})"
         )
+    return web.json_response({"version": version})
+
+
+async def test_radarr(request):
+    """Whether the Radarr typed in Settings answers: its version, or why not. Signed in only (not part of the setup)."""
+    body = await json_object(request)
+    url = str(body.get("radarr_url") or "").strip()
+    if not URL.fullmatch(url.rstrip("/")):
+        raise web.HTTPBadRequest(text="The address must start with http:// or https://")
+    key = str(body.get("radarr_api_key") or "").strip() or stored_key_for(url, "radarr")
+    if not key:
+        raise web.HTTPBadRequest(text="Enter the API key to test this Radarr")
+    try:
+        version = await asyncio.to_thread(radarr.radarr_status, url, key)
+    except (requests.RequestException, ValueError) as e:
+        raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
     return web.json_response({"version": version})
 
 
@@ -14548,6 +14586,7 @@ UI_ROUTES = [
     web.post("/api/setup", setup),
     web.post("/api/setup/found", setup_found),
     web.post("/api/sonarr/test", test_sonarr),
+    web.post("/api/radarr/test", test_radarr),
     web.post("/api/downloader/test", test_downloader),
     web.post("/api/workers/test", test_worker),
     web.get("/api/status", status),

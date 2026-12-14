@@ -54,6 +54,8 @@ from downstream.downloader.core.engine import (
 SONARR_URL = "http://sonarr.test:8989"
 DOWNSTREAM_DL_URL = "http://downloader.test:8786"
 SONARR_KEY = "sonarr-key-for-the-beta-tests-0001"
+RADARR_URL = "http://radarr.test:7878"
+RADARR_KEY = "radarr-key-for-the-beta-tests-0001"
 DOWNLOADER_KEY = "downloader-key-for-the-beta-tests-0001"
 PASSWORD = "beta-password"
 SETUP_CODE = "beta-setup-code"
@@ -263,6 +265,12 @@ class FakeSonarr:
                 return response(url, {}, 401)
             self.stored[url.rsplit("/", 1)[1]] = data
             return response(url, {}, 201)
+        if url.startswith(f"{RADARR_URL}/api/v3/"):  # Radarr answers only its status, and only to its own key
+            if (headers or {}).get("X-Api-Key") != RADARR_KEY:
+                return response(url, {"message": "Unauthorized"}, 401)
+            if url == f"{RADARR_URL}/api/v3/system/status":
+                return response(url, {"version": "5.14.0.9383"})
+            return response(url, {"message": "NotFound"}, 404)
         if not url.startswith(f"{SONARR_URL}/api/v5/"):
             raise requests.ConnectionError(f"offline: no {url} in the beta tests")
         if (headers or {}).get(

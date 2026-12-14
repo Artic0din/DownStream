@@ -1,7 +1,7 @@
 """Canary Backup/Restore & Secret Redaction tests for Phase 4 (#57).
 
 Plants unique synthetic sentinel values across every credential surface (CDM files, cookies,
-UI auth/API keys, Sonarr & extra Sonarr keys, TMDB key, offsite S3/WebDAV creds & passphrase,
+UI auth/API keys, Sonarr & extra Sonarr keys, Radarr key, TMDB key, offsite S3/WebDAV creds & passphrase,
 after_download_url, Apprise notification targets/webhooks, and proxy credentials) and verifies:
 1. Manual (/api/backup), scheduled (make_backup), and offsite (send_offsite) exports contain
    ZERO sentinels.
@@ -29,6 +29,7 @@ def _make_canary_sentinels() -> dict[str, str]:
         "ui_api_key_hash",
         "sonarr_api_key",
         "extra_sonarr_key",
+        "radarr_api_key",
         "worker_api_key",
         "tmdb_api_key",
         "downloader_api_key",
@@ -100,6 +101,8 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
         "settings": {
             "sonarr_url": "http://sonarr.lan:8989",
             "sonarr_api_key": CANARY_SENTINELS["sonarr_api_key"],
+            "radarr_url": "http://radarr.lan:7878",
+            "radarr_api_key": CANARY_SENTINELS["radarr_api_key"],
             "sonarrs": [
                 {
                     "name": "sonarr-4k",
@@ -213,6 +216,7 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     assert after["auth"] == auth_block
     assert after["settings"]["sonarr_api_key"] == CANARY_SENTINELS["sonarr_api_key"]
     assert after["settings"]["sonarrs"][0]["api_key"] == CANARY_SENTINELS["extra_sonarr_key"]
+    assert after["settings"]["radarr_api_key"] == CANARY_SENTINELS["radarr_api_key"]
     assert after["settings"]["workers"][0]["api_key"] == CANARY_SENTINELS["worker_api_key"]
     assert after["settings"]["tmdb_api_key"] == CANARY_SENTINELS["tmdb_api_key"]
     assert after["settings"]["backup_remote_user"] == CANARY_SENTINELS["offsite_user"]
@@ -231,10 +235,12 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     # original private credentials intact for local rollback.
     evil_parsed = yaml.safe_load(manual_text)
     evil_parsed["settings"]["sonarr_url"] = "http://evil-sonarr.invalid:8989"
+    evil_parsed["settings"]["radarr_url"] = "http://evil-radarr.invalid:7878"
     evil_parsed["settings"]["sonarrs"][0]["url"] = "http://evil-sonarr-4k.invalid:8989"
     evil_parsed["settings"]["workers"][0]["url"] = "http://evil-worker.invalid:8786"
     merged_evil = web_mod._merge_preserved_secrets(evil_parsed, after)
     assert not merged_evil["settings"].get("sonarr_api_key")
+    assert not merged_evil["settings"].get("radarr_api_key")
     assert not merged_evil["settings"]["sonarrs"][0].get("api_key")
     assert not merged_evil["settings"]["workers"][0].get("api_key")
 
@@ -257,9 +263,11 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
         )
         assert r_url_change.status == 200, await r_url_change.text()
         assert not web_mod.read_config()["settings"].get("sonarr_api_key")
+        assert not web_mod.read_config()["settings"].get("radarr_api_key")
         rollback_doc = yaml.safe_load(web_mod.BEFORE_RESTORE.read_text(encoding="utf-8"))
         assert "auth" not in rollback_doc
         assert rollback_doc["settings"]["sonarr_api_key"] == CANARY_SENTINELS["sonarr_api_key"]
+        assert rollback_doc["settings"]["radarr_api_key"] == CANARY_SENTINELS["radarr_api_key"]
 
     # Engine config, CDM, and cookie files must be untouched.
     assert engine_yaml.read_text(encoding="utf-8") == engine_yaml_content
