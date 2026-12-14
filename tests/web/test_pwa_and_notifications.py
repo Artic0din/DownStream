@@ -5,6 +5,7 @@ import asyncio
 import importlib
 import json
 import secrets
+import socket
 import struct
 import time
 from unittest.mock import AsyncMock
@@ -214,6 +215,33 @@ def test_a_signed_in_page_cannot_subscribe_a_local_address(web):
 
     assert run(web, steps) == (400, "169.254.169.254 is not a public address")
     assert web.sonarr_sync.PUSH.subscriptions() == []
+
+
+def test_subscribe_resolves_the_endpoint_outside_the_config_lock(web, monkeypatch):
+    # #187: a slow resolver must not hold up a Save; the sign-in check and the write stay under the lock
+    resolved, saved = [], []
+    real_lookup, real_save, push = socket.getaddrinfo, web.sonarr_sync.PUSH._save, web.sonarr_sync.PUSH
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host == "push.example":
+            resolved.append(web.CONFIG_LOCK.locked())
+        return real_lookup(host, *args, **kwargs)
+
+    def save(subs):
+        saved.append(web.CONFIG_LOCK.locked())
+        real_save(subs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(push, "_save", save)
+
+    async def steps(client):
+        await signed_in(client)
+        r = await client.post("/api/push/subscribe", json={"subscription": DEVICE}, headers=PAGE)
+        return r.status, await r.json()
+
+    assert run(web, steps) == (200, {"devices": 1})
+    assert resolved == [False] and saved == [True]
+    assert [s["endpoint"] for s in push.subscriptions()] == [DEVICE["endpoint"]]
 
 
 def test_coordinator_password_change_and_logout_others_scope_push_revocation(web, tmp_path):

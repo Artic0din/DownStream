@@ -1,14 +1,21 @@
 """#187: Push never posts to this machine, its network or a cloud metadata address, whatever endpoint a page sends."""
 
 import base64
+import datetime
 import json
 import os
 import socket
+import ssl
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import requests
-from cryptography.hazmat.primitives import serialization
+import urllib3
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from downstream.web import push
 
@@ -98,6 +105,8 @@ def test_subscribe_refuses_a_non_public_endpoint(tmp_path, endpoint):
         "https://fcm.googleapis.com:99999/x",
         "ftp://fcm.googleapis.com/x",
         "",
+        None,
+        ["https://fcm.googleapis.com/x"],
     ],
 )
 def test_subscribe_refuses_what_is_not_an_https_endpoint(tmp_path, endpoint):
@@ -140,6 +149,19 @@ def test_send_posts_only_to_public_endpoints(tmp_path, monkeypatch, dns):
     assert posted == ["https://fcm.googleapis.com/fcm/send/abc"]
     assert p.last_error == "169.254.169.254 is not a public address"
     assert len(p.subscriptions()) == 4  # refused, not forgotten: a name can resolve again
+
+
+def test_send_skips_a_saved_device_that_is_not_a_push_subscription(tmp_path, monkeypatch):
+    p = push.Push(tmp_path)
+    p.subscribe({"endpoint": "https://fcm.googleapis.com/fcm/send/abc", "keys": KEYS})
+    saved = [{"endpoint": 42, "keys": KEYS, "label": ""}, *json.loads((tmp_path / "push.json").read_text())]
+    (tmp_path / "push.json").write_text(json.dumps(saved))
+    posted = []
+    monkeypatch.setattr(push, "webpush", lambda subscription_info, **kw: posted.append(subscription_info["endpoint"]))
+
+    assert p.send("Downloaded", "Show S01E01") == 1  # the rest still hear
+    assert posted == ["https://fcm.googleapis.com/fcm/send/abc"]
+    assert p.last_error == "Not a push subscription"
 
 
 @pytest.mark.parametrize(
@@ -204,3 +226,113 @@ def test_send_never_follows_a_redirect(tmp_path, monkeypatch, status, sent):
     assert p.send("Test", "body") == sent
     assert service.urls == [endpoint]  # the metadata address was never asked
     assert p.last_error == ("" if sent else "fcm.googleapis.com could not be reached. Check the DownStream log.")
+
+
+def test_send_connects_only_to_the_addresses_it_checked(tmp_path, monkeypatch, dns):
+    # DNS rebinding: public when send checks the name, local a moment later when the post would look it up again
+    p = push.Push(tmp_path)
+    dns["rebind.example"] = ["142.250.70.234", "2404:6800:4006:80f::200a"]
+    p.subscribe({"endpoint": "https://rebind.example/x", "keys": browser_keys()})
+    lookups, dialled, real = [], [], socket.getaddrinfo
+
+    def rebinding(host, *args, **kwargs):
+        answer = real(host, *args, **kwargs)
+        if host == "rebind.example":
+            lookups.append(host)
+            dns["rebind.example"] = ["10.0.0.5"]
+        return answer
+
+    def refused(address, *args, **kwargs):
+        dialled.append(address)
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding)
+    monkeypatch.setattr(urllib3.util.connection, "create_connection", refused)
+
+    assert p.send("Test", "body") == 0
+    assert lookups == ["rebind.example"]  # the check's own lookup, and no other
+    assert dialled == [("142.250.70.234", 443), ("2404:6800:4006:80f::200a", 443)]  # each checked address in turn
+    assert p.last_error == "rebind.example could not be reached. Check the DownStream log."
+
+
+class Service(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.server.asked.append(("Host", self.headers["Host"]))
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(201)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def push_service(tmp_path):
+    """Starts a push service on this machine whose certificate names the given host; it notes the name each
+    connection asks for (SNI) and the Host each post gives. Returns its port and its certificate, to trust."""
+    servers = []
+
+    def start(named: str) -> tuple[int, str]:
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, named)])
+        now = datetime.datetime.now(datetime.UTC)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(named)]), critical=False)
+            .sign(key, hashes.SHA256())
+        )
+        cert_file, key_file = tmp_path / "cert.pem", tmp_path / "key.pem"
+        cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_file.write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            )
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Service)
+        server.asked = []
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert_file, key_file)
+        tls.sni_callback = lambda sock, sni, context: server.asked.append(("SNI", sni))
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return server.server_address[1], str(cert_file)
+
+    yield start, servers
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("named", ["push.invalid", "other.invalid"])
+def test_a_pinned_post_still_names_and_verifies_the_endpoint_host(monkeypatch, push_service, named):
+    start, servers = push_service
+    port, certificate = start(named)
+    dialled, real = [], urllib3.util.connection.create_connection
+
+    def only_this_machine(address, *args, **kwargs):  # the first checked address is unreachable, the second answers
+        dialled.append(address[0])
+        if address[0] != "127.0.0.1":
+            raise ConnectionRefusedError("refused")
+        return real(address, *args, **kwargs)
+
+    monkeypatch.setattr(urllib3.util.connection, "create_connection", only_this_machine)
+    session = requests.Session()
+    session.mount("https://", push.PinnedAdapter(["142.250.70.234", "127.0.0.1"]))
+    url = f"https://push.invalid:{port}/x"  # a name that never resolves: only a pinned address can answer
+
+    if named == "push.invalid":
+        assert session.post(url, data=b"message", verify=certificate).status_code == 201
+        assert servers[0].asked == [("SNI", "push.invalid"), ("Host", f"push.invalid:{port}")]
+    else:  # a certificate for another name is refused, and no other address is tried for it
+        with pytest.raises(requests.exceptions.SSLError, match="push.invalid"):
+            session.post(url, data=b"message", verify=certificate)
+        assert servers[0].asked == [("SNI", "push.invalid")]
+    assert dialled == ["142.250.70.234", "127.0.0.1"]
