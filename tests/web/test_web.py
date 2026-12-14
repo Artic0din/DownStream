@@ -4678,15 +4678,15 @@ def test_a_learned_release_time_is_asked_for_on_a_zone_typed_but_not_saved(tmp_p
         "b": {"tvdbId": 7, "aired": "2026-07-20T19:00:00Z", "available": "2026-07-21T04:02:00Z"},
     }
     monkeypatch.setattr(web, "read_json_cached", lambda *_: seen)
-    monkeypatch.setattr(web, "read_config", lambda: {"series": {7: {"service": "iV"}}})
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {7: {"service": "iV", "release_zone": "Europe/Paris"}}})
 
     def suggested(query):
         answer = asyncio.run(web.release_seen(SimpleNamespace(match_info={"tvdb": "7"}, query=query)))
         return json.loads(answer.text)["suggestion"]["time"]
 
-    assert suggested({}) == "14:00"  # its saved zone: the local one
+    assert suggested({}) == "06:00"  # its saved zone
+    assert suggested({"zone": ""}) == "14:00"  # cleared in the sheet, not saved: the local clock
     assert suggested({"zone": "Europe/Paris"}) == "06:00"
-    assert suggested({"zone": ""}) == "14:00"  # cleared in the sheet: local again
 
 
 def test_a_release_time_learnt_on_a_zone_changed_since_is_not_written(tmp_path, monkeypatch):

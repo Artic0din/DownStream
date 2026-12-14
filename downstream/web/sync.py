@@ -4577,7 +4577,8 @@ def release_slot(show: dict, ep: dict) -> datetime | None:
         else None
     )
     local_tz = _coord_local()
-    # its own time on its zone's clock, the day it airs there; a broadcast's time and midnight stay local
+    # its own time on its zone's clock, the day it (by its broadcast, if it has one) airs there; without its own time,
+    # a broadcast's time and midnight stay local
     zone = release_zone(show) if show.get("release_time") else local_tz
     aired = (
         scheduled[0]  # its broadcast's evening

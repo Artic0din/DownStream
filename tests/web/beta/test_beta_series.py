@@ -1073,6 +1073,18 @@ def test_a_release_time_abroad_is_shown_at_the_instant_the_server_tries_it(downs
 
 
 @MELBOURNE
+def test_a_release_time_abroad_is_shown_on_this_browser_clock(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900001].update(release_time="06:00", release_zone="Europe/Paris")
+    server = signed_in(downstream, tmp_path, page, config)
+    page.clock.set_fixed_time(datetime(2026, 1, 13, 10, tzinfo=MEL))
+    changed(page, "state", airing("2026-01-13T20:00:00Z"))  # 21:00 in Paris on the 13th, 07:00 the 14th here
+    page.goto(f"{server.url}/#/series")
+    # 06:00 in Paris on the 13th is 16:00 here that day, not 06:00 on the 14th
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Today 16:00")
+
+
+@MELBOURNE
 def test_a_release_zone_this_browser_cannot_read_is_shown_on_local_time(downstream, tmp_path, page):
     config = configured(tmp_path)
     config["series"][900001].update(release_time="06:00", release_zone="Factory")  # typed into config.yaml by hand
