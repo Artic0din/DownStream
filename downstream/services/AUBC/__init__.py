@@ -68,6 +68,7 @@ class AUBC(Service):
 
     AUTH_METHODS = ("pairing",)
     ANONYMOUS_SEARCH = True
+    ANONYMOUS_LIST_TITLES = True
     GEOFENCE = ("AU",)
     _sessions = SessionStore.from_config("AUBC")
     _auth_lifecycle = AuthLifecycle.descriptor()

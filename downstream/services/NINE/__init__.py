@@ -67,6 +67,7 @@ class NINE(Service):
     ALIASES = ("9NOW",)
     AUTH_METHODS = ("pairing",)
     ANONYMOUS_SEARCH = True
+    ANONYMOUS_LIST_TITLES = True
     GEOFENCE = ("AU",)
     TITLE_RE = re.compile(
         r"^https://(?:www\.)?9now\.com\.au/(?P<path>[^/?#]+/[^/?#]+/episode-[^/?#]+)/?$",

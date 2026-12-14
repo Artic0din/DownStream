@@ -103,6 +103,7 @@ class BINGE(Service):
     AUTH_METHODS = ("pairing",)
     GEOFENCE = ("AU",)
     ANONYMOUS_SEARCH = True
+    ANONYMOUS_LIST_TITLES = True
     TITLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
     URL_ID_RE = re.compile(r"(?:^|/)ArticleId:(?P<id>[A-Za-z0-9_-]+)(?:/|$)")
     _sessions = SessionStore.from_config("BINGE")
