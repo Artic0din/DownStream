@@ -531,7 +531,7 @@ def test_a_download_answered_after_its_series_was_left_says_nothing(
         "body": body,
         "content_type": "text/plain" if status >= 400 else "application/json",
     }
-    asked: list[Route] = []  # the first held until the screen is left; a retry's next ones answered alike
+    asked: list[Route] = []  # the first held until the screen is left; any next ones answered alike
     page.route(
         re.compile(r"/api/ui/download$"),
         lambda route: route.fulfill(**answer) if asked else asked.append(route),
@@ -635,39 +635,30 @@ def test_retry_repeats_the_numbering_of_the_attempt_it_retries(downstream, tmp_p
 def test_retrying_every_missing_episode_retries_each_as_it_was_asked(downstream, tmp_path, page):
     ran(tmp_path, "failed", 3, numbering={"season_map": {"1": 2}})  # S01E04's own numbering; S01E03 was never tried
     server = opened(downstream, tmp_path, page, "/900001")
-    page.get_by_role("button", name="Retry", exact=True).click()
+    with page.expect_request(re.compile(r"/api/ui/download$")) as asked:
+        page.get_by_role("button", name="Retry", exact=True).click()
+    assert asked.value.post_data_json["episodeIds"] == [1003, 1004]  # one request, not one per episode (#108)
+    wait_until(lambda: server.downloader.jobs, 15)
+    for job in list(server.downloader.jobs.values()):  # one job: its episodes go one after the other
+        job["status"] = "cancelled"
     wait_until(lambda: jobs_for(server, "S02E04") and jobs_for(server, "S01E03"), 15)
     assert not jobs_for(server, "S02E03")
 
 
-def test_a_retry_refused_part_way_says_what_was_queued_and_why_it_stopped(downstream, tmp_path, page):
+def test_a_refused_retry_queues_none_of_its_episodes_and_says_why(downstream, tmp_path, page):
     ran(tmp_path, "failed", 3)
     opened(downstream, tmp_path, page, "/900001")
     asked = []
 
-    def answer(
-        route: Route,
-    ):  # the first episode is taken; the server has no room for the second
+    def answer(route: Route):  # the server has no room: the one request for every episode is refused whole
         asked.append(route.request.post_data_json)
-        route.fallback() if len(asked) == 1 else route.fulfill(
-            status=429,
-            body="Too many downloads requested at once",
-            content_type="text/plain",
-        )
+        route.fulfill(status=429, body="Too many downloads requested at once", content_type="text/plain")
 
     page.route(re.compile(r"/api/ui/download$"), answer)
-    page.evaluate("""() => {  // every text the live region is given: each is read out
-      window.said = [];
-      const live = document.querySelector('#live');
-      new MutationObserver(() => live.textContent && window.said.push(live.textContent)).observe(live, { childList: true, characterData: true, subtree: true });
-    }""")
     page.get_by_role("button", name="Retry", exact=True).click()
     expect(on_screen(page, "Too many downloads requested at once")).to_be_visible()
-    expect(page.locator("#live")).to_have_text("1 episode queued. Too many downloads requested at once")
-    assert page.evaluate("window.said") == [
-        "1 episode queued. Too many downloads requested at once"
-    ]  # both, in one announcement
-    assert len(asked) == 2
+    expect(page.locator("#live")).to_have_text("Too many downloads requested at once")
+    assert [body["episodeIds"] for body in asked] == [[1003, 1004]]
 
 
 def test_what_the_server_sends_is_drawn_as_text(downstream, tmp_path, page):

@@ -269,6 +269,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Retrying every missing episode of a series is one request, and each episode keeps how it was last asked.**
+  Retry on a series page asked for each episode by itself, so after 20 the rest were refused with "Too many downloads
+  requested at once". It now sends them together: each is downloaded with its own last numbering, Replace anyway and
+  audio language, as one download that takes one place in the queue. (#108)
 - **On a phone, floating bars no longer cover what you need to press, and larger text fits.** Picking a search result
   scrolls Check into view, Settings' Save takes the tab bar's place, and at 150% text the tab bar's labels wrap instead
   of running together or past the screen. On Episodes, Tab moves from the last episode straight to Download. (#192)

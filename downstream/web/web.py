@@ -9928,8 +9928,8 @@ def retried_numbering(
     ids: list[int], batch: str, instance: str, *, coordinator: JobCoordinator | None = None
 ) -> dict | None:
     """The numbering a download was given for itself (from the page: by title, or set for it), which a retry
-    of it repeats; None when its last attempt used the series' own. The episodes of one retry come from one
-    job, given one numbering: the first found stands for them all."""
+    of it repeats; None when its last attempt used the series' own. Asked per episode: one's numbering can't
+    stand for another's (#108)."""
     numbering = next(
         (
             card["numbering"]
