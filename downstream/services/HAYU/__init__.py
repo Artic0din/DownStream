@@ -239,6 +239,11 @@ class HAYU(Service):
                 self._authenticate_paired(state)
             except PairingDeniedError:
                 self._paired_state_denied = True
+                if self._mpx_auth_method == "pairing":
+                    # The rejected pairing minted this token: drop it so the cookie fallback exchanges a fresh one.
+                    self._mpx_token = None
+                    self._mpx_exp = 0.0
+                    self._mpx_auth_method = None
                 return False
             return True
 
