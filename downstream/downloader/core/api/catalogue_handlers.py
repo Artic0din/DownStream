@@ -156,7 +156,7 @@ def read_storage_marker(downloads: str, marker: str) -> str | None:
     try:
         # Same containment rule as a job's output_dir: a client may only name a place under downloads.
         target = ((root / downloads).resolve() / ".downstream-staging" / marker).resolve()
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):  # RuntimeError: symlink loop before Python 3.13
         return None
     if not target.is_relative_to(root) or not target.is_file():
         return None
@@ -171,9 +171,9 @@ def read_storage_marker(downloads: str, marker: str) -> str | None:
 async def storage_marker(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/storage/marker``: whether a client's nonce file is visible under downloads."""
     data = await json_body(request)
-    downloads = str(data.get("downloads") or "")
-    marker = str(data.get("marker") or "")
-    nonce = str(data.get("nonce") or "")
+    downloads, marker, nonce = (data.get(key, "") for key in ("downloads", "marker", "nonce"))
+    if not (isinstance(downloads, str) and isinstance(marker, str) and isinstance(nonce, str)):
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, "downloads, marker and nonce must be strings")
     if "\x00" in downloads or not STORAGE_MARKER_NAME.fullmatch(marker) or not STORAGE_MARKER_NONCE.fullmatch(nonce):
         raise APIError(APIErrorCode.INVALID_PARAMETERS, "downloads, marker or nonce is not usable")
     found = await asyncio.to_thread(read_storage_marker, downloads, marker)

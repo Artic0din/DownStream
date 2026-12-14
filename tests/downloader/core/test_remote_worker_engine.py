@@ -252,9 +252,12 @@ async def test_probe_worker_verifies_shared_storage_identity(tmp_path: Path) -> 
             assert re.fullmatch(r"[0-9a-f]{64}", sent["nonce"])
             assert list((local_dl / ".downstream-staging").iterdir()) == []
 
-            # Without a configured worker path, the worker's reported downloads directory is checked.
-            await probe_worker(engine, local_downloads=local_dl)
-            assert state["last_marker"]["downloads"] == "/worker/downloads"
+            # Without a configured worker path, jobs send DownStream's own path, so that is the path checked,
+            # never the worker's reported downloads directory (which may even be relative).
+            state["worker_downloads"] = "downloads"
+            unmapped = await probe_worker(engine, local_downloads=local_dl)
+            assert state["last_marker"]["downloads"] == str(local_dl)
+            assert unmapped.storage_identity == "verified" and unmapped.worker_downloads == "downloads"
 
             state["shared_local"] = elsewhere
             split = await probe_worker(engine, local_downloads=local_dl, worker_downloads="/mnt/downloads")
@@ -302,6 +305,28 @@ async def test_probe_worker_reports_unwritable_local_marker(tmp_path: Path, monk
     assert res.ok is False and res.mapping_ok is False and res.storage_identity == "failed"
     assert "last_marker" not in state
     assert any(e.startswith("Could not write storage marker") and "Permission denied" in e for e in res.errors)
+
+
+async def test_probe_worker_removes_partly_written_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    local_dl = tmp_path / "downloads"
+    local_dl.mkdir()
+    state: dict[str, Any] = {"shared_local": local_dl}
+    real_write_text = Path.write_text
+
+    def disk_full(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        real_write_text(self, data[:5], *args, **kwargs)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", disk_full)
+    async with TestServer(_make_worker_app(state)) as server:
+        engine = RemoteWorkerEngine(str(server.make_url("")).rstrip("/"))
+        try:
+            res = await probe_worker(engine, local_downloads=local_dl)
+        finally:
+            await engine.close()
+    assert res.storage_identity == "failed" and "last_marker" not in state
+    assert any("No space left on device" in e for e in res.errors)
+    assert list((local_dl / ".downstream-staging").iterdir()) == []
 
 
 def test_remote_worker_engine_sessions_across_loops_url_encoding_and_redaction() -> None:

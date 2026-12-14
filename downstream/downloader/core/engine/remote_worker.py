@@ -945,7 +945,9 @@ async def probe_worker(
 
     storage_identity = "skipped"
     if mapping_ok and local_downloads is not None and isinstance(engine, RemoteWorkerEngine):
-        storage_identity = await _check_storage_identity(engine, local_downloads, resolved_worker_dl, errors)
+        # Jobs on a worker without a downloads mapping send DownStream's own path (sync.seen_by_worker), so check that.
+        job_downloads = worker_downloads.strip() or str(local_downloads)
+        storage_identity = await _check_storage_identity(engine, local_downloads, job_downloads, errors)
         if storage_identity in ("mismatch", "failed"):
             mapping_ok = False
 
@@ -974,23 +976,25 @@ async def _check_storage_identity(
     nonce = secrets.token_hex(32)
     marker_path = local_downloads / ".downstream-staging" / marker
     try:
-        await asyncio.to_thread(marker_path.parent.mkdir, parents=True, exist_ok=True)
-        await asyncio.to_thread(marker_path.write_text, nonce, encoding="ascii")
-    except OSError as exc:
-        errors.append(f"Could not write storage marker under {local_downloads}: {exc.strerror or exc}")
-        return "failed"
-    try:
-        verified = await engine.verify_storage_marker(worker_downloads, marker, nonce)
-    except EngineError as exc:
-        if exc.http_status in (404, 405):
-            return "unsupported"
-        errors.append(f"Shared storage check failed: {exc.message or exc.code.value}")
-        return "failed"
+        try:
+            await asyncio.to_thread(marker_path.parent.mkdir, parents=True, exist_ok=True)
+            await asyncio.to_thread(marker_path.write_text, nonce, encoding="ascii")
+        except OSError as exc:
+            errors.append(f"Could not write storage marker under {local_downloads}: {exc.strerror or exc}")
+            return "failed"
+        try:
+            verified = await engine.verify_storage_marker(worker_downloads, marker, nonce)
+        except EngineError as exc:
+            if exc.http_status in (404, 405):
+                return "unsupported"
+            errors.append(f"Shared storage check failed: {exc.message or exc.code.value}")
+            return "failed"
     finally:
         with contextlib.suppress(OSError):
             await asyncio.to_thread(marker_path.unlink)
     if not verified:
-        where = worker_downloads or "its downloads directory"
-        errors.append(f"Worker cannot see DownStream's downloads at {where}: they are not the same shared storage")
+        errors.append(
+            f"Worker cannot see DownStream's downloads at {worker_downloads}: they are not the same shared storage"
+        )
         return "mismatch"
     return "verified"

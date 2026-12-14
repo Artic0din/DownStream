@@ -264,7 +264,8 @@ export function render(root) {
       if (!alive || !d.isConnected || snap.some((val, j) => [now.name, now.url, now.api_key, now.downloads][j] !== val)) return;
       if (ans instanceof Error) { wrow.innerHTML = `<div class="s bad">${esc(ans.message)}</div>`; return say(ans.message); }
       if (!ans.ok) { const msg = (ans.errors || []).join('; ') || 'Worker check failed'; wrow.innerHTML = `<div class="s bad">${esc(msg)}</div>`; return say(msg); }
-      const info = ans.services?.length != null ? ` · ${ans.services.length} service${ans.services.length === 1 ? '' : 's'}` : '';
+      const info = (ans.services?.length != null ? ` · ${ans.services.length} service${ans.services.length === 1 ? '' : 's'}` : '')
+        + (ans.storage_identity === 'unsupported' ? ' · shared storage not checked' : '');
       wrow.innerHTML = `<span class="status ok">${glyph('ok', 'check')}Connected${esc(info)}</span>`;
       say(`Connected${info}`);
     });

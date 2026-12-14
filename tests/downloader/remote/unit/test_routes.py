@@ -272,7 +272,7 @@ async def test_storage_marker_compares_a_nonce_file_under_downloads_only(
     monkeypatch.setattr(config.directories, "downloads", root)
     client = await aiohttp_client(make_app())
 
-    async def verify(**body: str) -> tuple[int, dict]:
+    async def verify(**body: object) -> tuple[int, dict]:
         resp = await client.post("/api/storage/marker", json={"marker": marker, "nonce": nonce, **body})
         return resp.status, await resp.json()
 
@@ -286,7 +286,18 @@ async def test_storage_marker_compares_a_nonce_file_under_downloads_only(
     (root / "linked").mkdir()
     (root / "linked" / ".downstream-staging").symlink_to(outside)
     assert await verify(downloads="linked") == (200, {"verified": False})
-    for bad in ({"marker": "../../etc/passwd"}, {"marker": "notes.txt"}, {"nonce": "short"}, {"downloads": "a\x00b"}):
+    (root / "loop").symlink_to(root / "loop")
+    assert await verify(downloads="loop") == (200, {"verified": False})
+    bad_bodies: tuple[dict[str, object], ...] = (
+        {"marker": "../../etc/passwd"},
+        {"marker": "notes.txt"},
+        {"nonce": "short"},
+        {"downloads": "a\x00b"},
+        {"downloads": 0},
+        {"downloads": None},
+        {"nonce": int("1" * 64)},
+    )
+    for bad in bad_bodies:
         status, payload = await verify(**bad)
         assert status == 400 and payload["error_code"] == "INVALID_PARAMETERS", bad
 
