@@ -386,6 +386,15 @@ def test_windows_script_that_cannot_resume_is_killed_not_left_suspended(windows)
     assert proc.killed
 
 
+def test_windows_interrupt_while_resuming_kills_the_script_and_closes_its_job(windows):
+    windows.results["NtResumeProcess"] = KeyboardInterrupt()
+    proc = _Proc()
+    with pytest.raises(KeyboardInterrupt):
+        ps._job(proc)
+    assert windows.calls == [*JOINED, RESUME, ("CloseHandle", JOB)]  # KILL_ON_JOB_CLOSE still set
+    assert proc.killed
+
+
 def test_windows_timeout_terminates_the_job(windows, taskkills):
     proc = _Proc()
     ps._stop(proc, JOB)

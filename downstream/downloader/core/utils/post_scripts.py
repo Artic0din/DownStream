@@ -378,17 +378,26 @@ def _job(proc: subprocess.Popen[bytes]) -> int | None:
     kernel32 = _kernel32()
     handle = int(proc._handle)  # type: ignore[attr-defined]
     job = None
+    joined: int | None = None
     try:
         job = kernel32.CreateJobObjectW(None, None)
         if job and _set_job_limits(kernel32, job, KILL_ON_JOB_CLOSE) and kernel32.AssignProcessToJobObject(job, handle):
-            joined, job = job, None  # the caller owns it from here
-            return joined
+            joined = job
     finally:
-        if job:
+        if job and not joined:
             kernel32.CloseHandle(job)
-        if _ntdll().NtResumeProcess(handle):  # an NTSTATUS: 0 is success
+        try:
+            failed = _ntdll().NtResumeProcess(handle)  # an NTSTATUS: 0 is success
+        except BaseException:
+            if joined:
+                kernel32.CloseHandle(joined)  # KILL_ON_JOB_CLOSE is still set, so this ends the script
+            proc.kill()
+            raise
+        if failed:
             log.warning("Could not start the post-script after creating it suspended; stopping it")
             proc.kill()
+    if joined:
+        return joined  # the caller owns it from here
     log.debug("Could not put the post-script in a job object; a timeout falls back to taskkill")
     return None
 
