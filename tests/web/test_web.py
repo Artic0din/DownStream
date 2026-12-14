@@ -22627,6 +22627,9 @@ def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):
         [{"name": "badmax", "url": "http://127.0.0.1:8786", "max_concurrent": 99}],
         [{"name": "badquery", "url": "http://127.0.0.1:8786?token=x"}],
         [{"name": "badfrag", "url": "http://127.0.0.1:8786#frag"}],
+        [{"name": "bareq", "url": "http://127.0.0.1:8786?"}],
+        [{"name": "baref", "url": "http://127.0.0.1:8786#"}],
+        [{"name": "serve", "url": "http://127.0.0.1:8786"}],
         [{"name": "nohost", "url": "http:///path"}],
     ):
         with pytest.raises(aio_web.HTTPBadRequest):

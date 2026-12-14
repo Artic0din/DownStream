@@ -2876,7 +2876,9 @@ def _local_path_from_worker(
         )
         if worker_dl := raw_worker_dl.strip().replace("\\", "/").rstrip("/"):
             prefixes.append(worker_dl)
-    if dl_root := str(_coord_settings(coord).get("downloader_downloads") or "").strip().replace("\\", "/").rstrip("/"):
+    if _is_builtin_backend(backend_name, coord) and (
+        dl_root := str(_coord_settings(coord).get("downloader_downloads") or "").strip().replace("\\", "/").rstrip("/")
+    ):
         prefixes.append(dl_root)
     prefixes.append(str(root).replace("\\", "/").rstrip("/"))
     for prefix in prefixes:
@@ -8349,7 +8351,7 @@ def _submit_direct(
             return "downloaded", "", ""
         out_remote = (
             seen_by_worker(backend_name, out, coord, allow_cached=True)
-            if use_staging and (run.card.get("skipped_files") or [])
+            if use_staging and (files or (run.card.get("skipped_files") or []))
             else remote
         )
         with _publish_lock(out):

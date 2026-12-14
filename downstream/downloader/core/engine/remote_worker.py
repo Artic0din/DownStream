@@ -652,8 +652,10 @@ class RemoteWorkerEngine:
             self._session = session
             self._session_loop = loop
         for old_session in stale:
-            with contextlib.suppress(RuntimeError):
-                loop.create_task(old_session.close())
+            connector = getattr(old_session, "_connector", None)
+            if connector is not None and not connector.closed:
+                connector._close(abort_ssl=True)
+            old_session._connector = None
         return session
 
     async def _request_raw(

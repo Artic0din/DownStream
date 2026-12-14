@@ -2408,7 +2408,7 @@ def check_sonarrs(given, saved, main_url: str) -> list[dict]:
     return out
 
 
-RESERVED_WORKER_NAMES = frozenset({"local", "embedded", "default", "builtin"})
+RESERVED_WORKER_NAMES = frozenset({"local", "embedded", "default", "builtin", "serve"})
 
 
 def check_workers(given, saved) -> list[dict]:
@@ -2434,7 +2434,15 @@ def check_workers(given, saved) -> list[dict]:
             raise web.HTTPBadRequest(text=f"Two workers are named {name}")
         seen_names.add(name.lower())
         parsed = urlparse(url)
-        if not URL.fullmatch(url) or "@" in parsed.netloc or not parsed.hostname or parsed.query or parsed.fragment:
+        if (
+            not URL.fullmatch(url)
+            or "@" in parsed.netloc
+            or not parsed.hostname
+            or "?" in url
+            or "#" in url
+            or parsed.query
+            or parsed.fragment
+        ):
             raise web.HTTPBadRequest(
                 text=f"The address of worker {name} must start with http:// or https://, without a user name, query, or fragment"
             )
