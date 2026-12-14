@@ -55,6 +55,7 @@ sweep_lock = threading.Lock()  # one movie sync at a time
 last_failure: dict[str, str] = {}  # why the last sync could not ask Radarr: told once per cause
 importing: set[int] = set()  # movies handed to Radarr right now: the sync and a download's follower never both
 importing_lock = threading.Lock()
+imports_ended = 0  # each import's end, told or not: the live stream carries it, the Movies screens load again (#257)
 
 
 def radarr_setup(coord=None) -> tuple[str, str]:
@@ -464,6 +465,7 @@ def after_download(thread: threading.Thread, movie: dict, downloads: Path, coord
 def import_and_tell(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> bool:
     """import_movie, with its outcome told; True when it failed. Once at a time per movie: a second scan of the same
     file would race the first, and could stop the movie while the first still imports it."""
+    global imports_ended
     tmdb = int(movie["tmdbId"])
     with importing_lock:
         if tmdb in importing:
@@ -474,6 +476,7 @@ def import_and_tell(movie: dict, entry: dict, downloads: Path, url: str, key: st
     finally:
         with importing_lock:
             importing.discard(tmdb)
+            imports_ended += 1
 
 
 def tell_import(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> bool:

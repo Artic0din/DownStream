@@ -702,6 +702,31 @@ def test_one_import_of_a_movie_at_a_time(env, monkeypatch):
     assert ran == [1] and movies.importing == set()
 
 
+def test_each_import_that_ends_told_or_failed_is_counted_for_the_movies_screens_one_skipped_is_not(env, monkeypatch):
+    sync, movies, downloads, _, _ = env
+    outcomes: list = [7, OSError("Permission denied")]
+
+    def import_movie(*a):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(movies, "import_movie", import_movie)
+    args = (MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR)
+    assert movies.imports_ended == 0
+    assert movies.import_and_tell(*args) is False  # Radarr has the file: On Disk
+    assert movies.imports_ended == 1
+    assert movies.import_and_tell(*args) is True  # failed: Failed, with a Retry
+    assert movies.imports_ended == 2
+    movies.importing.add(603)  # handed over already: this one ends nothing
+    try:
+        assert movies.import_and_tell(*args) is False
+    finally:
+        movies.importing.discard(603)
+    assert movies.imports_ended == 2
+
+
 def test_a_coordinators_own_radarr_is_the_one_asked(env):
     _, movies, _, _, _ = env
     other = type(
@@ -924,6 +949,23 @@ def test_the_movie_routes_need_a_signed_in_page_never_an_api_key(page):
     anonymous, keyed, status, text = run(steps)
     assert anonymous == [401, 401, 401] and keyed == [401, 401, 401]
     assert status == 200 and "The Matrix" in text and KEY not in text
+
+
+def test_an_import_that_ends_while_radarr_answers_leaves_api_movies_on_the_count_before_it(page, monkeypatch):
+    web, run = page
+
+    def listing(*a):
+        web.movies.imports_ended += 1  # an import ends while /api/movies waits on Radarr
+        return []
+
+    monkeypatch.setattr(web.movies, "listing", listing)
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        return await (await browser.get("/api/movies", headers=PAGE)).json()
+
+    assert run(steps) == {"radarr": True, "movies": [], "ended": 0}
+    assert web.movies.imports_ended == 1  # the stream's 1 differs from 0: the screen loads again
 
 
 @responses.activate

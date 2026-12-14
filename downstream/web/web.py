@@ -3081,11 +3081,13 @@ async def movie_list(request):
     url, key = movies.radarr_setup(coord)
     if not url:
         return web.json_response({"radarr": False, "movies": []})
+    # ended: read before Radarr is asked, so an import that ends while it answers still differs from the stream (#257)
+    ended = movies.imports_ended
     try:
         found = await asyncio.to_thread(movies.listing, url, key, coord)
     except (requests.RequestException, ValueError) as e:
         raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
-    return web.json_response({"radarr": True, "movies": found})
+    return web.json_response({"radarr": True, "movies": found, "ended": ended})
 
 
 MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|orig|all|best")
@@ -13281,6 +13283,8 @@ async def runs_live(request):
             # changes (an episode queued or taken out in another tab, #569). A hash: short, for the browser to send back
             ids = ",".join(sorted(waiting_map))
             mark = hashlib.sha256(ids.encode()).hexdigest()[:16] if ids else ""
+            # then, after a "~", the movie imports ended: the Movies screens load again once Radarr has the file (#257)
+            mark += f"~{movies.imports_ended}" if movies.imports_ended else ""
             if data != last or mark != queue:
                 head = f"id: {mark}\n" if mark != queue else ""
                 await response.write(f"{head}data: {data}\n\n".encode())
