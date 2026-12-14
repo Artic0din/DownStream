@@ -8688,8 +8688,15 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
         return hits
 
     fits = [fits_title(t, name) for t, name in listed]
+    # only a fit by the very words of Sonarr's own title outranks a TMDB-dated one: "Back in the Psych Ward" merely
+    # alike to the service's "Back on the Psych Ward" must not hold on to an episode against Sonarr's exact one (#103)
     whole = [
-        one_of(t, name, {id_ for _, id_ in hits}, {id_ for other, id_ in hits if other in own[id_]})
+        one_of(
+            t,
+            name,
+            {id_ for _, id_ in hits},
+            {id_ for other, id_ in hits if other in own[id_] and other in (name, first_story(t.get("name")))},
+        )
         for (t, name), hits in zip(listed, fits)
     ]
     matches = agreed(found_in((t, ids) for (t, _), ids in zip(listed, whole)))

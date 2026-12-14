@@ -10521,6 +10521,17 @@ def test_a_title_tmdb_dates_to_the_wrong_episode_does_not_keep_it_from_its_own_t
         shift,
         dated("Night Shift/Mobbed"),
     ) == {"S09E01": 1}
+    # a title only alike to the service's is no fit by Sonarr's own title: "Back in the Psych Ward", a third
+    # episode's title TMDB dates to it, does not keep Sonarr's exact "Back on the Psych Ward" from its title
+    ward = [
+        ep(1, "Back in the Psych Ward", "2026-11-05"),
+        ep(2, "Back on the Psych Ward", "2026-11-12"),
+        ep(3, "Not Old and Silly", "2026-11-19"),
+    ]
+    assert got(["Back on the Psych Ward", "Not Old and Silly"], ward, dated("Not Old and Silly")) == {
+        "S09E01": 2,
+        "S09E02": 3,
+    }
 
 
 def test_the_story_rules_never_replace_what_the_whole_title_finds():
