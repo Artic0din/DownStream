@@ -13003,3 +13003,166 @@ def test_direct_download_explicit_empty_clears_inherited_priority_and_subtitle_t
     assert cast["acodec_priority"] == []
     assert cast["vcodec_priority"] == ["HEVC", "AVC"]  # omitted: still inherits core config
     assert run_templates(core_config.subtitle, cast) == {"track_name_template": "", "file_name_template": ""}
+
+
+def test_late_listing_returns_and_keeps_newer_conflict_decision(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    fresh = {"listed": ["S01E01"], "number_conflicts": []}
+
+    def slow(*_):
+        monkeypatch.setattr(sync, "find_by_title", lambda *_: fresh)
+        assert sync.service_listing(show, ep, None) == fresh
+        return {"listed": ["S01E01"], "number_conflicts": [101]}
+
+    monkeypatch.setattr(sync, "find_by_title", slow)
+    assert sync.wrong_number(show, ep, "S01E01", None) is None
+    assert sync.service_listing(show, ep, None) == fresh
+
+
+def test_stop_during_listing_wins_over_number_conflict(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual")
+
+    def stop(*_):
+        run.coordinator.stop_waiting.add(run.id)
+        return {"listed": ["S01E01"], "number_conflicts": [101]}
+
+    monkeypatch.setattr(sync, "find_by_title", stop)
+    with pytest.raises(sync.JobFailed) as caught:
+        sync.wrong_number(show, ep, "S01E01", run)
+    assert caught.value.status == "cancelled"
+
+
+@pytest.mark.parametrize("fails_first", [False, True])
+def test_overlapping_listing_failure_cannot_hide_conflicts(tmp_path, monkeypatch, fails_first):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    conflict = {"listed": ["S01E01"], "number_conflicts": [101]}
+    run = sync.EpisodeRun(ep, show, "manual")
+
+    def slow(*_):
+        monkeypatch.setattr(sync, "find_by_title", lambda *_: None if fails_first else conflict)
+        sync.service_listing(show, ep, run)
+        return conflict if fails_first else None
+
+    monkeypatch.setattr(sync, "find_by_title", slow)
+    assert sync.wrong_number(show, ep, "S01E01", run) == {}
+    assert sync.service_listing(show, ep, run) == conflict
+
+
+def test_earlier_listing_finishes_during_a_later_failed_fetch(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    conflict = {"listed": ["S01E01"], "number_conflicts": [101]}
+    entered, both = threading.Event(), threading.Barrier(2, timeout=5)
+
+    def lookup(*_):
+        first = not entered.is_set()
+        entered.set()
+        both.wait()
+        if first:
+            return conflict
+        earlier.result(timeout=5)  # the first success has been published before the later failure
+        return None
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        earlier = pool.submit(sync.service_listing, show, ep, None)
+        assert entered.wait(5)
+        later = sync.service_listing(show, ep, None)
+    assert earlier.result() == later == conflict
+    assert sync.service_listing(show, ep, None) == conflict
+
+
+@pytest.mark.parametrize("action", ["stop", "resume", "queued", "stopped"])
+def test_pause_during_listing_holds_conflicts_until_resume_or_stop(tmp_path, monkeypatch, action):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual", batch="batch")
+    coord = run.coordinator
+    waiting = threading.Event()
+    wait = coord.slots.wait
+
+    def mark_wait(*args, **kwargs):
+        waiting.set()
+        return wait(*args, **kwargs)
+
+    def pause(*_):
+        coord.pause_job("batch", True)
+        return {"listed": ["S01E01"], "number_conflicts": [101]}
+
+    monkeypatch.setattr(sync, "find_by_title", pause)
+    monkeypatch.setattr(coord.slots, "wait", mark_wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(sync.wrong_number, show, ep, "S01E01", run)
+        try:
+            assert waiting.wait(3)
+            assert not result.done()
+            if action == "stop":
+                coord.stop_waiting_runs([run.id])
+            else:
+                if action in {"queued", "stopped"}:
+                    monkeypatch.setattr(run, "durable_child", lambda: SimpleNamespace(state=action))
+                coord.pause_job("batch", False)
+            if action in {"stop", "stopped"}:
+                with pytest.raises(sync.JobFailed) as caught:
+                    result.result(timeout=3)
+                assert caught.value.status == "cancelled"
+            else:
+                assert result.result(timeout=3) == {}
+        finally:
+            coord.pause_job("batch", False)
+
+
+@pytest.mark.parametrize("change", ["expired", "replaced", "stop_on_refresh"])
+def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monkeypatch, change):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual", batch="batch")
+    coord = run.coordinator
+    old = {"listed": ["S01E01"], "number_conflicts": [101]}
+    fresh = {"listed": ["S01E01"], "number_conflicts": []}
+    calls = []
+
+    def lookup(*_):
+        calls.append("probe")
+        if len(calls) == 1:
+            coord.pause_job("batch", True)
+            return old
+        if change == "stop_on_refresh":
+            coord.stop_waiting_runs([run.id])
+        return fresh
+
+    wait = coord.await_job_resume
+
+    def resume(*args):
+        key, (started, _) = next(iter(sync.title_matches.items()))
+        if change == "replaced":
+            sync.title_matches[key] = (started, fresh)
+        else:
+            sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, old)
+        coord.pause_job("batch", False)
+        return wait(*args)
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    monkeypatch.setattr(coord, "await_job_resume", resume)
+    if change == "stop_on_refresh":
+        with pytest.raises(sync.JobFailed) as caught:
+            sync.wrong_number(show, ep, "S01E01", run)
+        assert caught.value.status == "cancelled"
+    else:
+        assert sync.wrong_number(show, ep, "S01E01", run) is None
+    assert len(calls) == (1 if change == "replaced" else 2)

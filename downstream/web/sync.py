@@ -4136,6 +4136,7 @@ def episode_lock(out: Path, *, wait_until: Callable[[], bool] | None = None):
 find_by_title = None
 TITLE_KEEP = 15 * 60  # ponytail: one listing per series every 15 min; a fresher one only from the page
 title_matches: dict[tuple, tuple[float, dict | None]] = COORDINATOR.title_matches
+title_matches_lock = threading.Lock()
 
 
 def service_listing(show: dict, ep: dict, run) -> dict | None:
@@ -4150,8 +4151,10 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
         str(show.get("title")),  # per Sonarr: its own ids
         json.dumps({k: show.get(k) for k in NUMBERING}, sort_keys=True, default=str),
     )
-    when, found = cache.get(tvdb, (None, None))
-    if when is None or time.monotonic() - when > TITLE_KEEP:
+    with title_matches_lock:
+        started = time.monotonic()
+        when, found = cache.get(tvdb, (None, None))
+    if when is None or started - when > TITLE_KEEP:
         if find_by_title is None:
             return None
         try:
@@ -4160,7 +4163,18 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
         except Exception as e:  # a listing that fails changes nothing: the episode is asked for by its number
             run.say(f"Could not list {show['service']}'s episodes: {e}")
             found = None
-        cache[tvdb] = (time.monotonic(), found)
+        # Fetch outside the lock. If another probe started later and already finished,
+        # use its decision for this download as well as the next one.
+        with title_matches_lock:
+            current, newer = cache.get(tvdb, (None, None))
+            # A failed fetch must not discard another concurrent probe's successful result.
+            if (
+                current is not None
+                and newer is not None
+                and (current >= started or (found is None and current != when))
+            ):
+                return newer
+            cache[tvdb] = (started, found)
     return found
 
 
@@ -4177,6 +4191,18 @@ def wrong_number(show: dict, ep: dict, asked: str, run) -> dict | None:
     {"untrusted": True} when the listing looks like a different programme, {} when the number belongs to another
     episode, or None when nothing says so."""
     found = service_listing(show, ep, run)
+    while isinstance(run, EpisodeRun):
+        check_stop_before_submit(run)
+        batch = run.card.get("batch") or ""
+        if not run.coordinator.is_paused(batch):
+            break
+        # A pause during the lookup also holds a numbering failure and its notification.
+        if not run.coordinator.await_job_resume(
+            run.id, batch, lambda: (child := run.durable_child()) is None or child.state in jobs.ACTIVE_CHILD_STATES
+        ):
+            raise JobFailed("Stopped before it started", "cancelled")
+        # A long pause can outlive the listing, or another probe may have replaced it.
+        found = service_listing(show, ep, run)
     if not found:
         return None
     hit = (found.get("available") or {}).get(ep["id"])
@@ -4201,7 +4227,7 @@ def wrong_number(show: dict, ep: dict, asked: str, run) -> dict | None:
         }  # its own title puts it elsewhere
     if not hit and found.get("untrusted"):
         return {"untrusted": True}
-    if not hit and asked.split(".")[0] in found.get("titled", ()):
+    if not hit and (asked.split(".")[0] in found.get("titled", ()) or ep["id"] in found.get("number_conflicts", ())):
         return {}  # its number is another episode's, by that one's title
     return None
 
