@@ -2130,6 +2130,27 @@ def test_covered_items_and_destination_path_conflicts_refuse_admission_and_retry
     assert "active elsewhere" in str(exc_info.value.__cause__)
 
 
+def test_replacing_pending_submission_bumps_attempt_generation(store):
+    item = jobs.episode_item(None, 22)
+    store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
+    now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    first = jobs.Submission("worker-a", "NF", "title", "/dl", (), now)
+    second = jobs.Submission("worker-b", "NF", "title", "/dl", (), now)
+
+    assert store.set_child_submission(BATCH, item.id, first).children[0].attempt_generation == 1
+    # Re-setting the identical submission is idempotent.
+    assert store.set_child_submission(BATCH, item.id, first).children[0].attempt_generation == 1
+    # Replacing a pending submission without clearing it first invalidates the old generation.
+    assert store.set_child_submission(BATCH, item.id, second).children[0].attempt_generation == 2
+    with pytest.raises(jobs.AttemptConflict):
+        store.verify_attempt_ownership(BATCH, item.id, generation=1)
+
+    job = store.start_child_attempt(BATCH, item.id, "attempt-1", backend="worker-b")
+    assert job.children[0].attempt_generation == 2
+    # Clearing the submission leaves the generation alone.
+    assert store.set_child_submission(BATCH, item.id, None).children[0].attempt_generation == 2
+
+
 def test_attempt_generation_and_ownership_reject_stale_worker_results(store, tmp_path):
     item = jobs.episode_item(None, 21)
     store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
