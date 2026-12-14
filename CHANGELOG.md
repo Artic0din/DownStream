@@ -267,6 +267,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Instant updates follow a Sonarr you rename, move or remove in Settings.** Renaming another Sonarr or changing its
+  address no longer needs Set Up Instant Updates again, and removing one takes DownStream's webhook out of that Sonarr
+  instead of leaving it failing. (#182)
 - **On a phone, floating bars no longer cover what you need to press, and larger text fits.** Picking a search result
   scrolls Check into view, Settings' Save takes the tab bar's place, and at 150% text the tab bar's labels wrap instead
   of running together or past the screen. On Episodes, Tab moves from the last episode straight to Download. (#192)

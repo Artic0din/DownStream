@@ -76,6 +76,17 @@ class EventQueue:
             state[name] = entry
             self._save(state)
 
+    def rebind(self, names: dict[str, str | None]) -> set[str]:
+        """Each connection's entry, pending work included, follows its Sonarr's new name (None: removed). All at once,
+        so two Sonarrs can swap names. Returns the old names that had one."""
+        with _LOCK:
+            state = self._load()
+            entries = {old: state.pop(old) for old in names if old in state}
+            state.update({names[old]: entry for old, entry in entries.items() if names[old] is not None})
+            if entries:
+                self._save(state)
+            return set(entries)
+
     def accept(self, name: str, address: str, token: str, body: dict) -> bool:
         with _LOCK:
             if body["eventType"] == "Test" and hmac.compare_digest(
