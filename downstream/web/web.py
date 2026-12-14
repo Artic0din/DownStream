@@ -7707,9 +7707,9 @@ def hook_target(hook: dict | None) -> tuple[str, str] | None:
     return f"{parsed.scheme}://{parsed.netloc}", parse_qs(parsed.query).get("sonarr", [""])[0]
 
 
-def connect_sonarr(name: str, base: str | None, coord: JobCoordinator, key: str = "") -> None:
+def connect_sonarr(name: str, base: str | None, coord: JobCoordinator, key: str = "") -> str:
     """Install a v5 connection. Sonarr tests the callback during the save. base None: the address its hook calls now;
-    key: the one its hook sends now, so only that hook is replaced."""
+    key: the one its hook sends now, so only that hook is replaced. Returns the key the hook sends from now on."""
     if base is not None:
         check_hook_base(base)
     address, headers = sonarr_event_target(name, coord)
@@ -7744,6 +7744,7 @@ def connect_sonarr(name: str, base: str | None, coord: JobCoordinator, key: str 
                 call("PUT", f"/{schema['id']}", schema)
             else:
                 call("POST", "", schema)
+        return sonarr_events.digest(token)
     except (requests.RequestException, ValueError, KeyError, TypeError):
         raise web.HTTPBadGateway(text="Could not configure instant updates in Sonarr") from None
 
@@ -7799,6 +7800,9 @@ def unhook_sonarr(old: dict, key: str) -> str | None:
 
 
 _REHOOK = threading.Lock()  # two Saves' Sonarr calls never interleave (each resolves the Sonarr as saved last)
+# A key a rehook replaced: the one its hook sends now, for a later Save that read the old one.
+# shortcut: never pruned, one small entry per rehooked Sonarr; prune if renames ever become frequent.
+_ROTATED: dict[str, str] = {}
 
 
 def rehook_sonarrs(changes: list[tuple[dict, dict | None, str]], coord: JobCoordinator) -> None:
@@ -7806,11 +7810,15 @@ def rehook_sonarrs(changes: list[tuple[dict, dict | None, str]], coord: JobCoord
     new name and address. Best effort: the save is done; a failure is logged, and Set Up Instant Updates redoes it."""
     with _REHOOK:
         for old, new, key in changes:
+            while key in _ROTATED:  # renamed again while the first rename was rehooking: its hook sends a new key
+                key = _ROTATED.pop(key)
             base = unhook_sonarr(old, key) if new is None or new["url"] != old["url"] else None
             if new is None:
                 continue
             try:
-                connect_sonarr(new["name"], base, coord, key)
+                rotated = connect_sonarr(new["name"], base, coord, key)
+                if key:
+                    _ROTATED[key] = rotated
             except (web.HTTPException, OSError, ValueError, KeyError, TypeError) as e:
                 msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
                 print(f"Could not move instant updates to Sonarr {new['name']} ({msg}). Set them up again.", flush=True)

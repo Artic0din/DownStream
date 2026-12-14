@@ -536,6 +536,7 @@ def connected(tmp_path, monkeypatch, name, url, token="old"):
     queue.configure(name, url, token)
     assert queue.accept(name, url, token, {**TEST_EVENT, "eventType": "Download"})
     monkeypatch.setattr(web, "event_queue", lambda coord: queue)
+    monkeypatch.setattr(web, "_ROTATED", {})  # the tests share one old key
     return web, queue
 
 
@@ -778,3 +779,34 @@ def test_the_event_worker_never_drops_work_between_a_saves_write_and_its_rebind(
     worker.join(5)
     assert not worker.is_alive()
     assert list(queue.pending()) == ["sonarr-uhd"]
+
+
+def test_a_second_rename_saved_while_the_first_rehooks_follows_the_key_the_first_gave(tmp_path, monkeypatch, capsys):
+    import responses
+
+    four_k = {"name": "4K", "url": "https://4k.invalid", "api_key": "k4"}
+    uhd, cinema = {**four_k, "name": "UHD"}, {**four_k, "name": "Cinema"}
+    web, queue = connected(tmp_path, monkeypatch, "4K", four_k["url"])
+    monkeypatch.setattr(web, "sonarr_event_target", lambda name, coord: (four_k["url"], {"X-Api-Key": "k4"}))
+    # Save 1 (4K -> UHD) and Save 2 (UHD -> Cinema) both rebind before Save 1's rehook rotates the hook's key
+    first = web.follow_sonarr_hooks([four_k], [uhd], web.COORDINATOR)
+    second = web.follow_sonarr_hooks([uhd], [cinema], web.COORDINATOR)
+    assert first == [(four_k, uhd, OLD_KEY)] and second == [(uhd, cinema, OLD_KEY)]
+    api = four_k["url"] + "/api/v5/connection"
+    hooks = {7: hook(7, "4K")}
+
+    def put(request):
+        sent = json.loads(request.body)
+        hooks[sent["id"]] = sent
+        return 200, {}, json.dumps({"id": sent["id"]})
+
+    with responses.RequestsMock() as server:
+        server.get(api + "/schema", json=SCHEMA)
+        server.add_callback("GET", api, callback=lambda request: (200, {}, json.dumps(list(hooks.values()))))
+        server.add_callback("PUT", api + "/7", callback=put)
+        web.rehook_sonarrs(first, web.COORDINATOR)
+        web.rehook_sonarrs(second, web.COORDINATOR)
+        assert [c.request.method for c in server.calls].count("PUT") == 2
+    assert "Could not" not in capsys.readouterr().out
+    assert web.hook_target(hooks[7]) == ("https://home.invalid", "Cinema")
+    assert queue.accept("Cinema", four_k["url"], web.hook_token(hooks[7]), TEST_EVENT)
