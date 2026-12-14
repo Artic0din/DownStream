@@ -6,6 +6,7 @@ const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
 const noRadarr = () => `<div class="titlebar"><h1 class="large" id="view-h">Movies</h1></div>${empty('play', 'Radarr Isn’t Set Up', '',
   '<a class="btn primary" href="#/settings/connections">Set Up Radarr</a>')}`;
 const cantLoad = e => failed('Movies', e.status === 502 ? 'Can’t Reach Radarr' : 'Can’t Load Movies', e.message);
+const ended = queue => queue.split('~')[1] || '';  // the imports ended, after the stream's mark of its queue (#257)
 
 /* ---------- The shelf ---------- */
 function tile(m) {
@@ -51,15 +52,16 @@ function shelf(root) {
     draw();
     root.querySelector('input').focus();
   });
-  let ids = null;  // the runs' ids: a download that starts or ends changes where a movie stands
-  const stop = live(cards => { const now = cards.map(c => c.id).join(); if (ids !== null && now !== ids) load(); ids = now; });
+  let ids = null;  // the runs' ids and the imports ended: a download or an import that starts or ends changes where a movie stands
+  const stop = live((cards, queue) => { const now = [ended(queue), ...cards.map(c => c.id)].join(); if (ids !== null && now !== ids) load(); ids = now; });
   load();
   return stop;
 }
 
 /* ---------- One movie ---------- */
-function movie(root, m) {
-  const u = m.setup, can = ['missing', 'held'].includes(m.status) && u.service, retry = !!m.why;
+function movie(root, m, u = m.setup) {  // u: the setup shown, what was typed when an import's end draws it again
+  const can = ['missing', 'held'].includes(m.status) && m.setup.service, retry = !!m.why;
+  root.dataset.was = m.status + m.why;
   const svcs = [['', 'None'], ...[...new Set([...(S?.services || []), u.service].filter(Boolean))].sort().map(t => [t, svc(t)])];
   const ladders = [['', 'Same as Service'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const sel = (name, label, choices) => `<div class="fcell"><label for="mv-${name}">${label}</label><select class="field" id="mv-${name}" name="${name}">${
@@ -101,17 +103,23 @@ function movie(root, m) {
     open(root, m.tmdbId);
   }));
 }
-function open(root, tmdb) {
-  const mine = turn;
+let asked = 0;
+function open(root, tmdb, again) {
+  const mine = turn, now = ++asked;
   return Promise.all([api('/api/movies'), state().catch(() => {})]).then(([a]) => {
-    if (mine !== turn || !root.isConnected) return;
-    const m = a.movies.find(x => x.tmdbId === +tmdb);
-    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m) : paint(root, failed('Movies', 'Can’t Find This Movie', 'Radarr doesn’t list it any more.'));
-  }, e => mine === turn && paint(root, cantLoad(e)));
+    if (mine !== turn || now !== asked || !root.isConnected) return;
+    const m = a.movies.find(x => x.tmdbId === +tmdb), form = root.querySelector('[data-setup]');
+    if (again && m && root.dataset.was === m.status + m.why) return;  // another movie's import: nothing here changed
+    const typed = again && form && { ...values(form), hold: form.hold.checked, skip: form.skip.checked };
+    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m, typed || m.setup)
+      : paint(root, failed('Movies', 'Can’t Find This Movie', 'Radarr doesn’t list it any more.'));
+  }, e => mine === turn && now === asked && !again && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
 }
 
 export function render(root, { tmdb }) {
   if (!tmdb) return shelf(root);
   root.innerHTML = `<h1 class="sr" id="view-h">Movies</h1><div class="sk feature-sk" aria-hidden="true"></div>${skeleton(3)}`;
   open(root, tmdb);
+  let seen = null;  // an import that ends while the movie is open: shown as Radarr has it now, without leaving (#257)
+  return live((_, queue) => { if (seen !== null && ended(queue) !== seen) open(root, tmdb, true); seen = ended(queue); });
 }

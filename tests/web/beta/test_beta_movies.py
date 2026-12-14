@@ -133,3 +133,59 @@ def test_a_failed_import_whose_file_waits_offers_a_retry_and_a_language_alone_sh
     page.get_by_role("button", name="Retry").click()
     expect(page.locator("#live")).to_have_text("The Long Harbor queued")  # handed to Radarr again, not downloaded
     assert not server.downloader.jobs
+
+
+def waiting_on_radarr(downstream, tmp_path, page: Page):
+    """The Long Harbor downloaded and waiting for Radarr's import: Downloading, until the import ends."""
+    config = with_radarr(tmp_path)
+    config["movies"][FILM["tmdbId"]]["service"] = "ATVP"
+    server = downstream(config)
+    server.sonarr.radarr = [{**FILM}, ON_DISK]
+    folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
+    folder.mkdir(parents=True)
+    (folder / "film.mkv").write_bytes(b"film")
+    server.log_in(page)
+    return server
+
+
+def import_ends(server, monkeypatch, refused: str = ""):
+    """Radarr's import of The Long Harbor ends now, as a download's follower hands it over: the file taken, or refused."""
+    movies, film = server.web.movies, server.sonarr.radarr[0]
+
+    def import_movie(*a):
+        if refused:
+            raise RuntimeError(refused)
+        film["hasFile"] = True
+        return 9
+
+    monkeypatch.setattr(movies, "import_movie", import_movie)
+    sync = server.web.sonarr_sync
+    entry = server.config()["movies"][FILM["tmdbId"]]
+    movies.import_and_tell(film, entry, sync._coord_downloads(sync.COORDINATOR), "", "", sync.COORDINATOR)
+
+
+def test_an_import_that_ends_while_the_shelf_is_open_shows_on_it_at_once(downstream, tmp_path, page: Page, monkeypatch):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    page.goto(f"{server.url}/#/movies")
+    main = page.get_by_role("main")
+    expect(main.get_by_role("link", name=re.compile(r"^The Long Harbor, 2021, Downloading"))).to_be_visible()
+    page.evaluate("window.kept = 1")  # gone if the page loads again
+    import_ends(server, monkeypatch)
+    expect(main.get_by_role("link", name=re.compile(r"^The Long Harbor, 2021, On Disk"))).to_be_visible()
+    assert page.evaluate("window.kept") == 1
+
+
+def test_an_import_that_fails_while_the_movie_is_open_shows_with_its_retry(
+    downstream, tmp_path, page: Page, monkeypatch
+):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    expect(page.locator(".hero .meta")).to_contain_text("Downloading")
+    page.get_by_label("Audio Languages").fill("de")  # typed, not saved: the import's end keeps it
+    page.evaluate("window.kept = 1")
+    import_ends(server, monkeypatch, "Radarr's import failed: Permission denied")
+    expect(page.locator(".hero .meta")).to_contain_text("Failed")
+    expect(page.get_by_role("alert")).to_contain_text("Permission denied")
+    expect(page.get_by_role("button", name="Retry")).to_be_visible()
+    expect(page.get_by_label("Audio Languages")).to_have_value("de")
+    assert page.evaluate("window.kept") == 1

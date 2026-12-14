@@ -13280,6 +13280,8 @@ async def runs_live(request):
             # changes (an episode queued or taken out in another tab, #569). A hash: short, for the browser to send back
             ids = ",".join(sorted(waiting_map))
             mark = hashlib.sha256(ids.encode()).hexdigest()[:16] if ids else ""
+            # then, after a "~", the movie imports ended: the Movies screens load again once Radarr has the file (#257)
+            mark += f"~{movies.imports_ended}" if movies.imports_ended else ""
             if data != last or mark != queue:
                 head = f"id: {mark}\n" if mark != queue else ""
                 await response.write(f"{head}data: {data}\n\n".encode())

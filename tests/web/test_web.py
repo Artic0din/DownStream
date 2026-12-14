@@ -4276,6 +4276,37 @@ def test_a_live_stream_marks_each_change_to_the_waiting_queue_which_its_cards_le
     ]
 
 
+def test_a_live_stream_marks_each_movie_import_that_ends_after_its_queues_mark(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web, auth, _ = live_stream_app(tmp_path, monkeypatch)
+    waiting: dict = {}
+    monkeypatch.setattr(web.sonarr_sync, "waiting", waiting)
+    monkeypatch.setattr(web.movies, "imports_ended", 0)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            stream = await client.get("/api/runs/live")
+            events = [await next_event(stream)]
+            web.movies.imports_ended = 1  # Radarr has the file now: no card starts or ends
+            events.append(await next_event(stream))
+            waiting["waiting-1004"] = {}  # an episode queued too: both marks
+            events.append(await next_event(stream))
+            mark = events[2].split(b"\n")[0].removeprefix(b"id: ").decode()
+            back = await client.get("/api/runs/live", headers={"Last-Event-ID": mark})  # the browser back after a drop
+            return events + [await next_event(back)], mark
+
+    events, mark = asyncio.run(go())
+    assert mark.endswith("~1") and len(mark) == 18
+    assert events == [
+        b"data: []\n\n",
+        b"id: ~1\ndata: []\n\n",
+        f"id: {mark}\ndata: []\n\n".encode(),
+        b"data: []\n\n",
+    ]
+
+
 def test_a_live_stream_marks_a_queue_changed_to_one_with_the_same_crc32(tmp_path, monkeypatch):
     from aiohttp.test_utils import TestClient, TestServer
 
