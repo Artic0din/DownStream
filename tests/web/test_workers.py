@@ -1415,3 +1415,68 @@ def test_worker_repoint_blocked_while_active_and_bound_attempt_stays_pinned(tmp_
         sync.COORDINATOR.close_workers()
         w_old.close()
         w_new.close()
+
+
+def test_publish_rejects_directory_collision_handles_exdev_and_keeps_unconfirmed_staging(tmp_path, monkeypatch):
+    import errno
+
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    out = downloads / "target"
+    out.mkdir(parents=True)
+    # 1. Existing directory at destination filename must be rejected even under replace.
+    existing_dir = out / "movie.mkv"
+    existing_dir.mkdir()
+    sentinel = existing_dir / "keep.txt"
+    sentinel.write_text("do-not-delete", encoding="utf-8")
+    stage = downloads / ".downstream-staging" / "dir-collide"
+    stage.mkdir(parents=True)
+    (stage / "movie.mkv").write_bytes(b"new-video")
+    req = jobs.DirectDownloadRequest(
+        "RTLP", "dir-m", (jobs.DirectItemRequest("d1", None, "Dir"),), output_dir=str(out)
+    ).to_normalized_request(downloads)
+    store = sync.job_store()
+    batch = store.admit(req).job_id
+    child = store.get_job(batch).children[0]
+    run = sync.EpisodeRun(
+        {}, {"service": "RTLP"}, "direct", batch=batch, direct_child=child, coordinator=sync.COORDINATOR
+    )
+    try:
+        with pytest.raises(sync.JobFailed, match="Destination path is a directory"):
+            sync._publish_staged_direct_outputs(
+                run, stage, out, ["movie.mkv"], str(stage), require_video=False, policy="replace"
+            )
+        assert existing_dir.is_dir() and sentinel.read_text(encoding="utf-8") == "do-not-delete"
+
+        # 2. Cross-device EXDEV on os.replace falls back to stage_beside + os.replace cleanly.
+        out_exdev = downloads / "exdev-out"
+        out_exdev.mkdir()
+        (out_exdev / "clip.mkv").write_bytes(b"old-clip")
+        stage_exdev = downloads / ".downstream-staging" / "exdev-run"
+        stage_exdev.mkdir(parents=True)
+        (stage_exdev / "clip.mkv").write_bytes(b"new-clip")
+        real_replace = os.replace
+
+        def exdev_across_stage(src, dst):
+            if ".downstream-staging" in str(src) or ".downstream-staging" in str(dst):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", exdev_across_stage)
+        outcome, published = sync._publish_staged_direct_outputs(
+            run, stage_exdev, out_exdev, ["clip.mkv"], str(stage_exdev), require_video=False, policy="replace"
+        )
+        assert outcome == "downloaded" and published == [str(out_exdev / "clip.mkv")]
+        assert (out_exdev / "clip.mkv").read_bytes() == b"new-clip"
+        assert not (stage_exdev / "clip.mkv").exists()
+        assert not list(out_exdev.glob(".downstream-backup-*"))
+
+        # 3. Pending durable submission keeps _has_unconfirmed_attempt True so staging is preserved.
+        assert not sync._has_unconfirmed_attempt(run)
+        store.set_child_submission(
+            batch,
+            child.id,
+            jobs.Submission("eu-worker", "RTLP", "dir-m", str(stage), (), datetime.now(timezone.utc)),
+        )
+        assert sync._has_unconfirmed_attempt(run)
+    finally:
+        run.finish("failed", "cleanup")

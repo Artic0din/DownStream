@@ -102,7 +102,7 @@ from downstream.downloader.core.engine import (
     get_default_engine,
     get_default_loop_bridge,
 )
-from downstream.downloader.core.placement import numbered_candidate
+from downstream.downloader.core.placement import numbered_candidate, stage_beside
 from downstream.migration import legacy_web_config_path, resolve_env
 from downstream.web import i18n, jobs, options
 from downstream.web.cdm import NO_CDM
@@ -8277,6 +8277,35 @@ def _resolve_direct_existing_file_policy(
     return "refuse"
 
 
+def _has_unconfirmed_attempt(run: EpisodeRun) -> bool:
+    """Return True while the run has an unconfirmed job or pending durable submission."""
+    if run.card.get("unconfirmed_job"):
+        return True
+    if run.card.get("batch"):
+        with contextlib.suppress(jobs.JobStoreError, OSError):
+            durable = run.durable_child()
+            if durable is not None and durable.submission is not None:
+                return True
+    return False
+
+
+def _move_with_exdev_fallback(src: Path, dst: Path) -> None:
+    """Atomically move ``src`` to ``dst``, using copy-beside-then-replace when across filesystems."""
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    staged = stage_beside(src, dst)
+    try:
+        os.replace(staged, dst)
+    except Exception:
+        staged.unlink(missing_ok=True)
+        raise
+    src.unlink(missing_ok=True)
+
+
 def _publish_staged_direct_outputs(
     run: EpisodeRun,
     staging: Path,
@@ -8384,6 +8413,8 @@ def _publish_staged_direct_outputs(
                     raise JobFailed(f"Destination path uses a symbolic link: {parent.name}")
             if dst.is_symlink() or (dst.parent.exists() and not dst.parent.resolve().is_relative_to(target_resolved)):
                 raise JobFailed(f"Destination path is invalid: {dst.name}")
+            if dst.is_dir() and not dst.is_symlink():
+                raise JobFailed(f"Destination path is a directory: {dst.name}")
             exists = dst.exists() or dst.is_symlink() or dst in claimed_dsts
             if exists:
                 if effective_policy == "skip":
@@ -8413,20 +8444,29 @@ def _publish_staged_direct_outputs(
                 if effective_policy == "replace" and dst.exists():
                     backup = backup_root / rel_path
                     backup.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(dst, backup)
+                    try:
+                        os.replace(dst, backup)
+                    except OSError as exc:
+                        if exc.errno != errno.EXDEV:
+                            raise
+                        backup = dst.parent / f".downstream-backup-{run.id}-{len(backups)}.tmp"
+                        os.replace(dst, backup)
                     backups.append((dst, backup))
-                os.replace(src, dst)
+                _move_with_exdev_fallback(src, dst)
                 moved.append((src, dst))
         except (OSError, jobs.AttemptConflict) as exc:
             for src, dst in reversed(moved):
                 with contextlib.suppress(OSError):
-                    os.replace(dst, src)
+                    _move_with_exdev_fallback(dst, src)
             for dst, backup in reversed(backups):
                 with contextlib.suppress(OSError):
                     os.replace(backup, dst)
             if isinstance(exc, jobs.AttemptConflict):
                 raise
             raise JobFailed(f"Failed to publish download atomically: {no_credentials(exc)}") from exc
+        for _, backup in backups:
+            with contextlib.suppress(OSError):
+                backup.unlink(missing_ok=True)
     return "downloaded", [str(dst) for _, _, dst in planned]
 
 
@@ -8506,7 +8546,7 @@ def _submit_direct(
                 skipped_titles=run.card.get("skipped_titles") or [],
             )
     finally:
-        if not run.card.get("unconfirmed_job"):
+        if not _has_unconfirmed_attempt(run):
             shutil.rmtree(staging, ignore_errors=True)
             run.card.pop("staging_dir", None)
 
@@ -8606,7 +8646,7 @@ def run_direct_child(
                         run.finish(outcome, cause, detail)
                         return
                     finally:
-                        if staging is not None and not run.card.get("unconfirmed_job"):
+                        if staging is not None and not _has_unconfirmed_attempt(run):
                             shutil.rmtree(staging, ignore_errors=True)
                             run.card.pop("staging_dir", None)
             else:
