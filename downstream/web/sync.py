@@ -4811,7 +4811,11 @@ def combined_numbers(show: dict, season: int, number: int) -> list[int]:
     if not target or "." in target:
         return [number]
     prefix = f"S{season:02}E"
-    numbers = {int(k[len(prefix) :]) for k, v in mapping.items() if v == target and k.startswith(prefix)}
+    numbers = {
+        int(k[len(prefix) :])
+        for k, v in mapping.items()
+        if v == target and k.startswith(prefix) and k[len(prefix) :].isascii() and k[len(prefix) :].isdigit()
+    }
     if not numbers:
         return [number]
     natural = int(target.split("E")[1]) - int(show.get("episode_offset") or 0)

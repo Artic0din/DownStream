@@ -13592,3 +13592,9 @@ def test_combined_import_timeout_settles_partial_updates_and_fails_persistent_pa
     with pytest.raises(RuntimeError, match="combined"):
         sync.import_episode(first, out, covered=[first, second])
     assert len(posts) == 2
+
+
+def test_combined_numbers_ignores_part_keys(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    assert sync.combined_numbers({"episode_map": {"S13E02.2": "S13E02", "S13E03": "S13E02"}}, 13, 2) == [2, 3]
+    assert sync.combined_numbers({"episode_map": {"S13E02.2": "S13E02"}}, 13, 2) == [2]
