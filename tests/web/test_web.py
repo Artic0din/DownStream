@@ -1629,6 +1629,36 @@ def test_a_manual_search_does_not_overwrite_a_listing_refreshed_while_it_ran(tmp
     assert json.loads(web.SERVICE_LISTS.read_text())["1"] == saved[0]
 
 
+def test_older_probe_finishing_last_cannot_replace_newer_conflicts(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    show = {"service": "IV", "title": "https://iview/show"}
+
+    def probe_one(show, series_id, title, seasons):
+        if title == "older":
+            newer = web.probe_series(show, series_id, "newer")
+            web.keep_service_list(1, show, newer)
+            return {"available": {77: {"service": "S02E01"}}, "titles": []}
+        return {"available": {}, "titles": [], "number_conflicts": [77]}
+
+    monkeypatch.setattr(web, "probe_one", probe_one)
+    older = web.probe_series(show, 10, "older")
+    web.keep_service_list(1, show, older)
+    web.keep_service_list(1, show, older, qualities={"2": {}})
+    saved = json.loads(web.SERVICE_LISTS.read_text())["1"]
+    assert saved["available"] == {}
+    assert saved["number_conflicts"] == [77]
+    assert "qualities" not in saved
+    # A clock correction must not block all later writes.
+    monkeypatch.setattr(web.time, "time_ns", lambda: saved["probe_started"] - 10_000)
+    fresh = web.probe_series(show, 10, "fresh")
+    assert web.keep_service_list(1, show, fresh)
+
+
 def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monkeypatch):
     import json
     from datetime import datetime, timedelta, timezone
@@ -1809,7 +1839,7 @@ def test_older_matching_version_refreshes_episode_list_only_and_clears_stale_war
         )
     )
 
-    # While waiting to be re-listed, Upgrades still uses available because v == SERVICE_LIST_FORMAT.
+    # Older matching rules cannot choose a download while the weekly refresh is pending.
     lists_before = json.loads(web.SERVICE_LISTS.read_text())
     assert (
         web.upgrade_number(
@@ -1818,7 +1848,14 @@ def test_older_matching_version_refreshes_episode_list_only_and_clears_stale_war
             series[2],
             {"id": 201, "seasonNumber": 5, "episodeNumber": 1},
         )
-        == "S02E10"
+        is None
+    )
+
+    manual = {**series[2], "episode_map": {"S05E01": "S03E07"}}
+    old = {**lists_before["2"], "numbering": web.listing_numbering(manual)}
+    assert (
+        web.upgrade_number({"2": old}, {"tvdbId": 2}, manual, {"id": 201, "seasonNumber": 5, "episodeNumber": 1})
+        == "S03E07"
     )
 
     asked, qualities_asked, elsewhere_asked = [], [], []
@@ -2921,6 +2958,9 @@ def test_untrusted_listing_refuses_number_and_absolute_matches_but_keeps_title_a
     saved = web.read_json(web.SERVICE_LISTS, {})
     assert saved["999"].get("untrusted") is True
     assert web.upgrade_number(saved, {"tvdbId": 999}, show, sonarr[0]) is None
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {999: show}})
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", lambda path, **q: [{"id": 1}] if path == "series" else sonarr)
+    assert web.sonarr_codes_of_service(999, ["S11E01"]) == ({}, ["S11E01"])
 
 
 def test_season_page_sync_scopes_untrusted_check_to_its_own_season(tmp_path, monkeypatch):
@@ -2983,6 +3023,25 @@ def test_season_page_sync_scopes_untrusted_check_to_its_own_season(tmp_path, mon
     }
     sync.title_matches.clear()
     assert sync.wrong_number(page_show, ep_s02e06, "S01E06", None) == {"untrusted": True}
+
+    # A close match on an untrusted page must not allow Upgrades to fall back to its listed own number.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(web, "list_titles", lambda page: service if page.get("page_of") else [])
+        scoped.setattr(
+            web,
+            "match_by_title",
+            lambda titles, *_: {"S01E03": {"episodeId": 204, "name": "The Grand Opening"}} if titles else {},
+        )
+        fuzzy = web.probe_series(show, 1, "Show")
+        assert fuzzy["available"][204].get("match") == "title" and not fuzzy["available"][204].get("same")
+        web.keep_service_list(276515, show, fuzzy)
+        assert web.upgrade_number(web.read_json(web.SERVICE_LISTS, {}), {"tvdbId": 276515}, show, sonarr[9]) is None
+
+        manual = {**show, "episode_map": {"S02E04": "S01E04"}}
+        web.keep_service_list(276515, manual, web.probe_series(manual, 1, "Show"))
+        assert (
+            web.upgrade_number(web.read_json(web.SERVICE_LISTS, {}), {"tvdbId": 276515}, manual, sonarr[9]) == "S01E04"
+        )
 
     # Even with fewer than 5 pairs, exact Season 1 titles on Season 2's page still block Season 2 downloads
     monkeypatch.setattr(web, "list_titles", lambda show: service[:4])
@@ -3050,6 +3109,11 @@ def test_season_page_sync_scopes_untrusted_check_to_its_own_season(tmp_path, mon
     monkeypatch.setattr(web, "read_config", lambda: {"series": {276515: show}})
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: [{"id": 1}] if path == "series" else sonarr)
     assert web.sonarr_codes_of_service(276515, ["S02E04"]) == ({}, ["S02E04"])
+
+    # A rejected main page does not taint a good dedicated page with its own numbering.
+    saved["276515"].update(untrusted=True, available={}, number_conflicts=[])
+    assert web.upgrade_number(saved, {"tvdbId": 276515}, show, sonarr[0]) is None
+    assert web.upgrade_number(saved, {"tvdbId": 276515}, show, sonarr[9]) == "S01E04"
 
 
 def test_untrusted_language_check_uses_only_numbered_pairs(tmp_path, monkeypatch):
@@ -9611,6 +9675,7 @@ def test_upgrades_ask_the_service_for_the_episode_its_title_found():
                 },
             },
             "v": 2,
+            "matching": web.SERVICE_LIST_MATCHING,
         }
     }  # close, not the very title
     ep = lambda id_, s, n: {"id": id_, "seasonNumber": s, "episodeNumber": n}
@@ -14449,6 +14514,7 @@ def test_the_api_takes_the_services_own_numbering_and_decides_the_audio_upgrade(
                     "service": "DSNP",
                     "title": "https://dsnp/bleach",
                     "v": 2,
+                    "matching": web.SERVICE_LIST_MATCHING,
                     "available": {
                         "84659": {
                             "service": "S04E05",
@@ -14508,6 +14574,12 @@ def test_the_api_takes_the_services_own_numbering_and_decides_the_audio_upgrade(
         "add_audio_soon",
         lambda ids, lang, *, batch: added.extend((i, lang) for i in ids),
     )
+    current = web.SERVICE_LISTS.read_text()
+    stale = json.loads(current)
+    stale["74796"]["matching"] -= 1
+    web.write_atomic(web.SERVICE_LISTS, json.dumps(stale))
+    assert web.sonarr_codes_of_service(74796, ["S04E05"]) == ({}, ["S04E05"])
+    web.write_atomic(web.SERVICE_LISTS, current)
     found, missing = web.sonarr_codes_of_service(74796, ["S04E05", "S04E06", "S04E07", "S09E09"])
     assert found == {
         "S04E05": "S17E45",

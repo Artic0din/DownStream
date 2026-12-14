@@ -8261,6 +8261,13 @@ def suggest_pages(show: dict, series_id: int, found: dict, pages: dict) -> dict:
 def probe_series(show: dict, series_id: int, title: str = "", discover: bool = False) -> dict:
     """List the series on its service (nothing downloaded) and check the next episodes against Sonarr. A season on a
     page of its own (season_pages) is checked against that page alone, and the main page against the rest (by mj23au)."""
+    started = time.time_ns()
+    found = _probe_series(show, series_id, title, discover)
+    found["_probe_started"] = started
+    return found
+
+
+def _probe_series(show: dict, series_id: int, title: str, discover: bool) -> dict:
     pages = {int(k): v for k, v in (show.get("season_pages") or {}).items() if (v or {}).get("url")}
     if show.get("page_of"):
         return probe_one(show, series_id, title, {"only": {int(show["page_of"])}})
@@ -8560,9 +8567,10 @@ def probe_one(show: dict, series_id: int, title: str, seasons: dict | None) -> d
         available[match["episodeId"]] = by_its_title(key, match)
     # A combined listing has one trust flag for its main page. Keep each season page's
     # rejected numbers by Sonarr ID so that a later lookup cannot restore them by number.
-    if untrusted and show.get("page_of"):
-        number_conflicts.update(scoped_ids)
     number_conflicts.difference_update(available)
+    if untrusted and show.get("page_of"):
+        accepted = {i for i, match in available.items() if match.get("match") != "title" or match.get("same")}
+        number_conflicts.update(scoped_ids - accepted - by_hand)
     checks = []
     owned = {a["service"] for a in available.values()}
     owned_base = {key.split(".")[0] for key in owned}
@@ -8665,6 +8673,10 @@ def keep_service_list(
         lists = read_json(lists_path, {})
         now = datetime.now(timezone.utc).isoformat()
         was = lists.get(str(tvdb))
+        started = found.get("_probe_started", 0)
+        # Ignore future timestamps if this machine's clock was corrected.
+        if started and started < (was or {}).get("probe_started", 0) <= time.time_ns():
+            return None  # another probe began later and already saved its result
         if expected_checked is not None and (not same_listing(was, show) or was.get("checked") != expected_checked):
             return None  # a newer refresh owns the listing now
         kept = (
@@ -8687,6 +8699,7 @@ def keep_service_list(
             kept.update(elsewhere=elsewhere, elsewhere_checked=now)
         lists[str(tvdb)] = {
             "checked": expected_checked or now,
+            **({"probe_started": started} if started else {}),
             "service": show["service"],
             "title": str(show["title"]),
             "numbering": listing_numbering(show),
@@ -9167,6 +9180,7 @@ async def probe(request):
                         elsewhere=found["elsewhere"],
                         expected_checked=checked,
                     )
+        found.pop("_probe_started", None)
         return web.json_response({**found, "checked": datetime.now(timezone.utc).isoformat()})
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
@@ -10668,6 +10682,9 @@ def upgrade_number(lists: dict, serie: dict, show: dict, e: dict) -> str | None:
         not same_listing(hit, show) or hit.get("v") != SERVICE_LIST_FORMAT
     ):  # a 1.4.0 listing can't tell a very title from a close one
         return own  # no listing, or one of another service, URL or numbering: nothing to go by
+    if hit.get("matching") != SERVICE_LIST_MATCHING:
+        code = f"S{e['seasonNumber']:02}E{e['episodeNumber']:02}"
+        return (page.get("episode_map") or {}).get(code)
     available = hit.get("available") or {}
     found = available.get(str(e["id"]))
     if found and (found.get("match") != "title" or found.get("same")):  # a title only when the very title (#12)
@@ -12596,7 +12613,9 @@ def sonarr_codes_of_service(tvdb: int, codes: list[str]) -> tuple[dict[str, str]
     lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
     hit = read_json(lists_path, {}).get(str(tvdb)) or {}
     # of the series' service, URL and numbering now: a listing kept from before a numbering change maps the old way
-    valid_listing = same_listing(hit, show) and hit.get("v") == SERVICE_LIST_FORMAT
+    compatible = same_listing(hit, show) and hit.get("v") == SERVICE_LIST_FORMAT
+    stale = compatible and hit.get("matching") != SERVICE_LIST_MATCHING
+    valid_listing = compatible and not stale
     listed = (hit.get("available") or {}) if valid_listing else {}
     conflicts = set(hit.get("number_conflicts") or ()) if valid_listing else set()
     untrusted_listing = bool(valid_listing and hit.get("untrusted"))
@@ -12620,6 +12639,7 @@ def sonarr_codes_of_service(tvdb: int, codes: list[str]) -> tuple[dict[str, str]
                 e
                 for e in eps
                 if e["id"] not in conflicts
+                and (not stale or code_of[e["id"]] in (show.get("episode_map") or {}))
                 and (sonarr_sync.service_episode(show, e["seasonNumber"], e["episodeNumber"]) or "").split(".")[0]
                 == code
                 and str((listed.get(str(e["id"])) or {}).get("service") or code).split(".")[0] == code

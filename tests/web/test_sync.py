@@ -13003,3 +13003,53 @@ def test_direct_download_explicit_empty_clears_inherited_priority_and_subtitle_t
     assert cast["acodec_priority"] == []
     assert cast["vcodec_priority"] == ["HEVC", "AVC"]  # omitted: still inherits core config
     assert run_templates(core_config.subtitle, cast) == {"track_name_template": "", "file_name_template": ""}
+
+
+def test_late_listing_returns_and_keeps_newer_conflict_decision(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    fresh = {"listed": ["S01E01"], "number_conflicts": []}
+
+    def slow(*_):
+        monkeypatch.setattr(sync, "find_by_title", lambda *_: fresh)
+        assert sync.service_listing(show, ep, None) == fresh
+        return {"listed": ["S01E01"], "number_conflicts": [101]}
+
+    monkeypatch.setattr(sync, "find_by_title", slow)
+    assert sync.wrong_number(show, ep, "S01E01", None) is None
+    assert sync.service_listing(show, ep, None) == fresh
+
+
+def test_stop_during_listing_wins_over_number_conflict(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual")
+
+    def stop(*_):
+        run.coordinator.stop_waiting.add(run.id)
+        return {"listed": ["S01E01"], "number_conflicts": [101]}
+
+    monkeypatch.setattr(sync, "find_by_title", stop)
+    with pytest.raises(sync.JobFailed) as caught:
+        sync.wrong_number(show, ep, "S01E01", run)
+    assert caught.value.status == "cancelled"
+
+
+@pytest.mark.parametrize("fails_first", [False, True])
+def test_overlapping_listing_failure_cannot_hide_conflicts(tmp_path, monkeypatch, fails_first):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    conflict = {"listed": ["S01E01"], "number_conflicts": [101]}
+    run = sync.EpisodeRun(ep, show, "manual")
+
+    def slow(*_):
+        monkeypatch.setattr(sync, "find_by_title", lambda *_: None if fails_first else conflict)
+        sync.service_listing(show, ep, run)
+        return conflict if fails_first else None
+
+    monkeypatch.setattr(sync, "find_by_title", slow)
+    assert sync.wrong_number(show, ep, "S01E01", run) == {}
+    assert sync.service_listing(show, ep, run) == conflict
