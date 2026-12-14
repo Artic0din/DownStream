@@ -27,7 +27,7 @@ export function render(root) {
     return to;
   };
   const head = (check = '') => `<div class="titlebar"><h1 class="large" id="view-h">Services</h1>${check}</div>`;
-  // Check All: off until the screen loads and while nothing is connected, and at work, named Checking, while a check runs
+  // Check All: off until the screen loads and while no service has managed series, and at work, named Checking, while a check runs
   const checkAll = (state = '') => state === 'running'
     ? '<button class="btn" type="button" data-checkall aria-busy="true"><span class="spin" aria-hidden="true"></span>Checking</button>'
     : `<button class="btn" type="button" data-checkall ${state === 'off' ? 'aria-disabled="true"' : ''}>Check All</button>`;

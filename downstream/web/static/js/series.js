@@ -267,9 +267,11 @@ export function render(root) {
       ([...root.querySelectorAll('.search input')].find(input => input.checkVisibility()) || root.querySelector('[data-f]'))?.focus();
     }
   });
+  const prompted = c => [...new Set(c.filter(x => x.prompt).map(x => x.tvdbId))].sort().join();
   const stop = liveRuns(c => {
+    const changed = prompted(c) !== prompted(cards);
     cards = c;
-    if (S) (filter === 'need' ? draw : refresh)();
+    if (ready) (filter === 'need' && changed ? draw : refresh)();
   });
   state().then(() => {
     if (!root.isConnected) return;

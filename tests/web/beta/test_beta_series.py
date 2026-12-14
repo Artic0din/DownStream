@@ -1317,10 +1317,14 @@ def test_needs_attention_updates_when_live_prompt_arrives(downstream, tmp_path, 
         "sxxeyy": "S01E03",
         "prompt": {"id": "p1", "text": "Enter code", "service": "ATVP"},
     }
+    held = []
     page.route(
         re.compile(r"/api/runs/live$"),
-        lambda route: route.fulfill(body=f"data: {json.dumps([live_card])}\n\n", content_type="text/event-stream"),
+        lambda route: held.append(route),
     )
     page.goto(f"{server.url}/#/series")
     page.get_by_label("Show").select_option("need")
+    expect(on_screen(page, "No Matching Series")).to_be_visible()
+    wait_until(lambda: bool(held))
+    held.pop(0).fulfill(body=f"data: {json.dumps([live_card])}\n\n", content_type="text/event-stream")
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
