@@ -87,10 +87,15 @@ def detect_cdm_type_for_service(service: str, app_config: Any, cdm_client: str |
 
 
 def find_title_for_track(track_id: str, session: Any) -> Any:
-    """Find the title object that owns a given track."""
-    for t_id, tracks_dict in session.tracks_by_title.items():
-        if track_id in tracks_dict:
-            return session.title_map.get(t_id)
+    """Find the title object that owns a given track: the title that registered it last, as ``mark_track_active`` finds it."""
+    t_id = getattr(session, "track_owners", {}).get(track_id)
+    if t_id is None:
+        t_id = next(
+            (tid for tid, tracks_dict in reversed(list(session.tracks_by_title.items())) if track_id in tracks_dict),
+            None,
+        )
+    if t_id is not None:
+        return session.title_map.get(t_id)
     if session.title_map:
         return session.title_map.get(session.current_title_id) or next(iter(session.title_map.values()))
     return None
