@@ -2923,6 +2923,349 @@ def test_untrusted_listing_refuses_number_and_absolute_matches_but_keeps_title_a
     assert web.upgrade_number(saved, {"tvdbId": 999}, show, sonarr[0]) is None
 
 
+def test_season_page_sync_scopes_untrusted_check_to_its_own_season(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    sync = web.sonarr_sync
+    monkeypatch.setitem(sync.SETTINGS, "country", "AU")
+    s1_titles = [
+        "On the Money",
+        "Back to the Hunt",
+        "The Grand Opening",
+        "Into the Swamp",
+        "The New Digs",
+        "A Flood of Secrets",
+    ]
+    s2_titles = [
+        "Out of the Shadows",
+        "Through the Storm",
+        "Behind the Curtain",
+        "Under the Bridge",
+        "Across the Border",
+        "Before the Dawn",
+    ]
+    sonarr = [
+        {
+            "id": s * 100 + n,
+            "seasonNumber": s,
+            "episodeNumber": n,
+            "title": title,
+            "airDateUtc": f"202{3 + s}-01-{n:02}T00:00:00Z",
+        }
+        for s, titles in ((1, s1_titles), (2, s2_titles))
+        for n, title in enumerate(titles, 1)
+    ]
+    # Season 2's dedicated page actually lists Season 1's show, not Season 2's
+    service = [
+        {"type": "episode", "season": 1, "number": n, "name": title}
+        for n, title in enumerate(s1_titles[:5] + ["Down in the Mine"], 1)
+    ]
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: sonarr if path == "episode" else {})
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    show = {
+        "service": "SBS",
+        "title": "https://sbs/main-show",
+        "season_pages": {2: {"url": "https://sbs/wrong-season-2"}},
+    }
+    page_show = sync.season_page(show, 2)
+    probed = web.probe_series(page_show, 1, "Show")
+    assert probed["untrusted"] is True
+    assert 206 not in probed["available"]
+    ep_s02e06 = {
+        **sonarr[-1],
+        "seriesId": 1,
+        "series": {"title": "Show", "tvdbId": 276515},
+    }
+    sync.title_matches.clear()
+    assert sync.wrong_number(page_show, ep_s02e06, "S01E06", None) == {"untrusted": True}
+
+    # Even with fewer than 5 pairs, exact Season 1 titles on Season 2's page still block Season 2 downloads
+    monkeypatch.setattr(web, "list_titles", lambda show: service[:4])
+    probed_small = web.probe_series(page_show, 1, "Show")
+    assert 204 not in probed_small["available"]
+    assert "S01E04" in probed_small["titled"]
+    ep_s02e04 = {
+        **sonarr[9],
+        "seriesId": 1,
+        "series": {"title": "Show", "tvdbId": 276515},
+    }
+    sync.title_matches.clear()
+    assert sync.wrong_number(page_show, ep_s02e04, "S01E04", None) == {}
+
+    # Cross-season title ownership also overrides scoped title matches on a dedicated season page
+    monkeypatch.setattr(
+        web,
+        "list_titles",
+        lambda show: [
+            {
+                "type": "episode",
+                "season": 1,
+                "number": 1,
+                "name": "On the Money / Out of the Shadows",
+            }
+        ],
+    )
+    probed_cross = web.probe_series(page_show, 1, "Show")
+    assert 201 not in probed_cross["available"]
+    assert "S01E01" in probed_cross["titled"]
+    ep_s02e01 = {
+        **sonarr[6],
+        "seriesId": 1,
+        "series": {"title": "Show", "tvdbId": 276515},
+    }
+    sync.title_matches.clear()
+    assert sync.wrong_number(page_show, ep_s02e01, "S01E01", None) == {}
+
+    # The combined series cache must keep a season page's rejection separate from the main page.
+    monkeypatch.setattr(web, "list_titles", lambda page: service[:4] if page.get("page_of") else [])
+    web.keep_service_list(276515, show, web.probe_series(show, 1, "Show"))
+    saved = web.read_json(web.SERVICE_LISTS, {})
+    serie = {"tvdbId": 276515, "title": "Show", "id": 1}
+    assert web.upgrade_number(saved, serie, show, sonarr[9]) is None
+    assert web.upgrade_number({}, serie, show, sonarr[9]) == "S01E04"
+    # Exercise the scan with the page-specific settings that upgrade_candidates actually returns.
+    candidate = (serie, page_show, {}, sonarr[9], {}, 1)
+    monkeypatch.setattr(sync, "read_file", lambda: {"series": {276515: show}})
+    monkeypatch.setattr(web, "upgrade_candidates", lambda *_: [candidate])
+    monkeypatch.setattr(sync, "download_request", lambda *_: pytest.fail("Upgrades requested the wrong season"))
+    monkeypatch.setattr(sync, "ladder_stamp", lambda *_: "test")
+    monkeypatch.setattr(sync, "episode_folder", lambda *_: tmp_path)
+    monkeypatch.setitem(sync.SETTINGS, "upgrade_recheck_days", 30)
+    for cached in (False, True):
+        if cached:
+            web.write_atomic(
+                web.upgrades_seen_file(),
+                json.dumps(
+                    {"204": {"checked": saved["276515"]["checked"], "ladder": "test", "item": {"episodeId": 204}}}
+                ),
+            )
+        assert web.scan_upgrades_in(None, "")
+        assert web.read_json(web.upgrades_file(), {})["items"] == []
+        assert "204" not in web.read_json(web.upgrades_seen_file(), {})
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {276515: show}})
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: [{"id": 1}] if path == "series" else sonarr)
+    assert web.sonarr_codes_of_service(276515, ["S02E04"]) == ({}, ["S02E04"])
+
+
+def test_untrusted_language_check_uses_only_numbered_pairs(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "country", "AU")
+    sonarr = [
+        {
+            "id": 1100 + n,
+            "seasonNumber": 11,
+            "episodeNumber": n,
+            "title": title,
+            "airDateUtc": f"2024-01-{n:02}T00:00:00Z",
+        }
+        for n, title in enumerate(
+            [
+                "On the Money",
+                "Back to the Hunt",
+                "The Grand Opening",
+                "Into the Swamp",
+                "The New Digs",
+                "A Flood of Secrets",
+            ],
+            1,
+        )
+    ]
+    spanish_s11 = [
+        {"type": "episode", "season": 11, "number": n, "name": name}
+        for n, name in enumerate(
+            [
+                "La casa del sol",
+                "El camino de la noche",
+                "Los ojos del mar",
+                "Por el bosque oscuro",
+                "Sin miedo al fuego",
+                "Bajo la lluvia",
+            ],
+            1,
+        )
+    ]
+    unpaired_english = [
+        {"type": "episode", "season": 20, "number": n, "name": name}
+        for n, name in enumerate(
+            [
+                "Out of the Shadows and Into the Light",
+                "Through the Storm with the Crew",
+                "Behind the Curtain of the Vault",
+                "Under the Bridge to the Island",
+                "Across the Border from the North",
+                "Before the Dawn of the Dig",
+            ],
+            1,
+        )
+    ]
+    wrong_english_s11 = [
+        {"type": "episode", "season": 11, "number": n, "name": name}
+        for n, name in enumerate(
+            [
+                "Out of the Shadows",
+                "Through the Storm",
+                "Behind the Curtain",
+                "Under the Bridge",
+                "Across the Border",
+                "Before the Dawn",
+            ],
+            1,
+        )
+    ]
+    unpaired_spanish = [
+        {"type": "episode", "season": 20, "number": n, "name": name}
+        for n, name in enumerate(
+            [
+                "La casa del sol de la noche",
+                "El camino de los ojos del mar",
+                "Por el bosque con la lluvia",
+                "Sin miedo para las sombras",
+                "Sobre el fuego de la tierra",
+                "Desde el norte por el sur",
+            ],
+            1,
+        )
+    ]
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: sonarr if path == "episode" else {},
+    )
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+
+    # Unpaired English titles must not make paired Spanish translations look English
+    monkeypatch.setattr(web, "list_titles", lambda show: spanish_s11 + unpaired_english)
+    probed_es = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert probed_es["untrusted"] is False
+    assert len(probed_es["available"]) == 6
+
+    # Unpaired Spanish titles must not hide paired wrong-show English titles
+    monkeypatch.setattr(web, "list_titles", lambda show: wrong_english_s11 + unpaired_spanish)
+    probed_en = web.probe_series({"service": "SBS", "title": "x"}, 1)
+    assert probed_en["untrusted"] is True
+    assert probed_en["available"] == {}
+
+
+def test_five_valid_crossover_pairs_do_not_trip_untrusted_guard(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "country", "AU")
+    pairs = [
+        ("The Reveille / American Dreams", "The Reveille (2)"),
+        ("Into the Storm / Aftermath", "Into the Storm (2)"),
+        ("Out of the Dark / Nightfall", "Out of the Dark (2)"),
+        ("Back to the Wall / Last Stand", "Back to the Wall (2)"),
+        ("Under the Wire / Final Hour", "Under the Wire (2)"),
+    ]
+    service = [{"type": "episode", "season": 1, "number": n, "name": theirs} for n, (theirs, _) in enumerate(pairs, 1)]
+    sonarr = [
+        {
+            "id": n,
+            "seasonNumber": 1,
+            "episodeNumber": n,
+            "title": ours,
+            "airDateUtc": f"2020-01-{n:02}T09:00:00Z",
+        }
+        for n, (_, ours) in enumerate(pairs, 1)
+    ]
+    monkeypatch.setattr(web, "list_titles", lambda show: service)
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: sonarr if path == "episode" else {},
+    )
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    probed = web.probe_series({"service": "PMTP", "title": "x"}, 1)
+    assert probed["untrusted"] is False
+    assert {k: v["service"] for k, v in probed["available"].items()} == {n: f"S01E{n:02}" for n in range(1, 6)}
+
+    # Four valid crossover pairs plus one conflicting part: sync accepts the four and blocks the conflict
+    mixed_service = service[:4] + [
+        {
+            "type": "episode",
+            "season": 1,
+            "number": 5,
+            "name": "Under the Wire / Final Hour (1)",
+        }
+    ]
+    real_keep_service_list = web.keep_service_list
+    monkeypatch.setattr(web, "list_titles", lambda show: mixed_service)
+    monkeypatch.setattr(web, "keep_service_list", lambda *a, **k: None)
+    mixed = web.probe_series({"service": "PMTP", "title": "x"}, 1)
+    assert mixed["untrusted"] is False
+    assert next(check for check in mixed["checks"] if check["sxxeyy"] == "S01E05")["found"] is False
+    assert {k: v["service"] for k, v in mixed["available"].items()} == {n: f"S01E{n:02}" for n in range(1, 5)}
+    sync = web.sonarr_sync
+    show = {"service": "PMTP", "title": "x"}
+    sync.title_matches.clear()
+    for n in range(1, 5):
+        ep = {**sonarr[n - 1], "seriesId": 1, "series": {"title": "Show", "tvdbId": 1}}
+        assert sync.wrong_number(show, ep, f"S01E{n:02}", None) is None
+    conflict_ep = {
+        **sonarr[4],
+        "seriesId": 1,
+        "series": {"title": "Show", "tvdbId": 1},
+    }
+    assert sync.wrong_number(show, conflict_ep, "S01E05", None) == {}
+
+    # An unnumbered TVDB alias on the conflicting episode must not suppress the part conflict,
+    # and saved listings preserve the conflict so Upgrades refuses the conflicting number too
+    monkeypatch.setattr(
+        sync,
+        "sonarr_get",
+        lambda path, **q: sonarr if path == "episode" else {"tvdbId": 1},
+    )
+    monkeypatch.setattr(web, "tvdb_titles", lambda tvdb_id: {"S01E05": "Sous haute tension"})
+    sync.title_matches.clear()
+    assert sync.wrong_number(show, conflict_ep, "S01E05", None) == {}
+    probed_alias = web.probe_series(show, 1, "Show")
+    assert 5 in probed_alias.get("number_conflicts", [])
+    real_keep_service_list(1, show, probed_alias)
+    saved = web.read_json(web.SERVICE_LISTS, {})
+    assert 5 in saved["1"].get("number_conflicts", [])
+    assert web.upgrade_number(saved, {"tvdbId": 1}, show, sonarr[4]) is None
+
+    # By-service downloads (sonarr_codes_of_service) also exclude saved number_conflicts
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {1: show}})
+    monkeypatch.setattr(
+        sync,
+        "sonarr_get",
+        lambda path, **q: [{"id": 1}] if path == "series" else sonarr,
+    )
+    assert web.sonarr_codes_of_service(1, ["S01E01", "S01E05"]) == (
+        {"S01E01": "S01E01"},
+        ["S01E05"],
+    )
+
+    # An unnumbered alias that resembles the conflicting title still triggers a part conflict
+    monkeypatch.setattr(
+        sync,
+        "sonarr_get",
+        lambda path, **q: sonarr if path == "episode" else {"tvdbId": 1},
+    )
+    monkeypatch.setattr(web, "tvdb_titles", lambda tvdb_id: {"S01E05": "Under the Wire / Final Hour"})
+    monkeypatch.setattr(web, "list_titles", lambda show: mixed_service)
+    probed_resemble = web.probe_series(show, 1, "Show")
+    assert 5 not in probed_resemble["available"]
+    assert 5 in probed_resemble.get("number_conflicts", [])
+    sync.title_matches.clear()
+    assert sync.wrong_number(show, conflict_ep, "S01E05", None) == {}
+
+
 def test_the_schedule_knows_each_episodes_latest_download(tmp_path, monkeypatch):
     monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
     import downstream.web.sync

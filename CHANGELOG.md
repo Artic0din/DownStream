@@ -236,6 +236,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- Fixed episode matching on dedicated season pages, mixed-language listings and crossover episodes. (#163)
+
 - **Episode matching no longer downloads by number when a service page lists a different programme.** If a service page has enough titled episodes in the same language as Sonarr and almost none of the titles agree, DownStream stops trusting its episode numbers and refuses number-based downloads instead of saving the wrong show; real title matches and hand-set episode mappings still work. (#324)
 - **An exact episode title now beats a season 0 special whose title only contains it.** Episodes such as "Cap-Vert" or "Éthiopie" were skipped whenever a special had a longer title containing that name (such as "Spéciale - Cap-Vert"); the exact regular episode now wins. (#340)
 - **Crossover episodes named after both halves now pair with Sonarr's part-numbered title.** When the season and episode numbers agree and the first story before "/" matches Sonarr's title without its part number (such as "Reveille / American Dreams" and "Reveille (2)"), DownStream pairs them instead of treating the titles as clashing. (#328)

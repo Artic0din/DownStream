@@ -4201,7 +4201,7 @@ def wrong_number(show: dict, ep: dict, asked: str, run) -> dict | None:
         }  # its own title puts it elsewhere
     if not hit and found.get("untrusted"):
         return {"untrusted": True}
-    if not hit and asked.split(".")[0] in found.get("titled", ()):
+    if not hit and (asked.split(".")[0] in found.get("titled", ()) or ep["id"] in found.get("number_conflicts", ())):
         return {}  # its number is another episode's, by that one's title
     return None
 
