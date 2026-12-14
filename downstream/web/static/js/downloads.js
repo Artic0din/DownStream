@@ -419,13 +419,9 @@ function onClick(e) {
   if (!b) return;
   const c = S.runs?.find(r => r.id === (d.unqueue || d.retry || d.retryLater || d.requeue)), i = S.leftovers.find(f => f.folder === d.delete);
   if (d.hfilter) {
-    S.filter = d.hfilter;
-    S.limit = PAGE_SIZE;
+    S.filter = d.hfilter; S.limit = PAGE_SIZE;
     const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
-    if (params.run && !fdef[2](S.runs?.find(r => r.id === params.run) || {})) {
-      history.replaceState(null, '', '#/downloads');
-      params = {};
-    }
+    if (params.run && !fdef[2](S.runs?.find(r => r.id === params.run) || {})) { history.replaceState(null, '', '#/downloads'); params = {}; }
     return draw();
   }
   if ('more' in d) { S.limit += PAGE_SIZE; return draw(); }
