@@ -8,6 +8,7 @@ import ntpath
 import os
 import posixpath
 import re
+import secrets
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -778,6 +779,15 @@ class RemoteWorkerEngine:
             )
         return payload
 
+    async def verify_storage_marker(self, downloads: str, marker: str, nonce: str) -> bool:
+        """Whether the worker reads ``nonce`` from ``<downloads>/.downstream-staging/<marker>``."""
+        data = await self._request_json(
+            "POST",
+            "/api/storage/marker",
+            json_body={"downloads": downloads, "marker": marker, "nonce": nonce},
+        )
+        return data.get("verified") is True
+
     async def close(self) -> None:
         running: asyncio.AbstractEventLoop | None
         try:
@@ -824,6 +834,8 @@ class WorkerProbeResult:
     services: tuple[str, ...] = ()
     cdm_devices: int = 0
     worker_downloads: str = ""
+    # verified, mismatch, unsupported (worker predates the marker check), failed, or skipped
+    storage_identity: str = "skipped"
     errors: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
@@ -839,6 +851,7 @@ class WorkerProbeResult:
             "services": list(self.services),
             "cdm_devices": self.cdm_devices,
             "worker_downloads": self.worker_downloads,
+            "storage_identity": self.storage_identity,
             "errors": list(self.errors),
         }
 
@@ -930,6 +943,12 @@ async def probe_worker(
     if not config_ok and not worker_downloads.strip():
         mapping_ok = False
 
+    storage_identity = "skipped"
+    if mapping_ok and local_downloads is not None and isinstance(engine, RemoteWorkerEngine):
+        storage_identity = await _check_storage_identity(engine, local_downloads, resolved_worker_dl, errors)
+        if storage_identity in ("mismatch", "failed"):
+            mapping_ok = False
+
     return WorkerProbeResult(
         ok=health_ok and capabilities_ok and cdm_ok and mapping_ok and config_ok,
         health_ok=health_ok,
@@ -942,5 +961,36 @@ async def probe_worker(
         services=services,
         cdm_devices=cdm_devices,
         worker_downloads=resolved_worker_dl,
+        storage_identity=storage_identity,
         errors=tuple(errors),
     )
+
+
+async def _check_storage_identity(
+    engine: RemoteWorkerEngine, local_downloads: Path, worker_downloads: str, errors: list[str]
+) -> str:
+    """Write a one-time nonce file into local staging and ask the worker to read it back from its downloads path."""
+    marker = f".storage-probe-{secrets.token_hex(16)}"
+    nonce = secrets.token_hex(32)
+    marker_path = local_downloads / ".downstream-staging" / marker
+    try:
+        await asyncio.to_thread(marker_path.parent.mkdir, parents=True, exist_ok=True)
+        await asyncio.to_thread(marker_path.write_text, nonce, encoding="ascii")
+    except OSError as exc:
+        errors.append(f"Could not write storage marker under {local_downloads}: {exc.strerror or exc}")
+        return "failed"
+    try:
+        verified = await engine.verify_storage_marker(worker_downloads, marker, nonce)
+    except EngineError as exc:
+        if exc.http_status in (404, 405):
+            return "unsupported"
+        errors.append(f"Shared storage check failed: {exc.message or exc.code.value}")
+        return "failed"
+    finally:
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(marker_path.unlink)
+    if not verified:
+        where = worker_downloads or "its downloads directory"
+        errors.append(f"Worker cannot see DownStream's downloads at {where}: they are not the same shared storage")
+        return "mismatch"
+    return "verified"

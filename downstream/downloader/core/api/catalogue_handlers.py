@@ -1,9 +1,12 @@
-"""HTTP adapters for health, Service catalogue, search, titles, tracks, profiles, config, maintenance, and env."""
+"""HTTP adapters for health, Service catalogue, search, titles, tracks, profiles, config, maintenance, env, and the
+shared-storage marker check."""
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+import re
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -20,12 +23,16 @@ from downstream.downloader.core.api.http import (
     request_engine,
 )
 from downstream.downloader.core.api.request_cache import RequestCache
+from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.downloader.core.titles import Episode, Song
 from downstream.downloader.core.utils.click_types import SEASON_RANGE
 from downstream.downloader.core.wire import serialize_title, serialize_tracks
 
 log = logging.getLogger("api")
+
+STORAGE_MARKER_NAME = re.compile(r"\.storage-probe-[0-9a-f]{32}")
+STORAGE_MARKER_NONCE = re.compile(r"[0-9a-f]{64}")
 
 
 def require_no_active_downloads(operation: str) -> None:
@@ -141,6 +148,36 @@ async def maintenance_refresh_services(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/maintenance/refresh-services``."""
     refreshed = await request_engine(request).catalogue.refresh_services(policy=auth_policy.request_policy(request))
     return web.json_response(refreshed.to_dict())
+
+
+def read_storage_marker(downloads: str, marker: str) -> str | None:
+    """The text of ``<downloads>/.downstream-staging/<marker>`` under the server's downloads directory, or None."""
+    root = config.directories.downloads.resolve()
+    try:
+        # Same containment rule as a job's output_dir: a client may only name a place under downloads.
+        target = ((root / downloads).resolve() / ".downstream-staging" / marker).resolve()
+    except (OSError, ValueError):
+        return None
+    if not target.is_relative_to(root) or not target.is_file():
+        return None
+    try:
+        with target.open("rb") as handle:
+            return handle.read(65).decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+@api_handler
+async def storage_marker(request: web.Request) -> web.Response:
+    """HTTP adapter for ``POST /api/storage/marker``: whether a client's nonce file is visible under downloads."""
+    data = await json_body(request)
+    downloads = str(data.get("downloads") or "")
+    marker = str(data.get("marker") or "")
+    nonce = str(data.get("nonce") or "")
+    if "\x00" in downloads or not STORAGE_MARKER_NAME.fullmatch(marker) or not STORAGE_MARKER_NONCE.fullmatch(nonce):
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, "downloads, marker or nonce is not usable")
+    found = await asyncio.to_thread(read_storage_marker, downloads, marker)
+    return web.json_response({"verified": found is not None and hmac.compare_digest(found, nonce)})
 
 
 @api_handler
