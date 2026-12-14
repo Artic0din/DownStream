@@ -7766,6 +7766,8 @@ def numbering_overrides(saved: dict, numbering: dict | None, ep: dict) -> bool:
     asked = {**saved, **numbering}
     if "season_offset" in numbering:  # an offset asked starts where it says: the first season unless set
         asked["season_offset_from"] = numbering.get("season_offset_from")
+        if int(numbering["season_offset"] or 0):  # and numbers seasons without the saved map, which sync() drops
+            asked["season_map"] = numbering.get("season_map")
 
     def numbered(show: dict) -> tuple:
         show = season_page(show, season)  # a season's own page numbers it alone

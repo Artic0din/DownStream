@@ -5867,6 +5867,8 @@ def test_a_download_numbering_overrides_an_episode_only_where_it_differs_from_th
         assert sync.numbering_overrides(saved, {**same, key: value}, sixth), key
     assert sync.numbering_overrides({}, {"season_offset": 1}, sixth)  # an offset reaching its season
     assert sync.numbering_overrides({}, {"season_map": {2: 2}}, sixth)  # its season mapped, even as itself
+    # an offset asked drops the saved season map it replaces: S02E06 is asked as S04E06, not the saved S03E06
+    assert sync.numbering_overrides({"season_map": {2: 3}}, {"season_offset": 2}, sixth)
     dropped = {"season_map": {2: 3}, "parts": 2, "episode_map": {"S02E05": "S03E01"}}
     assert sync.numbering_overrides(saved, dropped, seventh)  # its saved entry taken away
     for series, numbering in (
