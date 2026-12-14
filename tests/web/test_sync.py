@@ -5029,7 +5029,7 @@ def test_a_fallback_profile_with_missing_language_clears_the_authentication_fail
     config = sync.read_file()
     config["series"][111].update(fallback_profiles="alt", audio_accept="fr")
 
-    def tracks(show, config, request, engine=None):
+    def tracks(show, config, request, engine=None, listing=None):
         return {"audio": {"en"}, "subtitles": set()} if request.get("profile") == "alt" else None
 
     def download(payload, run=None):
@@ -5038,7 +5038,7 @@ def test_a_fallback_profile_with_missing_language_clears_the_authentication_fail
     monkeypatch.setattr(sync, "tracks_on_service", tracks)
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "no_cdm", lambda *args, **kwargs: "")
-    monkeypatch.setattr(sync, "apply_ladder", lambda *args: False)
+    monkeypatch.setattr(sync, "apply_ladder", lambda *args, **kwargs: False)
     monkeypatch.setattr(sync, "notify", lambda *args, **kwargs: None)
 
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
@@ -5101,7 +5101,7 @@ def test_fallback_authentication_keeps_its_identity_across_its_profile_retries(t
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "no_cdm", lambda *args, **kwargs: "")
-    monkeypatch.setattr(sync, "apply_ladder", lambda *args: False)
+    monkeypatch.setattr(sync, "apply_ladder", lambda *args, **kwargs: False)
     monkeypatch.setattr(sync, "by_title", lambda *args: None)
     monkeypatch.setattr(sync, "notify", lambda *args, **kwargs: None)
     for name in ("finalize", "check_audio", "check_subs", "import_episode"):
@@ -5376,7 +5376,7 @@ def test_a_download_asked_in_one_audio_language_asks_it_first_and_accepts_it(tmp
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, engine=None: {
+        lambda show, config, request, engine=None, listing=None: {
             "audio": {"fr", "en"},
             "subtitles": set(),
         },
@@ -5454,7 +5454,7 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_in_it(tmp_p
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, engine=None: {
+        lambda show, config, request, engine=None, listing=None: {
             "audio": {"fr", "en"},
             "subtitles": set(),
         },
@@ -5497,7 +5497,7 @@ def test_a_download_asked_in_one_audio_language_keeps_it_on_an_attempt_the_servi
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, engine=None: {
+        lambda show, config, request, engine=None, listing=None: {
             "audio": {"en"},
             "subtitles": set(),
         },
@@ -5525,7 +5525,7 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_with_proof_
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, engine=None: {
+        lambda show, config, request, engine=None, listing=None: {
             "audio": {"fr"},
             "subtitles": set(),
         },
@@ -5756,6 +5756,155 @@ def test_a_number_its_title_gives_to_another_episode_is_not_downloaded(tmp_path,
     assert asked == ["S03E01", "S02E05", "S02E05"]
 
 
+def asked_by_title(sync, monkeypatch, listing) -> list:
+    """The service lists the series as given; the numbers downloaded, in order."""
+    monkeypatch.setattr(sync, "find_by_title", lambda show, ep: listing)
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    asked = []
+    monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: asked.append(payload["wanted"][0]))
+    return asked
+
+
+def outcomes(tmp_path) -> dict:
+    return {
+        card["sxxeyy"]: (card["outcome"], card.get("cause", ""))
+        for card in (json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    }
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_a_download_mapping_one_episode_still_checks_its_siblings_by_title(tmp_path, monkeypatch, replace):
+    # #126: one episode's own episode_map entry must not let an unmapped sibling replace its file with another episode
+    sync = load(tmp_path, monkeypatch)
+    asked = asked_by_title(
+        sync, monkeypatch, {"available": {}, "listed": {"S02E06", "S03E01"}, "titled": {"S02E06"}}
+    )  # another episode's title gives S02E06
+    sync.sync(
+        sync.read_file(),
+        {},
+        [episode(111, 2, 5), episode(111, 2, 6)],
+        manual=True,
+        replace=replace,
+        kind="manual",
+        numbering={"episode_map": {"S02E05": "S03E01"}},
+    )
+    assert asked == ["S03E01"]  # the mapped one as its map says; the sibling not at all
+    outcome, cause = outcomes(tmp_path)["S02E06"]
+    assert outcome == "failed" and "is another episode, by its title" in cause
+
+
+def test_a_replacement_mapping_one_episode_of_an_offset_series_still_checks_its_siblings(tmp_path, monkeypatch):
+    # #126: a map-only replacement leaves the series' saved season_offset out: that omission is no numbering of its own
+    sync = load(tmp_path, monkeypatch)
+    config = sync.read_file()
+    config["series"][111]["season_offset"] = 2
+    asked = asked_by_title(
+        sync, monkeypatch, {"available": {}, "listed": {"S02E06", "S03E01"}, "titled": {"S02E06"}}
+    )  # another episode's title gives S02E06
+    sync.sync(
+        config,
+        {},
+        [episode(111, 2, 5), episode(111, 2, 6)],
+        manual=True,
+        replace=True,
+        kind="manual",
+        numbering={"episode_map": {"S02E05": "S03E01"}},
+    )
+    assert asked == ["S03E01"]  # the sibling is checked by its title, not asked over its file
+    outcome, cause = outcomes(tmp_path)["S02E06"]
+    assert outcome == "failed" and "is another episode, by its title" in cause
+
+
+def test_a_retry_of_a_number_found_by_title_still_checks_its_siblings(tmp_path, monkeypatch):
+    # #126: a run card's numbering is the series' own plus the number found: replayed, it protects the others too
+    sync = load(tmp_path, monkeypatch)
+    from downstream.web import web
+
+    config = sync.read_file()
+    config["series"][111]["season_map"] = {2: 3}  # Sonarr's S02 is the service's S03
+    listing = {
+        "available": {205: {"service": "S03E01", "match": "title"}},
+        "listed": {"S03E01", "S03E05", "S03E06"},
+        "titled": {"S03E01", "S03E06"},
+    }  # S02E05's title puts it at S03E01; another episode's title gives S03E06
+    asked = asked_by_title(sync, monkeypatch, listing)
+    sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    assert asked == ["S03E01"]
+    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    numbering = web.check_numbering(card["numbering"], "the retried download")  # as a retry reads it
+    assert numbering == {"season_map": {2: 3}, "episode_map": {"S02E05": "S03E01"}}
+
+    sync.title_matches.clear()
+    asked.clear()
+    sync.sync(
+        config,
+        {},
+        [episode(111, 2, 5), episode(111, 2, 6)],
+        manual=True,
+        replace=True,
+        kind="retry",
+        numbering=numbering,
+    )
+    assert asked == ["S03E01"]  # S02E06, as S03E06, is another episode's by its title: not downloaded
+
+
+@pytest.mark.parametrize(
+    "numbering, expected",
+    [
+        ({}, ["S02E05", "S02E06"]),  # the series' numbering cleared: the plain numbers, as asked
+        ({"episode_map": {"S02E05": "S03E01"}, "season_map": {2: 2}}, ["S03E01", "S02E06"]),
+        ({"episode_map": {"S02E05": "S03E01"}, "season_offset": 1}, ["S03E01", "S03E06"]),
+        ({"episode_map": {"S02E05": "S03E01"}, "episode_offset": 1}, ["S03E01", "S02E07"]),
+    ],
+)
+def test_a_download_renumbering_the_whole_series_is_asked_as_set(tmp_path, monkeypatch, numbering, expected):
+    # #126: a series-wide numbering (or none at all) set for this download is the user's: no title check overrides it
+    sync = load(tmp_path, monkeypatch)
+    asked = asked_by_title(sync, monkeypatch, {"available": {}, "listed": set(), "titled": set()})
+    checked = []
+    monkeypatch.setattr(sync, "wrong_number", lambda show, ep, number, run: checked.append(number))
+    sync.sync(
+        sync.read_file(),
+        {},
+        [episode(111, 2, 5), episode(111, 2, 6)],
+        manual=True,
+        kind="manual",
+        numbering=numbering,
+    )
+    assert (asked, checked) == (expected, [])
+
+
+def test_a_download_numbering_overrides_an_episode_only_where_it_differs_from_the_series():
+    from downstream.web import sync
+
+    fifth, sixth, seventh = episode(111, 2, 5), episode(111, 2, 6), episode(111, 2, 7)
+    saved = {"season_map": {2: 3}, "parts": 2, "episode_map": {"S02E07": "S03E09"}, "file_name": "Show"}
+    same = {"season_map": {2: 3}, "parts": 2, "episode_map": {"S02E05": "S03E01", "S02E07": "S03E09"}}
+    assert not sync.numbering_overrides(saved, None, sixth)  # no numbering of its own
+    assert not sync.numbering_overrides(saved, same, sixth)  # another episode's entry, file names aside
+    assert sync.numbering_overrides(saved, same, fifth)  # its own entry
+    assert sync.numbering_overrides(saved, {}, sixth)  # cleared
+    for key, value in (("season_map", {2: 4}), ("parts", 3), ("episode_offset", -1)):
+        assert sync.numbering_overrides(saved, {**same, key: value}, sixth), key
+    assert sync.numbering_overrides({}, {"season_offset": 1}, sixth)  # an offset reaching its season
+    assert sync.numbering_overrides({}, {"season_map": {2: 2}}, sixth)  # its season mapped, even as itself
+    # an offset asked drops the saved season map it replaces: S02E06 is asked as S04E06, not the saved S03E06
+    assert sync.numbering_overrides({"season_map": {2: 3}}, {"season_offset": 2}, sixth)
+    dropped = {"season_map": {2: 3}, "parts": 2, "episode_map": {"S02E05": "S03E01"}}
+    assert sync.numbering_overrides(saved, dropped, seventh)  # its saved entry taken away
+    for series, numbering in (
+        (saved, {**same, "season_map": {2: 3, 5: 6}}),  # another season's entry
+        (saved, {**same, "season_offset": 1}),  # an offset its season's entry stands before
+        ({}, {"season_offset": 1, "season_offset_from": 3}),  # an offset from a later season
+        ({"season_offset": 2}, {"episode_map": {"S02E05": "S03E01"}}),  # the series' offset it leaves out
+    ):
+        assert not sync.numbering_overrides(series, numbering, sixth), numbering
+    assert not sync.numbering_overrides({"season_map": {2: 3}}, {"season_offset": 0}, sixth)  # an offset of 0 is none
+    paged = {"season_pages": {2: {"url": "https://rtl/show-2"}}, "season_offset": 1}
+    assert not sync.numbering_overrides(paged, {"season_offset": 2}, sixth)  # its page numbers it
+
+
 def test_an_episode_its_very_title_finds_under_another_number_is_asked_there(tmp_path, monkeypatch):
     # RBT on 9Now: S21E06 is its S05E166 by the first of its stories; S19E07, its second story, is not listed
     sync = load(tmp_path, monkeypatch)
@@ -5887,7 +6036,7 @@ def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypa
     monkeypatch.setattr(
         sync,
         "apply_ladder",
-        lambda show, config, request, engine=None, listed_fallback=None: (
+        lambda show, config, request, engine=None, listed_fallback=None, listing=None: (
             asked.append(
                 (sync.instance() or {}).get("name"),
             )
@@ -9853,6 +10002,172 @@ def test_a_ladder_picks_a_language_every_part_of_the_episode_has(tmp_path, monke
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert [d.get("a_lang") for d in downloads] == [["en"]]
+
+
+def tracks_in(*langs):
+    return TrackList(
+        raw={
+            "episodes": [
+                {
+                    "video": [{"height": 1080, "codec": "AVC", "range": "SDR"}],
+                    "audio": [{"language": lang} for lang in langs],
+                    "subtitles": [],
+                }
+            ]
+        }
+    )
+
+
+def one_listing_setup(tmp_path, monkeypatch, *, language: bool, ladder: bool, respond=None, fallback=False):
+    """A series with a required French audio and/or a 1080p AVC ladder, its service counting its list-tracks.
+    respond(service, options, n): the listing (or an error) for the n-th ask; French everywhere when absent."""
+    sync = load(tmp_path, monkeypatch)
+    config = sync.read_file()
+    if language:
+        config["series"][111]["audio_accept"] = "fr"
+    if ladder:
+        config["quality_ladders"] = [
+            {"name": "HD", "steps": [{"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}
+        ]
+        config["series"][111]["ladder"] = "HD"
+    if fallback:
+        config["series"][111]["fallback"] = {"service": "MLT", "title": "https://mlt/show"}
+    asked = []
+
+    def list_tracks(service, title_id, **kw):
+        asked.append((service, kw.get("options") or {}))
+        answer = respond(service, kw.get("options") or {}, len(asked)) if respond else tracks_in("fr")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("catalogue.list_tracks", list_tracks)
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    downloads = []
+    monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
+    sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    return sync, asked, downloads
+
+
+def ladder_filters(options):
+    return {k: v for k, v in options.items() if k in ("range_", "vcodec")}
+
+
+@pytest.mark.parametrize(
+    "language, ladder",
+    [(True, True), (True, False), (False, True)],
+)
+def test_an_attempt_lists_the_episode_tracks_once(tmp_path, monkeypatch, language, ladder):
+    # #100: a required language and a quality ladder share one listing, asked with the ladder's filters; either alone
+    # asks once, as before
+    _, asked, downloads = one_listing_setup(tmp_path, monkeypatch, language=language, ladder=ladder)
+    assert len(asked) == 1
+    assert ladder_filters(asked[0][1]) == ({"range_": ["SDR"], "vcodec": ["AVC"]} if ladder else {})
+    assert len(downloads) == 1
+    if ladder:
+        assert downloads[0]["vcodec"] == ["AVC"] and downloads[0]["quality"] == [1080]
+
+
+def test_a_shared_listing_without_the_language_rejects_the_episode(tmp_path, monkeypatch):
+    # the language check runs on the shared listing: English only, filtered or not, downloads nothing
+    _, asked, downloads = one_listing_setup(
+        tmp_path, monkeypatch, language=True, ladder=True, respond=lambda *a: tracks_in("en")
+    )
+    assert [ladder_filters(o) for _, o in asked] == [{"range_": ["SDR"], "vcodec": ["AVC"]}, {}]
+    assert downloads == []
+
+
+def test_a_language_the_ladder_filters_leave_out_is_found_unfiltered(tmp_path, monkeypatch):
+    # a service can drop the French audio from a range- or codec-filtered listing: the unfiltered one has it
+    _, asked, downloads = one_listing_setup(
+        tmp_path,
+        monkeypatch,
+        language=True,
+        ladder=True,
+        respond=lambda service, options, n: tracks_in("en") if "range_" in options else tracks_in("fr", "en"),
+    )
+    assert [bool(ladder_filters(o)) for _, o in asked] == [True, False]
+    assert len(downloads) == 1 and downloads[0]["vcodec"] == ["AVC"]
+
+
+def test_a_transient_shared_listing_error_is_asked_again(tmp_path, monkeypatch):
+    # an error isn't kept: the language check asks unfiltered, the ladder asks its filtered listing again
+    _, asked, downloads = one_listing_setup(
+        tmp_path,
+        monkeypatch,
+        language=True,
+        ladder=True,
+        respond=lambda service, options, n: (
+            EngineError(APIErrorCode.SERVICE_ERROR, "manifest down") if n == 1 else tracks_in("fr")
+        ),
+    )
+    assert [bool(ladder_filters(o)) for _, o in asked] == [True, False, True]
+    assert len(downloads) == 1 and downloads[0]["vcodec"] == ["AVC"]
+
+
+def test_a_shared_listing_error_still_fails_the_ladder(tmp_path, monkeypatch):
+    sync, asked, downloads = one_listing_setup(
+        tmp_path,
+        monkeypatch,
+        language=True,
+        ladder=True,
+        respond=lambda *a: EngineError(APIErrorCode.SERVICE_ERROR, "manifest down"),
+    )
+    assert len(asked) == 3 and downloads == []
+    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert "manifest down" in card["cause"]
+
+
+def test_a_failing_ladder_listing_still_sends_a_missing_language_to_the_fallback(tmp_path, monkeypatch):
+    # the primary's filtered listing fails and its plain one has no French: the fallback service is tried, as before
+    def respond(service, options, n):
+        if service == "MLT":
+            return tracks_in("fr")
+        return EngineError(APIErrorCode.SERVICE_ERROR, "manifest down") if "range_" in options else tracks_in("en")
+
+    _, asked, downloads = one_listing_setup(
+        tmp_path, monkeypatch, language=True, ladder=True, respond=respond, fallback=True
+    )
+    assert [(s, bool(ladder_filters(o))) for s, o in asked][:2] == [("RTLP", True), ("RTLP", False)]
+    assert [d["service"] for d in downloads] == ["MLT"]
+
+
+def test_a_shared_listing_authentication_failure_still_stops_the_attempt(tmp_path, monkeypatch):
+    sync, asked, downloads = one_listing_setup(
+        tmp_path,
+        monkeypatch,
+        language=True,
+        ladder=True,
+        respond=lambda *a: EngineError(APIErrorCode.AUTH_FAILED, "Authentication failed"),
+    )
+    assert len(asked) == 1 and downloads == []
+    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert set(card["auth_failures"]) == {"RTLP"}
+
+
+def test_listed_once_keeps_its_answer_but_not_its_error(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    calls = []
+    answers = [[{"video": []}], EngineError(APIErrorCode.SERVICE_ERROR, "down"), [{"video": []}]]
+
+    def fake_list(show, config, request, ladder=None, engine=None):
+        calls.append(ladder)
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, EngineError):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list)
+    monkeypatch.setattr(sync, "ladder_of", lambda show, config: {"name": "HD", "steps": []})
+    listing = sync.listed_once({}, {}, {})
+    assert listing() is listing() and calls == [{"name": "HD", "steps": []}]
+    recovering = sync.listed_once({}, {}, {})
+    with pytest.raises(EngineError, match="down"):
+        recovering()
+    assert recovering() == [{"video": []}] and len(calls) == 3
 
 
 @pytest.mark.parametrize("numbering", [None, {}])

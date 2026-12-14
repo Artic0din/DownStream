@@ -100,7 +100,7 @@ export function collectOpts(container, text, prefix, specs) {
 
 export function render(root) {
   let config = null, tag = '', specs = [], dlOpts = [], profiles = [], alive = true, dirty = false;
-  let draftDef = null, draftSvc = {}, dirtySvc = new Set();
+  let draftDef = null, draftSvc = {}, dirtySvc = new Set(), defRev = 0, svcRev = {};  // edits counted, so a save tells those made while it was on its way
   root.innerHTML = `${head()}${skeleton(3)}<span class="sr" role="status">Loading download options</span>`;
   const eeSpecs = () => explicitEmptySpecs(dlOpts.length ? dlOpts : S?.dl_options);
 
@@ -159,7 +159,8 @@ export function render(root) {
 
   function markDirty(target) {
     if (target.form?.id !== 'f-opts' || target.id === 'opt-svc') return;
-    if (tag && target.name?.startsWith('svc')) dirtySvc.add(tag);
+    if (tag && target.name?.startsWith('svc')) dirtySvc.add(tag), svcRev[tag] = (svcRev[tag] || 0) + 1;
+    else defRev++;
     dirty = true;
     snap();
     root.querySelector('[form="f-opts"]').disabled = false;
@@ -176,6 +177,7 @@ export function render(root) {
     const form = e.target, btn = root.querySelector('[form="f-opts"]'), ee = eeSpecs();
     busy(btn, 'Saving', async () => {
       snap();
+      const defSent = defRev, svcSent = { ...svcRev };
       let units;
       try {
         const def = draftDef || { text: form.defaults.value, ee: readExplicitEmpty(form, 'def', ee) };
@@ -202,8 +204,14 @@ export function render(root) {
       }
       config = saved;
       if (S) S.config = saved;
-      dirty = false, draftDef = null, draftSvc = {}, dirtySvc = new Set();
+      // What was edited again meanwhile is still to save and stays as typed, the rest drawn from what the save answered, focus where it was
+      if (defRev === defSent) draftDef = null;
+      for (const t of dirtySvc) if (svcRev[t] === svcSent[t]) dirtySvc.delete(t), delete draftSvc[t];
+      dirty = defRev !== defSent || dirtySvc.size > 0;
+      const was = root.contains(document.activeElement) ? document.activeElement : null, [from, to] = [was?.selectionStart, was?.selectionEnd];
       draw();
+      const again = was?.name && root.querySelector(`#f-opts [name="${was.name}"]`);
+      if (again) { again.focus(); if (from != null) again.setSelectionRange?.(from, to); }
       say('Saved');
       return LATE;
     });

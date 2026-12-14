@@ -78,7 +78,7 @@ import threading
 import unicodedata
 import uuid
 import time
-from collections.abc import Callable, Container, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -117,7 +117,7 @@ from downstream.web.config_store import (
 )
 from downstream.web.coordinator import RETRY_FIRST as RETRY_FIRST
 from downstream.web.coordinator import JobCoordinator
-from downstream.web.files import no_credentials, read_json, write_atomic
+from downstream.web.files import fsync_directory, no_credentials, read_json, write_atomic
 from downstream.web.push import Push
 
 TERMINAL = {"completed", "failed", "cancelled"}
@@ -6393,17 +6393,37 @@ def list_tracks(
     return found.episodes
 
 
+def listed_once(show: dict, config: dict, request: dict, engine: SyncEngine | None = None) -> Callable[[], list[dict]]:
+    """The episode's tracks, asked of the Service once for an attempt (with its quality ladder's filters, when it
+    has one): its language check and its ladder share them, one sign-in, not two. An error isn't kept: the next
+    ask tries again, as a second listing did."""
+    got: list[list[dict]] = []
+
+    def listing() -> list[dict]:
+        if not got:
+            got.append(list_tracks(show, config, request, ladder_of(show, config), engine))
+        return got[0]
+
+    return listing
+
+
+def missing_language(tracks: dict[str, set[str]], wanted: dict[str, list[str]]) -> str | None:
+    """The first kind (audio, subtitles) the tracks don't offer in an accepted language; None when all are there."""
+    return next((kind for kind, accepted in wanted.items() if accepted and not speaks(tracks[kind], accepted)), None)
+
+
 def tracks_on_service(
     show: dict,
     config: dict,
     request: dict,
     engine: SyncEngine | None = None,
+    listing: Callable[[], list[dict]] | None = None,
 ) -> dict[str, set[str]] | None:
     """The audio and subtitle languages the service offers for the episode, nothing downloaded (forced subtitles,
     a few lines only, left out); None when it can't tell (an error, no answer): the download then goes on, checked
-    once it is in."""
+    once it is in. listing: the attempt's one listing (listed_once), shared with its quality ladder."""
     try:
-        episodes = list_tracks(show, config, request, engine=engine)
+        episodes = listing() if listing else list_tracks(show, config, request, engine=engine)
     except EngineError as e:
         if e.code is APIErrorCode.AUTH_FAILED:
             raise
@@ -6641,10 +6661,11 @@ def apply_ladder(
     request: dict,
     engine: SyncEngine | None = None,
     listed_fallback: dict | None = None,
+    listing: Callable[[], list[dict]] | None = None,
 ) -> int | None:
     """The series' quality ladder, resolved against the episode's real tracks: the first step that has one sets
     the quality, codec and range asked for. None does: the episode fails, nothing outside the ladder downloaded.
-    The step taken, the service's best now."""
+    The step taken, the service's best now. listing: the attempt's one listing (listed_once), shared."""
     ladder = ladder_of(show, config)
     if not ladder:
         return None
@@ -6653,7 +6674,7 @@ def apply_ladder(
             **({"quality": [asked["quality"]]} if asked.get("quality") else {}),
             **({"vcodec": [asked["vcodec"]]} if asked.get("vcodec") else {}),
         )
-    episodes = list_tracks(show, config, request, ladder, engine)
+    episodes = listing() if listing else list_tracks(show, config, request, ladder, engine)
     if not episodes:  # ponytail: not on the service (yet): the download finds nothing either, and says so as usual
         return None
     return apply_ladder_tracks(show, request, ladder, episodes, listed_fallback)
@@ -7753,6 +7774,30 @@ NUMBERING = (
 )
 
 
+def numbering_overrides(saved: dict, numbering: dict | None, ep: dict) -> bool:
+    """Whether a download's own numbering, not the series' saved one (as config.yaml keeps it), says how the service
+    numbers this episode: the numbering cleared ({}), or what it sets numbering this episode otherwise (its season's
+    entry, an offset reaching it, its parts, its own entry set or taken away). What it leaves out, or sets for other
+    episodes only, leaves this one checked by its title (#126)."""
+    if numbering is None:
+        return False
+    if not numbering:  # cleared for this download: the plain numbers, as asked
+        return True
+    season, number = ep["seasonNumber"], ep["episodeNumber"]
+    asked = {**saved, **numbering}
+    if "season_offset" in numbering:  # an offset asked starts where it says: the first season unless set
+        asked["season_offset_from"] = numbering.get("season_offset_from")
+        if int(numbering["season_offset"] or 0):  # and numbers seasons without the saved map, which sync() drops
+            asked["season_map"] = numbering.get("season_map")
+
+    def numbered(show: dict) -> tuple:
+        show = season_page(show, season)  # a season's own page numbers it alone
+        season_entry = (show.get("season_map") or {}).get(season)
+        return season_entry, service_episode(show, season, number), show.get("parts") or None
+
+    return numbered(asked) != numbered(saved)
+
+
 def sync(
     config: dict,
     settings: dict,
@@ -7771,7 +7816,7 @@ def sync(
 ) -> int:
     with on_coordinator(coordinator) as coord:
         is_default = coord is COORDINATOR
-        series = config.get("series") or {}
+        series = saved_series = config.get("series") or {}
         if numbering is not None:  # this download's own, in place of the series': the file keeps its own
             series = {
                 k: {**{o: v for o, v in show.items() if o not in NUMBERING}, **numbering} for k, show in series.items()
@@ -7861,6 +7906,7 @@ def sync(
                 batch,
                 numbering,
                 extra=extra,
+                saved_series=saved_series,
                 **coord_kw,
             )
         finally:
@@ -8337,8 +8383,11 @@ def _has_unconfirmed_attempt(run: EpisodeRun) -> bool:
     return False
 
 
-def _move_with_exdev_fallback(src: Path, dst: Path) -> None:
-    """Atomically move ``src`` to ``dst``, using copy-beside-then-replace when across filesystems."""
+def _move_with_exdev_fallback(src: Path, dst: Path, on_copy: Callable[[os.stat_result], object] | None = None) -> None:
+    """Atomically move ``src`` to ``dst``, using copy-beside-then-replace when across filesystems.
+
+    A copy is a different file from ``src``: ``on_copy`` gets its stat before it takes ``dst``'s name.
+    """
     try:
         os.replace(src, dst)
         return
@@ -8347,11 +8396,214 @@ def _move_with_exdev_fallback(src: Path, dst: Path) -> None:
             raise
     staged = stage_beside(src, dst)
     try:
+        if on_copy is not None:
+            on_copy(staged.stat())
         os.replace(staged, dst)
     except Exception:
         staged.unlink(missing_ok=True)
         raise
     src.unlink(missing_ok=True)
+
+
+PUBLISH_MTIME_SLACK = 2.0  # seconds: FAT and some NAS shares keep two-second modification times
+
+
+def _publish_journal_path(staging: Path, coord: JobCoordinator) -> Path:
+    # Kept with the server's run records, not in staging, so a worker that writes staging cannot forge one.
+    return _coord_runs_dir(coord) / "publish-journals" / f"{staging.name}.json"
+
+
+def _plain_under(path: Path, root: Path) -> bool:
+    """True when ``path`` sits below ``root`` with no ``..`` and no symlinked folder between them."""
+    if ".." in path.parts or path == root or not path.is_relative_to(root):
+        return False
+    probe = root
+    for part in path.relative_to(root).parts[:-1]:
+        probe /= part
+        if probe.is_symlink():
+            return False
+    return True
+
+
+# What a share or filesystem that cannot sync answers; EIO and the rest mean the data may not be on disk.
+FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.EROFS})
+
+
+def _fsync(path: Path, *, folder: bool = False) -> None:
+    """Flush a file, or a folder's entries, to disk; excuse a share that cannot sync, never an I/O error."""
+    try:
+        if folder:
+            fsync_directory(path)
+            return
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, PermissionError):
+        return  # gone, or not this user's to open: nothing here to flush
+    except OSError as exc:
+        if exc.errno not in FSYNC_UNSUPPORTED:
+            raise
+
+
+def _flush_publish(paths: list[Path]) -> None:
+    """Make moved files and their folder entries durable before the journal that can undo them goes."""
+    for path in paths:
+        if path.is_file() and not path.is_symlink():
+            _fsync(path)
+    for folder in sorted({path.parent for path in paths}, key=str):
+        _fsync(folder, folder=True)
+
+
+def _write_journal(journal: Path, entries: list[dict]) -> None:
+    """Persist a publish journal; a share that cannot sync folders is excused, as in ``_fsync``."""
+    write_atomic(journal, json.dumps(entries))
+    _fsync(journal.parent, folder=True)
+
+
+def _drop_journal(journal: Path, entries: list[dict]) -> None:
+    """Remove a finished publish's journal before its backups go; on an I/O error put it back and raise."""
+    journal.unlink(missing_ok=True)
+    try:
+        _fsync(journal.parent, folder=True)
+    except OSError:
+        with contextlib.suppress(OSError):  # best effort: recovery can still find the backups this boot
+            _write_journal(journal, entries)
+        raise
+
+
+def _journal_paths(entries: list[dict]) -> list[Path]:
+    return [Path(p) for entry in entries for p in (entry["src"], entry["dst"], *entry["backups"])]
+
+
+def _published_by_journal(entry: dict, dst: Path, backups: list[Path]) -> bool:
+    """True when ``dst`` is the very file a journal entry moved there, not an original or another file of its size.
+
+    The inode tells them apart. The device number is left out: a network share gets a new one each time it is
+    mounted, and recovery runs after a restart.
+    """
+    if dst.is_symlink() or not dst.is_file():
+        return False
+    if entry["had_original"] and not any(p.is_file() for p in backups):
+        return False
+    st = dst.stat()
+    return (
+        st.st_ino == entry["ino"]
+        and st.st_size == entry["size"]
+        and abs(st.st_mtime - entry["mtime"]) <= PUBLISH_MTIME_SLACK
+    )
+
+
+def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] | None:
+    """Finish or undo a publish that a kill left part done, so the destination never keeps a partial set.
+
+    A publish whose every file reached its destination is kept, and its destinations are returned. Any other is
+    moved back into staging, the originals it replaced are restored, and ``[]`` is returned. ``None`` means an
+    entry could not be restored: keep the journal, staging and the backups.
+    """
+    staging = staging.resolve()
+    journal = _publish_journal_path(staging, coord)
+    raw = read_json(journal, [], strict=True, invalid_raises=True)
+    if not raw:
+        return []
+    root = _coord_downloads(coord).resolve()
+    entries: list[tuple[dict, Path, Path, list[Path]]] = []
+    try:
+        for item in raw:
+            src, dst = Path(item["src"]), Path(item["dst"])
+            backups = [Path(p) for p in item["backups"]]
+            # Checked now, not when written: a worker can swap a staging folder for a symlink after the kill.
+            if not _plain_under(src, staging) or not all(_plain_under(p, root) for p in (dst, *backups)):
+                raise ValueError("path outside the downloads folder")
+            if type(item["ino"]) is not int or type(item["size"]) is not int or type(item["mtime"]) not in (int, float):
+                raise ValueError("bad file stamp")
+            entries.append((item, src, dst, backups))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise OSError(f"Invalid publish journal {journal.name}") from exc
+    with contextlib.ExitStack() as stack:
+        for lock_dir in sorted({dst.parent.resolve() for _, _, dst, _ in entries}, key=str):
+            stack.enter_context(_publish_lock(lock_dir))
+        if read_json(journal, [], strict=True, invalid_raises=True) != raw:
+            return None  # settled or rewritten while this waited for the locks: act on nothing stale
+        if all(not src.exists() and _published_by_journal(item, dst, backups) for item, src, dst, backups in entries):
+            _flush_publish(_journal_paths(raw))
+            _drop_journal(journal, raw)
+            for *_, backups in entries:
+                for backup in backups:
+                    with contextlib.suppress(OSError):
+                        backup.unlink(missing_ok=True)
+            return [str(dst) for _, _, dst, _ in entries]
+        restored = True
+        for item, src, dst, backups in reversed(entries):
+            try:
+                if _published_by_journal(item, dst, backups):
+                    if src.exists():
+                        dst.unlink()
+                    else:
+                        src.parent.mkdir(parents=True, exist_ok=True)
+                        _move_with_exdev_fallback(dst, src)
+                backup = next((p for p in backups if p.is_file() and not p.is_symlink()), None)
+                if backup is not None:
+                    if dst.exists() or dst.is_symlink():
+                        restored = False  # another file holds the destination now: the backup is the only original
+                    else:
+                        os.replace(backup, dst)
+            except OSError:
+                restored = False
+        if not restored:
+            return None
+        _flush_publish(_journal_paths(raw))
+        journal.unlink(missing_ok=True)
+        return []
+
+
+def _taken_over(run: EpisodeRun) -> bool:
+    """True when another attempt owns the run's child now: its staging and publish journal are no longer this run's."""
+    if run.card.get("outcome"):
+        return bool(run.card.get("stale_result"))
+    try:
+        run.verify_ownership()
+    except jobs.AttemptConflict:
+        with contextlib.suppress(OSError):
+            child = run.durable_child()
+            return child is not None and child.state not in jobs.TERMINAL_CHILD_STATES  # an ended child is no one's
+        return True
+    except OSError:  # the job store, unreadable: cannot tell, so leave it to the owner or the startup sweep
+        return True
+    except ValueError:
+        return False  # the job is gone, so no attempt owns its staging
+    return False
+
+
+def _discard_staging(staging: Path, coord: JobCoordinator) -> bool:
+    """Delete a run's staging folder, first settling any interrupted publish; keep it, and say so, when that fails."""
+    with contextlib.suppress(OSError):
+        if _settle_publish_journal(staging, coord) is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+            return True
+    return False
+
+
+def settle_publish_journals(records: Iterable[jobs.DownstreamJob], coordinator: JobCoordinator | None = None) -> None:
+    """At startup, settle each interrupted publish whose attempt will not resume (a worker that forgot it, say).
+
+    A live attempt's resumed run settles its own journal when it publishes again.
+    """
+    coord = current_coordinator(coordinator)
+    live = {
+        (job.id, child.id)
+        for job in records
+        if job.state in jobs.ACTIVE_JOB_STATES
+        for child in job.children
+        if child.attempt_job_id
+    }
+    runs_dir = _coord_runs_dir(coord)
+    for journal in sorted((runs_dir / "publish-journals").glob("*.json")):
+        card = read_json(runs_dir / journal.name, {})  # the run that wrote it: its card shares the staging's name
+        if isinstance(card, dict) and (card.get("batch"), card.get("childId")) in live:
+            continue
+        _discard_staging(_staging_root(coord) / journal.stem, coord)
 
 
 def _publish_staged_direct_outputs(
@@ -8371,6 +8623,15 @@ def _publish_staged_direct_outputs(
         raise JobFailed("Downloader completed without reported output")
     coord = run.coordinator
     staging_resolved = _validate_staging_dir(staging, coord)
+    run.verify_ownership()
+    try:
+        kept = _settle_publish_journal(staging_resolved, coord)
+    except OSError as exc:
+        raise JobFailed(f"Failed to recover an interrupted publish: {no_credentials(exc)}") from exc
+    if kept is None:
+        raise JobFailed("Failed to recover an interrupted publish")
+    if kept:
+        return "downloaded", kept
     effective_policy = "replace" if overwrite else str(policy or "refuse").strip().lower()
     if effective_policy not in ("replace", "skip", "keep_both", "refuse"):
         effective_policy = "refuse"
@@ -8432,7 +8693,6 @@ def _publish_staged_direct_outputs(
     target_dir = jobs.direct_output_path(str(out), downloads_root)
     target_dir.mkdir(parents=True, exist_ok=True)
     target_resolved = target_dir.resolve()
-    backup_root = staging_resolved / ".backup"
 
     lock_dirs = sorted(
         {
@@ -8502,30 +8762,60 @@ def _publish_staged_direct_outputs(
 
         moved: list[tuple[Path, Path]] = []
         backups: list[tuple[Path, Path]] = []
+        journal = _publish_journal_path(staging_resolved, coord)
         try:
-            for rel_path, src, dst in planned:
+            # Recorded before the first move, so a kill part way through is settled by the next publish or cleanup.
+            entries = []
+            for index, (_, src, dst) in enumerate(planned):
+                stamp = src.stat()
+                entries.append(
+                    {
+                        "src": str(src),
+                        "dst": str(dst),
+                        "had_original": effective_policy == "replace" and dst.exists(),
+                        # Beside the destination: one filesystem, and out of the staging a worker can write.
+                        "backups": [str(dst.parent / f".downstream-backup-{run.id}-{index}.tmp")],
+                        "ino": stamp.st_ino,  # a rename keeps it; a copy across filesystems records its own
+                        "size": stamp.st_size,
+                        "mtime": stamp.st_mtime,
+                    }
+                )
+            _write_journal(journal, entries)
+
+            def note_copy(entry: dict, copy: os.stat_result) -> None:
+                entry.update(ino=copy.st_ino, size=copy.st_size, mtime=copy.st_mtime)
+                _write_journal(journal, entries)
+
+            for (_, src, dst), entry in zip(planned, entries, strict=True):
                 run.verify_ownership()
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if effective_policy == "replace" and dst.exists():
-                    backup = backup_root / rel_path
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        os.replace(dst, backup)
-                    except OSError as exc:
-                        if exc.errno != errno.EXDEV:
-                            raise
-                        backup = dst.parent / f".downstream-backup-{run.id}-{len(backups)}.tmp"
-                        os.replace(dst, backup)
+                    backup = Path(entry["backups"][0])
+                    os.replace(dst, backup)
                     backups.append((dst, backup))
-                _move_with_exdev_fallback(src, dst)
-                moved.append((src, dst))
+                moved.append((src, dst))  # first: a cross-device copy can land and then fail to remove its source
+                _move_with_exdev_fallback(src, dst, lambda copy, entry=entry: note_copy(entry, copy))
+            _flush_publish(_journal_paths(entries))
+            _drop_journal(journal, entries)
         except (OSError, jobs.AttemptConflict) as exc:
+            undone = True
             for src, dst in reversed(moved):
-                with contextlib.suppress(OSError):
-                    _move_with_exdev_fallback(dst, src)
+                try:
+                    if src.exists():
+                        dst.unlink(missing_ok=True)
+                    else:
+                        _move_with_exdev_fallback(dst, src)
+                except OSError:
+                    undone = False
             for dst, backup in reversed(backups):
-                with contextlib.suppress(OSError):
+                try:
                     os.replace(backup, dst)
+                except OSError:
+                    undone = False
+            if undone:
+                with contextlib.suppress(OSError):
+                    _flush_publish(_journal_paths(entries))
+                    journal.unlink(missing_ok=True)
             if isinstance(exc, jobs.AttemptConflict):
                 raise
             raise JobFailed(f"Failed to publish download atomically: {no_credentials(exc)}") from exc
@@ -8623,8 +8913,7 @@ def _submit_direct(
                 skipped_titles=run.card.get("skipped_titles") or [],
             )
     finally:
-        if not _has_unconfirmed_attempt(run):
-            shutil.rmtree(staging, ignore_errors=True)
+        if not _has_unconfirmed_attempt(run) and not _taken_over(run) and _discard_staging(staging, coord):
             run.card.pop("staging_dir", None)
 
 
@@ -8682,7 +8971,11 @@ def run_direct_child(
                         if (
                             staging is not None
                             and output_files
-                            and (_staging_has_files(staging) or not _is_builtin_backend(active_backend, coord))
+                            and (
+                                _staging_has_files(staging)
+                                or _publish_journal_path(staging, coord).exists()
+                                or not _is_builtin_backend(active_backend, coord)
+                            )
                         ):
                             remote_staging = str(
                                 run.card.get("reported_output_dir")
@@ -8725,8 +9018,12 @@ def run_direct_child(
                         run.finish(outcome, cause, detail)
                         return
                     finally:
-                        if staging is not None and not _has_unconfirmed_attempt(run):
-                            shutil.rmtree(staging, ignore_errors=True)
+                        if (
+                            staging is not None
+                            and not _has_unconfirmed_attempt(run)
+                            and not _taken_over(run)
+                            and _discard_staging(staging, coord)
+                        ):
                             run.card.pop("staging_dir", None)
             else:
                 out = _prepare_direct_output(run, request)
@@ -8828,6 +9125,7 @@ def run_episodes(
     extra: dict | None = None,
     *,
     coordinator: JobCoordinator | None = None,
+    saved_series: dict | None = None,
 ) -> int:
     with on_coordinator(coordinator) as coord:
         return _run_episodes_in_context(
@@ -8841,6 +9139,7 @@ def run_episodes(
             batch,
             numbering,
             extra,
+            saved_series,
         )
 
 
@@ -8855,10 +9154,12 @@ def _run_episodes_in_context(
     batch: str | None = None,
     numbering: dict | None = None,
     extra: dict | None = None,
+    saved_series: dict | None = None,
 ) -> int:
     is_default = coord is COORDINATOR
     imported_map = imported_at if is_default else coord.imported_at
     series = config.get("series") or {}
+    saved_series = series if saved_series is None else saved_series  # the series before this download's numbering
     failures, started = 0, time.monotonic()
 
     def finish(run: EpisodeRun, ep: dict, show: dict, out: Path, label: str, sxxeyy: str) -> None:
@@ -9373,16 +9674,17 @@ def _run_episodes_in_context(
                             request["output_dir"] = seen_by_worker(backend_name, out, coord)
                         if profile:  # a fallback profile, its login refused with the series' own
                             request["profile"] = profile
-                        if (
-                            any(wanted_langs.values())
-                            and (tracks := tracks_on_service(use, config, request, active_engine)) is not None
-                        ):
-                            for kind, accepted in wanted_langs.items():
-                                if accepted and not speaks(tracks[kind], accepted):
-                                    raise Missing(kind, accepted, tracks[kind])
+                        listing = listed_once(use, config, request, active_engine)  # one sign-in for both checks
+                        if any(wanted_langs.values()):
+                            tracks = tracks_on_service(use, config, request, active_engine, listing=listing)
+                            if ladder_of(use, config) and (tracks is None or missing_language(tracks, wanted_langs)):
+                                # the ladder's range and codec filters can leave a language out, or fail alone
+                                tracks = tracks_on_service(use, config, request, active_engine)
+                            if tracks is not None and (kind := missing_language(tracks, wanted_langs)):
+                                raise Missing(kind, wanted_langs[kind], tracks[kind])
                         listed_fallback = {}
                         if (
-                            apply_ladder(use, config, request, active_engine, listed_fallback)
+                            apply_ladder(use, config, request, active_engine, listed_fallback, listing=listing)
                             and use is show
                             and ep.get("id")
                             and not use.get("asked_video")
@@ -9465,7 +9767,7 @@ def _run_episodes_in_context(
                         # numbered apart): its title says so before anything is downloaded
                         skip_primary = False
                         if (
-                            numbering is None
+                            not numbering_overrides(saved_series.get(ep["series"]["tvdbId"]) or {}, numbering, ep)
                             and len(group) == 1
                             and not show.get("programmes")
                             and int(show.get("parts") or 0) <= 1

@@ -375,6 +375,31 @@ def _build_cdm_configs(
     return serve_config, playready_config
 
 
+def _user_policy_error(user_key: str, serve: dict[str, Any], cfg: Any) -> str | None:
+    """Why ``serve.users[user_key]`` cannot be enforced as written, or None when it can.
+
+    :attr:`KeyPolicy.rate_limit` reads a malformed own or tier limit as "no limit", so such an entry must not be served.
+    """
+    entry = users_table(serve).get(user_key)
+    if not isinstance(entry, dict):
+        return f"serve.users.{key_id(user_key)} must be a mapping"
+    policy = KeyPolicy.of(user_key, serve)
+    username = policy.username or user_key[:8] + "..."
+    tier = entry.get("tier")
+    if tier is not None and not isinstance(tier, str):
+        return f"serve.users.{username}.tier must be a string, not {tier!r}"
+    if tier:
+        tiers = serve.get("tiers") or {}
+        if not isinstance(tiers, dict):
+            return "serve.tiers must be a mapping of tier name to settings"
+        if tier in tiers and entry.get("rate_limit") is None:  # an own limit wins over the tier's
+            if not isinstance(tiers[tier], dict):
+                return f"serve.tiers.{tier} must be a mapping of setting to value"
+            if problem := rate_limit_error(f"serve.tiers.{tier}", tiers[tier].get("rate_limit")):
+                return problem
+    return policy.entry_error(f"serve.users.{username}", cfg)
+
+
 def prepare_serve_config(
     serve: dict[str, Any],
     *,
@@ -462,25 +487,17 @@ def prepare_serve_config(
                 except ValueError as e:
                     active_log.warning(f"Remote sessions ignore the quality keys of cdm.{tag}: {e}")
 
-        raw_users = serve.get("users") or {}
         for user_key in api_keys(serve):
-            raw_entry = raw_users.get(user_key)
-            if not isinstance(raw_entry, dict):
-                raise ValueError(f"serve.users.{key_id(user_key)} must be a mapping")
-            entry_dict = raw_entry
+            if problem := _user_policy_error(user_key, serve, cfg):
+                raise ValueError(problem)
             policy = KeyPolicy.of(user_key, serve)
             username = policy.username or user_key[:8] + "..."
-            raw_tier = entry_dict.get("tier")
-            if raw_tier is not None and not isinstance(raw_tier, str):
-                raise ValueError(f"serve.users.{username}.tier must be a string, not {raw_tier!r}")
-            for dev_field in ("devices", "playready_devices"):
-                dev_grants = entry_dict.get(dev_field)
+            for dev_field in ("devices", "playready_devices"):  # unvalidated, a bad grant reads as no devices
+                dev_grants = (policy.entry or {}).get(dev_field)
                 if dev_grants is not None and not isinstance(dev_grants, list):
                     raise ValueError(f"serve.users.{username}.{dev_field} must be a list of device names")
             if log_policies and (user_services := (policy.entry or {}).get("services")):
                 active_log.info("User '%s' restricted to services: %s", username, ", ".join(user_services))
-            if problem := policy.entry_error(f"serve.users.{username}", cfg):
-                raise ValueError(problem)
             if log_policies and (limit := policy.rate_limit):
                 active_log.info("User '%s' rate limited to %s requests/hour", username, limit)
 
@@ -504,6 +521,16 @@ def prepare_serve_config(
         if isinstance(raw_accounts, dict):
             server_accounts = raw_accounts
 
+    # Unvalidated (unified startup fallback, live sync): still never serve a key whose policy reads as unlimited.
+    auth_serve = serve
+    refused: dict[str, str] = {}
+    if not validate and not no_key:
+        refused = {k: problem for k in api_keys(serve) if (problem := _user_policy_error(k, serve, cfg))}
+        for problem in refused.values():
+            active_log.error("API key refused until its serve.users entry is fixed: %s", problem)
+        if refused:
+            auth_serve = {**serve, "users": {k: v for k, v in users_table(serve).items() if k not in refused}}
+
     remote_only = remote_only_override or bool(serve.get("remote_only", False))
     eff_widevine = (
         False
@@ -516,8 +543,8 @@ def prepare_serve_config(
         else (bool(prd_devices) if serve_playready is None else (serve_playready and bool(prd_devices)))
     )
     serve_config, playready_config = _build_cdm_configs(
-        serve,
-        api_secret=api_secret,
+        auth_serve,
+        api_secret=None if api_secret in refused else api_secret,  # never re-added as a default user
         wvd_devices=wvd_devices,
         prd_devices=prd_devices,
         serve_widevine=eff_widevine,
@@ -876,9 +903,14 @@ def apply_standalone_config_reload(
     resolve_candidate_services: bool = False,
     candidate_services: services_module.CandidateServiceMetadata | None = None,
     strict_devices: bool = True,
+    before_apply: Callable[[], None] | None = None,
     logger: logging.Logger | None = None,
 ) -> ConfigReloadOutcome:
-    """Validate and atomically apply a candidate ``Config`` when no aiohttp ``ServerRuntime`` is attached."""
+    """Validate and atomically apply a candidate ``Config`` when no aiohttp ``ServerRuntime`` is attached.
+
+    ``before_apply`` runs once the candidate is accepted and before any live state changes; an
+    exception from it propagates and leaves the running config in place.
+    """
     active_log = logger or log
     raw_serve = candidate_config.serve
     if raw_serve is not None and not isinstance(raw_serve, dict):
@@ -900,6 +932,8 @@ def apply_standalone_config_reload(
         )
     except ValueError as exc:
         return ConfigReloadOutcome(applied=False, error=str(exc))
+    if before_apply is not None:
+        before_apply()
 
     old_cache_root = Path(core_config_module.config.directories.cache)
     old_users = _configured_user_keys(core_config_module.config.serve)
@@ -1276,9 +1310,14 @@ class ServerRuntime:
         config_path: Path | None = None,
         resolve_candidate_services: bool = False,
         candidate_services: services_module.CandidateServiceMetadata | None = None,
+        before_apply: Callable[[], None] | None = None,
         logger: logging.Logger | None = None,
     ) -> ConfigReloadOutcome:
-        """Validate ``candidate_config``, verify topology, swap live state atomically, and evict revoked keys."""
+        """Validate ``candidate_config``, verify topology, swap live state atomically, and evict revoked keys.
+
+        ``before_apply`` runs once the candidate is accepted and before any live state changes; an
+        exception from it propagates and leaves the running config in place.
+        """
         active_log = logger or self._logger
         raw_serve = candidate_config.serve
         if raw_serve is not None and not isinstance(raw_serve, dict):
@@ -1337,6 +1376,8 @@ class ServerRuntime:
         if reasons:
             active_log.warning("Config reload skipped, restart to apply: %s", ", ".join(reasons))
             return ConfigReloadOutcome(applied=False, restart_required=tuple(reasons))
+        if before_apply is not None:
+            before_apply()
 
         old_cache_root = Path(core_config_module.config.directories.cache)
         old_devices = _device_stems(core_config_module.config.serve)
