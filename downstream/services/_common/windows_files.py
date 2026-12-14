@@ -18,11 +18,10 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
-__all__ = ["create_new", "foreign_owner_or_access", "open_existing", "open_lock", "restrict_to_owner"]
+__all__ = ["create_new", "foreign_owner_or_access", "open_existing", "open_lock"]
 
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
-_WRITE_DAC = 0x00040000
 _SHARE_ALL = 0x1 | 0x2 | 0x4  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, as os.replace needs
 _CREATE_NEW = 1
 _OPEN_EXISTING = 3
@@ -33,7 +32,6 @@ _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 0x1
 _DACL_SECURITY_INFORMATION = 0x4
-_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 _SDDL_REVISION_1 = 1
 _TOKEN_QUERY = 0x8
 _TOKEN_USER = 1
@@ -103,24 +101,6 @@ if sys.platform == "win32":
             wintypes.DWORD,
         ),
         (_advapi32.GetSecurityDescriptorLength, (ctypes.c_void_p,), wintypes.DWORD),
-        (
-            _advapi32.GetSecurityDescriptorDacl,
-            (ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), _pointer, ctypes.POINTER(wintypes.BOOL)),
-            wintypes.BOOL,
-        ),
-        (
-            _advapi32.SetSecurityInfo,
-            (
-                wintypes.HANDLE,
-                ctypes.c_int,
-                wintypes.DWORD,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-            ),
-            wintypes.DWORD,
-        ),
     ):
         _function.argtypes = _argtypes
         _function.restype = _restype
@@ -239,7 +219,7 @@ def open_existing(path: Path) -> int:
 def open_lock(path: Path) -> int:
     """Open or create a lock file without following a reparse point; a new one is owner-only."""
     with _owner_only_descriptor() as security:
-        return _create_file(path, _GENERIC_READ | _GENERIC_WRITE | _WRITE_DAC, _OPEN_ALWAYS, security)
+        return _create_file(path, _GENERIC_READ | _GENERIC_WRITE, _OPEN_ALWAYS, security)
 
 
 def foreign_owner_or_access(fd: int) -> tuple[bool, bool]:
@@ -262,24 +242,3 @@ def foreign_owner_or_access(fd: int) -> tuple[bool, bool]:
     finally:
         _kernel32.LocalFree(descriptor)
     return _foreign_owner_or_access(blob, _user_sid())
-
-
-def restrict_to_owner(fd: int) -> None:
-    """Replace the DACL of the file open on ``fd`` (opened with WRITE_DAC) with a protected owner-only one."""
-    with _owner_only_descriptor() as security:
-        present, dacl, defaulted = wintypes.BOOL(), ctypes.c_void_p(), wintypes.BOOL()
-        if not _advapi32.GetSecurityDescriptorDacl(
-            security, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
-        ):
-            raise _winerror()
-        error = _advapi32.SetSecurityInfo(
-            _msvcrt.get_osfhandle(fd),
-            _SE_FILE_OBJECT,
-            _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            dacl,
-            None,
-        )
-    if error:
-        raise _winerror(error)

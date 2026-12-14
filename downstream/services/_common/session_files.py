@@ -167,11 +167,8 @@ def _exclusive_session_lock(
             if _WINDOWS
             else (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid(), False)
         )
-        if _is_link_or_special(file_stat) or foreign_owner:
+        if _is_link_or_special(file_stat) or foreign_owner or foreign_access:
             raise UnsafeSessionFileError(f"Private lock must be a regular owner-only file: {lock_path}")
-        # The lock holds no secret, so a lock left open to others is repaired rather than refused.
-        if foreign_access:
-            windows_files.restrict_to_owner(descriptor)
         if hasattr(os, "fchmod") and stat.S_IMODE(file_stat.st_mode) != PRIVATE:
             os.fchmod(descriptor, PRIVATE)
 

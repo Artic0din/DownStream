@@ -150,7 +150,6 @@ class FakeWin32:
         self.sddl: list[str] = []
         self.freed: list[int | None] = []
         self.closed: list[int] = []
-        self.set_dacl: list[tuple[int, int, int | None]] = []
         self.last_error: OSError | None = None
         self.osfhandle_error: OSError | None = None
         self._buffers: dict[int, ctypes.Array[ctypes.c_char]] = {}
@@ -225,17 +224,6 @@ class FakeWin32:
     def GetSecurityDescriptorLength(self, pointer):
         return len(self._buffers[pointer.value])
 
-    def GetSecurityDescriptorDacl(self, security, present, dacl, defaulted):
-        present._obj.value = 1
-        dacl._obj.value = security + 20 + len(sid(USER))
-        return 1
-
-    def SetSecurityInfo(self, handle, object_type, information, owner, group, dacl, sacl):
-        assert object_type == 1
-        self.set_dacl.append((handle, information, dacl.value))
-        self.security[os.fstat(handle).st_ino] = OWNER_ONLY
-        return 0
-
     # msvcrt
     def open_osfhandle(self, handle, flags):
         if self.osfhandle_error is not None:
@@ -300,12 +288,12 @@ def test_open_existing_opens_the_entry_itself_without_a_new_dacl(tmp_path: Path,
     assert win32.sddl == []
 
 
-def test_open_lock_can_rewrite_the_dacl_and_creates_owner_only(tmp_path: Path, win32: FakeWin32) -> None:
+def test_open_lock_creates_owner_only(tmp_path: Path, win32: FakeWin32) -> None:
     os.close(windows_files.open_lock(tmp_path / "session.json.lock"))
 
     [created] = win32.created
     assert created["disposition"] == 4  # OPEN_ALWAYS
-    assert created["access"] == 0x80000000 | 0x40000000 | 0x00040000
+    assert created["access"] == 0x80000000 | 0x40000000
     assert win32.security_of(tmp_path / "session.json.lock") == OWNER_ONLY
 
 
@@ -332,24 +320,6 @@ def test_foreign_owner_or_access_reads_the_open_handle(tmp_path: Path, win32: Fa
     finally:
         os.close(fd)
     assert len(win32.freed) == 2
-
-
-def test_restrict_to_owner_sets_a_protected_dacl_on_the_handle(tmp_path: Path, win32: FakeWin32) -> None:
-    target = tmp_path / "session.json.lock"
-    target.write_text("", encoding="utf-8")
-    fd = os.open(target, os.O_RDWR | O_BINARY)
-    try:
-        windows_files.restrict_to_owner(fd)
-    finally:
-        os.close(fd)
-
-    [(handle, information, dacl)] = win32.set_dacl
-    assert handle == fd
-    assert information == 0x4 | 0x80000000  # DACL | PROTECTED_DACL
-    assert dacl is not None
-    assert win32.sddl == [f"O:{USER}D:P(A;;FA;;;{USER})"]
-    assert len(win32.freed) == 1
-    assert win32.security_of(target) == OWNER_ONLY
 
 
 def test_session_write_creates_the_file_owner_only_and_reads_it_back(tmp_path: Path, win32: FakeWin32) -> None:
@@ -455,19 +425,25 @@ def test_session_lock_creates_an_owner_only_lock(tmp_path: Path, win32: FakeWin3
     assert Path(created["path"]) == lock_path
     assert created["disposition"] == 4 and created["security"] is not None
     assert win32.security_of(lock_path) == OWNER_ONLY
-    assert win32.set_dacl == []
 
 
-def test_session_lock_repairs_an_old_lock_open_to_others(tmp_path: Path, win32: FakeWin32) -> None:
+def test_session_lock_rejects_an_old_lock_open_to_others(
+    tmp_path: Path, win32: FakeWin32, monkeypatch: pytest.MonkeyPatch
+) -> None:
     session_path = tmp_path / "provider.json"
     lock_path = tmp_path / "provider.json.lock"
     private_file(lock_path, "")
+    opened: list[int] = []
+    open_lock = windows_files.open_lock
+    monkeypatch.setattr(windows_files, "open_lock", lambda path: opened.append(open_lock(path)) or opened[-1])
 
-    with SessionStore.for_path(session_path, provider="DEMO").lock(timeout=0):
-        pass
+    with pytest.raises(UnsafeSessionFileError, match="Private lock must be a regular owner-only file"):
+        with SessionStore.for_path(session_path, provider="DEMO").lock(timeout=0):
+            pass
 
-    assert len(win32.set_dacl) == 1
-    assert win32.security_of(lock_path) == OWNER_ONLY
+    assert win32.security_of(lock_path) == SHARED_FOLDER_INHERITED
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
 
 
 def test_session_lock_rejects_a_lock_owned_by_another_user(tmp_path: Path, win32: FakeWin32) -> None:
@@ -479,8 +455,6 @@ def test_session_lock_rejects_a_lock_owned_by_another_user(tmp_path: Path, win32
     with pytest.raises(UnsafeSessionFileError, match="Private lock must be a regular owner-only file"):
         with SessionStore.for_path(session_path, provider="DEMO").lock(timeout=0):
             pass
-
-    assert win32.set_dacl == []
 
 
 def test_session_lock_rejects_a_reparse_point_on_the_opened_handle(
