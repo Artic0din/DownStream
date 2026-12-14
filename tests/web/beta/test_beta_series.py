@@ -1352,3 +1352,53 @@ def test_malformed_series_session_state_falls_back_cleanly(downstream, tmp_path,
     page.goto(f"{server.url}/#/series")
     expect(heading(page, "Managed")).to_be_visible()
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+
+
+def _with_state(page, server, change):
+    state = page.request.get(f"{server.url}/api/state").json()
+    change(state)
+    page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
+
+
+def test_a_season_pages_service_waiting_on_a_sign_in_needs_attention(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900001]["season_pages"] = {"2": {"url": "harbor-lights-2", "service": "DSNP"}}
+    server = signed_in(downstream, tmp_path, page, config)
+    _with_state(page, server, lambda s: s["authentication"].update(DSNP={"needs_user_action": True}))
+    page.goto(f"{server.url}/#/series")
+    feature = page.locator(".feature")
+    expect(feature).to_contain_text("Needs Sign-In")
+    expect(feature).to_contain_text("Disney+")  # the season page's service, not the series' own
+    expect(feature.get_by_role("link", name="Sign In")).to_have_attribute("href", re.compile(r"\?signin=DSNP&"))
+    page.get_by_label("Show").select_option("need")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Needs Sign-In")
+
+
+def test_a_worker_waiting_on_a_sign_in_says_where_to_sign_in(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    _with_state(page, server, lambda s: s["authentication"].update({"ATVP@alt": {"needs_user_action": True}}))
+    starts = []
+    page.on(
+        "request", lambda r: r.method == "POST" and "/api/downloader/authentication/" in r.url and starts.append(r.url)
+    )
+    page.goto(f"{server.url}/#/series")
+    page.locator(".feature").get_by_role("link", name="Sign In").click()
+    expect(page).to_have_url(re.compile(r"#/services$"))
+    sheet = page.get_by_role("dialog")
+    expect(sheet).to_contain_text("Sign in to Apple TV+ on the alt worker")  # not a Services screen with nothing open
+    page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    assert_accessible(page)
+    assert not starts  # this server cannot sign a worker in, so it does not try
+    sheet.get_by_role("button", name="Done").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+
+
+def test_a_failing_series_is_featured(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    _with_state(page, server, lambda s: s.update(health={"900001": {"failing": 3, "cause": "Licence refused"}}))
+    page.goto(f"{server.url}/#/series")
+    feature = page.locator(".feature")
+    expect(feature).to_contain_text("Failing")  # before what downloads or airs next
+    expect(feature).to_contain_text("Licence refused")
+    expect(feature.get_by_role("link", name="Open Series")).to_have_attribute("href", "#/series/900001")
+    assert_accessible(page)

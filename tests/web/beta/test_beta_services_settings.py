@@ -101,11 +101,11 @@ def test_backend_service_key_and_unconnected_statuses(downstream, tmp_path, page
     expect(available.get_by_role("region", name="Disney+ (alt)")).to_contain_text("Needs Sign-In")
     expect(available.get_by_role("region", name="Apple TV+")).to_contain_text("No sign-in needed")
     available.get_by_role("region", name="Disney+ (alt)").get_by_role("button", name="Sign In").click()
-    wait_until(lambda: bool(auth_calls))
-    assert auth_calls[0][1] == {"backend": "alt"}
+    expect(page.get_by_role("dialog")).to_contain_text("Sign in to Disney+ on the alt worker")
+    assert not auth_calls  # the server refuses a backend's sign-in: none is sent
 
 
-def test_a_sign_in_asked_by_address_opens_that_backend_once(downstream, tmp_path, page: Page):
+def test_a_sign_in_asked_by_address_explains_that_backend_once(downstream, tmp_path, page: Page):
     page.route(
         re.compile(r"/api/status\?auth=1$"),
         lambda route: route.fulfill(
@@ -116,19 +116,16 @@ def test_a_sign_in_asked_by_address_opens_that_backend_once(downstream, tmp_path
             }
         ),
     )
-    page.route(
-        re.compile(r"/api/downloader/authentication/DSNP$"),
-        lambda route: route.fulfill(status=400, body="No credentials", content_type="text/plain"),
+    starts = []
+    page.on(
+        "request", lambda r: r.method == "POST" and "/api/downloader/authentication/" in r.url and starts.append(r.url)
     )
-    with page.expect_request(re.compile(r"/api/downloader/authentication/DSNP$")) as asked:
-        visit(
-            downstream,
-            tmp_path,
-            page,
-            "services?signin=DSNP&return=%23%2Fseries",
-            {**configured(tmp_path), "series": {}},
-        )
-    assert asked.value.post_data_json == {"backend": "alt"}  # the backend that needs it, not the first key
+    visit(
+        downstream, tmp_path, page, "services?signin=DSNP&return=%23%2Fseries", {**configured(tmp_path), "series": {}}
+    )
+    # the backend that needs it, not the first key: a worker's, so said where to sign in, not started here
+    expect(page.get_by_role("dialog")).to_contain_text("Sign in to Disney+ on the alt worker")
+    assert not starts
     expect(page).to_have_url(re.compile(r"#/services$"))  # asked once: a reload does not ask again
     expect(page.get_by_role("navigation").get_by_role("link", name="Services").first).to_have_attribute(
         "aria-current", "page"

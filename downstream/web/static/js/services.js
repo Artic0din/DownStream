@@ -110,10 +110,11 @@ export function render(root, { query = '' } = {}) {
     if (checks.running) follow();
     // Of the keys asked for (the service, or one backend), the one that needs a sign-in, the very key asked first
     const keys = start ? Object.keys(S.methods).filter(k => k === start || k.startsWith(`${start}@`)).sort((a, b) => (b === start) - (a === start)) : [],
-      t = keys.find(k => S.auth[k]?.needs_user_action) || keys[0];
+      t = keys.find(k => S.auth[k]?.needs_user_action) || keys[0] || start;
     start = '';
-    if (S.methods[t]?.some(m => m !== 'cookies')) signIn(t);
+    if (parts(t)[1] || S.methods[t]?.some(m => m !== 'cookies')) signIn(t);
     else if (S.methods[t]?.includes('cookies')) addCookies(t);
+    else if (t) told(name(t), `${name(t)} has no sign-in here.`);
   }
 
   // A check running, followed until the server says it ended (a poll that fails is asked again), then what it found
@@ -151,7 +152,9 @@ export function render(root, { query = '' } = {}) {
   // approve) while it asks; Cancel, Esc or leaving the screen ends it on the server too. Any end but signed in shows why.
   async function signIn(t) {
     if (signing) return;
-    const [tag, backend] = parts(t), extra = backend ? { backend } : {};
+    const [tag, backend] = parts(t);
+    // A worker signs in on its own machine: this server's sign-in starts only its own downloader's (sync.py refuses a backend)
+    if (backend) return told(name(t), `Sign in to ${S.names[tag] || tag} on the ${backend} worker. This server signs in only its own downloader.`);
     const url = `/api/downloader/authentication/${encodeURIComponent(tag)}`, at = `[data-service="${CSS.escape(t)}"] [data-signin]`;
     let d = null, form = null, shown = '', sent = 0, quit = false, end = null, wake = () => {}, moved = () => {};
     const closed = () => {
@@ -168,7 +171,7 @@ export function render(root, { query = '' } = {}) {
         <div><button class="btn sm" type="button" data-copy>${ic('copy')}Copy Code</button></div>` : ''}</div>` : ''}
         <div class="cell"><span class="status"><span class="spin" aria-hidden="true"></span>${message ? 'Waiting for approval' : 'Signing in'}</span></div></div>`, {
         submit: async answer => {  // accepted, the sheet shows what the sign-in does next: asks again, goes on (it can be cancelled) or ends
-          await api(`/api/downloader/authentication/${encodeURIComponent(tag)}/input`, { response: answer.response.value, ...extra });
+          await api(`/api/downloader/authentication/${encodeURIComponent(tag)}/input`, { response: answer.response.value });
           shown = null;
           sent++;
           await new Promise(go => { moved = go; });
@@ -183,7 +186,7 @@ export function render(root, { query = '' } = {}) {
     signing = t;
     draw(at);
     try {
-      await api(url, extra);
+      await api(url, {});
     } catch (e) {
       signing = '';
       draw(at);
@@ -208,9 +211,9 @@ export function render(root, { query = '' } = {}) {
     moved();
     d?.removeEventListener('close', closed);
     signing = '';
-    if (!alive) return void api(url, extra, 'DELETE').catch(() => {});  // left: it ends with the screen
+    if (!alive) return void api(url, {}, 'DELETE').catch(() => {});  // left: it ends with the screen
     if (quit) {
-      const refused = await api(url, extra, 'DELETE').then(() => null, e => e);
+      const refused = await api(url, {}, 'DELETE').then(() => null, e => e);
       await load(at);
       return refused && oops(refused);
     }

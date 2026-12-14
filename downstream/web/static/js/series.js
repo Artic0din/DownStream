@@ -103,9 +103,9 @@ export function liveRuns(fn) {
 }
 
 /* ---------- The library ---------- */
-// The sign-in key (its service, or service@backend) a managed series waits on, or ''
-const signs = s => { const u = S.config.series[s.tvdbId]; return u && Object.keys(S.authentication || {})
-  .find(k => (k === u.service || k.startsWith(`${u.service}@`)) && S.authentication[k]?.needs_user_action) || ''; };
+// The sign-in key (a service it uses, or service@backend) a managed series waits on, or ''
+const signs = s => { const mine = uses(S.config.series[s.tvdbId]); return Object.keys(S.authentication || {})
+  .find(k => mine.includes(k.split('@')[0]) && S.authentication[k]?.needs_user_action) || ''; };
 const FILTERS = { '': ['All', () => 1], on: ['Managed', u => u], off: ['Not Managed', u => !u], miss: ['Missing Episodes', (u, s) => u && !unmonitored(s) && s.missing],
   need: ['Needs Attention', (u, s, c) => u && (signs(s) || S.health[s.tvdbId] || held(s) || c.some(x => x.tvdbId === s.tvdbId && x.prompt))] };
 let view;
@@ -138,7 +138,8 @@ function tile(s, cards) {
 function pick(cards) {
   const of = c => S.config.series[c.tvdbId] && S.series.find(s => s.tvdbId === c.tvdbId);
   const asking = cards.find(c => c.prompt && of(c)), sign = S.series.find(signs), hold = S.series.find(s => held(s));
-  if (!asking && (sign || hold)) return { kind: sign ? 'sign' : 'held', s: sign || hold };
+  const fail = S.series.find(s => S.config.series[s.tvdbId] && S.health[s.tvdbId]);
+  if (!asking && (sign || fail || hold)) return { kind: sign ? 'sign' : fail ? 'fail' : 'held', s: sign || fail || hold };
   const c = asking || cards.find(c => running(c) && of(c));
   if (c) return { kind: c.prompt ? 'ask' : 'run', s: of(c), c };
   const s = S.series.filter(s => S.config.series[s.tvdbId] && upcoming(release(s.tvdbId, s.nextAiring)))
@@ -148,12 +149,14 @@ function pick(cards) {
 function feature({ kind, s, c }, next) {
   const status = kind === 'ask' ? `<span class="status warn">${glyph('warn', 'ask')}Needs Your Answer</span>`
     : kind === 'sign' ? `<span class="status bad">${glyph('bad', 'key')}Needs Sign-In</span>`
+    : kind === 'fail' ? `<span class="status bad">${glyph('bad', 'bang')}Failing</span>`
     : kind === 'held' ? `<span class="status warn">${glyph('warn', 'pause')}New Episodes Held</span>`
     : kind === 'run' ? `<span class="status">${glyph('', 'down')}Downloading · <span class="num">${pct(progress(c))}</span></span>`
     : `<span class="status">${glyph('', 'clock')}New Episode ${esc(soon(release(s.tvdbId, s.nextAiring)))}</span>`;
   const e = next?.tvdb === s.tvdbId && next.e;
-  const tag = S.config.series[s.tvdbId]?.service, meta = kind === 'sign' ? esc(svc(tag)) : kind === 'held' ? `Sonarr now numbers it in ${esc(orderName(s, s.order))}`
-    : c ? `${epLine(c.sxxeyy, c.title)} · ${esc(svc(c.service))}` : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
+  const meta = kind === 'sign' ? esc(svc(signs(s).split('@')[0])) : kind === 'fail' ? esc(S.health[s.tvdbId].cause || '')
+    : kind === 'held' ? `Sonarr now numbers it in ${esc(orderName(s, s.order))}` : c ? `${epLine(c.sxxeyy, c.title)} · ${esc(svc(c.service))}`
+    : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
   return `<section class="stage card feature" aria-labelledby="ft-h"><div class="in">${amb(s)}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
     <div class="copy">${status}${logo(s, 'h2', s.fanart)}${meta ? `<div class="meta">${meta}</div>` : ''}
     ${kind === 'run' ? `<div class="bar"><i style="--p:${progress(c)}%"></i></div>` : ''}<div class="acts">
