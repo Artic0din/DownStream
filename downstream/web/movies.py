@@ -599,7 +599,9 @@ def where(movie: dict, entry: dict, own: dict, busy: set[int], downloads: Path) 
         ),
         "",
     )
-    if tmdb in busy or tmdb in importing or ((own.get("pending") or waiting(tmdb, downloads)) and not why):
+    # a scan Radarr may still be importing (its poll cut short) is no failure yet: the next sync checks it
+    fresh = time.time() - float((own.get("pending") or {}).get("at") or 0) <= sonarr_sync.IMPORT_WAIT
+    if tmdb in busy or tmdb in importing or fresh or ((own.get("pending") or waiting(tmdb, downloads)) and not why):
         return "downloading", ""
     if entry.get("hold") or entry.get("skip"):
         return "held", ""

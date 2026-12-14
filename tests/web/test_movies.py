@@ -816,6 +816,34 @@ def test_a_language_alone_is_a_list_and_a_failed_import_whose_file_waits_offers_
 
 
 @responses.activate
+def test_an_import_whose_poll_lost_radarr_after_it_started_shows_downloading_until_it_settles(env):
+    sync, movies, downloads, _, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    waiting_file(downloads)
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    responses.post(f"{URL}/api/v3/command", json={"id": 9}, status=201)
+    polls = {"n": 0}
+
+    def command(request):  # Radarr starts the import, then is out of reach for the next poll
+        polls["n"] += 1
+        if polls["n"] == 1:
+            return 200, {}, json.dumps({"id": 9, "status": "started"})
+        raise requests.ConnectionError("refused")
+
+    responses.add_callback(responses.GET, f"{URL}/api/v3/command/9", callback=command)
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, coord) is True
+    state = movies.read_state(coord)["603"]
+    assert state["pending"] and state["failed"]["why"]
+    # Radarr may still be importing it: downloading, not a failure to Retry
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
+
+    # past the import wait without a file: the failure stands, with its Retry
+    movies.change_state(coord, 603, pending={**state["pending"], "at": 1})
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", state["failed"]["why"])]
+
+
+@responses.activate
 def test_a_retry_that_cant_start_keeps_the_last_failure(env, monkeypatch):
     sync, movies, _, _, _ = env
     coord = sync.COORDINATOR
