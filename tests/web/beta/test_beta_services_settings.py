@@ -1065,3 +1065,17 @@ def test_job_options_blocks_editing_when_option_metadata_fails(downstream, tmp_p
             "service_options": {},
         }
     ]
+
+
+def test_sonarr_instant_updates_connects_saved_instance(downstream, tmp_path, screen):
+    screen.route(re.compile(r"/api/sonarr/connect$"), lambda route: route.fulfill(json={"ok": True}))
+    visit(downstream, tmp_path, screen, "settings")
+    screen.get_by_role("button", name="Set Up Instant Updates").click()
+    dialog = screen.get_by_role("dialog")
+    dialog.get_by_label("DownStream Address").fill("https://downloads.example.test")
+    dialog.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")
+    assert_accessible(screen)
+    with screen.expect_request(re.compile(r"/api/sonarr/connect$")) as sent:
+        dialog.get_by_role("button", name="Connect", exact=True).click()
+    assert sent.value.post_data_json == {"sonarr": "", "url": "https://downloads.example.test"}
+    expect(dialog).to_have_count(0)

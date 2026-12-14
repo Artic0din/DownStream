@@ -1,0 +1,104 @@
+"""Durable, instance-scoped Sonarr change signals. The library remains authoritative."""
+
+import contextlib
+import hashlib
+import hmac
+import json
+import threading
+import time
+from pathlib import Path
+
+from downstream.web.files import write_atomic
+
+HEADER = "X-DownStream-Sonarr"
+PATH = "/api/sonarr/webhook"
+_LOCK = threading.Lock()
+_INSTALL = threading.Lock()
+_TESTS: dict[tuple[Path, str, str], str] = {}
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class EventQueue:
+    """One dirty marker per connection. Only the exact generation reconciled can be cleared."""
+
+    def __init__(self, directory: Path):
+        self.path = directory / "sonarr-events.json"
+
+    def _load(self) -> dict:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+
+    def _save(self, state: dict) -> None:
+        write_atomic(self.path, json.dumps(state), sync_dir=True)
+
+    @contextlib.contextmanager
+    def install(self, name: str, address: str, token: str):
+        # Sonarr must be able to send its Test while saving. Only promote the new
+        # credential after success, so a failed reconnect leaves the old hook usable.
+        with _INSTALL:
+            key = (self.path, name, address)
+            with _LOCK:
+                _TESTS[key] = digest(token)
+            try:
+                yield
+                self.configure(name, address, token)
+            finally:
+                with _LOCK:
+                    _TESTS.pop(key, None)
+
+    def configure(self, name: str, address: str, token: str) -> None:
+        with _LOCK:
+            state = self._load()
+            entry = state.get(name, {})
+            seq = int(entry.get("seq") or 0)
+            if entry.get("address") != digest(address):
+                entry = {"seq": seq} if seq else {}
+            entry.update(address=digest(address), key=digest(token))
+            state[name] = entry
+            self._save(state)
+
+    def accept(self, name: str, address: str, token: str, body: dict) -> bool:
+        with _LOCK:
+            if body["eventType"] == "Test" and hmac.compare_digest(
+                _TESTS.get((self.path, name, address), ""), digest(token)
+            ):
+                return True
+            state = self._load()
+            entry = state.get(name, {})
+            if (
+                not token
+                or not hmac.compare_digest(entry.get("key", ""), digest(token))
+                or entry.get("address") != digest(address)
+            ):
+                return False
+            if body["eventType"] == "Test":
+                return True
+            now = time.time()
+            fingerprint = digest(json.dumps(body, sort_keys=True))
+            recent = {k: v for k, v in entry.get("recent", {}).items() if 0 <= now - v < 60}
+            if fingerprint in recent:
+                return True
+            recent[fingerprint] = now
+            entry["recent"] = dict(list(recent.items())[-256:])
+            seq = int(entry.get("seq") or 0) + 1
+            entry["seq"] = seq
+            entry["pending"] = seq
+            self._save(state)
+            return True
+
+    def pending(self) -> dict[str, tuple[str, int]]:
+        with _LOCK:
+            return {name: (e["address"], e["pending"]) for name, e in self._load().items() if "pending" in e}
+
+    def complete(self, name: str, generation: tuple[str, int]) -> None:
+        with _LOCK:
+            state = self._load()
+            entry = state.get(name, {})
+            if (entry.get("address"), entry.get("pending")) == generation:
+                del entry["pending"]
+                self._save(state)
