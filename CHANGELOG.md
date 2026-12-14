@@ -31,6 +31,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- Combined episodes now share one download and one Sonarr file when their mappings point to the same episode. (#165)
+- Enabling Try unlisted codecs now gives a higher quality step priority over a lower listed one. (#165)
 - **Instant updates from Sonarr** let each connected Sonarr tell DownStream when its library changes.
   Set them up in Settings under Sonarr. Scheduled syncs still run if an update does not arrive. (#167)
 

@@ -32,7 +32,10 @@ export const nextEp = eps => eps.filter(e => e.seasonNumber > 0 && e.airDateUtc 
 export const home = s => s.id != null ? { id: s.id, sonarr: '' } : { id: S.sonarrs_of[s.tvdbId][0].id, sonarr: S.sonarrs_of[s.tvdbId][0].name };
 export function episodesOf(s) {
   const { id, sonarr } = home(s);
-  return api(`/api/series/${id}/episodes${sonarr ? `?sonarr=${encodeURIComponent(sonarr)}` : ''}`);
+  const query = new URLSearchParams();
+  if (sonarr) query.set('sonarr', sonarr);
+  if (Object.keys(S.config.series[s.tvdbId]?.episode_map || {}).length) query.set('tvdb', s.tvdbId);
+  return api(`/api/series/${id}/episodes${String(query) ? '?' + query : ''}`);
 }
 export async function ask(ids, { sonarr = '', retry = false, replace = false, files } = {}) {
   const queued = [];
