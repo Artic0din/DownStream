@@ -48,11 +48,15 @@ def said(page: Page, path: str, body: dict) -> str:
 
 
 def test_services_without_a_managed_series_can_be_connected(downstream, tmp_path, page: Page):
+    checks = []
+    page.on("request", lambda r: r.method == "POST" and r.url.endswith("/api/service-checks") and checks.append(r.url))
     visit(downstream, tmp_path, page, "services", {**configured(tmp_path), "series": {}})
     available, connected = (page.get_by_role("region", name=n) for n in ("Available Services", "Connected"))
     expect(available.get_by_role("region", name="Disney+")).to_be_visible()  # a fresh install: nothing connected yet
     expect(connected).to_have_count(0)
     expect(page.get_by_role("button", name="Check All")).to_have_attribute("aria-disabled", "true")
+    page.get_by_role("button", name="Check All").click(force=True)
+    assert not checks
     assert_accessible(page)
     available.get_by_role("region", name="Disney+").get_by_role("button", name="Sign In").click()
     expect(on_screen(page, said(page, "/api/downloader/authentication/DSNP", {}))).to_be_visible()  # the server's terms
@@ -66,6 +70,36 @@ def test_services_without_a_managed_series_can_be_connected(downstream, tmp_path
     expect(page.get_by_role("button", name="Check All")).to_have_attribute("aria-disabled", "true")
     expect(available.get_by_role("region", name="Apple TV+")).to_have_count(0)
     assert_accessible(page)
+
+
+def test_backend_service_key_and_unconnected_statuses(downstream, tmp_path, page: Page):
+    page.route(
+        re.compile(r"/api/status\?auth=1$"),
+        lambda route: route.fulfill(
+            json={
+                "downloader": {"ok": True},
+                "authentication": {
+                    "DSNP@alt": {"needs_user_action": True},
+                    "ATVP": {"state": "anonymous"},
+                },
+                "authentication_methods": {"DSNP@alt": ["credentials"], "ATVP": []},
+            }
+        ),
+    )
+    auth_calls = []
+
+    def start_auth(route):
+        auth_calls.append((route.request.url, route.request.post_data_json))
+        route.fulfill(status=400, body="No credentials", content_type="text/plain")
+
+    page.route(re.compile(r"/api/downloader/authentication/DSNP$"), start_auth)
+    visit(downstream, tmp_path, page, "services", {**configured(tmp_path), "series": {}})
+    available = page.get_by_role("region", name="Available Services")
+    expect(available.get_by_role("region", name="Disney+ (alt)")).to_contain_text("Needs Sign-In")
+    expect(available.get_by_role("region", name="Apple TV+")).to_contain_text("No sign-in needed")
+    available.get_by_role("region", name="Disney+ (alt)").get_by_role("button", name="Sign In").click()
+    wait_until(lambda: bool(auth_calls))
+    assert auth_calls[0][1] == {"backend": "alt"}
 
 
 def test_downloader_out_of_reach_is_the_screen(downstream, tmp_path, page: Page):

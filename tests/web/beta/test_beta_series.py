@@ -1285,6 +1285,8 @@ def test_a_service_waiting_on_a_sign_in_leads_there_and_back(downstream, tmp_pat
     expect(page.locator(".feature")).to_contain_text("Needs Sign-In")  # before what downloads or airs next
     assert_accessible(page)
     page.locator(".feature").get_by_role("link", name="Sign In").click()
+    expect(page).to_have_url(re.compile(r"#/services$"))
+    expect(page.get_by_role("heading", name="Services", exact=True)).to_be_visible()
     sheet = page.get_by_role("dialog")
     sheet.get_by_label(SIGN_IN_PROMPT).fill("654321")  # the sign-in opens by itself
     sheet.get_by_role("button", name="Send").click()
@@ -1300,7 +1302,10 @@ def test_series_reload_preserves_filter_and_narrow_clear_focuses_select(downstre
     page.get_by_role("button", name="List").click()
     page.reload()
     expect(page.get_by_label("Show")).to_have_value("miss")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile("^The Long Field"))).to_have_count(0)
     expect(page.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".grid.list")).to_be_visible()
     page.get_by_label("Show").select_option("need")
     expect(page.get_by_role("button", name="Clear Filters")).to_be_visible()
     page.get_by_role("button", name="Clear Filters").click()
@@ -1327,4 +1332,12 @@ def test_needs_attention_updates_when_live_prompt_arrives(downstream, tmp_path, 
     expect(on_screen(page, "No Matching Series")).to_be_visible()
     wait_until(lambda: bool(held))
     held.pop(0).fulfill(body=f"data: {json.dumps([live_card])}\n\n", content_type="text/event-stream")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+
+
+def test_malformed_series_session_state_falls_back_cleanly(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    page.add_init_script("sessionStorage.setItem('ds:series:state', '{bad json');")
+    page.goto(f"{server.url}/#/series")
+    expect(heading(page, "Managed")).to_be_visible()
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()

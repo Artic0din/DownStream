@@ -101,7 +101,8 @@ export function liveRuns(fn) {
 }
 
 /* ---------- The library ---------- */
-const signs = s => S.authentication?.[S.config.series[s.tvdbId]?.service]?.needs_user_action;
+const signs = s => { const u = S.config.series[s.tvdbId]; return !!(u && Object.entries(S.authentication || {})
+  .some(([k, a]) => (k === u.service || k.startsWith(`${u.service}@`)) && a?.needs_user_action)); };
 const FILTERS = { '': ['All', () => 1], on: ['Managed', u => u], off: ['Not Managed', u => !u], miss: ['Missing Episodes', (u, s) => u && !unmonitored(s) && s.missing],
   need: ['Needs Attention', (u, s, c) => u && (signs(s) || S.health[s.tvdbId] || held(s) || c.some(x => x.tvdbId === s.tvdbId && x.prompt))] };
 let view;
@@ -165,10 +166,12 @@ const searchBox = cls => `<form class="search ${cls}" role="search">${ic('search
 let nextOf = null, redraw = () => {};
 
 export function render(root) {
-  const was = JSON.parse(sessionStorage.getItem('ds:series:state') || '{}'), sc = root.closest('.scroll');
-  let { q = '', filter = '', service = '' } = was, cards = [], ready = false;
+  let raw = {};
+  try { raw = JSON.parse(sessionStorage.getItem('ds:series:state') || '{}'); } catch {}
+  const was = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}, sc = root.closest('.scroll');
+  let { q = '', filter = '', service = '' } = was, cards = [], ready = false, needSet = '';
   view = was.view || 'grid';
-  const keep = () => sessionStorage.setItem('ds:series:state', JSON.stringify({ q, filter, service, view, scroll: ready ? sc.scrollTop : was.scroll || 0 }));
+  const keep = () => { try { sessionStorage.setItem('ds:series:state', JSON.stringify({ q, filter, service, view, scroll: ready ? sc.scrollTop : was.scroll || 0 })); } catch {} };
   addEventListener('pagehide', keep);
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h">Series</h1><div class="tb-acts">
     <a class="jump" href="#not-managed" data-jump hidden></a>${searchBox('wide-only')}<button class="icon-btn narrow-only" type="button"
@@ -267,16 +270,18 @@ export function render(root) {
       ([...root.querySelectorAll('.search input')].find(input => input.checkVisibility()) || root.querySelector('[data-f]'))?.focus();
     }
   });
-  const prompted = c => [...new Set(c.filter(x => x.prompt).map(x => x.tvdbId))].sort().join();
+  const needKey = () => S ? S.series.filter(s => FILTERS.need[1](S.config.series[s.tvdbId], s, cards)).map(s => s.tvdbId).join() : '';
   const stop = liveRuns(c => {
-    const changed = prompted(c) !== prompted(cards);
     cards = c;
+    const next = needKey(), changed = next !== needSet;
+    needSet = next;
     if (ready) (filter === 'need' && changed ? draw : refresh)();
   });
   state().then(() => {
     if (!root.isConnected) return;
     bar();
     search(q);
+    needSet = needKey();
     sc.scrollTop = was.scroll || 0;
     ready = true;
     keep();

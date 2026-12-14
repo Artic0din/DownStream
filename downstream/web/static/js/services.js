@@ -15,17 +15,18 @@ const kept = f => f.unreadable ? 'Unreadable' : f.expired ? 'Expired' : f.expire
 export function render(root) {
   let S = null, alive = true, names = null, following = false, signing = '';  // signing: the one service signing in
   // A sign-in asked for elsewhere (Series' Needs Sign-In), opened once loaded; signed in, the screen goes back where it was asked
-  let back = JSON.parse(sessionStorage.getItem('ds:svc:return') || 'null'), start = back?.service;
-  sessionStorage.removeItem('ds:svc:return');
+  let back = null;
+  try {
+    back = JSON.parse(sessionStorage.getItem('ds:svc:return') || 'null');
+    sessionStorage.removeItem('ds:svc:return');
+  } catch {}
+  let start = back?.service;
   if (!/^#\/[\w/-]*$/.test(back?.returnHash)) back = null;
-  const name = t => S.names[t] || t;
-  const on = t => S.cookies.used.includes(t) || S.cookies.files[t]?.length || S.auth[t]?.state === 'validated';
-  // The way back, for the service just connected: once only
-  const home = t => {
-    const to = back?.service === t ? back.returnHash : '';
-    back = null;
-    return to;
-  };
+  const parts = t => { const i = t.indexOf('@'); return i < 0 ? [t, ''] : [t.slice(0, i), t.slice(i + 1)]; };
+  const name = t => { const [tag, b] = parts(t); return b ? `${S.names[tag] || tag} (${b})` : S.names[tag] || tag; };
+  const on = t => { const [tag] = parts(t); return S.cookies.used.includes(tag) || S.cookies.files[tag]?.length || S.auth[t]?.state === 'validated'; };
+  // The way back, for the service just connected: kept until sign-in or cookie save completes
+  const home = t => back && (back.service === t || back.service === parts(t)[0]) ? back.returnHash : '';
   const head = (check = '') => `<div class="titlebar"><h1 class="large" id="view-h">Services</h1>${check}</div>`;
   // Check All: off until the screen loads and while no service has managed series, and at work, named Checking, while a check runs
   const checkAll = (state = '') => state === 'running'
@@ -41,9 +42,10 @@ export function render(root) {
   }
 
   function status(t) {
-    const a = S.auth[t] || {}, check = S.checks.services[t], used = S.cookies.used.includes(t);
+    const [tag] = parts(t), a = S.auth[t] || {}, check = S.checks.services[tag], used = S.cookies.used.includes(tag);
     const line = text => text ? `<div class="s">${esc(text)}</div>` : '';
     const signed = a.state === 'validated' && a.validated_at ? `Signed in ${day(a.validated_at)}` : a.state === 'anonymous' ? 'No sign-in needed' : '';
+    if (!on(t)) return a.needs_user_action ? `<div class="status warn">${glyph('warn', 'bang')}Needs Sign-In</div>` : line(signed);
     if (check?.ok === false) {
       const stage = check.failed[0];
       return `<div class="status bad">${glyph('bad', 'x')}${STAGES[stage]} Failed · ${when(check.checked)}</div>${line(check.stages[stage]?.message)}`;
@@ -55,11 +57,11 @@ export function render(root) {
   }
 
   function card(t) {
-    const n = esc(name(t)), methods = S.methods[t] || [];
-    const waits = S.busy.authentication_setups.some(s => s.service === t && !ENDED.includes(s.state))
-      || S.busy.approvals.some(a => a.service === t && !a.run);
+    const [tag, backend] = parts(t), n = esc(name(t)), methods = S.methods[t] || [];
+    const waits = S.busy.authentication_setups.some(s => s.service === tag && (s.backend || '') === backend && !ENDED.includes(s.state))
+      || S.busy.approvals.some(a => a.service === tag && !a.run);
     const hot = S.auth[t]?.needs_user_action || waits ? 'primary' : '';
-    const files = (S.cookies.files[t] || []).map(f => `<div class="ck"><div><div>Cookies${f.profile ? ` · ${esc(f.profile)}` : ''}</div>
+    const files = (S.cookies.files[tag] || []).map(f => `<div class="ck"><div><div>Cookies${f.profile ? ` · ${esc(f.profile)}` : ''}</div>
       <div class="s ${f.unreadable || f.expired ? 'bad' : ''}">${kept(f)}</div></div>
       <button class="icon-btn" type="button" data-delete="${esc(f.profile)}" aria-label="Delete Cookies${f.profile ? ` (${esc(f.profile)})` : ''} for ${n}">
       ${ic('trash')}</button></div>`).join('');
@@ -69,7 +71,7 @@ export function render(root) {
         signing === t ? '<span class="spin"></span>' : 'Sign In'}</button>` : '');
     return `<section class="svc" aria-labelledby="svc-${esc(t)}" data-service="${esc(t)}"><div class="svc-h">
       <span class="mono" aria-hidden="true">${esc(name(t).split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase())}</span>
-      <div><h3 id="svc-${esc(t)}">${n}</h3>${on(t) ? status(t) : ''}</div></div>${files}
+      <div><h3 id="svc-${esc(t)}">${n}</h3>${status(t)}</div></div>${files}
       ${waits ? `<div class="ck"><div class="status warn">${glyph('warn', 'clock')}Sign-in waiting for you</div></div>` : ''}
       ${acts ? `<div class="acts">${acts}</div>` : ''}</section>`;
   }
@@ -108,7 +110,7 @@ export function render(root) {
     signIns(status.authentication);
     draw(at);
     if (checks.running) follow();
-    const t = start;
+    const ask = start, t = ask && (Object.keys(S.methods).find(k => k === ask || k.startsWith(`${ask}@`)) || ask);
     start = '';
     if (S.methods[t]?.some(m => m !== 'cookies')) signIn(t);
     else if (S.methods[t]?.includes('cookies')) addCookies(t);
@@ -130,24 +132,27 @@ export function render(root) {
 
   function addCookies(t) {
     if (S.cookies.error) return told(`${name(t)} Cookies`, S.cookies.error);  // its folder unseen: the server says why
-    const d = sheet(`${name(t)} Cookies`, `<div class="group">${field('profile', 'Profile', { attrs: 'placeholder="Default" autocomplete="off"' })}
+    const [tag] = parts(t), d = sheet(`${name(t)} Cookies`, `<div class="group">${field('profile', 'Profile', { attrs: 'placeholder="Default" autocomplete="off"' })}
       ${field('text', 'Cookies', { type: 'textarea' })}</div>`, {
       action: 'Save',
-      submit: pasted => api('/api/cookies', { service: t, profile: pasted.profile.value.trim(), text: pasted.text.value }),
+      submit: pasted => api('/api/cookies', { service: tag, profile: pasted.profile.value.trim(), text: pasted.text.value }),
     });
-    const form = d.querySelector('form'), to = home(t);
+    const form = d.querySelector('form');
     d.addEventListener('close', async () => {
       if (d.returnValue !== 'ok' || !form.isConnected) return;
       say('Cookies saved');
-      if (to) return void (location.hash = to);
-      await load(`[data-service="${t}"] [data-cookies]`);
+      const to = home(t);
+      if (to) { back = null; return void (location.hash = to); }
+      await load(`[data-service="${CSS.escape(t)}"] [data-cookies]`);
     }, { once: true });
   }
 
   // A sign-in, one at a time, followed until it ends. Its sheet shows what it asks (a code to type, or a device to
   // approve) while it asks; Cancel, Esc or leaving the screen ends it on the server too. Any end but signed in shows why.
   async function signIn(t) {
-    const url = `/api/downloader/authentication/${t}`, at = `[data-service="${t}"] [data-signin]`, to = home(t);
+    if (signing) return;
+    const [tag, backend] = parts(t), extra = backend ? { backend } : {};
+    const url = `/api/downloader/authentication/${encodeURIComponent(tag)}`, at = `[data-service="${CSS.escape(t)}"] [data-signin]`;
     let d = null, form = null, shown = '', sent = 0, quit = false, end = null, wake = () => {}, moved = () => {};
     const closed = () => {
       if (d.returnValue === 'ok') return;
@@ -163,7 +168,7 @@ export function render(root) {
         <div><button class="btn sm" type="button" data-copy>${ic('copy')}Copy Code</button></div>` : ''}</div>` : ''}
         <div class="cell"><span class="status"><span class="spin" aria-hidden="true"></span>${message ? 'Waiting for approval' : 'Signing in'}</span></div></div>`, {
         submit: async answer => {  // accepted, the sheet shows what the sign-in does next: asks again, goes on (it can be cancelled) or ends
-          await api(`/api/downloader/authentication/${t}/input`, { response: answer.response.value });
+          await api(`${url}/input`, { response: answer.response.value, ...extra });
           shown = null;
           sent++;
           await new Promise(go => { moved = go; });
@@ -178,7 +183,7 @@ export function render(root) {
     signing = t;
     draw(at);
     try {
-      await api(url, {});
+      await api(url, extra);
     } catch (e) {
       signing = '';
       draw(at);
@@ -188,7 +193,8 @@ export function render(root) {
       const n = sent, now = await api('/api/busy').catch(() => null);
       if (!alive || quit) break;
       if (now) {  // a poll that failed is asked again
-        const setup = now.authentication_setups.find(s => s.service === t), approval = now.approvals.find(a => a.service === t && !a.run);
+        const setup = now.authentication_setups.find(s => s.service === tag && (s.backend || '') === backend),
+          approval = now.approvals.find(a => a.service === tag && !a.run);
         const asked = setup?.prompt || approval?.message || '';
         if (!setup || ENDED.includes(setup.state)) end = setup || {};  // said once, so heard even by a poll that crossed an answer
         else if (n === sent && asked !== shown && (asked || d)) {  // what such a poll asks may be the question just answered
@@ -202,16 +208,17 @@ export function render(root) {
     moved();
     d?.removeEventListener('close', closed);
     signing = '';
-    if (!alive) return void api(url, {}, 'DELETE').catch(() => {});  // left: it ends with the screen
+    if (!alive) return void api(url, extra, 'DELETE').catch(() => {});  // left: it ends with the screen
     if (quit) {
-      const refused = await api(url, {}, 'DELETE').then(() => null, e => e);
+      const refused = await api(url, extra, 'DELETE').then(() => null, e => e);
       await load(at);
       return refused && oops(refused);
     }
     if (end.state && end.state !== 'authenticated') return told(name(t), ending(end)).addEventListener('close', () => load(at), { once: true });
     if (form?.isConnected) d.close('ok');  // signed in, or its end seen elsewhere: the status says how it went
     if (end.state) say('Signed in');
-    if (to) return void (location.hash = to);
+    const to = home(t);
+    if (to) { back = null; return void (location.hash = to); }
     return load(at);
   }
 
@@ -219,6 +226,7 @@ export function render(root) {
     const button = e.target.closest('button');
     const t = button?.closest('[data-service]')?.dataset.service;
     if (button?.matches('[data-checkall]')) {
+      if (!S.cookies.used.length) return;
       busy(button, 'Checking', async () => {
         try {
           S.checks = await api('/api/service-checks', {});
@@ -242,7 +250,7 @@ export function render(root) {
     if (button?.matches('[data-cookies]')) addCookies(t);
     if (button?.matches('[data-signin]')) signIn(t);
     if (button?.matches('[data-delete]') && await confirmed(`Delete ${name(t)} cookies?`, 'Delete')) {
-      busy(button, 'Deleting', () => api('/api/cookies/delete', { service: t, profile: button.dataset.delete }).then(async () => {
+      busy(button, 'Deleting', () => api('/api/cookies/delete', { service: parts(t)[0], profile: button.dataset.delete }).then(async () => {
         await load('#view-h');  // its row is gone
         say('Cookies deleted');
       }, error => {
