@@ -8174,17 +8174,31 @@ def _prepare_direct_output(run: EpisodeRun, request: jobs.NormalizedJobRequest) 
 
 
 PUBLISH_LOCKS_GUARD = threading.Lock()
-PUBLISH_LOCKS: dict[Path, threading.Lock] = {}
+PUBLISH_LOCKS: dict[Path, list[object]] = {}
 
 
-def _publish_lock(folder: Path) -> threading.Lock:
+@contextlib.contextmanager
+def _publish_lock(folder: Path):
+    """Lock a resolved output folder for publishing, pruning the entry when no waiters remain."""
     resolved = folder.resolve()
     with PUBLISH_LOCKS_GUARD:
-        lock = PUBLISH_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.Lock()
-            PUBLISH_LOCKS[resolved] = lock
-        return lock
+        entry = PUBLISH_LOCKS.get(resolved)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            PUBLISH_LOCKS[resolved] = entry
+        entry[1] = int(entry[1]) + 1
+        lock = entry[0]
+    assert isinstance(lock, threading.Lock)
+    try:
+        with lock:
+            yield
+    finally:
+        with PUBLISH_LOCKS_GUARD:
+            cur = PUBLISH_LOCKS.get(resolved)
+            if cur is entry:
+                cur[1] = int(cur[1]) - 1
+                if int(cur[1]) <= 0:
+                    PUBLISH_LOCKS.pop(resolved, None)
 
 
 def _staging_root(coord: JobCoordinator) -> Path:
@@ -8200,9 +8214,12 @@ def _staging_has_files(staging: Path) -> bool:
 
 def _validate_staging_dir(staging: Path, coord: JobCoordinator) -> Path:
     """Ensure ``staging`` and its path under ``_staging_root`` contain no symlinks and stay contained."""
-    staging_root = _staging_root(coord).resolve()
+    downloads_root = _coord_downloads(coord).resolve()
+    raw_root = downloads_root / ".downstream-staging"
+    if raw_root.is_symlink():
+        raise JobFailed("Invalid staging directory")
     try:
-        rel_from_root = staging.relative_to(staging_root)
+        rel_from_root = staging.relative_to(raw_root)
     except ValueError:
         try:
             rel_from_root = staging.relative_to(_coord_downloads(coord) / ".downstream-staging")
@@ -8210,20 +8227,21 @@ def _validate_staging_dir(staging: Path, coord: JobCoordinator) -> Path:
             raise JobFailed("Invalid staging directory") from exc
     if not rel_from_root.parts or ".." in rel_from_root.parts:
         raise JobFailed("Invalid staging directory")
-    probe = staging_root
-    if probe.is_symlink():
-        raise JobFailed("Invalid staging directory")
+    probe = raw_root
     for part in rel_from_root.parts:
         probe = probe / part
         if probe.is_symlink():
             raise JobFailed("Invalid staging directory")
     try:
+        staging_root = raw_root.resolve()
         staging_resolved = staging.resolve()
     except (OSError, RuntimeError) as exc:
         raise JobFailed("Invalid staging directory") from exc
     if (
-        staging_resolved == staging_root
+        not staging_root.is_relative_to(downloads_root)
+        or staging_resolved == staging_root
         or not staging_resolved.is_relative_to(staging_root)
+        or not staging_resolved.is_relative_to(downloads_root)
         or not staging_resolved.is_dir()
     ):
         raise JobFailed("Invalid staging directory")
@@ -8419,6 +8437,12 @@ def _publish_staged_direct_outputs(
             if exists:
                 if effective_policy == "skip":
                     skipped_count += 1
+                    skipped_list = run.card.get("skipped_files")
+                    if not isinstance(skipped_list, list):
+                        skipped_list = []
+                        run.card["skipped_files"] = skipped_list
+                    if str(dst) not in skipped_list:
+                        skipped_list.append(str(dst))
                     continue
                 if effective_policy == "keep_both":
                     n = 1
@@ -8494,8 +8518,12 @@ def _submit_direct(
             run.failure_stage = "cdm"
             raise JobFailed(cdm_problem)
     existing_policy = _resolve_direct_existing_file_policy(dl, active_engine, backend_name, coord)
-    staging = _staging_root(coord) / run.id
+    staging_root = _staging_root(coord)
+    if staging_root.is_symlink():
+        raise JobFailed("Invalid staging directory")
+    staging = staging_root / run.id
     staging.mkdir(parents=True, exist_ok=True)
+    _validate_staging_dir(staging, coord)
     remote = seen_by_worker(backend_name, staging, coord)
     run.card["staging_dir"] = str(staging)
     payload = {options.name_of(k): v for k, v in dl.items()}

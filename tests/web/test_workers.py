@@ -1309,6 +1309,16 @@ def test_staging_symlink_escape_rejected(tmp_path, monkeypatch):
                 require_video=False,
             )
         assert secret_file.exists() and not (out / "config.yaml").exists()
+
+        # Also reject a symlinked .downstream-staging root itself before resolution.
+        symlink_stage.unlink()
+        staging_root.rmdir()
+        staging_root.symlink_to(outside)
+        nested = outside / "run-nested"
+        nested.mkdir()
+        (nested / "secret.mkv").write_bytes(b"secret")
+        with pytest.raises(sync.JobFailed, match="Invalid staging directory"):
+            sync._validate_staging_dir(staging_root / "run-nested", sync.COORDINATOR)
     finally:
         run.finish("failed", "rejected")
 

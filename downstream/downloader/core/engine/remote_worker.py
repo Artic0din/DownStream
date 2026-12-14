@@ -909,14 +909,15 @@ async def probe_worker(
             errors.append(f"CDM capability check failed: {exc.message or exc.code.value}")
 
     reported_downloads = ""
-    config_ok = False
+    config_ok = bool(worker_downloads.strip())
     try:
         cfg = await engine.system.config()
         if isinstance(cfg.directories, Mapping) and cfg.directories.get("downloads"):
             reported_downloads = str(cfg.directories["downloads"]).strip()
         config_ok = True
     except EngineError as exc:
-        errors.append(f"Worker config check failed: {exc.message or exc.code.value}")
+        if not worker_downloads.strip():
+            errors.append(f"Worker config check failed: {exc.message or exc.code.value}")
 
     resolved_worker_dl = worker_downloads.strip() or reported_downloads
     mapping_ok = True
