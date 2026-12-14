@@ -401,9 +401,9 @@ async function triggerSync() {
 
 /* ---------- Shell and routes ---------- */
 export let turn = 0;
-let leave = () => {}, place = '', guarded = null;
+let leave = () => {}, place = '', guarded = null, onReset = null;
 // A screen may hold back a change of place: false keeps it on screen, at the address it had
-export const guard = fn => { guarded = fn; };
+export const guard = (fn, reset = null) => { guarded = fn; onReset = reset; };
 
 function shell(hash) {
   const within = ([h]) => hash === h || hash.startsWith(`${h}/`), tab = [...SECTIONS, INBOX].find(within), here = tab?.[3]?.find(within) || tab;
@@ -531,14 +531,21 @@ app.addEventListener('click', e => {
 });
 addEventListener('hashchange', async () => {
   if (shown !== 'app') return;
-  if (guarded && await guarded(location.hash) === false) history.replaceState(null, '', place);
-  else route();
+  const next = location.hash, mine = ++turn;
+  if (guarded) {
+    const ok = await guarded(next);
+    if (mine !== turn || shown !== 'app') return;
+    if (ok === false) return void history.replaceState(null, '', place);
+    if (next === place) return;
+  }
+  route();
 });
 
 /* ---------- Sign-in ---------- */
 function signIn(err = '', password = '') {
   shown = 'signin';
   turn++;
+  onReset?.();
   syncing = synced = syncPosting = false, syncErr = '';
   clearTimeout(syncTimer);
   leave();

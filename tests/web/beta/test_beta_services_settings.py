@@ -1191,3 +1191,40 @@ def test_sonarr_instant_updates_connects_saved_instance(downstream, tmp_path, sc
         dialog.get_by_role("button", name="Connect", exact=True).click()
     assert sent.value.post_data_json == {"sonarr": "", "url": "https://downloads.example.test"}
     expect(dialog).to_have_count(0)
+
+
+def test_leaving_settings_with_proxy_auth_asks_password_and_error_keeps_anchor(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings")
+    page.get_by_label("Reverse-Proxy Auth Header").fill("X-Auth-User")
+    page.get_by_label("Trusted Proxy CIDRs").fill("127.0.0.1/32")
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b")).click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_label("Password")).to_be_visible()
+    expect(dialog.get_by_role("button", name="Save Changes")).to_be_disabled()
+    dialog.get_by_label("Password").fill(PASSWORD)
+    dialog.get_by_role("button", name="Save Changes").click()
+    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    assert server.config()["settings"]["proxy_auth_header"] == "X-Auth-User"
+
+    # A 400 validation failure from the leave sheet anchors the refusal on the field when returning to edit
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Settings\b")).click()
+    url = page.get_by_role("region", name="Sonarr").get_by_label("URL")
+    url.fill("http://sonarr.elsewhere.test:8989")
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b")).click()
+    dialog.get_by_role("button", name="Save Changes").click()
+    expect(on_screen(dialog, "A new Sonarr URL needs its API key too")).to_be_visible()
+    dialog.get_by_role("button", name="Continue Editing").click()
+    expect(dialog).to_have_count(0)
+    expect(url).to_have_attribute("aria-invalid", "true")
+    expect(
+        on_screen(page.get_by_role("region", name="Sonarr"), "A new Sonarr URL needs its API key too")
+    ).to_be_visible()
+
+    # Signing out clears unsaved drafts and beforeunload so the next login starts clean
+    page.get_by_role("button", name="Sign Out", exact=True).click()
+    expect(page.get_by_role("button", name="Sign In")).to_be_visible()
+    assert page.evaluate("() => dispatchEvent(new Event('beforeunload', { cancelable: true }))")
+    page.get_by_label("Password").fill(PASSWORD)
+    page.get_by_role("button", name="Sign In").click()
+    expect(page.get_by_role("region", name="Sonarr").get_by_label("URL")).to_have_value(SONARR_URL)
+    expect(page.get_by_role("button", name="Save")).to_be_disabled()

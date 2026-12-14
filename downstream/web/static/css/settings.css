@@ -5,7 +5,7 @@
 .savebar .btn:disabled { background: linear-gradient(var(--control-2), var(--control-2)) var(--bg); }
 .settings > .fnote { margin-top: var(--s4); justify-content: flex-end; }
 /* a section holding an edit not yet saved: a dot after its heading (#145) */
-.settings h2[data-edited]::after { content: ''; content: '' / 'Unsaved'; display: inline-block; width: 8px; height: 8px; margin-inline-start: var(--s2);
+.settings h2[data-edited]::after { content: ''; content: '' / ' Unsaved'; display: inline-block; width: 8px; height: 8px; margin-inline-start: var(--s2);
   border-radius: 50%; background: var(--label-2); vertical-align: middle; }
 /* narrow: the full-width Save floats over the form only once there is something to save */
 @container app (width < 800px) { .savebar .btn { width: 100%; } .savebar .btn:disabled { visibility: hidden; } }

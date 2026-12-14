@@ -48,18 +48,42 @@ function needs(d, ready = () => true) {
 
 // Edits not yet saved outlive a visit to another screen of Settings: what was typed, its refusal, the config it was typed over
 const SECTION = /^#\/settings(\/|$)/;
-let draft = null, shown = null;  // shown: reads the draft from the Settings form while it is on screen
+let draft = null, shown = null, prompt = null;  // shown: reads the draft from the Settings form while it is on screen
 const pending = () => { const d = shown ? shown() : draft; return d && Object.keys(d.fields).length ? d : null; };
 addEventListener('beforeunload', e => { if (pending()) e.preventDefault(); });
 guard(async to => {
+  if (prompt?.open) prompt.close();
+  prompt = null;
   const d = pending();
   if (!d || SECTION.test(to)) return true;
-  const s = sheet('Save Changes to Settings?', `<div class="stack"><button class="btn primary block lg">Save Changes</button>
+  const pw = 'proxy_auth_header' in d.fields || 'proxy_auth_from' in d.fields;
+  const s = sheet('Save Changes to Settings?', `${pw ? `<div class="group">${password()}</div>` : ''}<div class="stack">
+    <button class="btn primary block lg">Save Changes</button>
     <button class="btn danger block lg" type="button" data-close value="discard">Discard Changes</button>
-    <button class="btn block lg" type="button" data-close>Continue Editing</button></div>`, { cancel: '', submit: () => save(d.baseConfig, 'settings', d.fields) });
+    <button class="btn block lg" type="button" data-close>Continue Editing</button></div>`, {
+    cancel: '',
+    submit: async f => {
+      try {
+        await save(d.baseConfig, 'settings', d.fields, pw ? { password: f.password.value } : {});
+      } catch (err) {
+        const names = Object.keys(d.fields), at = err.status === 400 && names.length === 1 ? names[0] : '';
+        d.fieldErrors = [[at, err.message]];
+        if (d.form) { unrefuse(d.form); refuse(d.form, err.message, at); }
+        else draft = d;
+        throw err;
+      }
+    },
+  });
+  if (pw) needs(s);
+  prompt = s;
   const choice = await new Promise(resolve => s.addEventListener('close', () => resolve(s.returnValue), { once: true }));
-  if (choice) draft = null;
+  if (prompt === s) prompt = null;
+  if (choice) draft = shown = null;
   return !!choice;
+}, () => {
+  draft = shown = null;
+  if (prompt?.open) prompt.close();
+  prompt = null;
 });
 
 // What went wrong saving shows beside the one field it is about, else above Save
@@ -452,11 +476,11 @@ export function render(root) {
     const fields = edits(form, config.settings), fieldErrors = [...form.querySelectorAll('.fnote.bad')]
       .map(p => [p.closest('.fcell')?.querySelector('[name]')?.name || '', p.textContent]);
     for (const k in saving) if (fields[k] === saving[k]) delete fields[k];
-    return { fields, fieldErrors, baseConfig: config };
+    return { fields, fieldErrors, baseConfig: config, form };
   };
   load();
   return () => {
-    draft = SECTION.test(location.hash) ? shown() : null;
+    draft = shown && SECTION.test(location.hash) ? shown() : null;
     shown = null;
     alive = false;
   };
