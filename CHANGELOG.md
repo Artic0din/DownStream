@@ -272,6 +272,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Settings keeps edits you have not saved yet.** Visiting another Settings screen, or adding, editing or removing
+  an extra Sonarr or a worker, no longer clears them or your Service Routing choices, and leaving Settings asks whether
+  to save or discard them. A save refused after you left Settings keeps its edits for your return. Download Options
+  keeps what you type while a save is on its way. (#145)
 - **Instant updates follow a Sonarr you rename, move or remove in Settings.** Renaming another Sonarr or changing its
   address no longer needs Set Up Instant Updates again, and removing one takes DownStream's webhook out of that Sonarr
   instead of leaving it failing. (#182)
