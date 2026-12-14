@@ -14416,6 +14416,7 @@ def test_languages_lists_files_without_an_accepted_or_the_preferred_audio(tmp_pa
         and found[12]["forced"] == ["fr"]
     )
     assert found[13]["lacks"] == "accepted" and found[13]["audio"] == ["de"]
+    assert found[13]["episodeFileId"] == 103  # the file Download Again may replace (#248)
     # a double episode: one file, two episodes of Sonarr's, each listed
     eps.append(
         {

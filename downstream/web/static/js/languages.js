@@ -1,6 +1,6 @@
 // Languages (#459): the files the last check found without an accepted audio language or without the preferred one,
 // with Check and Stop; and the audio questions waiting on a file from another source (the inbox's confirm-audio items).
-import { LATE, S as library, api, ask, busy, empty, esc, failed, glyph, ic, img, language, say, skeleton, state, svc, when } from 'app';
+import { LATE, S as library, api, ask, busy, confirmed, empty, esc, failed, glyph, ic, img, language, say, skeleton, state, svc, when } from 'app';
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const names = codes => codes.map(language).join(', ');
@@ -136,9 +136,13 @@ export function render(root) {
     });
   }
 
-  function go(button) {
+  // Download Again replaces the files on disk: only once the episodes picked, as seen when asked, are confirmed; Cancel sends nothing (#248)
+  async function go(button) {
     const kind = button.dataset.go, picked = L.items.filter(i => i.lacks === kind && sel.has(i.episodeId)), episodeIds = picked.map(i => i.episodeId);
-    const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : () => api('/api/ui/download', { episodeIds, replace: true });
+    const episodeFileIds = Object.fromEntries(picked.filter(i => i.episodeFileId).map(i => [i.episodeId, i.episodeFileId]));  // the files seen: none newer replaced
+    if (kind !== 'preferred' && (!await confirmed(`Replace ${plural(picked.length, 'Episode', 'Episodes')}?`, 'Replace',
+      `Replaces the file on disk of ${picked.map(i => `${i.series} ${i.sxxeyy}`).join(', ')}.`) || !alive)) return;
+    const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : () => api('/api/ui/download', { episodeIds, replace: true, episodeFileIds });
     press(button, kind === 'preferred' ? 'Watching' : 'Queuing', call, error => {
       if (error) {
         err.go = { title: kind === 'preferred' ? 'Not Watched' : 'Not Queued', text: error.message };
@@ -150,7 +154,7 @@ export function render(root) {
       episodeIds.forEach(id => sel.delete(id));
       // shortcut: the list is the last check's; downloaded again, an episode shows there until the next check
       if (kind === 'preferred') picked.forEach(i => { i.waiting = true; });
-      else L.items = L.items.filter(i => !picked.includes(i));
+      else L.items = L.items.filter(i => !episodeIds.includes(i.episodeId));  // read again while it asked: the same episodes
       draw('h1');
       say(kind === 'preferred' ? `Watching ${plural(picked.length, 'episode', 'episodes')} for ${wants(picked)}` : `${plural(picked.length, 'episode', 'episodes')} queued`);
     });

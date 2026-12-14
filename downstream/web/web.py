@@ -12154,6 +12154,7 @@ def scan_languages() -> None:
                                     "tvdbId": tvdb,
                                     "series": serie["title"],
                                     "episodeId": e["id"],
+                                    "episodeFileId": f.get("id"),  # Download Again replaces only this file (#248)
                                     "season": e["seasonNumber"],
                                     "number": e["episodeNumber"],
                                     "sxxeyy": f"S{e['seasonNumber']:02}E{e['episodeNumber']:02}",

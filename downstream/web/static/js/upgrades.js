@@ -1,6 +1,6 @@
 // Upgrades (#458): every episode whose file is below its ladder where the service now has better, across the series of the
 // main Sonarr, and the check that finds them. The ticked ones download again, replacing their file.
-import { S, LATE, api, busy, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
+import { S, LATE, api, busy, confirmed, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
 import { amb, ask, fill, ladderOf, mini, pages, plural } from './series.js';
 
 const BACK = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
@@ -112,22 +112,27 @@ export function render(root) {
     draw();
     return LATE;
   });
-  // One download per series, each replacing its files; a refusal stops the rest, and what was queued before it stays queued.
-  // Each sends the file its finds were checked against: the server refuses to replace one Sonarr has changed since (#535)
-  const download = button => busy(button, 'Downloading', async () => {
-    const groups = bySeries().map(list => list.filter(i => picked.has(i.episodeId)).map(i => i.episodeId)).filter(g => g.length);
-    const files = ids => Object.fromEntries(U.items.filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
-    const { queued, refusal, words } = await ask(groups, { replace: true, files });
-    if (gone) return LATE;
-    queued.forEach(id => { sent.add(id); picked.delete(id); });
-    refused = refusal;
-    say(words);
-    draw();
-    const at = document.activeElement;
-    if (!root.contains(at) || at.disabled) root.querySelector('h1').focus();  // Download gone or off with the last tick
-    load();
-    return LATE;
-  });
+  // One download per series, each replacing its files once the episodes it replaces are seen and confirmed; Cancel sends nothing (#248).
+  // A refusal stops the rest, and what was queued before it stays queued. Each sends the file its finds were checked against, as
+  // seen when asked: the server refuses to replace one Sonarr has changed since (#535)
+  const download = async button => {
+    const items = U.items, groups = bySeries().map(list => list.filter(i => picked.has(i.episodeId)).map(i => i.episodeId)).filter(g => g.length);
+    const files = ids => Object.fromEntries(items.filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
+    const chosen = items.filter(i => picked.has(i.episodeId)), names = chosen.map(i => [i.series, i.sxxeyy, i.title].filter(Boolean).join(' '));
+    if (!await confirmed(`Upgrade ${plural(chosen.length, 'Episode', 'Episodes')}?`, 'Upgrade', `Upgrades the file on disk of ${names.join(', ')}.`) || gone) return;
+    return busy(button, 'Downloading', async () => {
+      const { queued, refusal, words } = await ask(groups, { replace: true, files });
+      if (gone) return LATE;
+      queued.forEach(id => { sent.add(id); picked.delete(id); });
+      refused = refusal;
+      say(words);
+      draw();
+      const at = document.activeElement;
+      if (!root.contains(at) || at.disabled) root.querySelector('h1').focus();  // Download gone or off with the last tick
+      load();
+      return LATE;
+    });
+  };
 
   root.addEventListener('change', e => {
     if (!e.target.matches('.tick')) return;
