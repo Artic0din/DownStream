@@ -839,6 +839,23 @@ def test_the_movie_routes_need_a_signed_in_page_never_an_api_key(page):
     assert status == 200 and "The Matrix" in text and KEY not in text
 
 
+def test_an_import_that_ends_while_radarr_answers_leaves_api_movies_on_the_count_before_it(page, monkeypatch):
+    web, run = page
+
+    def listing(*a):
+        web.movies.imports_ended += 1  # an import ends while /api/movies waits on Radarr
+        return []
+
+    monkeypatch.setattr(web.movies, "listing", listing)
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        return await (await browser.get("/api/movies", headers=PAGE)).json()
+
+    assert run(steps) == {"radarr": True, "movies": [], "ended": 0}
+    assert web.movies.imports_ended == 1  # the stream's 1 differs from 0: the screen loads again
+
+
 @responses.activate
 def test_a_movies_setup_is_checked_and_saved_at_once_keeping_its_options(page, monkeypatch):
     web, run = page
