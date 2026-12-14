@@ -559,3 +559,78 @@ async def test_numeric_user_key_enforces_policy_and_remote_only_hides_download_r
             await client.post("/api/maintenance/clear-cache", headers={"X-Secret-Key": "remote-only-key"})
         ).status == 404
         assert (await client.get("/api/docs/swagger.json", headers={"X-Secret-Key": "remote-only-key"})).status == 404
+
+
+async def test_invalid_serve_limits_never_fall_back_to_unlimited_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Issue #89: a mistyped rate limit refuses its key on startup and live sync, and fails a reload."""
+    import yaml
+
+    from downstream.downloader.core import config as core_config_mod
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        core_config_mod.config,
+        "serve",
+        {
+            "api_secret": "master-secret",
+            "tiers": {"gold": {"rate_limit": "100"}},
+            "users": {
+                "issue89-quoted": {"username": "quoted", "rate_limit": "100"},
+                "issue89-tiered": {"username": "tiered", "tier": "gold"},
+                "issue89-good": {"username": "good", "rate_limit": 1},
+                "issue89-own": {"username": "own", "tier": "gold", "rate_limit": 2},  # its own limit wins
+            },
+        },
+    )
+    app = create_app(
+        ui_routes=web_mod.UI_ROUTES,
+        v1_routes=web_mod.V1_ROUTES,
+        ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+        v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+        ui_security_headers=web_mod.security_headers,
+        serve_widevine=False,
+        serve_playready=False,
+        enable_dashboard=False,
+    )
+    assert set(app["config"]["users"]) == {"master-secret", "issue89-good", "issue89-own"}
+
+    async with TestClient(TestServer(app)) as client:
+
+        async def health(key: str) -> int:
+            return (await client.get("/api/health", headers={"X-Secret-Key": key})).status
+
+        assert await health("issue89-quoted") == 401
+        assert await health("issue89-tiered") == 401
+        assert await health("issue89-good") == 200
+        # Its valid limit of 1 request an hour still holds (health checks are not counted).
+        first = await client.get("/api/services", headers={"X-Secret-Key": "issue89-good"})
+        assert first.status != 429 and first.headers.get("X-RateLimit-Limit") == "1"
+        assert (await client.get("/api/services", headers={"X-Secret-Key": "issue89-good"})).status == 429
+
+        # 1. Live sync after an in-memory edit refuses a key whose limit breaks, and serves a fixed one again.
+        users = core_config_mod.config.serve["users"]
+        users["issue89-good"]["rate_limit"] = "5"
+        users["issue89-quoted"]["rate_limit"] = 5
+        app["_reload_serve_config"]()
+        assert await health("issue89-good") == 401
+        assert await health("issue89-quoted") == 200
+        # The api_secret's own broken entry refuses it too, instead of re-adding it as an unlimited default user.
+        core_config_mod.config.serve["users"]["master-secret"] = {"username": "master", "rate_limit": "9"}
+        app["_reload_serve_config"]()
+        assert await health("master-secret") == 401
+        assert await health("issue89-quoted") == 200
+
+        # 2. A reload from disk validates the same way and keeps the running config.
+        cfg_file = tmp_path / "downstream.yaml"
+        cfg_file.write_text(
+            yaml.safe_dump(
+                {"serve": {"api_secret": "master-secret", "users": {"k": {"username": "u", "rate_limit": "100"}}}}
+            ),
+            encoding="utf-8",
+        )
+        outcome = app["server_runtime"].reload_from_path(cfg_file)
+        assert outcome.applied is False
+        assert "serve.users.u.rate_limit" in (outcome.error or "")
+        assert await health("issue89-quoted") == 200

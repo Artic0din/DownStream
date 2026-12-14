@@ -2,6 +2,7 @@ import atexit
 import os
 import socket
 import tempfile
+import threading
 
 import pytest
 
@@ -46,3 +47,28 @@ def push_example_resolves(monkeypatch):
         return real(host, port, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+# asyncio's own default pool and the one web.configure_executor installs in its place.
+_DEFAULT_EXECUTOR_THREADS = ("asyncio_", "downstream-io")
+
+
+@pytest.fixture(autouse=True)
+def no_engine_bridge_on_the_default_executor(monkeypatch):
+    """Fail a test whose code blocks a default-executor thread on a SyncEngine call (#89).
+
+    The in-process Engine runs its own blocking steps on that pool, so enough such callers at once starve it.
+    """
+    from downstream.downloader.core.engine.sync_adapter import LoopBridge
+
+    blocked: list[str] = []
+    run = LoopBridge.run
+
+    def guarded(self, coro, timeout=120.0):
+        if threading.current_thread().name.startswith(_DEFAULT_EXECUTOR_THREADS):
+            blocked.append(threading.current_thread().name)
+        return run(self, coro, timeout)
+
+    monkeypatch.setattr(LoopBridge, "run", guarded)
+    yield
+    assert not blocked, "SyncEngine called on a default-executor thread: run the caller with web._run_ui_sync"

@@ -482,3 +482,28 @@ def test_autoreview_r1_reload_and_runtime_edge_cases(
     assert cli_res.exit_code == 0, cli_res.output
     route_paths = {r.canonical for r in captured_cdm_remote["app"].router.resources()}
     assert "/api/session/create" in route_paths
+
+
+@pytest.mark.parametrize(
+    ("tiers", "tier", "problem"),
+    [
+        ({"gold": {"rate_limit": 5}}, 5, "serve.users.u.tier must be a string"),
+        ("gold", "gold", "serve.tiers must be a mapping"),
+        ({"gold": "fast"}, "gold", "serve.tiers.gold must be a mapping"),
+    ],
+)
+def test_unvalidated_serve_refuses_a_key_with_a_malformed_tier(
+    tiers: object, tier: object, problem: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#89: the unified startup fallback and live sync refuse such a key rather than serve it with no limit."""
+    from downstream.downloader.core.server_runtime import prepare_serve_config
+
+    prepared = prepare_serve_config(
+        {"tiers": tiers, "users": {"bad-key": {"username": "u", "tier": tier}, "ok-key": {"username": "ok"}}},
+        app_config=config,
+        validate=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+    assert set(prepared.serve_config["users"]) == {"ok-key"}
+    assert problem in caplog.text

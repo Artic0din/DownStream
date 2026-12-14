@@ -126,7 +126,10 @@ def _coord_downloads_dir(coord: JobCoordinator | None = None) -> Path:
     return sonarr_sync.DOWNLOADS if _is_default_coord(coord) else coord.settings_snapshot().downloads  # type: ignore[union-attr]
 
 
-_UI_BRIDGE_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="downstream-ui-sync")
+# Sized like configure_executor's default pool, which these SyncEngine bridge callers used to share with the Engine.
+_UI_BRIDGE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=max(16, (os.cpu_count() or 2) * 4), thread_name_prefix="downstream-ui-sync"
+)
 _DEFAULT_ALL_SERVICES = sonarr_sync.all_services
 
 
@@ -3592,7 +3595,7 @@ async def watch_prechecks():
     while True:
         try:
             if read_config()["auth"] and sonarr_sync.SONARR:
-                await asyncio.to_thread(precheck, datetime.now(timezone.utc))
+                await _run_ui_sync(precheck, datetime.now(timezone.utc))
         except Exception as e:  # Sonarr down for a moment: next round
             print(f"Check before release: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(600)
@@ -4049,7 +4052,7 @@ async def confirm_audio(request):
             if reserved and batch is not None:
                 (sonarr_sync.release_reserved_start if is_default else coord.release_reserved_start)(batch)
 
-    await asyncio.to_thread(answer)
+    await _run_ui_sync(answer)
     return web.json_response({"ok": True})
 
 
@@ -4058,7 +4061,7 @@ async def watch_upgrades():
     while True:
         try:
             if read_config()["auth"] and sonarr_sync.SONARR and sonarr_sync.UPGRADES_FILE.exists():
-                await asyncio.to_thread(check_upgrades, datetime.now(timezone.utc))
+                await _run_ui_sync(check_upgrades, datetime.now(timezone.utc))
         except Exception as e:
             print(f"Language upgrades: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(3600)
@@ -4255,7 +4258,7 @@ async def watch_health():
     while True:
         try:
             if read_config()["auth"]:  # nothing to watch before the setup is done
-                await asyncio.to_thread(check_health)
+                await _run_ui_sync(check_health)
         except Exception as e:
             print(f"Health check: {e}", flush=True)
         await asyncio.sleep(HEALTH_EVERY)
@@ -4445,7 +4448,7 @@ async def watch_alerts(coordinator: JobCoordinator | None = None):
                     await asyncio.to_thread(sonarr_sync.send_held, read_config()["notifications"])
                     if not last or datetime.now(timezone.utc) - last > timedelta(hours=1):
                         last = datetime.now(timezone.utc)
-                        await asyncio.to_thread(check_alerts)
+                        await _run_ui_sync(check_alerts)
             else:
                 assert coordinator is not None
                 cfg = read_config(coordinator)
@@ -5188,7 +5191,7 @@ async def cdm_action(request):
             await asyncio.to_thread(note_cdm_test, f"{body.get('kind')}:{body.get('name')}", None)
         if saved is not None:
             saved_route, saved_state = saved
-            routes = await asyncio.to_thread(cdm_routes_payload, saved_state, include_map=True)
+            routes = await _run_ui_sync(cdm_routes_payload, saved_state, include_map=True)
             return web.json_response(
                 {**routes, "route": saved_route.to_dict(), **({"restart": True} if not reloaded else {})}
             )
@@ -6071,7 +6074,7 @@ def clear_service_cache(tag: str) -> int:
 
 async def clear_cache_of(request):
     try:
-        freed = await asyncio.to_thread(clear_service_cache, request.match_info["tag"])
+        freed = await _run_ui_sync(clear_service_cache, request.match_info["tag"])
     except EngineError as e:
         raise web.HTTPBadGateway(text=str(e))
     clear_unwritable_cache()
@@ -6196,9 +6199,9 @@ async def stop_job(request):
                 continue
             try:
                 if is_default:
-                    await asyncio.to_thread(cancel_stop_attempt, c.get("backend"), c["job_id"])
+                    await _run_ui_sync(cancel_stop_attempt, c.get("backend"), c["job_id"])
                 else:
-                    await asyncio.to_thread(cancel_stop_attempt, c.get("backend"), c["job_id"], coordinator=coord)
+                    await _run_ui_sync(cancel_stop_attempt, c.get("backend"), c["job_id"], coordinator=coord)
             except web.HTTPBadGateway as error:
                 failed_attempts[c["job_id"]] = error
                 if c.get("childId"):
@@ -6208,7 +6211,7 @@ async def stop_job(request):
             else:
                 cancelled += 1
     if is_default:
-        cancelled += await asyncio.to_thread(
+        cancelled += await _run_ui_sync(
             stop_durable_children,
             batch,
             active_items,
@@ -6217,7 +6220,7 @@ async def stop_job(request):
             failed_items,
         )
     else:
-        cancelled += await asyncio.to_thread(
+        cancelled += await _run_ui_sync(
             stop_durable_children,
             batch,
             active_items,
@@ -6572,7 +6575,7 @@ async def pause_job(request):
             if reserved and not handoff:
                 (sonarr_sync.release_reserved_start if is_default else coord.release_reserved_start)(batch)
 
-    await asyncio.to_thread(apply)
+    await _run_ui_sync(apply)
     return web.json_response({"paused": batch in coord.paused_jobs})
 
 
@@ -6598,7 +6601,7 @@ async def pause_all_jobs(request):
                 else:
                     launch_durable_records(pending, mark_paused=False, coordinator=coord)
 
-    await asyncio.to_thread(apply)
+    await _run_ui_sync(apply)
     return web.json_response({"paused": paused})
 
 
@@ -6821,7 +6824,7 @@ async def watch_remote_logins():
     while True:
         try:
             if read_config()["auth"]:
-                await asyncio.to_thread(check_remote_logins)
+                await _run_ui_sync(check_remote_logins)
         except Exception as e:
             print(f"Remote logins: {e}", flush=True)
         await asyncio.sleep(3)
@@ -9641,7 +9644,7 @@ async def watch_service_lists():
         await asyncio.sleep(600)  # not at start: Sonarr and the services settle first
         try:
             if read_config()["auth"] and sonarr_sync.SONARR:
-                await asyncio.to_thread(refresh_service_lists, datetime.now(timezone.utc))
+                await _run_ui_sync(refresh_service_lists, datetime.now(timezone.utc))
         except Exception as e:
             print(f"Weekly service listings: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(3000)
@@ -9727,7 +9730,7 @@ async def probe(request):
             **({} if is_default else {"coordinator": coord}),
         )  # a series in another Sonarr only: its episodes there
         if is_default:
-            found = await asyncio.to_thread(
+            found = await _run_ui_sync(
                 on_sonarr,
                 inst,
                 probe_series,
@@ -9737,7 +9740,7 @@ async def probe(request):
                 True,
             )
         else:
-            found = await asyncio.to_thread(
+            found = await _run_ui_sync(
                 _run_scoped,
                 on_sonarr,
                 inst,
@@ -9754,7 +9757,7 @@ async def probe(request):
                 checked = await asyncio.to_thread(_run_scoped, keep_service_list, int(body["tvdbId"]), show, found)
             try:
                 if is_default:
-                    found["elsewhere"] = await asyncio.to_thread(
+                    found["elsewhere"] = await _run_ui_sync(
                         on_sonarr,
                         inst,
                         seasons_elsewhere,
@@ -9766,7 +9769,7 @@ async def probe(request):
                         found,
                     )
                 else:
-                    found["elsewhere"] = await asyncio.to_thread(
+                    found["elsewhere"] = await _run_ui_sync(
                         _run_scoped,
                         on_sonarr,
                         inst,
@@ -10460,7 +10463,7 @@ async def request_admission(
     deadline = time.monotonic() + ADMISSION_TIMEOUT
     try:
         result = await asyncio.wait_for(
-            asyncio.to_thread(
+            _run_ui_sync(
                 admit_download,
                 store,
                 normalized,
@@ -10499,7 +10502,7 @@ async def request_admission(
 
 async def run_sync_http(ids: list[int], *, coordinator: JobCoordinator | None = None, **options) -> None:
     coord_kw = {} if _is_default_coord(coordinator) else {"coordinator": coordinator}
-    result = await asyncio.to_thread(run_sync, ids, **options, **coord_kw)
+    result = await _run_ui_sync(run_sync, ids, **options, **coord_kw)
     if isinstance(result, jobs.Refused):
         raise admission_refusal(result)
 
@@ -10545,8 +10548,8 @@ async def admit_v1_download(
         else:
             result = await asyncio.to_thread(store.check_admission, normalized)
             if result is None:
-                await asyncio.to_thread(check_new_job)
-                result = await asyncio.to_thread(run_sync, ids, **options, **coord_kw)
+                await _run_ui_sync(check_new_job)
+                result = await _run_ui_sync(run_sync, ids, **options, **coord_kw)
     except jobs.LegacyQueueConversionError:
         raise admission_refusal(jobs.ADMISSION_MIGRATION_REFUSAL) from None
     except jobs.JobStoreError:
@@ -10691,7 +10694,7 @@ async def admit_v1_audio_groups(
         cancelled = threading.Event()
         deadline = time.monotonic() + ADMISSION_TIMEOUT
         operation = asyncio.create_task(
-            asyncio.to_thread(
+            _run_ui_sync(
                 admit_v1_grouped_downloads,
                 groups,
                 check_new_job,
@@ -10967,9 +10970,9 @@ async def direct_download(body: dict, *, coordinator: JobCoordinator | None = No
     assert active is not None
     coord_kw = {} if is_default else {"coordinator": active}
     if body.get("retry") is True:
-        result = await asyncio.to_thread(direct_retry, body, **coord_kw)
+        result = await _run_ui_sync(direct_retry, body, **coord_kw)
     else:
-        normalized = await asyncio.to_thread(direct_request, body, **coord_kw)
+        normalized = await _run_ui_sync(direct_request, body, **coord_kw)
         store = await asyncio.to_thread(sonarr_sync.job_store if is_default else active.job_store)
         await asyncio.to_thread(
             sonarr_sync.ensure_durable_store_migrated if is_default else active.ensure_migrated,
@@ -11248,7 +11251,7 @@ async def _submit_download(coord: JobCoordinator, body: dict):
     if retry and previous:
         if jobs.activity_retry_duplicate(previous, normalized):
             return web.json_response({"running": True, "outcome": "already_queued", "job_id": batch})
-        await asyncio.to_thread(check_new_job)
+        await _run_ui_sync(check_new_job)
         task = asyncio.create_task(
             retry_download(
                 store,
@@ -11323,7 +11326,7 @@ async def retry_download(
             if not reserved:
                 reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
             reserved = False
-            await asyncio.to_thread(
+            await _run_ui_sync(
                 start_admitted_retry_groups,
                 jobs.Added(batch),
                 retry_groups,
@@ -11342,7 +11345,7 @@ async def retry_download(
                 if not reserved:
                     reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
                 reserved = False
-                await asyncio.to_thread(
+                await _run_ui_sync(
                     start_admitted_download,
                     jobs.Added(batch),
                     list(reversed(remaining)),
@@ -11892,7 +11895,7 @@ async def upgrade_groups(_):
             {"group": t, "where": w, "series": ids} for (t, w), ids in sorted(out.items(), key=lambda x: -len(x[1]))
         ], none
 
-    groups, none = await asyncio.to_thread(found)
+    groups, none = await _run_ui_sync(found)
     return web.json_response({"groups": groups, "none": none})
 
 
@@ -12402,7 +12405,7 @@ async def watch_upgrade_checks():
         await asyncio.sleep(300)  # not at start: Sonarr and the services settle first
         try:
             if read_config()["auth"] and sonarr_sync.SONARR and not upgrade_scan["running"]:
-                await asyncio.to_thread(run_scheduled_upgrades, datetime.now(timezone.utc))
+                await _run_ui_sync(run_scheduled_upgrades, datetime.now(timezone.utc))
         except Exception as e:
             print(f"Scheduled upgrades check: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(3300)
@@ -14689,9 +14692,9 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
 async def restore_queue(app):
     coordinator = app.get("_coordinator") if app is not None else None
     if coordinator is None or coordinator is sonarr_sync.COORDINATOR:
-        await asyncio.to_thread(resume_queue)
+        await _run_ui_sync(resume_queue)
     else:
-        await asyncio.to_thread(resume_queue, coordinator)
+        await _run_ui_sync(resume_queue, coordinator)
 
 
 async def watch_queue(coordinator: JobCoordinator | None = None):
