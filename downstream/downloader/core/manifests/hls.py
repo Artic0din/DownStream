@@ -1355,25 +1355,32 @@ class HLS:
         return tuple(timescales)
 
     @classmethod
+    def _video_stsds(cls, moov: bytes) -> list[tuple[int, int] | None]:
+        """The body and end of each video trak's stsd in `moov` trak order, matching FFmpeg's ``v:N`` output stream
+        indices, or None for a video trak without a readable stsd."""
+        stsds: list[tuple[int, int] | None] = []
+        for kind, body, end in walk(moov):
+            if kind != b"trak":
+                continue
+            handler: bytes | None = None
+            stsd: tuple[int, int] | None = None
+            for inner, start, stop in walk(moov, body, end):
+                if inner == b"hdlr" and start + 12 <= stop:
+                    handler = moov[start + 8 : start + 12]
+                elif inner == b"stsd" and start + 16 <= stop:
+                    stsd = (start, stop)
+            fourcc = moov[stsd[0] + 12 : stsd[0] + 16] if stsd else b""
+            if handler == b"vide" or (handler is None and fourcc in cls._VISUAL_SAMPLE_ENTRIES):
+                stsds.append(stsd)
+        return stsds
+
+    @classmethod
     def _video_codecs(cls, path: Path) -> tuple[bytes, ...]:
         """Visual sample-entry FourCCs in ``moov`` ``trak`` order, matching FFmpeg's ``v:N`` output stream indices."""
         moov = read_top_level_box(path, b"moov")
         if moov is None:
             return ()
-        codecs: list[bytes] = []
-        for kind, body, end in walk(moov):
-            if kind != b"trak":
-                continue
-            handler: bytes | None = None
-            fourcc = b""
-            for inner, start, stop in walk(moov, body, end):
-                if inner == b"hdlr" and start + 12 <= stop:
-                    handler = moov[start + 8 : start + 12]
-                elif inner == b"stsd" and start + 16 <= stop:
-                    fourcc = moov[start + 12 : start + 16]
-            if handler == b"vide" or (handler is None and fourcc in cls._VISUAL_SAMPLE_ENTRIES):
-                codecs.append(fourcc)
-        return tuple(codecs)
+        return tuple(moov[stsd[0] + 12 : stsd[0] + 16] if stsd else b"" for stsd in cls._video_stsds(moov))
 
     @classmethod
     def concat_remux(
