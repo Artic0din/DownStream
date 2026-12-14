@@ -17,7 +17,7 @@ const ROUTES = [
   [/^#\/downloads\/upgrades$/, 'Upgrades', 'upgrades.js', 'upgrades.css'],
   [/^#\/downloads\/stats$/, 'Stats', 'stats.js', 'stats.css'],
   [/^#\/downloads\/languages$/, 'Languages', 'languages.js', 'languages.css'],
-  [/^#\/services$/, 'Services', 'services.js', 'services.css'],
+  [/^#\/services(?:\?(?<query>.*))?$/, 'Services', 'services.js', 'services.css'],
   [/^#\/services\/devices$/, 'Devices', 'devices.js', 'devices.css'],
   [/^#\/settings$/, 'Settings', 'settings.js', 'settings.css'],
   [/^#\/settings\/quality(?:\/(?<ladder>new|\d+))?$/, 'Quality', 'quality.js', 'quality.css'],
@@ -404,7 +404,7 @@ export let turn = 0;
 let leave = () => {};
 
 function shell(hash) {
-  const within = ([h]) => hash === h || hash.startsWith(`${h}/`), tab = [...SECTIONS, INBOX].find(within), here = tab?.[3]?.find(within) || tab;
+  const within = ([h]) => hash === h || hash.startsWith(`${h}/`) || hash.startsWith(`${h}?`), tab = [...SECTIONS, INBOX].find(within), here = tab?.[3]?.find(within) || tab;
   const link = (place, at) => `<a href="${place[0]}" ${place === at ? 'aria-current="page"' : ''}>${ic(place[2])}<span>${place[1]}</span></a>`;
   const side = [...SECTIONS, INBOX].map(s => link(s, here) + (s[3] ? `<div class="kids" role="group" aria-label="${s[1]}">${
     s[3].map(k => link(k, here)).join('')}</div>` : '')).join('');

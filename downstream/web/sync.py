@@ -2071,11 +2071,11 @@ def _authentication_setup_control(service: str) -> tuple[dict, dict]:
     for _, control in configured_controls(config):
         if control.get("service") == service:
             return control, config
-    raise ValueError(f"Configure a {service} series before signing in")
+    return {"service": service}, config  # no series yet: the service's own and the global defaults sign it in
 
 
 def start_authentication_setup(service: str, backend: str = "") -> dict:
-    """Start or reuse one sign-in-only provider authentication session for a configured service."""
+    """Start or reuse one sign-in-only provider authentication session for a service."""
     if not AUTHENTICATION_SERVICE_RE.fullmatch(service) or (
         backend and not AUTHENTICATION_BACKEND_RE.fullmatch(backend)
     ):
