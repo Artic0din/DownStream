@@ -218,3 +218,45 @@ def test_reload_check_reads_a_failed_service_from_its_source(service_dir: Path, 
     (bar / "__init__.py").write_text("class BAR:\n    ALIASES = ('foo3',)\n")
     # A working service keeps an alias the failed one claims too, should the retry fail again.
     assert services.CandidateServiceMetadata([init, bar / "__init__.py"]).get_tag("foo3") == "BAR"
+
+
+def test_restart_loads_a_same_size_edit_made_within_the_same_second(service_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    """Bytecode is checked by whole-second mtime and size, so an equal-length edit must not reuse the cached .pyc."""
+    monkeypatch.setattr("sys.dont_write_bytecode", False)
+    init = service_dir / "FOO" / "__init__.py"
+    stamp = int(time.time())
+    write_service(service_dir, 1)
+    os.utime(init, (stamp, stamp))
+    assert services.reload_services(["FOO"]) == []
+    assert list((service_dir / "FOO" / "__pycache__").glob("*.pyc"))
+
+    write_service(service_dir, 2)
+    os.utime(init, (stamp, stamp))
+    assert drained_restart(monkeypatch) == ("FOO",)
+    assert services.MODULES["FOO"].VERSION == 2
+    assert services.Services.get_tag("foo2") == "FOO"
+
+
+def test_reload_check_refuses_server_accounts_under_an_alias_the_edit_renamed(service_dir: Path, tmp_path: Path):
+    """An edit that renames a statically declared alias drops the old one, so a pool keyed on it fails validation."""
+    from types import SimpleNamespace
+
+    from downstream.downloader.core.api.auth_policy import validate_server_accounts
+
+    cookies = tmp_path / "cookies"
+    (cookies / "FOO").mkdir(parents=True)
+    (cookies / "FOO" / "main.txt").write_text("# Netscape HTTP Cookie File\n")
+    write_service(service_dir, 2)  # foo1 -> foo2
+    init = service_dir / "FOO" / "__init__.py"
+
+    def check(alias: str) -> dict:
+        cfg = SimpleNamespace(
+            serve={"server_accounts": {alias: {"main": "global"}}},
+            credentials={},
+            directories=SimpleNamespace(services=[service_dir], cookies=cookies, data=tmp_path / "data"),
+        )
+        return validate_server_accounts(cfg, candidate_services=services.CandidateServiceMetadata([init]))
+
+    assert check("foo2") == {"foo2": {"main": "global"}}
+    with pytest.raises(ValueError, match=r"server_accounts\.foo1\.main"):
+        check("foo1")
