@@ -13053,3 +13053,71 @@ def test_overlapping_listing_failure_cannot_hide_conflicts(tmp_path, monkeypatch
     monkeypatch.setattr(sync, "find_by_title", slow)
     assert sync.wrong_number(show, ep, "S01E01", run) == {}
     assert sync.service_listing(show, ep, run) == conflict
+
+
+def test_earlier_listing_finishes_during_a_later_failed_fetch(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    conflict = {"listed": ["S01E01"], "number_conflicts": [101]}
+    entered, both = threading.Event(), threading.Barrier(2, timeout=5)
+
+    def lookup(*_):
+        first = not entered.is_set()
+        entered.set()
+        both.wait()
+        if first:
+            return conflict
+        earlier.result(timeout=5)  # the first success has been published before the later failure
+        return None
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        earlier = pool.submit(sync.service_listing, show, ep, None)
+        assert entered.wait(5)
+        later = sync.service_listing(show, ep, None)
+    assert earlier.result() == later == conflict
+    assert sync.service_listing(show, ep, None) == conflict
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_pause_during_listing_holds_conflicts_until_resume_or_stop(tmp_path, monkeypatch, stop):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual", batch="batch")
+    coord = run.coordinator
+    waiting = threading.Event()
+    wait = coord.slots.wait
+
+    def mark_wait(*args, **kwargs):
+        waiting.set()
+        return wait(*args, **kwargs)
+
+    def pause(*_):
+        coord.pause_job("batch", True)
+        return {"listed": ["S01E01"], "number_conflicts": [101]}
+
+    monkeypatch.setattr(sync, "find_by_title", pause)
+    monkeypatch.setattr(coord.slots, "wait", mark_wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(sync.wrong_number, show, ep, "S01E01", run)
+        try:
+            assert waiting.wait(3)
+            assert not result.done()
+            if stop:
+                coord.stop_waiting_runs([run.id])
+            else:
+                coord.pause_job("batch", False)
+            if stop:
+                with pytest.raises(sync.JobFailed) as caught:
+                    result.result(timeout=3)
+                assert caught.value.status == "cancelled"
+            else:
+                assert result.result(timeout=3) == {}
+        finally:
+            coord.pause_job("batch", False)

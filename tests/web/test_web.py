@@ -14578,7 +14578,10 @@ def test_the_api_takes_the_services_own_numbering_and_decides_the_audio_upgrade(
     stale = json.loads(current)
     stale["74796"]["matching"] -= 1
     web.write_atomic(web.SERVICE_LISTS, json.dumps(stale))
-    assert web.sonarr_codes_of_service(74796, ["S04E05"]) == ({}, ["S04E05"])
+    assert web.sonarr_codes_of_service(74796, ["S04E05", "S04E06", "S04E07"]) == (
+        {"S04E06": "S17E46", "S04E07": "S17E47"},
+        ["S04E05"],
+    )
     web.write_atomic(web.SERVICE_LISTS, current)
     found, missing = web.sonarr_codes_of_service(74796, ["S04E05", "S04E06", "S04E07", "S09E09"])
     assert found == {
