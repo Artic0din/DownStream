@@ -830,6 +830,8 @@ class JobCoordinator:
                 job["episodes"].insert(job.get("at", 0), ep)
             else:
                 job["episodes"].append(ep)
+            if (grouped := job.get("grouped")) is not None:
+                grouped.discard(ep["id"])
             self.waiting[card["id"]] = job["stubs"][card["id"]] = card
             return True
 

@@ -6472,7 +6472,7 @@ def import_episode(ep: dict, out: Path, replace: bool = False, *, covered: list[
                 except (requests.Timeout, requests.ConnectionError) as e:
                     # It may have taken it and imported all the same: the episode's file says, before asking again
                     time.sleep(IMPORT_RETRY_WAIT)
-                    if imported_file(before):
+                    if imported_file(before, settle_polls=IMPORT_SETTLE_POLLS):
                         trace(
                             f"Sonarr did not answer the import ({type(e).__name__}), but the episode has its new file: imported"
                         )
@@ -6514,6 +6514,7 @@ def import_episode(ep: dict, out: Path, replace: bool = False, *, covered: list[
 
 
 IMPORT_WAIT, IMPORT_POLL = 300, 3  # seconds
+IMPORT_SETTLE_POLLS = 5  # bounded re-polls on timeout when Sonarr updated only part of a combined group so far
 IMPORT_ASKS, IMPORT_RETRY_WAIT = (
     3,
     60,
@@ -6525,21 +6526,26 @@ class NoNewFile(RuntimeError):
     """Sonarr's import command ended "completed", yet the episode has no new file."""
 
 
-def imported_file(before: dict[int, int | None]) -> int | None:
+def imported_file(before: dict[int, int | None], *, settle_polls: int = 0) -> int | None:
     """Only a single new library file shared by all covered episodes confirms an import."""
-    new = []
-    for episode_id, old in before.items():
-        now = sonarr_get(f"episode/{episode_id}")
-        file_id = now.get("episodeFileId")
-        if now.get("hasFile") and file_id and file_id != old:
-            new.append(file_id)
-    if not new:
-        return None
-    if len(new) != len(before) or len(set(new)) != 1:
+    for poll in range(settle_polls + 1):
+        new = []
+        for episode_id, old in before.items():
+            now = sonarr_get(f"episode/{episode_id}")
+            file_id = now.get("episodeFileId")
+            if now.get("hasFile") and file_id and file_id != old:
+                new.append(file_id)
+        if not new:
+            return None
+        if len(new) == len(before) and len(set(new)) == 1:
+            return new[0]
+        if len(set(new)) == 1 and poll < settle_polls:
+            time.sleep(IMPORT_POLL)
+            continue
         raise RuntimeError(
             "Sonarr did not confirm one new file for all combined episodes. Check Activity before retrying."
         )
-    return new[0]
+    return None
 
 
 def wait_for_import(ep: dict, command_id: int | None, old_file: int | None, *, before: dict | None = None) -> None:
@@ -7232,6 +7238,7 @@ def sync(
         job = {
             "episodes": episodes,
             "stubs": {},
+            "grouped": set(),
             "closed": False,
             "replace": replace,  # the rest: to pick it up after a restart
             "kind": kind,
@@ -7818,7 +7825,9 @@ def _run_episodes_in_context(
             run.say(f"{label}: not imported, the library keeps its file: {e}")
             changed = isinstance(e, FileChanged)  # each reason a whole text, for tools/i18n/extract.py to find
             if changed:  # Upgrades would take this download's answer for the file Sonarr imported meanwhile
-                forget_download_answer(ep["id"])
+                for member in ep.get("_covered") or [ep]:
+                    if member.get("id"):
+                        forget_download_answer(member["id"])
             run.finish(
                 "kept",
                 f"Not replaced: {e}" if changed else f"Not better: {e}",
@@ -7875,7 +7884,9 @@ def _run_episodes_in_context(
         if not videos_in(out):
             shutil.rmtree(out, ignore_errors=True)  # Sonarr moved the file: nothing left to keep
         if not instance():  # the daily check asks the main Sonarr: another one's episodes are not its
-            note_upgrade(ep, show, run.card.get("serviceEpisode") or sxxeyy, lacking)
+            service_ep = run.card.get("serviceEpisode") or sxxeyy
+            for member in ep.get("_covered") or [ep]:
+                note_upgrade(member, show, service_ep, lacking)
         if lacking:
             run.say(
                 f"{label}: no {lacking} audio yet. The service is checked once a day, and the episode is downloaded again when it comes"
@@ -7930,7 +7941,12 @@ def _run_episodes_in_context(
     counted = threading.Lock()  # failures, counted by both
     finisher = threading.Thread(target=finishing_loop, daemon=True)
     finisher.start()
-    grouped = set()
+    with coord.jobs_lock:
+        worker = next(
+            (j for j in coord.batch_jobs.get(batch or "", []) if j["episodes"] is episodes),
+            None,
+        )
+        grouped = worker.setdefault("grouped", set()) if worker is not None else set()
 
     try:
         ep_iter = job_episodes(episodes, batch) if is_default else job_episodes(episodes, batch, coordinator=coord)
@@ -7941,7 +7957,8 @@ def _run_episodes_in_context(
                     coord.waiting.pop(key, None)
                 taken_out = (batch, key) in coord.unqueued
                 coord.unqueued.discard((batch, key))
-            if taken_out or ep["id"] in grouped:
+                already_grouped = ep["id"] in grouped
+            if taken_out or already_grouped:
                 continue  # removed or already handled by a combined file
             durable = _coord_durable_child(batch, ep["id"], (instance() or {}).get("name"), coordinator=coord)
             if durable and durable.state in jobs.TERMINAL_CHILD_STATES:
@@ -8062,7 +8079,8 @@ def _run_episodes_in_context(
                         )
                         continue
                 if len(group) > 1:
-                    grouped.update(m["id"] for m in group)
+                    with coord.jobs_lock:
+                        grouped.update(m["id"] for m in group)
                 if imported_map.get(((instance() or {}).get("name", ""), ep["id"]), 0) > started and (
                     not replace or len(group) > 1
                 ):  # a release burst got it since the list was made

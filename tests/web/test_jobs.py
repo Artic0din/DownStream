@@ -2070,3 +2070,17 @@ def test_reconcile_startup_propagates_combined_terminal_outcome_to_siblings(
     assert job.state in jobs.TERMINAL_JOB_STATES
     reloaded = jobs.JobStore(tmp_path / "jobs.json").get_job(BATCH)
     assert [child.state for child in reloaded.children] == [expected_state, expected_state]
+
+
+def test_combined_stopped_sibling_is_completed_when_owner_retries(store, tmp_path):
+    one, two = [jobs.episode_item(None, i) for i in (1, 2)]
+    store.admit(replace(REQUEST, items=(one, two)), job_id=BATCH)
+    store.claim_episodes(BATCH, one.id, [1, 2])
+    job = store.stop_child(BATCH, one.id)
+    assert [child.state for child in job.children] == ["stopped", "stopped"]
+    store.retry_item(BATCH, one.id)
+    store.claim_episodes(BATCH, one.id, [1, 2])
+    job = store.complete_child(BATCH, one.id)
+    assert [child.state for child in job.children] == ["completed", "completed"]
+    reloaded = jobs.JobStore(tmp_path / "jobs.json").get_job(BATCH)
+    assert [child.state for child in reloaded.children] == ["completed", "completed"]

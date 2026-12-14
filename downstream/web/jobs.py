@@ -1012,7 +1012,11 @@ def _propagate_combined_outcome(children: Sequence[JobChild], updated: JobChild)
         if peer.request.id in updated.covered_items
         and (
             peer.state == "waiting"
-            or (updated.state == "completed" and peer.state == "failed" and peer.covered_items == updated.covered_items)
+            or (
+                updated.state == "completed"
+                and peer.state in ("failed", "stopped")
+                and peer.covered_items == updated.covered_items
+            )
         )
         and not (peer.attempt_job_id or peer.submission)
         else peer

@@ -13409,3 +13409,186 @@ def test_combined_refused_claim_does_not_leave_waiting_siblings(tmp_path, monkey
     config = {"series": {111: {"service": "RTLP", "title": "https://rtl/show", "episode_map": mapping}}}
     sync.sync(config, {}, eps, manual=True, kind="manual", batch="a")
     assert [c.state for c in store.get_job("a").children] == ["failed"] * 3
+
+
+@responses.activate
+@pytest.mark.parametrize("bulk", [False, True])
+def test_combined_explicit_retry_in_open_worker_runs_instead_of_being_skipped(tmp_path, monkeypatch, bulk):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    eps = [episode(111, 1, n) for n in (1, 2, 3)]
+    responses.get(f"{SONARR}/api/v5/episode", json=eps)
+    responses.post(re.compile(re.escape(WEBHOOK)))
+    sonarr_sees_folder()
+    responses.post(f"{SONARR}/api/v5/command", json={"id": 1})
+    responses.get(f"{SONARR}/api/v5/command/1", json={"status": "completed"})
+    for n, fid in ((101, 88), (102, 88), (103, 89)):
+        responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": False, "episodeFileId": 0})
+        responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": True, "episodeFileId": fid})
+    mapping = {"S01E02": "S01E01"}
+    config = sync.read_file()
+    config["series"][111] = {"service": "RTLP", "title": "https://rtl/show", "episode_map": mapping}
+    batch = "20261214-000000-aaaaaa"
+    store = sync.job_store()
+    items = tuple(jobs.episode_item(None, e["id"]) for e in eps)
+    store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
+
+    calls, failed_once = [], [False]
+
+    def run_dl(payload, run=None):
+        calls.append(payload["wanted"][0])
+        out = Path(payload["output_dir"])
+        if payload["wanted"][0] == "S01E01" and not failed_once[0]:
+            failed_once[0] = True
+            raise EngineError(APIErrorCode.NOT_FOUND, "transient")
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"Show.{payload['wanted'][0]}.mkv").touch()
+        if payload["wanted"][0] == "S01E03":
+            targets = ("sonarr:101", "sonarr:102") if bulk else ("sonarr:101",)
+            store.retry_items(batch, targets)
+            assert sync.add_to_job(batch, eps[0], config["series"][111], first=True)
+            if bulk:
+                assert sync.add_to_job(batch, eps[1], config["series"][111])
+        return []
+
+    use_tools(monkeypatch, sync, fake_tools([], lambda *_: None, {}))
+    monkeypatch.setattr(sync, "run_job_retrying", run_dl)
+    monkeypatch.setattr(
+        sync,
+        "download_request",
+        lambda show, cfg, sx, out, engine=None: {
+            "service": "RTLP",
+            "title_id": "t",
+            "wanted": [sx],
+            "output_dir": str(out),
+        },
+    )
+    assert sync.sync(config, {}, eps, manual=True, kind="manual", batch=batch) == 1
+    assert calls == ["S01E01", "S01E03", "S01E01"]
+    assert [c.state for c in store.get_job(batch).children] == ["completed", "completed", "completed"]
+
+
+@responses.activate
+def test_combined_file_changed_forgets_download_answers_for_every_member(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    first = {**episode(111, 1, 1), "hasFile": True, "episodeFileId": 10, "checkedFileId": 10}
+    second = {**episode(111, 1, 2), "hasFile": True, "episodeFileId": 10, "checkedFileId": 10}
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    responses.get(f"{SONARR}/api/v5/episode/101", json={"hasFile": True, "episodeFileId": 10})
+    responses.get(f"{SONARR}/api/v5/episode/102", json={"hasFile": True, "episodeFileId": 11})
+    responses.post(re.compile(re.escape(WEBHOOK)))
+    sonarr_sees_folder()
+
+    def dl(out, _wanted):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "Show.S01E01-E02.mkv").touch()
+
+    use_tools(monkeypatch, sync, fake_tools([], dl, {}))
+    config = sync.read_file()
+    config["series"][111] = {"service": "RTLP", "title": "https://rtl/show", "episode_map": {"S01E02": "S01E01"}}
+    seen = sync.DATA / "upgrades_seen.json"
+    entry = {"checked": "2026-12-06T10:00:00+00:00", "file": None, "item": None, "download": True}
+    seen.write_text(json.dumps({"101": entry, "102": entry, "103": entry}))
+
+    batch = "20261214-000001-bbbbbb"
+    options = {"kind": "manual", "replace": True, "episode_file_ids": {"101": 10, "102": 10}}
+    items = (jobs.episode_item(None, 101), jobs.episode_item(None, 102))
+    sync.job_store().admit(jobs.NormalizedJobRequest(None, None, items, options), job_id=batch)
+    assert sync.sync(config, {}, [first, second], manual=True, replace=True, batch=batch) == 0
+    assert not commands()
+    assert list(json.loads(seen.read_text())) == ["103"]
+
+
+@responses.activate
+def test_combined_import_tracks_and_clears_audio_upgrades_for_every_member(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    responses.post(re.compile(re.escape(WEBHOOK)))
+    sonarr_sees_folder()
+    responses.post(f"{SONARR}/api/v5/command", json={"id": 1})
+    responses.get(f"{SONARR}/api/v5/command/1", json={"status": "completed"})
+    for n in (101, 102):
+        responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": False, "episodeFileId": 0})
+        responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": True, "episodeFileId": 88})
+
+    lang = ["eng"]
+    base = fake_tools(
+        [], lambda out, _: (out.mkdir(parents=True, exist_ok=True), (out / "Show.S01E01-E02.mkv").touch()), {}
+    )
+
+    def tools(cmd, **kw):
+        if isinstance(cmd, list) and cmd[:2] == ["mkvmerge", "-J"]:
+            payload = {
+                "container": {"properties": {"title": ""}},
+                "tracks": [{"type": "audio", "properties": {"language": lang[0]}}],
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload))
+        return base(cmd, **kw)
+
+    use_tools(monkeypatch, sync, tools)
+    config = sync.read_file()
+    config["series"][111] = {
+        "service": "RTLP",
+        "title": "https://rtl/show",
+        "audio_prefer": "fr",
+        "episode_map": {"S01E02": "S01E01"},
+    }
+    assert sync.sync(config, {}, [first, second], manual=True) == 0
+    watched = json.loads(sync.UPGRADES_FILE.read_text())
+    assert sorted(watched) == ["101", "102"]
+    assert all(watched[k]["want"] == "fr" and watched[k]["serviceEpisode"] == "S01E01" for k in ("101", "102"))
+
+    lang[0] = "fre"
+    shutil.rmtree(sync.episode_folder(first), ignore_errors=True)
+    for n in (101, 102):
+        responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": False, "episodeFileId": 0})
+        responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": True, "episodeFileId": 89})
+    assert sync.sync(config, {}, [first, second], manual=True) == 0
+    assert json.loads(sync.UPGRADES_FILE.read_text()) == {}
+
+
+@responses.activate
+def test_combined_import_timeout_settles_partial_updates_and_fails_persistent_partial(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "combined"
+    out.mkdir()
+    (out / "Show.S01E01-E02.mkv").touch()
+    sonarr_sees_folder()
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    monkeypatch.setattr(sync, "IMPORT_RETRY_WAIT", 0)
+    monkeypatch.setattr(sync, "IMPORT_POLL", 0)
+
+    posts = []
+    polls = {"n": 0}
+    mode = ["settle"]
+
+    def ep_status(ep_id):
+        if mode[0] == "persistent":
+            file_id = 88 if (ep_id == 101 and len(posts) >= 2) else 0
+            return 200, {}, json.dumps({"hasFile": bool(file_id), "episodeFileId": file_id})
+        if ep_id == 102:
+            polls["n"] += 1
+            file_id = 88 if polls["n"] >= 3 else 0
+            return 200, {}, json.dumps({"hasFile": bool(file_id), "episodeFileId": file_id})
+        file_id = 88 if polls["n"] >= 1 else 0
+        return 200, {}, json.dumps({"hasFile": bool(file_id), "episodeFileId": file_id})
+
+    for n in (101, 102):
+        responses.add_callback(responses.GET, f"{SONARR}/api/v5/episode/{n}", callback=lambda _r, eid=n: ep_status(eid))
+
+    def timeout_post(*_a, **_kw):
+        posts.append(1)
+        raise sync.requests.Timeout("slow")
+
+    monkeypatch.setattr(sync.requests, "post", timeout_post)
+    sync.import_episode(first, out, covered=[first, second])
+    assert len(posts) == 1
+
+    mode[0] = "persistent"
+    with pytest.raises(RuntimeError, match="combined"):
+        sync.import_episode(first, out, covered=[first, second])
+    assert len(posts) == 2
