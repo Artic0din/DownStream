@@ -7751,6 +7751,24 @@ NUMBERING = (
     "parts",
     "episode_name",
 )
+# The part of it that moves every episode of the series on its service, not one episode nor its file names
+SERIES_NUMBERING = ("season_map", "season_offset", "season_offset_from", "episode_offset", "parts")
+
+
+def numbering_overrides(show: dict, saved: dict, numbering: dict | None, ep: dict) -> bool:
+    """Whether a download's own numbering, not the series' saved one, says how the service numbers this episode
+    (show: the series as this episode downloads; saved: as config.yaml keeps it): the numbering cleared ({}),
+    changed for the whole series, or this episode's own entry set or taken away. Another episode's entry alone
+    leaves this one checked by its title (#126)."""
+    if numbering is None:
+        return False
+    if not numbering:  # cleared for this download: the plain numbers, as asked
+        return True
+    saved = season_page(saved, ep["seasonNumber"])  # as show is: a season's own page numbers it alone
+    sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
+    return any((show.get(k) or None) != (saved.get(k) or None) for k in SERIES_NUMBERING) or (
+        show.get("episode_map") or {}
+    ).get(sxxeyy) != (saved.get("episode_map") or {}).get(sxxeyy)
 
 
 def sync(
@@ -7771,7 +7789,7 @@ def sync(
 ) -> int:
     with on_coordinator(coordinator) as coord:
         is_default = coord is COORDINATOR
-        series = config.get("series") or {}
+        series = saved_series = config.get("series") or {}
         if numbering is not None:  # this download's own, in place of the series': the file keeps its own
             series = {
                 k: {**{o: v for o, v in show.items() if o not in NUMBERING}, **numbering} for k, show in series.items()
@@ -7861,6 +7879,7 @@ def sync(
                 batch,
                 numbering,
                 extra=extra,
+                saved_series=saved_series,
                 **coord_kw,
             )
         finally:
@@ -8778,6 +8797,7 @@ def run_episodes(
     extra: dict | None = None,
     *,
     coordinator: JobCoordinator | None = None,
+    saved_series: dict | None = None,
 ) -> int:
     with on_coordinator(coordinator) as coord:
         return _run_episodes_in_context(
@@ -8791,6 +8811,7 @@ def run_episodes(
             batch,
             numbering,
             extra,
+            saved_series,
         )
 
 
@@ -8805,10 +8826,12 @@ def _run_episodes_in_context(
     batch: str | None = None,
     numbering: dict | None = None,
     extra: dict | None = None,
+    saved_series: dict | None = None,
 ) -> int:
     is_default = coord is COORDINATOR
     imported_map = imported_at if is_default else coord.imported_at
     series = config.get("series") or {}
+    saved_series = series if saved_series is None else saved_series  # the series before this download's numbering
     failures, started = 0, time.monotonic()
 
     def finish(run: EpisodeRun, ep: dict, show: dict, out: Path, label: str, sxxeyy: str) -> None:
@@ -9415,7 +9438,7 @@ def _run_episodes_in_context(
                         # numbered apart): its title says so before anything is downloaded
                         skip_primary = False
                         if (
-                            numbering is None
+                            not numbering_overrides(show, saved_series.get(ep["series"]["tvdbId"]) or {}, numbering, ep)
                             and len(group) == 1
                             and not show.get("programmes")
                             and int(show.get("parts") or 0) <= 1
