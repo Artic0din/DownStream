@@ -52,6 +52,7 @@ from downstream.web import (
     offsite,
     options,
     servicecheck,
+    sonarr_events,
 )
 from downstream.web.files import (
     CREDENTIALS,
@@ -7360,6 +7361,198 @@ def on_sonarr(inst: dict | None, fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def event_queue(coord: JobCoordinator) -> sonarr_events.EventQueue:
+    return sonarr_events.EventQueue(coord.data_dir())
+
+
+def sonarr_event_target(name: str, coord: JobCoordinator) -> tuple[str, dict]:
+    inst = sonarr_named(name, coordinator=coord)
+    with sonarr_sync.on_coordinator(coord), sonarr_sync.on_instance(inst):
+        return sonarr_sync.sonarr_url(), sonarr_sync.sonarr_headers()
+
+
+def connect_sonarr(name: str, base: str, coord: JobCoordinator) -> None:
+    """Install a v5 connection. Sonarr tests the callback during the save."""
+    try:
+        parsed = urlparse(base)
+        if (
+            parsed.scheme not in ("https", "http")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.path.strip("/")
+            or any(c.isspace() for c in base)
+        ):
+            raise ValueError
+        _ = parsed.port
+    except ValueError:
+        raise web.HTTPBadRequest(text="Enter the DownStream address Sonarr can reach") from None
+    address, headers = sonarr_event_target(name, coord)
+    if not address or not headers.get("X-Api-Key"):
+        raise web.HTTPBadRequest(text="Save the Sonarr connection first")
+    endpoint = f"{address}/{sonarr_sync.SONARR_API}/connection"
+
+    def call(method, suffix, payload=None):
+        response = requests.request(
+            method, endpoint + suffix, headers=headers, json=payload, timeout=15, allow_redirects=False
+        )
+        if not 200 <= response.status_code < 300:
+            raise web.HTTPBadGateway(text="Sonarr could not save the connection. Check the DownStream address.")
+        return response
+
+    try:
+        schema = next((x for x in call("GET", "/schema").json() if x["implementation"] == "Webhook"), None)
+        if not schema or not {"url", "headers", "method"} <= {f["name"] for f in schema["fields"]}:
+            raise web.HTTPBadGateway(text="This Sonarr has no compatible webhook")
+        prior = next(
+            (
+                x
+                for x in call("GET", "").json()
+                if x.get("name") == "DownStream" and x.get("implementation") == "Webhook"
+            ),
+            None,
+        )
+        token = secrets.token_hex(32)
+        url = base.rstrip("/") + sonarr_events.PATH + ("?" + urlencode({"sonarr": name}) if name else "")
+        schema.update(
+            name="DownStream",
+            onDownload=True,
+            onUpgrade=True,
+            onEpisodeFileDelete=True,
+            onSeriesAdd=True,
+            onSeriesDelete=True,
+        )
+        values = {"method": 1, "url": url, "headers": [{"key": sonarr_events.HEADER, "value": token}]}
+        for field in schema["fields"]:
+            if field["name"] in values:
+                field["value"] = values[field["name"]]
+        queue = event_queue(coord)
+        with queue.install(name, address, token):
+            if prior:
+                schema["id"] = int(prior["id"])
+                call("PUT", f"/{schema['id']}", schema)
+            else:
+                call("POST", "", schema)
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        raise web.HTTPBadGateway(text="Could not configure instant updates in Sonarr") from None
+
+
+async def enable_sonarr_events(request):
+    body = await json_object(request)
+    name, base = body.get("sonarr", ""), body.get("url")
+    if not isinstance(name, str) or not isinstance(base, str):
+        raise web.HTTPBadRequest(text="Expected a Sonarr name and DownStream address")
+    await asyncio.to_thread(connect_sonarr, name, base, _coordinator(request))
+    return web.json_response({"ok": True})
+
+
+def process_sonarr_events(coord: JobCoordinator) -> bool:
+    queue = event_queue(coord)
+    had_failure = False
+    for name, generation in queue.pending().items():
+        try:
+            address, _ = sonarr_event_target(name, coord)
+        except web.HTTPBadRequest:
+            queue.complete(name, generation)
+            continue
+        if sonarr_events.digest(address) != generation[0]:
+            queue.complete(name, generation)
+            continue
+        if not coord.sweep_lock.acquire(blocking=False):
+            return had_failure
+        try:
+            instance_error = False
+            ran = False
+            with sonarr_sync.on_coordinator(coord):
+                inst = sonarr_named(name, coordinator=coord)
+                with sonarr_sync.on_instance(inst):
+                    if sonarr_sync.in_download_window():
+                        ran = True
+                        with sonarr_sync._sonarr_series_lock:
+                            clear_sonarr_series_cache()
+                            coord.series_by_tvdb.pop(name, None)
+                        config = sonarr_sync.read_file(coord)
+                        settings = config.get("notifications") or {}
+                        if inst:
+                            sonarr_sync.sync_instance(inst, config, settings, coordinator=coord)
+                            failed_map = (
+                                sonarr_sync.instance_failed
+                                if coord is sonarr_sync.COORDINATOR
+                                else coord.instance_failed
+                            )
+                            instance_error = not sonarr_sync.unset_ladder(inst) and bool(failed_map.get(inst["name"]))
+                        else:
+                            sonarr_sync.sync(
+                                config, settings, sonarr_sync.automatic_episodes(config), kind="auto", coordinator=coord
+                            )
+            if instance_error:
+                had_failure = True
+            elif ran:
+                queue.complete(name, generation)
+        except Exception as e:
+            had_failure = True
+            # The signal stays pending. Never log a callback payload or connection headers.
+            msg = sonarr_sync.no_credentials(f"{type(e).__name__}: {e}")
+            print(f"Sonarr event reconciliation failed ({msg}). Will retry.", flush=True)
+        finally:
+            coord.sweep_lock.release()
+    return had_failure
+
+
+async def _run_in_daemon_thread(fn, *args):
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def run():
+        try:
+            res = fn(*args)
+        except BaseException as exc:
+            try:
+                loop.call_soon_threadsafe(lambda err=exc: None if future.done() else future.set_exception(err))
+            except RuntimeError:
+                pass
+        else:
+            try:
+                loop.call_soon_threadsafe(lambda val=res: None if future.done() else future.set_result(val))
+            except RuntimeError:
+                pass
+
+    threading.Thread(target=run, name="sonarr-events", daemon=True).start()
+    return await future
+
+
+async def watch_sonarr_events(coordinator: JobCoordinator):
+    backoff = 0.0
+    while True:
+        await asyncio.sleep(backoff or 1)
+        try:
+            had_failure = await _run_in_daemon_thread(process_sonarr_events, coordinator)
+        except Exception as e:
+            had_failure = True
+            msg = sonarr_sync.no_credentials(f"{type(e).__name__}: {e}")
+            print(f"Could not process Sonarr events ({msg}). Will retry.", flush=True)
+        backoff = min(60.0, backoff * 2 if backoff else 5.0) if had_failure else 0.0
+
+
+async def sonarr_webhook(request):
+    coord = _coordinator(request)
+    name = request.query.get("sonarr", "")
+    token = request.headers.get(sonarr_events.HEADER, "")
+    if not token or not token.isascii():
+        raise web.HTTPUnauthorized()
+    try:
+        address, _ = sonarr_event_target(name, coord)
+    except web.HTTPBadRequest:
+        raise web.HTTPUnauthorized() from None
+    body = await json_object(request)
+    if not isinstance(body.get("eventType"), str) or not body["eventType"]:
+        raise web.HTTPBadRequest(text="Expected a Sonarr event")
+    if not await asyncio.to_thread(event_queue(coord).accept, name, address, token, body):
+        raise web.HTTPUnauthorized()
+    return web.json_response({"ok": True})
+
+
 async def episodes(request):
     series_id = request.match_info["series_id"]  # that Sonarr's own series id (?sonarr=)
     inst = sonarr_named(request.query.get("sonarr", ""))
@@ -12875,6 +13068,8 @@ async def v1_notifications(request):
 
 @web.middleware
 async def password_required(request, handler):
+    if request.path == sonarr_events.PATH and getattr(request, "method", None) == "POST":
+        return await sonarr_webhook(request)
     coord = _coordinator(request)
     auth = read_auth() if _is_default_coord(coord) else read_auth(coord)
     if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
@@ -13355,6 +13550,7 @@ async def same_origin_only(request, handler):
     # server never grants: other pages open in the browser cannot change anything. X-Api-Key is one too.
     if (
         request.method not in ("GET", "HEAD")
+        and not (request.method == "POST" and request.path == sonarr_events.PATH)
         and request.headers.get("X-DownStream") != "1"
         and API_KEY_HEADER not in request.headers
     ):
@@ -13693,6 +13889,8 @@ UI_ROUTES = [
     web.post("/api/notifications/test", test_notification),
     web.get("/api/notifications/sent", sent_notifications),
     web.post("/api/sync", start_sync),
+    web.post(sonarr_events.PATH, sonarr_webhook),
+    web.post("/api/sonarr/connect", enable_sonarr_events),
     web.get(r"/api/series/{series_id:\d+}/episodes", episodes),
     web.get(r"/api/series/{series_id:\d+}", series_fresh),
     web.post("/api/ui/download", download),
@@ -13827,6 +14025,7 @@ _BACKGROUND_LOOPS = (
     ("watch_updates", watch_updates),
     ("watch_backups", watch_backups),
     ("watch_queue", watch_queue),
+    ("watch_sonarr_events", watch_sonarr_events),
 )
 
 
@@ -13836,7 +14035,9 @@ def register_background_loops(coordinator: JobCoordinator, *, overwrite: bool = 
     for loop_name, loop_fn in _BACKGROUND_LOOPS:
         if not overwrite and loop_name in existing:
             continue
-        if loop_name == "watch_queue":
+        if loop_name == "watch_sonarr_events":
+            coordinator.loops.register(loop_name, functools.partial(watch_sonarr_events, coordinator))
+        elif loop_name == "watch_queue":
             coordinator.loops.register(loop_name, functools.partial(watch_queue, coordinator))
         elif loop_name == "watch_alerts":
             coordinator.loops.register(loop_name, functools.partial(watch_alerts, coordinator))
@@ -13866,6 +14067,10 @@ def build_app(**options) -> web.Application:
     coordinator = explicit_coordinator or sonarr_sync.COORDINATOR
     if explicit_coordinator is not None and register_loops:
         # Isolated coordinators run coordinator-scoped loops only so they never dispatch against process globals.
+        if "watch_sonarr_events" not in explicit_coordinator.loops.names():
+            explicit_coordinator.loops.register(
+                "watch_sonarr_events", functools.partial(watch_sonarr_events, explicit_coordinator)
+            )
         if "watch_queue" not in explicit_coordinator.loops.names():
             explicit_coordinator.loops.register("watch_queue", functools.partial(watch_queue, explicit_coordinator))
         if "watch_alerts" not in explicit_coordinator.loops.names():
