@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -209,3 +211,93 @@ async def test_probe_worker_validates_health_capability_cdm_and_mapping(tmp_path
             assert draining.ok is False and draining.health_ok is False and draining.draining is True
         finally:
             await engine.close()
+
+
+def test_remote_worker_engine_sessions_across_loops_url_encoding_and_redaction() -> None:
+    seen_raw_paths: list[str] = []
+
+    async def ok_json(request: web.Request) -> web.Response:
+        seen_raw_paths.append(request.raw_path)
+        return web.json_response({"status": "ok", "version": "6.1.0", "draining": False, "update_check": {}})
+
+    async def session_prompt(request: web.Request) -> web.Response:
+        seen_raw_paths.append(request.raw_path)
+        return web.json_response({"status": "authenticating", "prompt": "OTP"})
+
+    async def relay_input(request: web.Request) -> web.Response:
+        seen_raw_paths.append(request.raw_path)
+        return web.json_response({"status": "accepted"})
+
+    async def secret_error(_: web.Request) -> web.Response:
+        return web.Response(
+            text="upstream http://alice:super-secret-pw@worker.invalid/err?token=topsecret123",
+            status=500,
+        )
+
+    app = web.Application()
+    app.router.add_get("/api/health", ok_json)
+    app.router.add_get("/api/download/jobs/{job_id:.*}", ok_json)
+    app.router.add_delete("/api/session/{session_id:.*}", ok_json)
+    app.router.add_get("/api/session/{session_id:.*}/prompt", session_prompt)
+    app.router.add_post("/api/remote/logins/{login_id:.*}/input", relay_input)
+    app.router.add_get("/api/cdm/devices", secret_error)
+
+    server_loop = asyncio.new_event_loop()
+    runner = web.AppRunner(app, shutdown_timeout=0.1)
+    ready = threading.Event()
+    port_box: list[int] = []
+
+    def serve() -> None:
+        asyncio.set_event_loop(server_loop)
+
+        async def up() -> None:
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port_box.append(site._server.sockets[0].getsockname()[1])  # type: ignore[union-attr]
+            ready.set()
+
+        server_loop.run_until_complete(up())
+        server_loop.run_forever()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert ready.wait(5)
+
+    engine = RemoteWorkerEngine(f"http://127.0.0.1:{port_box[0]}", api_key="worker-secret")
+    loop1 = asyncio.new_event_loop()
+    loop2 = asyncio.new_event_loop()
+    try:
+        # Distinct event loops keep independent sessions, and close() closes all of them cleanly.
+        loop1.run_until_complete(engine.system.health())
+        s1 = engine._session
+        assert s1 is not None and not s1.closed
+
+        loop2.run_until_complete(engine.system.health())
+        s2 = engine._session
+        assert s2 is not None and s2 is not s1 and not s2.closed
+        assert len(engine._sessions) == 2
+
+        loop2.run_until_complete(engine.jobs.get("job/1?a b"))
+        loop2.run_until_complete(engine.auth.get_prompt("sess/1?a b"))
+        loop2.run_until_complete(engine.auth.submit_relay_login_input("login/1?a b", "code"))
+        assert "/api/download/jobs/job%2F1%3Fa%20b" in seen_raw_paths
+        assert "/api/session/sess%2F1%3Fa%20b/prompt" in seen_raw_paths
+        assert "/api/remote/logins/login%2F1%3Fa%20b/input" in seen_raw_paths
+
+        with pytest.raises(Exception) as exc_500:
+            loop2.run_until_complete(engine.cdm.list_devices())
+        assert "super-secret-pw" not in str(exc_500.value)
+        assert "topsecret123" not in str(exc_500.value)
+        assert "***" in str(exc_500.value)
+
+        loop2.run_until_complete(engine.close())
+        assert s1.closed and s2.closed and engine._sessions == {}
+    finally:
+        loop1.close()
+        loop2.close()
+        if server_loop.is_running():
+            asyncio.run_coroutine_threadsafe(runner.cleanup(), server_loop).result(timeout=5)
+            server_loop.call_soon_threadsafe(server_loop.stop)
+        thread.join(2)
+        server_loop.close()

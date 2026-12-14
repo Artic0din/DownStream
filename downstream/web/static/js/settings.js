@@ -249,8 +249,7 @@ export function render(root) {
         }
         if (Object.keys(sd).length) units.service_defaults = sd;
         config = await save(config, units);
-        say('Worker saved');
-        await load();
+        if (alive) { say('Worker saved'); await load(); }
       },
     });
     const wform = d.querySelector('form'), wrow = d.querySelector('[data-wk-tested]'), wbtn = d.querySelector('[data-wk-test]');
@@ -282,9 +281,9 @@ export function render(root) {
           if (Object.keys(sd).length) units.service_defaults = sd;
           config = await save(config, units);
           d.close('ok');
-          say('Worker removed');
-          await load();
+          if (alive) { say('Worker removed'); await load(); }
         } catch (err) {
+          if (!alive) return;
           d.querySelector('#wk-del-err')?.remove();
           btn.insertAdjacentHTML('afterend', `<p class="fnote bad" id="wk-del-err">${ic('alert')}${esc(err.message)}</p>`);
           say(err.message);

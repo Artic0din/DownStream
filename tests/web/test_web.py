@@ -22625,9 +22625,17 @@ def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):
         [{"name": "eu-worker", "url": "http://new-host.invalid:8786", "api_key": ""}],
         [{"name": "badpath", "url": "http://127.0.0.1:8786", "downloads": "/dl/../escape"}],
         [{"name": "badmax", "url": "http://127.0.0.1:8786", "max_concurrent": 99}],
+        [{"name": "badquery", "url": "http://127.0.0.1:8786?token=x"}],
+        [{"name": "badfrag", "url": "http://127.0.0.1:8786#frag"}],
+        [{"name": "nohost", "url": "http:///path"}],
     ):
         with pytest.raises(aio_web.HTTPBadRequest):
             web.check_workers(bad, saved_workers)
+
+    trailing_saved = [{**saved_workers[0], "url": "http://worker-eu.invalid:8786/"}]
+    assert web.check_workers(
+        [{"name": "eu-worker", "url": "http://worker-eu.invalid:8786", "downloads": "/downloads"}], trailing_saved
+    ) == [saved_workers[0]]
 
     with pytest.raises(aio_web.HTTPBadRequest) as err:
         web.check_worker_name("unknown-w", saved_workers, "NF")
@@ -22672,12 +22680,14 @@ def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):
     worker_app.router.add_get("/api/config", worker_cfg)
 
     async def go():
+        cached_client = None
+        cached_session = None
         async with TestServer(worker_app) as w_srv:
             w_url = str(w_srv.make_url("")).rstrip("/")
             stored = web.read_config()
             stored["auth"] = {"password": web.hash_password("pw"), "secret": "s"}
             stored["settings"]["downloads"] = str(dl_dir)
-            stored["settings"]["workers"] = [{**saved_workers[0], "url": w_url}]
+            stored["settings"]["workers"] = [{**saved_workers[0], "url": f"{w_url}/"}]
             web.write_config(stored)
             async with TestClient(TestServer(web.app)) as client:
                 h = {"X-DownStream": "1"}
@@ -22693,10 +22703,23 @@ def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):
                 assert (
                     await client.post(
                         "/api/workers/test",
+                        json={"name": "eu-worker", "url": w_url},
+                        headers=h,
+                    )
+                ).status == 200
+                assert (
+                    await client.post(
+                        "/api/workers/test",
                         json={"name": "eu-worker", "url": "http://127.0.0.1:9999"},
                         headers=h,
                     )
                 ).status == 400
                 assert (await client.post("/api/workers/test", json={"name": "missing"}, headers=h)).status == 404
+
+                cached_client = sync.COORDINATOR.worker_engine("eu-worker").async_engine
+                assert (await cached_client.system.health()).status == "ok"
+                cached_session = cached_client._session
+                assert cached_session is not None and not cached_session.closed
+        assert cached_session is not None and cached_session.closed
 
     asyncio.run(go())

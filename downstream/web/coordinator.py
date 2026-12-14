@@ -224,6 +224,7 @@ class JobCoordinator:
         self._engine_lock = threading.Lock()
         self._engine: SyncEngine | None = None
         self._worker_engines: dict[str, tuple[tuple[str, str], SyncEngine]] = {}
+        self._worker_downloads: dict[str, str] = {}
         self._worker_overrides: dict[str, SyncEngine] = {}
         if engine is not None:
             self.set_engine(engine)
@@ -375,17 +376,52 @@ class JobCoordinator:
                 return dict(entry)
         return None
 
-    def worker_engine(self, name: str, *, worker_cfg: Mapping[str, Any] | None = None) -> SyncEngine:
+    def has_cached_worker_engine(self, name: str) -> bool:
+        """Return whether ``name`` has an explicit override or cached HTTP engine."""
+        worker_name = str(name or "").strip()
+        if not worker_name:
+            return False
+        cache_key = worker_name.lower()
+        with self._engine_lock:
+            return (
+                cache_key in self._worker_engines
+                or worker_name in self._worker_overrides
+                or any(k.lower() == cache_key for k in self._worker_overrides)
+            )
+
+    def cached_worker_downloads(self, name: str) -> str | None:
+        """Return the last seen worker-local downloads path for ``name``, or None if uncached."""
+        worker_name = str(name or "").strip().lower()
+        if not worker_name:
+            return None
+        with self._engine_lock:
+            return self._worker_downloads.get(worker_name)
+
+    def worker_engine(
+        self,
+        name: str,
+        *,
+        worker_cfg: Mapping[str, Any] | None = None,
+        allow_cached: bool = False,
+    ) -> SyncEngine:
         """Return a cached SyncEngine for named worker ``name``, recreating if url/key changed."""
         worker_name = str(name or "").strip()
         if not worker_name:
             return self.engine
+        cache_key = worker_name.lower()
         retired: Engine | None = None
         with self._engine_lock:
-            if worker_name in self._worker_overrides:
-                return self._worker_overrides[worker_name]
+            override = self._worker_overrides.get(worker_name)
+            if override is None:
+                override = next((eng for k, eng in self._worker_overrides.items() if k.lower() == cache_key), None)
+            if override is not None:
+                if worker_cfg is not None:
+                    self._worker_downloads[cache_key] = str(worker_cfg.get("downloads") or "").strip()
+                return override
             cfg = worker_cfg if worker_cfg is not None else self.worker_config(worker_name)
             if cfg is None:
+                if allow_cached and (cached_only := self._worker_engines.get(cache_key)) is not None:
+                    return cached_only[1]
                 if worker_name == "serve":
                     return self.engine
                 raise EngineError(
@@ -393,17 +429,18 @@ class JobCoordinator:
                     f"Worker {worker_name!r} is not configured",
                     retryable=False,
                 )
+            self._worker_downloads[cache_key] = str(cfg.get("downloads") or "").strip()
             url = str(cfg.get("url") or "").strip().rstrip("/")
             api_key = str(cfg.get("api_key") or "")
             key = (url, api_key)
-            cached = self._worker_engines.get(worker_name)
+            cached = self._worker_engines.get(cache_key)
             if cached is not None and cached[0] == key:
                 return cached[1]
             if cached is not None:
                 retired = cached[1].async_engine
             client = RemoteWorkerEngine(name=worker_name, url=url, api_key=api_key)
             wrapped = SyncEngine(client, bridge=get_default_loop_bridge())
-            self._worker_engines[worker_name] = (key, wrapped)
+            self._worker_engines[cache_key] = (key, wrapped)
         if retired is not None:
             self._close_async_engine(retired)
         return wrapped
@@ -425,8 +462,21 @@ class JobCoordinator:
         with self._engine_lock:
             cached = list(self._worker_engines.values())
             self._worker_engines.clear()
+            self._worker_downloads.clear()
         for _, sync_eng in cached:
             self._close_async_engine(sync_eng.async_engine)
+
+    async def aclose_workers(self) -> None:
+        """Asynchronously close and clear all cached worker HTTP engines on app shutdown."""
+        with self._engine_lock:
+            cached = list(self._worker_engines.values())
+            self._worker_engines.clear()
+            self._worker_downloads.clear()
+        for _, sync_eng in cached:
+            client = sync_eng.async_engine
+            if hasattr(client, "close"):
+                with contextlib.suppress(Exception):
+                    await client.close()
 
     def worker_concurrency_limit(self, name: str, *, worker_cfg: Mapping[str, Any] | None = None) -> int:
         """Return effective concurrent download limit for worker ``name`` (fallback: downloads_at_once)."""

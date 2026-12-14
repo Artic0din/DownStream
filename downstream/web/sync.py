@@ -340,18 +340,26 @@ def _is_builtin_backend(backend_name: str, coordinator: JobCoordinator | None = 
     name = str(backend_name or "").strip()
     if not name:
         return True
-    if name in active._worker_overrides:
+    lowered = name.lower()
+    if name in active._worker_overrides or any(k.lower() == lowered for k in active._worker_overrides):
+        return False
+    if active.has_cached_worker_engine(name):
         return False
     return name == "serve" and _find_worker_config(name, _worker_configs(active)) is None
 
 
-def _engine_for_backend(backend_name: str = "", coordinator: JobCoordinator | None = None) -> SyncEngine:
+def _engine_for_backend(
+    backend_name: str = "",
+    coordinator: JobCoordinator | None = None,
+    *,
+    allow_cached: bool = False,
+) -> SyncEngine:
     active = current_coordinator(coordinator)
     name = str(backend_name or "").strip()
     if _is_builtin_backend(name, active):
         return _coord_engine(active)
     cfg = _find_worker_config(name, _worker_configs(active))
-    return active.worker_engine(name, worker_cfg=cfg)
+    return active.worker_engine(name, worker_cfg=cfg, allow_cached=allow_cached)
 
 
 def _coord_active_runs(coordinator: JobCoordinator | None = None) -> set[str]:
@@ -1224,7 +1232,7 @@ def recover_submission(
     active_store = store or job_store()
     active_runs_dir = runs_dir or RUNS_DIR
     try:
-        active_engine = engine or _engine_for_backend(submission.backend, coordinator)
+        active_engine = engine or _engine_for_backend(submission.backend, coordinator, allow_cached=True)
         records = active_store.load()
         claimed = {identifier for job in records for other in job.children for identifier in other.attempt_history}
         if child:
@@ -1328,7 +1336,7 @@ def probe_attempt(
     if not child.attempt_job_id:
         return jobs.AttemptObservation("missing")
     try:
-        active_engine = engine or _engine_for_backend(effective_backend, coordinator)
+        active_engine = engine or _engine_for_backend(effective_backend, coordinator, allow_cached=True)
         record = active_engine.jobs.get(child.attempt_job_id)
     except EngineError as error:
         return jobs.AttemptObservation("missing" if _is_not_found(error) else "unreachable")
@@ -1688,7 +1696,7 @@ def _authentication_setup_lock(key: str) -> Iterator[None]:
 
 
 def _authentication_engine(name: str) -> SyncEngine:
-    if not name:
+    if _is_builtin_backend(name):
         return _coord_engine()
     if _find_worker_config(name, _worker_configs()) is None:
         raise ValueError(f"Worker {name!r} is not configured")
@@ -2813,7 +2821,13 @@ def configured_worker_for_service(
     return str(entry.get("worker") or "").strip()
 
 
-def seen_by_worker(backend_name: str, folder: Path, coordinator: JobCoordinator | None = None) -> str:
+def seen_by_worker(
+    backend_name: str,
+    folder: Path,
+    coordinator: JobCoordinator | None = None,
+    *,
+    allow_cached: bool = False,
+) -> str:
     """Map local ``folder`` to the path seen by ``backend_name`` (or built-in downloader)."""
     coord = current_coordinator(coordinator)
     with on_coordinator(coord):
@@ -2821,7 +2835,12 @@ def seen_by_worker(backend_name: str, folder: Path, coordinator: JobCoordinator 
             return seen_by("downloader_downloads", folder, _coord_settings(coord))
         cfg = _find_worker_config(backend_name, _worker_configs(coord))
         if cfg is None:
-            raise JobFailed(f"Worker {backend_name} is not configured", error_code="WORKER_UNAVAILABLE")
+            cached_dl = coord.cached_worker_downloads(backend_name) if allow_cached else None
+            if cached_dl is None:
+                raise JobFailed(f"Worker {backend_name} is not configured", error_code="WORKER_UNAVAILABLE")
+            configured = cached_dl
+        else:
+            configured = str(cfg.get("downloads") or "").strip()
         root = _coord_downloads(coord).resolve()
         target = folder.resolve()
         if not target.is_relative_to(root):
@@ -2829,14 +2848,13 @@ def seen_by_worker(backend_name: str, folder: Path, coordinator: JobCoordinator 
                 f"Output path {folder} is outside the shared downloads folder",
                 error_code="INVALID_OUTPUT_PATH",
             )
-        configured = str(cfg.get("downloads") or "").strip()
         if configured:
             base = configured.rstrip("/\\")
             if target == root:
                 return base or "/"
             suffix = target.relative_to(root).as_posix()
             return f"{base}/{suffix}"
-        return seen_by("downloader_downloads", folder, _coord_settings(coord))
+        return str(folder)
 
 
 def _local_path_from_worker(
@@ -2852,9 +2870,12 @@ def _local_path_from_worker(
         return None
     prefixes: list[str] = []
     if backend_name:
-        if cfg := _find_worker_config(backend_name, _worker_configs(coord)):
-            if worker_dl := str(cfg.get("downloads") or "").strip().replace("\\", "/").rstrip("/"):
-                prefixes.append(worker_dl)
+        cfg = _find_worker_config(backend_name, _worker_configs(coord))
+        raw_worker_dl = (
+            str(cfg.get("downloads") or "") if cfg is not None else (coord.cached_worker_downloads(backend_name) or "")
+        )
+        if worker_dl := raw_worker_dl.strip().replace("\\", "/").rstrip("/"):
+            prefixes.append(worker_dl)
     if dl_root := str(_coord_settings(coord).get("downloader_downloads") or "").strip().replace("\\", "/").rstrip("/"):
         prefixes.append(dl_root)
     prefixes.append(str(root).replace("\\", "/").rstrip("/"))
@@ -3353,7 +3374,7 @@ def run_job(
     )
     with slot_ctx:
         try:
-            eng = _engine_for_backend(backend_name, coord)
+            eng = _engine_for_backend(backend_name, coord, allow_cached=bool(job_id))
             if backend_name and not _is_builtin_backend(backend_name, coord):
                 return follow_job(eng, payload, run, poll, job_id, backend=backend_name)
             return follow_job(eng, payload, run, poll, job_id)
@@ -3372,7 +3393,7 @@ def unconfirmed_still_on(run: EpisodeRun | None) -> str | None:
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     backend_name = str(pending.get("backend") or (run.card.get("backend") if run else "") or "")
     try:
-        record = _engine_for_backend(backend_name, coord).jobs.get(pending["job_id"])
+        record = _engine_for_backend(backend_name, coord, allow_cached=True).jobs.get(pending["job_id"])
         if stopping_worker(record):
             return pending["job_id"]
         status = record.get("status")
@@ -3445,6 +3466,33 @@ def check_stop_before_submit(run: EpisodeRun | None) -> None:
             raise JobFailed("Stopped before it started", "cancelled")
 
 
+def _clear_ended_attempt(
+    run: EpisodeRun | None,
+    coordinator: JobCoordinator | None = None,
+    *,
+    clear_ended: bool = True,
+) -> None:
+    """Clear a finished or stalled durable attempt in jobs.json and sync run.card before submitting/asking again."""
+    if not isinstance(run, EpisodeRun) or not run.ended_attempt:
+        return
+    coord = current_coordinator(coordinator or run.coordinator)
+    batch = run.card.get("batch")
+    child = run.durable_child() if batch else None
+    ended_id = run.ended_attempt
+    if (
+        batch
+        and child is not None
+        and child.attempt_job_id
+        and child.attempt_job_id == ended_id
+        and (run.attempt_generation is None or child.attempt_generation == run.attempt_generation)
+    ):
+        _coord_job_store(coord).clear_child_attempt(batch, child.id, child.attempt_job_id)
+    if run.card.get("job_id") == ended_id:
+        run.card.pop("job_id", None)
+    if clear_ended:
+        run.ended_attempt = None
+
+
 def submit_job(
     engine: SyncEngine,
     payload: dict,
@@ -3482,6 +3530,7 @@ def submit_job(
             if sub_child is not None:
                 run.attempt_generation = sub_child.attempt_generation
                 run.card["attempt_generation"] = sub_child.attempt_generation
+                run.card["backend"] = backend_name
     check_stop_before_submit(run)
     try:
         opts = {k: v for k, v in payload.items() if k not in ("service", "title_id")}
@@ -4031,6 +4080,9 @@ def reconcile_unconfirmed_pause(run: EpisodeRun, batch: str) -> str | None:
     current_child = next(item for item in updated.children if item.id == child.id)
     run.attempt_generation = current_child.attempt_generation
     run.card.pop("unconfirmed_job", None)
+    if not current_child.attempt_job_id:
+        run.card.pop("job_id", None)
+        run.ended_attempt = None
     run.save()
     if current_child.state == "failed":
         if current_child.failure_scope == "shared" and updated.state in jobs.ACTIVE_JOB_STATES:
@@ -4121,7 +4173,7 @@ def retrying(
                 active_backend = str(run.card["unconfirmed_job"].get("backend") or active_backend)
             if isinstance(run, EpisodeRun) and (batch := run.card.get("batch")) and (child := run.durable_child()):
                 if child.attempt_job_id and child.attempt_job_id == run.ended_attempt:
-                    _coord_job_store(coord).clear_child_attempt(batch, child.id, child.attempt_job_id)
+                    _clear_ended_attempt(run, coord)
                 elif child.attempt_job_id:
                     job_id = child.attempt_job_id
                     active_backend = child.attempt_backend or active_backend
@@ -5900,7 +5952,10 @@ def abandon_retained_audio_attempt(
     runs_dir = _coord_runs_dir(coord)
     if child.submission is not None:
         sub_backend = child.submission.backend
-        eng = _engine_for_backend(sub_backend, coord)
+        try:
+            eng = _engine_for_backend(sub_backend, coord, allow_cached=True)
+        except EngineError:
+            return False
         observed = recover_submission(
             child.submission, child, store=store, runs_dir=runs_dir, engine=eng, coordinator=coord
         )
@@ -5921,7 +5976,10 @@ def abandon_retained_audio_attempt(
         store.set_child_submission(batch, child.id, None)
     elif child.attempt_job_id is not None:
         attempt_backend = child.attempt_backend or backend_name
-        eng = _engine_for_backend(attempt_backend, coord)
+        try:
+            eng = _engine_for_backend(attempt_backend, coord, allow_cached=True)
+        except EngineError:
+            return False
         observed = probe_attempt(child, attempt_backend, store=store, runs_dir=runs_dir, engine=eng, coordinator=coord)
         if observed.status == "unreachable":
             return False
@@ -7917,7 +7975,7 @@ def resume_durable_attempt(
             and current_child.attempt_job_id
             and run.ended_attempt == current_child.attempt_job_id
         ):
-            store.clear_child_attempt(batch, current_child.id, current_child.attempt_job_id)
+            _clear_ended_attempt(run, coord, clear_ended=False)
             if _coord_await_job_resume(run, batch, coordinator=coord):
                 run.say("\r\n\x1b[33mDownload stalled for ten minutes and was stopped: trying again\x1b[0m")
                 run.card["attempts"] = run.card.get("attempts", 1) + 1
@@ -8289,7 +8347,11 @@ def _submit_direct(
                 overwrite=(existing_policy == "overwrite"),
             )
             return "downloaded", "", ""
-        out_remote = seen_by_worker(backend_name, out, coord) if use_staging else remote
+        out_remote = (
+            seen_by_worker(backend_name, out, coord, allow_cached=True)
+            if use_staging and (run.card.get("skipped_files") or [])
+            else remote
+        )
         with _publish_lock(out):
             run.verify_ownership()
             return _direct_output_outcome(
@@ -8335,6 +8397,7 @@ def run_direct_child(
                 out = _prepare_direct_output(run, request)
                 if recovered == "downloaded":
                     active_backend = str(run.card.get("backend") or existing_backend)
+                    output_files = run.card.get("output_files") or []
                     staging: Path | None = None
                     if raw_staging := run.card.get("staging_dir"):
                         candidate = Path(str(raw_staging))
@@ -8343,43 +8406,52 @@ def run_direct_child(
                                 staging = candidate
                     if staging is None:
                         staging = _reported_staging_dir(run.card.get("reported_output_dir"), active_backend, coord)
-                    if staging is not None and (
-                        _staging_has_files(staging) or not _is_builtin_backend(active_backend, coord)
-                    ):
-                        try:
+                    try:
+                        if (
+                            staging is not None
+                            and output_files
+                            and (_staging_has_files(staging) or not _is_builtin_backend(active_backend, coord))
+                        ):
                             remote_staging = str(
-                                run.card.get("reported_output_dir") or seen_by_worker(active_backend, staging, coord)
+                                run.card.get("reported_output_dir")
+                                or seen_by_worker(active_backend, staging, coord, allow_cached=True)
                             )
                             _publish_staged_direct_outputs(
                                 run,
                                 staging,
                                 out,
-                                run.card.get("output_files") or [],
+                                output_files,
                                 remote_staging,
                                 require_video=require_video,
                                 no_mux=no_mux or bool(run.card.get("effective_no_mux")),
                                 overwrite=(existing_policy == "overwrite"),
                             )
                             run.finish("downloaded", "", "")
-                        finally:
+                            return
+                        skipped_files = run.card.get("skipped_files") or []
+                        remote = (
+                            seen_by_worker(active_backend, out, coord, allow_cached=True)
+                            if (output_files or skipped_files)
+                            else str(out)
+                        )
+                        with _publish_lock(out):
+                            run.verify_ownership()
+                            outcome, cause, detail = _direct_output_outcome(
+                                output_files,
+                                skipped_files,
+                                run.card.get("already_present") or [],
+                                out,
+                                remote,
+                                require_video=require_video,
+                                no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+                                skipped_titles=run.card.get("skipped_titles") or [],
+                            )
+                        run.finish(outcome, cause, detail)
+                        return
+                    finally:
+                        if staging is not None and not run.card.get("unconfirmed_job"):
                             shutil.rmtree(staging, ignore_errors=True)
                             run.card.pop("staging_dir", None)
-                        return
-                    remote = seen_by_worker(active_backend, out, coord)
-                    with _publish_lock(out):
-                        run.verify_ownership()
-                        outcome, cause, detail = _direct_output_outcome(
-                            run.card.get("output_files") or [],
-                            run.card.get("skipped_files") or [],
-                            run.card.get("already_present") or [],
-                            out,
-                            remote,
-                            require_video=require_video,
-                            no_mux=no_mux or bool(run.card.get("effective_no_mux")),
-                            skipped_titles=run.card.get("skipped_titles") or [],
-                        )
-                    run.finish(outcome, cause, detail)
-                    return
             else:
                 out = _prepare_direct_output(run, request)
             outcome, cause, detail = _submit_direct(
@@ -8951,7 +9023,7 @@ def _run_episodes_in_context(
                                 batch=batch,
                             )
                         continue
-                    except (EngineError, requests.RequestException) as e:
+                    except (EngineError, JobFailed, requests.RequestException) as e:
                         run.say(f"{label}: looking for its programme on {show['service']}: {e}")
                         raw_code = getattr(e, "error_code", "")
                         run.failure_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
@@ -9008,6 +9080,7 @@ def _run_episodes_in_context(
 
                 def ask(wanted: str, profile: str = "", use: dict | None = None) -> None:
                     use = use or show  # the series as it downloads: its own service, or its fallback
+                    _clear_ended_attempt(run, coord)
                     run.card["backend"] = ""
                     backend_name = ""
                     try:

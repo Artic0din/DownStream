@@ -918,3 +918,292 @@ def test_control_and_log_routes_forward_to_owning_worker(tmp_path, monkeypatch):
     finally:
         sync.COORDINATOR.close_workers()
         worker.close()
+
+
+def test_retrying_stop_before_submit_does_not_hit_attempt_conflict(tmp_path, monkeypatch):
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    worker = MockWorkerHTTP(downloads)
+    try:
+        _configure_worker(sync, worker, service="RTLP")
+
+        def fail_get(_job_id: str, _payload: dict) -> dict | None:
+            return {"status": "failed", "error_message": "HTTP 502 Bad Gateway"}
+
+        worker.on_get = fail_get
+        out = downloads / "retry-stop"
+        out.mkdir(parents=True, exist_ok=True)
+        req = jobs.DirectDownloadRequest(
+            "RTLP", "movie-retry", (jobs.DirectItemRequest("r1", None, "Retry Stop"),), output_dir=str(out)
+        ).to_normalized_request(downloads)
+        store = sync.job_store()
+        batch = store.admit(req).job_id
+        child = store.get_job(batch).children[0]
+        run = sync.EpisodeRun(
+            {},
+            {"service": "RTLP", "episode": "Retry Stop", "direct": True},
+            "direct",
+            batch=batch,
+            direct_child=child,
+        )
+
+        def stop_on_sleep(_: float) -> None:
+            sync.stop_waiting_runs([run.id])
+
+        try:
+            sync.run_job_retrying(
+                {
+                    "service": "RTLP",
+                    "title_id": "movie-retry",
+                    "output_dir": f"{worker.worker_downloads}/retry-stop",
+                },
+                run,
+                sleep=stop_on_sleep,
+                backend="eu-worker",
+            )
+        except sync.JobFailed as exc:
+            assert exc.status == "cancelled"
+            run.finish("stopped")
+
+        assert worker.start_count() == 1
+        assert run.card["outcome"] == "stopped"
+        assert "stale_result" not in run.card
+        saved_job = store.get_job(batch)
+        assert saved_job is not None and saved_job.state == "cancelled"
+        assert saved_job.children[0].state == "stopped"
+    finally:
+        sync.COORDINATOR.close_workers()
+        worker.close()
+
+
+@responses.activate
+def test_fallback_service_preflight_failure_after_worker_attempt_does_not_strand_child(tmp_path, monkeypatch):
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    worker = MockWorkerHTTP(downloads)
+    try:
+        cfg = _configure_worker(sync, worker, service="RTLP")
+        cfg["settings"]["workers"].append(
+            {
+                "name": "us-worker",
+                "url": worker.url,
+                "api_key": worker.api_key,
+                "downloads": worker.worker_downloads,
+                "enabled": False,
+                "max_concurrent": 0,
+            }
+        )
+        cfg.setdefault("service_defaults", {})["ATVP"] = {"worker": "us-worker"}
+        cfg["series"] = {
+            111: {
+                "service": "RTLP",
+                "title": "https://rtl/show",
+                "since": SINCE,
+                "fallback": {"service": "ATVP", "title": "https://atvp/show"},
+            }
+        }
+        sync.SETTINGS["workers"] = cfg["settings"]["workers"]
+        sync.CONFIG_FILE.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+        def empty_start(body: dict) -> dict:
+            jid = "88888888-8888-4888-8888-888888888888"
+            worker.jobs_data[jid] = {
+                "job_id": jid,
+                "service": body.get("service"),
+                "title_id": body.get("title_id"),
+                "created_time": datetime.now(timezone.utc).isoformat(),
+                "status": "completed",
+                "parameters": dict(body),
+                "output_files": [],
+            }
+            return {"job_id": jid, "status": "queued", "created_time": datetime.now(timezone.utc).isoformat()}
+
+        worker.on_start = empty_start
+        ep = _episode(111, 2, 5, ep_id=101)
+        ep["series"]["path"] = "/tv/Show"
+        responses.get(f"{SONARR}/api/v5/episode/101", json={"hasFile": False, "monitored": True})
+        monkeypatch.setattr(sync, "wrong_number", lambda *a, **kw: None)
+        monkeypatch.setattr(sync, "by_title", lambda *a, **kw: None)
+        monkeypatch.setattr(sync, "tracks_on_service", lambda *a, **kw: None)
+        monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+        monkeypatch.setattr(sync, "library_space_problem", lambda *a, **kw: "")
+
+        store = sync.job_store()
+        batch = store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 101),), {}, None)).job_id
+        assert sync.sync(sync.read_file(), {}, [ep], batch=batch, manual=True, kind="manual") == 1
+        saved_jobs = sync.job_store().load()
+        assert len(saved_jobs) == 1
+        assert saved_jobs[0].state == "failed"
+        assert saved_jobs[0].children[0].state == "failed"
+        cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json") if p.stat().st_size]
+        assert cards and cards[0]["outcome"] == "failed"
+        assert "stale_result" not in cards[0]
+    finally:
+        sync.COORDINATOR.close_workers()
+        worker.close()
+
+
+def test_removed_worker_inflight_stop_and_post_restart_failure(tmp_path, monkeypatch):
+    sync, web, downloads = _reload_modules(tmp_path, monkeypatch)
+    worker = MockWorkerHTTP(downloads)
+    try:
+        monkeypatch.setattr(web, "resume_queue", lambda *a, **kw: 0)
+        cfg = _configure_worker(sync, worker, service="RTLP")
+        stored = web.read_config()
+        stored["auth"] = {"password": web.hash_password("pw"), "secret": "s1"}
+        stored["settings"] = {**stored["settings"], "workers": cfg["settings"]["workers"], "downloads": str(downloads)}
+        stored["service_defaults"] = {"RTLP": {"options": {}, "service_options": {}, "worker": "eu-worker"}}
+        web.write_config(stored)
+        web.sonarr_sync.SETTINGS["workers"] = cfg["settings"]["workers"]
+        # Prime cached HTTP client before removing worker from config.yaml.
+        assert sync._engine_for_backend("eu-worker") is not None
+
+        j1_id = "99999999-9999-4999-8999-999999999991"
+        j2_id = "99999999-9999-4999-8999-999999999992"
+        worker.jobs_data[j1_id] = {"job_id": j1_id, "status": "downloading"}
+        worker.jobs_data[j2_id] = {"job_id": j2_id, "status": "downloading"}
+
+        store = sync.job_store()
+        b1 = store.admit(
+            jobs.DirectDownloadRequest(
+                "RTLP", "m1", (jobs.DirectItemRequest("a", None, "A"),), output_dir=str(downloads / "out1")
+            ).to_normalized_request(downloads)
+        ).job_id
+        store.start_child_attempt(b1, "direct:RTLP:m1:a", j2_id, backend="eu-worker")
+
+        b2 = store.admit(
+            jobs.DirectDownloadRequest(
+                "RTLP", "m2", (jobs.DirectItemRequest("b", None, "B"),), output_dir=str(downloads / "out2")
+            ).to_normalized_request(downloads)
+        ).job_id
+        store.start_child_attempt(b2, "direct:RTLP:m2:b", "uncached-attempt", backend="eu-worker")
+
+        sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        run1 = "20261214-010101-000001-111-S02E05"
+        (sync.RUNS_DIR / f"{run1}.json").write_text(
+            json.dumps({"id": run1, "job_id": j1_id, "backend": "eu-worker", "live": {"status": "downloading"}}),
+            encoding="utf-8",
+        )
+        sync.EpisodeRun.active.add(run1)
+
+        run2 = "20261214-010102-000002-111-S02E06"
+        (sync.RUNS_DIR / f"{run2}.json").write_text(
+            json.dumps(
+                {
+                    "id": run2,
+                    "batch": b2,
+                    "childId": "direct:RTLP:m2:b",
+                    "job_id": "uncached-attempt",
+                    "backend": "eu-worker",
+                    "outcome": "running",
+                    "step": "downloading",
+                    "live": {"status": "downloading"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        sync.EpisodeRun.active.add(run2)
+
+        # Delete worker from config completely while attempts are still in flight.
+        removed_cfg = web.read_config()
+        removed_cfg["settings"]["workers"] = []
+        removed_cfg["service_defaults"] = {}
+        web.write_config(removed_cfg)
+        web.sonarr_sync.SETTINGS["workers"] = []
+
+        async def go():
+            h = {"X-DownStream": "1"}
+            async with TestClient(TestServer(web.app)) as client:
+                assert (await client.post("/api/login", json={"password": "pw"}, headers=h)).status == 200
+                r_stop_run = await client.post(f"/api/runs/{run1}/stop", headers=h)
+                assert r_stop_run.status == 200 and (await r_stop_run.json()) == {"stopping": True}
+
+                r_stop_job = await client.post(f"/api/jobs/{b1}/stop", headers=h)
+                assert r_stop_job.status == 200 and (await r_stop_job.json())["cancelled"] == 1
+
+                # Drop cached worker engines to simulate a restart after worker removal.
+                sync.COORDINATOR.close_workers()
+                r_uncached_run = await client.post(f"/api/runs/{run2}/stop", headers=h)
+                assert r_uncached_run.status == 502
+
+                r_uncached_job = await client.post(f"/api/jobs/{b2}/stop", headers=h)
+                assert r_uncached_job.status == 502
+
+        asyncio.run(go())
+        assert j1_id in worker.cancelled and j2_id in worker.cancelled
+        stopped_job = store.get_job(b1)
+        assert stopped_job is not None and stopped_job.state == "cancelled"
+        assert stopped_job.children[0].state == "stopped"
+        child_2 = store.get_job(b2).children[0]
+        assert sync.abandon_retained_audio_attempt(b2, child_2, "eu-worker") is False
+        sync.EpisodeRun.active.discard(run1)
+        sync.EpisodeRun.active.discard(run2)
+    finally:
+        sync.COORDINATOR.close_workers()
+        worker.close()
+
+
+def test_restart_recovery_remote_worker_archive_skip_finishes_kept(tmp_path, monkeypatch):
+    sync, web, downloads = _reload_modules(tmp_path, monkeypatch)
+    worker = MockWorkerHTTP(downloads)
+    try:
+        _configure_worker(sync, worker, service="RTLP")
+        (tmp_path / "config.yaml").write_text(
+            f"settings: {{workers: {json.dumps(sync.SETTINGS['workers'])}}}\n"
+            "service_defaults:\n  RTLP: {worker: eu-worker}\n",
+            encoding="utf-8",
+        )
+        now = datetime.now(timezone.utc)
+        adopted_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        staging_dir = downloads / ".downstream-staging" / "skip-run"
+        staging_dir.mkdir(parents=True)
+        remote_staging = f"{worker.worker_downloads}/.downstream-staging/skip-run"
+        worker.jobs_data[adopted_id] = {
+            "job_id": adopted_id,
+            "service": "RTLP",
+            "title_id": "movie-skip",
+            "created_time": now.isoformat(),
+            "status": "completed",
+            "parameters": {"output_dir": remote_staging},
+            "output_files": [],
+            "already_present": [{"reason": "already_present", "title": "Episode 1"}],
+        }
+
+        out_dir = downloads / "skip-out"
+        req = jobs.DirectDownloadRequest(
+            "RTLP", "movie-skip", (jobs.DirectItemRequest("s1", None, "Skipped"),), output_dir=str(out_dir)
+        ).to_normalized_request(downloads)
+        store = sync.job_store()
+        batch = store.admit(req).job_id
+        store.set_child_submission(
+            batch,
+            "direct:RTLP:movie-skip:s1",
+            jobs.Submission("eu-worker", "RTLP", "movie-skip", remote_staging, (), now),
+        )
+
+        assert web.resume_queue() == 1
+        web.sync_threads[-1].join(5)
+        assert not web.sync_threads[-1].is_alive()
+        job = store.get_job(batch)
+        assert job is not None and job.state == "completed"
+        assert not staging_dir.exists()
+        cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json") if p.stat().st_size]
+        assert len(cards) == 1 and cards[0]["outcome"] == "kept"
+    finally:
+        sync.COORDINATOR.close_workers()
+        worker.close()
+
+
+def test_seen_by_worker_empty_downloads_uses_local_folder_over_downloader_downloads(tmp_path, monkeypatch):
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    sync.SETTINGS["downloader_downloads"] = "/builtin/other/dl"
+    sync.SETTINGS["workers"] = [
+        {
+            "name": "eu-worker",
+            "url": "http://127.0.0.1:8786",
+            "api_key": "",
+            "downloads": "",
+            "enabled": True,
+            "max_concurrent": 0,
+        }
+    ]
+    target = downloads / "show"
+    assert sync.seen_by_worker("eu-worker", target) == str(target)

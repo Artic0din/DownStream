@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ntpath
 import os
 import posixpath
 import re
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -263,7 +266,7 @@ class _RemoteJobs:
         *,
         policy: KeyPolicy | None = None,
     ) -> dict[str, Any]:
-        return await self._client._request_json("GET", f"/api/download/jobs/{job_id}")
+        return await self._client._request_json("GET", f"/api/download/jobs/{quote(job_id, safe='')}")
 
     async def cancel(
         self,
@@ -271,7 +274,7 @@ class _RemoteJobs:
         *,
         policy: KeyPolicy | None = None,
     ) -> CancelOutcome:
-        status_code, _ = await self._client._request_raw("DELETE", f"/api/download/jobs/{job_id}")
+        status_code, _ = await self._client._request_raw("DELETE", f"/api/download/jobs/{quote(job_id, safe='')}")
         action: CancelAction = "removed" if status_code == 204 else "cancelled"
         return CancelOutcome(job_id=job_id, action=action)
 
@@ -284,7 +287,7 @@ class _RemoteJobs:
     ) -> None:
         await self._client._request_json(
             "POST",
-            f"/api/download/jobs/{job_id}/input",
+            f"/api/download/jobs/{quote(job_id, safe='')}/input",
             json_body={"response": response},
         )
 
@@ -340,7 +343,7 @@ class _RemoteAuth:
         *,
         policy: KeyPolicy | None = None,
     ) -> PromptState:
-        data = await self._client._request_json("GET", f"/api/session/{session_id}/prompt")
+        data = await self._client._request_json("GET", f"/api/session/{quote(session_id, safe='')}/prompt")
         return PromptState(
             status=AuthStatus(str(data.get("status") or AuthStatus.AUTHENTICATING.value)),
             prompt=data.get("prompt"),
@@ -363,7 +366,7 @@ class _RemoteAuth:
         body: dict[str, Any] = {"response": response}
         if ask_id is not None:
             body["ask_id"] = ask_id
-        await self._client._request_json("POST", f"/api/session/{session_id}/prompt", json_body=body)
+        await self._client._request_json("POST", f"/api/session/{quote(session_id, safe='')}/prompt", json_body=body)
 
     async def close_session(
         self,
@@ -371,7 +374,7 @@ class _RemoteAuth:
         *,
         policy: KeyPolicy | None = None,
     ) -> dict[str, str]:
-        data = await self._client._request_json("DELETE", f"/api/session/{session_id}")
+        data = await self._client._request_json("DELETE", f"/api/session/{quote(session_id, safe='')}")
         cache = data.get("cache")
         if isinstance(cache, Mapping):
             return {str(k): str(v) for k, v in cache.items()}
@@ -411,7 +414,7 @@ class _RemoteAuth:
     ) -> None:
         await self._client._request_json(
             "POST",
-            f"/api/remote/logins/{login_id}/input",
+            f"/api/remote/logins/{quote(login_id, safe='')}/input",
             json_body={"response": response},
         )
 
@@ -598,6 +601,8 @@ class RemoteWorkerEngine:
         self.api_key = api_key
         self.timeout = float(timeout)
         self.name = name
+        self._sessions_lock = threading.Lock()
+        self._sessions: dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = {}
         self._session: aiohttp.ClientSession | None = None
         self._session_loop: asyncio.AbstractEventLoop | None = None
         self._catalogue = _RemoteCatalogue(self)
@@ -628,14 +633,28 @@ class RemoteWorkerEngine:
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         loop = asyncio.get_running_loop()
-        if self._session is None or self._session.closed or self._session_loop is not loop:
-            headers = {"X-Secret-Key": self.api_key} if self.api_key else {}
-            self._session = aiohttp.ClientSession(
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
-            )
+        stale: list[aiohttp.ClientSession] = []
+        with self._sessions_lock:
+            for existing_loop in list(self._sessions):
+                existing = self._sessions[existing_loop]
+                if existing.closed or existing_loop.is_closed():
+                    self._sessions.pop(existing_loop, None)
+                    if not existing.closed:
+                        stale.append(existing)
+            session = self._sessions.get(loop)
+            if session is None or session.closed:
+                headers = {"X-Secret-Key": self.api_key} if self.api_key else {}
+                session = aiohttp.ClientSession(
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                )
+                self._sessions[loop] = session
+            self._session = session
             self._session_loop = loop
-        return self._session
+        for old_session in stale:
+            with contextlib.suppress(RuntimeError):
+                loop.create_task(old_session.close())
+        return session
 
     async def _request_raw(
         self,
@@ -721,6 +740,7 @@ class RemoteWorkerEngine:
                 retry_after = _parse_retry_after(payload.get("retry_after") or details.get("retry_after"))
         if not message:
             message = raw_text.strip()[:300] or f"Worker returned HTTP {status}"
+        message = redact_secrets(message) or f"Worker returned HTTP {status}"
         raise EngineError(
             code,
             message,
@@ -757,10 +777,34 @@ class RemoteWorkerEngine:
         return payload
 
     async def close(self) -> None:
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-        self._session = None
-        self._session_loop = None
+        running: asyncio.AbstractEventLoop | None
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        with self._sessions_lock:
+            sessions = list(self._sessions.items())
+            self._sessions.clear()
+            self._session = None
+            self._session_loop = None
+        for loop, session in sessions:
+            if session.closed:
+                continue
+            if loop is running:
+                await session.close()
+            elif not loop.is_closed() and loop.is_running():
+                fut = asyncio.run_coroutine_threadsafe(session.close(), loop)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.wrap_future(fut), timeout=2.0)
+            elif not loop.is_closed():
+                # Avoid scheduling aiohttp's _wait_for_close coroutine on a paused external loop.
+                connector = getattr(session, "_connector", None)
+                if connector is not None and not connector.closed:
+                    connector._close(abort_ssl=True)
+                session._connector = None
+            else:
+                with contextlib.suppress(Exception):
+                    await session.close()
 
 
 @dataclass(frozen=True)

@@ -139,19 +139,29 @@ def _engine(request: web.Request | None = None) -> Engine:
     return sonarr_sync.async_engine()
 
 
-def _engine_for_backend_async(request: web.Request, backend_name: str = "") -> Engine:
+def _engine_for_backend_async(
+    request: web.Request,
+    backend_name: str = "",
+    *,
+    allow_cached: bool = False,
+) -> Engine:
     """Return the active async Engine for optional worker ``backend_name`` (or built-in engine)."""
     name = str(backend_name or "").strip()
     if not name:
         return _engine(request)
     coord = _coordinator(request)
     cfg = sonarr_sync._find_worker_config(name, sonarr_sync._worker_configs(coord))
-    if cfg is None and name not in coord._worker_overrides:
+    lowered = name.lower()
+    has_override = name in coord._worker_overrides or any(k.lower() == lowered for k in coord._worker_overrides)
+    has_cached = allow_cached and coord.has_cached_worker_engine(name)
+    if cfg is None and not has_override and not has_cached:
         if name == "serve":
             return _engine(request)
+        if allow_cached:
+            raise web.HTTPBadGateway(text=f"Worker {name!r} is not configured")
         raise web.HTTPNotFound(text=f"Unknown worker: {name}")
     try:
-        return coord.worker_engine(name, worker_cfg=cfg).async_engine
+        return coord.worker_engine(name, worker_cfg=cfg, allow_cached=allow_cached).async_engine
     except EngineError as exc:
         raise web.HTTPBadGateway(text=no_credentials(exc)) from exc
 
@@ -2423,14 +2433,19 @@ def check_workers(given, saved) -> list[dict]:
         if name.lower() in seen_names:
             raise web.HTTPBadRequest(text=f"Two workers are named {name}")
         seen_names.add(name.lower())
-        if not URL.fullmatch(url) or "@" in urlparse(url).netloc:
+        parsed = urlparse(url)
+        if not URL.fullmatch(url) or "@" in parsed.netloc or not parsed.hostname or parsed.query or parsed.fragment:
             raise web.HTTPBadRequest(
-                text=f"The address of worker {name} must start with http:// or https://, without a user name"
+                text=f"The address of worker {name} must start with http:// or https://, without a user name, query, or fragment"
             )
-        old = saved_by_name.get(name.lower()) or next((o for o in saved_entries if o.get("url") == url), {})
+        old = saved_by_name.get(name.lower()) or next(
+            (o for o in saved_entries if str(o.get("url") or "").strip().rstrip("/") == url),
+            {},
+        )
+        old_url = str(old.get("url") or "").strip().rstrip("/")
         key = str(raw.get("api_key") or "").strip()
         if not key:
-            if old.get("api_key") and old.get("url") != url:
+            if old.get("api_key") and old_url != url:
                 raise web.HTTPBadRequest(text=f"The new address of worker {name} needs its API key too")
             key = str(old.get("api_key") or "")
         folder = str(raw.get("downloads") or "").strip().rstrip("/\\")
@@ -6032,7 +6047,7 @@ async def stop_run(request):
     await asyncio.to_thread(stop_waiting, [run_id])
     if not job_id or (card.get("live") or {}).get("status") in sonarr_sync.TERMINAL:  # no job, or an ended try's
         return web.json_response({"stopping": True})
-    eng = _engine_for_backend_async(request, str(card.get("backend") or ""))
+    eng = _engine_for_backend_async(request, str(card.get("backend") or ""), allow_cached=True)
     try:
         await eng.jobs.cancel(job_id)
     except EngineError as e:
@@ -6131,7 +6146,10 @@ def cancel_stop_attempt(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> None:
-    eng = sonarr_sync._engine_for_backend(str(backend_name or ""), coordinator)
+    try:
+        eng = sonarr_sync._engine_for_backend(str(backend_name or ""), coordinator, allow_cached=True)
+    except EngineError as error:
+        raise web.HTTPBadGateway(text=no_credentials(error) or STOP_UNCONFIRMED) from error
     try:
         eng.jobs.cancel(attempt_id)
     except EngineError as error:
@@ -6636,7 +6654,7 @@ async def answer_run(request):
             text="This download is no longer waiting for input. Reload the page to see its latest state."
         )
     try:
-        await _engine_for_backend_async(request, str(card.get("backend") or "")).jobs.submit_input(
+        await _engine_for_backend_async(request, str(card.get("backend") or ""), allow_cached=True).jobs.submit_input(
             card["job_id"], answer
         )
     except EngineError as e:
@@ -13809,10 +13827,13 @@ async def test_worker(request):
     require_cdm = bool(body.get("require_cdm"))
 
     if raw_name and not raw_url:
-        saved = next((w for w in saved_workers if w.get("name") == raw_name), None)
+        saved = next(
+            (w for w in saved_workers if str(w.get("name") or "").strip().lower() == raw_name.lower()),
+            None,
+        )
         if saved is None:
             raise web.HTTPNotFound(text=f"Unknown worker {raw_name}")
-        target = saved
+        target = {**saved, "url": str(saved.get("url") or "").strip().rstrip("/")}
     else:
         entry = {
             "name": raw_name or "worker-probe",
@@ -14002,6 +14023,9 @@ async def same_origin_only(request, handler):
 
 async def stop_downloader(app):
     yield
+    coord = app.get("_coordinator") or sonarr_sync.COORDINATOR
+    if coord is not None and hasattr(coord, "aclose_workers"):
+        await coord.aclose_workers()
     eng = app.get("_explicit_engine") or sonarr_sync.async_engine()
     await eng.close()
 
