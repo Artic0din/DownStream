@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -274,3 +275,303 @@ def test_repos_base_uses_first_override_services_dir(monkeypatch, tmp_path):
     override_dir = tmp_path / "custom_services"
     monkeypatch.setattr(config.directories, "services", [override_dir, Config._Directories.builtin_services])
     assert service_repo.repos_base() == override_dir / "_repos"
+
+
+@pytest.fixture
+def upstream(tmp_path):
+    """A local upstream repo with one service, its ``file://`` spec, and a helper that commits a new revision."""
+    git = service_repo.binaries.Git
+    if not git:
+        pytest.skip("git not found")
+    repo = tmp_path / "svc.git"
+    (repo / "EXAMPLE").mkdir(parents=True)
+    (repo / "EXAMPLE" / "__init__.py").write_text("X = 1\n")
+
+    def run(*args: str) -> None:
+        subprocess.run(
+            [git, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+    def commit(text: str, path: str = "EXAMPLE/__init__.py") -> str:
+        (repo / path).write_text(text)
+        run("add", "-A")
+        run("commit", "-qm", text)
+        return service_repo.head(repo)
+
+    run("init", "-q", "-b", "main")
+    run("add", "-A")
+    run("commit", "-qm", "init")
+    spec = f"file://{repo}"
+    data = tmp_path / "data"
+    base = data / "services_repos"
+    return SimpleNamespace(spec=spec, data=data, base=base, dest=base / service_repo.parse_spec(spec)[2], commit=commit)
+
+
+def live_clone(up) -> Path:
+    """A live clone with no fetch stamp, so the TTL treats it as stale."""
+    service_repo.shallow_clone(up.spec, None, up.dest)
+    return up.dest
+
+
+def staging_dirs(up) -> list[Path]:
+    return list(up.base.glob(f"{service_repo.STAGING_PREFIX}*"))
+
+
+def test_stage_new_spec_then_promote_pins_the_staged_commit(upstream, monkeypatch):
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [staged] = staging.repos
+    assert not upstream.dest.exists()  # staging never creates the live clone
+    assert staging.overrides == {upstream.dest.name: staged.path}
+    assert (staged.path / "EXAMPLE" / "__init__.py").read_text() == "X = 1\n"
+
+    upstream.commit("X = 2\n")  # upstream moves on after validation
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+    assert service_repo.head(upstream.dest) == staged.sha
+    assert staging_dirs(upstream) == []
+
+    # discovery after promotion keeps the staged commit: the fresh stamp skips the network
+    monkeypatch.setattr(service_repo, "repos_base", lambda: upstream.base)
+    assert service_repo.resolve_service_repo(upstream.spec) == upstream.dest
+    assert (upstream.dest / "EXAMPLE" / "__init__.py").read_text() == "X = 1\n"
+
+
+def test_stage_stale_clone_leaves_it_alone_until_promotion(upstream):
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    (dest / "notes.txt").write_text("mine")  # untracked: must survive promotion
+    new = upstream.commit("X = 2\n")
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [staged] = staging.repos
+    assert staged.sha == new
+    assert service_repo.head(dest) == old
+    assert service_repo.upstream_ref(dest) == "refs/remotes/origin/main"
+    assert not service_repo.stamp_for(dest).exists()
+
+    upstream.commit("X = 3\n")
+    staging.promote()
+    assert not service_repo.stamp_for(dest).exists()  # stamped only once the reload commits
+    staging.commit()
+    staging.cleanup()
+    assert service_repo.head(dest) == new
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = 2\n"
+    assert (dest / "notes.txt").read_text() == "mine"
+    assert service_repo.is_dirty(dest) is False  # the upstream ref moved with HEAD
+    assert not service_repo.is_stale(service_repo.stamp_for(dest), service_repo.DEFAULT_TTL)
+    assert staging_dirs(upstream) == []
+
+
+def test_stage_skips_fresh_and_dirty_clones(upstream):
+    dest = live_clone(upstream)
+    upstream.commit("X = 2\n")
+    service_repo.write_stamp(service_repo.stamp_for(dest))
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    assert staging.repos == [] and staging.root is None
+    assert staging_dirs(upstream) == []
+
+    service_repo.stamp_for(dest).unlink()
+    (dest / "EXAMPLE" / "__init__.py").write_text("X = local\n")
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    assert staging.repos == []  # promotion would refuse it, so validation reads the live clone
+
+    staging.stage([upstream.spec], data_dir=upstream.data, force=True)
+    [staged] = staging.repos
+    assert staged.force is True
+    staging.cleanup()
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = local\n"
+
+    # services_repo_force promotion discards the local edit, as force_sync does
+    staging.stage([upstream.spec], data_dir=upstream.data, force=True)
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+    assert service_repo.head(dest) == staged.sha
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = 2\n"
+
+
+def test_cleanup_without_promotion_leaves_live_state_untouched(upstream):
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec, "file:///nowhere/missing.git"], data_dir=upstream.data)
+    assert len(staging.repos) == 1  # the failed clone is skipped, not left half-cloned
+    staging.cleanup()
+    assert service_repo.head(dest) == old
+    assert not service_repo.stamp_for(dest).exists()
+    assert staging_dirs(upstream) == []
+
+
+def test_promotion_refuses_a_clone_dirtied_after_staging(upstream):
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [staged] = staging.repos
+    (dest / "EXAMPLE" / "__init__.py").write_text("X = local\n")
+
+    with pytest.raises(service_repo.DirtyServiceRepo):
+        service_repo.promote_staged_repo(staged)
+    with pytest.raises(service_repo.PromotionError, match="local changes"):
+        staging.promote()  # the reload fails instead of applying a config validated against another revision
+    staging.cleanup()
+    assert service_repo.head(dest) == old
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = local\n"
+    assert not service_repo.stamp_for(dest).exists()
+
+
+def test_promotion_keeps_an_untracked_file_the_staged_commit_tracks(upstream):
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    (dest / "notes.txt").write_text("mine")
+    upstream.commit("theirs\n", "notes.txt")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+
+    with pytest.raises(service_repo.PromotionError, match="notes.txt"):
+        staging.promote()
+    staging.cleanup()
+    assert service_repo.head(dest) == old
+    assert (dest / "notes.txt").read_text() == "mine"
+    assert service_repo.is_dirty(dest) is False  # the upstream ref did not move either
+    assert not service_repo.stamp_for(dest).exists()
+
+    staging.stage([upstream.spec], data_dir=upstream.data, force=True)
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+    assert (dest / "notes.txt").read_text() == "theirs\n"
+
+
+def test_promotion_refuses_a_clone_whose_head_moved_after_staging(upstream):
+    dest = live_clone(upstream)
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    newer = upstream.commit("X = 3\n")
+    subprocess.run([str(service_repo.binaries.Git), "-C", str(dest), "pull", "-q", "--ff-only"], check=True)
+
+    with pytest.raises(service_repo.PromotionError, match="changed"):
+        staging.promote()
+    staging.cleanup()
+    assert service_repo.head(dest) == newer  # never rolled back to the older staged revision
+
+
+def test_failed_upstream_ref_update_puts_the_clone_head_back(upstream):
+    """The reset already moved HEAD when update-ref fails, and the caller never gets this clone's undo."""
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    old_upstream = service_repo.head_of(dest, "refs/remotes/origin/main")
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    lock = dest / ".git" / "refs" / "remotes" / "origin" / "main.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text("")  # another git process holds the upstream ref
+
+    with pytest.raises(service_repo.PromotionError, match=dest.name):
+        staging.promote()
+    assert service_repo.head(dest) == old
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = 1\n"
+    assert service_repo.head_of(dest, "refs/remotes/origin/main") == old_upstream
+    lock.unlink()
+    staging.cleanup()
+    assert service_repo.head(dest) == old
+    assert service_repo.is_dirty(dest) is False
+
+
+def test_failed_or_uncommitted_promotion_puts_every_clone_back(upstream, tmp_path):
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    old_upstream = service_repo.head_of(dest, "refs/remotes/origin/main")
+    upstream.commit("X = 2\n")
+    other_repo = tmp_path / "other.git"
+    subprocess.run([str(service_repo.binaries.Git), "clone", "-q", upstream.spec, str(other_repo)], check=True)
+    other_spec = f"file://{other_repo}"
+    other_dest = upstream.base / service_repo.parse_spec(other_spec)[2]
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec, other_spec], data_dir=upstream.data)
+    assert [s.dest for s in staging.repos] == [dest, other_dest]
+    # the second repo fails: the first, already promoted, goes back
+    staging.repos[1] = service_repo.StagedServiceRepo(spec=other_spec, dest=other_dest, path=tmp_path / "gone", sha="0")
+    with pytest.raises(service_repo.PromotionError, match=other_dest.name):
+        staging.promote()
+    assert service_repo.head(dest) == old
+    assert service_repo.head_of(dest, "refs/remotes/origin/main") == old_upstream
+    assert not other_dest.exists()
+    staging.cleanup()
+
+    # promoted but never committed (the config was rejected): cleanup puts both back
+    staging.stage([upstream.spec, other_spec], data_dir=upstream.data)
+    staging.promote()
+    assert other_dest.exists() and service_repo.head(dest) != old
+    staging.cleanup()
+    assert service_repo.head(dest) == old
+    assert service_repo.head_of(dest, "refs/remotes/origin/main") == old_upstream
+    assert service_repo.is_dirty(dest) is False
+    assert not other_dest.exists()
+    assert not service_repo.stamp_for(dest).exists() and not service_repo.stamp_for(other_dest).exists()
+    assert staging_dirs(upstream) == []
+
+
+def test_unchanged_stale_clone_validates_against_the_live_aliases(upstream, monkeypatch):
+    """An expired stamp with no upstream change keeps the aliases the loaded service computed at import."""
+    from downstream.downloader.core import services as services_mod
+
+    dest = live_clone(upstream)
+    loaded = dest / "EXAMPLE" / "__init__.py"  # declares no ALIASES that static extraction could read
+    monkeypatch.setattr(services_mod, "SERVICES", [loaded])
+    monkeypatch.setattr(services_mod, "MODULES", {"EXAMPLE": object()})
+    monkeypatch.setattr(services_mod, "ALIASES", {"EXAMPLE": ("computed",)})
+    monkeypatch.setattr(services_mod, "LOADED_COMMITS", {"EXAMPLE": service_repo.head(dest)})
+    directories = SimpleNamespace(services=[upstream.spec], data=upstream.data)
+    serve = {"server_accounts": {"computed": {"p1": "us"}}}
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [staged] = staging.repos
+    assert staged.sha == staged.live_head
+    assert staging.overrides == {}
+    metadata = services_mod.CandidateServiceMetadata.for_server_accounts(directories, serve, staged=staging.overrides)
+    assert metadata is not None and metadata.get_tag("computed") == "EXAMPLE"
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+    assert service_repo.head(dest) == staged.sha
+    assert not service_repo.is_stale(service_repo.stamp_for(dest), service_repo.DEFAULT_TTL)
+
+
+def test_stale_clone_that_cannot_be_staged_is_pinned(upstream, tmp_path):
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    Path(upstream.spec.removeprefix("file://")).rename(tmp_path / "moved.git")  # the remote is unreachable
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [pinned] = staging.repos
+    assert pinned.path == dest and pinned.sha == old
+    assert staging.overrides == {}
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+    assert service_repo.head(dest) == old
+    # stamped, so discovery after the reload keeps the validated copy instead of fetching again
+    assert not service_repo.is_stale(service_repo.stamp_for(dest), service_repo.DEFAULT_TTL)
+
+
+def test_stage_skips_a_spec_whose_clone_dir_name_is_not_a_plain_name(upstream):
+    live_clone(upstream)
+    staging = service_repo.StagedServiceRepos()
+    staging.stage(["https://..", "https://."], data_dir=upstream.data)
+    assert staging.repos == []
+    assert service_repo.head(upstream.dest)  # the repos base and its clones are untouched

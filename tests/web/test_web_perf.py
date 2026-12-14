@@ -1081,3 +1081,84 @@ def test_the_owner_signs_in_again_when_the_revoked_sessions_list_is_corrupt(tmp_
 
     assert asyncio.run(go()) == (401, (200, True), 401, 200, True, 401)
     assert web.read_config()["auth"]["secret"] != "s1"  # a new secret: every session from before is gone
+
+
+def test_engine_bridge_callers_cannot_starve_the_default_executor(tmp_path, monkeypatch):
+    """#89: a UI helper waiting on the in-process Engine never holds a default-executor thread the Engine needs."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from downstream.downloader.core.engine import FakeEngine
+    from downstream.downloader.core.engine.sync_adapter import get_default_loop_bridge
+
+    web = _reload_web(tmp_path, monkeypatch)
+    web.sonarr_sync.SETTINGS["cache_dir"] = str(tmp_path / "Cache")
+    fake = FakeEngine(services=[{"tag": "NF"}])
+    listed = fake.catalogue.list_services
+
+    async def list_services(**kwargs):
+        await asyncio.to_thread(time.sleep, 0.05)  # an in-process handler's blocking step, on the default executor
+        return await listed(**kwargs)
+
+    monkeypatch.setattr(fake.catalogue, "list_services", list_services)
+    web.sonarr_sync.set_engine(fake)
+    app = aiohttp.web.Application()
+    app.router.add_post("/api/downloader/cache/{tag}/clear", web.clear_cache_of)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        bridge = get_default_loop_bridge()
+        bridge.bind(loop)
+        single = concurrent.futures.ThreadPoolExecutor(max_workers=1)  # one thread: one blocked caller starves it
+        loop.set_default_executor(single)
+        try:
+            async with TestClient(TestServer(app)) as client:
+
+                async def clear():
+                    return (await client.post("/api/downloader/cache/NF/clear")).status
+
+                return await asyncio.wait_for(asyncio.gather(*(clear() for _ in range(4))), 10)
+        finally:
+            bridge.unbind(loop)
+            single.shutdown(wait=False)
+
+    assert asyncio.run(run()) == [200] * 4
+
+
+@pytest.mark.parametrize(
+    ("loop_name", "worker_name"),
+    [
+        ("watch_prechecks", "precheck"),
+        ("watch_upgrades", "check_upgrades"),
+        ("watch_health", "check_health"),
+        ("watch_alerts", "check_alerts"),
+        ("watch_remote_logins", "check_remote_logins"),
+        ("watch_service_lists", "refresh_service_lists"),
+        ("watch_upgrade_checks", "run_scheduled_upgrades"),
+    ],
+)
+def test_watch_loops_run_their_engine_callers_on_the_ui_bridge_pool(tmp_path, monkeypatch, loop_name, worker_name):
+    """#89: each background loop's round, which may wait on the Engine, runs off the default executor."""
+
+    class Stop(BaseException):
+        pass
+
+    web = _reload_web(tmp_path, monkeypatch)
+    threads = []
+
+    async def sleep(_seconds):
+        if threads:  # the round ran: end the loop
+            raise Stop
+
+    upgrades = tmp_path / "upgrades.json"
+    upgrades.write_text("{}")
+    monkeypatch.setattr(web, "read_config", lambda *_: {"auth": {"user": "set"}, "notifications": {}})
+    monkeypatch.setattr(web.sonarr_sync, "SONARR", "http://sonarr.invalid")
+    monkeypatch.setattr(web.sonarr_sync, "UPGRADES_FILE", upgrades)
+    monkeypatch.setattr(web.sonarr_sync, "send_held", lambda _settings: False)
+    monkeypatch.setitem(web.upgrade_scan, "running", False)
+    monkeypatch.setattr(web, worker_name, lambda *_: threads.append(threading.current_thread().name))
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    with pytest.raises(Stop):
+        asyncio.run(getattr(web, loop_name)())
+    assert len(threads) == 1 and threads[0].startswith("downstream-ui-sync"), threads
