@@ -349,6 +349,7 @@ def test_episodes_select_a_season_missing_and_say_how_many(downstream, tmp_path,
     expect(screen.get_by_role("checkbox", name=re.compile("S01E03"))).to_be_checked()
     expect(screen.get_by_role("checkbox", name=re.compile("S01E04"))).to_be_checked()
     expect(get).to_be_enabled()
+    screen.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(screen)
     screen.get_by_role("button", name="Deselect Missing, Season 1").click()
     expect(on_screen(screen, "Select Episodes")).to_be_visible()
