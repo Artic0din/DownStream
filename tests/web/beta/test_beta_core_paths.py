@@ -203,7 +203,7 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     screen.get_by_role("radio", name=re.compile("The Long Field")).check()
     screen.get_by_role("button", name="Check").click()
     expect(on_screen(screen, re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
-    screen.get_by_role("button", name="Accept").click()  # Suggested Numbering: Sonarr's season 1 is the service's 2
+    screen.get_by_role("radio", name="Use Suggested Numbering").check()  # Sonarr's season 1 is the service's 2
     screen.get_by_role("button", name="Manage Series").click()
     managed = lambda: server.config()["series"].get(900002) or {}
     wait_until(

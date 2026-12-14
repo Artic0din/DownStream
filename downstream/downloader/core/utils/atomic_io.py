@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import os
+import secrets
 import stat
 import sys
 import tempfile
@@ -74,11 +75,14 @@ def write_atomic(
     mode: int | None = None,
     *,
     sync_dir: bool = False,
+    opener: Callable[[Path], int] | None = None,
 ) -> None:
     """Write ``content`` whole or not at all next to ``path``, then swap it in via ``os.replace``.
 
     ``mode`` sets the exact permissions; ``None`` keeps an existing file's mode or defaults to ``PRIVATE``.
     Set ``sync_dir=True`` to also fsync the parent directory entry after the rename on POSIX.
+    ``opener`` creates the temporary file exclusively and returns a read-write descriptor, for
+    permissions that must be set at creation (a Windows DACL); ``FileExistsError`` tries another name.
     """
     target = Path(path)
     if mode is None:
@@ -88,7 +92,10 @@ def write_atomic(
             mode = PRIVATE
     data = content.encode("utf-8") if isinstance(content, str) else content
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    if opener is None:
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    else:
+        fd, tmp = _create_temp(target, opener)
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, mode)
@@ -111,6 +118,16 @@ def write_atomic(
         raise
     if sync_dir:
         fsync_directory(target.parent)
+
+
+def _create_temp(target: Path, opener: Callable[[Path], int]) -> tuple[int, str]:
+    for _ in range(100):
+        candidate = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            return opener(candidate), str(candidate)
+        except FileExistsError:
+            continue
+    raise FileExistsError(errno.EEXIST, "No unused temporary file name", str(target.parent))
 
 
 def _replace_atomic(src: str, dst: Path) -> None:
@@ -214,6 +231,7 @@ class _ReentrantFileLock:
         validate_fd: Callable[[int], None] | None,
         on_busy: Callable[[], BaseException] | None,
         on_lock_error: Callable[[OSError], BaseException] | None,
+        opener: Callable[[Path], int] | None = None,
     ) -> None:
         deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
         if not self._acquire_thread(deadline, poll_interval, check_active):
@@ -228,6 +246,7 @@ class _ReentrantFileLock:
                         mode=mode,
                         dir_mode=dir_mode,
                         validate_fd=validate_fd,
+                        opener=opener,
                     )
                 except OSError as error:
                     if on_lock_error is not None:
@@ -288,13 +307,17 @@ class _ReentrantFileLock:
         mode: int,
         dir_mode: int | None,
         validate_fd: Callable[[int], None] | None,
+        opener: Callable[[Path], int] | None = None,
     ) -> int | None:
         if dir_mode is None:
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         else:
             self._lock_path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        descriptor = os.open(self._lock_path, flags, mode)
+        if opener is None:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            descriptor = os.open(self._lock_path, flags, mode)
+        else:
+            descriptor = opener(self._lock_path)
         try:
             if validate_fd is not None:
                 validate_fd(descriptor)
@@ -373,6 +396,7 @@ def exclusive_file_lock(
     validate_fd: Callable[[int], None] | None = None,
     on_busy: Callable[[], BaseException] | None = None,
     on_lock_error: Callable[[OSError], BaseException] | None = None,
+    opener: Callable[[Path], int] | None = None,
 ) -> Iterator[None]:
     """Acquire a re-entrant thread + cross-process exclusive lock on ``lock_path``.
 
@@ -380,6 +404,7 @@ def exclusive_file_lock(
     When either is provided, it polls with non-blocking OS lock attempts so timeouts and
     cancellation checks take effect promptly. ``posix_backend`` selects ``fcntl.lockf``
     (default, per-process/fork-safe) or ``fcntl.flock`` (compatible with BSD-flock sidecars).
+    ``opener`` replaces ``os.open`` for the lock file, creating it when missing; ``mode`` is then unused.
     """
     lock = _get_lock(lock_path, posix_backend)
     lock.acquire(
@@ -391,6 +416,7 @@ def exclusive_file_lock(
         validate_fd=validate_fd,
         on_busy=on_busy,
         on_lock_error=on_lock_error,
+        opener=opener,
     )
     try:
         yield

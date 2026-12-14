@@ -281,3 +281,52 @@ def test_posix_nonblocking_lock_fd_treats_eacces_as_contention(tmp_path: Path, m
         assert lock_fd(fd, blocking=False, posix_backend="lockf") is False
     finally:
         os.close(fd)
+
+
+def test_write_atomic_opener_creates_the_temp_file_and_skips_a_taken_name(tmp_path: Path) -> None:
+    target = tmp_path / "session.json"
+    opened: list[Path] = []
+
+    def opener(path: Path) -> int:
+        opened.append(path)
+        if len(opened) == 1:
+            raise FileExistsError(errno.EEXIST, "taken", str(path))
+        return os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0), PRIVATE)
+
+    write_atomic(target, "{}\n", mode=PRIVATE, opener=opener)
+
+    assert target.read_text(encoding="utf-8") == "{}\n"
+    assert len(opened) == 2 and opened[0] != opened[1]
+    assert all(path.parent == tmp_path and path.name.startswith(".session.json.") for path in opened)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["session.json"]
+
+
+def test_write_atomic_opener_temp_file_is_removed_when_the_swap_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "session.json"
+
+    def opener(path: Path) -> int:
+        return os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0), PRIVATE)
+
+    monkeypatch.setattr(atomic_io, "_replace_atomic", lambda _src, _dst: (_ for _ in ()).throw(OSError("disk")))
+
+    with pytest.raises(OSError, match="disk"):
+        write_atomic(target, "{}\n", opener=opener)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_exclusive_file_lock_opens_the_lock_with_the_given_opener(tmp_path: Path) -> None:
+    lock_path = tmp_path / "state.lock"
+    opened: list[Path] = []
+
+    def opener(path: Path) -> int:
+        opened.append(path)
+        return os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), PRIVATE)
+
+    with exclusive_file_lock(lock_path, timeout=0, opener=opener):
+        with exclusive_file_lock(lock_path, timeout=0, opener=opener):
+            pass
+
+    assert opened == [tmp_path.resolve() / "state.lock"]
