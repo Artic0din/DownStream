@@ -861,13 +861,40 @@ def test_a_phone_puts_what_needs_the_user_and_its_tools_above_history(downstream
     "run, action, href",
     [
         ({"cause": "session expired"}, "Sign In", "#/services"),
+        ({"cause": "Download failed", "auth_failures": {"ATVP": "2026-12-14T18:00:00"}}, "Sign In", "#/services"),
         ({"outcome": "import", "cause": "Sonarr refused it"}, "Review Import", "#/downloads/waiting"),
+        (
+            {
+                "cause": "A download of this episode already waits in the downloads folder",
+                "detail": "Import it or delete it in Activity, Waiting in downloads, then try again",
+            },
+            "Review Import",
+            "#/downloads/waiting",
+        ),
         ({"cause": "No space left on device"}, "Review Storage", "#/settings"),
+        (
+            {
+                "cause": "Only 2.1 GB free in /downloads, less than the 10 GB to keep free",
+                "detail": "Make room in the downloads folder",
+            },
+            "Review Storage",
+            "#/settings",
+        ),
         ({"cause": "S01E03 on ATVP is another episode, by its title"}, "Review Numbering", "#/series/900001/setup"),
         ({"outcome": "unavailable", "cause": "Not on ATVP yet, service unavailable"}, "Retry Later", None),
         ({"cause": "Service timed out"}, None, None),  # Retry already tries it again
     ],
-    ids=["sign-in", "import", "storage", "numbering", "unavailable", "timed-out"],
+    ids=[
+        "sign-in",
+        "auth-failures-map",
+        "import",
+        "waiting-in-downloads",
+        "storage",
+        "free-space-preflight",
+        "numbering",
+        "unavailable",
+        "timed-out",
+    ],
 )
 def test_a_failed_run_offers_the_step_that_fixes_it(downstream, tmp_path, page, run, action, href):
     page.set_viewport_size({"width": 390, "height": 844})

@@ -35,21 +35,22 @@ const PAUSED_BY = { proxy: () => 'The proxy failed', provider_access: c => `${sv
 // A run that went wrong: the one step that puts it right, the first row its outcome, code and words fit (jobs.classify_failure)
 const RECOVERY = [
   [h => S.live.some(c => c.prompt && c.prompt.service === h.service), 'Enter Code', () => '#/downloads'],
-  [/auth_failed|provider_access|unauthori[sz]ed|sign ?in|log ?in|cookie|session expired|expired session|credentials/, 'Sign In', () => '#/services'],
-  [/^import |not imported|import failed/, 'Review Import', () => '#/downloads/waiting'],
-  [/storage|output_path|no space|disk full|enospc|read-only|not enough free space/, 'Review Storage', () => '#/settings'],
+  [/auth_failed|provider_access|unauthori[sz]ed|not logged|authenticat|sign ?in|log ?in|cookie|session expired|expired session|credentials/, 'Sign In', () => '#/services'],
+  [/^import |not imported|import failed|waiting in downloads/, 'Review Import', () => '#/downloads/waiting'],
+  [/storage|output_path|no space|disk full|enospc|read-only|not enough free space|make room|to keep free|erofs|permission denied/, 'Review Storage', () => '#/settings'],
   [/wrong_number|numbering|another episode, by its title/, 'Review Numbering', h => h.tvdbId ? `#/series/${h.tvdbId}/setup` : ''],
   [/unavailable|timed? ?out|try again later/, 'Retry Later', null],
 ];
 function recoveryAction(h) {
   if (['downloaded', 'stopped', 'cancelled', 'running'].includes(h.outcome)) return null;
-  const text = [h.outcome, h.error_code || h.pause?.code, h.cause, h.detail].join(' ').toLowerCase();
+  const auth = Object.keys(h.auth_failures || {}).length && 'auth_failed';
+  const text = [h.outcome, h.error_code || h.pause?.code, auth, h.cause, h.detail].filter(Boolean).join(' ').toLowerCase();
   const [, label, to] = RECOVERY.find(([test]) => typeof test === 'function' ? test(h) : test.test(text)) || [];
   return label ? { label, href: to?.(h) } : null;
 }
 function recovery(h) {
   const r = recoveryAction(h);
-  if (r?.href) return `<a class="btn sm primary" href="${esc(r.href)}" ${r.label === 'Enter Code' ? 'data-enter-code' : ''}>${r.label}</a>`;
+  if (r?.href) return `<a class="btn sm primary" href="${esc(r.href)}" ${r.label === 'Enter Code' ? `data-enter-code="${esc(h.service || '')}"` : ''}>${r.label}</a>`;
   return r && r.href === undefined && free(h) && !again(h)  // a run Retry already offers to try again needs no second button
     ? `<button class="btn sm primary" type="button" data-retry="${esc(h.id)}">${ic('retry')}${r.label}</button>` : '';
 }
@@ -396,10 +397,14 @@ async function openJobOpts(batch, service, retry = null) {
   d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
 }
 function onClick(e) {
-  const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {}, code = root.querySelector('[data-answer] input');
-  if (code && e.target.closest('[data-enter-code]')) {  // the question is on this screen
-    e.preventDefault();
-    return code.focus();
+  const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {}, enter = e.target.closest('[data-enter-code]');
+  if (enter) {
+    const card = enter.dataset.enterCode && S.live.find(r => r.prompt && r.prompt.service === enter.dataset.enterCode);
+    const code = (card && root.querySelector(`[data-answer="${CSS.escape(card.id)}"] input`)) || root.querySelector('[data-answer] input');
+    if (code) {
+      e.preventDefault();
+      return code.focus();
+    }
   }
   if (link && !narrow() && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
     e.preventDefault();
