@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import shutil
+import stat
 from pathlib import Path
 
 import pytest
@@ -472,4 +473,47 @@ def test_a_share_that_cannot_sync_folders_still_publishes(env, monkeypatch, code
     monkeypatch.setattr(sync, "fsync_directory", lambda _folder: (_ for _ in ()).throw(OSError(code, "no sync")))
 
     assert _publish(sync, run, stage, out)[0] == "downloaded"
+    assert _contents(out) == {name: f"new {name}" for name in FILES}
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOTSUP])
+def test_a_share_whose_folders_refuse_fsync_still_writes_the_journal(env, monkeypatch, code):
+    sync, run, stage, out = env
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(code, "no sync")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+
+    assert _publish(sync, run, stage, out)[0] == "downloaded"
+    assert _contents(out) == {name: f"new {name}" for name in FILES}
+    assert not sync._publish_journal_path(stage, sync.COORDINATOR).exists()
+
+
+def test_an_io_error_after_the_journal_goes_puts_it_back(env, monkeypatch):
+    sync, run, stage, out = env
+    journal = sync._publish_journal_path(stage, sync.COORDINATOR)
+    real_move, real_sync = sync._move_with_exdev_fallback, sync.fsync_directory
+    _kill_on_move(sync, monkeypatch, len(FILES), after=True)
+    with pytest.raises(Killed):
+        _publish(sync, run, stage, out)
+    monkeypatch.setattr(sync, "_move_with_exdev_fallback", real_move)
+
+    def fsync_directory(folder):
+        if Path(folder) == journal.parent and not journal.exists():
+            raise OSError(errno.EIO, "Input/output error")
+        return real_sync(folder)
+
+    monkeypatch.setattr(sync, "fsync_directory", fsync_directory)
+
+    assert not sync._discard_staging(stage, sync.COORDINATOR)
+    assert journal.is_file() and stage.is_dir()
+    assert len(list(out.glob(".downstream-backup-*"))) == 2
+
+    monkeypatch.setattr(sync, "fsync_directory", real_sync)
+    assert sync._discard_staging(stage, sync.COORDINATOR)
+    assert not journal.exists() and not stage.exists()
     assert _contents(out) == {name: f"new {name}" for name in FILES}

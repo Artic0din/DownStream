@@ -8410,6 +8410,23 @@ def _flush_publish(paths: list[Path]) -> None:
         _fsync(folder, folder=True)
 
 
+def _write_journal(journal: Path, entries: list[dict]) -> None:
+    """Persist a publish journal; a share that cannot sync folders is excused, as in ``_fsync``."""
+    write_atomic(journal, json.dumps(entries))
+    _fsync(journal.parent, folder=True)
+
+
+def _drop_journal(journal: Path, entries: list[dict]) -> None:
+    """Remove a finished publish's journal before its backups go; on an I/O error put it back and raise."""
+    journal.unlink(missing_ok=True)
+    try:
+        _fsync(journal.parent, folder=True)
+    except OSError:
+        with contextlib.suppress(OSError):  # best effort: recovery can still find the backups this boot
+            _write_journal(journal, entries)
+        raise
+
+
 def _journal_paths(entries: list[dict]) -> list[Path]:
     return [Path(p) for entry in entries for p in (entry["src"], entry["dst"], *entry["backups"])]
 
@@ -8465,8 +8482,7 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
             return None  # settled or rewritten while this waited for the locks: act on nothing stale
         if all(not src.exists() and _published_by_journal(item, dst, backups) for item, src, dst, backups in entries):
             _flush_publish(_journal_paths(raw))
-            journal.unlink(missing_ok=True)
-            _fsync(journal.parent, folder=True)  # the journal's removal is on disk before its backups go
+            _drop_journal(journal, raw)
             for *_, backups in entries:
                 for backup in backups:
                     with contextlib.suppress(OSError):
@@ -8718,11 +8734,11 @@ def _publish_staged_direct_outputs(
                         "mtime": stamp.st_mtime,
                     }
                 )
-            write_atomic(journal, json.dumps(entries), sync_dir=True)
+            _write_journal(journal, entries)
 
             def note_copy(entry: dict, copy: os.stat_result) -> None:
                 entry.update(ino=copy.st_ino, size=copy.st_size, mtime=copy.st_mtime)
-                write_atomic(journal, json.dumps(entries), sync_dir=True)
+                _write_journal(journal, entries)
 
             for (_, src, dst), entry in zip(planned, entries, strict=True):
                 run.verify_ownership()
@@ -8734,8 +8750,7 @@ def _publish_staged_direct_outputs(
                 moved.append((src, dst))  # first: a cross-device copy can land and then fail to remove its source
                 _move_with_exdev_fallback(src, dst, lambda copy, entry=entry: note_copy(entry, copy))
             _flush_publish(_journal_paths(entries))
-            journal.unlink(missing_ok=True)
-            _fsync(journal.parent, folder=True)  # the journal's removal is on disk before its backups go
+            _drop_journal(journal, entries)
         except (OSError, jobs.AttemptConflict) as exc:
             undone = True
             for src, dst in reversed(moved):
