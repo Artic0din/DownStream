@@ -4191,14 +4191,18 @@ def wrong_number(show: dict, ep: dict, asked: str, run) -> dict | None:
     {"untrusted": True} when the listing looks like a different programme, {} when the number belongs to another
     episode, or None when nothing says so."""
     found = service_listing(show, ep, run)
-    if isinstance(run, EpisodeRun):
-        # A pause during the lookup also holds a numbering failure and its notification.
+    while isinstance(run, EpisodeRun):
+        check_stop_before_submit(run)
         batch = run.card.get("batch") or ""
-        if run.coordinator.is_paused(batch) and not run.coordinator.await_job_resume(
+        if not run.coordinator.is_paused(batch):
+            break
+        # A pause during the lookup also holds a numbering failure and its notification.
+        if not run.coordinator.await_job_resume(
             run.id, batch, lambda: (child := run.durable_child()) is None or child.state in jobs.ACTIVE_CHILD_STATES
         ):
             raise JobFailed("Stopped before it started", "cancelled")
-        check_stop_before_submit(run)
+        # A long pause can outlive the listing, or another probe may have replaced it.
+        found = service_listing(show, ep, run)
     if not found:
         return None
     hit = (found.get("available") or {}).get(ep["id"])

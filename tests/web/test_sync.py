@@ -13082,9 +13082,10 @@ def test_earlier_listing_finishes_during_a_later_failed_fetch(tmp_path, monkeypa
     assert sync.service_listing(show, ep, None) == conflict
 
 
-@pytest.mark.parametrize("stop", [False, True])
-def test_pause_during_listing_holds_conflicts_until_resume_or_stop(tmp_path, monkeypatch, stop):
+@pytest.mark.parametrize("action", ["stop", "resume", "queued", "stopped"])
+def test_pause_during_listing_holds_conflicts_until_resume_or_stop(tmp_path, monkeypatch, action):
     from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
 
     sync = load(tmp_path, monkeypatch)
     show = {"service": "RTLP", "title": "series"}
@@ -13109,11 +13110,13 @@ def test_pause_during_listing_holds_conflicts_until_resume_or_stop(tmp_path, mon
         try:
             assert waiting.wait(3)
             assert not result.done()
-            if stop:
+            if action == "stop":
                 coord.stop_waiting_runs([run.id])
             else:
+                if action in {"queued", "stopped"}:
+                    monkeypatch.setattr(run, "durable_child", lambda: SimpleNamespace(state=action))
                 coord.pause_job("batch", False)
-            if stop:
+            if action in {"stop", "stopped"}:
                 with pytest.raises(sync.JobFailed) as caught:
                     result.result(timeout=3)
                 assert caught.value.status == "cancelled"
@@ -13121,3 +13124,45 @@ def test_pause_during_listing_holds_conflicts_until_resume_or_stop(tmp_path, mon
                 assert result.result(timeout=3) == {}
         finally:
             coord.pause_job("batch", False)
+
+
+@pytest.mark.parametrize("change", ["expired", "replaced", "stop_on_refresh"])
+def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monkeypatch, change):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual", batch="batch")
+    coord = run.coordinator
+    old = {"listed": ["S01E01"], "number_conflicts": [101]}
+    fresh = {"listed": ["S01E01"], "number_conflicts": []}
+    calls = []
+
+    def lookup(*_):
+        calls.append("probe")
+        if len(calls) == 1:
+            coord.pause_job("batch", True)
+            return old
+        if change == "stop_on_refresh":
+            coord.stop_waiting_runs([run.id])
+        return fresh
+
+    wait = coord.await_job_resume
+
+    def resume(*args):
+        key, (started, _) = next(iter(sync.title_matches.items()))
+        if change == "replaced":
+            sync.title_matches[key] = (started, fresh)
+        else:
+            sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, old)
+        coord.pause_job("batch", False)
+        return wait(*args)
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    monkeypatch.setattr(coord, "await_job_resume", resume)
+    if change == "stop_on_refresh":
+        with pytest.raises(sync.JobFailed) as caught:
+            sync.wrong_number(show, ep, "S01E01", run)
+        assert caught.value.status == "cancelled"
+    else:
+        assert sync.wrong_number(show, ep, "S01E01", run) is None
+    assert len(calls) == (1 if change == "replaced" else 2)
