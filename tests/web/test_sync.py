@@ -13501,11 +13501,11 @@ def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monke
     wait = coord.await_job_resume
 
     def resume(*args):
-        key, (started, _) = next(iter(sync.title_matches.items()))
+        key, (started, listed, _) = next(iter(sync.title_matches.items()))
         if change == "replaced":
-            sync.title_matches[key] = (started, fresh)
+            sync.title_matches[key] = (started, listed, fresh)
         else:
-            sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, old)
+            sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, listed, old)
         coord.pause_job("batch", False)
         return wait(*args)
 
@@ -13549,8 +13549,8 @@ def test_failed_refresh_after_resume_keeps_the_conflict(tmp_path, monkeypatch, c
 
     def resume(*args):
         resumed.append(args[1])
-        key, (started, kept) = next(iter(sync.title_matches.items()))
-        sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, kept)  # the pause outlived the listing
+        key, (started, *kept) = next(iter(sync.title_matches.items()))
+        sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, *kept)  # the pause outlived the listing
         coord.pause_job("batch", False)
         return wait(*args)
 
@@ -13578,11 +13578,38 @@ def test_failed_listing_refresh_keeps_the_prior_listing_for_the_series(tmp_path,
 
     monkeypatch.setattr(sync, "find_by_title", lookup)
     assert sync.wrong_number(show, ep, "S01E01", run) == {}
-    key, (started, kept) = next(iter(sync.title_matches.items()))
-    sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, kept)  # the listing expired
+    key, (started, *kept) = next(iter(sync.title_matches.items()))
+    sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, *kept)  # the listing expired
     assert sync.wrong_number(show, ep, "S01E01", run) == {}  # the refresh fails: the prior listing stands
     assert sync.wrong_number(show, ep, "S01E01", run) == {}  # kept for the series, not cached as a fresh None
     assert len(calls) == 2
+
+
+def test_later_failed_refresh_does_not_outrank_an_earlier_successful_one(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual")
+    old = {"listed": ["S01E01"], "number_conflicts": [101]}
+    fresh = {"listed": ["S01E01"], "number_conflicts": []}
+    calls = []
+
+    def lookup(*_):
+        calls.append("probe")
+        if len(calls) == 1:
+            return old
+        if len(calls) == 2:  # while this refresh runs, a later-started one fails and finishes first
+            assert sync.service_listing(show, ep, run) == old
+            return fresh
+        raise RuntimeError("listing unavailable")
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    assert sync.service_listing(show, ep, run) == old
+    key, (checked, *rest) = next(iter(sync.title_matches.items()))
+    sync.title_matches[key] = (checked - sync.TITLE_KEEP - 1, *rest)  # the listing expired
+    assert sync.service_listing(show, ep, run) == fresh
+    assert sync.service_listing(show, ep, run) == fresh  # kept, and the failure's cooldown holds
+    assert len(calls) == 3
 
 
 def test_recovered_cancellation_does_not_free_worker_until_it_exits(tmp_path, monkeypatch):

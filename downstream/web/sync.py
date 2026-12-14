@@ -4651,7 +4651,9 @@ def episode_lock(out: Path, *, covered: tuple[Path, ...] = (), wait_until: Calla
 # episodes of a job ask the same.
 find_by_title = None
 TITLE_KEEP = 15 * 60  # ponytail: one listing per series every 15 min; a fresher one only from the page
-title_matches: dict[tuple, tuple[float, dict | None]] = COORDINATOR.title_matches
+# (checked, listed, listing): checked starts the TITLE_KEEP wait, failed refreshes too; listed is when the kept
+# listing's probe started, so only a later-started listing replaces it
+title_matches: dict[tuple, tuple[float, float | None, dict | None]] = COORDINATOR.title_matches
 title_matches_lock = threading.Lock()
 
 
@@ -4669,8 +4671,8 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
     )
     with title_matches_lock:
         started = time.monotonic()
-        when, found = cache.get(tvdb, (None, None))
-    if when is None or started - when > TITLE_KEEP:
+        checked, _, found = cache.get(tvdb, (None, None, None))
+    if checked is None or started - checked > TITLE_KEEP:
         if find_by_title is None:
             return None
         try:
@@ -4679,20 +4681,15 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
         except Exception as e:  # a listing that fails keeps the one before; with none, the number is asked as is
             run.say(f"Could not list {show['service']}'s episodes: {e}")
             found = None
-        # Fetch outside the lock. If another probe started later and already finished,
-        # use its decision for this download as well as the next one.
+        # Fetched outside the lock, so another probe may have finished meanwhile: the newest-started listing wins,
+        # and a failure only restarts the wait, keeping whichever listing is there.
         with title_matches_lock:
-            current, newer = cache.get(tvdb, (None, None))
-            # A failed fetch must not discard another concurrent probe's successful result.
-            if (
-                current is not None
-                and newer is not None
-                and (current >= started or (found is None and current != when))
-            ):
+            checked, listed, newer = cache.get(tvdb, (None, None, None))
+            checked = started if checked is None else max(checked, started)
+            if found is None or (listed is not None and listed >= started):
+                cache[tvdb] = (checked, listed, newer)
                 return newer
-            if found is None:
-                found = newer  # an expired listing's conflicts still stand when its refresh fails
-            cache[tvdb] = (started, found)
+            cache[tvdb] = (checked, started, found)
     return found
 
 

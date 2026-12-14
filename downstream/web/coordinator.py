@@ -260,7 +260,7 @@ class JobCoordinator:
         self.sweep_lock = threading.Lock()
         self.instance_failed: dict[str, str] = {}
         self.imported_at: dict[tuple[str, int], float] = {}
-        self.title_matches: dict[tuple[Any, ...], tuple[float, dict[str, Any] | None]] = {}
+        self.title_matches: dict[tuple[Any, ...], tuple[float, float | None, dict[str, Any] | None]] = {}
         self.root_folders_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.broadcast_episodes_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
         self.series_by_tvdb: dict[str, tuple[float, dict[int, dict[str, Any]]]] = {}
