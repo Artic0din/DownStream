@@ -336,11 +336,50 @@ def test_push_revocation_failure_prevents_credential_change_and_subscribe_rechec
                     "app": {"coordinator": coord},
                     "cookies": stale_cookie,
                     "headers": PAGE,
+                    "remote": "127.0.0.1",
+                    "path": "/api/push/subscribe",
                     "json": AsyncMock(return_value={"subscription": DEVICE, "label": "Phone"}),
                 },
             )()
             with pytest.raises(web.web.HTTPUnauthorized):
                 await web.push_subscribe(fake_req)
             assert coord.push().subscriptions() == []
+
+    asyncio.run(go())
+
+
+def test_push_subscribe_allows_proxy_auth_even_with_stale_session_cookie(web, tmp_path):
+    alt_dir = tmp_path / "alt-proxy-push"
+    coord = web.JobCoordinator(data_dir=alt_dir)
+    alt_auth = {"password": web.hash_password("proxy-coord-passphrase"), "secret": secrets.token_hex(16)}
+    coord.config_store.write(
+        {
+            "auth": alt_auth,
+            "settings": {"proxy_auth_header": "Remote-User", "proxy_auth_from": "127.0.0.1/32"},
+        },
+        writer=web.write_atomic,
+        serializer=web._dump_config_preserving_comments,
+    )
+    stale_cookie = {web.SESSION_COOKIE: web.session_value({**alt_auth, "secret": secrets.token_hex(16)})}
+
+    async def go():
+        async with TestClient(TestServer(web.build_app(coordinator=coord, register_loops=False))) as client:
+            r_no_proxy = await client.post(
+                "/api/push/subscribe",
+                json={"subscription": DEVICE, "label": "Phone"},
+                cookies=stale_cookie,
+                headers=PAGE,
+            )
+            assert r_no_proxy.status == 401
+            assert coord.push().subscriptions() == []
+
+            r_with_proxy = await client.post(
+                "/api/push/subscribe",
+                json={"subscription": DEVICE, "label": "Phone"},
+                cookies=stale_cookie,
+                headers={**PAGE, "Remote-User": "ryan"},
+            )
+            assert r_with_proxy.status == 200, await r_with_proxy.text()
+            assert [s["endpoint"] for s in coord.push().subscriptions()] == [DEVICE["endpoint"]]
 
     asyncio.run(go())

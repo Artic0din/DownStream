@@ -9534,7 +9534,7 @@ async def push_subscribe(request):
     def _subscribe() -> int:
         with lock:
             auth = read_auth() if is_default else read_auth(coord)
-            if request.cookies.get(SESSION_COOKIE) and not logged_in(request, auth):
+            if auth.get("password") and not signed_in(request, auth):
                 raise web.HTTPUnauthorized(text="Sign in required")
             push.subscribe(body.get("subscription") or {}, str(body.get("label") or ""))
             return len(push.subscriptions())

@@ -247,7 +247,97 @@ def test_omitted_target_levels_and_numeric_quiet_hours_render_without_clearing(d
     quiet_region = page.get_by_role("region", name="Quiet Hours")
     expect(quiet_region.get_by_label("From")).to_have_value("22:00")
     expect(quiet_region.get_by_label("To")).to_have_value("07:00")
+
+    destinations.get_by_role("button", name="Add Destination").click()
+    add_sheet = page.get_by_role("dialog", name="Add Destination")
+    add_sheet.get_by_label("URL").fill(HOOK)
+    add_sheet.get_by_role("button", name="Add").click()
+    wait_until(lambda: [t["url"] for t in server.config()["notifications"]["targets"]] == [TELEGRAM, HOOK])
+    expect(add_sheet).to_be_hidden()
+    assert server.config()["notifications"].get("quiet") == {"from": "22:00", "to": "07:00"}
+
     messages = page.locator("form[data-messages]")
     messages.get_by_role("region", name="Alerts").get_by_role("switch", name="Low Disk Space").click()
     messages.get_by_role("button", name="Save").click()
-    wait_until(lambda: server.config()["notifications"].get("quiet") == {"from": "22:00", "to": "07:00"})
+    wait_until(lambda: server.config()["notifications"].get("events", {}).get("disk") is False)
+    assert server.config()["notifications"].get("quiet") == {"from": "22:00", "to": "07:00"}
+
+
+def test_unchanged_inbox_refresh_keeps_focus_and_inflight_save_keeps_newer_edits(downstream, tmp_path, page: Page):
+    server = downstream(configured(tmp_path))
+    sync = server.web.sonarr_sync
+    sync.inbox_add(
+        "warning", "ATVP asks you something", "Enter code", action={"kind": "input", "id": "q1", "run": FAILED_RUN}
+    )
+    page.add_init_script(
+        """(() => {
+  const orig = window.setInterval;
+  window.__inboxTicks = [];
+  window.setInterval = (fn, ms, ...args) => {
+    if (ms === 15000) window.__inboxTicks.push(fn);
+    return orig(fn, ms, ...args);
+  };
+})();"""
+    )
+    server.log_in(page)
+    page.goto(f"{server.url}/#/inbox")
+    first_link = page.get_by_role("region", name="Waiting for You").get_by_role(
+        "link", name=re.compile("ATVP asks you something")
+    )
+    expect(first_link).to_be_visible()
+    first_link.focus()
+    assert page.evaluate("(window.__focused = document.activeElement) !== null")
+
+    inbox_responses = []
+    page.on("response", lambda r: inbox_responses.append(r.status) if r.url.endswith("/api/inbox") else None)
+    before = len(inbox_responses)
+    page.evaluate("window.__inboxTicks.at(-1)()")
+    wait_until(lambda: len(inbox_responses) > before)
+    assert page.evaluate("document.activeElement === window.__focused")
+
+    sync.inbox_add("success", "Downloaded: Another Episode", "Just finished")
+    before = len(inbox_responses)
+    page.evaluate("window.__inboxTicks.at(-1)()")
+    wait_until(lambda: len(inbox_responses) > before)
+    expect(on_screen(page, "Downloaded: Another Episode")).to_be_visible()
+
+    page.goto(f"{server.url}/#/settings/notifications")
+    messages = page.locator("form[data-messages]")
+    expect(messages).to_be_visible()
+    page.evaluate(
+        """(() => {
+  const orig = window.fetch.bind(window);
+  window.__holdNextPut = true;
+  window.fetch = async (input, init) => {
+    if (window.__holdNextPut && String(input).endsWith('/api/ui/config') && init?.method === 'PUT') {
+      window.__holdNextPut = false;
+      const responsePromise = orig(input, init);
+      await new Promise(resolve => { window.__releasePut = resolve; });
+      return responsePromise;
+    }
+    return orig(input, init);
+  };
+})();"""
+    )
+    messages.get_by_role("switch", name="Warnings").click()
+    save_btn = messages.get_by_role("button", name="Save")
+    expect(save_btn).to_be_enabled()
+    save_btn.click()
+    page.wait_for_function("typeof window.__releasePut === 'function'")
+
+    messages.get_by_role("switch", name="Low Disk Space").click()
+    page.evaluate("window.__releasePut()")
+    save_again = messages.locator(".formfoot button")
+    expect(save_again).to_be_enabled()
+    expect(save_again).not_to_have_attribute("aria-busy", "true")
+    expect(page.locator("#live")).not_to_have_text("Saved")
+
+    save_again.click()
+    expect(page.locator("#live")).to_have_text("Saved")
+    expect(save_again).to_be_disabled()
+    wait_until(
+        lambda: (
+            server.config()["notifications"].get("warning") is False
+            and server.config()["notifications"].get("events", {}).get("disk") is False
+        )
+    )

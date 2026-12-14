@@ -20,10 +20,12 @@ function row(i, readAt) {
 }
 
 export function render(root) {
-  let alive = true, loading = false, dirty = false, armed = false;
+  let alive = true, loading = false, dirty = false, armed = false, last = '';
+  const snap = box => JSON.stringify([box, box.items.map(pending)]);
   root.innerHTML = `${head('')}${skeleton(4)}<span class="sr" role="status">Loading the inbox</span>`;
 
-  function draw(box) {
+  function draw(box, key = snap(box)) {
+    last = key;
     const readAt = box.read_at || '', waiting = box.items.filter(pending), rest = box.items.filter(i => !pending(i));
     const acts = `${box.items.length ? `<button class="btn sm" type="button" data-read ${box.unread ? '' : 'aria-disabled="true"'}>Mark All Read</button>` : ''}${
       rest.length ? '<button class="btn sm danger" type="button" data-clear>Clear</button>' : ''}`;
@@ -38,10 +40,10 @@ export function render(root) {
     if (loading) { dirty = true; return; }
     loading = true;
     try {
-      const box = await api('/api/inbox');
-      if (alive) draw(box);
+      const box = await api('/api/inbox'), key = snap(box);
+      if (alive && key !== last) draw(box, key);
     } catch (e) {
-      if (alive) paint(root, failed('Inbox', 'Can’t Load the Inbox', e.message));
+      if (alive) { last = ''; paint(root, failed('Inbox', 'Can’t Load the Inbox', e.message)); }
     } finally {
       loading = false;
       if (dirty && alive) { dirty = false; load(); }

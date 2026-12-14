@@ -52,7 +52,7 @@ async function turnOff(sub) {
 }
 
 export function render(root) {
-  let config, push = { state: '' }, alive = true;
+  let config, push = { state: '' }, alive = true, edits = 0;
   root.innerHTML = `${head}<div class="two"><div>${sec('', 'This Device')}${skeleton(1)}${sec('', 'Destinations')}${skeleton(2)}</div>
     <div>${sec('', 'Messages')}${skeleton(3)}</div></div><span class="sr" role="status">Loading notifications</span>`;
   const N = () => config.notifications;
@@ -107,6 +107,8 @@ export function render(root) {
       ]);
       if (!alive) return;
       config = answer.config;
+      const q = config.notifications?.quiet;
+      if (q && (q.from != null || q.to != null)) config.notifications.quiet = { from: hhmm(q.from), to: hhmm(q.to) };
       push = state;
       draw();
       if (pushErr) refuse(pushErr.message);
@@ -184,11 +186,11 @@ export function render(root) {
   });
   root.addEventListener('input', e => {
     const form = e.target.form;
-    if (form?.matches('[data-messages]')) form.querySelector('.formfoot .btn').disabled = false;
+    if (form?.matches('[data-messages]')) { edits++; form.querySelector('.formfoot .btn').disabled = false; }
   });
   root.addEventListener('submit', e => {
     e.preventDefault();
-    const form = e.target, button = form.querySelector('.formfoot .btn'), from = form.quiet_from.value, to = form.quiet_to.value;
+    const form = e.target, button = form.querySelector('.formfoot .btn'), at = edits, from = form.quiet_from.value, to = form.quiet_to.value;
     if (!from !== !to) return refuse('Quiet hours need both a start and an end.');
     busy(button, 'Saving', async () => {
       try {
@@ -200,8 +202,7 @@ export function render(root) {
       }
       if (!alive) return LATE;
       refuse('');
-      say('Saved');
-      button.disabled = true;
+      if (edits === at) { say('Saved'); button.disabled = true; }
       return LATE;
     });
   });
