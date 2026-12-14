@@ -7732,56 +7732,77 @@ def connect_sonarr(name: str, base: str | None, coord: JobCoordinator) -> None:
 
 def sonarr_changes(before: list, after: list) -> list[tuple[dict, dict | None]]:
     """The other Sonarrs a Save renamed, moved or removed, each with what it became (None: removed). An address still
-    here is the same Sonarr, renamed; else one of the same name at an address new here is it, moved."""
+    here is the same Sonarr, renamed; else one of the same name at an address new here is it, moved; else, the list as
+    long as it was (Settings edits one in place), the next one neither found, renamed and moved."""
     by_url = {i["url"]: i for i in after}
     old_urls = {o.get("url") for o in before if isinstance(o, dict)}
     by_name = {i["name"]: i for i in after if i["url"] not in old_urls}
-    out = []
-    for old in before:
-        if isinstance(old, dict) and old.get("name") and old.get("url"):  # one without either was never connected
-            new = by_url.get(old.get("url")) or by_name.get(old["name"])
-            if new is None or (new["name"], new["url"]) != (old["name"], old.get("url")):
-                out.append((old, new))
-    return out
+    found = {
+        k: by_url.get(old["url"]) or by_name.get(old["name"])
+        for k, old in enumerate(before)
+        if isinstance(old, dict) and old.get("name") and old.get("url")  # one without either was never connected
+    }
+    if len(before) == len(after):
+        taken = {id(new) for new in found.values() if new}
+        spare = iter([new for new in after if id(new) not in taken])
+        found = {k: new or next(spare, None) for k, new in found.items()}
+    return [
+        (before[k], new)
+        for k, new in found.items()
+        if new is None or (new["name"], new["url"]) != (before[k]["name"], before[k]["url"])
+    ]
 
 
-def follow_sonarr_hooks(before: list, after: list, coord: JobCoordinator) -> list[tuple[dict, dict | None]]:
-    """The event entries of the connected Sonarrs a Save changed follow them now; the changes rehook_sonarrs makes."""
+def follow_sonarr_hooks(before: list, after: list, coord: JobCoordinator) -> list[tuple[dict, dict | None, str]]:
+    """The event entries of the connected Sonarrs a Save changed follow them now, under the config lock with the write;
+    the changes rehook_sonarrs makes, each with the key its old hook sends."""
     changes = sonarr_changes(before, after)
-    connected = event_queue(coord).rebind({old["name"]: new and new["name"] for old, new in changes})
-    return [(old, new) for old, new in changes if old["name"] in connected]
+    keys = event_queue(coord).rebind({old["name"]: new and (new["name"], new["url"]) for old, new in changes})
+    return [(old, new, keys[old["name"]]) for old, new in changes if old["name"] in keys]
 
 
-def unhook_sonarr(old: dict) -> str | None:
-    """Remove the webhook of ours a Sonarr leaves behind, and give the DownStream address it called."""
+def hook_token(hook: dict) -> str:
+    """The secret a webhook of ours sends in its header."""
+    headers = next((f.get("value") for f in hook.get("fields") or [] if f.get("name") == "headers"), None)
+    return next((h.get("value") or "" for h in headers or [] if h.get("key") == sonarr_events.HEADER), "")
+
+
+def unhook_sonarr(old: dict, key: str) -> str | None:
+    """Remove the webhook this DownStream left in a Sonarr (it sends the key its entry had), and give the DownStream
+    address it called."""
     with sonarr_sync.on_instance(old):
         call = sonarr_connections(old["url"], sonarr_sync.sonarr_headers())
     try:
         hook = downstream_hook(call)
-    except (web.HTTPException, OSError, ValueError):
+        target, ours = hook_target(hook), bool(hook) and sonarr_events.EventQueue.sent_by(key, hook_token(hook))
+    except (web.HTTPException, requests.RequestException, OSError, ValueError, AttributeError, TypeError):
         return None  # unreachable at its old address: nothing it can still send
-    if not (target := hook_target(hook)) or target[1] != old["name"]:
-        return None  # another's, never removed
+    if not target or target[1] != old["name"] or not ours:
+        return None  # another Sonarr's, or another DownStream's: never removed
     try:
         call("DELETE", f"/{int(hook['id'])}")
-    except (web.HTTPException, OSError, ValueError, KeyError, TypeError) as e:
+    except (web.HTTPException, requests.RequestException, OSError, ValueError, KeyError, TypeError) as e:
         msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
         print(f"Could not remove DownStream's webhook from Sonarr {old['name']} ({msg}).", flush=True)
     return target[0]
 
 
-def rehook_sonarrs(changes: list[tuple[dict, dict | None]], coord: JobCoordinator) -> None:
+_REHOOK = threading.Lock()  # two Saves' Sonarr calls never interleave (each resolves the Sonarr as saved last)
+
+
+def rehook_sonarrs(changes: list[tuple[dict, dict | None, str]], coord: JobCoordinator) -> None:
     """Remove the hook a changed Sonarr leaves behind (removed, or at another address now), then hook it again under its
     new name and address. Best effort: the save is done; a failure is logged, and Set Up Instant Updates redoes it."""
-    for old, new in changes:
-        base = unhook_sonarr(old) if new is None or new["url"] != old["url"] else None
-        if new is None:
-            continue
-        try:
-            connect_sonarr(new["name"], base, coord)
-        except (web.HTTPException, OSError, ValueError, KeyError, TypeError) as e:
-            msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
-            print(f"Could not move instant updates to Sonarr {new['name']} ({msg}). Set them up again.", flush=True)
+    with _REHOOK:
+        for old, new, key in changes:
+            base = unhook_sonarr(old, key) if new is None or new["url"] != old["url"] else None
+            if new is None:
+                continue
+            try:
+                connect_sonarr(new["name"], base, coord)
+            except (web.HTTPException, OSError, ValueError, KeyError, TypeError) as e:
+                msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
+                print(f"Could not move instant updates to Sonarr {new['name']} ({msg}). Set them up again.", flush=True)
 
 
 async def enable_sonarr_events(request):
@@ -7793,17 +7814,22 @@ async def enable_sonarr_events(request):
     return web.json_response({"ok": True})
 
 
+def event_address(name: str, coord: JobCoordinator) -> str | None:
+    """The digest of the address that Sonarr has now; None: no Sonarr of that name."""
+    try:
+        return sonarr_events.digest(sonarr_event_target(name, coord)[0])
+    except web.HTTPBadRequest:
+        return None
+
+
 def process_sonarr_events(coord: JobCoordinator) -> bool:
     queue = event_queue(coord)
     had_failure = False
     for name, generation in queue.pending().items():
-        try:
-            address, _ = sonarr_event_target(name, coord)
-        except web.HTTPBadRequest:
-            queue.complete(name, generation)
-            continue
-        if sonarr_events.digest(address) != generation[0]:
-            queue.complete(name, generation)
+        if event_address(name, coord) != generation[0]:
+            with CONFIG_LOCK:  # a Save writes a Sonarr's change and moves its entry at once: never judged in between
+                if event_address(name, coord) != generation[0]:
+                    queue.complete(name, generation)
             continue
         if not coord.sweep_lock.acquire(blocking=False):
             return had_failure
