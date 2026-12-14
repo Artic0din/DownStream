@@ -243,9 +243,11 @@ def test_omitted_target_levels_and_numeric_quiet_hours_render_without_clearing(d
     for label in ("Downloaded", "Warnings", "Failures"):
         expect(sheet.get_by_role("switch", name=label)).to_be_checked()
     sheet.get_by_role("button", name="Cancel").click()
+    expect(sheet).to_be_hidden()
     quiet_region = page.get_by_role("region", name="Quiet Hours")
     expect(quiet_region.get_by_label("From")).to_have_value("22:00")
     expect(quiet_region.get_by_label("To")).to_have_value("07:00")
-    page.get_by_role("region", name="Alerts").get_by_role("switch", name="Low Disk Space").click()
-    page.get_by_role("button", name="Save").click()
+    messages = page.locator("form[data-messages]")
+    messages.get_by_role("region", name="Alerts").get_by_role("switch", name="Low Disk Space").click()
+    messages.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["notifications"].get("quiet") == {"from": "22:00", "to": "07:00"})
