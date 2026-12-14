@@ -102,7 +102,7 @@ from downstream.downloader.core.engine import (
     get_default_engine,
     get_default_loop_bridge,
 )
-from downstream.downloader.core.placement import numbered_candidate, stage_beside
+from downstream.downloader.core.placement import fit_utf8_name, numbered_candidate, stage_beside
 from downstream.migration import legacy_web_config_path, resolve_env
 from downstream.web import i18n, jobs, options
 from downstream.web.cdm import NO_CDM
@@ -8205,6 +8205,20 @@ def _staging_root(coord: JobCoordinator) -> Path:
     return _coord_downloads(coord).resolve() / ".downstream-staging"
 
 
+def _publish_failed_flag(coord: JobCoordinator, child: jobs.JobChild) -> Path:
+    """Marks a child whose staged output was lost after Downloader finished, so --skip-existing may hold its receipt."""
+    return _staging_root(coord) / f".publish-failed-{hashlib.sha256(child.id.encode()).hexdigest()[:32]}"
+
+
+def _flag_publication(coord: JobCoordinator, child: jobs.JobChild, *, failed: bool) -> None:
+    flag = _publish_failed_flag(coord, child)
+    with contextlib.suppress(OSError):
+        if failed:
+            flag.touch()
+        else:
+            flag.unlink(missing_ok=True)
+
+
 def _staging_has_files(staging: Path) -> bool:
     try:
         return staging.is_dir() and any(staging.iterdir())
@@ -8347,9 +8361,8 @@ def _publish_staged_direct_outputs(
     prefix = remote_staging.replace("\\", "/").rstrip("/") + "/"
     local_prefix = str(staging).replace("\\", "/").rstrip("/") + "/"
     resolved_prefix = str(staging_resolved).replace("\\", "/").rstrip("/") + "/"
-    staged_entries: list[tuple[Path, Path]] = []
+    staged_entries: list[tuple[Path, Path, bool]] = []
     seen_rel: set[Path] = set()
-    found_video = False
     for raw_name in files:
         norm = str(raw_name).replace("\\", "/")
         rel_text = norm
@@ -8377,8 +8390,7 @@ def _publish_staged_direct_outputs(
         if rel_path in seen_rel:
             continue
         seen_rel.add(rel_path)
-        found_video |= _is_direct_video_file(src, no_mux=no_mux)
-        staged_entries.append((rel_path, src))
+        staged_entries.append((rel_path, src, _is_direct_video_file(src, no_mux=no_mux)))
     # Also publish validated auxiliary outputs written into staging (subtitle sidecars, --include-sample).
     for dirpath, dirnames, filenames in os.walk(staging_resolved, followlinks=False):
         cur = Path(dirpath)
@@ -8396,9 +8408,8 @@ def _publish_staged_direct_outputs(
             if rel_path in seen_rel:
                 continue
             seen_rel.add(rel_path)
-            found_video |= _is_direct_video_file(src, no_mux=no_mux)
-            staged_entries.append((rel_path, src))
-    if require_video and not found_video:
+            staged_entries.append((rel_path, src, _is_direct_video_file(src, no_mux=no_mux)))
+    if require_video and not any(is_video for *_, is_video in staged_entries):
         raise JobFailed("Downloader reported no expected file in the output directory")
 
     downloads_root = _coord_downloads(coord)
@@ -8410,7 +8421,7 @@ def _publish_staged_direct_outputs(
     lock_dirs = sorted(
         {
             target_resolved,
-            *((target_resolved / rel_path.parent) for rel_path, _ in staged_entries),
+            *((target_resolved / rel_path.parent) for rel_path, *_ in staged_entries),
         },
         key=lambda p: str(p),
     )
@@ -8422,8 +8433,18 @@ def _publish_staged_direct_outputs(
         planned: list[tuple[Path, Path, Path]] = []
         claimed_dsts: set[Path] = set()
         skipped_count = 0
-        for rel_path, src in staged_entries:
+        # A sidecar or standalone track named after a video (movie.en.srt) goes with the number keep_both gives it.
+        videos = [rel for rel, _, is_video in staged_entries if is_video]
+        owner_of: dict[Path, Path] = {}
+        for rel, _, is_video in staged_entries:
+            owners = [v for v in videos if v.parent == rel.parent and rel.name.startswith(f"{v.stem}.")]
+            if owners and not is_video:
+                owner_of[rel] = max(owners, key=lambda v: len(v.stem))
+        numbered_stems: dict[Path, str] = {}
+        for rel_path, src, _ in sorted(staged_entries, key=lambda entry: not entry[2]):
             dst = target_dir / rel_path
+            if (owner := owner_of.get(rel_path)) in numbered_stems:
+                dst = dst.with_name(fit_utf8_name(numbered_stems[owner], rel_path.name[len(owner.stem) :]))
             parent = target_dir
             for part in rel_path.parts[:-1]:
                 parent = parent / part
@@ -8445,12 +8466,16 @@ def _publish_staged_direct_outputs(
                         skipped_list.append(str(dst))
                     continue
                 if effective_policy == "keep_both":
+                    tails = [rel.name[len(rel_path.stem) :] for rel, owner in owner_of.items() if owner == rel_path]
                     n = 1
-                    candidate = numbered_candidate(dst, n)
-                    while candidate.exists() or candidate.is_symlink() or candidate in claimed_dsts:
-                        n += 1
+                    while True:
                         candidate = numbered_candidate(dst, n)
+                        group = [candidate, *(candidate.with_name(fit_utf8_name(candidate.stem, t)) for t in tails)]
+                        if not any(p.exists() or p.is_symlink() or p in claimed_dsts for p in group):
+                            break
+                        n += 1
                     dst = candidate
+                    numbered_stems[rel_path] = candidate.stem
                 elif effective_policy != "replace":
                     raise JobFailed(f"Destination file already exists: {dst.name}")
             claimed_dsts.add(dst)
@@ -8535,6 +8560,8 @@ def _submit_direct(
     )
     if child.request.selector:
         payload["wanted"] = [child.request.selector]
+    if _publish_failed_flag(coord, child).exists():
+        payload["force"] = True  # the failed publication's completion receipt would skip this download
     run.card["command"] = options.command_line(payload)
     run.save()
     try:
@@ -8545,16 +8572,21 @@ def _submit_direct(
         effective_no_mux = no_mux or bool(run.card.get("effective_no_mux"))
         active_job_id = str(run.card.get("job_id") or "")
         if files and (_staging_has_files(staging) or is_remote_worker):
-            outcome, _ = _publish_staged_direct_outputs(
-                run,
-                staging,
-                out,
-                files,
-                remote,
-                require_video=require_video,
-                no_mux=effective_no_mux,
-                policy=existing_policy,
-            )
+            try:
+                outcome, _ = _publish_staged_direct_outputs(
+                    run,
+                    staging,
+                    out,
+                    files,
+                    remote,
+                    require_video=require_video,
+                    no_mux=effective_no_mux,
+                    policy=existing_policy,
+                )
+            except (JobFailed, OSError):
+                _flag_publication(coord, child, failed=True)
+                raise
+            _flag_publication(coord, child, failed=False)
             return outcome, "", ""
         out_remote = (
             seen_by_worker(backend_name, out, coord, allow_cached=True, job_id=active_job_id)
@@ -8641,16 +8673,21 @@ def run_direct_child(
                                     active_backend, staging, coord, allow_cached=True, job_id=active_job_id
                                 )
                             )
-                            outcome, _ = _publish_staged_direct_outputs(
-                                run,
-                                staging,
-                                out,
-                                output_files,
-                                remote_staging,
-                                require_video=require_video,
-                                no_mux=no_mux or bool(run.card.get("effective_no_mux")),
-                                policy=existing_policy,
-                            )
+                            try:
+                                outcome, _ = _publish_staged_direct_outputs(
+                                    run,
+                                    staging,
+                                    out,
+                                    output_files,
+                                    remote_staging,
+                                    require_video=require_video,
+                                    no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+                                    policy=existing_policy,
+                                )
+                            except (JobFailed, OSError):
+                                _flag_publication(coord, child, failed=True)
+                                raise
+                            _flag_publication(coord, child, failed=False)
                             run.finish(outcome, "", "")
                             return
                         skipped_files = run.card.get("skipped_files") or []

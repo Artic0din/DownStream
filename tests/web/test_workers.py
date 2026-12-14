@@ -1490,3 +1490,114 @@ def test_publish_rejects_directory_collision_handles_exdev_and_keeps_unconfirmed
         assert sync._has_unconfirmed_attempt(run)
     finally:
         run.finish("failed", "cleanup")
+
+
+def test_keep_both_numbers_companions_with_their_video(tmp_path, monkeypatch):
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    out = downloads / "keep-both"
+    out.mkdir(parents=True)
+    (out / "movie.mkv").write_bytes(b"old-video")
+    (out / "movie.en.srt").write_bytes(b"old-subs")
+    run = sync.EpisodeRun(_episode(), {"service": "RTLP"}, "direct")
+
+    def stage(name: str) -> Path:
+        staging = downloads / ".downstream-staging" / name
+        staging.mkdir(parents=True)
+        (staging / "movie.mkv").write_bytes(b"new-video")
+        (staging / "movie.en.srt").write_bytes(b"new-subs")
+        (staging / "movie.en.AAC.m4a").write_bytes(b"new-audio")
+        (staging / "other.en.srt").write_bytes(b"other-subs")
+        return staging
+
+    # 1. Sidecars and standalone tracks follow the numbered video, unrelated files keep their names.
+    staging = stage("kb-1")
+    outcome, published = sync._publish_staged_direct_outputs(
+        run, staging, out, ["movie.mkv"], str(staging), require_video=True, policy="keep_both"
+    )
+    assert outcome == "downloaded"
+    assert sorted(Path(p).name for p in published) == [
+        "movie (1).en.AAC.m4a",
+        "movie (1).en.srt",
+        "movie (1).mkv",
+        "other.en.srt",
+    ]
+    assert (out / "movie.mkv").read_bytes() == b"old-video"
+    assert (out / "movie.en.srt").read_bytes() == b"old-subs"
+    assert (out / "movie (1).en.srt").read_bytes() == b"new-subs"
+    assert (out / "movie (1).en.AAC.m4a").read_bytes() == b"new-audio"
+
+    # 2. A number one of the companions already holds is passed over for the whole group.
+    (out / "movie (1).mkv").unlink()
+    (out / "other.en.srt").unlink()
+    staging = stage("kb-2")
+    _, published = sync._publish_staged_direct_outputs(
+        run, staging, out, ["movie.mkv"], str(staging), require_video=True, policy="keep_both"
+    )
+    assert sorted(Path(p).name for p in published) == [
+        "movie (2).en.AAC.m4a",
+        "movie (2).en.srt",
+        "movie (2).mkv",
+        "other.en.srt",
+    ]
+    assert (out / "movie (1).en.srt").read_bytes() == b"new-subs"
+    assert (out / "movie (2).mkv").read_bytes() == b"new-video"
+
+
+def test_failed_publication_forces_next_attempt_past_completion_receipts(tmp_path, monkeypatch):
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    worker = MockWorkerHTTP(downloads)
+    try:
+        _configure_worker(sync, worker, service="RTLP")
+        (tmp_path / "config.yaml").write_text(
+            f"settings: {{workers: {json.dumps(sync.SETTINGS['workers'])}}}\n"
+            "service_defaults:\n  RTLP: {worker: eu-worker}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+        store = sync.job_store()
+        out = downloads / "receipt-out"
+        out.mkdir()
+        (out / "film.mkv").write_bytes(b"in-the-way")
+        bodies: list[dict] = []
+
+        def write_film(body: dict) -> dict:
+            bodies.append(body)
+            staging = worker.to_local(body["output_dir"])
+            staging.mkdir(parents=True, exist_ok=True)
+            (staging / "film.mkv").write_bytes(b"film-bytes")
+            return {
+                "job_id": f"44444444-{uuid.uuid4().hex[:4]}-4444-8444-444444444444",
+                "status": "queued",
+                "created_time": datetime.now(timezone.utc).isoformat(),
+            }
+
+        worker.on_start = write_film
+        worker.on_get = lambda jid, p: (
+            {"status": "completed", "output_files": ["film.mkv"]} if jid.startswith("44444444-") else None
+        )
+        req = jobs.DirectDownloadRequest(
+            "RTLP",
+            "receipt-film",
+            (jobs.DirectItemRequest("f", None, "Film"),),
+            options={"--skip-existing": True},
+            output_dir=str(out),
+        ).to_normalized_request(downloads)
+        batch = store.admit(req).job_id
+        child = store.get_job(batch).children[0]
+
+        # 1. Downloader finishes (and records its receipt), then publication fails on the collision.
+        sync.run_direct_child(store.get_job(batch), child)
+        assert store.get_job(batch).state == "failed"
+        assert bodies[0].get("skip_existing") is True and not bodies[0].get("force")
+
+        # 2. The retry bypasses the receipt so the file is downloaded and delivered, not skipped.
+        (out / "film.mkv").unlink()
+        store.retry_item(batch, child.id)
+        sync.run_direct_child(store.get_job(batch), store.get_job(batch).children[0])
+        assert store.get_job(batch).state == "completed"
+        assert bodies[1].get("force") is True
+        assert (out / "film.mkv").read_bytes() == b"film-bytes"
+        assert not sync._publish_failed_flag(sync.COORDINATOR, child).exists()
+    finally:
+        sync.COORDINATOR.close_workers()
+        worker.close()
