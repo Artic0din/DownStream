@@ -75,12 +75,12 @@ AUTHORIZATION_RE = re.compile(
 # API-key style headers: quote-aware forms for JSON/dict reprs first (independent key/value quotes),
 # then full non-whitespace raw HTTP tokens.
 API_KEY_HEADER_JSON_DQ_RE = re.compile(
-    r'(?i)\b((?:X-Api-Key|X-Secret-Key|Api-Key)["\'][ \t]*:[ \t]*")(?:\\.|[^"\\\r\n])+'
+    r'(?i)\b((?:X-Api-Key|X-Secret-Key|X-DownStream-Sonarr|Api-Key)["\'][ \t]*:[ \t]*")(?:\\.|[^"\\\r\n])+'
 )
 API_KEY_HEADER_JSON_SQ_RE = re.compile(
-    r"(?i)\b((?:X-Api-Key|X-Secret-Key|Api-Key)[\"'][ \t]*:[ \t]*')(?:\\.|[^'\\\r\n])+"
+    r"(?i)\b((?:X-Api-Key|X-Secret-Key|X-DownStream-Sonarr|Api-Key)[\"'][ \t]*:[ \t]*')(?:\\.|[^'\\\r\n])+"
 )
-API_KEY_HEADER_RE = re.compile(r"(?i)\b((?:X-Api-Key|X-Secret-Key|Api-Key):[ \t]*)\S+")
+API_KEY_HEADER_RE = re.compile(r"(?i)\b((?:X-Api-Key|X-Secret-Key|X-DownStream-Sonarr|Api-Key):[ \t]*)\S+")
 
 # Cookie / Set-Cookie headers (JSON/dict quoted forms first, then raw HTTP lines).
 COOKIE_HEADER_JSON_DQ_RE = re.compile(r'(?i)\b((?:Set-)?Cookie["\'][ \t]*:[ \t]*")(?:\\.|[^"\\\r\n])+')
@@ -89,7 +89,7 @@ COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-)?Cookie:)[ \t]*[^\r\n]+")
 
 # Combined raw HTTP header pattern kept exported for compatibility with web/files.py.
 SENSITIVE_HEADER = re.compile(
-    r"\b(Authorization:[ \t]*(?:Bearer|Basic)[ \t]+|(?:X-Api-Key|X-Secret-Key|Api-Key):[ \t]*)\S+"
+    r"\b(Authorization:[ \t]*(?:Bearer|Basic)[ \t]+|(?:X-Api-Key|X-Secret-Key|X-DownStream-Sonarr|Api-Key):[ \t]*)\S+"
     r"|\b((?:Set-)?Cookie:)[ \t]*[^\r\n]+",
     re.IGNORECASE,
 )

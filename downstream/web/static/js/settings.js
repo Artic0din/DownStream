@@ -87,7 +87,8 @@ export function render(root) {
       <section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
         ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
         ${put('sonarr_name', 'Instance Name', { of: 'Sonarr' })}${put('sonarr_public_url', 'Browser Address', { type: 'url', of: 'Sonarr' })}
-        ${test('sonarr', 'Sonarr')}${extraSonarrs}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
+        ${test('sonarr', 'Sonarr')}<button class="cell go" type="button" data-connect-sonarr><span>Set Up Instant Updates</span>
+        <span class="trail">${ic('chev', 'chev')}</span></button>${extraSonarrs}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
         <span class="trail">${ic('plus')}</span></button></div></section>
       <section aria-labelledby="set-downloader">${sec('set-downloader', 'Downloader', ok('downloader'))}<div class="group"><fieldset class="fcell"><legend>Runs</legend>
         <div class="seg">${['Remote', 'Local'].map(l => `<label><input type="radio" name="downloader_mode" value="${l.toLowerCase()}"
@@ -317,6 +318,18 @@ export function render(root) {
 
   root.addEventListener('click', async e => {
     const button = e.target.closest('button');
+    if (button?.hasAttribute('data-connect-sonarr')) {
+      const instances = (config.settings.sonarrs || []).map(i => `<option value="${esc(i.name)}">${esc(i.name)}</option>`).join('');
+      return sheet('Instant Updates', `<div class="group"><label class="cell">Sonarr<select name="sonarr">
+        <option value="">${esc(config.settings.sonarr_name || 'Main')}</option>${instances}</select></label>
+        ${field('url', 'DownStream Address', { type: 'url', value: location.origin, attrs: 'required' })}</div>`, {
+        action: 'Connect',
+        submit: async form => {
+          await api('/api/sonarr/connect', { sonarr: form.sonarr.value, url: form.url.value.trim() });
+          say('Instant updates connected');
+        },
+      });
+    }
     if (button?.dataset.sonarrEdit != null) return sonarrSheet(+button.dataset.sonarrEdit);
     if (button?.dataset.test) test(button.dataset.test, button);
     if (SHEETS[button?.dataset.act]) SHEETS[button.dataset.act]();

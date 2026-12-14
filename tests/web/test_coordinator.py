@@ -288,6 +288,7 @@ def test_web_coordinator_registers_all_background_loops(tmp_path: Path, monkeypa
         "watch_updates",
         "watch_backups",
         "watch_queue",
+        "watch_sonarr_events",
     }
     assert set(web.COORDINATOR.loops.names()) == expected
 
