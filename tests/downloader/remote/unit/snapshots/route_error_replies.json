@@ -2872,6 +2872,20 @@
   },
   "status": 403
  },
+ "POST /api/storage/marker no key": {
+  "body": {
+   "message": "Secret Key is Empty.",
+   "status": 401
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 401
+ },
  "bad key api": {
   "body": {
    "details": {

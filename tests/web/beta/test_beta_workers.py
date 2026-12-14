@@ -92,7 +92,8 @@ def test_workers_crud_test_routing_and_rollback(downstream, tmp_path, screen: Pa
         dlg.get_by_label("Downloads Folder").fill("/worker-dl")
         dlg.get_by_label("Max Concurrent").fill("2")
         dlg.get_by_role("button", name="Test").click()
-        expect(dlg.get_by_text("Connected · 2 services")).to_be_visible()
+        # The mock worker predates the shared-storage marker check, so the sheet says it was not checked.
+        expect(dlg.get_by_text("Connected · 2 services · shared storage not checked")).to_be_visible()
         dlg.get_by_role("button", name="Save").click()
         closed(page)
 

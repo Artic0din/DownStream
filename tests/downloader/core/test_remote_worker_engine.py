@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -114,7 +115,23 @@ def _make_worker_app(state: dict[str, Any]) -> web.Application:
     app.router.add_delete("/api/download/jobs/{job_id}", job_cancel)
     app.router.add_post("/api/download/jobs/{job_id}/input", job_input)
     app.router.add_get("/api/cdm/devices", cdm_devices)
+
+    async def storage_marker(request: web.Request) -> web.Response:
+        if denied := await check_key(request):
+            return denied
+        if state.get("old_worker"):
+            raise web.HTTPNotFound()
+        if state.get("marker_refused"):
+            return web.json_response({"error_code": "INVALID_PARAMETERS", "message": "bad marker"}, status=400)
+        body = await request.json()
+        state["last_marker"] = body
+        shared = state.get("shared_local")
+        marker_file = shared / ".downstream-staging" / body["marker"] if shared else None
+        seen = marker_file.read_text(encoding="ascii") if marker_file and marker_file.is_file() else None
+        return web.json_response({"verified": seen == body["nonce"]})
+
     app.router.add_get("/api/config", server_config)
+    app.router.add_post("/api/storage/marker", storage_marker)
     return app
 
 
@@ -181,6 +198,7 @@ async def test_probe_worker_validates_health_capability_cdm_and_mapping(tmp_path
     }
     local_dl = tmp_path / "downloads"
     local_dl.mkdir()
+    state["shared_local"] = local_dl
     not_a_dir = tmp_path / "file.txt"
     not_a_dir.write_text("x", encoding="utf-8")
 
@@ -211,6 +229,104 @@ async def test_probe_worker_validates_health_capability_cdm_and_mapping(tmp_path
             assert draining.ok is False and draining.health_ok is False and draining.draining is True
         finally:
             await engine.close()
+
+
+async def test_probe_worker_verifies_shared_storage_identity(tmp_path: Path) -> None:
+    local_dl = tmp_path / "downloads"
+    local_dl.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    state: dict[str, Any] = {"api_key": "secret-key", "shared_local": local_dl}
+
+    async with TestServer(_make_worker_app(state)) as server:
+        url = str(server.make_url("")).rstrip("/")
+        engine = RemoteWorkerEngine(url, api_key="secret-key")
+        try:
+            shared = await probe_worker(engine, local_downloads=local_dl, worker_downloads="/mnt/downloads")
+            assert shared.ok is True and shared.mapping_ok is True
+            assert shared.storage_identity == "verified"
+            assert shared.to_dict()["storage_identity"] == "verified"
+            sent = state["last_marker"]
+            assert sent["downloads"] == "/mnt/downloads"
+            assert re.fullmatch(r"\.storage-probe-[0-9a-f]{32}", sent["marker"])
+            assert re.fullmatch(r"[0-9a-f]{64}", sent["nonce"])
+            assert list((local_dl / ".downstream-staging").iterdir()) == []
+
+            # Without a configured worker path, jobs send DownStream's own path, so that is the path checked,
+            # never the worker's reported downloads directory (which may even be relative).
+            state["worker_downloads"] = "downloads"
+            unmapped = await probe_worker(engine, local_downloads=local_dl)
+            assert state["last_marker"]["downloads"] == str(local_dl)
+            assert unmapped.storage_identity == "verified" and unmapped.worker_downloads == "downloads"
+
+            state["shared_local"] = elsewhere
+            split = await probe_worker(engine, local_downloads=local_dl, worker_downloads="/mnt/downloads")
+            assert split.ok is False and split.mapping_ok is False
+            assert split.storage_identity == "mismatch"
+            assert any("not the same shared storage" in e and "/mnt/downloads" in e for e in split.errors)
+            assert list((local_dl / ".downstream-staging").iterdir()) == []
+
+            state["old_worker"] = True
+            old = await probe_worker(engine, local_downloads=local_dl, worker_downloads="/mnt/downloads")
+            assert old.ok is True and old.mapping_ok is True
+            assert old.storage_identity == "unsupported" and old.errors == ()
+            assert list((local_dl / ".downstream-staging").iterdir()) == []
+
+            state["old_worker"] = False
+            state["marker_refused"] = True
+            refused = await probe_worker(engine, local_downloads=local_dl, worker_downloads="/mnt/downloads")
+            assert refused.ok is False and refused.mapping_ok is False
+            assert refused.storage_identity == "failed"
+            assert any(e == "Shared storage check failed: bad marker" for e in refused.errors)
+
+            no_local = await probe_worker(engine)
+            assert no_local.storage_identity == "skipped"
+            bad_map = await probe_worker(engine, local_downloads=local_dl, worker_downloads="/x/../y")
+            assert bad_map.storage_identity == "skipped" and bad_map.mapping_ok is False
+        finally:
+            await engine.close()
+
+
+async def test_probe_worker_reports_unwritable_local_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    local_dl = tmp_path / "downloads"
+    local_dl.mkdir()
+    state: dict[str, Any] = {"shared_local": local_dl}
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "write_text", refuse)
+    async with TestServer(_make_worker_app(state)) as server:
+        engine = RemoteWorkerEngine(str(server.make_url("")).rstrip("/"))
+        try:
+            res = await probe_worker(engine, local_downloads=local_dl)
+        finally:
+            await engine.close()
+    assert res.ok is False and res.mapping_ok is False and res.storage_identity == "failed"
+    assert "last_marker" not in state
+    assert any(e.startswith("Could not write storage marker") and "Permission denied" in e for e in res.errors)
+
+
+async def test_probe_worker_removes_partly_written_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    local_dl = tmp_path / "downloads"
+    local_dl.mkdir()
+    state: dict[str, Any] = {"shared_local": local_dl}
+    real_write_text = Path.write_text
+
+    def disk_full(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        real_write_text(self, data[:5], *args, **kwargs)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", disk_full)
+    async with TestServer(_make_worker_app(state)) as server:
+        engine = RemoteWorkerEngine(str(server.make_url("")).rstrip("/"))
+        try:
+            res = await probe_worker(engine, local_downloads=local_dl)
+        finally:
+            await engine.close()
+    assert res.storage_identity == "failed" and "last_marker" not in state
+    assert any("No space left on device" in e for e in res.errors)
+    assert list((local_dl / ".downstream-staging").iterdir()) == []
 
 
 def test_remote_worker_engine_sessions_across_loops_url_encoding_and_redaction() -> None:

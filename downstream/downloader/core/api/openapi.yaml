@@ -1729,6 +1729,46 @@ paths:
                           type: boolean
         '422':
           description: Server error
+  /api/storage/marker:
+    post:
+      summary: Verify a shared-storage marker
+      description: 'Whether a client-written marker file is readable at `<downloads>/.downstream-staging/<marker>` on this
+        server, so a coordinator can prove both sides share one downloads mount. `downloads` resolves under the server''s
+        downloads directory like a job''s `output_dir` (empty means the directory itself). The server only compares the
+        file with `nonce` and never returns its contents.
+
+        '
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - marker
+              - nonce
+              properties:
+                downloads:
+                  type: string
+                  description: A path under the server's downloads directory; empty for the directory itself.
+                marker:
+                  type: string
+                  pattern: ^\.storage-probe-[0-9a-f]{32}$
+                nonce:
+                  type: string
+                  pattern: ^[0-9a-f]{64}$
+      responses:
+        '200':
+          description: Marker comparison result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  verified:
+                    type: boolean
+        '400':
+          description: Malformed downloads, marker or nonce
   /api/remote/logins:
     get:
       summary: Remote logins in progress
