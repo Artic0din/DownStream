@@ -258,6 +258,54 @@ async def test_config_sends_directories_to_an_admin_key_only(
     assert set(admin["config"]["directories"]) == {"downloads", "temp", "cache"}
 
 
+async def test_storage_marker_compares_a_nonce_file_under_downloads_only(
+    make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    root = tmp_path / "downloads"
+    staging = root / "shows" / ".downstream-staging"
+    staging.mkdir(parents=True)
+    outside = tmp_path / "outside" / ".downstream-staging"
+    outside.mkdir(parents=True)
+    marker, nonce = ".storage-probe-" + "a" * 32, "b" * 64
+    (staging / marker).write_text(nonce, encoding="ascii")
+    (outside / marker).write_text(nonce, encoding="ascii")
+    monkeypatch.setattr(config.directories, "downloads", root)
+    client = await aiohttp_client(make_app())
+
+    async def verify(**body: object) -> tuple[int, dict]:
+        resp = await client.post("/api/storage/marker", json={"marker": marker, "nonce": nonce, **body})
+        return resp.status, await resp.json()
+
+    assert await verify(downloads=str(root / "shows")) == (200, {"verified": True})
+    assert await verify(downloads="shows") == (200, {"verified": True})
+    assert await verify(downloads=str(root / "shows"), nonce="c" * 64) == (200, {"verified": False})
+    assert await verify(downloads="") == (200, {"verified": False})
+    # A path outside downloads, by name or through a symlinked staging folder, is never read.
+    assert await verify(downloads=str(tmp_path / "outside")) == (200, {"verified": False})
+    assert await verify(downloads="shows/../../outside") == (200, {"verified": False})
+    (root / "linked").mkdir()
+    (root / "linked" / ".downstream-staging").symlink_to(outside)
+    assert await verify(downloads="linked") == (200, {"verified": False})
+    (root / "loop").symlink_to(root / "loop")
+    assert await verify(downloads="loop") == (200, {"verified": False})
+    bad_bodies: tuple[dict[str, object], ...] = (
+        {"marker": "../../etc/passwd"},
+        {"marker": "notes.txt"},
+        {"nonce": "short"},
+        {"downloads": "a\x00b"},
+        {"downloads": 0},
+        {"downloads": None},
+        {"nonce": int("1" * 64)},
+    )
+    for bad in bad_bodies:
+        status, payload = await verify(**bad)
+        assert status == 400 and payload["error_code"] == "INVALID_PARAMETERS", bad
+
+
+def test_storage_marker_is_not_a_remote_only_route() -> None:
+    assert ("POST", "/api/storage/marker", routes.catalogue_handlers.storage_marker, False) in routes.ROUTES
+
+
 async def test_health_needs_an_api_key(make_app, aiohttp_client) -> None:
     app = make_app(remote_only=True, with_auth_middleware=True)
     app["config"]["users"]["good-key"] = {}

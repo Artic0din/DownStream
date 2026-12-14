@@ -76,6 +76,25 @@ class EventQueue:
             state[name] = entry
             self._save(state)
 
+    def rebind(self, moves: dict[str, tuple[str, str] | None]) -> dict[str, str]:
+        """Each connection's entry, pending work included, follows its Sonarr to its new name and address (None:
+        removed), so no stale check drops the work before it is hooked again. All at once, so two Sonarrs can swap
+        names. Returns the old names that had one, each with the key its hook sends."""
+        with _LOCK:
+            state = self._load()
+            entries = {old: state.pop(old) for old in moves if old in state}
+            for old, entry in entries.items():
+                if (move := moves[old]) is not None:
+                    state[move[0]] = {**entry, "address": digest(move[1])}
+            if entries:
+                self._save(state)
+            return {old: entry.get("key", "") for old, entry in entries.items()}
+
+    @staticmethod
+    def sent_by(key: str, token: str) -> bool:
+        """The hook sending token is the one this DownStream installed (its entry keeps key)."""
+        return bool(key and isinstance(token, str) and token) and hmac.compare_digest(key, digest(token))
+
     def accept(self, name: str, address: str, token: str, body: dict) -> bool:
         with _LOCK:
             if body["eventType"] == "Test" and hmac.compare_digest(

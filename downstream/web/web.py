@@ -126,7 +126,10 @@ def _coord_downloads_dir(coord: JobCoordinator | None = None) -> Path:
     return sonarr_sync.DOWNLOADS if _is_default_coord(coord) else coord.settings_snapshot().downloads  # type: ignore[union-attr]
 
 
-_UI_BRIDGE_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="downstream-ui-sync")
+# Sized like configure_executor's default pool, which these SyncEngine bridge callers used to share with the Engine.
+_UI_BRIDGE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=max(16, (os.cpu_count() or 2) * 4), thread_name_prefix="downstream-ui-sync"
+)
 _DEFAULT_ALL_SERVICES = sonarr_sync.all_services
 
 
@@ -1471,6 +1474,21 @@ def write_config(config: dict) -> None:
     CONFIG_STORE.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
 
 
+def _coord_config_lock(coord: JobCoordinator | None = None):
+    return CONFIG_LOCK if _is_default_coord(coord) else coord.config_store.lock  # type: ignore[union-attr]
+
+
+def _coord_read_config(coord: JobCoordinator | None = None) -> dict:
+    return read_config() if _is_default_coord(coord) else read_config(coord)
+
+
+def _coord_write_config(coord: JobCoordinator | None, config: dict) -> None:
+    if _is_default_coord(coord):
+        write_config(config)
+    else:
+        coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)  # type: ignore[union-attr]
+
+
 def _apply_config_settings(config: dict) -> None:
     with sonarr_sync._sonarr_series_lock:
         previous = (sonarr_sync.SONARR, sonarr_sync.HEADERS)
@@ -2102,8 +2120,10 @@ async def save_config(request):
                 ):  # the day after means nothing without a time, as checked
                     saved["release_day"] = day
             write_config(config)
+            hooks = follow_sonarr_hooks(previous["settings"].get("sonarrs") or [], config["settings"]["sonarrs"], coord)
             with sonarr_sync.held_lock:  # a release held for its episode order: a save may have fixed its numbering
                 sonarr_sync.held_bursts.clear()
+        rehook_sonarrs(hooks, coord)  # Sonarr calls back while saving the hook: never under the config lock
         if config["settings"].get(
             "upgrade_check_new"
         ):  # by mj23au: a series just set up, its files already on disk, checked once
@@ -3575,7 +3595,7 @@ async def watch_prechecks():
     while True:
         try:
             if read_config()["auth"] and sonarr_sync.SONARR:
-                await asyncio.to_thread(precheck, datetime.now(timezone.utc))
+                await _run_ui_sync(precheck, datetime.now(timezone.utc))
         except Exception as e:  # Sonarr down for a moment: next round
             print(f"Check before release: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(600)
@@ -4032,7 +4052,7 @@ async def confirm_audio(request):
             if reserved and batch is not None:
                 (sonarr_sync.release_reserved_start if is_default else coord.release_reserved_start)(batch)
 
-    await asyncio.to_thread(answer)
+    await _run_ui_sync(answer)
     return web.json_response({"ok": True})
 
 
@@ -4041,7 +4061,7 @@ async def watch_upgrades():
     while True:
         try:
             if read_config()["auth"] and sonarr_sync.SONARR and sonarr_sync.UPGRADES_FILE.exists():
-                await asyncio.to_thread(check_upgrades, datetime.now(timezone.utc))
+                await _run_ui_sync(check_upgrades, datetime.now(timezone.utc))
         except Exception as e:
             print(f"Language upgrades: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(3600)
@@ -4238,7 +4258,7 @@ async def watch_health():
     while True:
         try:
             if read_config()["auth"]:  # nothing to watch before the setup is done
-                await asyncio.to_thread(check_health)
+                await _run_ui_sync(check_health)
         except Exception as e:
             print(f"Health check: {e}", flush=True)
         await asyncio.sleep(HEALTH_EVERY)
@@ -4428,7 +4448,7 @@ async def watch_alerts(coordinator: JobCoordinator | None = None):
                     await asyncio.to_thread(sonarr_sync.send_held, read_config()["notifications"])
                     if not last or datetime.now(timezone.utc) - last > timedelta(hours=1):
                         last = datetime.now(timezone.utc)
-                        await asyncio.to_thread(check_alerts)
+                        await _run_ui_sync(check_alerts)
             else:
                 assert coordinator is not None
                 cfg = read_config(coordinator)
@@ -5171,7 +5191,7 @@ async def cdm_action(request):
             await asyncio.to_thread(note_cdm_test, f"{body.get('kind')}:{body.get('name')}", None)
         if saved is not None:
             saved_route, saved_state = saved
-            routes = await asyncio.to_thread(cdm_routes_payload, saved_state, include_map=True)
+            routes = await _run_ui_sync(cdm_routes_payload, saved_state, include_map=True)
             return web.json_response(
                 {**routes, "route": saved_route.to_dict(), **({"restart": True} if not reloaded else {})}
             )
@@ -6054,7 +6074,7 @@ def clear_service_cache(tag: str) -> int:
 
 async def clear_cache_of(request):
     try:
-        freed = await asyncio.to_thread(clear_service_cache, request.match_info["tag"])
+        freed = await _run_ui_sync(clear_service_cache, request.match_info["tag"])
     except EngineError as e:
         raise web.HTTPBadGateway(text=str(e))
     clear_unwritable_cache()
@@ -6179,9 +6199,9 @@ async def stop_job(request):
                 continue
             try:
                 if is_default:
-                    await asyncio.to_thread(cancel_stop_attempt, c.get("backend"), c["job_id"])
+                    await _run_ui_sync(cancel_stop_attempt, c.get("backend"), c["job_id"])
                 else:
-                    await asyncio.to_thread(cancel_stop_attempt, c.get("backend"), c["job_id"], coordinator=coord)
+                    await _run_ui_sync(cancel_stop_attempt, c.get("backend"), c["job_id"], coordinator=coord)
             except web.HTTPBadGateway as error:
                 failed_attempts[c["job_id"]] = error
                 if c.get("childId"):
@@ -6191,7 +6211,7 @@ async def stop_job(request):
             else:
                 cancelled += 1
     if is_default:
-        cancelled += await asyncio.to_thread(
+        cancelled += await _run_ui_sync(
             stop_durable_children,
             batch,
             active_items,
@@ -6200,7 +6220,7 @@ async def stop_job(request):
             failed_items,
         )
     else:
-        cancelled += await asyncio.to_thread(
+        cancelled += await _run_ui_sync(
             stop_durable_children,
             batch,
             active_items,
@@ -6555,7 +6575,7 @@ async def pause_job(request):
             if reserved and not handoff:
                 (sonarr_sync.release_reserved_start if is_default else coord.release_reserved_start)(batch)
 
-    await asyncio.to_thread(apply)
+    await _run_ui_sync(apply)
     return web.json_response({"paused": batch in coord.paused_jobs})
 
 
@@ -6581,7 +6601,7 @@ async def pause_all_jobs(request):
                 else:
                     launch_durable_records(pending, mark_paused=False, coordinator=coord)
 
-    await asyncio.to_thread(apply)
+    await _run_ui_sync(apply)
     return web.json_response({"paused": paused})
 
 
@@ -6705,12 +6725,30 @@ def forget_runs(keep, *, coordinator: JobCoordinator | None = None) -> int:
             continue
         if not isinstance(c, dict):
             continue
-        if card.stem in active_runs or keep(c):
+        if keep(c) or card.stem in active_runs:  # keep sees a running card too
             continue
         for path in runs_dir.glob(f"{card.stem}.*"):
             path.unlink(missing_ok=True)
         gone += 1
     return gone
+
+
+def forget_runs_and_retries(keep, coord: JobCoordinator | None = None) -> int:
+    """forget_runs, and the Retry Later of each episode left with no card: a retry with nothing to show it is not run."""
+    gone: set[tuple[str, object]] = set()
+    kept: set[tuple[str, object]] = set()
+    running = _coord_active_runs(coord)
+
+    def noting(card: dict) -> bool:
+        stays = keep(card)
+        (kept if stays or card.get("id") in running else gone).add((card.get("instance") or "", card.get("episodeId")))
+        return stays
+
+    deleted = forget_runs(noting) if _is_default_coord(coord) else forget_runs(noting, coordinator=coord)
+    if gone - kept:
+        with suppress(OSError, ValueError):  # the cards are gone all the same; the retry then runs when due
+            _keep_deferred(coord, lambda e: (e.get("sonarr") or "", e.get("episode")) not in gone - kept)
+    return deleted
 
 
 async def answer_run(request):
@@ -6786,7 +6824,7 @@ async def watch_remote_logins():
     while True:
         try:
             if read_config()["auth"]:
-                await asyncio.to_thread(check_remote_logins)
+                await _run_ui_sync(check_remote_logins)
         except Exception as e:
             print(f"Remote logins: {e}", flush=True)
         await asyncio.sleep(3)
@@ -6807,17 +6845,12 @@ async def answer_remote_login(request):
 
 async def delete_run(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     run_id = request.match_info["run_id"]
     if not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
     if run_id in _coord_active_runs(coord):
         raise web.HTTPConflict(text="This download is running: stop it first")
-    deleted = (
-        await asyncio.to_thread(forget_runs, lambda c: c["id"] != run_id)
-        if is_default
-        else await asyncio.to_thread(forget_runs, lambda c: c["id"] != run_id, coordinator=coord)
-    )
+    deleted = await forget_runs_and_retries_async(lambda c: c["id"] != run_id, coord)
     if not deleted:
         raise web.HTTPNotFound(
             text="This download is no longer in the history. Reload the page to see the current history."
@@ -6842,11 +6875,7 @@ async def delete_job(request):
         or any(c.get("batch") == batch and c["outcome"] == "running" for c in cards)
     ):
         raise web.HTTPConflict(text="This job is still going on: stop it first")
-    deleted = (
-        await asyncio.to_thread(forget_runs, lambda c: c.get("batch") != batch)
-        if is_default
-        else await asyncio.to_thread(forget_runs, lambda c: c.get("batch") != batch, coordinator=coord)
-    )
+    deleted = await forget_runs_and_retries_async(lambda c: c.get("batch") != batch, coord)
     if not deleted:
         raise web.HTTPNotFound(text="This job is no longer in the history. Reload the page to see the current history.")
     if record and record.request.effective_options.get("kind") == "audio_add":
@@ -6883,16 +6912,11 @@ def dismiss_deleted_audio_questions(batch: str, *, coordinator: JobCoordinator |
 
 async def clear_runs(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     what = (await json_object(request)).get("what")
     if what not in ("failed", "all"):
         raise web.HTTPBadRequest(text="Clear either the failed downloads or all of them")
     keep = (lambda c: c.get("outcome") != "failed") if what == "failed" else (lambda c: False)
-    deleted = (
-        await asyncio.to_thread(forget_runs, keep)
-        if is_default
-        else await asyncio.to_thread(forget_runs, keep, coordinator=coord)
-    )
+    deleted = await forget_runs_and_retries_async(keep, coord)
     return web.json_response({"deleted": deleted})
 
 
@@ -7636,8 +7660,8 @@ def sonarr_event_target(name: str, coord: JobCoordinator) -> tuple[str, dict]:
         return sonarr_sync.sonarr_url(), sonarr_sync.sonarr_headers()
 
 
-def connect_sonarr(name: str, base: str, coord: JobCoordinator) -> None:
-    """Install a v5 connection. Sonarr tests the callback during the save."""
+def check_hook_base(base: str) -> str:
+    """The DownStream address Sonarr calls back: http(s) and a host, nothing after it."""
     try:
         parsed = urlparse(base)
         if (
@@ -7653,12 +7677,14 @@ def connect_sonarr(name: str, base: str, coord: JobCoordinator) -> None:
         _ = parsed.port
     except ValueError:
         raise web.HTTPBadRequest(text="Enter the DownStream address Sonarr can reach") from None
-    address, headers = sonarr_event_target(name, coord)
-    if not address or not headers.get("X-Api-Key"):
-        raise web.HTTPBadRequest(text="Save the Sonarr connection first")
+    return base
+
+
+def sonarr_connections(address: str, headers: dict):
+    """A call to that Sonarr's v5 connections; anything but a 2xx answer is a 502."""
     endpoint = f"{address}/{sonarr_sync.SONARR_API}/connection"
 
-    def call(method, suffix, payload=None):
+    def call(method, suffix="", payload=None):
         response = requests.request(
             method, endpoint + suffix, headers=headers, json=payload, timeout=15, allow_redirects=False
         )
@@ -7666,18 +7692,61 @@ def connect_sonarr(name: str, base: str, coord: JobCoordinator) -> None:
             raise web.HTTPBadGateway(text="Sonarr could not save the connection. Check the DownStream address.")
         return response
 
+    return call
+
+
+def downstream_hook(call, key: str = "") -> dict | None:
+    """Our webhook in that Sonarr: the one sending the secret its event entry keeps (key), whatever name it calls back
+    and whoever else hooked that Sonarr; no key, the one named DownStream."""
+    return next(
+        (
+            x
+            for x in call("GET").json()
+            if (
+                sonarr_events.EventQueue.sent_by(key, hook_token(x))
+                if key
+                else x.get("name") == "DownStream" and x.get("implementation") == "Webhook"
+            )
+        ),
+        None,
+    )
+
+
+def hook_token(hook) -> str:
+    """The secret a webhook sends in DownStream's header."""
+    fields = hook.get("fields") if isinstance(hook, dict) else None
+    headers = next((f.get("value") for f in fields or [] if isinstance(f, dict) and f.get("name") == "headers"), None)
+    if not isinstance(headers, list):
+        return ""
+    sent = (h.get("value") for h in headers if isinstance(h, dict) and h.get("key") == sonarr_events.HEADER)
+    return next((v for v in sent if isinstance(v, str)), "")
+
+
+def hook_target(hook: dict | None) -> tuple[str, str] | None:
+    """The DownStream address a webhook of ours calls back, and the Sonarr name it gives (main: "")."""
+    url = next((f.get("value") for f in (hook or {}).get("fields") or [] if f.get("name") == "url"), None)
+    parsed = urlparse(url) if isinstance(url, str) else None
+    if not parsed or not parsed.hostname or parsed.path != sonarr_events.PATH:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}", parse_qs(parsed.query).get("sonarr", [""])[0]
+
+
+def connect_sonarr(name: str, base: str | None, coord: JobCoordinator, key: str = "") -> str:
+    """Install a v5 connection. Sonarr tests the callback during the save. base None: the address its hook calls now;
+    key: the one its hook sends now, so only that hook is replaced. Returns the key the hook sends from now on."""
+    if base is not None:
+        check_hook_base(base)
+    address, headers = sonarr_event_target(name, coord)
+    if not address or not headers.get("X-Api-Key"):
+        raise web.HTTPBadRequest(text="Save the Sonarr connection first")
+    call = sonarr_connections(address, headers)
     try:
         schema = next((x for x in call("GET", "/schema").json() if x["implementation"] == "Webhook"), None)
         if not schema or not {"url", "headers", "method"} <= {f["name"] for f in schema["fields"]}:
             raise web.HTTPBadGateway(text="This Sonarr has no compatible webhook")
-        prior = next(
-            (
-                x
-                for x in call("GET", "").json()
-                if x.get("name") == "DownStream" and x.get("implementation") == "Webhook"
-            ),
-            None,
-        )
+        prior = downstream_hook(call, key)
+        if base is None:
+            base = check_hook_base((hook_target(prior) or ("",))[0])
         token = secrets.token_hex(32)
         url = base.rstrip("/") + sonarr_events.PATH + ("?" + urlencode({"sonarr": name}) if name else "")
         schema.update(
@@ -7699,8 +7768,85 @@ def connect_sonarr(name: str, base: str, coord: JobCoordinator) -> None:
                 call("PUT", f"/{schema['id']}", schema)
             else:
                 call("POST", "", schema)
+        return sonarr_events.digest(token)
     except (requests.RequestException, ValueError, KeyError, TypeError):
         raise web.HTTPBadGateway(text="Could not configure instant updates in Sonarr") from None
+
+
+def sonarr_changes(before: list, after: list) -> list[tuple[dict, dict | None]]:
+    """The other Sonarrs a Save renamed, moved or removed, each with what it became (None: removed). An address still
+    here is the same Sonarr, renamed; else one of the same name at an address new here is it, moved; else, the list as
+    long as it was (Settings edits one in place), the next one neither found, renamed and moved."""
+    by_url = {i["url"]: i for i in after}
+    old_urls = {o.get("url") for o in before if isinstance(o, dict)}
+    by_name = {i["name"]: i for i in after if i["url"] not in old_urls}
+    found = {
+        k: by_url.get(old["url"]) or by_name.get(old["name"])
+        for k, old in enumerate(before)
+        if isinstance(old, dict) and old.get("name") and old.get("url")  # one without either was never connected
+    }
+    if len(before) == len(after):
+        taken = {id(new) for new in found.values() if new}
+        spare = iter([new for new in after if id(new) not in taken])
+        found = {k: new or next(spare, None) for k, new in found.items()}
+    return [
+        (before[k], new)
+        for k, new in found.items()
+        if new is None or (new["name"], new["url"]) != (before[k]["name"], before[k]["url"])
+    ]
+
+
+def follow_sonarr_hooks(before: list, after: list, coord: JobCoordinator) -> list[tuple[dict, dict | None, str]]:
+    """The event entries of the connected Sonarrs a Save changed follow them now, under the config lock with the write;
+    the changes rehook_sonarrs makes, each with the key its old hook sends."""
+    changes = sonarr_changes(before, after)
+    keys = event_queue(coord).rebind({old["name"]: new and (new["name"], new["url"]) for old, new in changes})
+    return [(old, new, keys[old["name"]]) for old, new in changes if old["name"] in keys]
+
+
+def unhook_sonarr(old: dict, key: str) -> str | None:
+    """Remove the webhook this DownStream left in a Sonarr (the one sending its entry's key, whichever name it calls: a
+    later Save's change may run first), and give the DownStream address it called."""
+    with sonarr_sync.on_instance(old):
+        call = sonarr_connections(old["url"], sonarr_sync.sonarr_headers())
+    try:
+        hook = downstream_hook(call, key) if key else None
+    except (web.HTTPException, requests.RequestException, OSError, ValueError, AttributeError, TypeError):
+        return None  # unreachable at its old address: nothing it can still send
+    if hook is None:
+        return None  # none of ours: another DownStream's sends another key, never removed
+    try:
+        call("DELETE", f"/{int(hook['id'])}")
+    except (web.HTTPException, requests.RequestException, OSError, ValueError, KeyError, TypeError) as e:
+        msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
+        print(f"Could not remove DownStream's webhook from Sonarr {old['name']} ({msg}).", flush=True)
+    return (hook_target(hook) or (None,))[0]
+
+
+_REHOOK = threading.Lock()  # two Saves' Sonarr calls never interleave (each resolves the Sonarr as saved last)
+# A key a rehook replaced: the one its hook sends now, for a later Save that read the old one. Kept, never popped: a
+# rehook that fails (its name already superseded) must leave the chain for the Save after it.
+# shortcut: never pruned, one small entry per rehooked Sonarr; prune if renames ever become frequent.
+_ROTATED: dict[str, str] = {}
+
+
+def rehook_sonarrs(changes: list[tuple[dict, dict | None, str]], coord: JobCoordinator) -> None:
+    """Remove the hook a changed Sonarr leaves behind (removed, or at another address now), then hook it again under its
+    new name and address. Best effort: the save is done; a failure is logged, and Set Up Instant Updates redoes it."""
+    with _REHOOK:
+        for old, new, key in changes:
+            while key in _ROTATED:  # renamed again while the first rename was rehooking: its hook sends a new key
+                key = _ROTATED[key]
+            base = unhook_sonarr(old, key) if new is None or new["url"] != old["url"] else None
+            if new is None:
+                continue
+            try:
+                rotated = connect_sonarr(new["name"], base, coord, key)
+                if key:
+                    _ROTATED[key] = rotated
+            except (web.HTTPException, OSError, ValueError, KeyError, TypeError) as e:
+                msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
+                print(f"Could not move instant updates to Sonarr {new['name']} ({msg}). Set them up again.", flush=True)
 
 
 async def enable_sonarr_events(request):
@@ -7712,17 +7858,22 @@ async def enable_sonarr_events(request):
     return web.json_response({"ok": True})
 
 
+def event_address(name: str, coord: JobCoordinator) -> str | None:
+    """The digest of the address that Sonarr has now; None: no Sonarr of that name."""
+    try:
+        return sonarr_events.digest(sonarr_event_target(name, coord)[0])
+    except web.HTTPBadRequest:
+        return None
+
+
 def process_sonarr_events(coord: JobCoordinator) -> bool:
     queue = event_queue(coord)
     had_failure = False
     for name, generation in queue.pending().items():
-        try:
-            address, _ = sonarr_event_target(name, coord)
-        except web.HTTPBadRequest:
-            queue.complete(name, generation)
-            continue
-        if sonarr_events.digest(address) != generation[0]:
-            queue.complete(name, generation)
+        if event_address(name, coord) != generation[0]:
+            with CONFIG_LOCK:  # a Save writes a Sonarr's change and moves its entry at once: never judged in between
+                if event_address(name, coord) != generation[0]:
+                    queue.complete(name, generation)
             continue
         if not coord.sweep_lock.acquire(blocking=False):
             return had_failure
@@ -9493,7 +9644,7 @@ async def watch_service_lists():
         await asyncio.sleep(600)  # not at start: Sonarr and the services settle first
         try:
             if read_config()["auth"] and sonarr_sync.SONARR:
-                await asyncio.to_thread(refresh_service_lists, datetime.now(timezone.utc))
+                await _run_ui_sync(refresh_service_lists, datetime.now(timezone.utc))
         except Exception as e:
             print(f"Weekly service listings: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(3000)
@@ -9579,7 +9730,7 @@ async def probe(request):
             **({} if is_default else {"coordinator": coord}),
         )  # a series in another Sonarr only: its episodes there
         if is_default:
-            found = await asyncio.to_thread(
+            found = await _run_ui_sync(
                 on_sonarr,
                 inst,
                 probe_series,
@@ -9589,7 +9740,7 @@ async def probe(request):
                 True,
             )
         else:
-            found = await asyncio.to_thread(
+            found = await _run_ui_sync(
                 _run_scoped,
                 on_sonarr,
                 inst,
@@ -9606,7 +9757,7 @@ async def probe(request):
                 checked = await asyncio.to_thread(_run_scoped, keep_service_list, int(body["tvdbId"]), show, found)
             try:
                 if is_default:
-                    found["elsewhere"] = await asyncio.to_thread(
+                    found["elsewhere"] = await _run_ui_sync(
                         on_sonarr,
                         inst,
                         seasons_elsewhere,
@@ -9618,7 +9769,7 @@ async def probe(request):
                         found,
                     )
                 else:
-                    found["elsewhere"] = await asyncio.to_thread(
+                    found["elsewhere"] = await _run_ui_sync(
                         _run_scoped,
                         on_sonarr,
                         inst,
@@ -10312,7 +10463,7 @@ async def request_admission(
     deadline = time.monotonic() + ADMISSION_TIMEOUT
     try:
         result = await asyncio.wait_for(
-            asyncio.to_thread(
+            _run_ui_sync(
                 admit_download,
                 store,
                 normalized,
@@ -10351,7 +10502,7 @@ async def request_admission(
 
 async def run_sync_http(ids: list[int], *, coordinator: JobCoordinator | None = None, **options) -> None:
     coord_kw = {} if _is_default_coord(coordinator) else {"coordinator": coordinator}
-    result = await asyncio.to_thread(run_sync, ids, **options, **coord_kw)
+    result = await _run_ui_sync(run_sync, ids, **options, **coord_kw)
     if isinstance(result, jobs.Refused):
         raise admission_refusal(result)
 
@@ -10397,8 +10548,8 @@ async def admit_v1_download(
         else:
             result = await asyncio.to_thread(store.check_admission, normalized)
             if result is None:
-                await asyncio.to_thread(check_new_job)
-                result = await asyncio.to_thread(run_sync, ids, **options, **coord_kw)
+                await _run_ui_sync(check_new_job)
+                result = await _run_ui_sync(run_sync, ids, **options, **coord_kw)
     except jobs.LegacyQueueConversionError:
         raise admission_refusal(jobs.ADMISSION_MIGRATION_REFUSAL) from None
     except jobs.JobStoreError:
@@ -10543,7 +10694,7 @@ async def admit_v1_audio_groups(
         cancelled = threading.Event()
         deadline = time.monotonic() + ADMISSION_TIMEOUT
         operation = asyncio.create_task(
-            asyncio.to_thread(
+            _run_ui_sync(
                 admit_v1_grouped_downloads,
                 groups,
                 check_new_job,
@@ -10819,9 +10970,9 @@ async def direct_download(body: dict, *, coordinator: JobCoordinator | None = No
     assert active is not None
     coord_kw = {} if is_default else {"coordinator": active}
     if body.get("retry") is True:
-        result = await asyncio.to_thread(direct_retry, body, **coord_kw)
+        result = await _run_ui_sync(direct_retry, body, **coord_kw)
     else:
-        normalized = await asyncio.to_thread(direct_request, body, **coord_kw)
+        normalized = await _run_ui_sync(direct_request, body, **coord_kw)
         store = await asyncio.to_thread(sonarr_sync.job_store if is_default else active.job_store)
         await asyncio.to_thread(
             sonarr_sync.ensure_durable_store_migrated if is_default else active.ensure_migrated,
@@ -10857,11 +11008,129 @@ def file_changed(found_for: dict[int, int]) -> str:
     )
 
 
+# Retry Later's cooling-off: an episode a service did not have yet is often there within the hour
+RETRY_LATER_SECONDS = 3600
+_DEFERRED_LOCK = threading.Lock()
+_RETRY_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _retry_lock() -> asyncio.Lock:
+    """Held while a due Retry Later is admitted and while Delete or Clear drops retries, so a dropped one is never
+    admitted. One per event loop: an asyncio.Lock binds to the loop it first waits on."""
+    return _RETRY_LOCKS.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+
+async def forget_runs_and_retries_async(keep, coord: JobCoordinator | None = None) -> int:
+    async with _retry_lock():
+        return await asyncio.to_thread(forget_runs_and_retries, keep, coord)
+
+
+def _deferred_file(coord: JobCoordinator | None = None) -> Path:
+    return (coord or _coordinator()).data_dir() / "deferred_retries.json"
+
+
+def deferred_retries(coord: JobCoordinator | None = None) -> list[dict]:
+    """The episodes Retry Later put off: {"episode", "sonarr", "batch", "at"}, `at` in epoch seconds."""
+    entries = read_json(_deferred_file(coord), [])
+    return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+
+def _keep_deferred(coord: JobCoordinator | None, keep: Callable[[dict], bool], add: Sequence[dict] = ()) -> list[dict]:
+    """Rewrite the put-off episodes: those `keep` says plus `add`; returns those dropped."""
+    path = _deferred_file(coord)
+    with _DEFERRED_LOCK:
+        entries = read_json(path, [], strict=True)
+        entries = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+        kept = [e for e in entries if keep(e)]
+        if add or len(kept) != len(entries):
+            write_atomic(path, json.dumps([*kept, *add]))
+    return [e for e in entries if e not in kept]
+
+
+def defer_retry(body: dict, coord: JobCoordinator | None = None) -> float:
+    """Retry Later: one episode retried once RETRY_LATER_SECONDS pass (watch_deferred_retries), not now."""
+    ids, batch, sonarr = body.get("episodeIds"), body.get("batch", ""), body.get("sonarr", "")
+    if (
+        body.keys() - {"episodeIds", "retry", "defer", "batch", "sonarr"}
+        or body.get("retry") is not True
+        or not (isinstance(ids, list) and len(ids) == 1 and type(ids[0]) is int and ids[0] > 0)
+    ):
+        raise web.HTTPBadRequest(text="Only a retry of one episode can wait")
+    if not isinstance(batch, str) or (batch and not BATCH_ID.fullmatch(batch)):
+        raise web.HTTPBadRequest(text=UNKNOWN_JOB)
+    if not isinstance(sonarr, str):
+        raise web.HTTPBadRequest(text="Choose a Sonarr instance by name")
+    at = time.time() + RETRY_LATER_SECONDS
+    entry = {"episode": ids[0], "sonarr": sonarr, "batch": batch, "at": at}
+    _keep_deferred(coord, lambda e: (e.get("sonarr"), e.get("episode")) != (sonarr, ids[0]), [entry])
+    return at
+
+
+async def run_due_retries(coord: JobCoordinator | None = None, now: float | None = None) -> None:
+    """Retry each put-off episode now due, as its Retry would. Each stays saved until its download is admitted or refused
+    for good, so a restart, or a refusal for want of room (429) or of a service (5xx), waits for the next look."""
+    now = time.time() if now is None else now
+    for entry in await asyncio.to_thread(deferred_retries, coord):
+        if not (isinstance(entry.get("at"), (int, float)) and entry["at"] <= now):
+            continue
+        body = {
+            "episodeIds": [entry.get("episode")],
+            "retry": True,
+            **({"batch": entry["batch"]} if entry.get("batch") else {}),
+            **({"sonarr": entry["sonarr"]} if entry.get("sonarr") else {}),
+        }
+        async with _retry_lock():  # Delete or Clear cannot drop it between this look and its admission
+            if entry not in await asyncio.to_thread(deferred_retries, coord):
+                continue  # put off again, retried by hand or deleted since the list was read
+            try:
+                await _submit_download(coord or _coordinator(), body)
+            except Exception as error:
+                if isinstance(error, (web.HTTPTooManyRequests, web.HTTPServerError)) or (
+                    isinstance(error, OSError) and not isinstance(error.__cause__, ValueError)
+                ):
+                    continue  # no room, or a service or the job store down for now: tried again at the next look
+                print(
+                    f"Could not retry episode {entry.get('episode')} later: {no_credentials(getattr(error, 'text', None) or str(error))}",
+                    flush=True,
+                )
+        await asyncio.to_thread(_keep_deferred, coord, lambda e: e != entry)  # this entry only: a newer one stays
+
+
+async def watch_deferred_retries(coordinator: JobCoordinator | None = None):
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await run_due_retries(coordinator)
+        except (OSError, ValueError) as e:
+            print(f"Could not read the episodes to retry later: {no_credentials(e)}", flush=True)
+
+
 async def _download(request):
     coord = _coordinator(request)
+    body = await json_object(request)
+    if body.get("defer") is True:
+        at = await asyncio.to_thread(defer_retry, body, coord)
+        return web.json_response({"deferred": True, "retry_at": at})
+    ids, sonarr = body.get("episodeIds"), body.get("sonarr", "")
+    put_off = (
+        [
+            e
+            for e in await asyncio.to_thread(deferred_retries, coord)
+            if e.get("sonarr") == sonarr and e.get("episode") in ids
+        ]
+        if isinstance(ids, list) and isinstance(sonarr, str)
+        else []
+    )
+    response = await _submit_download(coord, body)
+    if put_off:  # tried now: no longer put off, though a Retry Later made while it was admitted stays
+        with suppress(OSError):  # the download is admitted all the same; a stale entry's retry is then a duplicate
+            await asyncio.to_thread(_keep_deferred, coord, lambda e: e not in put_off)
+    return response
+
+
+async def _submit_download(coord: JobCoordinator, body: dict):
     is_default = _is_default_coord(coord)
     coord_kw = {} if is_default else {"coordinator": coord}
-    body = await json_object(request)
     if DIRECT_ONLY_KEYS.intersection(body) and SONARR_KEYS.intersection(body):
         raise web.HTTPBadRequest(text="Choose a direct or a Sonarr download")
     if not SONARR_KEYS.intersection(body) and (DIRECT_KEYS.intersection(body) or body.get("retry") is True):
@@ -10982,7 +11251,7 @@ async def _download(request):
     if retry and previous:
         if jobs.activity_retry_duplicate(previous, normalized):
             return web.json_response({"running": True, "outcome": "already_queued", "job_id": batch})
-        await asyncio.to_thread(check_new_job)
+        await _run_ui_sync(check_new_job)
         task = asyncio.create_task(
             retry_download(
                 store,
@@ -11057,7 +11326,7 @@ async def retry_download(
             if not reserved:
                 reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
             reserved = False
-            await asyncio.to_thread(
+            await _run_ui_sync(
                 start_admitted_retry_groups,
                 jobs.Added(batch),
                 retry_groups,
@@ -11076,7 +11345,7 @@ async def retry_download(
                 if not reserved:
                     reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
                 reserved = False
-                await asyncio.to_thread(
+                await _run_ui_sync(
                     start_admitted_download,
                     jobs.Added(batch),
                     list(reversed(remaining)),
@@ -11626,7 +11895,7 @@ async def upgrade_groups(_):
             {"group": t, "where": w, "series": ids} for (t, w), ids in sorted(out.items(), key=lambda x: -len(x[1]))
         ], none
 
-    groups, none = await asyncio.to_thread(found)
+    groups, none = await _run_ui_sync(found)
     return web.json_response({"groups": groups, "none": none})
 
 
@@ -12136,7 +12405,7 @@ async def watch_upgrade_checks():
         await asyncio.sleep(300)  # not at start: Sonarr and the services settle first
         try:
             if read_config()["auth"] and sonarr_sync.SONARR and not upgrade_scan["running"]:
-                await asyncio.to_thread(run_scheduled_upgrades, datetime.now(timezone.utc))
+                await _run_ui_sync(run_scheduled_upgrades, datetime.now(timezone.utc))
         except Exception as e:
             print(f"Scheduled upgrades check: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(3300)
@@ -12790,6 +13059,11 @@ async def runs(request):
     )
     if request.query.get("live"):
         cards = [c for c in cards if c.get("outcome") == "running"]
+    elif cards and (later := await asyncio.to_thread(deferred_retries, coord)):  # Retry Later's time on its cards
+        at = {(e.get("sonarr") or "", e.get("episode")): e.get("at") for e in later}
+        cards = [
+            {**c, "retry_at": t} if (t := at.get((c.get("instance") or "", c.get("episodeId")))) else c for c in cards
+        ]
     return web.json_response(cards)
 
 
@@ -13062,15 +13336,15 @@ def logged_in(request, auth: dict) -> bool:
     expected = hmac.new(auth["secret"].encode(), signed.encode(), "sha256").hexdigest()
     if not hmac.compare_digest(signature.encode(), expected.encode()):
         return False
-    revoked = revoked_sessions()
+    revoked = revoked_sessions(_coordinator(request))
     return revoked is not None and signature not in revoked  # a list it can't read: no session is trusted
 
 
-def revoked_sessions() -> dict | None:
+def revoked_sessions(coord: JobCoordinator | None = None) -> dict | None:
     """The sessions closed before their end, or None when the list can't be read or makes no sense: then none is
     trusted (logged_in), and the next login with the password starts afresh (login)."""
     try:
-        return read_json_cached(LOGGED_OUT_FILE, {}, strict=True, invalid_raises=True)
+        return read_json_cached(_coord_logged_out(coord)[0], {}, strict=True, invalid_raises=True)
     except OSError:
         return None
 
@@ -13084,20 +13358,28 @@ LOGGED_OUT_FILE = sonarr_sync.DATA / "logged_out.json"  # sessions closed before
 LOGGED_OUT_LOCK = threading.Lock()  # two logouts at once each read, then write the whole list: one would drop the other
 
 
-def forget_session(value: str) -> None:
+def _coord_logged_out(coord: JobCoordinator | None = None) -> tuple[Path, threading.Lock]:
+    """The revoked-session list and its lock: the module's for the default app, the coordinator's own otherwise."""
+    if _is_default_coord(coord):
+        return LOGGED_OUT_FILE, LOGGED_OUT_LOCK
+    return coord.logged_out_file(), coord.logged_out_lock  # type: ignore[union-attr]
+
+
+def forget_session(value: str, coord: JobCoordinator | None = None) -> None:
     """Log out for good: the cookie, copied before, is refused until it would have expired."""
     session = read_session(value)
     if not session:
         return
     expires, _, signature = session
-    with LOGGED_OUT_LOCK:
+    path, lock = _coord_logged_out(coord)
+    with lock:
         closed = {
             sig: until
-            for sig, until in read_json(LOGGED_OUT_FILE, {}, strict=True, invalid_raises=True).items()
+            for sig, until in read_json(path, {}, strict=True, invalid_raises=True).items()
             if until > time.time()
         }  # the expired ones go
-        write_atomic(LOGGED_OUT_FILE, json.dumps({**closed, signature: expires}), PRIVATE)
-        _invalidate_json_cache(LOGGED_OUT_FILE)
+        write_atomic(path, json.dumps({**closed, signature: expires}), PRIVATE)
+        _invalidate_json_cache(path)
 
 
 def with_session(request, response, auth: dict):
@@ -13117,12 +13399,17 @@ def with_session(request, response, auth: dict):
 LOGIN_TRIES = 5  # per address, in 5 minutes
 
 
-def recent_failures(ip: str, now: float) -> list[float]:
+def _coord_failed_logins(coord: JobCoordinator | None = None) -> dict[str, list[float]]:
+    return failed_logins if _is_default_coord(coord) else coord.failed_logins  # type: ignore[union-attr]
+
+
+def recent_failures(ip: str, now: float, coord: JobCoordinator | None = None) -> list[float]:
     """This address's wrong passwords of the last 5 minutes, or a 429 when there were too many. Per address only:
     a cap on all addresses together would let anyone lock the owner out."""
-    for key in [k for k, times in failed_logins.items() if not any(now - t < 300 for t in times)]:
-        failed_logins.pop(key, None)  # forgotten after 5 minutes: the table never grows
-    recent = [t for t in failed_logins.get(ip, []) if now - t < 300]
+    failed = _coord_failed_logins(coord)
+    for key in [k for k, times in failed.items() if not any(now - t < 300 for t in times)]:
+        failed.pop(key, None)  # forgotten after 5 minutes: the table never grows
+    recent = [t for t in failed.get(ip, []) if now - t < 300]
     if len(recent) >= LOGIN_TRIES:
         raise web.HTTPTooManyRequests(text="Too many wrong passwords: wait 5 minutes")
     return recent
@@ -13135,13 +13422,15 @@ async def password_try(request, password: str) -> bool:
     """One password check under login's limits. The try is counted before scrypt runs, so tries sent all at
     once count all the same, and a right password forgives this address's tries."""
     ip, now = client_ip(request), time.time()
-    recent_failures(ip, now)  # 429 when there were too many
-    failed_logins.setdefault(ip, []).append(now)  # no await since the check: nothing slips in between
-    stored = read_auth(_coordinator(request)).get("password")
+    coord = _coordinator(request)
+    failed = _coord_failed_logins(coord)
+    recent_failures(ip, now, coord)  # 429 when there were too many
+    failed.setdefault(ip, []).append(now)  # no await since the check: nothing slips in between
+    stored = read_auth(coord).get("password")
     async with password_slots:
         ok = bool(stored) and await asyncio.to_thread(password_ok, password, stored)
     if ok:
-        failed_logins.pop(ip, None)
+        failed.pop(ip, None)
     return ok
 
 
@@ -13194,10 +13483,11 @@ async def api_key_action(request):
     action = request.match_info["action"]
     if action == "new":
         await reauth(request, str((await json_object(request)).get("password") or ""))
+    coord = _coordinator(request)
 
     def _apply_api_key() -> tuple[str | None, str | None]:
-        with CONFIG_LOCK:  # a sync's write in between would bring a revoked key back
-            config = read_config()
+        with _coord_config_lock(coord):  # a sync's write in between would bring a revoked key back
+            config = _coord_read_config(coord)
             for k in ("api_key", "api_key_created"):
                 config["auth"].pop(k, None)
             key = None
@@ -13207,7 +13497,7 @@ async def api_key_action(request):
                     api_key=hashlib.sha256(key.encode()).hexdigest(),
                     api_key_created=datetime.now(timezone.utc).isoformat(),
                 )
-            write_config(config)
+            _coord_write_config(coord, config)
             return key, config["auth"].get("api_key_created")
 
     key, created = await asyncio.to_thread(_apply_api_key)
@@ -13590,8 +13880,10 @@ def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
 
 async def session(request):
     """What the page must show first: the setup, the login, or the app."""
-    config = read_config()
-    auth, settings = config["auth"], sonarr_sync.load_settings(config)
+    coord = _coordinator(request)
+    config = _coord_read_config(coord)
+    load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings
+    auth, settings = config["auth"], load(config)
     by_proxy = proxy_user(request) if auth.get("password") else ""  # the setup comes first, whatever the proxy says
     body = {
         "configured": bool(auth.get("password")),
@@ -13791,22 +14083,21 @@ async def login(request):
     password = str((await json_object(request)).get("password") or "")
     if not await password_try(request, password):
         raise web.HTTPUnauthorized(text="Wrong password")
-    if (
-        is_default and revoked_sessions() is None
-    ):  # the list of revoked sessions is lost: a new secret ends every old session, then an empty list
-        await asyncio.to_thread(restart_sessions)
+    if revoked_sessions(coord) is None:  # the list of revoked sessions is lost: a new secret ends every old session
+        await asyncio.to_thread(restart_sessions, coord)
     auth = read_auth() if is_default else read_auth(coord)
     return with_session(request, web.json_response({"logged_in": True}), auth)
 
 
-def restart_sessions() -> None:
-    with CONFIG_LOCK:
-        config = read_config()
+def restart_sessions(coord: JobCoordinator | None = None) -> None:
+    with _coord_config_lock(coord):
+        config = _coord_read_config(coord)
         config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
-        write_config(config)
-    with LOGGED_OUT_LOCK:
-        write_atomic(LOGGED_OUT_FILE, "{}", PRIVATE)
-        _invalidate_json_cache(LOGGED_OUT_FILE)
+        _coord_write_config(coord, config)
+    path, lock = _coord_logged_out(coord)
+    with lock:
+        write_atomic(path, "{}", PRIVATE)
+        _invalidate_json_cache(path)
 
 
 async def logout(request):
@@ -13815,7 +14106,7 @@ async def logout(request):
     auth = read_auth() if is_default else read_auth(coord)
     if logged_in(request, auth):
         try:
-            await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE])
+            await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE], coord)
         except OSError:
             pass  # the list can't be written now: the cookie still goes from this browser
         if getattr(request, "can_read_body", False):
@@ -14050,12 +14341,13 @@ async def set_language(request):
     lang = str((await json_object(request)).get("language") or "")
     if lang not in i18n.languages():
         raise web.HTTPBadRequest(text=f"No translation for {lang!r}")
+    coord = _coordinator(request)
 
     def _save_language() -> None:
-        with CONFIG_LOCK:
-            config = read_config()
+        with _coord_config_lock(coord):
+            config = _coord_read_config(coord)
             config.setdefault("settings", {})["language"] = lang
-            write_config(config)
+            _coord_write_config(coord, config)
 
     await asyncio.to_thread(_save_language)
     return web.json_response({"ok": True})
@@ -14073,13 +14365,11 @@ async def change_password(request):
     hashed = await asyncio.to_thread(hash_password, new)  # scrypt off the event loop and before the lock
 
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    push = sonarr_sync.PUSH if is_default else coord.push()
-    lock = CONFIG_LOCK if is_default else coord.config_store.lock
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
 
     def _save_password() -> dict:
-        with lock:  # a sync's write in between would bring the old password back
-            config = read_config() if is_default else read_config(coord)
+        with _coord_config_lock(coord):  # a sync's write in between would bring the old password back
+            config = _coord_read_config(coord)
             try:
                 push.unsubscribe_all()
             except OSError as e:
@@ -14090,10 +14380,7 @@ async def change_password(request):
                 secret=secrets.token_hex(32),
                 changed=datetime.now(timezone.utc).isoformat(),
             )
-            if is_default:
-                write_config(config)
-            else:
-                coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
+            _coord_write_config(coord, config)
             return config["auth"]
 
     auth = await asyncio.to_thread(_save_password)
@@ -14103,13 +14390,11 @@ async def change_password(request):
 async def logout_others(request):
     """A new session secret, the password kept: every device but this one logs in again."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    push = sonarr_sync.PUSH if is_default else coord.push()
-    lock = CONFIG_LOCK if is_default else coord.config_store.lock
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
 
     def _rotate_secret() -> dict:
-        with lock:
-            config = read_config() if is_default else read_config(coord)
+        with _coord_config_lock(coord):
+            config = _coord_read_config(coord)
             if request.cookies.get(SESSION_COOKIE) and not logged_in(request, config["auth"]):
                 raise web.HTTPUnauthorized(text="Sign in required")
             try:
@@ -14117,10 +14402,7 @@ async def logout_others(request):
             except OSError as e:
                 raise web.HTTPServiceUnavailable(text=f"Could not revoke push devices: {no_credentials(e)}") from None
             config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
-            if is_default:
-                write_config(config)
-            else:
-                coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
+            _coord_write_config(coord, config)
             return config["auth"]
 
     auth = await asyncio.to_thread(_rotate_secret)
@@ -14400,6 +14682,8 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
         print(f"Could not restore the download queue: {no_credentials(error)}", flush=True)
         return 0
 
+    # Before relaunching: a publish killed part way whose worker forgot the attempt has no run left to settle it.
+    sonarr_sync.settle_publish_journals(records, active)
     if is_default:
         return launch_durable_records(records, mark_paused=True)
     return launch_durable_records(records, mark_paused=True, coordinator=active)
@@ -14408,9 +14692,9 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
 async def restore_queue(app):
     coordinator = app.get("_coordinator") if app is not None else None
     if coordinator is None or coordinator is sonarr_sync.COORDINATOR:
-        await asyncio.to_thread(resume_queue)
+        await _run_ui_sync(resume_queue)
     else:
-        await asyncio.to_thread(resume_queue, coordinator)
+        await _run_ui_sync(resume_queue, coordinator)
 
 
 async def watch_queue(coordinator: JobCoordinator | None = None):
@@ -14620,6 +14904,7 @@ _BACKGROUND_LOOPS = (
     ("watch_updates", watch_updates),
     ("watch_backups", watch_backups),
     ("watch_queue", watch_queue),
+    ("watch_deferred_retries", watch_deferred_retries),
     ("watch_sonarr_events", watch_sonarr_events),
 )
 
@@ -14636,6 +14921,8 @@ def register_background_loops(coordinator: JobCoordinator, *, overwrite: bool = 
             coordinator.loops.register(loop_name, functools.partial(watch_queue, coordinator))
         elif loop_name == "watch_alerts":
             coordinator.loops.register(loop_name, functools.partial(watch_alerts, coordinator))
+        elif loop_name == "watch_deferred_retries":
+            coordinator.loops.register(loop_name, functools.partial(watch_deferred_retries, coordinator))
         else:
             coordinator.loops.register(loop_name, loop_fn)
 
@@ -14670,6 +14957,10 @@ def build_app(**options) -> web.Application:
             explicit_coordinator.loops.register("watch_queue", functools.partial(watch_queue, explicit_coordinator))
         if "watch_alerts" not in explicit_coordinator.loops.names():
             explicit_coordinator.loops.register("watch_alerts", functools.partial(watch_alerts, explicit_coordinator))
+        if "watch_deferred_retries" not in explicit_coordinator.loops.names():
+            explicit_coordinator.loops.register(
+                "watch_deferred_retries", functools.partial(watch_deferred_retries, explicit_coordinator)
+            )
     explicit_engine = options.get("engine")
     if explicit_engine is None and explicit_coordinator is not None:
         explicit_engine = explicit_coordinator.async_engine

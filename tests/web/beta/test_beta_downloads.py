@@ -920,6 +920,36 @@ def test_a_failed_run_offers_the_step_that_fixes_it(downstream, tmp_path, page, 
         with page.expect_request(re.compile(r"/api/ui/download$")) as asked:
             main.get_by_role("button", name=action).click()
         assert asked.value.post_data_json["episodeIds"] == [1003]
+        assert asked.value.post_data_json.get("defer") is (action == "Retry Later")
+
+
+def test_retry_later_puts_the_episode_off_and_says_when(downstream, tmp_path, screen):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    run = {**FAILED, "outcome": "unavailable", "cause": "Not on ATVP yet, service unavailable"}
+    at = 1797000000  # the server's time for the retry, in epoch seconds
+    shown = f"Retries at {datetime.fromtimestamp(at, ZoneInfo('Australia/Melbourne')):%H:%M}"
+    cards = [run]
+    screen.route(
+        re.compile(r"/api/runs(\?.*)?$"),
+        lambda route: route.fulfill(body=json.dumps(cards), content_type="application/json"),
+    )
+
+    def defer(route):
+        cards[:] = [{**run, "retry_at": at}]  # what /api/runs answers once the retry is put off
+        route.fulfill(body=json.dumps({"deferred": True, "retry_at": at}), content_type="application/json")
+
+    screen.route(re.compile(r"/api/ui/download$"), defer)
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    main = screen.get_by_role("main")
+    with screen.expect_request(re.compile(r"/api/ui/download$")) as asked:
+        main.get_by_role("button", name="Retry Later").click()
+    assert asked.value.post_data_json == {"episodeIds": [1003], "retry": True, "defer": True}
+    expect(main.get_by_text(shown, exact=True)).to_be_visible()
+    expect(main.get_by_role("button", name="Retry Later")).to_have_count(0)
+    expect(screen.locator("#live")).to_have_text(shown)
+    assert_accessible(screen)
 
 
 def test_a_run_whose_service_asks_for_a_code_offers_to_enter_it(downstream, tmp_path, screen):

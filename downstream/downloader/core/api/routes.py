@@ -107,6 +107,7 @@ ROUTES: list[tuple[str, str, Handler, bool]] = [
     ("POST", "/api/maintenance/clear-temp", catalogue_handlers.maintenance_clear_temp, False),
     ("POST", "/api/maintenance/refresh-services", catalogue_handlers.maintenance_refresh_services, False),
     ("GET", "/api/env/check", catalogue_handlers.env_check, False),
+    ("POST", "/api/storage/marker", catalogue_handlers.storage_marker, False),
     # cdm_devices handlers raise APIError; wrap at registration without modifying cdm_devices.py.
     ("GET", "/api/cdm/devices", api_handler(list_cdm_devices), False),
     ("POST", "/api/cdm/devices/test", api_handler(test_cdm_device), False),

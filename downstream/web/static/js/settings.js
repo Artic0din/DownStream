@@ -1,5 +1,6 @@
 // Settings: the connections to Sonarr and Downloader and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, signOuts, values, withPassword } from 'app';
+import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, guard, ic, language, paint, save, say, sheet, skeleton, unmark, values,
+  withPassword } from 'app';
 
 const KEYS = ['sonarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
 const BOOLS = ['release_learn', 'download_window_bursts', 'download_only', 'debug'];
@@ -20,8 +21,6 @@ const passed = a => `<span class="status ok">${glyph('ok', 'check')}${esc(connec
 // The index's five places (#196): each draws its own sections only when opened
 const PARTS = [['connections', 'Connections'], ['downloads', 'Downloads'], ['automation', 'Automation'], ['maintenance', 'Maintenance'],
   ['account', 'Account & Security']];
-const drafts = {};  // a place's unsaved edits while the user is elsewhere: the index marks it, and opening it again puts them back
-let draftsFrom = 0;  // the sign-in they were typed in: another one never sees them
 
 function modes(form) {
   if (!form.downloader_mode) return;
@@ -43,19 +42,19 @@ function edits(form, C) {
   return out;
 }
 
-function workerRoutes(form, cfg) {
+// Each service's worker as chosen in the form, and those that differ from cfg as the service_defaults they save
+const picks = form => Object.fromEntries([...form.querySelectorAll('[data-svc-worker]')].map(el => [el.dataset.svcWorker, el.value]));
+function workerRoutes(chosen, cfg) {
   const out = {}, curMap = cfg.service_defaults || {};
-  for (const el of form.querySelectorAll('[data-svc-worker]')) {
-    const tag = el.dataset.svcWorker, val = el.value;
+  for (const [tag, val] of Object.entries(chosen)) {
     if (val === (curMap[tag]?.worker || '')) continue;
     const { worker: _, ...rest } = curMap[tag] || {};
     out[tag] = val ? { ...rest, worker: val } : { options: {}, service_options: {}, ...rest };
   }
   return out;
 }
-
-const hasChanges = (form, cfg) =>
-  Boolean(Object.keys(edits(form, cfg.settings)).length || Object.keys(workerRoutes(form, cfg)).length);
+const units = (fields, routes) => ({ ...(Object.keys(fields).length ? { settings: fields } : {}),
+  ...(Object.keys(routes).length ? { service_defaults: routes } : {}) });
 
 // A sheet's action stays off until each password in it is typed, and what else it needs: every refused try counts toward the lockout
 function needs(d, ready = () => true) {
@@ -66,11 +65,83 @@ function needs(d, ready = () => true) {
   return check;
 }
 
+// Edits not yet saved outlive a visit to another screen of Settings: what was typed, its refusal, the config it was typed over
+const SECTION = /^#\/settings(\/|$)/;
+let draft = null, shown = null, prompt = null, leaving = null, era = 0;  // shown: reads the draft from the Settings form while it is on screen
+// A refused save's draft under the edits made since, which win; era: a sign-in's, so a save of one signed out since is forgotten
+const over = (d, k) => k ? { ...d, fields: { ...d.fields, ...k.fields }, routes: { ...d.routes, ...k.routes } } : d;
+// What of a draft the place drawn in form holds (at = true), or the other places do; a refusal not about one field goes with the place shown
+const split = (d, form, at) => d && { ...d, fields: Object.fromEntries(Object.entries(d.fields).filter(([n]) => !!form.elements[n] === at)),
+  routes: !!form.querySelector('[data-svc-worker]') === at ? d.routes : {}, fieldErrors: (d.fieldErrors || []).filter(([n]) => (!n || !!form.elements[n]) === at) };
+const pending = () => { const d = shown ? shown() : draft; return d && Object.keys({ ...d.fields, ...d.routes }).length ? d : null; };
+addEventListener('beforeunload', e => { if (pending()) e.preventDefault(); });
+guard(async to => {
+  while (leaving) await leaving;  // the prompt's Save on its way is answered first: a Discard asked after it can't be outrun by it
+  if (prompt?.s.open) prompt.s.close();
+  prompt = null;
+  const d = pending();
+  if (!d || SECTION.test(to)) return true;
+  const pw = 'proxy_auth_header' in d.fields || 'proxy_auth_from' in d.fields;
+  const s = sheet('Save Changes to Settings?', `${pw ? `<div class="group">${password()}</div>` : ''}<div class="stack">
+    <button class="btn primary block lg">Save Changes</button>
+    <button class="btn danger block lg" type="button" data-close value="discard">Discard Changes</button>
+    <button class="btn block lg" type="button" data-close>Continue Editing</button></div>`, {
+    cancel: '',
+    submit: async f => {
+      const extra = pw ? { password: f.password.value } : {}, mine = era;
+      // the form on screen saves as its own Save does; a draft from before, over the config it was typed over
+      const p = d.save ? d.save(extra) : save(d.baseConfig, units(d.fields, workerRoutes(d.routes, d.baseConfig)), undefined, extra)
+        .then(() => { if (draft === d) draft = null; });
+      const l = leaving = p.catch(() => {}).then(() => { if (leaving === l) leaving = null; });
+      try {
+        await p;
+      } catch (err) {
+        if (!(pw && err.status === 403) && mine === era) {
+          const names = Object.keys(d.fields), at = err.status === 400 && names.length === 1 ? names[0] : '';
+          const form = d.form?.isConnected ? d.form : shown?.()?.form;
+          d.fieldErrors = [[at, err.message]];
+          if (form) { unrefuse(form); refuse(form, err.message, at); }
+          else draft = d;
+        }
+        throw err;
+      }
+    },
+  });
+  if (pw) needs(s);
+  const token = {};
+  prompt = { s, token };
+  const choice = await new Promise(resolve => {
+    const on = () => { if (!s.open) { s.removeEventListener('close', on); resolve(prompt?.token === token ? s.returnValue : ''); } };
+    s.addEventListener('close', on);
+  });
+  if (prompt?.token === token) prompt = null;
+  if (choice) draft = shown = null;
+  return !!choice;
+}, () => {
+  draft = shown = leaving = null;  // a save of the prompt's lost to signing in again holds no place back
+  era++;
+  if (prompt?.s.open) prompt.s.close();
+  prompt = null;
+});
+
+// What went wrong saving shows beside the one field it is about, else above Save
+function refuse(form, message, name) {
+  const el = name && form.querySelector(`.fcell [name="${name}"][id]`), note = id => `<p class="fnote bad" id="${id}">${ic('alert')}${esc(message)}</p>`;
+  if (!el) return form.querySelector('.savebar').insertAdjacentHTML('beforebegin', note('settings-err'));
+  if (el.hasAttribute('aria-invalid')) return;  // one note to a field
+  el.setAttribute('aria-invalid', 'true');
+  el.setAttribute('aria-describedby', `${el.id}n`);
+  el.closest('.fcell').insertAdjacentHTML('beforeend', note(`${el.id}n`));
+}
+const unrefuse = form => {
+  form.querySelector('#settings-err')?.remove();
+  form.querySelectorAll('[aria-invalid]').forEach(unmark);
+};
+
 export function render(root, { part }) {
-  if (draftsFrom !== signOuts) for (const p in drafts) delete drafts[p];
-  draftsFrom = signOuts;
-  let config, session, services = [], serviceNames = {}, alive = true, pending = drafts[part], left = null;
-  delete drafts[part];
+  // saving: what a save on its way sends; rest: the draft's edits of the other places, kept as they were while this one is open
+  let config, session, services = [], serviceNames = {}, alive = true, kept = draft, saving = null, rest = null;
+  draft = null;
   const svcLabel = tag => serviceNames[tag] || tag, name = PARTS.find(([p]) => p === part)?.[1] || 'Settings';
   const back = part ? `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>` : '';
   const head = part ? `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">${esc(name)}</h1></div>` : title;
@@ -98,19 +169,26 @@ export function render(root, { part }) {
     if (on) (group.querySelector(`[data-act="${on}"]`) || root.querySelector('h1')).focus();
   }
 
+  // Save is on while the form differs from what is saved, and each section's heading marks the edits it holds
+  function flag(form) {
+    const changed = Object.keys(edits(form, config.settings)), routed = workerRoutes(picks(form), config);
+    form.querySelector('.savebar .btn').disabled = !changed.length && !Object.keys(routed).length;
+    for (const s of form.querySelectorAll('section')) s.querySelector('h2').toggleAttribute('data-edited', changed.some(n => s.querySelector(`[name="${n}"]`))
+      || [...s.querySelectorAll('[data-svc-worker]')].some(el => el.dataset.svcWorker in routed));
+  }
+  // A draft typed over a value changed elsewhere since: its field says so, as the save it was kept from would have
+  const norm = (name, v) => BOOLS.includes(name) ? !!v : NUMS.includes(name) ? Number(v ?? 0) : String(v ?? '');
+  const moved = k => Object.keys(k?.fields || {}).filter(n => !KEYS.includes(n) && norm(n, config.settings[n]) !== norm(n, k.baseConfig.settings[n])
+    && norm(n, config.settings[n]) !== norm(n, k.fields[n])).map(n => [n, 'Changed elsewhere since you typed this. Save puts yours in its place.']);
+  const instances = () => (config.settings.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div>
+    <div class="t">${esc(inst.name)}</div><div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
+
   const quality = C => C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off';
   const audio = C => String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', ');
   const backups = C => C.backup_every_days ? `Every ${C.backup_every_days} ${C.backup_every_days === 1 ? 'Day' : 'Days'}` : 'Off';
-  // What differs from the saved config, to keep while the user is elsewhere; null when nothing does
-  function draft(form) {
-    const fields = edits(form, config.settings), routes = workerRoutes(form, config);
-    return Object.keys(fields).length || Object.keys(routes).length ? { fields, base: config.versions, routes: Object.fromEntries([...form.querySelectorAll('[data-svc-worker]')]
-      .filter(el => el.dataset.svcWorker in routes).map(el => [el.dataset.svcWorker, el.value])) } : null;
-  }
 
-  function draw(health) {
-    if (!part) return index(health);
-    const C = config.settings;
+  function draw(health, k = null) {
+    const C = { ...config.settings, ...k?.fields };
     const put = (name, label, { of = '', attrs = '', ...o } = {}) => field(name, label,
       { value: C[name] ?? '', attrs: `autocomplete="off" spellcheck="false" ${of ? `aria-label="${of} ${label}"` : ''} ${attrs}`, ...o });
     const key = (name, of, label = 'API Key') => put(name, label, { of, type: 'password', attrs: C[`${name}_set`] ? `placeholder="${MASK}"` : '' });
@@ -119,8 +197,6 @@ export function render(root, { part }) {
     const test = (what, name) => `<div class="cell"><div data-tested>${health[what].ok === false ? `<div class="s bad">${esc(health[what].error)}</div>`
       : '<span class="quiet">Connection</span>'}</div><div class="trail"><button class="btn sm" type="button" data-test="${what}" aria-label="Test ${name}">Test</button></div></div>`;
     const ok = what => health[what].ok ? passed(health[what]) : '';
-    const extraSonarrs = (C.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div><div class="t">${esc(inst.name)}</div>
-      <div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
     const workers = (C.workers || []).map((w, i) => `<button class="cell go" type="button" data-worker-edit="${i}">
       <div><div class="t">${esc(w.name)}</div><div class="s ell">${esc(w.url)}${w.enabled === false ? ' · Disabled' : ''}</div></div>
       <span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
@@ -132,13 +208,13 @@ export function render(root, { part }) {
     const hasWorkers = (C.workers || []).length || Object.values(config.service_defaults || {}).some(d => d?.worker);
     const svcWorkers = hasWorkers && services.length ? services.map((t, i) => `<div class="fcell">
       <label for="wk-svc-${i}">${esc(svcLabel(t))}</label><select class="field" id="wk-svc-${i}"
-      data-svc-worker="${esc(t)}">${workerOpts(config.service_defaults?.[t]?.worker || '')}</select></div>`).join('') : '';
+      data-svc-worker="${esc(t)}">${workerOpts(k?.routes?.[t] ?? (config.service_defaults?.[t]?.worker || ''))}</select></div>`).join('') : '';
     const parts = {
       connections: [`<section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">
         ${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
         ${put('sonarr_name', 'Instance Name', { of: 'Sonarr' })}${put('sonarr_public_url', 'Browser Address', { type: 'url', of: 'Sonarr' })}
         ${test('sonarr', 'Sonarr')}<button class="cell go" type="button" data-connect-sonarr><span>Set Up Instant Updates</span>
-        <span class="trail">${ic('chev', 'chev')}</span></button>${extraSonarrs}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
+        <span class="trail">${ic('chev', 'chev')}</span></button>${instances()}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
         <span class="trail">${ic('plus')}</span></button></div></section>
       <section aria-labelledby="set-downloader">${sec('set-downloader', 'Downloader', ok('downloader'))}<div class="group"><fieldset class="fcell"><legend>Runs</legend>
         <div class="seg">${['Remote', 'Local'].map(l => `<label><input type="radio" name="downloader_mode" value="${l.toLowerCase()}"
@@ -190,31 +266,30 @@ export function render(root, { part }) {
         ${put('proxy_auth_header', 'Reverse-Proxy Auth Header', { attrs: 'placeholder="Remote-User"' })}
         ${put('proxy_auth_from', 'Trusted Proxy CIDRs', { attrs: 'placeholder="127.0.0.1/32"' })}</div></section>`],
     };
+    if (!part) return index(health, parts);
     paint(root, `${head}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>${parts[part][0]}</div>
       <div>${parts[part][1]}</div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
-    const form = root.querySelector('form');
+    const form = root.querySelector('form'), here = split(k, form, true);
     modes(form);
-    if (pending) {  // what was typed here before leaving, back in its fields
-      for (const [k, x] of Object.entries(pending.fields)) if (form.elements[k]) form.elements[k][BOOLS.includes(k) ? 'checked' : 'value'] = x;
-      for (const el of form.querySelectorAll('[data-svc-worker]')) if (el.dataset.svcWorker in pending.routes) el.value = pending.routes[el.dataset.svcWorker];
-      config.versions = pending.base;  // saved against what the draft was typed over: a change made elsewhere since is a conflict, not lost
-      pending = null;
-      modes(form);
-      form.querySelector('.savebar .btn').disabled = !hasChanges(form, config);
-    }
+    for (const [name, message] of [...moved(here), ...here?.fieldErrors || []]) refuse(form, message, name);
+    rest = split(k, form, false);
+    kept = null;
+    flag(form);
   }
 
-  // The index: each place with what it holds now, and Unsaved where edits wait (#196)
-  function index(health) {
+  // The index: each place with what it holds now, and Unsaved where the draft has edits of it (#196)
+  function index(health, parts) {
     const C = config.settings, key = session.api_key, link = what => health[what].ok ? 'Connected' : health[what].ok === false ? 'Not Connected' : 'Not Checked';
     const n = C.sync_every_hours, down = health.sonarr.ok === false || health.downloader.ok === false;
     const said = { connections: `Sonarr ${link('sonarr')} · Downloader ${link('downloader')}`, downloads: `Quality ${quality(C)}${audio(C) ? ` · ${audio(C)}` : ''}`,
       automation: n ? `Sync Every ${n} ${n === 1 ? 'Hour' : 'Hours'}` : '', maintenance: `Automatic Backups ${backups(C)}`,
       account: [session.password_changed && `Password Changed ${day(session.password_changed)}`, key.set ? `API Key Created ${day(key.created)}` : 'No API Key']
         .filter(Boolean).join(' · ') };
+    const edited = p => kept && (Object.keys(kept.fields).some(f => parts[p].join('').includes(` name="${f}"`))
+      || Object.keys(kept.routes).length > 0 && parts[p].join('').includes('data-svc-worker'));
     paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><div class="settings"><div class="group">${PARTS.map(([p, label]) =>
       `<a class="cell go" href="#/settings/${p}"><div><div class="t">${esc(label)}</div><div class="s ell ${p === 'connections' && down ? 'bad' : ''}">${esc(said[p])}</div></div>
-      <span class="trail">${drafts[p] ? '<span class="status warn">Unsaved</span>' : ''}${ic('chev', 'chev')}</span></a>`).join('')}</div>
+      <span class="trail">${edited(p) ? '<span class="status warn">Unsaved</span>' : ''}${ic('chev', 'chev')}</span></a>`).join('')}</div>
       <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div></div>`);
   }
 
@@ -227,7 +302,7 @@ export function render(root, { part }) {
       const known = [...(saved.services || []), ...Object.keys(config.service_defaults || {}),
         ...Object.values(config.series || {}).map(s => s.service).filter(Boolean)];
       services = [...new Set(known)].sort((a, b) => svcLabel(a).localeCompare(svcLabel(b)));
-      if (alive) draw(health);
+      if (alive) draw(health, kept);
     } catch (e) {
       if (alive) paint(root, back + failed(name, `Can’t Load ${name}`, e.message));
     }
@@ -258,13 +333,13 @@ export function render(root, { part }) {
     say(connected(answer));
   }
 
-  function drawn(form, asked, askedRoutes = {}) {
+  function drawn(form, asked, askedRoutes = {}, mine = {}) {
     const C = config.settings, now = values(form);
     for (const name in asked) {
-      if (BOOLS.includes(name)) continue;
+      if (BOOLS.includes(name) || name in mine) continue;
       if (form[name] && now[name] === asked[name]) form[name].value = KEYS.includes(name) ? '' : C[name] ?? '';
     }
-    for (const name of BOOLS) if (form[name] && form[name].checked === Boolean(asked[name])) form[name].checked = !!C[name];
+    for (const name of BOOLS) if (form[name] && !(name in mine) && form[name].checked === Boolean(asked[name])) form[name].checked = !!C[name];
     for (const name of KEYS) if (form[name]) form[name].placeholder = C[`${name}_set`] ? MASK : '';
     for (const el of form.querySelectorAll('[data-svc-worker]')) {
       const t = el.dataset.svcWorker;
@@ -272,6 +347,26 @@ export function render(root, { part }) {
     }
     if (form.downloader_downloads) form.downloader_downloads.placeholder = C.downloads ?? '';
     modes(form);
+  }
+
+  // An instance saved or taken out: its rows drawn again from what the save answered, the form's own edits kept as typed
+  async function saveSonarrs(sonarrs, said) {
+    const form = root.querySelector('form.settings'), mine = edits(form, config.settings), asked = values(form);
+    config = await save(config, 'settings', { sonarrs });
+    if (!alive) return;
+    say(said);
+    root.querySelectorAll('[data-sonarr-edit]:not([data-sonarr-edit="-1"])').forEach(b => b.remove());
+    root.querySelector('[data-sonarr-edit="-1"]').insertAdjacentHTML('beforebegin', instances());
+    drawn(form, asked, {}, mine);
+    flag(form);
+  }
+
+  // A worker saved or taken out: Settings read again, the form's own edits kept as typed, a service routed to it renamed or let go with it
+  async function saveWorkers(units, said, was = '', now = '') {
+    const keep = read();
+    config = await save(config, units);
+    if (was) for (const [t, w] of Object.entries(keep?.routes || {})) if (w === was) now ? keep.routes[t] = now : delete keep.routes[t];
+    if (alive) { say(said); kept = keep; await load(); }
   }
 
   function workerSheet(idx) {
@@ -293,13 +388,10 @@ export function render(root, { part }) {
         const item = { name: v.name.trim(), url: v.url.trim(), downloads: v.downloads.trim(),
           max_concurrent: maxC, enabled: form.elements.enabled.checked, ...(key ? { api_key: key } : {}) };
         const next = idx >= 0 ? list.map((x, j) => j === idx ? { ...x, ...item } : x) : [...list, item];
-        const units = { settings: { workers: next } }, sd = {};
-        if (idx >= 0 && cur.name && cur.name !== item.name) {
-          for (const [t, ent] of Object.entries(config.service_defaults || {})) if (ent?.worker === cur.name) sd[t] = { ...ent, worker: item.name };
-        }
+        const units = { settings: { workers: next } }, sd = {}, was = idx >= 0 && cur.name !== item.name ? cur.name || '' : '';
+        if (was) for (const [t, ent] of Object.entries(config.service_defaults || {})) if (ent?.worker === was) sd[t] = { ...ent, worker: item.name };
         if (Object.keys(sd).length) units.service_defaults = sd;
-        config = await save(config, units);
-        if (alive) { say('Worker saved'); await load(); }
+        await saveWorkers(units, 'Worker saved', was, item.name);
       },
     });
     const wform = d.querySelector('form'), wrow = d.querySelector('[data-wk-tested]'), wbtn = d.querySelector('[data-wk-test]');
@@ -314,7 +406,7 @@ export function render(root, { part }) {
       if (!alive || !d.isConnected || snap.some((val, j) => [now.name, now.url, now.api_key, now.downloads][j] !== val)) return;
       if (ans instanceof Error) { wrow.innerHTML = `<div class="s bad">${esc(ans.message)}</div>`; return say(ans.message); }
       if (!ans.ok) { const msg = (ans.errors || []).join('; ') || 'Worker check failed'; wrow.innerHTML = `<div class="s bad">${esc(msg)}</div>`; return say(msg); }
-      const info = ans.services?.length != null ? ` · ${ans.services.length} service${ans.services.length === 1 ? '' : 's'}` : '';
+      const n = ans.services?.length, info = (n != null ? ` · ${n} service${n === 1 ? '' : 's'}` : '') + (ans.storage_identity === 'unsupported' ? ' · shared storage not checked' : '');
       wrow.innerHTML = `<span class="status ok">${glyph('ok', 'check')}Connected${esc(info)}</span>`;
       say(`Connected${info}`);
     });
@@ -329,9 +421,8 @@ export function render(root, { part }) {
             if (ent?.worker === cur.name) { const { worker: _, ...rest } = ent; sd[t] = { options: {}, service_options: {}, ...rest }; }
           }
           if (Object.keys(sd).length) units.service_defaults = sd;
-          config = await save(config, units);
+          await saveWorkers(units, 'Worker removed', cur.name);
           d.close('ok');
-          if (alive) { say('Worker removed'); await load(); }
         } catch (err) {
           if (!alive) return;
           d.querySelector('#wk-del-err')?.remove();
@@ -361,10 +452,7 @@ export function render(root, { part }) {
         const v = values(form);
         const item = { name: v.name.trim(), url: v.url.trim(), downloads: v.downloads.trim(), quality_ladder: v.quality_ladder,
           library_sonarr_root: v.library_sonarr_root.trim(), library_local_root: v.library_local_root.trim(), ...(v.api_key.trim() ? { api_key: v.api_key.trim() } : {}) };
-        const next = idx >= 0 ? list.map((x, j) => j === idx ? { ...x, ...item } : x) : [...list, item];
-        config = await save(config, 'settings', { sonarrs: next });
-        say('Sonarr saved');
-        await load();
+        await saveSonarrs(idx >= 0 ? list.map((x, j) => j === idx ? { ...x, ...item } : x) : [...list, item], 'Sonarr saved');
       },
     });
     d.querySelector('[data-sonarr-del]')?.addEventListener('click', async e => {
@@ -372,10 +460,8 @@ export function render(root, { part }) {
       if (!await confirmed(`Remove ${cur.name || 'this Sonarr instance'}?`, 'Remove')) return;
       busy(btn, 'Removing', async () => {
         try {
-          config = await save(config, 'settings', { sonarrs: list.filter((_, j) => j !== idx) });
+          await saveSonarrs(list.filter((_, j) => j !== idx), 'Sonarr removed');
           d.close('ok');
-          say('Sonarr removed');
-          await load();
         } catch (err) {
           d.querySelector('#sn-del-err')?.remove();
           btn.insertAdjacentHTML('afterend', `<p class="fnote bad" id="sn-del-err">${ic('alert')}${esc(err.message)}</p>`);
@@ -415,7 +501,6 @@ export function render(root, { part }) {
           throw e;
         }
         say('Backup restored');
-        for (const p in drafts) delete drafts[p];  // typed over the settings the backup replaced
         await load();
       },
     });
@@ -524,8 +609,8 @@ export function render(root, { part }) {
   const onEdit = e => {
     const form = e.target.form;
     if (!form?.matches('.settings')) return;
-    form.querySelector('.savebar .btn').disabled = !hasChanges(form, config);
-    form.querySelector('#settings-err')?.remove();
+    flag(form);
+    unrefuse(form);
     for (const what in TESTED) {
       if (TESTED[what].includes(e.target.name)) untested(what);
     }
@@ -533,42 +618,81 @@ export function render(root, { part }) {
   };
   root.addEventListener('input', onEdit);
   root.addEventListener('change', onEdit);
+  // The form's edits saved: the answer drawn in, edits made while it was on its way kept as typed. Refused once
+  // Settings was left, what it sent is a draft again, its refusal beside it: in Settings open again, else for its return. also: other places' edits sent with it
+  const commit = (form, extra = {}, also = null) => {
+    const chosen = picks(form), asked = values(form), before = config;
+    const changes = units({ ...also?.fields, ...edits(form, config.settings) }, workerRoutes({ ...also?.routes, ...chosen }, config));
+    const mine = era, p = (async () => {
+      try {
+        config = await save(config, changes, undefined, extra);
+      } catch (e) {
+        const names = Object.keys(changes.settings || {}), sent = Object.entries(changes.service_defaults || {}).map(([t, v]) => [t, v.worker || '']);
+        const d = { fields: { ...changes.settings }, routes: Object.fromEntries(sent), baseConfig: before,
+          fieldErrors: [[e.status === 400 && names.length === 1 ? names[0] : '', e.message]] };
+        if (!alive && mine === era) shown ? shown.take(d) : draft = over(d, draft);
+        throw e;
+      } finally {
+        if (saving?.changes === changes) saving = null;
+      }
+      if (also) rest = null;
+      drawn(form, asked, chosen);
+      flag(form);
+      if (alive) say('Saved');
+    })();
+    saving = { changes, done: p.catch(() => {}) };
+    return p;
+  };
   root.addEventListener('submit', e => {
     e.preventDefault();
-    const form = e.target, button = form.querySelector('.savebar .btn');
-    const changed = edits(form, config.settings), routes = workerRoutes(form, config), asked = values(form);
-    const askedRoutes = Object.fromEntries([...form.querySelectorAll('[data-svc-worker]')].map(el => [el.dataset.svcWorker, el.value]));
-    const units = { ...(Object.keys(changed).length ? { settings: changed } : {}), ...(Object.keys(routes).length ? { service_defaults: routes } : {}) };
-    const finish = async (extra = {}) => {
-      config = await save(config, units, undefined, extra);
-      drawn(form, asked, askedRoutes);
-      button.disabled = !hasChanges(form, config);
-      if (alive) say('Saved');
-      else if (drafts[part] === left && signOuts === draftsFrom) {  // left before it was saved: the draft keeps only what still differs
-        if ((left = draft(form))) drafts[part] = left; else delete drafts[part];
-      }
-    };
+    const form = e.target, button = form.querySelector('.savebar .btn'), changed = edits(form, config.settings);
     if ('proxy_auth_header' in changed || 'proxy_auth_from' in changed) {
-      return withPassword('Confirm Password', 'Save', pw => finish({ password: pw }),
+      return withPassword('Confirm Password', 'Save', pw => commit(form, { password: pw }),
         '<p class="quiet">Type your password to change signing in through a reverse proxy.</p>');
     }
     busy(button, 'Saving', async () => {
       try {
-        await finish();
+        await commit(form);
       } catch (error) {
-        form.querySelector('#settings-err')?.remove();
-        form.querySelector('.savebar').insertAdjacentHTML('beforebegin', `<p class="fnote bad" id="settings-err">${ic('alert')}${esc(error.message)}</p>`);
+        const names = Object.keys(changed);
+        unrefuse(form);
+        refuse(form, error.message, error.status === 400 && names.length === 1 && names[0]);
         if (alive) say(error.message);
         return LATE;
       }
       return LATE;
-    }).then(() => { button.disabled = !hasChanges(form, config); });
+    }).then(() => flag(form));
   });
-  load();
-  return () => {  // what is typed and not saved stays for the next visit
-    alive = false;
+  const read = () => {
     const form = root.querySelector('form.settings');
-    left = form && config ? draft(form) : pending;
-    if (left && signOuts === draftsFrom) drafts[part] = left;
+    if (!form) return kept;  // the index, or not drawn yet: the draft it came in with
+    // a save on its way counts as made: what it sends is not asked about, what was typed over it since is
+    const sent = saving?.changes || {}, after = { ...config, settings: { ...config.settings, ...sent.settings },
+      service_defaults: { ...config.service_defaults, ...sent.service_defaults } };
+    const chosen = picks(form), fieldErrors = [...form.querySelectorAll('.fnote.bad')]
+      .map(p => [p.closest('.fcell')?.querySelector('[name]')?.name || '', p.textContent]);
+    const fields = edits(form, after.settings), routes = Object.fromEntries(Object.keys(workerRoutes(chosen, after)).map(t => [t, chosen[t]]));
+    return { fields: { ...rest?.fields, ...fields }, routes: { ...rest?.routes, ...routes }, fieldErrors: [...rest?.fieldErrors || [], ...fieldErrors],
+      baseConfig: after, form, save: async extra => { await saving?.done; return commit(root.querySelector('form.settings'), extra, rest); } };
+  };
+  // A save refused after this screen's last visit: what it sent comes back where nothing was typed since, its refusal beside it
+  read.take = d => {
+    const form = root.querySelector('form.settings');
+    if (!form) return void ((kept = over(d, kept)) && !part && config && load());  // drawn with it: the index drawn again to mark it
+    const here = split(d, form, true), typed = edits(form, config.settings), routed = workerRoutes(picks(form), config);
+    for (const [n, v] of Object.entries(d.fields)) if (form[n] && !(n in typed)) BOOLS.includes(n) ? form[n].checked = !!v : form[n].value = v;
+    for (const el of form.querySelectorAll('[data-svc-worker]')) if (el.dataset.svcWorker in d.routes && !(el.dataset.svcWorker in routed)) el.value = d.routes[el.dataset.svcWorker];
+    for (const [name, message] of [...moved(here), ...here.fieldErrors]) refuse(form, message, name);
+    rest = over(split(d, form, false), rest);
+    modes(form);
+    flag(form);
+  };
+  shown = read;
+  load();
+  return () => {
+    const d = shown && SECTION.test(location.hash) ? shown() : null;
+    draft = d && { fields: d.fields, routes: d.routes, fieldErrors: d.fieldErrors, baseConfig: d.baseConfig };
+    shown = null;
+    alive = false;
   };
 }

@@ -408,8 +408,10 @@ async function triggerSync() {
 
 /* ---------- Shell and routes ---------- */
 export let turn = 0;
-export let signOuts = 0;  // what a screen kept for later is the signed-in user's: settings.js drops it when this moves
-let leave = () => {};
+let leave = () => {}, place = '', guarded = null, onReset = null;  // leave: null once the screen at place is left, until the next is drawn
+// A screen may hold back a change of place: false keeps it on screen, at the address it had
+export const guard = (fn, reset = null) => { guarded = fn; onReset = reset; };
+export const redraw = () => shown === 'app' && route();  // the screen shown drawn again, at its own address
 
 function shell(hash) {
   const within = ([h]) => hash === h || hash.startsWith(`${h}/`) || hash.startsWith(`${h}?`), tab = [...SECTIONS, INBOX].find(within), here = tab?.[3]?.find(within) || tab;
@@ -475,10 +477,11 @@ async function route() {
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
-  leave();
-  leave = () => {};
+  leave?.();  // before show() closes the screen's dialogs: a closing sheet must find its screen already left
+  leave = null;
   show(changed => {
     if (mine !== turn) return;
+    place = hash;
     wear(worn);
     app.innerHTML = shell(hash);
     counts();
@@ -513,7 +516,7 @@ async function signOut(button) {
       await api('/api/logout', sub ? { endpoint: sub.endpoint } : {});
     } catch (e) {
       if (mine !== turn) return LATE;
-      leave();
+      leave?.();
       leave = () => {};
       const main = app.querySelector('main');
       main.innerHTML = failed('Settings', 'Can’t Sign Out', e.message);
@@ -535,15 +538,27 @@ app.addEventListener('click', e => {
   else if (button?.hasAttribute('data-sync')) { if (!off(button)) triggerSync(); }
   else if (button && !off(button)) signOut(button);
 });
-addEventListener('hashchange', () => shown === 'app' && route());
+addEventListener('hashchange', async () => {
+  if (shown !== 'app') return;
+  const next = location.hash, mine = ++turn;
+  if (guarded) {
+    const ok = await guarded(next);
+    if (mine !== turn || shown !== 'app') return;
+    if (ok === false) history.replaceState(null, '', place);
+    if (location.hash === place && leave) return;  // the screen still shown stays as it is; one already left is drawn again
+  }
+  route();
+});
 
 /* ---------- Sign-in ---------- */
 function signIn(err = '', password = '') {
   shown = 'signin';
-  turn++, signOuts++;
+  place = '';
+  turn++;
+  onReset?.();
   syncing = synced = syncPosting = false, syncErr = '';
   clearTimeout(syncTimer);
-  leave();
+  leave?.();
   leave = () => {};
   stream?.close();
   stream = runs = busyNow = asking = null;

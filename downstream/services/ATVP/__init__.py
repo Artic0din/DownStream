@@ -726,6 +726,10 @@ class ATVP(Service):
         for audio in tracks.audio:
             # Before CDN grouping: rate-less stereo groups would otherwise collapse into one alternate set.
             audio.bitrate = audio.bitrate or self._group_bitrate(audio)
+            if self._is_alternate_mix(audio):
+                # Core selection keeps the best variant per name beside the main mix and leaves it non-default.
+                audio.data["audio_variant"] = True
+                audio.name = audio.name or self._rendition_name(audio)
         return Tracks(self._prefer_apple_cdn(tracks), manifest_url=tracks.manifest_url)
 
     def _itunes_playback(self, playable: JsonObject) -> tuple[str, PlaybackData]:
@@ -820,6 +824,21 @@ class ATVP(Service):
         media = track.data.get("hls", {}).get("media")
         match = re.search(r"-stereo-(\d+)$", getattr(media, "group_id", None) or "")
         return int(match[1]) * 1000 if match else None
+
+    @classmethod
+    def _is_alternate_mix(cls, track: Audio) -> bool:
+        """A commentary or other mix beside the main audio: HLS marks it `public.auxiliary-content`, or names it commentary.
+
+        Audio Description stays a descriptive track, never a variant.
+        """
+        if track.descriptive:
+            return False
+        media = track.data.get("hls", {}).get("media")
+        characteristics = getattr(media, "characteristics", None) or ""
+        return (
+            "public.auxiliary-content" in characteristics
+            or "commentary" in (cls._rendition_name(track) or "").casefold()
+        )
 
     @staticmethod
     def _rendition_name(track: AnyTrack) -> str | None:
