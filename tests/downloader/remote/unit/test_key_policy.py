@@ -59,13 +59,32 @@ def test_only_a_real_true_grants_the_server_proxy(value):
         (["example"], "EXAMPLE", True),
         (["EXAMPLE"], "OTHER", False),
         (["EXAMPLE"], None, False),
-        ("example", "EXAMPLE", True),
-        ("EXAMPLE", "OTHER", False),
+        (("example",), "EXAMPLE", True),
         (False, "EXAMPLE", False),
+        (None, "EXAMPLE", False),
     ],
 )
 def test_a_grant_covers_every_service_or_the_listed_tags(name, setting, service, allowed):
     assert KeyPolicy({name: setting}).allows(name, service) is allowed
+
+
+MALFORMED_GRANTS = ["example", "false", "true", 1, 2, {"EXAMPLE": True}, ["EXAMPLE", 7], ["EXAMPLE", " "], {"EXAMPLE"}]
+
+
+@pytest.mark.parametrize("name", GRANTS)
+@pytest.mark.parametrize("setting", MALFORMED_GRANTS)
+def test_a_malformed_grant_grants_nothing_and_fails_the_entry_check(name, setting):
+    # Issue #233: bool() used to read a mapping or a number as every service, and a string as a one-tag list.
+    policy = KeyPolicy({name: setting})
+    assert policy.grant(name) is False
+    assert not policy.allows(name, "EXAMPLE") and not policy.allows(name, None)
+    problem = policy.entry_error("serve.users.u")
+    assert problem == f"serve.users.u.{name} must be true, false or a list of service tags, not {setting!r}"
+
+
+@pytest.mark.parametrize("setting", [True, False, None, [], ["EXAMPLE", "other"]])
+def test_a_well_formed_grant_passes_the_entry_check(setting):
+    assert KeyPolicy(dict.fromkeys(GRANTS, setting)).entry_error("serve.users.u") is None
 
 
 def test_the_server_cdm_grant_gives_the_server_vault():
@@ -75,9 +94,10 @@ def test_the_server_cdm_grant_gives_the_server_vault():
 
 
 def test_the_dashboard_view_shows_the_grant_enforcement_reads():
-    policy = KeyPolicy({"server_cdm": "example", "server_accounts": 1, "server_proxy": "true"})
+    policy = KeyPolicy({"server_cdm": ["example"], "server_vault": True, "server_accounts": 1, "server_proxy": "true"})
     assert policy.grant("server_cdm") == ["example"]
-    assert policy.grant("server_accounts") is True
+    assert policy.grant("server_vault") is True
+    assert policy.grant("server_accounts") is False
     assert policy.grant("server_proxy") is False
 
 

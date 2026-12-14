@@ -144,6 +144,8 @@ def start_serve(runner: CliRunner, monkeypatch: pytest.MonkeyPatch, serve_cfg: d
         ({"tiers": {"bot": {"rate_limit": True}}}, "serve.tiers.bot.rate_limit"),
         ({"users": {"k": {"username": "bot", "rate_limit": -1}}}, "serve.users.bot.rate_limit"),
         ({"users": {"k": {"username": "bot", "tier": "gone"}}}, "no such tier 'gone'"),
+        ({"users": {"k": {"username": "bot", "server_cdm": 2}}}, "serve.users.bot.server_cdm must be true, false"),
+        ({"users": {"k": {"username": "bot", "server_accounts": "false"}}}, "serve.users.bot.server_accounts"),
     ],
 )
 def test_bad_rate_limit_config_stops_the_server(
