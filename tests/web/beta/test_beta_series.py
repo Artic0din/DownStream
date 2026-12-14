@@ -19,6 +19,7 @@ from beta_harness import (
     PASTED_TITLE,
     SEEDED,
     SERIES,
+    SIGN_IN_PROMPT,
     SONARR_KEY,
     SONARR_URL,
     assert_accessible,
@@ -1240,3 +1241,51 @@ def test_combined_file_preview(downstream, tmp_path, screen):
         expect(screen.locator(f'[data-ep="{episode_id}"]')).to_contain_text("S01E03-E04")
     expect(on_screen(screen, "S01E01-E02")).to_have_count(0)
     assert_accessible(screen)
+
+
+def test_the_library_is_as_it_was_left_when_back_from_a_series(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen)
+    expect(screen.locator(".tile .count").first).to_have_text(
+        re.compile(r"^\d+ missing$")
+    )  # a count says what it counts
+    screen.get_by_label("Show").select_option(label="Not Managed")
+    expect(heading(screen, "Managed")).to_have_count(0)
+    screen.get_by_role("button", name="List").click()
+    expect(screen.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+    if not screen.get_by_role("search").first.is_visible():  # a phone opens its search
+        screen.get_by_role("button", name="Search").click()
+    screen.get_by_role("searchbox").locator("visible=true").fill("long")
+    assert_accessible(screen)
+    screen.set_viewport_size({"width": screen.viewport_size["width"], "height": 300})  # short enough to scroll
+    top = screen.locator(".scroll").evaluate("el => (el.scrollTop = 40, el.scrollTop)")
+    assert top > 0
+    screen.evaluate("location.hash = '#/series/900002'")  # as a tap does, with no scroll on the way
+    expect(heading(screen, "The Long Field")).to_be_visible()
+    screen.go_back()
+    expect(screen.get_by_label("Show")).to_have_value("off")
+    expect(screen.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+    expect(screen.get_by_role("searchbox").locator("visible=true")).to_have_value("long")  # in sight on a phone too
+    expect(screen.get_by_role("link", name=re.compile("The Long Field"))).to_be_visible()
+    expect(screen.get_by_role("link", name=re.compile("Harbor Lights"))).to_have_count(0)
+    expect(screen.locator(".scroll")).to_have_js_property("scrollTop", top)
+    screen.get_by_role("searchbox").locator("visible=true").fill("nothing like it")
+    screen.get_by_role("button", name="Clear Search").click()  # clears the filter too: nothing applied unseen
+    expect(screen.get_by_label("Show")).to_have_value("")
+    expect(screen.get_by_role("link", name=re.compile("Harbor Lights"))).to_be_visible()
+
+
+def test_a_service_waiting_on_a_sign_in_leads_there_and_back(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    state = page.request.get(f"{server.url}/api/state").json()
+    state["authentication"]["ATVP"] = {**state["authentication"].get("ATVP", {}), "needs_user_action": True}
+    page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Needs Sign-In")
+    expect(page.locator(".feature")).to_contain_text("Needs Sign-In")  # before what downloads or airs next
+    assert_accessible(page)
+    page.locator(".feature").get_by_role("link", name="Sign In").click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label(SIGN_IN_PROMPT).fill("654321")  # the sign-in opens by itself
+    sheet.get_by_role("button", name="Send").click()
+    expect(page).to_have_url(re.compile(r"#/series$"), timeout=5_000)
+    expect(heading(page, "Managed")).to_be_visible()

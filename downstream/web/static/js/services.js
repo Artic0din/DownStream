@@ -1,4 +1,4 @@
-// Services: each service a managed series uses, how its last check went, its sign-in and its cookies
+// Services: those connected (in use, with cookies or signed in), how their last check went, their sign-in and cookies; then the rest, to connect
 import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, goRow, ic, paint, say, sheet, signIns, skeleton, when } from 'app';
 
 const STAGES = { search: 'Search', list: 'Listing', tracks: 'Tracks' };  // servicecheck.py STAGES
@@ -14,9 +14,20 @@ const kept = f => f.unreadable ? 'Unreadable' : f.expired ? 'Expired' : f.expire
 
 export function render(root) {
   let S = null, alive = true, names = null, following = false, signing = '';  // signing: the one service signing in
+  // A sign-in asked for elsewhere (Series' Needs Sign-In), opened once loaded; signed in, the screen goes back where it was asked
+  let back = JSON.parse(sessionStorage.getItem('ds:svc:return') || 'null'), start = back?.service;
+  sessionStorage.removeItem('ds:svc:return');
+  if (!/^#\/[\w/-]*$/.test(back?.returnHash)) back = null;
   const name = t => S.names[t] || t;
+  const on = t => S.cookies.used.includes(t) || S.cookies.files[t]?.length || S.auth[t]?.state === 'validated';
+  // The way back, for the service just connected: once only
+  const home = t => {
+    const to = back?.service === t ? back.returnHash : '';
+    back = null;
+    return to;
+  };
   const head = (check = '') => `<div class="titlebar"><h1 class="large" id="view-h">Services</h1>${check}</div>`;
-  // Check All: off until the screen loads, and at work, named Checking, while a check runs
+  // Check All: off until the screen loads and while nothing is connected, and at work, named Checking, while a check runs
   const checkAll = (state = '') => state === 'running'
     ? '<button class="btn" type="button" data-checkall aria-busy="true"><span class="spin" aria-hidden="true"></span>Checking</button>'
     : `<button class="btn" type="button" data-checkall ${state === 'off' ? 'aria-disabled="true"' : ''}>Check All</button>`;
@@ -57,22 +68,22 @@ export function render(root) {
         signing === t ? '<span class="spin"></span>' : 'Sign In'}</button>` : '');
     return `<section class="svc" aria-labelledby="svc-${esc(t)}" data-service="${esc(t)}"><div class="svc-h">
       <span class="mono" aria-hidden="true">${esc(name(t).split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase())}</span>
-      <div><h2 id="svc-${esc(t)}">${n}</h2>${status(t)}</div></div>${files}
+      <div><h3 id="svc-${esc(t)}">${n}</h3>${on(t) ? status(t) : ''}</div></div>${files}
       ${waits ? `<div class="ck"><div class="status warn">${glyph('warn', 'clock')}Sign-in waiting for you</div></div>` : ''}
       ${acts ? `<div class="acts">${acts}</div>` : ''}</section>`;
   }
 
   // The screen as S has it; focus goes to what `at` names, if it is there
   function draw(at = '') {
-    if (!S.cookies.used.length) {
-      return paint(root, `${head()}${empty('key', 'No Services in Use', 'Services appear here once a series is managed.',
-        '<a class="btn primary" href="#/series">Go to Series</a>')}${more}`);
-    }
+    const all = [...new Set([...S.cookies.used, ...Object.keys({ ...S.methods, ...S.auth, ...S.cookies.files })])].toSorted((a, b) => name(a).localeCompare(name(b)));
+    if (!all.length) return paint(root, `${head()}${empty('key', 'No Services', '')}${more}`);
+    const group = (id, h, list) => list.length ? `<section aria-labelledby="${id}"><div class="sec"><h2 id="${id}">${h}</h2></div>
+      <div class="svc-grid">${list.map(card).join('')}</div></section>` : '';
     const refused = S.downloader.proxy_refused;
-    paint(root, `${head(checkAll(S.checks.running ? 'running' : ''))}<p class="fnote bad" data-err role="alert"></p>${refused ? `<div class="group proxies">
+    paint(root, `${head(checkAll(S.checks.running ? 'running' : all.some(on) ? '' : 'off'))}<p class="fnote bad" data-err role="alert"></p>${refused ? `<div class="group proxies">
       <div class="banner">${glyph('warn lg', 'shield')}<div><div class="t">Downloader Refused Its Proxies</div><div class="s">${when(refused)}</div></div>
       <button class="btn sm" type="button" data-allow>Allow</button></div></div>` : ''}
-      <div class="svc-grid">${S.cookies.used.toSorted((a, b) => name(a).localeCompare(name(b))).map(card).join('')}</div>${more}`);
+      ${group('connected', 'Connected', all.filter(on))}${group('available', 'Available Services', all.filter(t => !on(t)))}${more}`);
     const target = at ? root.querySelector(at) : null;
     if (target?.matches('h1')) target.tabIndex = -1;
     target?.focus();
@@ -96,6 +107,10 @@ export function render(root) {
     signIns(status.authentication);
     draw(at);
     if (checks.running) follow();
+    const t = start;
+    start = '';
+    if (S.methods[t]?.some(m => m !== 'cookies')) signIn(t);
+    else if (S.methods[t]?.includes('cookies')) addCookies(t);
   }
 
   // A check running, followed until the server says it ended (a poll that fails is asked again), then what it found
@@ -119,9 +134,10 @@ export function render(root) {
       action: 'Save',
       submit: pasted => api('/api/cookies', { service: t, profile: pasted.profile.value.trim(), text: pasted.text.value }),
     });
-    const form = d.querySelector('form');
+    const form = d.querySelector('form'), to = home(t);
     d.addEventListener('close', async () => {
       if (d.returnValue !== 'ok' || !form.isConnected) return;
+      if (to) return void (location.hash = to);
       await load(`[data-service="${t}"] [data-cookies]`);
       say('Cookies saved');
     }, { once: true });
@@ -130,7 +146,7 @@ export function render(root) {
   // A sign-in, one at a time, followed until it ends. Its sheet shows what it asks (a code to type, or a device to
   // approve) while it asks; Cancel, Esc or leaving the screen ends it on the server too. Any end but signed in shows why.
   async function signIn(t) {
-    const url = `/api/downloader/authentication/${t}`, at = `[data-service="${t}"] [data-signin]`;
+    const url = `/api/downloader/authentication/${t}`, at = `[data-service="${t}"] [data-signin]`, to = home(t);
     let d = null, form = null, shown = '', sent = 0, quit = false, end = null, wake = () => {}, moved = () => {};
     const closed = () => {
       if (d.returnValue === 'ok') return;
@@ -194,6 +210,7 @@ export function render(root) {
     if (end.state && end.state !== 'authenticated') return told(name(t), ending(end)).addEventListener('close', () => load(at), { once: true });
     if (form?.isConnected) d.close('ok');  // signed in, or its end seen elsewhere: the status says how it went
     if (end.state) say('Signed in');
+    if (to) return void (location.hash = to);
     return load(at);
   }
 

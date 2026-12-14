@@ -47,10 +47,19 @@ def said(page: Page, path: str, body: dict) -> str:
     return answer.text()
 
 
-def test_services_without_a_managed_series_say_so(downstream, tmp_path, page: Page):
+def test_services_without_a_managed_series_can_be_connected(downstream, tmp_path, page: Page):
     visit(downstream, tmp_path, page, "services", {**configured(tmp_path), "series": {}})
-    expect(page.get_by_role("heading", name="No Services in Use")).to_be_visible()
-    expect(page.get_by_role("link", name="Go to Series")).to_be_visible()
+    available, connected = (page.get_by_role("region", name=n) for n in ("Available Services", "Connected"))
+    expect(available.get_by_role("region", name="Disney+")).to_be_visible()  # a fresh install: nothing connected yet
+    expect(connected).to_have_count(0)
+    assert_accessible(page)
+    available.get_by_role("region", name="Disney+").get_by_role("button", name="Sign In").click()
+    expect(on_screen(page, said(page, "/api/downloader/authentication/DSNP", {}))).to_be_visible()  # the server's terms
+    available.get_by_role("region", name="Apple TV+").get_by_role("button", name="Add Cookies").click()
+    page.get_by_role("dialog").get_by_label("Cookies").fill(".tv.apple.com\tTRUE\t/\tTRUE\t2000000000\tsession\tbeta\n")
+    page.get_by_role("dialog").get_by_role("button", name="Save").click()
+    expect(connected.get_by_role("region", name="Apple TV+")).to_be_visible()  # its cookies saved, it moves
+    expect(available.get_by_role("region", name="Apple TV+")).to_have_count(0)
     assert_accessible(page)
 
 
@@ -824,7 +833,7 @@ def test_a_redraw_keeps_focus_on_the_screen_and_leaves_it_elsewhere(downstream, 
     expect(add).to_be_visible()  # loaded, with no check running
     # a button the redraw takes away leaves focus on the heading; a link outside the screen keeps it
     for focused, kept in (
-        (add, page.get_by_role("heading", name="Services")),
+        (add, page.get_by_role("heading", name="Services", exact=True)),
         (series, series),
     ):
         running.append(True)
@@ -890,7 +899,7 @@ def test_what_services_did_is_heard_and_focus_returns(downstream, tmp_path, page
     apple.get_by_role("button", name=re.compile("Delete Cookies")).click()
     page.get_by_role("alertdialog").get_by_role("button", name="Delete").click()
     expect(live(page)).to_have_text("Cookies deleted")
-    expect(page.get_by_role("heading", name="Services")).to_be_focused()  # its row is gone
+    expect(page.get_by_role("heading", name="Services", exact=True)).to_be_focused()  # its row is gone
     apple.get_by_role("button", name="Sign In").click()
     page.get_by_role("dialog").get_by_label(SIGN_IN_PROMPT).fill("654321")
     page.get_by_role("dialog").get_by_role("button", name="Send").click()
