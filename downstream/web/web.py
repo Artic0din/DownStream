@@ -14679,6 +14679,8 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
         print(f"Could not restore the download queue: {no_credentials(error)}", flush=True)
         return 0
 
+    # Before relaunching: a publish killed part way whose worker forgot the attempt has no run left to settle it.
+    sonarr_sync.settle_publish_journals(records, active)
     if is_default:
         return launch_durable_records(records, mark_paused=True)
     return launch_durable_records(records, mark_paused=True, coordinator=active)
