@@ -481,7 +481,12 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
     expect(page.locator("main")).to_contain_text("1080p")
     page.get_by_role("button", name=re.compile(r"^Pause\b.*Harbor Lights|Pause Job")).first.click()
     wait_until(lambda: any("/api/jobs/job-42/pause" in u for u in job_actions))
-    page.get_by_role("button", name=re.compile(r"^Stop Job\b|Stop.*Harbor Lights.*job", re.I)).first.click()
+    stop = page.get_by_role("button", name=re.compile(r"^Stop Job\b|Stop.*Harbor Lights.*job", re.I)).first
+    if page.evaluate("matchMedia('(hover: hover)').matches"):
+        stop.hover()
+        stop.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+        assert_accessible(page)
+    stop.click()
     wait_until(lambda: any("/api/jobs/job-42/stop" in u for u in job_actions))
     assert_accessible(page)
 
