@@ -62,7 +62,9 @@ function needs(d, ready = () => true) {
 
 // Edits not yet saved outlive a visit to another screen of Settings: what was typed, its refusal, the config it was typed over
 const SECTION = /^#\/settings(\/|$)/;
-let draft = null, shown = null, prompt = null, leaving = null;  // shown: reads the draft from the Settings form while it is on screen
+let draft = null, shown = null, prompt = null, leaving = null, era = 0;  // shown: reads the draft from the Settings form while it is on screen
+// A refused save's draft under the edits made since, which win; era: a sign-in's, so a save of one signed out since is forgotten
+const over = (d, k) => k ? { ...d, fields: { ...d.fields, ...k.fields }, routes: { ...d.routes, ...k.routes } } : d;
 const pending = () => { const d = shown ? shown() : draft; return d && Object.keys({ ...d.fields, ...d.routes }).length ? d : null; };
 addEventListener('beforeunload', e => { if (pending()) e.preventDefault(); });
 guard(async to => {
@@ -78,7 +80,7 @@ guard(async to => {
     <button class="btn block lg" type="button" data-close>Continue Editing</button></div>`, {
     cancel: '',
     submit: async f => {
-      const extra = pw ? { password: f.password.value } : {};
+      const extra = pw ? { password: f.password.value } : {}, mine = era;
       // the form on screen saves as its own Save does; a draft from before, over the config it was typed over
       const p = d.save ? d.save(extra) : save(d.baseConfig, units(d.fields, workerRoutes(d.routes, d.baseConfig)), undefined, extra)
         .then(() => { if (draft === d) draft = null; });
@@ -86,7 +88,7 @@ guard(async to => {
       try {
         await p;
       } catch (err) {
-        if (!(pw && err.status === 403)) {
+        if (!(pw && err.status === 403) && mine === era) {
           const names = Object.keys(d.fields), at = err.status === 400 && names.length === 1 ? names[0] : '';
           const form = d.form?.isConnected ? d.form : shown?.()?.form;
           d.fieldErrors = [[at, err.message]];
@@ -108,7 +110,8 @@ guard(async to => {
   if (choice) draft = shown = null;
   return !!choice;
 }, () => {
-  draft = shown = null;
+  draft = shown = leaving = null;  // a save of the prompt's lost to signing in again holds no place back
+  era++;
   if (prompt?.s.open) prompt.s.close();
   prompt = null;
 });
@@ -321,10 +324,11 @@ export function render(root) {
     flag(form);
   }
 
-  // A worker saved or taken out: Settings read again, the form's own edits kept as typed
-  async function saveWorkers(units, said) {
+  // A worker saved or taken out: Settings read again, the form's own edits kept as typed, a service routed to it renamed or let go with it
+  async function saveWorkers(units, said, was = '', now = '') {
     const keep = read();
     config = await save(config, units);
+    if (was) for (const [t, w] of Object.entries(keep?.routes || {})) if (w === was) now ? keep.routes[t] = now : delete keep.routes[t];
     if (alive) { say(said); kept = keep; await load(); }
   }
 
@@ -347,12 +351,10 @@ export function render(root) {
         const item = { name: v.name.trim(), url: v.url.trim(), downloads: v.downloads.trim(),
           max_concurrent: maxC, enabled: form.elements.enabled.checked, ...(key ? { api_key: key } : {}) };
         const next = idx >= 0 ? list.map((x, j) => j === idx ? { ...x, ...item } : x) : [...list, item];
-        const units = { settings: { workers: next } }, sd = {};
-        if (idx >= 0 && cur.name && cur.name !== item.name) {
-          for (const [t, ent] of Object.entries(config.service_defaults || {})) if (ent?.worker === cur.name) sd[t] = { ...ent, worker: item.name };
-        }
+        const units = { settings: { workers: next } }, sd = {}, was = idx >= 0 && cur.name !== item.name ? cur.name || '' : '';
+        if (was) for (const [t, ent] of Object.entries(config.service_defaults || {})) if (ent?.worker === was) sd[t] = { ...ent, worker: item.name };
         if (Object.keys(sd).length) units.service_defaults = sd;
-        await saveWorkers(units, 'Worker saved');
+        await saveWorkers(units, 'Worker saved', was, item.name);
       },
     });
     const wform = d.querySelector('form'), wrow = d.querySelector('[data-wk-tested]'), wbtn = d.querySelector('[data-wk-test]');
@@ -382,7 +384,7 @@ export function render(root) {
             if (ent?.worker === cur.name) { const { worker: _, ...rest } = ent; sd[t] = { options: {}, service_options: {}, ...rest }; }
           }
           if (Object.keys(sd).length) units.service_defaults = sd;
-          await saveWorkers(units, 'Worker removed');
+          await saveWorkers(units, 'Worker removed', cur.name);
           d.close('ok');
         } catch (err) {
           if (!alive) return;
@@ -580,16 +582,17 @@ export function render(root) {
   root.addEventListener('input', onEdit);
   root.addEventListener('change', onEdit);
   // The form's edits saved: the answer drawn in, edits made while it was on its way kept as typed. Refused once
-  // Settings was left, what it sent is a draft again, its refusal beside it
+  // Settings was left, what it sent is a draft again, its refusal beside it: in Settings open again, else for its return
   const commit = (form, extra = {}) => {
     const chosen = picks(form), asked = values(form), before = config, changes = units(edits(form, config.settings), workerRoutes(chosen, config));
-    const p = (async () => {
+    const mine = era, p = (async () => {
       try {
         config = await save(config, changes, undefined, extra);
       } catch (e) {
         const names = Object.keys(changes.settings || {}), sent = Object.entries(changes.service_defaults || {}).map(([t, v]) => [t, v.worker || '']);
-        if (!alive) draft = { fields: { ...changes.settings, ...draft?.fields }, routes: { ...Object.fromEntries(sent), ...draft?.routes },
-          fieldErrors: [[e.status === 400 && names.length === 1 ? names[0] : '', e.message]], baseConfig: before };
+        const d = { fields: { ...changes.settings }, routes: Object.fromEntries(sent), baseConfig: before,
+          fieldErrors: [[e.status === 400 && names.length === 1 ? names[0] : '', e.message]] };
+        if (!alive && mine === era) shown ? shown.take(d) : draft = over(d, draft);
         throw e;
       } finally {
         if (saving?.changes === changes) saving = null;
@@ -631,6 +634,17 @@ export function render(root) {
       .map(p => [p.closest('.fcell')?.querySelector('[name]')?.name || '', p.textContent]);
     return { fields: edits(form, after.settings), routes: Object.fromEntries(Object.keys(workerRoutes(chosen, after)).map(t => [t, chosen[t]])),
       fieldErrors, baseConfig: after, form, save: async extra => { await saving?.done; return commit(root.querySelector('form.settings'), extra); } };
+  };
+  // A save refused after this screen's last visit: what it sent comes back where nothing was typed since, its refusal beside it
+  read.take = d => {
+    const form = root.querySelector('form.settings');
+    if (!form) return void (kept = over(d, kept));  // not drawn yet: drawn with it
+    const typed = edits(form, config.settings), routed = workerRoutes(picks(form), config);
+    for (const [n, v] of Object.entries(d.fields)) if (form[n] && !(n in typed)) BOOLS.includes(n) ? form[n].checked = !!v : form[n].value = v;
+    for (const el of form.querySelectorAll('[data-svc-worker]')) if (el.dataset.svcWorker in d.routes && !(el.dataset.svcWorker in routed)) el.value = d.routes[el.dataset.svcWorker];
+    for (const [name, message] of [...moved(d), ...d.fieldErrors]) refuse(form, message, name);
+    modes(form);
+    flag(form);
   };
   shown = read;
   load();

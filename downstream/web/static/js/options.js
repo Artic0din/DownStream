@@ -204,12 +204,14 @@ export function render(root) {
       }
       config = saved;
       if (S) S.config = saved;
-      // What was edited again meanwhile is still to save and stays as typed: the form is drawn again only when nothing is
+      // What was edited again meanwhile is still to save and stays as typed, the rest drawn from what the save answered, focus where it was
       if (defRev === defSent) draftDef = null;
       for (const t of dirtySvc) if (svcRev[t] === svcSent[t]) dirtySvc.delete(t), delete draftSvc[t];
       dirty = defRev !== defSent || dirtySvc.size > 0;
-      if (dirty) root.querySelector('.callout')?.remove();
-      else draw();
+      const was = root.contains(document.activeElement) ? document.activeElement : null, [from, to] = [was?.selectionStart, was?.selectionEnd];
+      draw();
+      const again = was?.name && root.querySelector(`#f-opts [name="${was.name}"]`);
+      if (again) { again.focus(); if (from != null) again.setSelectionRange?.(from, to); }
       say('Saved');
       return LATE;
     });
