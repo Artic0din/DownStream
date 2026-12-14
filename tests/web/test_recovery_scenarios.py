@@ -1,8 +1,10 @@
-"""Seeded recovery scenarios (#171): the real JobStore, Sonarr event queue and atomic file writes, driven through random
-admissions, authenticated events, worker results, stalls, retries, rollbacks and restarts against isolated fixtures.
+"""Seeded recovery scenarios (#171): the real JobStore, Sonarr event queue, config store, worker routing, stall
+recovery and staged publish journal, driven through random admissions, authenticated events, worker results, stalls,
+retries, rollbacks, restarts and kills part way through a publish, against isolated fixtures.
 
-Every scenario is repeatable from its seed. A fixed subset runs in the normal suite; all 10,000 run under
-``-m slow``. Rerun chosen seeds with ``RECOVERY_SEEDS=12,345 uv run pytest tests/web/test_recovery_scenarios.py``.
+Every scenario is repeatable from its seed: the scenario's own clock drives the store and the event queue. A fixed
+subset runs in the normal suite; all 10,000 run under ``-m slow``. Rerun chosen seeds with
+``RECOVERY_SEEDS=12,345 uv run pytest "tests/web/test_recovery_scenarios.py::test_recovery_scenario"``.
 """
 
 import hashlib
@@ -14,27 +16,34 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from downstream.web import jobs, sonarr_events
-from downstream.web.files import write_atomic
+from downstream.web import jobs, sonarr_events, sync
+from downstream.web.coordinator import JobCoordinator
 
 TOTAL_SEEDS = 10_000
 SHARD_SIZE = 100
 FAST_SEEDS = tuple(range(0, TOTAL_SEEDS, 250))
-BASE_OPTIONS = {"quality": "1080p", "service": "FAKE"}
-CONFIG_TEXT = (
-    "settings:\n  workers:\n    - {name: eu-worker, enabled: true}\nservice_defaults:\n  FAKE: {worker: eu-worker}\n"
-)
+SERVICE = "FAKE"
+WORKER = "eu-worker"
+BUILTIN = ""  # the backend name of the built-in engine
+BASE_OPTIONS = {"quality": "1080p", "service": SERVICE}
 CHILD_FAILURES = ("download", "manifest", "licence", "decrypt", "mux")
 DRAIN_ROUNDS = 60
+REPLAY_WINDOW = timedelta(seconds=60)  # how long the event queue treats the same delivery as a replay
 
 
 class ScenarioFailure(AssertionError): ...
 
 
 class NetworkUsed(AssertionError): ...
+
+
+class Killed(BaseException):
+    """SIGKILL: nothing in the publish code catches it, so the process stops where it is."""
 
 
 @dataclass
@@ -47,9 +56,10 @@ class Library:
     files: dict[int, tuple[int, ...]]  # episode ID -> every episode the same file covers
     has_file: set[int] = field(default_factory=set)
 
-    def path(self, episode: int) -> str:
-        covered = self.files[episode]
-        return f"{self.name}/S01" + "".join(f"E{e:04d}" for e in covered) + ".mkv"
+    def outputs(self, episode: int) -> tuple[str, str]:
+        """The video one download of this episode's file makes, then its subtitles."""
+        stem = "S01" + "".join(f"E{e:04d}" for e in self.files[episode])
+        return f"{stem}.mkv", f"{stem}.en.srt"
 
 
 @dataclass
@@ -59,6 +69,7 @@ class Attempt:
     attempt_id: str
     backend: str
     generation: int
+    staging: Path | None = None  # where the worker wrote its download; a resumed run publishes from there
 
 
 @dataclass
@@ -67,34 +78,43 @@ class World:
     root: Path
     rng: random.Random
     libraries: list[Library]
+    coord: JobCoordinator = field(init=False)
     store: jobs.JobStore = field(init=False)
     events: sonarr_events.EventQueue = field(init=False)
     clock: datetime = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    routing: str = "eu-worker"
+    healthy: bool = False  # from the drain on: no more kills
+    kill_at: tuple[int, bool] | None = None  # this publish's file move to die at, and whether after it
+    moves: int = 0  # file moves in this publish
     inflight: list[Attempt] = field(default_factory=list)
-    running: dict[str, set[str]] = field(default_factory=lambda: {"builtin": set(), "eu-worker": set()})
+    running: dict[str, set[str]] = field(default_factory=lambda: {BUILTIN: set(), WORKER: set()})  # what each has
+    finished: set[str] = field(default_factory=set)  # downloads done whose result no run has recorded yet
     unconfirmed: dict[tuple[str, str], tuple[str, str] | None] = field(default_factory=dict)  # submission -> attempt
-    publishes: Counter[str] = field(default_factory=Counter)
-    sent: list[tuple[str, dict]] = field(default_factory=list)
+    publishes: Counter[str] = field(default_factory=Counter)  # files moved into the library, less those moved out
+    sent: list[tuple[str, dict, datetime]] = field(default_factory=list)
     trace: list[str] = field(default_factory=list)
     counter: int = 0
     stale_rejected: int = 0
 
     def __post_init__(self) -> None:
         self.data = self.root / "data"
-        self.downloads = self.root / "downloads"
         self.data.mkdir()
-        self.downloads.mkdir()
-        self.config = self.data / "config.yaml"
-        self.config.write_text(CONFIG_TEXT, encoding="utf-8")
-        self.config_digest = hashlib.sha256(self.config.read_bytes()).hexdigest()
         self.open_process()
+        routed = {SERVICE: {"worker": WORKER}} if self.rng.random() < 0.5 else {}  # else the built-in engine
+        self.coord.config_store.write({"settings": {"workers": [{"name": WORKER}]}, "service_defaults": routed})
+        self.config = self.coord.config_store.config_path()
+        self.config_digest = file_digest(self.config)
+        self.downloads = sync._coord_downloads(self.coord)
+        self.downloads.mkdir()
         for library in self.libraries:
             self.events.configure(library.name, library.address, library.token)
 
     def open_process(self) -> None:
-        self.store = jobs.JobStore(self.data / "jobs.json")
-        self.events = sonarr_events.EventQueue(self.data)
+        """A new process: a coordinator with nothing in memory, over the same durable files."""
+        self.coord = JobCoordinator(
+            data_dir=self.data, clock=lambda: self.clock, timezone_provider=lambda: ZoneInfo("UTC")
+        )
+        self.store = self.coord.job_store()
+        self.events = sonarr_events.EventQueue(self.data, clock=lambda: self.clock.timestamp())
 
     def tick(self) -> datetime:
         self.clock += timedelta(seconds=1)
@@ -114,6 +134,10 @@ class World:
                     yield job, child
 
 
+def file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def build_world(seed: int, root: Path) -> World:
     rng = random.Random(seed)
     libraries = []
@@ -126,11 +150,12 @@ def build_world(seed: int, root: Path) -> World:
             next_episode += len(covered)
             files.update(dict.fromkeys(covered, covered))
         libraries.append(Library(name, f"http://sonarr-{name}.invalid", f"token-{name}-{seed}", files))
-    return World(seed, root, rng, libraries)
+    return World(seed, root.resolve(), rng, libraries)  # resolved: the publish code resolves its folders
 
 
 # Scheduled and event-driven sync: the library is authoritative; wanted episodes have no file yet.
-def sync(world: World, library: Library) -> None:
+def sync_library(world: World, library: Library) -> None:
+    rescan(world, library)
     wanted = sorted(set(library.files) - library.has_file)
     if world.rng.random() < 0.6:  # the scheduler's own filter; otherwise admission alone must refuse duplicates
         pending = {
@@ -159,8 +184,9 @@ def send_event(world: World) -> None:
         library.files[episode] = (episode,)
     before = world.events.pending()
     roll = world.rng.random()
-    if roll < 0.15 and world.sent:  # replay: the same delivery again must not create new work
-        name, body = world.rng.choice(world.sent)
+    recent = [(name, body) for name, body, at in world.sent if world.clock - at < REPLAY_WINDOW]
+    if roll < 0.15 and recent:  # replay: the same delivery again must not create new work
+        name, body = world.rng.choice(recent)
         lib = world.library(name)
         assert world.events.accept(lib.name, lib.address, lib.token, body)
         world.trace.append(f"replay {name}")
@@ -176,7 +202,7 @@ def send_event(world: World) -> None:
         assert world.events.pending() == before, "an unauthenticated event created pending work"
         return
     assert world.events.accept(library.name, library.address, library.token, body)
-    world.sent.append((library.name, body))
+    world.sent.append((library.name, body, world.clock))
     world.trace.append(f"event {library.name}")
     assert library.name in world.events.pending()
 
@@ -185,7 +211,7 @@ def reconcile_events(world: World) -> None:
     pending = list(world.events.pending().items())
     world.rng.shuffle(pending)  # out-of-order handling across instances
     for name, generation in pending:
-        sync(world, world.library(name))
+        sync_library(world, world.library(name))
         if world.rng.random() < 0.2:  # a new event lands while this one is reconciled: it must survive completion
             library = world.library(name)
             body = {"eventType": "Download", "eventId": world.next_id("event")}
@@ -204,9 +230,26 @@ def covered_episodes(world: World, job: jobs.DownstreamJob, child: jobs.JobChild
     return library.files[episode]
 
 
+def rescan(world: World, library: Library) -> None:
+    """Sonarr scans its folder: every episode whose video is there has its file."""
+    for episode in library.files:
+        if (world.downloads / library.name / library.outputs(episode)[0]).is_file():
+            library.has_file.add(episode)
+
+
+def route(world: World) -> str:
+    """Where a new attempt goes, as the settings say: the service's worker, or the built-in engine."""
+    name = sync.configured_worker_for_service(SERVICE, coordinator=world.coord)
+    if name:
+        worker = sync._find_worker_config(name, sync._worker_configs(world.coord))
+        assert worker is not None and worker.get("enabled") is not False, f"{SERVICE} routed to unusable {name}"
+    return name
+
+
 def start(world: World, job: jobs.DownstreamJob, child: jobs.JobChild) -> None:
     library = world.library(job.request.sonarr)
     covered = covered_episodes(world, job, child)
+    rescan(world, library)
     if set(covered) <= library.has_file:  # the run rechecks Sonarr first: an imported file is not downloaded again
         world.store.complete_child(job.id, child.id, now=world.tick())
         world.trace.append(f"skip imported {child.id}")
@@ -217,10 +260,11 @@ def start(world: World, job: jobs.DownstreamJob, child: jobs.JobChild) -> None:
         except jobs.AttemptConflict:
             world.trace.append(f"claim refused {child.id}")
             return
-    backend = world.routing
+        world.trace.append(f"claimed {child.id} {covered}")
+    backend = route(world)
     attempt_id = world.next_id("attempt")
     if world.rng.random() < 0.3:  # submit first, then confirm: a restart in between leaves the outcome uncertain
-        submission = jobs.Submission(backend, "FAKE", "title", str(world.downloads), (child.request.id,), world.tick())
+        submission = jobs.Submission(backend, SERVICE, "title", str(world.downloads), (child.request.id,), world.tick())
         updated = world.store.set_child_submission(job.id, child.id, submission)
         reached = world.rng.random() < 0.7
         world.unconfirmed[job.id, child.id] = (attempt_id, backend) if reached else None
@@ -228,7 +272,7 @@ def start(world: World, job: jobs.DownstreamJob, child: jobs.JobChild) -> None:
             world.running[backend].add(attempt_id)
             generation = next(c for c in updated.children if c.id == child.id).attempt_generation
             world.inflight.append(Attempt(job.id, child.id, attempt_id, backend, generation))
-        world.trace.append(f"submit {child.id} {attempt_id}@{backend} reached={reached}")
+        world.trace.append(f"submit {child.id} {attempt_id}@{backend or 'builtin'} reached={reached}")
         if world.rng.random() < 0.5:
             confirm_submission(world, job.id, child.id)
         return
@@ -238,12 +282,14 @@ def start(world: World, job: jobs.DownstreamJob, child: jobs.JobChild) -> None:
     generation = next(c for c in updated.children if c.id == child.id).attempt_generation
     world.running[backend].add(attempt_id)
     world.inflight.append(Attempt(job.id, child.id, attempt_id, backend, generation))
-    world.trace.append(f"start {child.id} {attempt_id}@{backend}")
+    world.trace.append(f"start {child.id} {attempt_id}@{backend or 'builtin'}")
 
 
 def observe(world: World, attempt: tuple[str, str] | None) -> jobs.AttemptObservation:
+    """What the worker says about an attempt: still downloading, finished, or unknown to it."""
     if attempt is not None and attempt[0] in world.running.get(attempt[1], ()):
-        return jobs.AttemptObservation("downloading", attempt_id=attempt[0])
+        status = "completed" if attempt[0] in world.finished else "downloading"
+        return jobs.AttemptObservation(status, attempt_id=attempt[0])
     return jobs.AttemptObservation("missing")
 
 
@@ -259,9 +305,109 @@ def confirm_submission(world: World, job_id: str, child_id: str) -> None:
     world.trace.append(f"confirm {child_id}")
 
 
-def deliver(world: World, attempt: Attempt, outcome: str) -> None:
+def attempt_run(world: World, attempt: Attempt) -> sync.EpisodeRun:
+    """The run that owns an attempt, as a new or resumed run binds it: its card names the attempt, its generation."""
+    job, child = fresh(world, attempt.job_id, attempt.item_id)
+    run = sync.EpisodeRun({}, {"service": SERVICE}, "direct", batch=job.id, direct_child=child, coordinator=world.coord)
+    run.card.update(job_id=attempt.attempt_id, backend=attempt.backend)
+    run.attempt_generation = attempt.generation
+    return run
+
+
+def forget(world: World, attempt: Attempt) -> None:
+    """The worker's result is recorded or the worker stopped the attempt: nothing of it is left to collect."""
     world.inflight.remove(attempt)
     world.running[attempt.backend].discard(attempt.attempt_id)
+    world.finished.discard(attempt.attempt_id)
+
+
+def deliver(world: World, attempt: Attempt, outcome: str) -> None:
+    if attempt.attempt_id in world.finished:
+        outcome = "completed"  # the download already finished on the worker: a resumed run collects it
+    if outcome != "completed":
+        report_failure(world, attempt, outcome)
+        return
+    world.finished.add(attempt.attempt_id)
+    run = attempt_run(world, attempt)
+    if attempt.staging is None:
+        attempt.staging = download(world, attempt, run)
+    kill = "none" if world.healthy else world.rng.choices(("none", "mid-publish", "after-publish"), (80, 10, 10))[0]
+    world.moves = 0
+    world.kill_at = (world.rng.choice((1, 2)), world.rng.random() < 0.5) if kill == "mid-publish" else None
+    try:
+        outcome = publish(world, attempt, run)
+        if kill == "after-publish":  # moved and imported, but the process dies before the item is marked complete
+            raise Killed
+        run.finish(outcome)
+    except Killed:
+        world.kill_at = None
+        run.log.close()  # the process dies, and its files with it
+        world.trace.append(f"kill-{kill} {attempt.attempt_id}")
+        restart(world)
+        return
+    except jobs.AttemptConflict as conflict:
+        run.finish("stale", str(conflict))
+    forget(world, attempt)
+    if run.card["outcome"] == "stale":
+        world.stale_rejected += 1
+        world.trace.append(f"stale {attempt.attempt_id} rejected")
+    else:
+        world.trace.append(f"completed {attempt.attempt_id}")
+    # As the run's own cleanup does: a run that lost its attempt leaves the staging to the attempt's owner.
+    if not sync._has_unconfirmed_attempt(run) and not sync._taken_over(run):
+        sync._discard_staging(attempt.staging, world.coord)
+
+
+def download(world: World, attempt: Attempt, run: sync.EpisodeRun) -> Path:
+    """The worker downloads into the run's staging folder: the video and its subtitles."""
+    job, child = fresh(world, attempt.job_id, attempt.item_id)
+    library = world.library(job.request.sonarr)
+    staging = sync._staging_root(world.coord) / run.id
+    staging.mkdir(parents=True)
+    for name in library.outputs(covered_episodes(world, job, child)[0]):
+        (staging / name).write_text(f"{library.name}/{name}\n", encoding="utf-8")
+    return staging
+
+
+def publish(world: World, attempt: Attempt, run: sync.EpisodeRun) -> str:
+    """Move the download into the library through the publish journal, as a direct run does. A resumed run whose
+    attempt an earlier process already moved (it died before marking the item complete) finds the files there."""
+    job, child = fresh(world, attempt.job_id, attempt.item_id)
+    library = world.library(job.request.sonarr)
+    covered = covered_episodes(world, job, child)
+    out = world.downloads / library.name
+    video = library.outputs(covered[0])[0]
+    assert attempt.staging is not None
+    if sync._staging_has_files(attempt.staging) or sync._publish_journal_path(attempt.staging, world.coord).exists():
+        outcome, _ = sync._publish_staged_direct_outputs(
+            run, attempt.staging, out, [video], str(attempt.staging), require_video=True
+        )
+    else:
+        out.mkdir(parents=True, exist_ok=True)
+        with sync._publish_lock(out):
+            run.verify_ownership()
+            outcome, _, _ = sync._direct_output_outcome([video], [], [], out, str(out), require_video=True)
+        world.trace.append(f"redeliver {attempt.attempt_id}")
+    rescan(world, library)  # told to import: Sonarr takes the one file for every episode it covers
+    return outcome
+
+
+def tracked_move(world: World, real, src: Path, dst: Path, on_copy=None) -> None:
+    """Each file move the publish code makes, counted into or out of the library, and killed where the scenario
+    says: just before or just after one of them."""
+    world.moves += 1
+    if world.kill_at == (world.moves, False):
+        raise Killed
+    real(src, dst, on_copy)
+    for path, change in ((Path(dst), 1), (Path(src), -1)):
+        if path.is_relative_to(world.downloads) and ".downstream-staging" not in path.parts:
+            world.publishes[path.relative_to(world.downloads).as_posix()] += change
+    if world.kill_at == (world.moves, True):
+        raise Killed
+
+
+def report_failure(world: World, attempt: Attempt, outcome: str) -> None:
+    forget(world, attempt)
     expected = dict(
         expected_attempt_id=attempt.attempt_id,
         expected_backend=attempt.backend,
@@ -279,46 +425,31 @@ def deliver(world: World, attempt: Attempt, outcome: str) -> None:
         world.stale_rejected += 1
         world.trace.append(f"stale {attempt.attempt_id} rejected")
         return
-    job = world.store.get_job(attempt.job_id)
-    assert job is not None
-    child = job.find_child(attempt.item_id)
-    assert child is not None
-    if outcome == "completed":
-        library = world.library(job.request.sonarr)
-        covered = covered_episodes(world, job, child)
-        path = library.path(covered[0])
-        destination = world.downloads / path
-        assert not destination.exists(), f"{path} was published twice"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(destination, f"{path}\n")
-        world.publishes[path] += 1
-        library.has_file.update(covered)  # Sonarr imports the one file for every episode it covers
-        world.store.complete_child(attempt.job_id, attempt.item_id, now=world.tick(), **expected)
-    else:
-        scope, code = (
-            ("shared", "provider_access") if outcome == "shared" else ("child", world.rng.choice(CHILD_FAILURES))
-        )
-        failure = jobs.FailureClassification(scope, code)
-        world.store.fail_child(attempt.job_id, attempt.item_id, failure, now=world.tick(), **expected)
+    scope, code = ("shared", "provider_access") if outcome == "shared" else ("child", world.rng.choice(CHILD_FAILURES))
+    failure = jobs.FailureClassification(scope, code)
+    world.store.fail_child(attempt.job_id, attempt.item_id, failure, now=world.tick(), **expected)
     world.trace.append(f"{outcome} {attempt.attempt_id}")
 
 
 def stall(world: World) -> None:
-    """Ten minutes without progress: stop the attempt and requeue it with temporary options. The worker may still
-    answer later; that answer is stale."""
-    owned = [a for a in world.inflight if owns(world, a)]
+    """Ten minutes without progress: the run asks the worker to stop. Confirmed, it clears the attempt and the item is
+    submitted again. Unconfirmed, the worker may still be downloading: the item keeps its attempt and the job pauses."""
+    owned = [a for a in world.inflight if owns(world, a) and a.attempt_id not in world.finished]
     if not owned:
         return
     attempt = world.rng.choice(owned)
-    world.store.stop_child(
-        attempt.job_id,
-        attempt.item_id,
-        expected_attempt_id=attempt.attempt_id,
-        expected_backend=attempt.backend,
-        expected_generation=attempt.generation,
-    )
-    world.trace.append(f"stall {attempt.attempt_id}")
-    retry(world, attempt.job_id, [attempt.item_id])
+    run = attempt_run(world, attempt)
+    if world.rng.random() < 0.6:
+        forget(world, attempt)  # the worker stopped it and said so
+        run.ended_attempt = attempt.attempt_id
+        sync._clear_ended_attempt(run, world.coord)
+        run.log.close()
+        world.coord.active_runs.discard(run.id)
+        world.trace.append(f"stall {attempt.attempt_id}")
+        return
+    run.card["unconfirmed_job"] = {"backend": attempt.backend, "job_id": attempt.attempt_id}
+    run.finish("failed", "No download progress for ten minutes. Could not confirm the worker stopped.")
+    world.trace.append(f"unconfirmed-stall {attempt.attempt_id}")
 
 
 def owns(world: World, attempt: Attempt) -> bool:
@@ -368,12 +499,14 @@ def base_options(job: jobs.DownstreamJob) -> dict:
 
 
 def restart(world: World) -> None:
-    """The process dies: the built-in engine's downloads die with it, a remote worker's keep running. A fresh
-    process reloads the durable store and reconciles every attempt it had before resubmitting anything."""
+    """The process dies: the built-in engine's downloads die with it, a remote worker's keep running and it keeps the
+    ones that finished. A fresh process reconciles every attempt it had, then settles each publish a kill left part
+    done whose attempt will not resume, before resubmitting anything."""
     before = world.store.load()
-    lost = world.running["builtin"]
+    lost = world.running[BUILTIN]
     world.inflight = [a for a in world.inflight if a.attempt_id not in lost]
-    world.running["builtin"] = set()
+    world.finished -= lost
+    world.running[BUILTIN] = set()
     world.open_process()
     assert world.store.load() == before, "jobs changed across restart"
     unconfirmed = dict(world.unconfirmed)
@@ -381,27 +514,60 @@ def restart(world: World) -> None:
 
     def probe(job: jobs.DownstreamJob, child: jobs.JobChild) -> jobs.AttemptObservation:
         if child.attempt_job_id is not None:
-            return observe(world, (child.attempt_job_id, child.attempt_backend or ""))
+            return observe(world, (child.attempt_job_id, child.attempt_backend or BUILTIN))
         return observe(world, unconfirmed.get((job.id, child.id)))
 
-    world.store.reconcile_startup(probe, now=world.tick())
-    world.trace.append(f"restart lost={sorted(lost)}")
+    records = world.coord.reconcile_startup(probe)
+    journals = world.coord.runs_dir() / "publish-journals"
+    left = len(list(journals.glob("*.json")))
+    sync.settle_publish_journals(records, world.coord)
+    settled = left - len(list(journals.glob("*.json")))
+    world.trace.append(f"restart lost={sorted(lost)}" + (f" settled={settled}" if settled else ""))
 
 
 def rollback_worker(world: World) -> None:
-    """The service goes back to the built-in engine; attempts already on the worker stay pinned to it."""
-    world.routing = "builtin" if world.routing == "eu-worker" else "eu-worker"
-    world.trace.append(f"route {world.routing}")
+    """Settings move the service between the worker and the built-in engine; attempts started stay pinned."""
+    to_worker = not route(world)
+
+    def edit(config: dict) -> None:
+        defaults = config.setdefault("service_defaults", {})
+        if to_worker:
+            defaults[SERVICE] = {"worker": WORKER}
+        else:
+            defaults.pop(SERVICE, None)
+
+    world.coord.config_store.update(edit, normalized=False)
+    world.config_digest = file_digest(world.config)
+    assert route(world) == (WORKER if to_worker else BUILTIN)
+    world.trace.append(f"route {route(world) or 'builtin'}")
 
 
-def check_no_duplicate_work(world: World) -> None:
+def check_invariants(world: World) -> None:
+    """No episode downloads twice at once, by the store's owners or by what the workers are running; no finished item
+    keeps an attempt; the configuration on disk is what settings last saved."""
     owners: dict[str, str] = {}
-    for _, child in world.children(active_jobs=True):
-        if child.attempt_job_id is None and child.submission is None:
+    for job, child in world.children():
+        if child.state in jobs.TERMINAL_CHILD_STATES:
+            assert child.attempt_job_id is None and child.submission is None, (
+                f"{child.id} {child.state} kept its attempt"
+            )
+            continue
+        if job.state not in jobs.ACTIVE_JOB_STATES or (child.attempt_job_id is None and child.submission is None):
             continue
         for key in {child.request.id, *child.covered_items}:
             assert key not in owners, f"{key} is downloading in {owners[key]} and {child.id}"
             owners[key] = child.id
+    downloading: dict[tuple[str, int], str] = {}
+    for attempt in world.inflight:
+        if attempt.attempt_id not in world.running[attempt.backend] or attempt.attempt_id in world.finished:
+            continue
+        job, child = fresh(world, attempt.job_id, attempt.item_id)
+        library = world.library(job.request.sonarr)
+        for episode in covered_episodes(world, job, child):
+            key = (library.name, episode)
+            assert key not in downloading, f"{key} is downloading in {downloading[key]} and {attempt.attempt_id}"
+            downloading[key] = attempt.attempt_id
+    assert file_digest(world.config) == world.config_digest, "the configuration changed outside settings"
 
 
 def step(world: World) -> None:
@@ -410,7 +576,7 @@ def step(world: World) -> None:
     waiting = [(j, c) for j, c in world.children(active_jobs=True) if startable(world, j, c)]
     retryable = [(j, c) for j, c in world.children() if c.state in ("failed", "stopped")]
     if roll < 0.18:
-        sync(world, rng.choice(world.libraries))
+        sync_library(world, rng.choice(world.libraries))
     elif roll < 0.30:
         send_event(world)
     elif roll < 0.38:
@@ -433,7 +599,7 @@ def step(world: World) -> None:
         restart(world)
     else:
         rollback_worker(world)
-    check_no_duplicate_work(world)
+    check_invariants(world)
 
 
 def startable(world: World, job: jobs.DownstreamJob, child: jobs.JobChild) -> bool:
@@ -447,7 +613,8 @@ def startable(world: World, job: jobs.DownstreamJob, child: jobs.JobChild) -> bo
 
 
 def drain(world: World) -> None:
-    """Healthy workers from here on: everything left must finish, exactly once."""
+    """Healthy workers and no more kills from here on: everything left must finish, exactly once."""
+    world.healthy = True
     for _ in range(DRAIN_ROUNDS):
         for attempt in world.rng.sample(world.inflight, len(world.inflight)):
             deliver(world, attempt, "completed")
@@ -455,19 +622,19 @@ def drain(world: World) -> None:
             confirm_submission(world, *key)
         for job in world.store.load():
             if job.state == "paused":
-                world.store.set_job_paused(job.id, False, now=world.tick())
+                world.coord.pause_job(job.id, False)
             if any(c.state in ("failed", "stopped") for c in job.children):
                 retry(world, job.id, None)
         reconcile_events(world)
         for library in world.libraries:
-            sync(world, library)
+            sync_library(world, library)
         for job, child in list(world.children(active_jobs=True)):
             job, child = fresh(world, job.id, child.id)  # an earlier start this round may have settled it
             if startable(world, job, child):
                 start(world, job, child)
         for key in sorted(world.unconfirmed):
             confirm_submission(world, *key)
-        check_no_duplicate_work(world)
+        check_invariants(world)
         if settled(world):
             return
     raise AssertionError(f"not settled after {DRAIN_ROUNDS} rounds")
@@ -492,32 +659,47 @@ def settled(world: World) -> bool:
 
 
 def check_outcome(world: World) -> None:
-    expected = {lib.path(episode) for lib in world.libraries for episode in lib.files}
-    on_disk = {p.relative_to(world.downloads).as_posix() for p in world.downloads.rglob("*") if p.is_file()}
+    expected = {
+        f"{lib.name}/{name}" for lib in world.libraries for episode in lib.files for name in lib.outputs(episode)
+    }
+    on_disk = {
+        p.relative_to(world.downloads).as_posix()
+        for p in world.downloads.rglob("*")
+        if p.is_file() and ".downstream-staging" not in p.relative_to(world.downloads).parts
+    }
     assert on_disk == expected, f"files on disk {sorted(on_disk)} != expected {sorted(expected)}"
     for path in expected:
         assert (world.downloads / path).read_text(encoding="utf-8") == f"{path}\n"
     assert world.publishes == Counter(dict.fromkeys(expected, 1)), f"publish counts {dict(world.publishes)}"
+    assert not list((world.coord.runs_dir() / "publish-journals").glob("*.json")), "a publish journal was left behind"
     for library in world.libraries:
         assert library.has_file == set(library.files), f"{library.name} missing {set(library.files) - library.has_file}"
     for job in world.store.load():
-        assert all(c.state == "completed" for c in job.children), f"{job.id} ended {[c.state for c in job.children]}"
+        for child in job.children:
+            assert child.state == "completed", f"{job.id} ended {[c.state for c in job.children]}"
+            assert child.attempt_job_id is None and child.submission is None, f"{child.id} completed, still owned"
         assert base_options(job) == BASE_OPTIONS, f"{job.id} defaults changed: {base_options(job)}"
-    assert hashlib.sha256(world.config.read_bytes()).hexdigest() == world.config_digest, "configuration changed"
+    assert file_digest(world.config) == world.config_digest, "the configuration changed outside settings"
     assert world.events.pending() == {}
-    restarted = jobs.JobStore(world.data / "jobs.json").load()
+    restarted = jobs.JobStore(world.store.path).load()
     assert restarted == world.store.load(), "the durable store differs from what the process saw"
 
 
 def run_scenario(seed: int, root: Path) -> World:
     world = build_world(seed, root)
+    real_move = sync._move_with_exdev_fallback
     try:
-        for _ in range(world.rng.randint(10, 40)):
-            step(world)
-        drain(world)
-        check_outcome(world)
-    except NetworkUsed:
-        raise
+        with mock.patch.object(
+            sync,
+            "_move_with_exdev_fallback",
+            lambda src, dst, on_copy=None: tracked_move(world, real_move, src, dst, on_copy),
+        ):
+            for _ in range(world.rng.randint(10, 40)):
+                step(world)
+            drain(world)
+            check_outcome(world)
+    except NetworkUsed as error:
+        raise NetworkUsed(f"seed {seed}: {error}") from error
     except Exception as error:
         recent = "\n  ".join(world.trace[-12:])
         raise ScenarioFailure(f"seed {seed}: {type(error).__name__}: {error}\n  last steps:\n  {recent}") from error
@@ -555,12 +737,13 @@ def test_recovery_all_seeds(shard, offline):
         with tempfile.TemporaryDirectory(prefix=f"recovery-{seed}-") as root:
             try:
                 run_scenario(seed, Path(root))
-            except ScenarioFailure as failure:
+            except (ScenarioFailure, NetworkUsed) as failure:
                 failures.append(str(failure))
     seeds = [line.split(":", 1)[0].removeprefix("seed ") for line in failures]
-    assert not failures, f"failing seeds: {', '.join(seeds)} (rerun: RECOVERY_SEEDS={','.join(seeds)})\n" + "\n".join(
-        failures
+    rerun = (
+        f'RECOVERY_SEEDS={",".join(seeds)} uv run pytest "tests/web/test_recovery_scenarios.py::test_recovery_scenario"'
     )
+    assert not failures, f"failing seeds: {', '.join(seeds)} (rerun: {rerun})\n" + "\n".join(failures)
 
 
 def test_scenarios_are_repeatable(tmp_path, offline):
@@ -582,6 +765,7 @@ def test_scenarios_cover_every_recovery_path(tmp_path, offline):
         seen["combined"] += any(len(set(lib.files.values())) < len(lib.files) for lib in world.libraries)
         for line in world.trace:
             seen[line.split(" ", 1)[0]] += 1
+            seen["settled"] += "settled=" in line
     for path in (
         "stale",
         "combined",
@@ -597,11 +781,17 @@ def test_scenarios_cover_every_recovery_path(tmp_path, offline):
         "failed",
         "shared",
         "stall",
+        "unconfirmed-stall",
         "retry",
         "rollback",
         "restart",
         "route",
         "skip",
         "claim",
+        "claimed",
+        "kill-mid-publish",
+        "kill-after-publish",
+        "settled",
+        "redeliver",
     ):
         assert seen[path], f"no fixed seed reaches {path}: {dict(seen)}"
