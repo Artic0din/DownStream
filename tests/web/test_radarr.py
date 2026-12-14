@@ -62,6 +62,21 @@ def test_movies_are_listed_and_filtered_by_monitored_and_missing():
 
 
 @responses.activate
+def test_one_movie_and_one_command_are_read_by_id_and_an_odd_reply_refused():
+    responses.get(f"{URL}/api/v3/movie/7", json={"id": 7, "hasFile": True, "movieFile": {"id": 70}})
+    responses.get(f"{URL}/api/v3/command/42", json={"id": 42, "status": "completed"})
+    assert radarr.radarr_movie(URL, KEY, 7)["movieFile"] == {"id": 70}
+    assert radarr.radarr_command(URL, KEY, 42)["status"] == "completed"
+    assert all(c.request.headers["X-Api-Key"] == KEY for c in responses.calls)
+    responses.replace(responses.GET, f"{URL}/api/v3/movie/7", json=[])
+    with pytest.raises(radarr.RadarrProtocolError, match="unexpected movie"):
+        radarr.radarr_movie(URL, KEY, 7)
+    responses.replace(responses.GET, f"{URL}/api/v3/command/42", json="queued")
+    with pytest.raises(radarr.RadarrProtocolError, match="unexpected command"):
+        radarr.radarr_command(URL, KEY, 42)
+
+
+@responses.activate
 def test_downloaded_movies_scan_posts_the_command_for_the_folder_as_radarr_sees_it():
     responses.post(
         f"{URL}/api/v3/command", json={"id": 42, "name": "DownloadedMoviesScan", "status": "queued"}, status=201

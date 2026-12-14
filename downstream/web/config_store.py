@@ -461,7 +461,7 @@ class ConfigStore:
         *,
         ladders_fn: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
-        """Return the full normalized 9-key web config dictionary."""
+        """Return the full normalized 10-key web config dictionary."""
         config = self.read_copy()
         ladders_resolver = ladders_fn or self._ladders_fn
         quality_ladders = (
@@ -473,6 +473,7 @@ class ConfigStore:
             "defaults": config.get("defaults") or {},
             "service_defaults": config.get("service_defaults") or {},
             "series": config.get("series") or {},
+            "movies": config.get("movies") or {},  # kept through every save of the page, as series are
             "notifications": config.get("notifications") or {},
             "tmdb_countries": config.get("tmdb_countries") or [self.load_settings(config)["country"]],
             "hidden_series": config.get("hidden_series") or [],

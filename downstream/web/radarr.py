@@ -81,6 +81,22 @@ def radarr_movies(url: str, key: str, *, monitored: bool | None = None, missing:
     ]
 
 
+def radarr_movie(url: str, key: str, movie_id: int) -> dict:
+    """One of Radarr's movies, from /api/v3/movie/{id}: whether it has its file now (hasFile, movieFile)."""
+    movie = _call("GET", url, key, f"movie/{int(movie_id)}")
+    if not isinstance(movie, dict):
+        raise RadarrProtocolError("Radarr returned an unexpected movie")
+    return movie
+
+
+def radarr_command(url: str, key: str, command_id: int) -> dict:
+    """A command Radarr queued, from /api/v3/command/{id}: its status, and its message when it ended."""
+    command = _call("GET", url, key, f"command/{int(command_id)}")
+    if not isinstance(command, dict):
+        raise RadarrProtocolError("Radarr returned an unexpected command reply")
+    return command
+
+
 def downloaded_movies_scan(url: str, key: str, path: str, *, import_mode: str = "Move") -> dict:
     """Ask Radarr to import the download in `path` (the folder as Radarr sees it): the command it queued."""
     if import_mode not in ("Move", "Copy"):

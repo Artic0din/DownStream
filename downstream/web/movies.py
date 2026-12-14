@@ -1,0 +1,470 @@
+"""Download Radarr's monitored missing movies with Downloader, then have Radarr import them (#131).
+
+config.yaml maps a movie's TMDB id (shown in Radarr) to where it streams, as `series` maps a series' TVDB id,
+without seasons, episodes or `since`:
+
+    movies:
+      603:
+        service: NF
+        title: https://www.netflix.com/title/20557937  # the film's own page; left out, the service is searched
+        options: {--quality: 2160}   # over defaults and service_defaults, as a series' own
+        service_options: {}
+        ladder: 1080p                # its quality ladder (off: none); else its service's, else the settings'
+        audio: [en, fr]              # audio languages asked for, in order (Downloader's --a-lang)
+        subtitles: [en]              # subtitle languages (--s-lang)
+        hold: true                   # not downloaded for now
+        skip: true                   # never downloaded
+
+With Radarr set up, each sync takes the movies Radarr monitors and has no file for, that have a service here and
+are neither held nor skipped. Each is matched on its service by title and year (its TMDB or IMDb id first, when the
+service lists one), so a remake or another film of the same name is never taken for it, and downloaded as one
+direct job: a film, so no `wanted`. It lands in radarr-<tmdb>/<Title (Year)> of the downloads folder. A video
+waiting there is the "already downloaded" marker: it is handed to Radarr (DownloadedMoviesScan, the folder as
+Radarr sees it), never downloaded again, and Radarr's import is followed to its end and checked: the movie must
+have a new file. An import Radarr ended without one, the file gone, stops the movie's automatic downloads until
+its service or title changes here, so a file Radarr puts elsewhere is never downloaded again and again.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+import shutil
+import threading
+import time
+from pathlib import Path
+
+import requests
+
+from downstream.downloader.core.engine import EngineError, SyncEngine
+from downstream.web import jobs, options, radarr
+from downstream.web import sync as sonarr_sync
+from downstream.web.files import no_credentials, read_json, write_atomic
+
+STATE_FILE = "movies.json"  # per TMDB id: its match on the service, a miss, and an import that went wrong
+YEAR_SLACK = 1  # a film listed a year off Radarr's is still it (released one year, out the next); two is another film
+SEARCH_LOOKS = 3  # search results listed when looking for the film: each is one listing on the service
+NOT_FLAGS = {"service", "title_id", "wanted", "service_params", "output_dir"}
+
+sweep_lock = threading.Lock()  # one movie sync at a time
+last_failure: dict[str, str] = {}  # why the last sync could not ask Radarr: told once per cause
+
+
+def radarr_setup() -> tuple[str, str]:
+    """Radarr's URL and API key, from one settings snapshot: a save between two reads would send the new key to the
+    old URL. ("", "") when no Radarr is set up."""
+    settings = sonarr_sync.SETTINGS
+    return str(settings.get("radarr_url") or "").rstrip("/"), str(settings.get("radarr_api_key") or "")
+
+
+def movie_entries(config: dict) -> dict[int, dict]:
+    """config.yaml's movies, by TMDB id; an entry that is not a mapping under a positive id is left out."""
+    entries = {}
+    for tmdb, entry in (config.get("movies") or {}).items():
+        with contextlib.suppress(TypeError, ValueError):
+            if isinstance(entry, dict) and not isinstance(tmdb, bool) and int(tmdb) > 0:
+                entries[int(tmdb)] = entry
+    return entries
+
+
+def wanted(entry: dict) -> bool:
+    return bool(entry.get("service")) and not entry.get("hold") and not entry.get("skip")
+
+
+def setup_key(entry: dict) -> list[str]:
+    """What a match and a stop are kept for: a service or title changed since starts afresh."""
+    return [str(entry.get("service") or ""), str(entry.get("title") or "")]
+
+
+def movie_root(tmdb: int, downloads: Path) -> Path:
+    return downloads / f"radarr-{tmdb}"
+
+
+def folder_name(movie: dict) -> str:
+    """Title (Year), as Radarr reads a release's folder: the film's own name, never a path."""
+    name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]+", " ", str(movie.get("title") or "")).strip(" .")
+    name = re.sub(r"\s+", " ", name)[:200] or f"tmdb-{movie.get('tmdbId')}"
+    return f"{name} ({movie['year']})" if movie.get("year") else name
+
+
+def waiting(tmdb: int, downloads: Path) -> list[Path]:
+    """The videos a movie's download left for Radarr."""
+    root = movie_root(tmdb, downloads)
+    return sonarr_sync.videos_in(root) if root.is_dir() and not root.is_symlink() else []
+
+
+def state_path(coord) -> Path:
+    return sonarr_sync._coord_data_path(STATE_FILE, sonarr_sync.DATA / STATE_FILE, coord)
+
+
+def read_state(coord) -> dict:
+    state = read_json(state_path(coord), {})
+    return state if isinstance(state, dict) else {}
+
+
+def change_state(coord, tmdb: int, **fields) -> None:
+    """Set (or, given None, drop) fields of a movie's state."""
+    with coord.jobs_lock:
+        state = read_state(coord)
+        own = {**(state.get(str(tmdb)) or {}), **fields}
+        state[str(tmdb)] = {k: v for k, v in own.items() if v is not None}
+        write_atomic(state_path(coord), json.dumps(state))
+
+
+# ---- Matching: the film on its service ----
+
+
+def names_of(movie: dict) -> set[str]:
+    """The titles a film goes by in Radarr, as titles are compared."""
+    names = {movie.get("title"), movie.get("originalTitle")}
+    names |= {a.get("title") for a in movie.get("alternateTitles") or [] if isinstance(a, dict)}
+    return {sonarr_sync.title_key(n) for n in names if n} - {""}
+
+
+def same_ids(listed: dict, movie: dict) -> bool | None:
+    """Whether a listing's own TMDB or IMDb id is this movie's; None when it gives neither."""
+    for theirs, ours in (("tmdb_id", "tmdbId"), ("imdb_id", "imdbId")):
+        if listed.get(theirs) and movie.get(ours):
+            return str(listed[theirs]).strip().lower() == str(movie[ours]).strip().lower()
+    return None
+
+
+def year_of(listed: dict) -> int | None:
+    year = str(listed.get("year") or "")
+    return int(year) if year.isdigit() else None
+
+
+def describe(movie: dict) -> str:
+    return f"{movie.get('title')} ({movie['year']})" if movie.get("year") else str(movie.get("title"))
+
+
+def pick(films: list[dict], movie: dict, service: str) -> dict:
+    """The one film that is this movie: by its TMDB or IMDb id when listed; else by its title, then its year (the
+    very year first, then a year off). Unmatched when none or several are."""
+    by_id = [f for f in films if same_ids(f, movie)]
+    if len(by_id) == 1:
+        return by_id[0]
+    names, year = names_of(movie), movie.get("year")
+    alike = [
+        f
+        for f in (by_id or films)
+        if same_ids(f, movie) is not False and sonarr_sync.title_key(f.get("name") or f.get("title")) in names
+    ]
+    if year and alike:
+        exact = [f for f in alike if year_of(f) == int(year)]
+        near = [f for f in alike if (y := year_of(f)) is not None and abs(y - int(year)) <= YEAR_SLACK]
+        undated = [f for f in alike if year_of(f) is None]
+        chosen = exact or near or undated
+        if not chosen:
+            others = ", ".join(sorted({str(year_of(f)) for f in alike}))
+            raise sonarr_sync.Unmatched(
+                f"{service} has {movie.get('title')} from {others}, not {year}: another film of that title? "
+                "Paste the film's URL on the movie"
+            )
+        alike = chosen
+    if len(alike) == 1:
+        return alike[0]
+    raise sonarr_sync.Unmatched(
+        f"{len(alike)} films on {service} are {describe(movie)}: paste the film's URL on the movie"
+        if alike
+        else f"No film on {service} is {describe(movie)} yet"
+    )
+
+
+def find_film(entry: dict, movie: dict, engine: SyncEngine, params: dict) -> dict:
+    """{"title": what Downloader downloads, "name", "year", "how"}: the pasted page's one film, else the service's
+    search by the movie's title, each result that bears it listed."""
+    service = str(entry["service"])
+    if pasted := entry.get("title"):
+        titles = engine.catalogue.list_titles(service, str(pasted), options=params).titles
+        films = [t for t in titles if t.get("type") == "movie"]
+        if len(films) != 1:
+            raise sonarr_sync.Unmatched(
+                f"The page pasted for {describe(movie)} lists {len(films)} films on {service}: paste the film's own URL"
+            )
+        film = films[0]
+        # the film's own page, yet another film by its ids or by its year: a remake's page pasted by mistake
+        listed_year, year = year_of(film), movie.get("year")
+        if same_ids(film, movie) is False or (
+            same_ids(film, movie) is None and year and listed_year and abs(listed_year - int(year)) > YEAR_SLACK
+        ):
+            raise sonarr_sync.Unmatched(
+                f"The page pasted is {film.get('name')} ({listed_year or '?'}) on {service}, "
+                f"not {describe(movie)}: another film of that title?"
+            )
+        return {"title": str(pasted), "name": film.get("name"), "year": listed_year, "how": "pasted"}
+    names = names_of(movie)
+    if not names:
+        raise sonarr_sync.Unmatched(f"Radarr's movie {movie.get('tmdbId')} has no title to look for on {service}")
+    results = engine.catalogue.search(
+        service, str(movie.get("title") or movie.get("originalTitle")), options=params
+    ).results
+    films = []
+    for result in [r for r in results if sonarr_sync.title_key(r.get("title")) in names][:SEARCH_LOOKS]:
+        if not (found := result.get("id") or result.get("url")):
+            continue
+        try:
+            listed = [
+                t
+                for t in engine.catalogue.list_titles(service, str(found), options=params).titles
+                if t.get("type") == "movie"
+            ]
+        except EngineError:
+            continue  # one result the service can't list: the others still count
+        if len(listed) == 1:  # a series or a collection is not the film's own page
+            films.append({**result, **listed[0], "title": result.get("title"), "page": str(found)})
+    film = pick(films, movie, service)
+    how = "id" if same_ids(film, movie) else "title and year"
+    return {"title": film["page"], "name": film.get("name") or film.get("title"), "year": year_of(film), "how": how}
+
+
+def matched(entry: dict, movie: dict, config: dict, coord, engine: SyncEngine, *, manual: bool = False) -> dict:
+    """find_film's match, kept until the movie's service or title changes; a miss is looked for again a day on."""
+    tmdb, key = int(movie["tmdbId"]), setup_key(entry)
+    own = read_state(coord).get(str(tmdb)) or {}
+    if (match := own.get("match")) and match.get("for") == key:
+        return match
+    missed = own.get("miss") or {}
+    if (
+        not manual
+        and missed.get("for") == key
+        and time.time() - float(missed.get("at") or 0) < sonarr_sync.PROGRAMME_RETRY
+    ):
+        raise sonarr_sync.Unmatched(missed.get("why") or "Not found on the service")
+    show = {**entry, "service": str(entry["service"])}
+    try:
+        found = find_film(entry, movie, engine, sonarr_sync.serve_params(show, config, engine))
+    except sonarr_sync.Unmatched as e:
+        change_state(coord, tmdb, miss={"at": time.time(), "why": str(e), "for": key}, match=None)
+        raise
+    found = {**found, "for": key}
+    change_state(coord, tmdb, match=found, miss=None)
+    return found
+
+
+# ---- The download: one direct job per film ----
+
+
+def movie_request(
+    entry: dict, movie: dict, match: dict, config: dict, downloads: Path, engine: SyncEngine
+) -> jobs.NormalizedJobRequest:
+    """The film's direct job: one item with no selector, so Downloader is sent no `wanted`. Its options: the
+    defaults, its service's and its own, its audio and subtitles, then its quality ladder against its tracks."""
+    tmdb, service = int(movie["tmdbId"]), str(entry["service"])
+    show = {**entry, "service": service}
+    dl, own = sonarr_sync.stacked(show, config)
+    params = options.to_params(dl, options.dl_specs())
+    if audio := entry.get("audio"):
+        params["a_lang"] = [str(a) for a in ([audio] if isinstance(audio, str) else audio)]
+    if subtitles := entry.get("subtitles"):
+        params["s_lang"] = [str(s) for s in ([subtitles] if isinstance(subtitles, str) else subtitles)]
+    if ladder := sonarr_sync.ladder_of(show, config):
+        asked = {
+            **params,
+            **sonarr_sync.serve_params(show, config, engine),
+            "service": service,
+            "title_id": match["title"],
+            "wanted": None,
+        }
+        if tracks := sonarr_sync.list_tracks(show, config, asked, ladder, engine):
+            sonarr_sync.apply_ladder_tracks(show, asked, ladder, tracks)
+        params = asked
+    flags = {options.flag_of(k): v for k, v in params.items() if k not in NOT_FLAGS}
+    label = describe(movie)
+    direct = jobs.DirectDownloadRequest(
+        service,
+        str(match["title"]),
+        (jobs.DirectItemRequest(f"tmdb-{tmdb}", None, label),),
+        options=flags,
+        service_options=own,
+        output_dir=str(movie_root(tmdb, downloads) / folder_name(movie)),
+    ).to_normalized_request(downloads)
+    return jobs.NormalizedJobRequest(
+        direct.service,
+        direct.title_id,
+        direct.items,
+        {**direct.runtime_options(), "radarr_tmdb": tmdb},
+    )
+
+
+def active_movies(coord) -> set[int]:
+    """The TMDB ids a movie job still works on (waiting, running or paused)."""
+    busy = set()
+    for job in sonarr_sync._coord_job_store(coord).load():
+        tmdb = job.request.effective_options.get("radarr_tmdb")
+        if job.state in jobs.ACTIVE_JOB_STATES and isinstance(tmdb, int):
+            busy.add(tmdb)
+    return busy
+
+
+def dispatch(request: jobs.NormalizedJobRequest, coord) -> threading.Thread | None:
+    """Admit the film's job and start it, as a film picked on the page is; None when it is not started now (the same
+    film queued already, or no room: the next sync asks again)."""
+    result = coord.admit_download(request, jobs.generate_job_id(), store=sonarr_sync._coord_job_store(coord))
+    if not isinstance(result, jobs.Added):
+        if isinstance(result, jobs.Refused):
+            print(f"Movie download refused: {result.message}", flush=True)
+        return None
+    try:
+        thread = sonarr_sync.start_direct_worker(result.job_id, coordinator=coord)
+        if thread is not None:
+            coord.track_sync_thread(thread)
+        return thread
+    finally:
+        coord.release_reserved_start(result.job_id)
+
+
+# ---- The import: Radarr takes the file, and is checked to have it ----
+
+
+def wait_for_radarr(url: str, key: str, command: dict) -> dict:
+    """Follow Radarr's command to its end: asking is not importing."""
+    if not (command_id := command.get("id")):
+        raise RuntimeError("Radarr gave no command to follow: the import is unconfirmed")
+    deadline = time.monotonic() + sonarr_sync.IMPORT_WAIT
+    while (command := radarr.radarr_command(url, key, int(command_id))).get("status") not in (
+        "completed",
+        "failed",
+        "aborted",
+        "cancelled",
+        "orphaned",
+    ):
+        if time.monotonic() > deadline:
+            raise RuntimeError(
+                f"Radarr's import is still running after {sonarr_sync.IMPORT_WAIT // 60} min: check Activity in Radarr"
+            )
+        time.sleep(sonarr_sync.IMPORT_POLL)
+    if command.get("status") != "completed":
+        why = command.get("exception") or command.get("message") or command.get("status")
+        raise RuntimeError(f"Radarr's import failed: {why}")
+    return command
+
+
+def import_movie(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> int | None:
+    """Hand what waits for the movie to Radarr and check Radarr has its new file: the file's id; None when Radarr
+    already had one (what waits stays, for a look by hand)."""
+    tmdb = int(movie["tmdbId"])
+    root = movie_root(tmdb, downloads)
+    files = waiting(tmdb, downloads)
+    if not files:
+        return None
+    before = radarr.radarr_movie(url, key, int(movie["id"]))
+    if before.get("hasFile"):
+        print(f"Radarr already has {describe(movie)}: its download waits in {root.name}", flush=True)
+        return None
+    old = (before.get("movieFile") or {}).get("id")
+    top = root / files[0].relative_to(root).parts[0]
+    folder = top if top.is_dir() else root
+    command = wait_for_radarr(
+        url,
+        key,
+        radarr.downloaded_movies_scan(url, key, sonarr_sync.seen_by("radarr_downloads", folder)),
+    )
+    after = radarr.radarr_movie(url, key, int(movie["id"]))
+    file_id = (after.get("movieFile") or {}).get("id")
+    if not (after.get("hasFile") and file_id and file_id != old):
+        why = (
+            f"Radarr finished the import but {describe(movie)} has no new file: "
+            f"{command.get('message') or 'see Activity in Radarr'}"
+        )
+        if not waiting(tmdb, downloads):  # the file is gone, yet not to this movie: downloading it again would loop
+            change_state(coord, tmdb, stopped={"why": why, "for": setup_key(entry), "at": time.time()})
+        raise RuntimeError(why)
+    if not waiting(tmdb, downloads):
+        shutil.rmtree(root, ignore_errors=True)
+    change_state(coord, tmdb, imported={"file": file_id, "at": time.time()}, failed=None)
+    return int(file_id)
+
+
+def after_download(thread: threading.Thread, movie: dict, downloads: Path, coord) -> None:
+    """Once the film's job is over, its file goes to Radarr at once, not at the next sync."""
+    thread.join()
+    with sonarr_sync.on_coordinator(coord):
+        if int(movie["tmdbId"]) in active_movies(coord):
+            return  # paused or waiting again: the next sync imports it once it is done
+        url, key = radarr_setup()
+        entry = movie_entries(sonarr_sync.read_file(coord)).get(int(movie["tmdbId"]))
+        if url and entry:
+            import_and_tell(movie, entry, downloads, url, key, coord)
+
+
+def import_and_tell(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> bool:
+    """import_movie, with its outcome told; True when it failed."""
+    notifications = (sonarr_sync.read_file(coord).get("notifications")) or {}
+    tmdb = int(movie["tmdbId"])
+    try:
+        if import_movie(movie, entry, downloads, url, key, coord):
+            sonarr_sync.notify(notifications, "success", f"{describe(movie)} imported", "Radarr has its new file.")
+        return False
+    except (requests.RequestException, ValueError, OSError, RuntimeError) as e:
+        why = radarr.radarr_failure(e) if isinstance(e, (requests.RequestException, ValueError)) else no_credentials(e)
+        own = read_state(coord).get(str(tmdb)) or {}
+        if (own.get("failed") or {}).get("why") != why:  # the same cause at the next sync: told already
+            sonarr_sync.notify(notifications, "error", f"{describe(movie)} not imported", why)
+        change_state(coord, tmdb, failed={"why": why, "at": time.time()})
+        print(f"Radarr import of {describe(movie)}: {why}", flush=True)
+        return True
+
+
+# ---- The sync ----
+
+
+def sync_movies(*, coordinator=None) -> int:
+    """One pass over Radarr's monitored missing movies: what waits imported, the rest matched and downloaded.
+    0 when all went well (or no Radarr, or no movie is set up), 1 when something failed."""
+    url, key = radarr_setup()
+    if not url:
+        return 0
+    if not sweep_lock.acquire(blocking=False):
+        print("A movie sync is already running, nothing to do.", flush=True)
+        return 0
+    try:
+        with sonarr_sync.on_coordinator(coordinator) as coord:
+            config = sonarr_sync.read_file(coord)
+            entries = movie_entries(config)
+            if not entries or not sonarr_sync.in_download_window():
+                return 0
+            notifications = config.get("notifications") or {}
+            try:
+                missing = radarr.radarr_movies(url, key, monitored=True, missing=True)
+                last_failure.pop("radarr", None)
+            except (requests.RequestException, ValueError) as e:
+                why = radarr.radarr_failure(e)
+                if last_failure.get("radarr") != why:
+                    sonarr_sync.notify(notifications, "error", "DownStream movie sync stopped", why)
+                last_failure["radarr"] = why
+                print(f"Movie sync stopped: {why}", flush=True)
+                return 1
+            return sync_missing(missing, entries, config, url, key, coord)
+    finally:
+        sweep_lock.release()
+
+
+def sync_missing(missing: list[dict], entries: dict[int, dict], config: dict, url: str, key: str, coord) -> int:
+    downloads = sonarr_sync._coord_downloads(coord)
+    busy, state, failed = active_movies(coord), read_state(coord), 0
+    for movie in missing:
+        tmdb = movie.get("tmdbId")
+        entry = entries.get(tmdb) if isinstance(tmdb, int) else None
+        if not entry or not wanted(entry) or tmdb in busy or not movie.get("id"):
+            continue
+        if waiting(tmdb, downloads):  # downloaded already: Radarr is asked again, nothing downloaded twice
+            failed |= import_and_tell(movie, entry, downloads, url, key, coord)
+            continue
+        if ((state.get(str(tmdb)) or {}).get("stopped") or {}).get("for") == setup_key(entry):
+            continue  # an import Radarr ended without its file: not downloaded again until its setup changes
+        try:
+            _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
+            match = matched(entry, movie, config, coord, engine)
+            request = movie_request(entry, movie, match, config, downloads, engine)
+            if thread := dispatch(request, coord):
+                follower = threading.Thread(target=after_download, args=(thread, movie, downloads, coord), daemon=True)
+                follower.start()
+                coord.track_sync_thread(follower)
+        except sonarr_sync.Unmatched as e:  # not on the service (yet): looked for again tomorrow
+            print(f"{describe(movie)}: {e}", flush=True)
+        except (sonarr_sync.JobFailed, EngineError, ValueError, OSError, jobs.JobStoreError) as e:
+            failed = 1
+            print(f"{describe(movie)} not downloaded: {no_credentials(e)}", flush=True)
+    return failed

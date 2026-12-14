@@ -49,6 +49,7 @@ from downstream.web import (
     files,
     i18n,
     jobs,
+    movies,
     offsite,
     options,
     radarr,
@@ -3419,6 +3420,11 @@ async def run_automatic_syncs():
                     )
         except Exception as e:  # one bad round must not end the automatic syncs
             print(f"Automatic sync: {type(e).__name__}: {e}", flush=True)
+        try:  # Radarr's movies on their own: a Sonarr down never holds them up, nor they it
+            if sonarr_sync.SETTINGS.get("radarr_url") and read_config()["auth"]:
+                await asyncio.to_thread(movies.sync_movies)
+        except Exception as e:
+            print(f"Automatic movie sync: {type(e).__name__}: {no_credentials(e)}", flush=True)
         await asyncio.sleep(1)
 
 
@@ -4261,7 +4267,7 @@ def check_health() -> None:
             )
         elif was_down and state["ok"]:
             sonarr_sync.notify(settings, "success", f"{label} is back", "Downloads carry on.")
-    # Last, so a slow Radarr never holds up the others. Shown in Settings, not notified: no download waits on it yet (#107)
+    # Last, so a slow Radarr never holds up the others. Shown in Settings, not notified: the movie sync tells its own
     health["radarr"] = {**radarr_health(), "checked": datetime.now(timezone.utc).isoformat()}
 
 
