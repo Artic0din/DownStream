@@ -10004,8 +10004,23 @@ def test_a_ladder_picks_a_language_every_part_of_the_episode_has(tmp_path, monke
     assert [d.get("a_lang") for d in downloads] == [["en"]]
 
 
-def one_listing_setup(tmp_path, monkeypatch, *, language: bool, ladder: bool, error: EngineError | None = None):
-    """A series with a required French audio and/or a 1080p AVC ladder, its service counting its list-tracks."""
+def tracks_in(*langs):
+    return TrackList(
+        raw={
+            "episodes": [
+                {
+                    "video": [{"height": 1080, "codec": "AVC", "range": "SDR"}],
+                    "audio": [{"language": lang} for lang in langs],
+                    "subtitles": [],
+                }
+            ]
+        }
+    )
+
+
+def one_listing_setup(tmp_path, monkeypatch, *, language: bool, ladder: bool, respond=None, fallback=False):
+    """A series with a required French audio and/or a 1080p AVC ladder, its service counting its list-tracks.
+    respond(service, options, n): the listing (or an error) for the n-th ask; French everywhere when absent."""
     sync = load(tmp_path, monkeypatch)
     config = sync.read_file()
     if language:
@@ -10015,22 +10030,16 @@ def one_listing_setup(tmp_path, monkeypatch, *, language: bool, ladder: bool, er
             {"name": "HD", "steps": [{"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}
         ]
         config["series"][111]["ladder"] = "HD"
-    listing = {
-        "episodes": [
-            {
-                "video": [{"height": 1080, "codec": "AVC", "range": "SDR"}],
-                "audio": [{"language": "fr"}],
-                "subtitles": [],
-            }
-        ]
-    }
+    if fallback:
+        config["series"][111]["fallback"] = {"service": "MLT", "title": "https://mlt/show"}
     asked = []
 
     def list_tracks(service, title_id, **kw):
-        asked.append(kw.get("options") or {})
-        if error:
-            raise error
-        return TrackList(raw=listing)
+        asked.append((service, kw.get("options") or {}))
+        answer = respond(service, kw.get("options") or {}, len(asked)) if respond else tracks_in("fr")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
     fake.on_call("catalogue.list_tracks", list_tracks)
@@ -10043,33 +10052,87 @@ def one_listing_setup(tmp_path, monkeypatch, *, language: bool, ladder: bool, er
     return sync, asked, downloads
 
 
+def ladder_filters(options):
+    return {k: v for k, v in options.items() if k in ("range_", "vcodec")}
+
+
 @pytest.mark.parametrize(
-    "language, ladder, ranged",
-    [(True, True, True), (True, False, False), (False, True, True)],
+    "language, ladder",
+    [(True, True), (True, False), (False, True)],
 )
-def test_an_attempt_lists_the_episode_tracks_once(tmp_path, monkeypatch, language, ladder, ranged):
+def test_an_attempt_lists_the_episode_tracks_once(tmp_path, monkeypatch, language, ladder):
     # #100: a required language and a quality ladder share one listing, asked with the ladder's filters; either alone
     # asks once, as before
     _, asked, downloads = one_listing_setup(tmp_path, monkeypatch, language=language, ladder=ladder)
     assert len(asked) == 1
-    assert ("range_" in asked[0]) is ranged
+    assert ladder_filters(asked[0][1]) == ({"range_": ["SDR"], "vcodec": ["AVC"]} if ladder else {})
     assert len(downloads) == 1
     if ladder:
         assert downloads[0]["vcodec"] == ["AVC"] and downloads[0]["quality"] == [1080]
 
 
-def test_a_shared_listing_error_still_fails_the_ladder_once(tmp_path, monkeypatch):
-    # the language check goes on past it, the ladder fails on it as before: one request, nothing downloaded
+def test_a_shared_listing_without_the_language_rejects_the_episode(tmp_path, monkeypatch):
+    # the language check runs on the shared listing: English only, filtered or not, downloads nothing
+    _, asked, downloads = one_listing_setup(
+        tmp_path, monkeypatch, language=True, ladder=True, respond=lambda *a: tracks_in("en")
+    )
+    assert [ladder_filters(o) for _, o in asked] == [{"range_": ["SDR"], "vcodec": ["AVC"]}, {}]
+    assert downloads == []
+
+
+def test_a_language_the_ladder_filters_leave_out_is_found_unfiltered(tmp_path, monkeypatch):
+    # a service can drop the French audio from a range- or codec-filtered listing: the unfiltered one has it
+    _, asked, downloads = one_listing_setup(
+        tmp_path,
+        monkeypatch,
+        language=True,
+        ladder=True,
+        respond=lambda service, options, n: tracks_in("en") if "range_" in options else tracks_in("fr", "en"),
+    )
+    assert [bool(ladder_filters(o)) for _, o in asked] == [True, False]
+    assert len(downloads) == 1 and downloads[0]["vcodec"] == ["AVC"]
+
+
+def test_a_transient_shared_listing_error_is_asked_again(tmp_path, monkeypatch):
+    # an error isn't kept: the language check asks unfiltered, the ladder asks its filtered listing again
+    _, asked, downloads = one_listing_setup(
+        tmp_path,
+        monkeypatch,
+        language=True,
+        ladder=True,
+        respond=lambda service, options, n: (
+            EngineError(APIErrorCode.SERVICE_ERROR, "manifest down") if n == 1 else tracks_in("fr")
+        ),
+    )
+    assert [bool(ladder_filters(o)) for _, o in asked] == [True, False, True]
+    assert len(downloads) == 1 and downloads[0]["vcodec"] == ["AVC"]
+
+
+def test_a_shared_listing_error_still_fails_the_ladder(tmp_path, monkeypatch):
     sync, asked, downloads = one_listing_setup(
         tmp_path,
         monkeypatch,
         language=True,
         ladder=True,
-        error=EngineError(APIErrorCode.SERVICE_ERROR, "manifest down"),
+        respond=lambda *a: EngineError(APIErrorCode.SERVICE_ERROR, "manifest down"),
     )
-    assert len(asked) == 1 and downloads == []
+    assert len(asked) == 3 and downloads == []
     [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
     assert "manifest down" in card["cause"]
+
+
+def test_a_failing_ladder_listing_still_sends_a_missing_language_to_the_fallback(tmp_path, monkeypatch):
+    # the primary's filtered listing fails and its plain one has no French: the fallback service is tried, as before
+    def respond(service, options, n):
+        if service == "MLT":
+            return tracks_in("fr")
+        return EngineError(APIErrorCode.SERVICE_ERROR, "manifest down") if "range_" in options else tracks_in("en")
+
+    _, asked, downloads = one_listing_setup(
+        tmp_path, monkeypatch, language=True, ladder=True, respond=respond, fallback=True
+    )
+    assert [(s, bool(ladder_filters(o))) for s, o in asked][:2] == [("RTLP", True), ("RTLP", False)]
+    assert [d["service"] for d in downloads] == ["MLT"]
 
 
 def test_a_shared_listing_authentication_failure_still_stops_the_attempt(tmp_path, monkeypatch):
@@ -10078,17 +10141,17 @@ def test_a_shared_listing_authentication_failure_still_stops_the_attempt(tmp_pat
         monkeypatch,
         language=True,
         ladder=True,
-        error=EngineError(APIErrorCode.AUTH_FAILED, "Authentication failed"),
+        respond=lambda *a: EngineError(APIErrorCode.AUTH_FAILED, "Authentication failed"),
     )
     assert len(asked) == 1 and downloads == []
     [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
     assert set(card["auth_failures"]) == {"RTLP"}
 
 
-def test_listed_once_keeps_its_answer_and_its_error(tmp_path, monkeypatch):
+def test_listed_once_keeps_its_answer_but_not_its_error(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     calls = []
-    answers = [[{"video": []}], EngineError(APIErrorCode.SERVICE_ERROR, "down")]
+    answers = [[{"video": []}], EngineError(APIErrorCode.SERVICE_ERROR, "down"), [{"video": []}]]
 
     def fake_list(show, config, request, ladder=None, engine=None):
         calls.append(ladder)
@@ -10101,11 +10164,10 @@ def test_listed_once_keeps_its_answer_and_its_error(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "ladder_of", lambda show, config: {"name": "HD", "steps": []})
     listing = sync.listed_once({}, {}, {})
     assert listing() is listing() and calls == [{"name": "HD", "steps": []}]
-    failing = sync.listed_once({}, {}, {})
-    for _ in range(2):
-        with pytest.raises(EngineError, match="down"):
-            failing()
-    assert len(calls) == 2
+    recovering = sync.listed_once({}, {}, {})
+    with pytest.raises(EngineError, match="down"):
+        recovering()
+    assert recovering() == [{"video": []}] and len(calls) == 3
 
 
 @pytest.mark.parametrize("numbering", [None, {}])

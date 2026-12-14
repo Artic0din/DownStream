@@ -6395,20 +6395,21 @@ def list_tracks(
 
 def listed_once(show: dict, config: dict, request: dict, engine: SyncEngine | None = None) -> Callable[[], list[dict]]:
     """The episode's tracks, asked of the Service once for an attempt (with its quality ladder's filters, when it
-    has one): its language check and its ladder share them, one sign-in, not two. An error is kept and raised again."""
-    got: list = []
+    has one): its language check and its ladder share them, one sign-in, not two. An error isn't kept: the next
+    ask tries again, as a second listing did."""
+    got: list[list[dict]] = []
 
     def listing() -> list[dict]:
         if not got:
-            try:
-                got.append(list_tracks(show, config, request, ladder_of(show, config), engine))
-            except EngineError as e:
-                got.append(e)
-        if isinstance(got[0], EngineError):
-            raise got[0]
+            got.append(list_tracks(show, config, request, ladder_of(show, config), engine))
         return got[0]
 
     return listing
+
+
+def missing_language(tracks: dict[str, set[str]], wanted: dict[str, list[str]]) -> str | None:
+    """The first kind (audio, subtitles) the tracks don't offer in an accepted language; None when all are there."""
+    return next((kind for kind, accepted in wanted.items() if accepted and not speaks(tracks[kind], accepted)), None)
 
 
 def tracks_on_service(
@@ -9423,14 +9424,13 @@ def _run_episodes_in_context(
                         if profile:  # a fallback profile, its login refused with the series' own
                             request["profile"] = profile
                         listing = listed_once(use, config, request, active_engine)  # one sign-in for both checks
-                        if (
-                            any(wanted_langs.values())
-                            and (tracks := tracks_on_service(use, config, request, active_engine, listing=listing))
-                            is not None
-                        ):
-                            for kind, accepted in wanted_langs.items():
-                                if accepted and not speaks(tracks[kind], accepted):
-                                    raise Missing(kind, accepted, tracks[kind])
+                        if any(wanted_langs.values()):
+                            tracks = tracks_on_service(use, config, request, active_engine, listing=listing)
+                            if ladder_of(use, config) and (tracks is None or missing_language(tracks, wanted_langs)):
+                                # the ladder's range and codec filters can leave a language out, or fail alone
+                                tracks = tracks_on_service(use, config, request, active_engine)
+                            if tracks is not None and (kind := missing_language(tracks, wanted_langs)):
+                                raise Missing(kind, wanted_langs[kind], tracks[kind])
                         listed_fallback = {}
                         if (
                             apply_ladder(use, config, request, active_engine, listed_fallback, listing=listing)
