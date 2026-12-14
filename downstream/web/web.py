@@ -3115,19 +3115,21 @@ async def save_movie(request):
     them."""
     if not (tmdb := int(request.match_info["tmdb"])):
         raise web.HTTPBadRequest(text="A movie's TMDB id is a number above 0")
-    body = await json_object(request)
-    known = await _run_ui_sync(known_services)
+    body, coord = await json_object(request), _coordinator(request)
+    known = await _run_ui_sync(_known_services_for_coord, coord)
 
     def _apply() -> dict:
-        with CONFIG_LOCK:  # not between a Save's read and its write
-            config = read_config()
+        with _coord_config_lock(coord):  # not between a Save's read and its write
+            config = _coord_read_config(coord)
             setup = checked_movie(body, known, config.get("quality_ladders") or [], tmdb)
-            films = {int(k): v for k, v in (config.get("movies") or {}).items()}
-            kept = {k: v for k, v in (films.pop(tmdb, None) or {}).items() if k not in movies.SETUP}
+            films, kept = dict(config.get("movies") or {}), {}  # a key that is no TMDB id stays as it is
+            for same in [k for k in films if str(k) == str(tmdb)]:  # 603 and '603' are one film: merged, none lost
+                if isinstance(old := films.pop(same), dict):
+                    kept.update({k: v for k, v in old.items() if k not in movies.SETUP})
             if entry := {**kept, **setup}:
                 films[tmdb] = entry
             config["movies"] = films
-            write_config(config)
+            _coord_write_config(coord, config)
             return setup
 
     return web.json_response(await asyncio.to_thread(_apply))

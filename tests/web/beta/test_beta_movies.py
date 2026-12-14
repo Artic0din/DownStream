@@ -4,6 +4,7 @@ Against the real server and its fakes: Radarr lists The Long Harbor (its page pa
 disk) and Quiet Coast (not set up); the fake Downloader lists The Long Harbor's page as one film.
 """
 
+import json
 import re
 
 from playwright.sync_api import Page, expect
@@ -53,6 +54,10 @@ def test_the_shelf_lists_radarrs_movies_searched_and_filtered_by_status(downstre
     expect(main.get_by_role("link", name=re.compile("The Long Harbor"))).to_be_visible()
     main.get_by_role("combobox", name="Show").select_option(label="On Disk")
     expect(main.get_by_role("heading", name="No Results for “harbor”")).to_be_visible()
+    main.get_by_role("searchbox", name="Search Movies").fill("")  # On Disk alone: Night Ferry, and none other
+    expect(main.get_by_role("link", name=re.compile("Night Ferry"))).to_be_visible()
+    expect(main.get_by_role("link", name=re.compile("The Long Harbor|Quiet Coast"))).to_have_count(0)
+    main.get_by_role("searchbox", name="Search Movies").fill("harbor")
     main.get_by_role("button", name="Clear").click()
     expect(main.get_by_role("link", name=re.compile("Night Ferry"))).to_be_visible()
     main.get_by_role("link", name=re.compile("Quiet Coast")).click()
@@ -81,6 +86,9 @@ def test_a_movies_setup_is_saved_then_its_download_starts_and_shows_in_downloads
         "options": {"--proxy": "http://user:hunter2@proxy:3128"},
     }
     assert "hunter2" not in page.content()  # its options never reach the page
+    answer = page.evaluate("() => fetch('/api/movies', { headers: { 'X-DownStream': '1' } }).then(r => r.text())")
+    assert "The Long Harbor" in answer
+    assert not [w for w in ("hunter2", '"options"', '"service_options"') if w in answer]  # nor its API answer
 
     page.get_by_role("button", name="Download").click()
     expect(page.locator("#live")).to_have_text("The Long Harbor queued")
@@ -105,3 +113,23 @@ def test_a_download_refused_is_said_where_it_was_asked(downstream, tmp_path, pag
     page.get_by_role("button", name="Download").click()
     expect(on_screen(page, re.compile("no such title|lists 0 films"))).to_be_visible()
     expect(page.get_by_role("button", name="Download")).to_be_enabled()
+
+
+def test_a_failed_import_whose_file_waits_offers_a_retry_and_a_language_alone_shows(downstream, tmp_path, page: Page):
+    config = with_radarr(tmp_path)
+    config["movies"][FILM["tmdbId"]].update({"service": "ATVP", "subtitles": "en"})  # a language alone, as YAML may
+    server = downstream(config)
+    server.sonarr.radarr = [FILM]
+    folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
+    folder.mkdir(parents=True)
+    (folder / "film.mkv").write_bytes(b"film")  # what the import failed on, still waiting
+    failed = {"why": "Radarr's import failed: Permission denied", "at": 1}
+    (server.data / "movies.json").write_text(json.dumps({str(FILM["tmdbId"]): {"failed": failed}}))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    expect(page.get_by_label("Subtitle Languages")).to_have_value("en")
+    expect(page.get_by_role("alert")).to_contain_text("Permission denied")
+    expect(page.get_by_role("link", name="Open Downloads")).to_have_count(0)  # nothing downloads: a Retry is offered
+    page.get_by_role("button", name="Retry").click()
+    expect(page.locator("#live")).to_have_text("The Long Harbor queued")  # handed to Radarr again, not downloaded
+    assert not server.downloader.jobs

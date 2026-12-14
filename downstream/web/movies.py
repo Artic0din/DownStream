@@ -110,15 +110,15 @@ def state_path(coord) -> Path:
     return sonarr_sync._coord_data_path(STATE_FILE, sonarr_sync.DATA / STATE_FILE, coord)
 
 
-def read_state(coord) -> dict:
-    state = read_json(state_path(coord), {})
+def read_state(coord, strict: bool = False) -> dict:
+    state = read_json(state_path(coord), {}, strict)
     return state if isinstance(state, dict) else {}
 
 
 def change_state(coord, tmdb: int, **fields) -> None:
-    """Set (or, given None, drop) fields of a movie's state."""
+    """Set (or, given None, drop) fields of a movie's state; a file that can't be read now is never written over."""
     with coord.jobs_lock:
-        state = read_state(coord)
+        state = read_state(coord, strict=True)
         own = {**(state.get(str(tmdb)) or {}), **fields}
         state[str(tmdb)] = {k: v for k, v in own.items() if v is not None}
         write_atomic(state_path(coord), json.dumps(state))
@@ -555,21 +555,18 @@ class NotNow(RuntimeError):
 
 
 def setup_of(entry: dict) -> dict:
-    """A movie's setup as the page edits it: never its options, which may hold a proxy's login."""
-    return {k: entry[k] for k in SETUP if entry.get(k) not in (None, "", [])}
+    """A movie's setup as the page edits it: never its options, which may hold a proxy's login. A language given
+    alone (audio: en) is a list of one, as movie_request takes it."""
+    setup = {k: entry[k] for k in SETUP if entry.get(k) not in (None, "", [])}
+    return {k: [v] if k in ("audio", "subtitles") and isinstance(v, str) else v for k, v in setup.items()}
 
 
 def where(movie: dict, entry: dict, own: dict, busy: set[int], downloads: Path) -> tuple[str, str]:
     """(status, why): imported, downloading (or handed to Radarr), held (or skipped), else missing; why, the last
-    thing that went wrong, while it still counts."""
-    tmdb = int(movie["tmdbId"])
+    thing that went wrong, while it still counts: a file an import failed on waits for a Retry, not a download."""
+    tmdb, key = int(movie["tmdbId"]), setup_key(entry)
     if movie.get("hasFile"):
         return "imported", ""
-    if tmdb in busy or own.get("pending") or waiting(tmdb, downloads):
-        return "downloading", ""
-    if entry.get("hold") or entry.get("skip"):
-        return "held", ""
-    key = setup_key(entry)
     why = next(
         (
             own[k]["why"]
@@ -578,6 +575,10 @@ def where(movie: dict, entry: dict, own: dict, busy: set[int], downloads: Path) 
         ),
         "",
     )
+    if tmdb in busy or tmdb in importing or ((own.get("pending") or waiting(tmdb, downloads)) and not why):
+        return "downloading", ""
+    if entry.get("hold") or entry.get("skip"):
+        return "held", ""
     return "missing", why
 
 
@@ -629,8 +630,8 @@ def download_now(tmdb: int, coord) -> None:
             raise NotNow(f"Radarr already has {describe(movie)}")
         if tmdb in active_movies(coord):
             raise NotNow(f"{describe(movie)} is downloading already")
-        change_state(coord, tmdb, failed=None, stopped=None, miss=None)
         if waiting(tmdb, downloads) or (read_state(coord).get(str(tmdb)) or {}).get("pending"):
+            change_state(coord, tmdb, failed=None, stopped=None, miss=None)  # the import tells its own outcome
             import_and_tell(movie, entry, downloads, url, key, coord)
             return
         _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
@@ -638,6 +639,7 @@ def download_now(tmdb: int, coord) -> None:
         thread = dispatch(movie_request(entry, movie, match, config, downloads, engine), coord)
         if thread is None:
             raise NotNow(f"{describe(movie)} can't start now: it is queued already, or no download has room")
+        change_state(coord, tmdb, failed=None, stopped=None, miss=None)  # forgotten once it starts: a refusal keeps it
         follower = threading.Thread(target=after_download, args=(thread, movie, downloads, coord), daemon=True)
         follower.start()
         coord.track_sync_thread(follower)

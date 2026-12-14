@@ -65,7 +65,7 @@ function movie(root, m) {
   const sel = (name, label, choices) => `<div class="fcell"><label for="mv-${name}">${label}</label><select class="field" id="mv-${name}" name="${name}">${
     choices.map(([v, l]) => `<option value="${esc(v)}" ${v === (u[name] || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>`;
   const tog = (name, label) => `<label class="cell"><span>${label}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${u[name] ? 'checked' : ''}></label>`;
-  const langs = name => (u[name] || []).join(', ');
+  const langs = name => [u[name] || []].flat().join(', ');  // a language alone in YAML (audio: en) is a list of one
   paint(root, `<div class="navrow wide-only"><a class="back" href="#/movies">${ic('back')}Movies</a></div>
     <section class="stage hero" aria-labelledby="view-h"><div class="in">${m.fanart ? `<div class="art">${img(m.fanart)}</div>` : ''}
     <a class="icon-btn glass backbtn narrow-only" href="#/movies" aria-label="Back to Movies">${ic('back')}</a><div class="copy">
