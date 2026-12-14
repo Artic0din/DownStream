@@ -22,7 +22,7 @@ import itertools
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Coroutine, Iterator, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +30,10 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from downstream.downloader.core.engine import (
+    APIErrorCode,
     Engine,
+    EngineError,
+    RemoteWorkerEngine,
     SyncEngine,
     get_default_engine,
     get_default_loop_bridge,
@@ -220,6 +223,8 @@ class JobCoordinator:
 
         self._engine_lock = threading.Lock()
         self._engine: SyncEngine | None = None
+        self._worker_engines: dict[str, tuple[tuple[str, str], SyncEngine]] = {}
+        self._worker_overrides: dict[str, SyncEngine] = {}
         if engine is not None:
             self.set_engine(engine)
 
@@ -340,6 +345,99 @@ class JobCoordinator:
             previous = self._engine
             self._engine = wrapped
         return previous if previous is not None else wrapped
+
+    @staticmethod
+    def _close_async_engine(client: Engine | None) -> None:
+        if client is None or not hasattr(client, "close"):
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None:
+            running.create_task(client.close())
+            return
+        with contextlib.suppress(Exception):
+            get_default_loop_bridge().run(client.close(), timeout=2.0)
+
+    def worker_config(self, name: str) -> dict[str, Any] | None:
+        """Return a copy of configured worker entry ``name``, or None when absent."""
+        wanted = str(name or "").strip()
+        if not wanted:
+            return None
+        workers = self.settings_snapshot().values.get("workers") or ()
+        for entry in workers:
+            if isinstance(entry, Mapping) and str(entry.get("name") or "").strip() == wanted:
+                return dict(entry)
+        lowered = wanted.lower()
+        for entry in workers:
+            if isinstance(entry, Mapping) and str(entry.get("name") or "").strip().lower() == lowered:
+                return dict(entry)
+        return None
+
+    def worker_engine(self, name: str, *, worker_cfg: Mapping[str, Any] | None = None) -> SyncEngine:
+        """Return a cached SyncEngine for named worker ``name``, recreating if url/key changed."""
+        worker_name = str(name or "").strip()
+        if not worker_name:
+            return self.engine
+        retired: Engine | None = None
+        with self._engine_lock:
+            if worker_name in self._worker_overrides:
+                return self._worker_overrides[worker_name]
+            cfg = worker_cfg if worker_cfg is not None else self.worker_config(worker_name)
+            if cfg is None:
+                if worker_name == "serve":
+                    return self.engine
+                raise EngineError(
+                    APIErrorCode.SERVICE_UNAVAILABLE,
+                    f"Worker {worker_name!r} is not configured",
+                    retryable=False,
+                )
+            url = str(cfg.get("url") or "").strip().rstrip("/")
+            api_key = str(cfg.get("api_key") or "")
+            key = (url, api_key)
+            cached = self._worker_engines.get(worker_name)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            if cached is not None:
+                retired = cached[1].async_engine
+            client = RemoteWorkerEngine(name=worker_name, url=url, api_key=api_key)
+            wrapped = SyncEngine(client, bridge=get_default_loop_bridge())
+            self._worker_engines[worker_name] = (key, wrapped)
+        if retired is not None:
+            self._close_async_engine(retired)
+        return wrapped
+
+    def set_worker_engine(self, name: str, engine: Engine | SyncEngine | None) -> None:
+        """Register or clear an explicit SyncEngine/Engine override for worker ``name`` (testing seam)."""
+        worker_name = str(name or "").strip()
+        with self._engine_lock:
+            if engine is None:
+                self._worker_overrides.pop(worker_name, None)
+            else:
+                wrapped = (
+                    engine if isinstance(engine, SyncEngine) else SyncEngine(engine, bridge=get_default_loop_bridge())
+                )
+                self._worker_overrides[worker_name] = wrapped
+
+    def close_workers(self) -> None:
+        """Close and clear all cached worker HTTP engines."""
+        with self._engine_lock:
+            cached = list(self._worker_engines.values())
+            self._worker_engines.clear()
+        for _, sync_eng in cached:
+            self._close_async_engine(sync_eng.async_engine)
+
+    def worker_concurrency_limit(self, name: str, *, worker_cfg: Mapping[str, Any] | None = None) -> int:
+        """Return effective concurrent download limit for worker ``name`` (fallback: downloads_at_once)."""
+        worker_name = str(name or "").strip()
+        if worker_name:
+            cfg = worker_cfg if worker_cfg is not None else self.worker_config(worker_name)
+            if isinstance(cfg, Mapping):
+                limit = int(cfg.get("max_concurrent") or 0)
+                if limit > 0:
+                    return limit
+        return int(self.settings_snapshot().values.get("downloads_at_once") or 0)
 
     @property
     def pause_all_active(self) -> bool:

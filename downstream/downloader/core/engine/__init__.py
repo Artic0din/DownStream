@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from downstream.downloader.core.engine.embedded import EmbeddedEngine, get_default_engine, set_default_engine
 from downstream.downloader.core.engine.fake import FakeEngine
+from downstream.downloader.core.engine.remote_worker import RemoteWorkerEngine, WorkerProbeResult, probe_worker
 from downstream.downloader.core.engine.runtime import PROXY_HINT, EngineRuntime
 from downstream.downloader.core.engine.sync_adapter import LoopBridge, SyncEngine, get_default_loop_bridge
 from downstream.downloader.core.engine.types import (
@@ -82,6 +83,7 @@ __all__ = [
     "RelayLogin",
     "RelayServices",
     "ReloadResult",
+    "RemoteWorkerEngine",
     "SearchResult",
     "ServiceCatalogue",
     "SortBy",
@@ -90,7 +92,9 @@ __all__ = [
     "SystemOperations",
     "TitlesResult",
     "TrackList",
+    "WorkerProbeResult",
     "get_default_engine",
     "get_default_loop_bridge",
+    "probe_worker",
     "set_default_engine",
 ]

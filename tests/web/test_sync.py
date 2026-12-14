@@ -12009,12 +12009,12 @@ def test_direct_worker_and_restart(tmp_path, monkeypatch, selectors, failure, ex
     assert [p.get("wanted") for p in payloads] == [[s] if s else None for s in attempted]
     if selectors == [None]:
         assert "wanted" not in payloads[0]
-    assert all(p["output_dir"] == "/mapped/manual/selected" for p in payloads)
     assert [c.attempt_history for c in job.children[: len(attempted)]] == [
         (f"attempt-{i + 1}",) for i in range(len(attempted))
     ]
     cards = list(web.cards_on_disk())
     assert {c["childId"] for c in cards} == {c.id for c in job.children[: len(attempted)]}
+    assert {p["output_dir"] for p in payloads} == {f"/mapped/.downstream-staging/{c['id']}" for c in cards}
     assert all(c["tvdbId"] is None and c["episodeId"] is None and web.RUN_ID.fullmatch(c["id"]) for c in cards)
     if expected != "paused":
         assert list(out.glob("*.mkv"))

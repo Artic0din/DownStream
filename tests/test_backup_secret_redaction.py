@@ -29,6 +29,7 @@ def _make_canary_sentinels() -> dict[str, str]:
         "ui_api_key_hash",
         "sonarr_api_key",
         "extra_sonarr_key",
+        "worker_api_key",
         "tmdb_api_key",
         "downloader_api_key",
         "offsite_user",
@@ -105,6 +106,16 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
                     "url": "http://sonarr-4k.lan:8989",
                     "api_key": CANARY_SENTINELS["extra_sonarr_key"],
                     "quality_ladder": "1080p",
+                }
+            ],
+            "workers": [
+                {
+                    "name": "eu-worker",
+                    "url": "http://worker-eu.invalid:8786",
+                    "api_key": CANARY_SENTINELS["worker_api_key"],
+                    "downloads": "/downloads",
+                    "enabled": True,
+                    "max_concurrent": 2,
                 }
             ],
             "tmdb_api_key": CANARY_SENTINELS["tmdb_api_key"],
@@ -202,6 +213,7 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     assert after["auth"] == auth_block
     assert after["settings"]["sonarr_api_key"] == CANARY_SENTINELS["sonarr_api_key"]
     assert after["settings"]["sonarrs"][0]["api_key"] == CANARY_SENTINELS["extra_sonarr_key"]
+    assert after["settings"]["workers"][0]["api_key"] == CANARY_SENTINELS["worker_api_key"]
     assert after["settings"]["tmdb_api_key"] == CANARY_SENTINELS["tmdb_api_key"]
     assert after["settings"]["backup_remote_user"] == CANARY_SENTINELS["offsite_user"]
     assert after["settings"]["backup_remote_secret"] == CANARY_SENTINELS["offsite_secret"]
@@ -220,9 +232,11 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     evil_parsed = yaml.safe_load(manual_text)
     evil_parsed["settings"]["sonarr_url"] = "http://evil-sonarr.invalid:8989"
     evil_parsed["settings"]["sonarrs"][0]["url"] = "http://evil-sonarr-4k.invalid:8989"
+    evil_parsed["settings"]["workers"][0]["url"] = "http://evil-worker.invalid:8786"
     merged_evil = web_mod._merge_preserved_secrets(evil_parsed, after)
     assert not merged_evil["settings"].get("sonarr_api_key")
     assert not merged_evil["settings"]["sonarrs"][0].get("api_key")
+    assert not merged_evil["settings"]["workers"][0].get("api_key")
 
     async with TestClient(TestServer(web_mod.app)) as client:
         h = {"X-DownStream": "1"}

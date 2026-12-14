@@ -66,7 +66,7 @@ from downstream.web.files import (
 )
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.cdm.inventory import list_routable_device_names, scan_local_devices
-from downstream.downloader.core.engine import Engine
+from downstream.downloader.core.engine import Engine, RemoteWorkerEngine, probe_worker
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import (
     sync as sonarr_sync,
@@ -137,6 +137,23 @@ def _engine(request: web.Request | None = None) -> Engine:
         if explicit is not None:
             return explicit
     return sonarr_sync.async_engine()
+
+
+def _engine_for_backend_async(request: web.Request, backend_name: str = "") -> Engine:
+    """Return the active async Engine for optional worker ``backend_name`` (or built-in engine)."""
+    name = str(backend_name or "").strip()
+    if not name:
+        return _engine(request)
+    coord = _coordinator(request)
+    cfg = sonarr_sync._find_worker_config(name, sonarr_sync._worker_configs(coord))
+    if cfg is None and name not in coord._worker_overrides:
+        if name == "serve":
+            return _engine(request)
+        raise web.HTTPNotFound(text=f"Unknown worker: {name}")
+    try:
+        return coord.worker_engine(name, worker_cfg=cfg).async_engine
+    except EngineError as exc:
+        raise web.HTTPBadGateway(text=no_credentials(exc)) from exc
 
 
 async def _run_ui_sync(fn: Callable[..., object], *args: object, **kwargs: object):
@@ -1150,6 +1167,10 @@ def public_config(config: dict) -> dict:
     shown["downloader_command"] = ""
     shown["downloader_api_key_set"] = False
     shown["backends"] = []
+    shown["workers"] = [
+        {**{k: v for k, v in w.items() if k != "api_key"}, "api_key_set": bool(w.get("api_key"))}
+        for w in settings.get("workers") or []
+    ]
     shown["sonarrs"] = [
         {
             **{k: v for k, v in i.items() if k != "api_key"},
@@ -1935,18 +1956,26 @@ async def service_profiles(request):
     return web.json_response({"profiles": sorted(found)})
 
 
-async def saved_config(_):
+async def saved_config(request):
     """The config and the backups as /api/state gives them, without asking Sonarr: Settings opens to put a wrong Sonarr
     address right, and Backups to restore what broke. A backups folder it cannot list is Backups' to say, not Settings'."""
     try:
         backups = await asyncio.to_thread(backups_info)
     except OSError as e:
         backups = {"error": f"Can’t read the backups folder {BACKUPS_DIR}: {e.strerror or e}"}
+    try:
+        entries = await _async_all_services(request)
+        services = sorted(s["tag"] for s in entries)
+        service_names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
+    except EngineError:
+        services, service_names = [], {}
     return web.json_response(
         {
             "config": public_config(await asyncio.to_thread(read_config)),
             "backups": backups,
             "dl_options": options.dl_specs(),
+            "services": services,
+            "service_names": service_names,
         }
     )
 
@@ -2116,6 +2145,8 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         picks = {}
         if ladder := check_ladder_name(levels.get("ladder"), ladders, service):
             picks["ladder"] = ladder
+        if worker := check_worker_name(levels.get("worker"), settings["workers"], service):
+            picks["worker"] = worker
         if opts or own or picks:  # a service with nothing set is not worth a line
             service_defaults[service] = {
                 "options": opts,
@@ -2365,6 +2396,92 @@ def check_sonarrs(given, saved, main_url: str) -> list[dict]:
             }
         )
     return out
+
+
+RESERVED_WORKER_NAMES = frozenset({"local", "embedded", "default", "builtin"})
+
+
+def check_workers(given, saved) -> list[dict]:
+    """Validate optional independent Downloader worker definitions and preserve unchanged secrets."""
+    if given is not None and not isinstance(given, list):
+        raise web.HTTPBadRequest(text="Workers must be a list")
+    saved_entries = [o for o in (saved or []) if isinstance(o, dict)]
+    saved_by_name = {str(o.get("name") or "").strip().lower(): o for o in saved_entries}
+    seen_names: set[str] = set()
+    out: list[dict] = []
+    for raw in given or []:
+        if not isinstance(raw, dict):
+            raise web.HTTPBadRequest(text="Each worker must be an object")
+        name = str(raw.get("name") or "").strip()
+        url = str(raw.get("url") or "").strip().rstrip("/")
+        if name.lower() in RESERVED_WORKER_NAMES:
+            raise web.HTTPBadRequest(text=f"Worker name {name!r} is reserved")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", name):
+            raise web.HTTPBadRequest(
+                text="Give each worker a name starting with a letter or digit (letters, digits, '.', '_' or '-')"
+            )
+        if name.lower() in seen_names:
+            raise web.HTTPBadRequest(text=f"Two workers are named {name}")
+        seen_names.add(name.lower())
+        if not URL.fullmatch(url) or "@" in urlparse(url).netloc:
+            raise web.HTTPBadRequest(
+                text=f"The address of worker {name} must start with http:// or https://, without a user name"
+            )
+        old = saved_by_name.get(name.lower()) or next((o for o in saved_entries if o.get("url") == url), {})
+        key = str(raw.get("api_key") or "").strip()
+        if not key:
+            if old.get("api_key") and old.get("url") != url:
+                raise web.HTTPBadRequest(text=f"The new address of worker {name} needs its API key too")
+            key = str(old.get("api_key") or "")
+        folder = str(raw.get("downloads") or "").strip().rstrip("/\\")
+        check_full_path(folder)
+        if "max_concurrent" not in raw:
+            limit = int(old.get("max_concurrent") or 0)
+        else:
+            raw_limit = raw.get("max_concurrent")
+            if raw_limit in (None, ""):
+                limit = 0
+            elif isinstance(raw_limit, bool):
+                raise web.HTTPBadRequest(text=f"Worker {name} max_concurrent must be a whole number from 0 to 16")
+            else:
+                try:
+                    num = float(raw_limit)
+                except (TypeError, ValueError, OverflowError):
+                    raise web.HTTPBadRequest(
+                        text=f"Worker {name} max_concurrent must be a whole number from 0 to 16"
+                    ) from None
+                if not num.is_integer():
+                    raise web.HTTPBadRequest(text=f"Worker {name} max_concurrent must be a whole number from 0 to 16")
+                limit = int(num)
+                if not 0 <= limit <= 16:
+                    raise web.HTTPBadRequest(text=f"Worker {name} max_concurrent must be from 0 to 16")
+        if "enabled" not in raw:
+            enabled = bool(old.get("enabled", True))
+        else:
+            enabled_raw = raw.get("enabled")
+            if enabled_raw is not None and not isinstance(enabled_raw, bool):
+                raise web.HTTPBadRequest(text=f"Worker {name} enabled must be true or false")
+            enabled = True if enabled_raw is None else enabled_raw
+        out.append(
+            {
+                "name": name,
+                "url": url,
+                "api_key": key,
+                "downloads": folder,
+                "enabled": enabled,
+                "max_concurrent": limit,
+            }
+        )
+    return out
+
+
+def check_worker_name(name, workers: list[dict], where: str) -> str:
+    value = str(name or "").strip()
+    if not value:
+        return ""
+    if value not in {w["name"] for w in workers}:
+        raise web.HTTPBadRequest(text=f"{where} uses the worker {value}, which is not in Settings, Workers")
+    return value
 
 
 def check_library(given: dict, who: str) -> dict:
@@ -2778,6 +2895,11 @@ def check_settings(body: dict, previous: dict) -> dict:
             text=f"Check automatically every {every} days is not shorter than Ask again after ({keep} days): "
             f"each check would ask the service about every episode again. Use fewer days."
         )
+    settings["workers"] = (
+        check_workers(body.get("workers"), previous.get("workers"))
+        if "workers" in body
+        else copy.deepcopy(previous.get("workers") or [])
+    )
     settings["sonarrs"] = check_sonarrs(body.get("sonarrs"), previous.get("sonarrs"), settings["sonarr_url"])
     name = settings["sonarr_name"] = str(body.get("sonarr_name") or "").strip()
     if name and not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,23}", name):
@@ -5087,6 +5209,11 @@ def redact_backup_config(config: dict) -> dict:
                 {k: v for k, v in entry.items() if k != "api_key"} if isinstance(entry, dict) else entry
                 for entry in settings["sonarrs"]
             ]
+        if isinstance(settings.get("workers"), list):
+            settings["workers"] = [
+                {k: v for k, v in entry.items() if k != "api_key"} if isinstance(entry, dict) else entry
+                for entry in settings["workers"]
+            ]
     notifications = portable.get("notifications")
     if isinstance(notifications, dict):
         for key in BACKUP_SECRET_NOTIFICATIONS:
@@ -5167,6 +5294,18 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
             entry_url = str(entry.get("url") or "").strip().rstrip("/")
             prev = by_url.get(entry_url)
             if prev and prev.get("api_key"):
+                entry["api_key"] = prev["api_key"]
+
+    old_workers = {
+        str(w.get("name") or "").strip(): w
+        for w in (old_settings.get("workers") or [])
+        if isinstance(w, dict) and str(w.get("name") or "").strip()
+    }
+    for entry in new_settings.get("workers") or []:
+        if isinstance(entry, dict) and not entry.get("api_key"):
+            wname = str(entry.get("name") or "").strip()
+            prev = old_workers.get(wname)
+            if prev and prev.get("api_key") and _same_url(entry.get("url"), prev.get("url")):
                 entry["api_key"] = prev["api_key"]
 
     old_notif = existing.get("notifications") if isinstance(existing.get("notifications"), dict) else {}
@@ -5834,8 +5973,9 @@ async def cancel_job(request):
     job_id = request.match_info["job_id"]
     if not re.fullmatch(r"[0-9a-f-]{8,64}", job_id):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
+    worker = str(request.query.get("worker") or "").strip()
     try:
-        await _engine(request).jobs.cancel(job_id)
+        await _engine_for_backend_async(request, worker).jobs.cancel(job_id)
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
     return web.json_response({"cancelling": True})
@@ -5845,7 +5985,21 @@ async def downloader_log(request):
     ref = request.query.get("ref")
     if ref is not None and not re.fullmatch("[a-f0-9]{6,32}", ref):
         raise web.HTTPBadRequest(text="Invalid error reference")
-    log = _engine(request).system.tail(400, "\n")
+    worker = str(request.query.get("worker") or "").strip()
+    eng = _engine_for_backend_async(request, worker)
+    if worker:
+        try:
+            page = await eng.system.logs(policy=None)
+            lines = [
+                str(r.get("line") or f"{r.get('timestamp', '')} {r.get('level', '')} {r.get('message', '')}".strip())
+                for r in page.records[-400:]
+                if isinstance(r, Mapping)
+            ]
+            log = "\n".join(line for line in lines if line) or eng.system.tail(400, "\n")
+        except EngineError as e:
+            raise web.HTTPBadGateway(text=no_credentials(e))
+    else:
+        log = eng.system.tail(400, "\n")
     if ref:
         fragments = sonarr_sync.legacy_approval_fragments(log)
         matching = re.compile(rf"\bref {ref}\b", re.I)
@@ -5878,7 +6032,7 @@ async def stop_run(request):
     await asyncio.to_thread(stop_waiting, [run_id])
     if not job_id or (card.get("live") or {}).get("status") in sonarr_sync.TERMINAL:  # no job, or an ended try's
         return web.json_response({"stopping": True})
-    eng = _engine(request)
+    eng = _engine_for_backend_async(request, str(card.get("backend") or ""))
     try:
         await eng.jobs.cancel(job_id)
     except EngineError as e:
@@ -5972,12 +6126,12 @@ async def stop_job(request):
 
 
 def cancel_stop_attempt(
-    _backend_name: str | None,
+    backend_name: str | None,
     attempt_id: str,
     *,
     coordinator: JobCoordinator | None = None,
 ) -> None:
-    eng = _coord_engine(coordinator)
+    eng = sonarr_sync._engine_for_backend(str(backend_name or ""), coordinator)
     try:
         eng.jobs.cancel(attempt_id)
     except EngineError as error:
@@ -6070,7 +6224,8 @@ def stop_durable_children(
                     child,
                     store=store,
                     runs_dir=runs_dir,
-                    engine=active.engine,
+                    engine=active.engine if sonarr_sync._is_builtin_backend(submission.backend, active) else None,
+                    coordinator=active,
                 )
             )
             if observed.status == "unreachable":
@@ -6481,7 +6636,9 @@ async def answer_run(request):
             text="This download is no longer waiting for input. Reload the page to see its latest state."
         )
     try:
-        await _engine(request).jobs.submit_input(card["job_id"], answer)
+        await _engine_for_backend_async(request, str(card.get("backend") or "")).jobs.submit_input(
+            card["job_id"], answer
+        )
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
     return web.json_response({"sent": True})
@@ -13639,6 +13796,52 @@ async def test_downloader(request):
     return web.json_response({"services": count})
 
 
+async def test_worker(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    body = await json_object(request)
+    cfg = await asyncio.to_thread(read_config if is_default else (lambda: read_config(coord)))
+    saved_workers = [w for w in (sonarr_sync.load_settings(cfg).get("workers") or []) if isinstance(w, dict)]
+    local_downloads = sonarr_sync.DOWNLOADS if is_default else coord.settings_snapshot().downloads
+    raw_name = str(body.get("name") or "").strip()
+    raw_url = str(body.get("url") or "").strip()
+    service = str(body.get("service") or "").strip() or None
+    require_cdm = bool(body.get("require_cdm"))
+
+    if raw_name and not raw_url:
+        saved = next((w for w in saved_workers if w.get("name") == raw_name), None)
+        if saved is None:
+            raise web.HTTPNotFound(text=f"Unknown worker {raw_name}")
+        target = saved
+    else:
+        entry = {
+            "name": raw_name or "worker-probe",
+            "url": raw_url,
+            "api_key": body.get("api_key") or "",
+            "downloads": body.get("downloads") or "",
+        }
+        target = check_workers([entry], saved_workers)[0]
+
+    eng = RemoteWorkerEngine(
+        target["url"],
+        api_key=str(target.get("api_key") or ""),
+        name=str(target.get("name") or ""),
+    )
+    try:
+        verdict = await probe_worker(
+            eng,
+            service=service,
+            require_cdm=require_cdm,
+            local_downloads=local_downloads,
+            worker_downloads=str(target.get("downloads") or ""),
+        )
+    except Exception as exc:
+        raise web.HTTPBadGateway(text=no_credentials(exc)) from None
+    finally:
+        await eng.close()
+    return web.json_response(verdict.to_dict())
+
+
 # First-run setup needs this code, so whoever finds the page before its owner cannot claim
 # it. From SETUP_TOKEN, else made at start and printed to the container's log.
 SETUP_CODE = os.environ.get("SETUP_TOKEN") or secrets.token_urlsafe(9)
@@ -14030,14 +14233,21 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
                 job_id = entry.get("job_id")
                 if isinstance(job_id, str) and job_id:
                     backends.setdefault(job_id, str(entry.get("backend") or ""))
+        backend_name = (
+            child.attempt_backend
+            or (child.submission.backend if child.submission else "")
+            or backends.get(child.attempt_job_id or "")
+            or ""
+        )
         if is_default:
-            return sonarr_sync.probe_attempt(child, backends.get(child.attempt_job_id or ""))
+            return sonarr_sync.probe_attempt(child, backend_name)
         return sonarr_sync.probe_attempt(
             child,
-            backends.get(child.attempt_job_id or ""),
+            backend_name,
             store=active.job_store(),
             runs_dir=active.runs_dir(),
-            engine=active.engine,
+            engine=active.engine if sonarr_sync._is_builtin_backend(backend_name, active) else None,
+            coordinator=active,
         )
 
     try:
@@ -14172,6 +14382,7 @@ UI_ROUTES = [
     web.post("/api/setup/found", setup_found),
     web.post("/api/sonarr/test", test_sonarr),
     web.post("/api/downloader/test", test_downloader),
+    web.post("/api/workers/test", test_worker),
     web.get("/api/status", status),
     web.get("/api/service-checks", service_checks),
     web.post("/api/service-checks", start_service_check),

@@ -314,6 +314,46 @@ def _coord_auto_days(coordinator: JobCoordinator | None = None) -> float:
     return AUTO_DAYS if active is COORDINATOR else active.settings_snapshot().auto_days
 
 
+def _worker_configs(coordinator: JobCoordinator | None = None) -> dict[str, dict]:
+    raw = _coord_settings(coordinator).get("workers") or []
+    configs: dict[str, dict] = {}
+    for entry in raw:
+        if isinstance(entry, Mapping):
+            name = str(entry.get("name") or "").strip()
+            if name:
+                configs[name] = dict(entry)
+    return configs
+
+
+def _find_worker_config(backend_name: str, configs: Mapping[str, dict]) -> dict | None:
+    wanted = str(backend_name or "").strip()
+    if not wanted:
+        return None
+    if wanted in configs:
+        return configs[wanted]
+    lowered = wanted.lower()
+    return next((entry for key, entry in configs.items() if key.lower() == lowered), None)
+
+
+def _is_builtin_backend(backend_name: str, coordinator: JobCoordinator | None = None) -> bool:
+    active = current_coordinator(coordinator)
+    name = str(backend_name or "").strip()
+    if not name:
+        return True
+    if name in active._worker_overrides:
+        return False
+    return name == "serve" and _find_worker_config(name, _worker_configs(active)) is None
+
+
+def _engine_for_backend(backend_name: str = "", coordinator: JobCoordinator | None = None) -> SyncEngine:
+    active = current_coordinator(coordinator)
+    name = str(backend_name or "").strip()
+    if _is_builtin_backend(name, active):
+        return _coord_engine(active)
+    cfg = _find_worker_config(name, _worker_configs(active))
+    return active.worker_engine(name, worker_cfg=cfg)
+
+
 def _coord_active_runs(coordinator: JobCoordinator | None = None) -> set[str]:
     active = current_coordinator(coordinator)
     return EpisodeRun.active if active is COORDINATOR else active.active_runs
@@ -1179,11 +1219,12 @@ def recover_submission(
     store: jobs.JobStore | None = None,
     runs_dir: Path | None = None,
     engine: SyncEngine | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> jobs.AttemptObservation:
     active_store = store or job_store()
     active_runs_dir = runs_dir or RUNS_DIR
-    active_engine = engine or ENGINE
     try:
+        active_engine = engine or _engine_for_backend(submission.backend, coordinator)
         records = active_store.load()
         claimed = {identifier for job in records for other in job.children for identifier in other.attempt_history}
         if child:
@@ -1270,13 +1311,24 @@ def probe_attempt(
     store: jobs.JobStore | None = None,
     runs_dir: Path | None = None,
     engine: SyncEngine | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> jobs.AttemptObservation:
+    effective_backend = (
+        str(backend_name or "") or child.attempt_backend or (child.submission.backend if child.submission else "")
+    )
     if child.submission is not None:
-        return recover_submission(child.submission, child, store=store, runs_dir=runs_dir, engine=engine)
+        return recover_submission(
+            child.submission,
+            child,
+            store=store,
+            runs_dir=runs_dir,
+            engine=engine,
+            coordinator=coordinator,
+        )
     if not child.attempt_job_id:
         return jobs.AttemptObservation("missing")
-    active_engine = engine or ENGINE
     try:
+        active_engine = engine or _engine_for_backend(effective_backend, coordinator)
         record = active_engine.jobs.get(child.attempt_job_id)
     except EngineError as error:
         return jobs.AttemptObservation("missing" if _is_not_found(error) else "unreachable")
@@ -1636,9 +1688,11 @@ def _authentication_setup_lock(key: str) -> Iterator[None]:
 
 
 def _authentication_engine(name: str) -> SyncEngine:
-    if name:
-        raise ValueError("Remote downloader backends are not supported in single-process DownStream")
-    return _coord_engine()
+    if not name:
+        return _coord_engine()
+    if _find_worker_config(name, _worker_configs()) is None:
+        raise ValueError(f"Worker {name!r} is not configured")
+    return _engine_for_backend(name)
 
 
 def _authentication_engine_identity() -> str:
@@ -2227,6 +2281,7 @@ class EpisodeRun:
     failure_stage = ""
     failure_code = ""
     direct_output_dir: Path | None = None
+    attempt_generation: int | None = None
 
     def __init__(
         self,
@@ -2406,6 +2461,21 @@ class EpisodeRun:
             coordinator=self.coordinator,
         )
 
+    def verify_ownership(self) -> None:
+        batch = self.card.get("batch")
+        child = self.durable_child()
+        if not batch or not child:
+            return
+        if self.attempt_generation is None and not self.card.get("job_id"):
+            return
+        _coord_job_store(self.coordinator).verify_attempt_ownership(
+            batch,
+            child.id,
+            attempt_id=self.card.get("job_id"),
+            backend=str(self.card.get("backend") or ""),
+            generation=self.attempt_generation,
+        )
+
     def finish_durable(self, outcome: str, cause: str, auth_failed: bool) -> None:
         batch = self.card.get("batch")
         child = self.durable_child()
@@ -2414,12 +2484,21 @@ class EpisodeRun:
         coord = self.coordinator
         store = _coord_job_store(coord)
         held = batch in coord.paused_jobs or coord.pause_all_active
+        ownership = (
+            {
+                "expected_attempt_id": self.card.get("job_id"),
+                "expected_backend": str(self.card.get("backend") or ""),
+                "expected_generation": self.attempt_generation,
+            }
+            if self.attempt_generation is not None
+            else {}
+        )
         if outcome in ("downloaded", "kept", "import"):
-            store.complete_child(batch, child.id, paused=held)
+            store.complete_child(batch, child.id, paused=held, **ownership)
         elif outcome == "stopped":
-            store.stop_child(batch, child.id, paused=held)
+            store.stop_child(batch, child.id, paused=held, **ownership)
         elif outcome == "cancelled":
-            store.cancel_child(batch, child.id, paused=held)
+            store.cancel_child(batch, child.id, paused=held, **ownership)
         elif outcome in ("failed", "unavailable"):
             if self.card.get("unconfirmed_job"):
                 if getattr(current, "audio_batch", None) != batch or not (child.attempt_job_id or child.submission):
@@ -2433,7 +2512,7 @@ class EpisodeRun:
                 auth_failed=auth_failed,
             )
             with coord.jobs_lock:
-                job = store.fail_child(batch, child.id, failure, paused=held)
+                job = store.fail_child(batch, child.id, failure, paused=held, **ownership)
                 hold_siblings = failure.scope == "shared" and job.state in jobs.ACTIVE_JOB_STATES
                 if hold_siblings:
                     coord.paused_jobs.add(batch)
@@ -2465,13 +2544,22 @@ class EpisodeRun:
         self.set_authentication(None)
         if getattr(current, "run", None) is self:
             current.run = None
+        stale = outcome == "stale"
         try:
-            self.finish_durable(outcome, cause, auth_failed)
+            if not stale:
+                self.finish_durable(outcome, cause, auth_failed)
+        except jobs.AttemptConflict as conflict:
+            stale = True
+            cause = cause or str(conflict)
+            print(no_credentials(conflict), flush=True)
         except jobs.JobStoreError as error:
             print(no_credentials(error), flush=True)
             if batch := self.card.get("batch"):
                 with self.coordinator.jobs_lock:
                     self.coordinator.paused_jobs.add(batch)
+        if stale:
+            outcome = "stale"
+            self.card["stale_result"] = True
         self.card.update(cause=no_credentials(cause), detail=no_credentials(detail))
         if outcome in ("failed", "unavailable"):
             if self.failure_code:
@@ -2494,12 +2582,14 @@ class EpisodeRun:
                 for failed_service, result in stored_attempt_failures.items()
                 if failed_service and isinstance(result, dict) and isinstance(result.get("observed_at"), str)
             }
-            if isinstance(stored_attempt_failures, dict)
+            if isinstance(stored_attempt_failures, dict) and not stale
             else {}
         )
         service = self.card.get("service")
         backend = str(self.card.get("backend") or "")
-        if outcome in (
+        if stale:
+            self.card.pop("unconfirmed_job", None)
+        elif outcome in (
             "downloaded",
             "kept",
             "import",
@@ -2526,7 +2616,7 @@ class EpisodeRun:
             self.card.pop("auth_failures", None)
             self.card.pop("auth_failure_backends", None)
         self.card.pop("auth_attempt_failures", None)
-        if outcome in (
+        if not stale and outcome in (
             "downloaded",
             "import",
             "kept",
@@ -2534,35 +2624,37 @@ class EpisodeRun:
             (
                 _broadcast_episodes if self.coordinator is COORDINATOR else self.coordinator.broadcast_episodes_cache
             ).clear()
-        if outcome == "downloaded" and not self.card.get("childId"):
+        if not stale and outcome == "downloaded" and not self.card.get("childId"):
             drop_upgrade_find(
                 self.card.get("instance", ""),
                 self.card.get("tvdbId"),
                 self.card.get("sxxeyy"),
             )
-        self.fold_checks()
+        if not stale:
+            self.fold_checks()
         try:
             self.save()
-            try:
-                for validated_service, result in validations.items():
-                    record_authentication_observation(
-                        validated_service,
-                        result["backend"],
-                        "validated",
-                        result["observed_at"],
+            if not stale:
+                try:
+                    for validated_service, result in validations.items():
+                        record_authentication_observation(
+                            validated_service,
+                            result["backend"],
+                            "validated",
+                            result["observed_at"],
+                        )
+                    for failed_service, result in attempt_failures.items():
+                        record_authentication_observation(
+                            failed_service,
+                            result["backend"],
+                            "needs_user_action",
+                            result["observed_at"],
+                        )
+                except OSError as error:
+                    print(
+                        f"Could not persist authentication observation: {no_credentials(error)}",
+                        flush=True,
                     )
-                for failed_service, result in attempt_failures.items():
-                    record_authentication_observation(
-                        failed_service,
-                        result["backend"],
-                        "needs_user_action",
-                        result["observed_at"],
-                    )
-            except OSError as error:
-                print(
-                    f"Could not persist authentication observation: {no_credentials(error)}",
-                    flush=True,
-                )
         finally:
             # Only once its end is on disk: the page, told a run ended, reads the history at once; read between the two, a
             # card without an end that no run follows was "interrupted", and stayed so on the page (by mj23au, #17).
@@ -2695,6 +2787,149 @@ class JobFailed(Exception):
         self.status = status
         self.cause = cause or message
         self.error_code = error_code
+
+
+def configured_worker_for_service(
+    service: str,
+    config: Mapping | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> str:
+    """Return configured optional worker name for ``service``, else '' for built-in engine."""
+    coord = current_coordinator(coordinator)
+    cfg = (read_file() if coord is COORDINATOR else read_file(coord)) if config is None else config
+    defaults = cfg.get("service_defaults") if isinstance(cfg, Mapping) else None
+    if not isinstance(defaults, Mapping):
+        return ""
+    entry = defaults.get(service)
+    if not isinstance(entry, Mapping):
+        wanted = str(service or "").strip().lower()
+        entry = next(
+            (v for k, v in defaults.items() if isinstance(k, str) and k.strip().lower() == wanted),
+            None,
+        )
+    if not isinstance(entry, Mapping):
+        return ""
+    return str(entry.get("worker") or "").strip()
+
+
+def seen_by_worker(backend_name: str, folder: Path, coordinator: JobCoordinator | None = None) -> str:
+    """Map local ``folder`` to the path seen by ``backend_name`` (or built-in downloader)."""
+    coord = current_coordinator(coordinator)
+    with on_coordinator(coord):
+        if _is_builtin_backend(backend_name, coord):
+            return seen_by("downloader_downloads", folder, _coord_settings(coord))
+        cfg = _find_worker_config(backend_name, _worker_configs(coord))
+        if cfg is None:
+            raise JobFailed(f"Worker {backend_name} is not configured", error_code="WORKER_UNAVAILABLE")
+        root = _coord_downloads(coord).resolve()
+        target = folder.resolve()
+        if not target.is_relative_to(root):
+            raise JobFailed(
+                f"Output path {folder} is outside the shared downloads folder",
+                error_code="INVALID_OUTPUT_PATH",
+            )
+        configured = str(cfg.get("downloads") or "").strip()
+        if configured:
+            base = configured.rstrip("/\\")
+            if target == root:
+                return base or "/"
+            suffix = target.relative_to(root).as_posix()
+            return f"{base}/{suffix}"
+        return seen_by("downloader_downloads", folder, _coord_settings(coord))
+
+
+def _local_path_from_worker(
+    backend_name: str,
+    reported_path: str,
+    coordinator: JobCoordinator | None = None,
+) -> Path | None:
+    """Translate a worker-reported file or folder path back into local DOWNLOADS space."""
+    coord = current_coordinator(coordinator)
+    root = _coord_downloads(coord).resolve()
+    raw = str(reported_path or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+    prefixes: list[str] = []
+    if backend_name:
+        if cfg := _find_worker_config(backend_name, _worker_configs(coord)):
+            if worker_dl := str(cfg.get("downloads") or "").strip().replace("\\", "/").rstrip("/"):
+                prefixes.append(worker_dl)
+    if dl_root := str(_coord_settings(coord).get("downloader_downloads") or "").strip().replace("\\", "/").rstrip("/"):
+        prefixes.append(dl_root)
+    prefixes.append(str(root).replace("\\", "/").rstrip("/"))
+    for prefix in prefixes:
+        if raw == prefix:
+            return root
+        if raw.startswith(prefix + "/"):
+            rel = raw.removeprefix(prefix + "/")
+            candidate = root / rel
+            if ".." in candidate.parts:
+                return None
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError):
+                return None
+            if resolved.is_relative_to(root):
+                return candidate
+    return None
+
+
+def resolve_worker(
+    service: str,
+    config: Mapping | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
+    require_service: bool = True,
+) -> tuple[str, SyncEngine]:
+    """Return ``(worker_name, engine)`` for ``service``, validating health, drain, and service support."""
+    coord = current_coordinator(coordinator)
+    worker_name = configured_worker_for_service(service, config, coordinator=coord)
+    if not worker_name:
+        return "", _coord_engine(coord)
+    cfg = _find_worker_config(worker_name, _worker_configs(coord))
+    if cfg is None:
+        raise JobFailed(f"Worker {worker_name} is not configured", error_code="WORKER_UNAVAILABLE")
+    worker_name = str(cfg.get("name") or worker_name)
+    if cfg.get("enabled") is False:
+        raise JobFailed(f"Worker {worker_name} is disabled", error_code="WORKER_DISABLED")
+    eng = _engine_for_backend(worker_name, coord)
+    try:
+        health = eng.system.health()
+    except EngineError as exc:
+        raise JobFailed(
+            f"Worker {worker_name} is unreachable: {no_credentials(exc)}",
+            error_code="WORKER_UNHEALTHY",
+        ) from exc
+    if health.status != "ok":
+        raise JobFailed(
+            f"Worker {worker_name} is unhealthy ({health.status})",
+            error_code="WORKER_UNHEALTHY",
+        )
+    if health.draining:
+        raise JobFailed(
+            f"Worker {worker_name} is draining",
+            error_code="WORKER_UNHEALTHY",
+        )
+    if require_service:
+        try:
+            catalogue = eng.catalogue.list_services()
+        except EngineError as exc:
+            raise JobFailed(
+                f"Worker {worker_name} service check failed: {no_credentials(exc)}",
+                error_code="WORKER_UNHEALTHY",
+            ) from exc
+        tags = {
+            str(item.get("tag") or "").strip().upper()
+            for item in (catalogue.services or [])
+            if isinstance(item, Mapping)
+        }
+        if service.strip().upper() not in tags:
+            raise JobFailed(
+                f"Worker {worker_name} does not expose service {service}",
+                error_code="WORKER_CAPABILITY",
+            )
+    return worker_name, eng
 
 
 FILE_CODEC = re.compile(r"\.(H\.?264|H\.?265|H\.?266|x264|x265|AVC|HEVC|AV1|VP9)\.", re.IGNORECASE)
@@ -3058,6 +3293,16 @@ def download_slot(server: str, run: EpisodeRun | None = None, *, coordinator: Jo
     coord = coordinator or (run.coordinator if isinstance(run, EpisodeRun) else current_coordinator())
     job = slot_job(run)
     batch = run.card.get("batch") if run else None
+
+    def _slot_limit() -> int:
+        if server:
+            cfg = _find_worker_config(server, _worker_configs(coord))
+            if cfg is not None:
+                worker_limit = int(cfg.get("max_concurrent") or 0)
+                if worker_limit > 0:
+                    return worker_limit
+        return int(_coord_settings(coord).get("downloads_at_once") or 0)
+
     with coord.download_slot(
         server,
         job=job,
@@ -3066,7 +3311,7 @@ def download_slot(server: str, run: EpisodeRun | None = None, *, coordinator: Jo
         kind=run.card.get("kind") if run else None,
         has_job_id=bool(run and run.card.get("job_id")),
         is_episode_run=isinstance(run, EpisodeRun),
-        limit_provider=lambda: int(_coord_settings(coord).get("downloads_at_once") or 0),
+        limit_provider=_slot_limit,
         on_wait=(
             (
                 lambda limit: run.say(
@@ -3093,14 +3338,25 @@ def run_job(
     job_id: str | None = None,
     *,
     coordinator: JobCoordinator | None = None,
+    backend: str | None = None,
 ) -> list[str]:
-    """Hand the download to the embedded Engine and follow it to the end, drawing its progress in the
-    run's log. Returns the files it made. With a job_id: that Job, already on the Engine, followed again."""
+    """Hand the download to the embedded Engine (or configured worker) and follow it to the end, drawing its
+    progress in the run's log. Returns the files it made. With a job_id: that Job, already on the Engine, followed again."""
     coord = coordinator or (run.coordinator if isinstance(run, EpisodeRun) else current_coordinator())
-    slot_ctx = download_slot("", run) if coord is COORDINATOR else download_slot("", run, coordinator=coord)
+    backend_name = str(
+        backend if backend is not None else ((run.card.get("backend") if isinstance(run, EpisodeRun) else "") or "")
+    )
+    slot_ctx = (
+        download_slot(backend_name, run)
+        if coord is COORDINATOR
+        else download_slot(backend_name, run, coordinator=coord)
+    )
     with slot_ctx:
         try:
-            return follow_job(_coord_engine(coord), payload, run, poll, job_id)
+            eng = _engine_for_backend(backend_name, coord)
+            if backend_name and not _is_builtin_backend(backend_name, coord):
+                return follow_job(eng, payload, run, poll, job_id, backend=backend_name)
+            return follow_job(eng, payload, run, poll, job_id)
         finally:
             if run:
                 run.set_approval(None)
@@ -3114,8 +3370,9 @@ def unconfirmed_still_on(run: EpisodeRun | None) -> str | None:
     if not pending.get("job_id"):
         return None
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    backend_name = str(pending.get("backend") or (run.card.get("backend") if run else "") or "")
     try:
-        record = _coord_engine(coord).jobs.get(pending["job_id"])
+        record = _engine_for_backend(backend_name, coord).jobs.get(pending["job_id"])
         if stopping_worker(record):
             return pending["job_id"]
         status = record.get("status")
@@ -3188,13 +3445,22 @@ def check_stop_before_submit(run: EpisodeRun | None) -> None:
             raise JobFailed("Stopped before it started", "cancelled")
 
 
-def submit_job(engine: SyncEngine, payload: dict, run: EpisodeRun | None) -> str:
+def submit_job(
+    engine: SyncEngine,
+    payload: dict,
+    run: EpisodeRun | None,
+    *,
+    backend: str = "",
+) -> str:
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    backend_name = str(backend or ((run.card.get("backend") if isinstance(run, EpisodeRun) else "") or ""))
     batch = str(run.card.get("batch") or "") if isinstance(run, EpisodeRun) else ""
     child = run.durable_child() if batch and run is not None else None
     store = _coord_job_store(coord) if child else None
     if child and child.state in jobs.TERMINAL_CHILD_STATES:
         raise JobFailed("Stopped before it started", "cancelled")
+    if isinstance(run, EpisodeRun):
+        run.card.pop("job_id", None)
     if isinstance(run, EpisodeRun) and run.direct_output_dir is not None:
         # The slot or a retry may have waited since this folder was first checked.
         run.failure_stage = "output_path"
@@ -3203,14 +3469,19 @@ def submit_job(engine: SyncEngine, payload: dict, run: EpisodeRun | None) -> str
     submission = None
     if store and child and payload.get("output_dir") and payload.get("title_id"):
         submission = jobs.Submission(
-            "",
+            backend_name,
             str(payload["service"]),
             str(payload["title_id"]),
             str(payload["output_dir"]),
             tuple(payload.get("wanted") or ()),
             datetime.now(timezone.utc),
         )
-        store.set_child_submission(batch, child.id, submission)
+        updated_sub = store.set_child_submission(batch, child.id, submission)
+        if isinstance(run, EpisodeRun):
+            sub_child = next((c for c in updated_sub.children if c.id == child.id), None)
+            if sub_child is not None:
+                run.attempt_generation = sub_child.attempt_generation
+                run.card["attempt_generation"] = sub_child.attempt_generation
     check_stop_before_submit(run)
     try:
         opts = {k: v for k, v in payload.items() if k not in ("service", "title_id")}
@@ -3234,13 +3505,18 @@ def submit_job(engine: SyncEngine, payload: dict, run: EpisodeRun | None) -> str
     job_id = job_id.strip()
     if store and child and run is not None:
         try:
-            store.start_child_attempt(batch, child.id, job_id, backend="")
+            updated = store.start_child_attempt(batch, child.id, job_id, backend=backend_name)
+            updated_child = next((c for c in updated.children if c.id == child.id), None)
+            run.attempt_generation = updated_child.attempt_generation if updated_child else child.attempt_generation
+            run.card["backend"] = backend_name
+            if run.attempt_generation is not None:
+                run.card["attempt_generation"] = run.attempt_generation
         except jobs.JobStoreError:
             try:
                 engine.jobs.cancel(job_id)
             except EngineError:
                 run.card["unconfirmed_job"] = {
-                    "backend": "",
+                    "backend": backend_name,
                     "job_id": job_id,
                 }
                 run.save()
@@ -3283,9 +3559,13 @@ def follow_job(
     run: EpisodeRun | None,
     poll: float,
     job_id: str | None = None,
+    *,
+    backend: str = "",
 ) -> list[str]:
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
-    root = (work_root() if coord is COORDINATOR else work_root(coord)) if run else None
+    backend_name = str(backend or ((run.card.get("backend") if isinstance(run, EpisodeRun) else "") or ""))
+    is_remote_worker = not _is_builtin_backend(backend_name, coord)
+    root = (work_root() if coord is COORDINATOR else work_root(coord)) if (run and not is_remote_worker) else None
     before, work = task_folders(root), None
     asked = payload.get("vcodec") or []  # one codec asked: the video's, until the file says which came
     codec = CODEC_NAMES.get(str(asked[0]).replace(".", "").lower(), str(asked[0])) if len(asked) == 1 else ""
@@ -3294,9 +3574,19 @@ def follow_job(
         trace(f"engine still has job {job_id}: followed again")
         if run:
             run.card.pop("unconfirmed_job", None)  # confirmed: it answers again
+            if isinstance(run, EpisodeRun) and run.card.get("batch") and (child := run.durable_child()):
+                run.attempt_generation = child.attempt_generation
+                if child.attempt_backend and not backend_name:
+                    backend_name = child.attempt_backend
+                    run.card["backend"] = backend_name
+                if run.attempt_generation is not None:
+                    run.card["attempt_generation"] = run.attempt_generation
     else:
         check_stop_before_submit(run)
-        job_id = submit_job(engine, payload, run)
+        if backend_name and not _is_builtin_backend(backend_name, coord):
+            job_id = submit_job(engine, payload, run, backend=backend_name)
+        else:
+            job_id = submit_job(engine, payload, run)
         trace(f"engine took it as job {job_id}")
     if run:  # what Activity's Stop button cancels; the figures, this job's from now (an ended try's: not cancelled)
         run.card["job_id"], run.card["live"] = job_id, {}
@@ -3318,7 +3608,7 @@ def follow_job(
 
     def uncertain_stop(reason="No download progress for ten minutes.") -> None:
         if run:
-            run.card["unconfirmed_job"] = {"backend": "", "job_id": job_id}
+            run.card["unconfirmed_job"] = {"backend": backend_name, "job_id": job_id}
             run.save()
         if work is not None:
             work_claimed.pop(work, None)
@@ -3339,7 +3629,7 @@ def follow_job(
         except EngineError as refused:
             if run and not _is_not_found(refused):
                 run.card["unconfirmed_job"] = {
-                    "backend": "",
+                    "backend": backend_name,
                     "job_id": job_id,
                 }
                 run.save()
@@ -3593,6 +3883,8 @@ def follow_job(
             run.card["effective_no_mux"] = True
         else:
             run.card.pop("effective_no_mux", None)
+        if isinstance(params, dict) and isinstance(params.get("output_dir"), str) and params["output_dir"]:
+            run.card["reported_output_dir"] = params["output_dir"]
     if run and (made := codec_in(" ".join(Path(f).name for f in files))):  # the codec it came in, over the one asked
         run.card["tracks"] = [
             {
@@ -3724,6 +4016,7 @@ def reconcile_unconfirmed_pause(run: EpisodeRun, batch: str) -> str | None:
     if attempt_id and child.attempt_job_id is None:
         updated = store.start_child_attempt(batch, child.id, attempt_id, backend=backend_name)
         child = next(item for item in updated.children if item.id == child.id)
+        run.attempt_generation = child.attempt_generation
     _coord_pause_job(batch, True, coordinator=coord)
     run.save()
     if not _coord_await_job_resume(run, batch, coordinator=coord):
@@ -3736,6 +4029,7 @@ def reconcile_unconfirmed_pause(run: EpisodeRun, batch: str) -> str | None:
         raise JobFailed("Stopped before it started", "cancelled")
     updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
     current_child = next(item for item in updated.children if item.id == child.id)
+    run.attempt_generation = current_child.attempt_generation
     run.card.pop("unconfirmed_job", None)
     run.save()
     if current_child.state == "failed":
@@ -3758,6 +4052,7 @@ def run_job_retrying(
     sleep=time.sleep,
     *,
     job_id: str | None = None,
+    backend: str | None = None,
 ) -> list[str]:
     """run_job, tried again after 30 s then 2 min when it failed on the network or a service
     hiccup (a timeout, a 502...), after 1, 3 then 10 min when serve itself did not answer; at once, without them,
@@ -3766,13 +4061,22 @@ def run_job_retrying(
     # the slot held from try to try: a download serve never confirmed stopped may still run there (#118)
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     while True:
+        slot_backend = str(backend if backend is not None else ((run.card.get("backend") if run else "") or ""))
+        if isinstance(run, EpisodeRun) and not slot_backend and (child := run.durable_child()):
+            slot_backend = child.attempt_backend or (child.submission.backend if child.submission else "")
         try:
             slot_ctx = (
-                (download_slot("", run) if coord is COORDINATOR else download_slot("", run, coordinator=coord))
+                (
+                    download_slot(slot_backend, run)
+                    if coord is COORDINATOR
+                    else download_slot(slot_backend, run, coordinator=coord)
+                )
                 if run
                 else contextlib.nullcontext()
             )
             with slot_ctx:
+                if slot_backend and not _is_builtin_backend(slot_backend, coord):
+                    return retrying(payload, run, sleep, job_id=job_id, backend=slot_backend)
                 return retrying(payload, run, sleep, job_id=job_id)
         except PendingSubmissionUnreachable as error:
             if run is None:
@@ -3798,21 +4102,40 @@ def run_job_retrying(
                 raise ResubmitAdoptedAttempt from None
 
 
-def retrying(payload: dict, run: EpisodeRun | None, sleep, *, job_id: str | None = None) -> list[str]:
+def retrying(
+    payload: dict,
+    run: EpisodeRun | None,
+    sleep,
+    *,
+    job_id: str | None = None,
+    backend: str | None = None,
+) -> list[str]:
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     subs_tried, tries, proxy_tries = False, 0, 0
     observing = job_id is not None
     while True:
         try:
+            active_backend = str(backend if backend is not None else ((run.card.get("backend") if run else "") or ""))
             job_id = job_id or unconfirmed_still_on(run)
+            if job_id and run and isinstance(run.card.get("unconfirmed_job"), dict):
+                active_backend = str(run.card["unconfirmed_job"].get("backend") or active_backend)
             if isinstance(run, EpisodeRun) and (batch := run.card.get("batch")) and (child := run.durable_child()):
                 if child.attempt_job_id and child.attempt_job_id == run.ended_attempt:
                     _coord_job_store(coord).clear_child_attempt(batch, child.id, child.attempt_job_id)
                 elif child.attempt_job_id:
                     job_id = child.attempt_job_id
+                    active_backend = child.attempt_backend or active_backend
                 elif child.submission:
                     job_id = reconcile_pending_submission(run, batch, child, child.submission)
-            return run_job(payload, run, job_id=job_id) if job_id else run_job(payload, run)
+                    active_backend = child.submission.backend or active_backend
+            use_backend_kw = bool(active_backend and not _is_builtin_backend(active_backend, coord))
+            if job_id:
+                return (
+                    run_job(payload, run, job_id=job_id, backend=active_backend)
+                    if use_backend_kw
+                    else run_job(payload, run, job_id=job_id)
+                )
+            return run_job(payload, run, backend=active_backend) if use_backend_kw else run_job(payload, run)
         except (JobFailed, EngineError) as e:
             cause = getattr(e, "cause", str(e))
             if observing or (
@@ -4668,7 +4991,7 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
     missed = known.get(f"miss:{key}") or {}
     if not pasted and not manual and time.time() - float(missed.get("at") or 0) < PROGRAMME_RETRY:
         raise Unmatched(missed.get("why") or "Not found on the service")  # searched less than a day ago: not again yet
-    active_engine = _coord_engine(coord)
+    _, active_engine = resolve_worker(show["service"], config, coordinator=coord, require_service=not pasted)
     try:
         return find_programme(
             show,
@@ -4847,10 +5170,12 @@ def download_request(
     }
 
 
-def setup_of(request: dict, engine: SyncEngine | None = None) -> dict:
+def setup_of(request: dict, engine: SyncEngine | None = None, *, backend: str = "") -> dict:
     """What Activity shows of a download before the Engine says more: where it runs, the proxy asked, command."""
     if request.get("remote"):
         via = f"remote server {request['server']}" if request.get("server") else "remote server"
+    elif backend:
+        via = f"worker {backend}"
     else:
         via = "this computer"
     proxy = "none" if request.get("no_proxy") else options.HIDDEN.sub("//***@", str(request.get("proxy") or "")) or None
@@ -5572,32 +5897,37 @@ def abandon_retained_audio_attempt(
         return True
     coord = current_coordinator()
     store = _coord_job_store(coord)
-    engine = _coord_engine(coord)
     runs_dir = _coord_runs_dir(coord)
     if child.submission is not None:
-        observed = recover_submission(child.submission, child, store=store, runs_dir=runs_dir, engine=engine)
+        sub_backend = child.submission.backend
+        eng = _engine_for_backend(sub_backend, coord)
+        observed = recover_submission(
+            child.submission, child, store=store, runs_dir=runs_dir, engine=eng, coordinator=coord
+        )
         if observed.status == "unreachable":
             return False
         if observed.attempt_id and observed.status in ("queued", "downloading"):
             try:
-                engine.jobs.cancel(observed.attempt_id)
+                eng.jobs.cancel(observed.attempt_id)
             except EngineError as error:
                 if not _is_not_found(error):
                     store.start_child_attempt(
                         batch,
                         child.id,
                         observed.attempt_id,
-                        backend="",
+                        backend=sub_backend,
                     )
                     return False
         store.set_child_submission(batch, child.id, None)
     elif child.attempt_job_id is not None:
-        observed = probe_attempt(child, backend_name, store=store, runs_dir=runs_dir, engine=engine)
+        attempt_backend = child.attempt_backend or backend_name
+        eng = _engine_for_backend(attempt_backend, coord)
+        observed = probe_attempt(child, attempt_backend, store=store, runs_dir=runs_dir, engine=eng, coordinator=coord)
         if observed.status == "unreachable":
             return False
         if observed.status in ("queued", "downloading"):
             try:
-                engine.jobs.cancel(child.attempt_job_id)
+                eng.jobs.cancel(child.attempt_job_id)
             except EngineError as error:
                 if not _is_not_found(error):
                     return False
@@ -5687,10 +6017,12 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
             (
                 out / AUDIO_ADD
             ).touch()  # until the joined file is whole: what a stop leaves here is cleared at the next start
-            run.card["backend"] = ""
+            run.card["backend"] = (
+                durable.attempt_backend or (durable.submission.backend if durable.submission else "") if durable else ""
+            )
             need_submit = True
             if batch and durable and observing:
-                resumed = resume_durable_attempt(run, batch, durable, "")
+                resumed = resume_durable_attempt(run, batch, durable, str(run.card["backend"] or ""))
                 if resumed == "finished":
                     return "handled"
                 if resumed == "downloaded":
@@ -5710,11 +6042,14 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
                     run.finish("stopped")
                     return "handled"
             if need_submit:
-                run.card["backend"] = ""
+                backend_name, active_engine = resolve_worker(show["service"], config, coordinator=coord)
+                run.card["backend"] = backend_name
                 shutil.rmtree(out, ignore_errors=True)
                 out.mkdir(parents=True, exist_ok=True)
                 (out / AUDIO_ADD).touch()
-                request = download_request(show, config, service_sxxeyy, out, _coord_engine(coord))
+                request = download_request(show, config, service_sxxeyy, out, active_engine)
+                if backend_name:
+                    request["output_dir"] = seen_by_worker(backend_name, out, coord)
                 for k in (
                     "video_only",
                     "subs_only",
@@ -5727,8 +6062,13 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
                 ):
                     request.pop(k, None)
                 request.update(audio_only=True, a_lang=[want])
-                run_job_retrying(request, run)
-            run.observe_authentication(show["service"], "", "validated")
+                if backend_name and not _is_builtin_backend(backend_name, coord):
+                    run_job_retrying(request, run, backend=backend_name)
+                else:
+                    run_job_retrying(request, run)
+                run.observe_authentication(show["service"], backend_name, "validated")
+            else:
+                run.observe_authentication(show["service"], str(run.card.get("backend") or ""), "validated")
             got[:] = videos_in(out) + [f for f in out.rglob("*.mka")]
             if not got:
                 raise RuntimeError(f"No {want} audio came from {show['service']}")
@@ -5750,6 +6090,7 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
                 raise RuntimeError(
                     f"The download folder {out.name} holds a link or a file with the same name as the library's file, so the audio was not added"
                 )
+            run.verify_ownership()
             run.step("joining")
             mine, theirs = default_flags(mkv_tracks(have), mkv_tracks(got[0]), want)
             cmd = [
@@ -5808,6 +6149,9 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
                 f"The {want} audio track was added to the file.",
             )
             return "added"
+        except jobs.AttemptConflict as conflict:
+            run.finish("stale", no_credentials(conflict))
+            return "handled"
         except jobs.JobStoreError:
             raise
         except (
@@ -6061,7 +6405,9 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
         return ""
     hybrid = any(step.get("range") == "HYBRID" for step in ladder["steps"])
     dv = hybrid and (generate_dv_of(show, config) if generate_dv is None else generate_dv)
-    backend = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("backend") or ""
+    backend = configured_worker_for_service(show["service"], config) or (
+        ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("backend") or ""
+    )
     judged = [
         ladder["name"],
         ladder["steps"],
@@ -6079,7 +6425,9 @@ def generate_dv_of(show: dict, config: dict) -> bool:
     try:
         if options.to_params(stacked(show, config)[0], options.dl_specs()).get("generate_dv"):
             return True
-        return bool(options.from_dl_config(ENGINE.system.config().dl, show["service"]).get("generate_dv"))
+        worker = configured_worker_for_service(show["service"], config)
+        eng = _engine_for_backend(worker) if worker else _coord_engine()
+        return bool(options.from_dl_config(eng.system.config().dl, show["service"]).get("generate_dv"))
     except (EngineError, requests.RequestException, ValueError):
         return False
 
@@ -6518,6 +6866,7 @@ def import_episode(
     *,
     covered: list[dict] | None = None,
     replace_all: bool = False,
+    verify_ownership: Callable[[], None] | None = None,
 ) -> None:
     """Import by series and episode id: Sonarr need not recognise the file name.
 
@@ -6564,6 +6913,10 @@ def import_episode(
     # One import at a time per Sonarr: several big files moved at once make it answer too late (by mj23au, #10);
     # the downloads still run side by side
     with IMPORT_LOCKS.setdefault(sonarr_url(), threading.Lock()):
+        if verify_ownership is not None:
+            verify_ownership()
+        elif isinstance(active_run := getattr(current, "run", None), EpisodeRun):
+            active_run.verify_ownership()
         # The library may have changed while another import held this instance's lock.
         before = {}
         for member in group:
@@ -7439,22 +7792,26 @@ def wait_for_attempt(
 ) -> jobs.AttemptObservation | None:
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     is_default = coord is COORDINATOR
+    effective_backend = (
+        str(backend_name or "") or child.attempt_backend or (child.submission.backend if child.submission else "")
+    )
     while (
         observed := (
-            probe_attempt(child, backend_name)
-            if is_default
+            probe_attempt(child, effective_backend)
+            if is_default and _is_builtin_backend(effective_backend, coord)
             else probe_attempt(
                 child,
-                backend_name,
-                store=coord.job_store(),
-                runs_dir=coord.runs_dir(),
-                engine=coord.engine,
+                effective_backend,
+                store=None if is_default else coord.job_store(),
+                runs_dir=None if is_default else coord.runs_dir(),
+                engine=coord.engine if (_is_builtin_backend(effective_backend, coord) and not is_default) else None,
+                coordinator=coord,
             )
         )
     ).status == "unreachable":
         if child.attempt_job_id:
             run.card["unconfirmed_job"] = {
-                "backend": backend_name,
+                "backend": effective_backend,
                 "job_id": child.attempt_job_id,
             }
         _coord_pause_job(batch, True, coordinator=coord)
@@ -7471,20 +7828,25 @@ def reconcile_pending_submission(
     is_default = coord is COORDINATOR
     observed = (
         recover_submission(submission, child)
-        if is_default
+        if is_default and _is_builtin_backend(submission.backend, coord)
         else recover_submission(
             submission,
             child,
-            store=coord.job_store(),
-            runs_dir=coord.runs_dir(),
-            engine=coord.engine,
+            store=None if is_default else coord.job_store(),
+            runs_dir=None if is_default else coord.runs_dir(),
+            engine=coord.engine if (_is_builtin_backend(submission.backend, coord) and not is_default) else None,
+            coordinator=coord,
         )
     )
     if observed.status == "unreachable":
         raise PendingSubmissionUnreachable(batch)
     store = _coord_job_store(coord)
     if observed.attempt_id:
-        store.start_child_attempt(batch, child.id, observed.attempt_id, backend=submission.backend)
+        updated = store.start_child_attempt(batch, child.id, observed.attempt_id, backend=submission.backend)
+        current_child = next((item for item in updated.children if item.id == child.id), None)
+        if current_child is not None:
+            run.attempt_generation = current_child.attempt_generation
+            run.card["attempt_generation"] = current_child.attempt_generation
         run.card["backend"] = submission.backend
     else:
         store.set_child_submission(batch, child.id, None)
@@ -7495,13 +7857,24 @@ def resume_durable_attempt(
     run: EpisodeRun, batch: str, child: jobs.JobChild, backend_name: str
 ) -> Literal["submit", "finished", "downloaded"]:
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
-    observed = wait_for_attempt(run, batch, child, backend_name)
+    effective_backend = (
+        str(backend_name or "") or child.attempt_backend or (child.submission.backend if child.submission else "")
+    )
+    observed = wait_for_attempt(run, batch, child, effective_backend)
     if observed is None:
         run.finish("stopped")
         return "finished"
     store = _coord_job_store(coord)
     updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
     current_child = next(item for item in updated.children if item.id == child.id)
+    run.attempt_generation = current_child.attempt_generation
+    if current_child.attempt_generation:
+        run.card["attempt_generation"] = current_child.attempt_generation
+    effective_backend = (
+        current_child.attempt_backend
+        or (current_child.submission.backend if current_child.submission else "")
+        or effective_backend
+    )
     run.card.pop("unconfirmed_job", None)
     if current_child.state == "failed":
         if current_child.failure_scope == "shared" and updated.state in jobs.ACTIVE_JOB_STATES:
@@ -7520,9 +7893,12 @@ def resume_durable_attempt(
             return "submit"
         run.finish("stopped")
         return "finished"
-    run.card.update(backend=backend_name, job_id=current_child.attempt_job_id)
+    run.card.update(backend=effective_backend, job_id=current_child.attempt_job_id)
     try:
-        files = run_job_retrying({}, run, job_id=current_child.attempt_job_id)
+        if effective_backend and not _is_builtin_backend(effective_backend, coord):
+            files = run_job_retrying({}, run, job_id=current_child.attempt_job_id, backend=effective_backend)
+        else:
+            files = run_job_retrying({}, run, job_id=current_child.attempt_job_id)
         if run.card.get("childId"):
             if files:
                 run.card["output_files"] = files
@@ -7706,6 +8082,151 @@ def _prepare_direct_output(run: EpisodeRun, request: jobs.NormalizedJobRequest) 
     return out
 
 
+PUBLISH_LOCKS_GUARD = threading.Lock()
+PUBLISH_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _publish_lock(folder: Path) -> threading.Lock:
+    resolved = folder.resolve()
+    with PUBLISH_LOCKS_GUARD:
+        lock = PUBLISH_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            PUBLISH_LOCKS[resolved] = lock
+        return lock
+
+
+def _staging_root(coord: JobCoordinator) -> Path:
+    return _coord_downloads(coord).resolve() / ".downstream-staging"
+
+
+def _staging_has_files(staging: Path) -> bool:
+    try:
+        return staging.is_dir() and any(staging.iterdir())
+    except OSError:
+        return False
+
+
+def _reported_staging_dir(
+    reported_output_dir: object,
+    backend_name: str,
+    coord: JobCoordinator,
+) -> Path | None:
+    if not isinstance(reported_output_dir, str) or not reported_output_dir.strip():
+        return None
+    local = _local_path_from_worker(backend_name, reported_output_dir, coord)
+    if local is None:
+        return None
+    try:
+        staging_root = _staging_root(coord).resolve()
+        resolved = local.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == staging_root or not resolved.is_relative_to(staging_root):
+        return None
+    return local if local.is_dir() else None
+
+
+def _publish_staged_direct_outputs(
+    run: EpisodeRun,
+    staging: Path,
+    out: Path,
+    files: list[str],
+    remote_staging: str,
+    *,
+    require_video: bool,
+    no_mux: bool = False,
+    overwrite: bool = False,
+) -> list[str]:
+    """Validate staged outputs, enforce attempt ownership and destination locks, and publish atomically."""
+    if not files:
+        raise JobFailed("Downloader completed without reported output")
+    staging_resolved = staging.resolve()
+    prefix = remote_staging.replace("\\", "/").rstrip("/") + "/"
+    local_prefix = str(staging).replace("\\", "/").rstrip("/") + "/"
+    resolved_prefix = str(staging_resolved).replace("\\", "/").rstrip("/") + "/"
+    staged_entries: list[tuple[Path, Path]] = []
+    seen_rel: set[Path] = set()
+    found_video = False
+    for raw_name in files:
+        norm = str(raw_name).replace("\\", "/")
+        rel_text = norm
+        for candidate_prefix in (prefix, local_prefix, resolved_prefix):
+            if norm.startswith(candidate_prefix):
+                rel_text = norm.removeprefix(candidate_prefix)
+                break
+        if not rel_text or rel_text.startswith("/") or (len(rel_text) >= 2 and rel_text[1] == ":"):
+            raise JobFailed("Downloader reported no expected file in the output directory")
+        rel_path = Path(rel_text)
+        if ".." in rel_path.parts or not rel_path.parts:
+            raise JobFailed("Downloader reported no expected file in the output directory")
+        src = staging / rel_path
+        probe = staging
+        for part in rel_path.parts:
+            probe = probe / part
+            if probe.is_symlink():
+                raise JobFailed("Downloader reported no expected file in the output directory")
+        try:
+            src_resolved = src.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise JobFailed("Downloader reported no expected file in the output directory") from exc
+        if not src_resolved.is_relative_to(staging_resolved) or not src.is_file():
+            raise JobFailed("Downloader reported no expected file in the output directory")
+        if rel_path in seen_rel:
+            continue
+        seen_rel.add(rel_path)
+        found_video |= _is_direct_video_file(src, no_mux=no_mux)
+        staged_entries.append((rel_path, src))
+    if require_video and not found_video:
+        raise JobFailed("Downloader reported no expected file in the output directory")
+
+    coord = run.coordinator
+    downloads_root = _coord_downloads(coord)
+    target_dir = jobs.direct_output_path(str(out), downloads_root)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_resolved = target_dir.resolve()
+    backup_root = staging / ".backup"
+
+    with _publish_lock(target_dir):
+        run.verify_ownership()
+        target_dir = jobs.direct_output_path(str(out), downloads_root)
+        planned: list[tuple[Path, Path, Path]] = []
+        for rel_path, src in staged_entries:
+            dst = target_dir / rel_path
+            parent = target_dir
+            for part in rel_path.parts[:-1]:
+                parent = parent / part
+                if parent.is_symlink():
+                    raise JobFailed(f"Destination path uses a symbolic link: {parent.name}")
+            if dst.is_symlink() or (dst.parent.exists() and not dst.parent.resolve().is_relative_to(target_resolved)):
+                raise JobFailed(f"Destination path is invalid: {dst.name}")
+            if (dst.exists() or dst.is_symlink()) and not overwrite:
+                raise JobFailed(f"Destination file already exists: {dst.name}")
+            planned.append((rel_path, src, dst))
+
+        moved: list[tuple[Path, Path]] = []
+        backups: list[tuple[Path, Path]] = []
+        try:
+            for rel_path, src, dst in planned:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if overwrite and dst.exists():
+                    backup = backup_root / rel_path
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(dst, backup)
+                    backups.append((dst, backup))
+                os.replace(src, dst)
+                moved.append((src, dst))
+        except OSError as exc:
+            for src, dst in reversed(moved):
+                with contextlib.suppress(OSError):
+                    os.replace(dst, src)
+            for dst, backup in reversed(backups):
+                with contextlib.suppress(OSError):
+                    os.replace(backup, dst)
+            raise JobFailed(f"Failed to publish download atomically: {no_credentials(exc)}") from exc
+    return [str(dst) for _, _, dst in planned]
+
+
 def _submit_direct(
     run: EpisodeRun,
     request: jobs.NormalizedJobRequest,
@@ -7721,10 +8242,24 @@ def _submit_direct(
     effective = request.runtime_options()
     dl, own = effective["options"], effective["service_options"]
     assert isinstance(dl, dict) and isinstance(own, dict) and request.service
-    if "--cdm" not in dl and dl.get("--remote") is not True and (problem := no_cdm(request.service)):
-        run.failure_stage = "cdm"
-        raise JobFailed(problem)
-    remote = seen_by("downloader_downloads", out, _coord_settings(run.coordinator))
+    coord = run.coordinator
+    backend_name, active_engine = resolve_worker(request.service, coordinator=coord)
+    run.card["backend"] = backend_name
+    if "--cdm" not in dl and dl.get("--remote") is not True:
+        cdm_problem = no_cdm(request.service, engine=active_engine) if backend_name else no_cdm(request.service)
+        if cdm_problem:
+            run.failure_stage = "cdm"
+            raise JobFailed(cdm_problem)
+    existing_policy = str(dl.get("--existing-file-policy") or "").strip().lower()
+    use_staging = existing_policy != "skip"
+    staging: Path | None = None
+    if use_staging:
+        staging = _staging_root(coord) / run.id
+        staging.mkdir(parents=True, exist_ok=True)
+        remote = seen_by_worker(backend_name, staging, coord)
+        run.card["staging_dir"] = str(staging)
+    else:
+        remote = seen_by_worker(backend_name, out, coord)
     payload = {options.name_of(k): v for k, v in dl.items()}
     payload.update(
         service=request.service,
@@ -7736,17 +8271,41 @@ def _submit_direct(
         payload["wanted"] = [child.request.selector]
     run.card["command"] = options.command_line(payload)
     run.save()
-    files = run_job_retrying(payload, run)
-    return _direct_output_outcome(
-        files,
-        run.card.get("skipped_files") or [],
-        run.card.get("already_present") or [],
-        out,
-        remote,
-        require_video=require_video,
-        no_mux=no_mux or bool(run.card.get("effective_no_mux")),
-        skipped_titles=run.card.get("skipped_titles") or [],
-    )
+    try:
+        is_remote_worker = not _is_builtin_backend(backend_name, coord)
+        files = (
+            run_job_retrying(payload, run, backend=backend_name) if is_remote_worker else run_job_retrying(payload, run)
+        )
+        effective_no_mux = no_mux or bool(run.card.get("effective_no_mux"))
+        if use_staging and staging is not None and files and (_staging_has_files(staging) or is_remote_worker):
+            _publish_staged_direct_outputs(
+                run,
+                staging,
+                out,
+                files,
+                remote,
+                require_video=require_video,
+                no_mux=effective_no_mux,
+                overwrite=(existing_policy == "overwrite"),
+            )
+            return "downloaded", "", ""
+        out_remote = seen_by_worker(backend_name, out, coord) if use_staging else remote
+        with _publish_lock(out):
+            run.verify_ownership()
+            return _direct_output_outcome(
+                files,
+                run.card.get("skipped_files") or [],
+                run.card.get("already_present") or [],
+                out,
+                out_remote,
+                require_video=require_video,
+                no_mux=effective_no_mux,
+                skipped_titles=run.card.get("skipped_titles") or [],
+            )
+    finally:
+        if staging is not None and not run.card.get("unconfirmed_job"):
+            shutil.rmtree(staging, ignore_errors=True)
+            run.card.pop("staging_dir", None)
 
 
 def run_direct_child(
@@ -7764,24 +8323,61 @@ def run_direct_child(
             dl = request.runtime_options()["options"]
             require_video = not (isinstance(dl, dict) and any(dl.get(flag) for flag in NON_VIDEO_FLAGS))
             no_mux = bool(isinstance(dl, dict) and dl.get("--no-mux"))
-            run.card["backend"] = ""
+            existing_policy = (
+                str((dl.get("--existing-file-policy") if isinstance(dl, dict) else "") or "").strip().lower()
+            )
+            existing_backend = child.attempt_backend or (child.submission.backend if child.submission else "")
+            run.card["backend"] = existing_backend
             if child.attempt_job_id or child.submission:
-                recovered = resume_durable_attempt(run, batch, child, "")
+                recovered = resume_durable_attempt(run, batch, child, existing_backend)
                 if recovered == "finished":
                     return
                 out = _prepare_direct_output(run, request)
                 if recovered == "downloaded":
-                    remote = seen_by("downloader_downloads", out, _coord_settings(coord))
-                    outcome, cause, detail = _direct_output_outcome(
-                        run.card.get("output_files") or [],
-                        run.card.get("skipped_files") or [],
-                        run.card.get("already_present") or [],
-                        out,
-                        remote,
-                        require_video=require_video,
-                        no_mux=no_mux or bool(run.card.get("effective_no_mux")),
-                        skipped_titles=run.card.get("skipped_titles") or [],
-                    )
+                    active_backend = str(run.card.get("backend") or existing_backend)
+                    staging: Path | None = None
+                    if raw_staging := run.card.get("staging_dir"):
+                        candidate = Path(str(raw_staging))
+                        with contextlib.suppress(OSError, RuntimeError):
+                            if candidate.resolve().is_relative_to(_staging_root(coord)) and candidate.is_dir():
+                                staging = candidate
+                    if staging is None:
+                        staging = _reported_staging_dir(run.card.get("reported_output_dir"), active_backend, coord)
+                    if staging is not None and (
+                        _staging_has_files(staging) or not _is_builtin_backend(active_backend, coord)
+                    ):
+                        try:
+                            remote_staging = str(
+                                run.card.get("reported_output_dir") or seen_by_worker(active_backend, staging, coord)
+                            )
+                            _publish_staged_direct_outputs(
+                                run,
+                                staging,
+                                out,
+                                run.card.get("output_files") or [],
+                                remote_staging,
+                                require_video=require_video,
+                                no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+                                overwrite=(existing_policy == "overwrite"),
+                            )
+                            run.finish("downloaded", "", "")
+                        finally:
+                            shutil.rmtree(staging, ignore_errors=True)
+                            run.card.pop("staging_dir", None)
+                        return
+                    remote = seen_by_worker(active_backend, out, coord)
+                    with _publish_lock(out):
+                        run.verify_ownership()
+                        outcome, cause, detail = _direct_output_outcome(
+                            run.card.get("output_files") or [],
+                            run.card.get("skipped_files") or [],
+                            run.card.get("already_present") or [],
+                            out,
+                            remote,
+                            require_video=require_video,
+                            no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+                            skipped_titles=run.card.get("skipped_titles") or [],
+                        )
                     run.finish(outcome, cause, detail)
                     return
             else:
@@ -7790,6 +8386,8 @@ def run_direct_child(
                 run, request, child, out, require_video=require_video, no_mux=no_mux
             )
             run.finish(outcome, cause, detail)
+        except jobs.AttemptConflict as error:
+            run.finish("stale", no_credentials(error))
         except (JobFailed, OSError, EngineError, ValueError) as error:
             raw_code = getattr(error, "error_code", "")
             run.failure_code = raw_code.value if hasattr(raw_code, "value") else str(raw_code)
@@ -7917,6 +8515,11 @@ def _run_episodes_in_context(
     def finish(run: EpisodeRun, ep: dict, show: dict, out: Path, label: str, sxxeyy: str) -> None:
         """What follows a download: parts joined, the file named, its audio checked, Sonarr's import."""
         nonlocal failures
+        try:
+            run.verify_ownership()
+        except jobs.AttemptConflict as conflict:
+            run.finish("stale", no_credentials(conflict))
+            return
         if kind in ("auto", "burst"):  # a click says nothing of when it came out
             if not instance():  # the release time is learnt once, from the main Sonarr's tries
                 note_availability(ep, out, True, parse_time(run.card["started"]))
@@ -7975,6 +8578,9 @@ def _run_episodes_in_context(
                 import_episode(ep, out, replace, covered=group)
             else:
                 import_episode(ep, out, replace)
+        except jobs.AttemptConflict as conflict:
+            run.finish("stale", no_credentials(conflict))
+            return
         except Kept as e:
             # Deliberate: the library keeps its better (or equal) file; ours waits in the downloads folder.
             run.say(f"{label}: not imported, the library keeps its file: {e}")
@@ -8298,7 +8904,10 @@ def _run_episodes_in_context(
                 if numbering is not None or replace:
                     run.save()
                 if batch and durable and observing:
-                    outcome = resume_durable_attempt(run, batch, durable, "")
+                    existing_backend = durable.attempt_backend or (
+                        durable.submission.backend if durable.submission else ""
+                    )
+                    outcome = resume_durable_attempt(run, batch, durable, existing_backend)
                     if outcome == "downloaded":
                         if videos_in(out):
                             finish(run, ep, show, out, label, sxxeyy)
@@ -8400,14 +9009,18 @@ def _run_episodes_in_context(
                 def ask(wanted: str, profile: str = "", use: dict | None = None) -> None:
                     use = use or show  # the series as it downloads: its own service, or its fallback
                     run.card["backend"] = ""
+                    backend_name = ""
                     try:
                         # saved before anything below can end the attempt: a Retry of it asks the same again
                         if use.get("asked_video"):
                             run.card["video_override"] = use["asked_video"]
                         if use.get("asked_audio"):
                             run.card["audio_override"] = use["asked_audio"]
-                        active_engine = _coord_engine(coord)
+                        backend_name, active_engine = resolve_worker(use["service"], config, coordinator=coord)
+                        run.card["backend"] = backend_name
                         request = download_request(use, config, wanted, out, active_engine)
+                        if backend_name:
+                            request["output_dir"] = seen_by_worker(backend_name, out, coord)
                         if profile:  # a fallback profile, its login refused with the series' own
                             request["profile"] = profile
                         if (
@@ -8451,10 +9064,18 @@ def _run_episodes_in_context(
                                 or "none"
                             )
                         )  # no proxy password in the log
-                        run.card["setup"] = setup_of(request, active_engine)
+                        is_remote_worker = bool(backend_name and not _is_builtin_backend(backend_name, coord))
+                        run.card["setup"] = (
+                            setup_of(request, active_engine, backend=backend_name)
+                            if is_remote_worker
+                            else setup_of(request, active_engine)
+                        )
                         run.save()  # serve's run_job hands this to Activity, whose Stop action cancels it
                         try:
-                            run_job_retrying(request, run)
+                            if is_remote_worker:
+                                run_job_retrying(request, run, backend=backend_name)
+                            else:
+                                run_job_retrying(request, run)
                         except (JobFailed, EngineError) as err:
                             if (
                                 not listed_fallback
@@ -8465,17 +9086,24 @@ def _run_episodes_in_context(
                             ):
                                 raise
                             run.say(f"{label}: unlisted codec unavailable, trying the listed ladder step")
-                            run.card["setup"] = setup_of(listed_fallback, active_engine)
+                            run.card["setup"] = (
+                                setup_of(listed_fallback, active_engine, backend=backend_name)
+                                if is_remote_worker
+                                else setup_of(listed_fallback, active_engine)
+                            )
                             run.save()
-                            run_job_retrying(listed_fallback, run)
+                            if is_remote_worker:
+                                run_job_retrying(listed_fallback, run, backend=backend_name)
+                            else:
+                                run_job_retrying(listed_fallback, run)
                     except Missing:
-                        run.observe_authentication(use["service"], "", "validated")
+                        run.observe_authentication(use["service"], backend_name, "validated")
                         raise
                     except (JobFailed, EngineError, ValueError) as error:
                         if getattr(error, "error_code", "") == "AUTH_FAILED":
-                            run.observe_authentication(use["service"], "", "needs_user_action")
+                            run.observe_authentication(use["service"], backend_name, "needs_user_action")
                         raise
-                    run.observe_authentication(use["service"], "", "validated")
+                    run.observe_authentication(use["service"], backend_name, "validated")
 
                 missed = None  # its own service has it in none of the languages accepted: the fallback's turn
                 asked_from = show  # the service last asked, its own or its fallback: a sign-in retry asks it again

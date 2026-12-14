@@ -22586,3 +22586,117 @@ def test_bulk_retry_preserves_distinct_per_episode_settings(tmp_path, monkeypatc
         "audio": "fr",
         "extra": extra,
     }
+
+
+def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):
+    from aiohttp import web as aio_web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync as sync
+    import downstream.web.web as web
+
+    importlib.reload(sync)
+    importlib.reload(web)
+
+    saved_workers = [
+        {
+            "name": "eu-worker",
+            "url": "http://worker-eu.invalid:8786",
+            "api_key": "secret-worker-key",
+            "downloads": "/downloads",
+            "enabled": True,
+            "max_concurrent": 3,
+        }
+    ]
+    checked = web.check_workers(
+        [{"name": "eu-worker", "url": "http://worker-eu.invalid:8786/", "downloads": "/downloads/"}],
+        saved_workers,
+    )
+    assert checked == saved_workers
+
+    for bad in (
+        [{"name": "local", "url": "http://127.0.0.1:8786"}],
+        [{"name": "Embedded", "url": "http://127.0.0.1:8786"}],
+        [
+            {"name": "eu-worker", "url": "http://a:8786"},
+            {"name": "EU-WORKER", "url": "http://b:8786"},
+        ],
+        [{"name": "eu-worker", "url": "http://new-host.invalid:8786", "api_key": ""}],
+        [{"name": "badpath", "url": "http://127.0.0.1:8786", "downloads": "/dl/../escape"}],
+        [{"name": "badmax", "url": "http://127.0.0.1:8786", "max_concurrent": 99}],
+    ):
+        with pytest.raises(aio_web.HTTPBadRequest):
+            web.check_workers(bad, saved_workers)
+
+    with pytest.raises(aio_web.HTTPBadRequest) as err:
+        web.check_worker_name("unknown-w", saved_workers, "NF")
+    assert "unknown-w" in (err.value.text or "")
+
+    # Service defaults accept valid worker name and check_settings preserves omitted workers.
+    cfg = {
+        **web.read_config(),
+        "settings": {**web.read_config()["settings"], "workers": saved_workers},
+        "service_defaults": {"NF": {"options": {}, "service_options": {}, "worker": "eu-worker"}},
+    }
+    web.write_config(cfg)
+    shown = web.public_config(web.read_config())
+    assert "api_key" not in shown["settings"]["workers"][0]
+    assert shown["settings"]["workers"][0]["api_key_set"] is True
+    assert shown["service_defaults"]["NF"]["worker"] == "eu-worker"
+    preserved = web.check_settings({}, web.read_config()["settings"])
+    assert preserved["workers"] == saved_workers
+
+    # Live /api/workers/test endpoint probes healthy worker with saved key and rejects unknown worker / URL-change without key.
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    worker_app = aio_web.Application()
+
+    async def worker_health(request):
+        if request.headers.get("X-Secret-Key") == "secret-worker-key":
+            return aio_web.json_response({"status": "ok", "version": "6.1.0", "draining": False})
+        return aio_web.json_response({"error_code": "AUTH_FAILED"}, status=401)
+
+    async def worker_services(_):
+        return aio_web.json_response({"services": [{"tag": "NF"}]})
+
+    async def worker_devices(_):
+        return aio_web.json_response({"devices": [{"name": "l3"}]})
+
+    async def worker_cfg(_):
+        return aio_web.json_response({"config": {"directories": {"downloads": "/worker/dl"}}})
+
+    worker_app.router.add_get("/api/health", worker_health)
+    worker_app.router.add_get("/api/services", worker_services)
+    worker_app.router.add_get("/api/cdm/devices", worker_devices)
+    worker_app.router.add_get("/api/config", worker_cfg)
+
+    async def go():
+        async with TestServer(worker_app) as w_srv:
+            w_url = str(w_srv.make_url("")).rstrip("/")
+            stored = web.read_config()
+            stored["auth"] = {"password": web.hash_password("pw"), "secret": "s"}
+            stored["settings"]["downloads"] = str(dl_dir)
+            stored["settings"]["workers"] = [{**saved_workers[0], "url": w_url}]
+            web.write_config(stored)
+            async with TestClient(TestServer(web.app)) as client:
+                h = {"X-DownStream": "1"}
+                assert (await client.post("/api/login", json={"password": "pw"}, headers=h)).status == 200
+                r_ok = await client.post(
+                    "/api/workers/test",
+                    json={"name": "eu-worker", "service": "NF", "require_cdm": True},
+                    headers=h,
+                )
+                assert r_ok.status == 200
+                payload = await r_ok.json()
+                assert payload["ok"] is True and payload["services"] == ["NF"]
+                assert (
+                    await client.post(
+                        "/api/workers/test",
+                        json={"name": "eu-worker", "url": "http://127.0.0.1:9999"},
+                        headers=h,
+                    )
+                ).status == 400
+                assert (await client.post("/api/workers/test", json={"name": "missing"}, headers=h)).status == 404
+
+    asyncio.run(go())
