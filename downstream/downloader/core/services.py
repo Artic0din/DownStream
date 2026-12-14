@@ -60,8 +60,14 @@ def _scan_service_dirs(service_dirs: Iterable[Path]) -> tuple[list[Path], list[s
     return sorted(seen.values(), key=lambda x: x.parent.stem), shadowed
 
 
-def discover_candidate_service_paths(service_entries: Any, *, data_dir: Path | None = None) -> list[Path]:
-    """Discover candidate ``TAG/__init__.py`` paths without cloning repos or mutating live globals."""
+def discover_candidate_service_paths(
+    service_entries: Any, *, data_dir: Path | None = None, staged: Mapping[str, Path] | None = None
+) -> list[Path]:
+    """Discover candidate ``TAG/__init__.py`` paths without cloning repos or mutating live globals.
+
+    ``staged`` maps a clone dir name to a staged clone (``StagedServiceRepos.overrides``), which
+    stands in for the live clone of that repo.
+    """
     raw = list(service_entries) if isinstance(service_entries, (list, tuple)) else [service_entries]
     service_dirs: list[Path] = []
     base: Path | None = None
@@ -73,6 +79,9 @@ def discover_candidate_service_paths(service_entries: Any, *, data_dir: Path | N
             if base is None:
                 base = repos_base(raw, data_dir=data_dir)
             _, _, dest_name = parse_spec(entry)
+            if staged and dest_name in staged:
+                service_dirs.append(staged[dest_name])
+                continue
             dest = base / dest_name
             if dest.is_dir():
                 service_dirs.append(dest)
@@ -513,15 +522,19 @@ class CandidateServiceMetadata:
         self._aliases_cache: dict[str, tuple[str, ...]] = {}
 
     @classmethod
-    def from_directories(cls, directories: Any) -> CandidateServiceMetadata:
+    def from_directories(
+        cls, directories: Any, *, staged: Mapping[str, Path] | None = None
+    ) -> CandidateServiceMetadata:
         service_entries = getattr(directories, "services", None)
         if service_entries is None:
             return cls(())
         data_dir = getattr(directories, "data", None)
-        return cls(discover_candidate_service_paths(service_entries, data_dir=data_dir))
+        return cls(discover_candidate_service_paths(service_entries, data_dir=data_dir, staged=staged))
 
     @classmethod
-    def for_server_accounts(cls, directories: Any, *serves: Any) -> CandidateServiceMetadata | None:
+    def for_server_accounts(
+        cls, directories: Any, *serves: Any, staged: Mapping[str, Path] | None = None
+    ) -> CandidateServiceMetadata | None:
         """Discover and pre-resolve aliases for ``serve.server_accounts`` off the event loop."""
         if getattr(directories, "services", None) is None:
             return None
@@ -537,7 +550,7 @@ class CandidateServiceMetadata:
             )
         if not tags_to_resolve:
             return None
-        metadata = cls.from_directories(directories)
+        metadata = cls.from_directories(directories, staged=staged)
         for tag in dict.fromkeys(tags_to_resolve):
             metadata.get_tag(tag)
         return metadata
