@@ -1024,6 +1024,62 @@ def test_a_save_answered_after_leaving_leaves_nothing_unsaved(downstream, tmp_pa
     expect(page.get_by_role("button", name="Save")).to_be_disabled()
 
 
+def test_a_key_saved_after_leaving_downloads_leaves_nothing_unsaved(downstream, tmp_path, page: Page):
+    held = []
+    page.route(
+        re.compile(r"/api/ui/config$"),
+        lambda route: held.append(route) if route.request.method == "PUT" else route.fallback(),
+    )
+    server = visit(downstream, tmp_path, page, "settings/downloads")
+    main = page.get_by_role("main")
+    main.get_by_label("TMDB API Key").fill("a-new-tmdb-key")
+    page.get_by_role("button", name="Save").click()
+    while not held:
+        page.wait_for_timeout(20)
+    main.get_by_role("link", name="Settings", exact=True).click()  # left while the key is on its way
+    downloads = main.get_by_role("link", name=re.compile(r"^Downloads\b"))
+    expect(downloads).to_be_visible()
+    expect(downloads).not_to_contain_text("Unsaved")  # a key on its way counts as saved, as any other field does
+    held[0].continue_()
+    wait_until(lambda: server.config()["settings"].get("tmdb_api_key") == "a-new-tmdb-key")
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Services\b")).click()  # no leave prompt
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Settings\b")).click()
+    expect(downloads).not_to_contain_text("Unsaved")
+    downloads.click()
+    expect(main.get_by_label("TMDB API Key")).to_have_value("")  # saved: the key is not typed back in
+    expect(page.get_by_role("button", name="Save")).to_be_disabled()
+
+
+def test_a_restore_answered_after_going_back_leaves_no_draft(downstream, tmp_path, page: Page):
+    held = []
+    page.route(re.compile(r"/api/restore$"), lambda route: held.append(route))
+    server = visit(downstream, tmp_path, page, "settings/connections")
+    text = page.request.post(f"{server.url}/api/backup", headers=HEADERS, data={"password": PASSWORD}).json()["text"]
+    (tmp_path / "plain.yaml").write_text(text)
+    main = page.get_by_role("main")
+    main.get_by_label("Cache Folder").fill("/srv/cache-before-restore")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    main.get_by_role("link", name=re.compile(r"^Maintenance\b")).click()
+    page.get_by_role("button", name="Restore From Backup").click()
+    sheet = page.get_by_role("dialog")
+    with page.expect_file_chooser() as chooser:
+        sheet.get_by_role("button", name="Choose File").click()
+    chooser.value.set_files(tmp_path / "plain.yaml")
+    expect(sheet.locator("[data-file]")).to_contain_text(" KB")
+    sheet.get_by_label("Password").fill(PASSWORD)
+    sheet.get_by_role("button", name="Restore").click()
+    while not held:
+        page.wait_for_timeout(20)
+    page.go_back()  # Back to the index while the restore is on its way
+    connections = main.get_by_role("link", name=re.compile(r"^Connections\b"))
+    expect(connections).to_contain_text("Unsaved")
+    held[0].continue_()
+    expect(connections).not_to_contain_text("Unsaved")  # typed over the config the backup replaced
+    connections.click()
+    expect(main.get_by_label("Cache Folder")).not_to_have_value("/srv/cache-before-restore")
+    expect(page.get_by_role("button", name="Save")).to_be_disabled()
+
+
 def test_a_kept_draft_says_what_was_changed_elsewhere_before_it_is_saved(downstream, tmp_path, page: Page):
     server = visit(downstream, tmp_path, page, "settings/automation")
     main = page.get_by_role("main")
@@ -1039,6 +1095,28 @@ def test_a_kept_draft_says_what_was_changed_elsewhere_before_it_is_saved(downstr
     assert server.config()["settings"]["late_warning_hours"] == 50
     page.get_by_role("button", name="Save").click()  # seen: Save puts it in place
     wait_until(lambda: server.config()["settings"]["late_warning_hours"] == 37)
+
+
+def test_a_kept_draft_keeps_what_it_was_typed_over_through_another_place(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/automation")
+    main = page.get_by_role("main")
+    main.get_by_label("Late Warning (hours)").fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    settings = page.request.get(f"{server.url}/api/state").json()["config"]["settings"]
+    assert save_config(page, server.url, {"settings": {**settings, "late_warning_hours": 50}}).ok  # another tab
+    main.get_by_role("link", name=re.compile(r"^Downloads\b")).click()  # loaded after that change
+    main.get_by_label("Country").fill("NZ")
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b")).click()
+    dialog = page.get_by_role("dialog")
+    with page.expect_response(lambda r: r.url.endswith("/api/ui/config") and r.request.method == "PUT") as answer:
+        dialog.get_by_role("button", name="Save Changes").click()
+    assert answer.value.status == 409  # refused, not put over the other tab's change
+    assert server.config()["settings"]["late_warning_hours"] == 50
+    dialog.get_by_role("button", name="Continue Editing").click()
+    main.get_by_role("link", name="Settings", exact=True).click()
+    main.get_by_role("link", name=re.compile(r"^Automation\b")).click()
+    expect(main.get_by_label("Late Warning (hours)")).to_have_value("37")
+    expect(on_screen(main, "Changed elsewhere since you typed this")).to_be_visible()
 
 
 def test_the_fields_of_each_section_are_named_by_it(downstream, tmp_path, page: Page):

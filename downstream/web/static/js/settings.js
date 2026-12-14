@@ -31,7 +31,7 @@ function edits(form, C) {
   const v = values(form), hidden = MODES[v.downloader_mode === 'local' ? 'remote' : 'local'], out = {};
   for (const [k, x] of Object.entries(v)) {
     if (hidden.includes(k) || BOOLS.includes(k)) continue;
-    if (KEYS.includes(k)) { if (x) out[k] = x; }
+    if (KEYS.includes(k)) { if (x && x !== C[k]) out[k] = x; }  // C holds a key only while a save sends it
     else if (NUMS.includes(k)) { const n = Number(x); if (x !== '' && n !== Number(C[k] ?? 0)) out[k] = n; }
     else if (x !== String(C[k] ?? '')) out[k] = x;
   }
@@ -73,7 +73,8 @@ const over = (d, k) => k ? { ...d, fields: { ...d.fields, ...k.fields }, routes:
 // What of a draft the place drawn in form holds (at = true), or the other places do; a refusal not about one field goes with the place shown
 const split = (d, form, at) => d && { ...d, fields: Object.fromEntries(Object.entries(d.fields).filter(([n]) => !!form.elements[n] === at)),
   routes: !!form.querySelector('[data-svc-worker]') === at ? d.routes : {}, fieldErrors: (d.fieldErrors || []).filter(([n]) => (!n || !!form.elements[n]) === at) };
-const pending = () => { const d = shown ? shown() : draft; return d && Object.keys({ ...d.fields, ...d.routes }).length ? d : null; };
+const held = d => !!d && Object.keys({ ...d.fields, ...d.routes }).length > 0;
+const pending = () => { const d = shown ? shown() : draft; return held(d) ? d : null; };
 addEventListener('beforeunload', e => { if (pending()) e.preventDefault(); });
 guard(async to => {
   while (leaving) await leaving;  // the prompt's Save on its way is answered first: a Discard asked after it can't be outrun by it
@@ -502,8 +503,9 @@ export function render(root, { part }) {
           }
           throw e;
         }
-        say('Backup restored');
-        await load();
+        draft = null;  // every draft was typed over the config the backup replaced
+        if (alive) say('Backup restored');
+        await shown?.drop();
       },
     });
     const input = d.querySelector('[type="file"]');
@@ -621,13 +623,14 @@ export function render(root, { part }) {
   root.addEventListener('input', onEdit);
   root.addEventListener('change', onEdit);
   // The form's edits saved: the answer drawn in, edits made while it was on its way kept as typed. Refused once
-  // Settings was left, what it sent is a draft again, its refusal beside it: in Settings open again, else for its return. also: other places' edits sent with it
+  // Settings was left, what it sent is a draft again, its refusal beside it: in Settings open again, else for its return. also: other places' edits sent with it,
+  // over the config they were typed over, so a change made elsewhere since is refused, not overwritten
   const commit = (form, extra = {}, also = null) => {
-    const chosen = picks(form), asked = values(form), before = config;
+    const chosen = picks(form), asked = values(form), before = held(also) ? also.baseConfig : config;
     const changes = units({ ...also?.fields, ...edits(form, config.settings) }, workerRoutes({ ...also?.routes, ...chosen }, config));
     const mine = era, p = (async () => {
       try {
-        config = await save(config, changes, undefined, extra);
+        config = await save(before, changes, undefined, extra);
       } catch (e) {
         const names = Object.keys(changes.settings || {}), sent = Object.entries(changes.service_defaults || {}).map(([t, v]) => [t, v.worker || '']);
         const d = { fields: { ...changes.settings }, routes: Object.fromEntries(sent), baseConfig: before,
@@ -673,9 +676,10 @@ export function render(root, { part }) {
       service_defaults: { ...config.service_defaults, ...sent.service_defaults } };
     const chosen = picks(form), fieldErrors = [...form.querySelectorAll('.fnote.bad')]
       .map(p => [p.closest('.fcell')?.querySelector('[name]')?.name || '', p.textContent]);
+    // another place's edits keep the config they were typed over: a change made elsewhere since is still seen as one
     const fields = edits(form, after.settings), routes = Object.fromEntries(Object.keys(workerRoutes(chosen, after)).map(t => [t, chosen[t]]));
     return { fields: { ...rest?.fields, ...fields }, routes: { ...rest?.routes, ...routes }, fieldErrors: [...rest?.fieldErrors || [], ...fieldErrors],
-      baseConfig: after, form, save: async extra => { await saving?.done; return commit(root.querySelector('form.settings'), extra, rest); } };
+      baseConfig: held(rest) ? rest.baseConfig : after, form, save: async extra => { await saving?.done; return commit(root.querySelector('form.settings'), extra, rest); } };
   };
   // A save refused after this screen's last visit: what it sent comes back where nothing was typed since, its refusal beside it
   read.take = d => {
@@ -689,6 +693,7 @@ export function render(root, { part }) {
     modes(form);
     flag(form);
   };
+  read.drop = () => { kept = rest = null; return config && load(); };  // drawn again without them
   shown = read;
   load();
   return () => {
