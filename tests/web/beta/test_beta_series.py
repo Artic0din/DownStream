@@ -447,8 +447,8 @@ def test_episodes_name_what_the_selection_does_and_confirm_a_file_replaced(downs
     disk.check()
     bar.get_by_role("button", name="Review 2 Episodes").click()  # a mix: each kind listed before anything is sent
     confirm = page.get_by_role("alertdialog", name="Download 2 Episodes?")
-    expect(confirm).to_contain_text(re.compile(r"Downloads S01E0\d Episode \d\."))
-    expect(confirm).to_contain_text(re.compile(r"Replaces the file on disk of S01E0\d Episode \d\."))
+    expect(confirm).to_contain_text("Downloads S01E03 Episode 3.")  # the very episodes picked, each by its kind
+    expect(confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
     confirm.get_by_role("button", name="Cancel").click()
     miss.uncheck()
     bar.get_by_role("button", name="Replace 1 Episode").click()
@@ -494,13 +494,62 @@ def test_numbering_a_check_suggests_is_chosen_before_saving(downstream, tmp_path
     expect(on_screen(page, "Choose how its seasons are numbered")).to_have_count(0)
     expect(summary).to_contain_text("Same as Sonarr")
     page.get_by_role("radio", name="Edit Numbering").check()
-    page.get_by_label("Season Map (sonarr: service)").fill("1: x")
-    page.get_by_role("button", name="Save").click()
-    expect(on_screen(page, "Write each season as sonarr: service, such as 1: 2")).to_be_visible()
-    page.get_by_label("Season Map (sonarr: service)").fill("1: 4")
+    season_map = page.get_by_label("Season Map (sonarr: service)")
+    for wrong in (
+        "1: x",
+        "2 3",
+        "1: 4\n2 5",
+        "1: 4\n1: 5",
+    ):  # not a number, no separator (alone or by a good line), twice
+        season_map.fill(wrong)
+        page.get_by_role("button", name="Save").click()
+        expect(on_screen(page, "Write each season as sonarr: service, such as 1: 2")).to_be_visible()
+    page.wait_for_timeout(300)
+    assert not saves  # refused whole, never saved with a line dropped
+    season_map.fill("1: 4")
     expect(summary).to_contain_text("Sonarr season 1 is season 4 on Apple TV+")
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["series"][900002].get("season_map") == {1: 4})
+
+
+def test_a_result_picked_after_a_check_drops_that_check(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900002")
+    errors = []
+    page.on("pageerror", lambda e: errors.append(e))
+    picked(page, "Apple TV+")
+    page.get_by_label("Series", exact=True).fill("h")  # the fake finds both series
+    page.get_by_role("button", name="Search").click()
+    results = page.get_by_role("group", name="Results").get_by_role("radio")
+    expect(results).to_have_count(2)
+    results.first.check()
+    page.get_by_role("button", name="Check").click()
+    expect(heading(page, "Review Episodes")).to_be_visible()
+    results.nth(1).check()  # another result, once the first is checked
+    expect(heading(page, "Review Episodes")).to_have_count(0)  # its check was of the first: nothing of it left to save
+    expect(results.nth(1)).to_be_focused()
+    expect(page.get_by_role("button", name="Check")).to_be_in_viewport()
+    assert not errors
+    with page.expect_request(re.compile(r"/api/probe$")) as check:
+        page.get_by_role("button", name="Check").click()
+    assert check.value.post_data_json["show"]["title"] == results.nth(1).get_attribute("value")
+
+
+def test_a_worker_waiting_on_sign_in_leaves_set_up_here_open(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    state = page.request.get(f"{server.url}/api/state").json()
+    state["authentication"]["ATVP"] = {**state["authentication"].get("ATVP", {}), "needs_user_action": False}
+    state["authentication"]["ATVP@gpu"] = {
+        "state": "needs_user_action",
+        "needs_user_action": True,
+        "service": "ATVP",
+        "backend": "gpu",
+    }
+    page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
+    page.goto(f"{server.url}/#/series/900002")
+    picked(page, "Apple TV+")
+    expect(heading(page, "Match Series")).to_be_visible()  # set-up searches and checks on this server, signed in
+    expect(page.get_by_role("link", name="Sign In to Apple TV+")).to_have_count(0)  # the worker signs in on its machine
+    expect(page.get_by_role("group", name="Results").get_by_role("radio")).not_to_have_count(0)
 
 
 def test_set_up_guides_each_step_with_one_action_and_signs_in_on_the_way(downstream, tmp_path, page):

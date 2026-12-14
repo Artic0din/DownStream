@@ -618,8 +618,8 @@ function setUp(root, s, u) {
   // Another page or service: the old one's season map is not its, in a check as in a save (a check suggests the new one's)
   const moved = () => (st.service !== u?.service || st.title.trim() !== u?.title) && { season_map: {} };
   const idle = () => !root.querySelector('[aria-busy="true"]');  // one at a time: a check and a search would answer over each other
-  // The sign-in its service waits on (a tag, or tag@backend), or ''
-  const signIn = () => Object.keys(S.authentication || {}).find(k => k.split('@')[0] === st.service && S.authentication[k]?.needs_user_action) || '';
+  // The sign-in its service waits on, or '': this server's own downloader's (a bare tag), which searches and checks; a worker's signs in on its machine
+  const signIn = () => S.authentication?.[st.service]?.needs_user_action ? st.service : '';
   const on = () => esc(svc(st.service)), sec = (id, h) => `<div class="sec"><h2 id="${id}">${h}</h2></div>`;
   const match = (err = '') => field('title', 'Series', { value: st.title, err, attrs: 'autocomplete="off" spellcheck="false" placeholder="Title or URL"',
     trail: '<button class="btn sm">Search</button>' });
@@ -640,6 +640,7 @@ function setUp(root, s, u) {
   // What Save keeps of the numbering: the map suggested, typed or as it was (another page or service: none), stamped with the episode
   // order Sonarr numbers in now (sync.py order_changed) unless episode numbering stays that set-up never showed: its order stays the one to check
   const typed = () => Object.entries(parseKV(st.map)), whole = kv => kv.every(x => /^\d+$/.test(x));
+  const fits = () => typed().every(whole) && typed().length === st.map.split('\n').filter(l => l.trim()).length;  // each line one season, once
   const numbered = () => {
     const unseen = u?.season_offset || u?.episode_offset || Object.keys(u?.episode_map || {}).length;
     const map = st.numbering === 'suggested' ? { ...(moved() ? {} : u?.season_map), ...st.probe.season_map }
@@ -705,12 +706,14 @@ function setUp(root, s, u) {
       root.querySelector('[data-edit]').hidden = st.numbering !== 'edit';
       return fill(root.querySelector('[data-summary]'), summary());
     }
-    if (e.target.name === 'pick') form.querySelector('input').value = e.target.value, root.querySelector('[data-check]').scrollIntoView({ block: 'nearest' });
+    const pick = e.target.name === 'pick';
+    if (pick) form.querySelector('input').value = e.target.value;
     unmark(form.querySelector('input'));
     drop();
     const could = checkable();
     st.title = form.querySelector('input').value;
     if (st.probe || could !== checkable()) changed();  // else the results stay as drawn: a redraw would take focus off the one picked
+    if (pick) root.querySelector('[name="pick"]:checked').focus(), root.querySelector('[data-check]').scrollIntoView({ block: 'nearest' });
   });
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
@@ -754,7 +757,7 @@ function setUp(root, s, u) {
       const set = root.querySelector('[data-numbering]');
       if (set && !st.numbering) return oops(set, 'Choose how its seasons are numbered'), set.querySelector('input').focus();  // nothing saved until then
       const edit = root.querySelector('[data-edit]');
-      if (st.numbering === 'edit' && !typed().every(whole)) return oops(edit, 'Write each season as sonarr: service, such as 1: 2'), edit.querySelector('textarea').focus();
+      if (st.numbering === 'edit' && !fits()) return oops(edit, 'Write each season as sonarr: service, such as 1: 2'), edit.querySelector('textarea').focus();
       const hour = st.service !== u?.service ? { release_time: '', release_day: 0 } : {};
       saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbered(), ...hour }, u ? 'Saved' : `Managing ${s.title}`,
         `#/series/${s.tvdbId}`, true);
@@ -767,7 +770,7 @@ function setUp(root, s, u) {
 const epPage = (tvdb, title = 'Series', list) => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${esc(tvdb)}">${ic('back')}${esc(title)}</a></div>
   <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1></div></div>${list}<div class="selbar material" role="toolbar" aria-label="Selection">
   <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div>`;
-const VERBS = { miss: ['Download', 'Downloads'], disk: ['Replace', 'Replaces the file on disk of'], up: ['Upgrade', 'Upgrades'] };
+const VERBS = { miss: ['Download', 'Downloads'], disk: ['Replace', 'Replaces the file on disk of'], up: ['Upgrade', 'Upgrades the file on disk of'] };
 function episodes(root, s, u, watch) {
   const sent = new Set(), where = home(s);
   let eps = null, cards = [], asked = 0, U = null, probeData = null;
@@ -833,8 +836,8 @@ function episodes(root, s, u, watch) {
       const v = verb(), n = root.querySelectorAll('.tick:checked').length, sel = Object.fromEntries(Object.keys(VERBS).map(k => [k, of(k)]));
       const picked = Object.entries(sel).filter(([, ids]) => ids.length);
       const text = picked.map(([k, ids]) => `${VERBS[k][1]} ${ids.map(id => eps.find(e => e.id === id)).map(e => `${code(e)} ${e.title}`).join(', ')}.`).join('\n');
-      if (/Replace|Review/.test(v) && !await confirmed(`${v === 'Replace' ? v : 'Download'} ${plural(n, 'Episode', 'Episodes')}?`, v === 'Replace' ? v : 'Download',
-        text, !!sel.disk.length)) return;
+      const w = v === 'Review' ? 'Download' : v;  // anything but missing episodes replaces a file on disk, an upgrade too: confirmed first
+      if (v !== 'Download' && !await confirmed(`${w} ${plural(n, 'Episode', 'Episodes')}?`, w, text)) return;
       const files = ids => Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
       const diskFiles = ids => Object.fromEntries((eps || []).filter(e => e.episodeFileId && ids.includes(e.id)).map(e => [e.id, e.episodeFileId]));
       download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: diskFiles }],
