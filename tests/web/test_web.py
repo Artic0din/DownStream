@@ -18819,6 +18819,322 @@ def test_activity_retry_refuses_overlap_with_another_active_job(tmp_path, monkey
     worker.assert_not_called()
 
 
+def _deferred_app(web):
+    app = web.web.Application()
+    app.router.add_post("/api/ui/download", web.download)
+    app.router.add_get("/api/runs", web.runs)
+    return app
+
+
+def test_retry_later_puts_an_episode_off_instead_of_starting_it(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    submit = AsyncMock()
+    monkeypatch.setattr(web, "_submit_download", submit)
+    batch = "20261021-121217-33d6d0"
+
+    async def defer():
+        async with TestClient(TestServer(_deferred_app(web))) as client:
+            body = {"episodeIds": [7], "retry": True, "defer": True, "batch": batch, "sonarr": "4K"}
+            before = web.time.time()
+            response = await client.post("/api/ui/download", json=body)
+            assert response.status == 200
+            answer = await response.json()
+            assert answer["deferred"] is True
+            assert before + 3600 <= answer["retry_at"] <= web.time.time() + 3600
+            again = await client.post("/api/ui/download", json=body)  # a second Retry Later moves the first, not two
+            return (await again.json())["retry_at"]
+
+    at = asyncio.run(defer())
+    submit.assert_not_called()
+    assert web.deferred_retries() == [{"episode": 7, "sonarr": "4K", "batch": batch, "at": at}]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"episodeIds": [7, 8], "retry": True, "defer": True},
+        {"episodeIds": [7], "defer": True},
+        {"episodeIds": [7], "retry": True, "defer": True, "replace": True},
+        {"episodeIds": [0], "retry": True, "defer": True},
+        {"episodeIds": [7], "retry": True, "defer": True, "batch": "../x"},
+        {"episodeIds": [7], "retry": True, "defer": True, "sonarr": 3},
+    ],
+    ids=["two-episodes", "not-a-retry", "other-key", "bad-id", "bad-batch", "bad-sonarr"],
+)
+def test_retry_later_refuses_what_it_cannot_put_off(tmp_path, monkeypatch, body):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(web, "_submit_download", AsyncMock())
+
+    async def defer():
+        async with TestClient(TestServer(_deferred_app(web))) as client:
+            response = await client.post("/api/ui/download", json=body)
+            assert response.status == 400
+            assert response.headers["X-Admission-Code"] == "invalid_request"
+
+    asyncio.run(defer())
+    web._submit_download.assert_not_called()
+    assert web.deferred_retries() == []
+
+
+def test_runs_show_when_a_put_off_episode_is_retried(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    web._keep_deferred(None, lambda e: True, [{"episode": 7, "sonarr": "", "batch": "", "at": 5000.0}])
+    web._keep_deferred(None, lambda e: True, [{"episode": 8, "sonarr": "4K", "batch": "", "at": 6000.0}])
+    web.sonarr_sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    cards = [
+        {"id": "a", "episodeId": 7, "outcome": "unavailable"},
+        {"id": "b", "episodeId": 8, "outcome": "unavailable"},  # another Sonarr's episode 8 was put off
+        {"id": "c", "episodeId": 8, "instance": "4K", "outcome": "unavailable"},
+    ]
+    monkeypatch.setattr(web, "run_cards", lambda: cards)
+
+    async def read():
+        async with TestClient(TestServer(_deferred_app(web))) as client:
+            return await (await client.get("/api/runs")).json()
+
+    assert asyncio.run(read()) == [{**cards[0], "retry_at": 5000.0}, cards[1], {**cards[2], "retry_at": 6000.0}]
+    assert "retry_at" not in cards[0]  # the cards themselves untouched
+
+
+def test_due_put_off_episodes_are_retried_once_and_the_rest_wait(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    batch = "20261021-121217-33d6d0"
+    due = {"episode": 7, "sonarr": "4K", "batch": batch, "at": 100.0}
+    busy = {"episode": 8, "sonarr": "", "batch": "", "at": 100.0}
+    broken = {"episode": 9, "sonarr": "", "batch": "", "at": 100.0}
+    later = {"episode": 10, "sonarr": "", "batch": "", "at": 300.0}
+    web._keep_deferred(None, lambda e: True, [due, busy, broken, later])
+    asked = []
+
+    async def submit(coord, body):
+        asked.append(body)
+        if body["episodeIds"] == [8]:
+            raise web.web.HTTPTooManyRequests(text="No room")  # no room now: tried again at the next look
+        if body["episodeIds"] == [9]:
+            raise web.web.HTTPConflict(text="Gone")
+        return web.web.json_response({"running": True})
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+    asyncio.run(web.run_due_retries(now=200.0))
+    assert asked == [
+        {"episodeIds": [7], "retry": True, "batch": batch, "sonarr": "4K"},
+        {"episodeIds": [8], "retry": True},
+        {"episodeIds": [9], "retry": True},
+    ]
+    assert web.deferred_retries() == [busy, later]
+
+
+def test_retrying_now_drops_the_episode_put_off(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    other = {"episode": 8, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [{"episode": 7, "sonarr": "", "batch": "", "at": 100.0}, other])
+    monkeypatch.setattr(web, "_submit_download", AsyncMock(return_value=web.web.json_response({"running": True})))
+
+    async def retry():
+        async with TestClient(TestServer(_deferred_app(web))) as client:
+            response = await client.post("/api/ui/download", json={"episodeIds": [7], "retry": True})
+            assert response.status == 200
+
+    asyncio.run(retry())
+    assert web.deferred_retries() == [other]
+
+
+def test_a_due_put_off_episode_is_admitted_as_a_retry(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    worker = Mock()
+    monkeypatch.setattr(web, "run_sync", worker)
+    web._keep_deferred(None, lambda e: True, [{"episode": 7, "sonarr": "", "batch": "", "at": 100.0}])
+    asyncio.run(web.run_due_retries(now=200.0))
+    assert web.deferred_retries() == []
+    [job] = web.sonarr_sync.job_store().load()
+    assert job.request.effective_options.get("kind") == "retry"
+    assert [item.id for item in job.request.items] == [web.jobs.episode_item(None, 7).id]
+
+
+def test_due_put_off_episodes_outlive_a_cancelled_look(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    first = {"episode": 7, "sonarr": "", "batch": "", "at": 100.0}
+    second = {"episode": 8, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [first, second])
+    started = []
+
+    async def submit(coord, body):
+        started.append(body["episodeIds"])
+        await asyncio.sleep(3600)  # shut down while the first is being admitted
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+
+    async def look():
+        task = asyncio.create_task(web.run_due_retries(now=200.0))
+        while not started:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(look())
+    assert started == [[7]]
+    assert web.deferred_retries() == [first, second]  # neither admitted: both tried at the next look
+
+
+@pytest.mark.parametrize("refusal", ["HTTPServiceUnavailable", "HTTPBadGateway"])
+def test_due_put_off_episodes_outlive_a_service_down(tmp_path, monkeypatch, refusal):
+    web = review_download_setup(tmp_path, monkeypatch)
+    down = {"episode": 7, "sonarr": "", "batch": "", "at": 100.0}
+    then = {"episode": 8, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [down, then])
+
+    async def submit(coord, body):
+        if body["episodeIds"] == [7]:
+            raise getattr(web.web, refusal)(text="Down for now")
+        return web.web.json_response({"running": True})
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+    asyncio.run(web.run_due_retries(now=200.0))
+    assert web.deferred_retries() == [down]
+    monkeypatch.setattr(web, "_submit_download", AsyncMock(return_value=web.web.json_response({"running": True})))
+    asyncio.run(web.run_due_retries(now=300.0))
+    assert web.deferred_retries() == []
+
+
+def test_a_retry_later_made_while_the_due_one_is_admitted_stays(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    due = {"episode": 7, "sonarr": "", "batch": "", "at": 100.0}
+    gone = {"episode": 8, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [due, gone])
+    newer = {**due, "at": 9000.0}
+    asked = []
+
+    async def submit(coord, body):
+        asked.append(body["episodeIds"])
+        web._keep_deferred(None, lambda e: e.get("episode") not in (7, 8), [newer])  # Retry Later again, 8 deleted
+        return web.web.json_response({"running": True})
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+    asyncio.run(web.run_due_retries(now=200.0))
+    assert asked == [[7]]  # 8 left the list before its turn
+    assert web.deferred_retries() == [newer]
+
+
+def test_a_retry_later_made_while_retrying_now_stays(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    web._keep_deferred(None, lambda e: True, [{"episode": 7, "sonarr": "", "batch": "", "at": 100.0}])
+    newer = {"episode": 7, "sonarr": "", "batch": "", "at": 9000.0}
+
+    async def submit(coord, body):
+        web._keep_deferred(None, lambda e: e.get("episode") != 7, [newer])
+        return web.web.json_response({"running": True})
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+
+    async def retry():
+        async with TestClient(TestServer(_deferred_app(web))) as client:
+            assert (await client.post("/api/ui/download", json={"episodeIds": [7], "retry": True})).status == 200
+
+    asyncio.run(retry())
+    assert web.deferred_retries() == [newer]
+
+
+def test_deleting_an_episodes_last_card_cancels_its_retry_later(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    runs = web.sonarr_sync.RUNS_DIR
+    runs.mkdir(parents=True, exist_ok=True)
+    for card in [
+        {"id": "a", "episodeId": 7, "outcome": "failed"},
+        {"id": "b", "episodeId": 8, "outcome": "failed"},
+        {"id": "c", "episodeId": 8, "outcome": "unavailable"},
+        {"id": "d", "episodeId": 9, "instance": "4K", "outcome": "failed"},
+    ]:
+        (runs / f"{card['id']}.json").write_text(json.dumps(card))
+    seven = {"episode": 7, "sonarr": "", "batch": "", "at": 100.0}
+    eight = {"episode": 8, "sonarr": "", "batch": "", "at": 100.0}
+    nine = {"episode": 9, "sonarr": "4K", "batch": "", "at": 100.0}
+    other = {"episode": 9, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [seven, eight, nine, other])
+    assert web.forget_runs_and_retries(lambda c: c.get("outcome") != "failed") == 3
+    assert web.deferred_retries() == [eight, other]  # 8 keeps a card to show it; no card of the main Sonarr's 9 went
+
+
+def test_due_put_off_episodes_outlive_a_job_store_down(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    down = {"episode": 7, "sonarr": "", "batch": "", "at": 100.0}
+    stale = {"episode": 8, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [down, stale])
+
+    async def submit(coord, body):
+        if body["episodeIds"] == [7]:
+            raise web.jobs.JobStoreError("The job store could not be read")  # down for now
+        raise web.jobs.JobStoreError("No longer failed") from ValueError("state")  # refused for good
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+    asyncio.run(web.run_due_retries(now=200.0))
+    assert web.deferred_retries() == [down]
+
+
+def test_clearing_a_failed_card_keeps_the_retry_later_of_an_episode_still_running(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    runs = web.sonarr_sync.RUNS_DIR
+    runs.mkdir(parents=True, exist_ok=True)
+    for card in [{"id": "a", "episodeId": 7, "outcome": "failed"}, {"id": "b", "episodeId": 7, "outcome": "running"}]:
+        (runs / f"{card['id']}.json").write_text(json.dumps(card))
+    monkeypatch.setattr(web.sonarr_sync.EpisodeRun, "active", {"b"})
+    seven = {"episode": 7, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [seven])
+    assert web.forget_runs_and_retries(lambda c: c.get("outcome") != "failed") == 1
+    assert web.forget_runs_and_retries(lambda c: False) == 0  # Clear all spares the running card
+    assert web.deferred_retries() == [seven]  # 7 still has its running card to show it
+
+
+def test_clearing_an_episodes_last_card_stops_its_due_retry_from_being_admitted(tmp_path, monkeypatch):
+    import threading
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    runs = web.sonarr_sync.RUNS_DIR
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "a.json").write_text(json.dumps({"id": "a", "episodeId": 7, "outcome": "failed"}))
+    web._keep_deferred(None, lambda e: True, [{"episode": 7, "sonarr": "", "batch": "", "at": 100.0}])
+    asked = []
+
+    async def submit(coord, body):
+        asked.append(body["episodeIds"])
+        return web.web.json_response({"running": True})
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+    cards_gone, go_on = threading.Event(), threading.Event()
+    real_forget_runs = web.forget_runs
+
+    def forget_runs_then_wait(keep, **kw):
+        deleted = real_forget_runs(keep, **kw)
+        cards_gone.set()  # the card is gone, its retry not yet
+        go_on.wait(5)
+        return deleted
+
+    monkeypatch.setattr(web, "forget_runs", forget_runs_then_wait)
+
+    async def clear_while_due():
+        clear = asyncio.create_task(web.forget_runs_and_retries_async(lambda c: False))
+        await asyncio.to_thread(cards_gone.wait, 5)
+        due = asyncio.create_task(web.run_due_retries(now=200.0))
+        await asyncio.sleep(0.1)  # the due retry gets as far as it can while Clear is halfway
+        go_on.set()
+        assert await clear == 1
+        await due
+
+    asyncio.run(clear_while_due())
+    assert asked == []
+    assert web.deferred_retries() == []
+
+
 @pytest.mark.parametrize(
     "route",
     ["stop_job", "job_options", "pause_job", "delete_job", "requeue", "download"],
