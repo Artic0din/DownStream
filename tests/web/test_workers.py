@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import importlib
 import json
 import os
@@ -636,7 +637,8 @@ def test_atomic_direct_staging_publish_and_rollback(tmp_path, monkeypatch):
         assert store.get_job(b_fail).state == "failed"
         assert not out_fail.exists() or list(out_fail.iterdir()) == []
         staging_root = downloads / ".downstream-staging"
-        assert not staging_root.exists() or list(staging_root.iterdir()) == []
+        # The child's unpublished marker stays so a retry bypasses any completion receipt the failure left.
+        assert [p.name[:13] for p in staging_root.iterdir()] == [".unpublished-"]
 
         # 2. Existing destination file refuses overwrite cleanly without altering existing bytes.
         out_conflict = downloads / "out-conflict"
@@ -1543,7 +1545,41 @@ def test_keep_both_numbers_companions_with_their_video(tmp_path, monkeypatch):
     assert (out / "movie (2).mkv").read_bytes() == b"new-video"
 
 
-def test_failed_publication_forces_next_attempt_past_completion_receipts(tmp_path, monkeypatch):
+def test_keep_both_group_shares_one_stem_at_the_name_limit(tmp_path, monkeypatch):
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    out = downloads / "keep-both-long"
+    out.mkdir(parents=True)
+    run = sync.EpisodeRun(_episode(), {"service": "RTLP"}, "direct")
+
+    def publish(name: str, *files: str) -> list[str]:
+        staging = downloads / ".downstream-staging" / name
+        staging.mkdir(parents=True)
+        for file in files:
+            (staging / file).write_bytes(b"new")
+        _, published = sync._publish_staged_direct_outputs(
+            run, staging, out, [files[0]], str(staging), require_video=True, policy="keep_both"
+        )
+        return sorted(Path(p).name for p in published)
+
+    # 1. A 252-byte video and its 255-byte subtitle are cut to one stem that fits the longer name.
+    stem = "m" * 248
+    (out / f"{stem}.mkv").write_bytes(b"old")
+    assert publish("long-1", f"{stem}.mkv", f"{stem}.en.srt") == [f"{stem[:244]} (1).en.srt", f"{stem[:244]} (1).mkv"]
+
+    # 2. A taken sidecar numbers its free video with it.
+    (out / "movie.en.srt").write_bytes(b"old-subs")
+    assert publish("long-2", "movie.mkv", "movie.en.srt") == ["movie (1).en.srt", "movie (1).mkv"]
+    assert not (out / "movie.mkv").exists()
+
+    # 3. A sidecar name with no room left for a number is refused instead of searched forever.
+    tail = f".{'x' * 249}.srt"
+    (out / "a.mkv").write_bytes(b"old")
+    (out / f"a{tail}").write_bytes(b"old")
+    with pytest.raises(sync.JobFailed, match="already exists"):
+        publish("long-3", "a.mkv", f"a{tail}")
+
+
+def test_publication_lost_to_a_full_disk_is_downloaded_again(tmp_path, monkeypatch):
     sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
     worker = MockWorkerHTTP(downloads)
     try:
@@ -1554,27 +1590,45 @@ def test_failed_publication_forces_next_attempt_past_completion_receipts(tmp_pat
             encoding="utf-8",
         )
         monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+        disk_full = {"now": False}
+        touch, move = Path.touch, sync._move_with_exdev_fallback
+
+        def full(*_):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(
+            Path,
+            "touch",
+            lambda self, *a, **kw: (
+                full() if disk_full["now"] and self.parent.name == ".downstream-staging" else touch(self, *a, **kw)
+            ),
+        )
+        monkeypatch.setattr(sync, "_move_with_exdev_fallback", lambda *a: full() if disk_full["now"] else move(*a))
         store = sync.job_store()
         out = downloads / "receipt-out"
         out.mkdir()
-        (out / "film.mkv").write_bytes(b"in-the-way")
         bodies: list[dict] = []
+        receipts: set[str] = set()
+        results: dict[str, dict] = {}
 
-        def write_film(body: dict) -> dict:
+        def download(body: dict) -> dict:
+            # The worker honors its completion receipt under --skip-existing unless force bypasses it.
             bodies.append(body)
-            staging = worker.to_local(body["output_dir"])
-            staging.mkdir(parents=True, exist_ok=True)
-            (staging / "film.mkv").write_bytes(b"film-bytes")
-            return {
-                "job_id": f"44444444-{uuid.uuid4().hex[:4]}-4444-8444-444444444444",
-                "status": "queued",
-                "created_time": datetime.now(timezone.utc).isoformat(),
-            }
+            job_id = str(uuid.uuid4())
+            if body.get("skip_existing") and not body.get("force") and body["title_id"] in receipts:
+                present = [{"reason": "already_present", "title": "Film", "title_id": body["title_id"]}]
+                results[job_id] = {"status": "completed", "output_files": [], "already_present": present}
+            else:
+                staging = worker.to_local(body["output_dir"])
+                staging.mkdir(parents=True, exist_ok=True)
+                (staging / "film.mkv").write_bytes(b"film-bytes")
+                receipts.add(body["title_id"])
+                results[job_id] = {"status": "completed", "output_files": ["film.mkv"]}
+                disk_full["now"] = fill_after_download
+            return {"job_id": job_id, "status": "queued", "created_time": datetime.now(timezone.utc).isoformat()}
 
-        worker.on_start = write_film
-        worker.on_get = lambda jid, p: (
-            {"status": "completed", "output_files": ["film.mkv"]} if jid.startswith("44444444-") else None
-        )
+        worker.on_start = download
+        worker.on_get = lambda jid, p: results.get(jid)
         req = jobs.DirectDownloadRequest(
             "RTLP",
             "receipt-film",
@@ -1583,21 +1637,30 @@ def test_failed_publication_forces_next_attempt_past_completion_receipts(tmp_pat
             output_dir=str(out),
         ).to_normalized_request(downloads)
         batch = store.admit(req).job_id
-        child = store.get_job(batch).children[0]
 
-        # 1. Downloader finishes (and records its receipt), then publication fails on the collision.
-        sync.run_direct_child(store.get_job(batch), child)
-        assert store.get_job(batch).state == "failed"
+        def attempt() -> str:
+            sync.run_direct_child(store.get_job(batch), store.get_job(batch).children[0])
+            return store.get_job(batch).state
+
+        # 1. A disk already full stops the attempt before the worker downloads anything.
+        disk_full["now"], fill_after_download = True, False
+        assert attempt() == "failed"
+        assert bodies == []
+
+        # 2. The disk fills after the download: publication and every later write fail, the receipt stays.
+        disk_full["now"], fill_after_download = False, True
+        store.retry_item(batch, store.get_job(batch).children[0].id)
+        assert attempt() == "failed"
         assert bodies[0].get("skip_existing") is True and not bodies[0].get("force")
+        assert not (out / "film.mkv").exists()
 
-        # 2. The retry bypasses the receipt so the file is downloaded and delivered, not skipped.
-        (out / "film.mkv").unlink()
-        store.retry_item(batch, child.id)
-        sync.run_direct_child(store.get_job(batch), store.get_job(batch).children[0])
-        assert store.get_job(batch).state == "completed"
+        # 3. With space again, the retry bypasses the receipt and delivers the file instead of reporting it kept.
+        disk_full["now"], fill_after_download = False, False
+        store.retry_item(batch, store.get_job(batch).children[0].id)
+        assert attempt() == "completed"
         assert bodies[1].get("force") is True
         assert (out / "film.mkv").read_bytes() == b"film-bytes"
-        assert not sync._publish_failed_flag(sync.COORDINATOR, child).exists()
+        assert not [p for p in (downloads / ".downstream-staging").iterdir() if p.name.startswith(".")]
     finally:
         sync.COORDINATOR.close_workers()
         worker.close()

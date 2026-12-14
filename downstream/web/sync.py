@@ -102,7 +102,7 @@ from downstream.downloader.core.engine import (
     get_default_engine,
     get_default_loop_bridge,
 )
-from downstream.downloader.core.placement import fit_utf8_name, numbered_candidate, stage_beside
+from downstream.downloader.core.placement import fit_utf8_name, stage_beside
 from downstream.migration import legacy_web_config_path, resolve_env
 from downstream.web import i18n, jobs, options
 from downstream.web.cdm import NO_CDM
@@ -8205,18 +8205,32 @@ def _staging_root(coord: JobCoordinator) -> Path:
     return _coord_downloads(coord).resolve() / ".downstream-staging"
 
 
-def _publish_failed_flag(coord: JobCoordinator, child: jobs.JobChild) -> Path:
-    """Marks a child whose staged output was lost after Downloader finished, so --skip-existing may hold its receipt."""
-    return _staging_root(coord) / f".publish-failed-{hashlib.sha256(child.id.encode()).hexdigest()[:32]}"
+def _unpublished_marker(coord: JobCoordinator, child: jobs.JobChild) -> Path:
+    """Written before a child downloads and removed once its output is delivered.
+
+    Downloader records its completion receipt before DownStream publishes, so a marker left behind means a receipt
+    may exist for output that never arrived. Writing it up front leaves nothing to write when publication fails.
+    """
+    return _staging_root(coord) / f".unpublished-{hashlib.sha256(child.id.encode()).hexdigest()[:32]}"
 
 
-def _flag_publication(coord: JobCoordinator, child: jobs.JobChild, *, failed: bool) -> None:
-    flag = _publish_failed_flag(coord, child)
-    with contextlib.suppress(OSError):
-        if failed:
-            flag.touch()
-        else:
-            flag.unlink(missing_ok=True)
+def _delivered(coord: JobCoordinator, child: jobs.JobChild) -> None:
+    with contextlib.suppress(OSError):  # a marker left behind only makes the next attempt download again
+        _unpublished_marker(coord, child).unlink(missing_ok=True)
+
+
+def _keep_both_stem(dst: Path, tails: list[str], claimed: set[Path]) -> str:
+    """First ``<stem> (n)`` free for ``dst`` and for each companion ``<stem> (n)<tail>``, cut to fit the longest name."""
+    ends = [dst.suffix, *tails]
+    longest = max(ends, key=lambda end: len(end.encode()))
+    n = 1
+    while len((tail := f" ({n}){longest}").encode()) < 255:
+        fitted = fit_utf8_name(dst.stem, tail)
+        stem = fitted[: len(fitted) - len(longest)]
+        if not any((p := dst.with_name(stem + end)).exists() or p.is_symlink() or p in claimed for end in ends):
+            return stem
+        n += 1
+    raise JobFailed(f"Destination file already exists: {dst.name}")
 
 
 def _staging_has_files(staging: Path) -> bool:
@@ -8444,7 +8458,8 @@ def _publish_staged_direct_outputs(
         for rel_path, src, _ in sorted(staged_entries, key=lambda entry: not entry[2]):
             dst = target_dir / rel_path
             if (owner := owner_of.get(rel_path)) in numbered_stems:
-                dst = dst.with_name(fit_utf8_name(numbered_stems[owner], rel_path.name[len(owner.stem) :]))
+                dst = dst.with_name(numbered_stems[owner] + rel_path.name[len(owner.stem) :])
+            tails = [rel.name[len(rel_path.stem) :] for rel, video in owner_of.items() if video == rel_path]
             parent = target_dir
             for part in rel_path.parts[:-1]:
                 parent = parent / part
@@ -8454,8 +8469,9 @@ def _publish_staged_direct_outputs(
                 raise JobFailed(f"Destination path is invalid: {dst.name}")
             if dst.is_dir() and not dst.is_symlink():
                 raise JobFailed(f"Destination path is a directory: {dst.name}")
-            exists = dst.exists() or dst.is_symlink() or dst in claimed_dsts
-            if exists:
+            # Under keep_both a video and its companions are numbered together when any of their names is taken.
+            group = [dst, *(dst.with_name(dst.stem + t) for t in tails)] if effective_policy == "keep_both" else [dst]
+            if any(p.exists() or p.is_symlink() or p in claimed_dsts for p in group):
                 if effective_policy == "skip":
                     skipped_count += 1
                     skipped_list = run.card.get("skipped_files")
@@ -8466,16 +8482,8 @@ def _publish_staged_direct_outputs(
                         skipped_list.append(str(dst))
                     continue
                 if effective_policy == "keep_both":
-                    tails = [rel.name[len(rel_path.stem) :] for rel, owner in owner_of.items() if owner == rel_path]
-                    n = 1
-                    while True:
-                        candidate = numbered_candidate(dst, n)
-                        group = [candidate, *(candidate.with_name(fit_utf8_name(candidate.stem, t)) for t in tails)]
-                        if not any(p.exists() or p.is_symlink() or p in claimed_dsts for p in group):
-                            break
-                        n += 1
-                    dst = candidate
-                    numbered_stems[rel_path] = candidate.stem
+                    numbered_stems[rel_path] = _keep_both_stem(dst, tails, claimed_dsts)
+                    dst = dst.with_name(numbered_stems[rel_path] + dst.suffix)
                 elif effective_policy != "replace":
                     raise JobFailed(f"Destination file already exists: {dst.name}")
             claimed_dsts.add(dst)
@@ -8560,11 +8568,17 @@ def _submit_direct(
     )
     if child.request.selector:
         payload["wanted"] = [child.request.selector]
-    if _publish_failed_flag(coord, child).exists():
-        payload["force"] = True  # the failed publication's completion receipt would skip this download
+    marker = _unpublished_marker(coord, child)
+    if marker.exists():
+        payload["force"] = True  # an undelivered attempt's completion receipt would skip this download
     run.card["command"] = options.command_line(payload)
     run.save()
     try:
+        try:
+            marker.touch()
+        except OSError as exc:
+            run.failure_stage = "storage"
+            raise JobFailed(f"Could not prepare the download: {no_credentials(exc)}") from exc
         is_remote_worker = not _is_builtin_backend(backend_name, coord)
         files = (
             run_job_retrying(payload, run, backend=backend_name) if is_remote_worker else run_job_retrying(payload, run)
@@ -8572,21 +8586,16 @@ def _submit_direct(
         effective_no_mux = no_mux or bool(run.card.get("effective_no_mux"))
         active_job_id = str(run.card.get("job_id") or "")
         if files and (_staging_has_files(staging) or is_remote_worker):
-            try:
-                outcome, _ = _publish_staged_direct_outputs(
-                    run,
-                    staging,
-                    out,
-                    files,
-                    remote,
-                    require_video=require_video,
-                    no_mux=effective_no_mux,
-                    policy=existing_policy,
-                )
-            except (JobFailed, OSError):
-                _flag_publication(coord, child, failed=True)
-                raise
-            _flag_publication(coord, child, failed=False)
+            outcome, _ = _publish_staged_direct_outputs(
+                run,
+                staging,
+                out,
+                files,
+                remote,
+                require_video=require_video,
+                no_mux=effective_no_mux,
+                policy=existing_policy,
+            )
             return outcome, "", ""
         out_remote = (
             seen_by_worker(backend_name, out, coord, allow_cached=True, job_id=active_job_id)
@@ -8673,21 +8682,17 @@ def run_direct_child(
                                     active_backend, staging, coord, allow_cached=True, job_id=active_job_id
                                 )
                             )
-                            try:
-                                outcome, _ = _publish_staged_direct_outputs(
-                                    run,
-                                    staging,
-                                    out,
-                                    output_files,
-                                    remote_staging,
-                                    require_video=require_video,
-                                    no_mux=no_mux or bool(run.card.get("effective_no_mux")),
-                                    policy=existing_policy,
-                                )
-                            except (JobFailed, OSError):
-                                _flag_publication(coord, child, failed=True)
-                                raise
-                            _flag_publication(coord, child, failed=False)
+                            outcome, _ = _publish_staged_direct_outputs(
+                                run,
+                                staging,
+                                out,
+                                output_files,
+                                remote_staging,
+                                require_video=require_video,
+                                no_mux=no_mux or bool(run.card.get("effective_no_mux")),
+                                policy=existing_policy,
+                            )
+                            _delivered(coord, child)
                             run.finish(outcome, "", "")
                             return
                         skipped_files = run.card.get("skipped_files") or []
@@ -8708,6 +8713,7 @@ def run_direct_child(
                                 no_mux=no_mux or bool(run.card.get("effective_no_mux")),
                                 skipped_titles=run.card.get("skipped_titles") or [],
                             )
+                        _delivered(coord, child)
                         run.finish(outcome, cause, detail)
                         return
                     finally:
@@ -8719,6 +8725,7 @@ def run_direct_child(
             outcome, cause, detail = _submit_direct(
                 run, request, child, out, require_video=require_video, no_mux=no_mux
             )
+            _delivered(coord, child)
             run.finish(outcome, cause, detail)
         except jobs.AttemptConflict as error:
             run.finish("stale", no_credentials(error))
