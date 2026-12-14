@@ -465,8 +465,31 @@ def test_text_at_150_percent_fits_375px_on_every_tab(downstream, tmp_path, page:
     for name in ["Series", "Schedule", "Downloads", "Services", "Settings"]:
         page.get_by_role("navigation", name="DownStream").get_by_role("link", name=re.compile(rf"^{name}\b")).click()
         expect(page.get_by_role("heading", name=name, level=1)).to_be_visible()
+        expect(page.locator("main .sk")).to_have_count(0)
         assert page.evaluate(SPILLS) == [], name
         assert page.locator(".scroll").evaluate("el => el.scrollWidth <= el.clientWidth"), name
+
+
+def test_episodes_download_refusal_stays_outside_selection_bar(downstream, tmp_path, screen: Page):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.route(
+        re.compile(r"/api/ui/download$"),
+        lambda route: route.fulfill(status=502, content_type="text/plain", body="Sonarr is unreachable"),
+    )
+    screen.goto(f"{server.url}/#/series/900001/episodes")
+    screen.get_by_role("checkbox").last.check()
+    bar = screen.get_by_role("toolbar", name="Selection")
+    bar.get_by_role("button", name="Download").click()
+    err = on_screen(screen, "Sonarr is unreachable")
+    expect(err).to_be_visible()
+    expect(bar.get_by_text("Sonarr is unreachable")).to_have_count(0)
+    if screen.viewport_size["width"] >= 800:
+        box, title = (
+            bar.get_by_role("button", name="Download").bounding_box(),
+            screen.get_by_role("heading", name="Episodes", level=1).bounding_box(),
+        )
+        assert title["y"] <= box["y"] + box["height"] / 2 <= title["y"] + title["height"]
 
 
 def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(downstream, tmp_path, screen: Page):
