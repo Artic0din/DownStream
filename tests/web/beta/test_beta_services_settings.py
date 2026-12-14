@@ -1201,9 +1201,20 @@ def test_leaving_settings_with_proxy_auth_asks_password_and_error_keeps_anchor(d
     dialog = page.get_by_role("dialog")
     expect(dialog.get_by_label("Password")).to_be_visible()
     expect(dialog.get_by_role("button", name="Save Changes")).to_be_disabled()
+    dialog.get_by_label("Password").fill("wrong-password")
+    dialog.get_by_role("button", name="Save Changes").click()
+    expect(on_screen(dialog, "Wrong password")).to_be_visible()
+    dialog.get_by_role("button", name="Continue Editing").click()
+    expect(dialog).to_have_count(0)
+    expect(page.get_by_role("main").get_by_text("Wrong password")).to_have_count(0)
+
+    # A second non-Settings hash change while the leave prompt is open keeps Save Changes/Discard working
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b")).click()
+    page.evaluate("location.hash = '#/downloads'")
+    expect(dialog.get_by_label("Password")).to_be_visible()
     dialog.get_by_label("Password").fill(PASSWORD)
     dialog.get_by_role("button", name="Save Changes").click()
-    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
     assert server.config()["settings"]["proxy_auth_header"] == "X-Auth-User"
 
     # A 400 validation failure from the leave sheet anchors the refusal on the field when returning to edit

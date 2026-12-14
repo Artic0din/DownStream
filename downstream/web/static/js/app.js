@@ -454,7 +454,7 @@ async function route() {
     history.replaceState(null, '', '#/series');
     return route();
   }
-  const [pattern, label, file, style] = found, hash = place = location.hash, match = hash.match(pattern), mine = ++turn;
+  const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
   syncErr = '';
   ask();
   checkSync();
@@ -469,6 +469,7 @@ async function route() {
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
+  place = hash;
   leave();
   leave = () => {};
   show(changed => {
@@ -544,6 +545,7 @@ addEventListener('hashchange', async () => {
 /* ---------- Sign-in ---------- */
 function signIn(err = '', password = '') {
   shown = 'signin';
+  place = '';
   turn++;
   onReset?.();
   syncing = synced = syncPosting = false, syncErr = '';

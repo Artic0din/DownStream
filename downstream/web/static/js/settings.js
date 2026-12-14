@@ -52,7 +52,7 @@ let draft = null, shown = null, prompt = null;  // shown: reads the draft from t
 const pending = () => { const d = shown ? shown() : draft; return d && Object.keys(d.fields).length ? d : null; };
 addEventListener('beforeunload', e => { if (pending()) e.preventDefault(); });
 guard(async to => {
-  if (prompt?.open) prompt.close();
+  if (prompt?.s.open) prompt.s.close();
   prompt = null;
   const d = pending();
   if (!d || SECTION.test(to)) return true;
@@ -66,23 +66,30 @@ guard(async to => {
       try {
         await save(d.baseConfig, 'settings', d.fields, pw ? { password: f.password.value } : {});
       } catch (err) {
-        const names = Object.keys(d.fields), at = err.status === 400 && names.length === 1 ? names[0] : '';
-        d.fieldErrors = [[at, err.message]];
-        if (d.form) { unrefuse(d.form); refuse(d.form, err.message, at); }
-        else draft = d;
+        if (!(pw && err.status === 403)) {
+          const names = Object.keys(d.fields), at = err.status === 400 && names.length === 1 ? names[0] : '';
+          const form = d.form?.isConnected ? d.form : shown?.()?.form;
+          d.fieldErrors = [[at, err.message]];
+          if (form) { unrefuse(form); refuse(form, err.message, at); }
+          else draft = d;
+        }
         throw err;
       }
     },
   });
   if (pw) needs(s);
-  prompt = s;
-  const choice = await new Promise(resolve => s.addEventListener('close', () => resolve(s.returnValue), { once: true }));
-  if (prompt === s) prompt = null;
+  const token = {};
+  prompt = { s, token };
+  const choice = await new Promise(resolve => {
+    const on = () => { if (!s.open) { s.removeEventListener('close', on); resolve(prompt?.token === token ? s.returnValue : ''); } };
+    s.addEventListener('close', on);
+  });
+  if (prompt?.token === token) prompt = null;
   if (choice) draft = shown = null;
   return !!choice;
 }, () => {
   draft = shown = null;
-  if (prompt?.open) prompt.close();
+  if (prompt?.s.open) prompt.s.close();
   prompt = null;
 });
 
@@ -480,7 +487,8 @@ export function render(root) {
   };
   load();
   return () => {
-    draft = shown && SECTION.test(location.hash) ? shown() : null;
+    const d = shown && SECTION.test(location.hash) ? shown() : null;
+    draft = d ? { fields: d.fields, fieldErrors: d.fieldErrors, baseConfig: d.baseConfig } : null;
     shown = null;
     alive = false;
   };
