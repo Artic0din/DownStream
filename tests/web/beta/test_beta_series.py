@@ -457,6 +457,34 @@ def test_episodes_name_what_the_selection_does_and_confirm_a_file_replaced(downs
     assert not sent  # cancelled: no file replaced, nothing downloaded
 
 
+def test_a_replacement_sends_the_file_it_was_confirmed_against(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    live, moved = stream(page), []
+
+    def episodes(route: Route):  # once moved: Sonarr has imported another file for S01E01
+        response = route.fetch()
+        listed = response.json()
+        route.fulfill(
+            response=response, json=[{**e, "episodeFileId": 9999} if moved and e["id"] == 1001 else e for e in listed]
+        )
+
+    page.route(re.compile(r"/api/series/1/episodes$"), episodes)
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    until(page, lambda: live)
+    page.locator('.tick[data-kind="disk"][value="1001"]').check()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode").click()
+    confirm = page.get_by_role("alertdialog", name="Replace 1 Episode?")
+    expect(confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
+    moved.append(True)
+    with page.expect_response(re.compile(r"/api/series/1/episodes$")):
+        live[0].fulfill(**sse([card()], []))  # a run ends while it asks: the list is read again
+    with page.expect_request(re.compile(r"/api/ui/download$")) as sent:
+        confirm.get_by_role("button", name="Replace").click()
+    assert sent.value.post_data_json["episodeFileIds"] == {
+        "1001": 1501
+    }  # the file seen, which the server checks is still there
+
+
 def test_a_redownload_on_detail_asks_before_replacing_its_file(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "/900001")
     sent = []

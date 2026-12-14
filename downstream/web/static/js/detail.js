@@ -832,16 +832,17 @@ function episodes(root, s, u, watch) {
       ticks.forEach(x => { x.checked = !all; }), count();
     }
     if (t?.matches('[data-get]')) {
-      // A file on disk is replaced only once the episodes it replaces are seen and confirmed; Cancel sends nothing
+      // A file on disk is replaced only once the episodes it replaces are seen and confirmed; Cancel sends nothing. The files sent are those
+      // seen then: a list read again while it asks does not change them, so the server refuses one Sonarr has changed since (#535)
       const v = verb(), n = root.querySelectorAll('.tick:checked').length, sel = Object.fromEntries(Object.keys(VERBS).map(k => [k, of(k)]));
       const picked = Object.entries(sel).filter(([, ids]) => ids.length);
       const text = picked.map(([k, ids]) => `${VERBS[k][1]} ${ids.map(id => eps.find(e => e.id === id)).map(e => `${code(e)} ${e.title}`).join(', ')}.`).join('\n');
+      const up = Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && sel.up.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
+      const disk = Object.fromEntries((eps || []).filter(e => e.episodeFileId && sel.disk.includes(e.id)).map(e => [e.id, e.episodeFileId]));
       const w = v === 'Review' ? 'Download' : v;  // anything but missing episodes replaces a file on disk, an upgrade too: confirmed first
       if (v !== 'Download' && !await confirmed(`${w} ${plural(n, 'Episode', 'Episodes')}?`, w, text)) return;
-      const files = ids => Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
-      const diskFiles = ids => Object.fromEntries((eps || []).filter(e => e.episodeFileId && ids.includes(e.id)).map(e => [e.id, e.episodeFileId]));
-      download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: diskFiles }],
-        [sel.up, { sonarr: where.sonarr, replace: true, files }]], t, sent, refresh);
+      download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => disk }],
+        [sel.up, { sonarr: where.sonarr, replace: true, files: () => up }]], t, sent, refresh);
     }
   });
 }
