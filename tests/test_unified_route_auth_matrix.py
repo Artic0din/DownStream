@@ -580,6 +580,7 @@ async def test_invalid_serve_limits_never_fall_back_to_unlimited_access(
                 "issue89-quoted": {"username": "quoted", "rate_limit": "100"},
                 "issue89-tiered": {"username": "tiered", "tier": "gold"},
                 "issue89-good": {"username": "good", "rate_limit": 1},
+                "issue89-own": {"username": "own", "tier": "gold", "rate_limit": 2},  # its own limit wins
             },
         },
     )
@@ -593,7 +594,7 @@ async def test_invalid_serve_limits_never_fall_back_to_unlimited_access(
         serve_playready=False,
         enable_dashboard=False,
     )
-    assert set(app["config"]["users"]) == {"master-secret", "issue89-good"}
+    assert set(app["config"]["users"]) == {"master-secret", "issue89-good", "issue89-own"}
 
     async with TestClient(TestServer(app)) as client:
 
@@ -614,6 +615,11 @@ async def test_invalid_serve_limits_never_fall_back_to_unlimited_access(
         users["issue89-quoted"]["rate_limit"] = 5
         app["_reload_serve_config"]()
         assert await health("issue89-good") == 401
+        assert await health("issue89-quoted") == 200
+        # The api_secret's own broken entry refuses it too, instead of re-adding it as an unlimited default user.
+        core_config_mod.config.serve["users"]["master-secret"] = {"username": "master", "rate_limit": "9"}
+        app["_reload_serve_config"]()
+        assert await health("master-secret") == 401
         assert await health("issue89-quoted") == 200
 
         # 2. A reload from disk validates the same way and keeps the running config.

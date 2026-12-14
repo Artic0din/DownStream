@@ -472,22 +472,17 @@ def _extract_aliases_from_source(
 
 
 def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] | None:
-    """Return live ``ALIASES[tag]`` (or ``()`` for a failed plugin) when reload will leave ``tag`` untouched.
-
-    A failed plugin is retried on reload, but an unchanged one fails again, so it still claims no alias.
-    """
+    """Return live ``ALIASES[tag]`` when ``tag`` is loaded from ``path`` and its repo HEAD is unchanged."""
     with RELOAD_LOCK:
-        is_loaded = tag in MODULES and tag in ALIASES
-        is_failed = not is_loaded and tag in failed_tags(LOAD_ERRORS)
-        if not is_loaded and not is_failed:
+        if tag not in MODULES or tag not in ALIASES:
             return None
         # Match EmbeddedSystem.reload()'s path-equality check (old_paths[t] != new_paths[t]):
         # switching to a symlink path triggers a reimport, so only exact Path equality keeps the live state.
         live_match = next((live_path for live_path in SERVICES if live_path.parent.stem == tag), None)
-        if live_match != path or _edited_in_place({tag: path}):
+        if live_match != path:
             return None
         loaded_commit = LOADED_COMMITS.get(tag)
-        live_aliases: tuple[str, ...] = tuple(ALIASES[tag]) if is_loaded else ()
+        live_aliases: tuple[str, ...] = tuple(ALIASES[tag])
     if loaded_commit:
         source = path.parent.parent
         if (source / ".git").exists():
@@ -499,13 +494,14 @@ def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] |
 
 def _candidate_service_aliases(path: Path) -> tuple[str, ...]:
     tag = path.parent.stem
-    unchanged_live = _live_aliases_if_unchanged_reload(tag, path)
-    if unchanged_live is not None:
-        return unchanged_live
+    live = _live_aliases_if_unchanged_reload(tag, path)
+    if live is not None and not _edited_in_place({tag: path}):
+        return live
     extracted = _extract_aliases_from_source(path, tag)
-    if isinstance(extracted, tuple):
-        return extracted
-    return ()
+    found = extracted if isinstance(extracted, tuple) else ()
+    # A local service edited in place keeps running its old module when the re-import fails, so the aliases it runs
+    # with stay valid beside whatever its source proves (nothing when the source is dynamic, compiled or broken).
+    return tuple(dict.fromkeys((*found, *(live or ()))))
 
 
 class CandidateServiceMetadata:
@@ -552,7 +548,10 @@ class CandidateServiceMetadata:
             if value_lower == tag.lower():
                 return tag
 
-        for path in self._paths:
+        failed = failed_tags(LOAD_ERRORS)
+        # A failed plugin is retried on reload and may claim its aliases, but an unchanged one fails again: it never
+        # takes an alias a working service also claims.
+        for path in sorted(self._paths, key=lambda p: p.parent.stem in failed):
             tag = path.parent.stem
             aliases = self._aliases_cache.get(tag)
             if aliases is None:

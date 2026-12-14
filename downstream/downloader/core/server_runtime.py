@@ -392,7 +392,7 @@ def _user_policy_error(user_key: str, serve: dict[str, Any], cfg: Any) -> str | 
         tiers = serve.get("tiers") or {}
         if not isinstance(tiers, dict):
             return "serve.tiers must be a mapping of tier name to settings"
-        if tier in tiers:
+        if tier in tiers and entry.get("rate_limit") is None:  # an own limit wins over the tier's
             if not isinstance(tiers[tier], dict):
                 return f"serve.tiers.{tier} must be a mapping of setting to value"
             if problem := rate_limit_error(f"serve.tiers.{tier}", tiers[tier].get("rate_limit")):
@@ -523,6 +523,7 @@ def prepare_serve_config(
 
     # Unvalidated (unified startup fallback, live sync): still never serve a key whose policy reads as unlimited.
     auth_serve = serve
+    refused: dict[str, str] = {}
     if not validate and not no_key:
         refused = {k: problem for k in api_keys(serve) if (problem := _user_policy_error(k, serve, cfg))}
         for problem in refused.values():
@@ -543,7 +544,7 @@ def prepare_serve_config(
     )
     serve_config, playready_config = _build_cdm_configs(
         auth_serve,
-        api_secret=api_secret,
+        api_secret=None if api_secret in refused else api_secret,  # never re-added as a default user
         wvd_devices=wvd_devices,
         prd_devices=prd_devices,
         serve_widevine=eff_widevine,

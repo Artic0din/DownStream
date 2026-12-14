@@ -187,3 +187,34 @@ def test_restart_rereads_only_local_folders_and_failed_imports(
     with monkeypatch.context() as m:  # undone before the fixture's teardown reload, which would clone the repo
         m.setattr(config.directories, "services", [str(service_dir), "https://example.invalid/repo.git", builtin])
         assert services.restart_reimports(paths) == {"FOO", "BROKEN"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "class FOO(:\n",  # a syntax error
+        "raise ImportError('boom')\n",  # no class to read
+        "class FOO:\n    ALIASES = tuple(a for a in ('foo2',))\n",  # aliases only known by running it
+    ],
+)
+def test_reload_check_keeps_the_aliases_a_failed_reimport_keeps_running(service_dir: Path, source: str):
+    """An edit whose aliases its source cannot prove may fail to import, leaving the old module and aliases live."""
+    init = service_dir / "FOO" / "__init__.py"
+    init.write_text(source)
+    assert services.CandidateServiceMetadata([init]).get_tag("foo1") == "FOO"
+
+
+def test_reload_check_reads_a_failed_service_from_its_source(service_dir: Path, tmp_path: Path):
+    services.MODULES.pop("FOO")
+    services.ALIASES.pop("FOO")
+    write_broken_service(service_dir, 2)
+    assert services.ensure_loaded("FOO") is None
+    write_service(service_dir, 3)  # repaired: the restart retries it
+    init = service_dir / "FOO" / "__init__.py"
+    assert services.CandidateServiceMetadata([init]).get_tag("foo3") == "FOO"
+
+    bar = tmp_path / "other" / "BAR"
+    bar.mkdir(parents=True)
+    (bar / "__init__.py").write_text("class BAR:\n    ALIASES = ('foo3',)\n")
+    # A working service keeps an alias the failed one claims too, should the retry fail again.
+    assert services.CandidateServiceMetadata([init, bar / "__init__.py"]).get_tag("foo3") == "BAR"
