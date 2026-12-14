@@ -136,12 +136,14 @@ def check_series(engine: SyncEngine, tag: str, control: dict, config: dict, quer
     stages["list"] = error or {"ok": True, "count": len(titles)}
 
     def tracks() -> dict:
-        episodes = [t for t in titles if t.get("type") == "episode"] or titles
-        latest = max(
-            episodes,
-            key=lambda t: (int(t.get("season") or 0), int(t.get("number") or 0)),
-        )
-        code = f"S{int(latest.get('season') or 0):02}E{int(latest.get('number') or 0):02}"
+        code = (control.get("stand_in") or {}).get("code")  # a kept programme: the matched episode, not the latest
+        if not code:
+            episodes = [t for t in titles if t.get("type") == "episode"] or titles
+            latest = max(
+                episodes,
+                key=lambda t: (int(t.get("season") or 0), int(t.get("number") or 0)),
+            )
+            code = f"S{int(latest.get('season') or 0):02}E{int(latest.get('number') or 0):02}"
         parts = dicts(
             sync.list_tracks(
                 control,
@@ -197,14 +199,9 @@ def check_service(
     bounded = engine.with_timeout(min(60, STAGE_TIMEOUT))
     first = None
     for tried, (tvdb, control) in enumerate(picks, 1):
-        stages = check_series(
-            bounded,
-            tag,
-            control,
-            config,
-            series_name(tvdb) if tried == 1 else None,
-            search=tried == 1,
-        )
+        stand_in = control.get("stand_in")  # a kept programme is searched by its own name, never the series'
+        query = None if tried > 1 else (stand_in["name"] or None) if stand_in else series_name(tvdb)
+        stages = check_series(bounded, tag, control, config, query, search=tried == 1)
         first = first or (tvdb, stages)
         stands = {**first[1], **{stage: stages[stage] for stage in ("list", "tracks")}}
         if stages["list"]["ok"] and stages["tracks"]["ok"]:
@@ -253,30 +250,55 @@ def skipped(now: datetime, why: str, backend: str) -> dict:
     }
 
 
-def stand_ins(tvdb: int, show: dict) -> list[tuple[int, dict]]:
-    """Up to STAND_INS programmes already matched for a programmes series on its service, its latest episodes first,
-    each as the series to try. Kept matches only: matching one asks Sonarr, searches the service and writes the
-    programmes file. A match is the series' when its episode is, by Sonarr's episode ids; a miss is no match. None
-    when Sonarr does not answer. The main Sonarr's only: another Sonarr's matches are kept under its name."""
+def number(value) -> int:
     try:
-        serie = sync.sonarr_series({tvdb}).get(tvdb) or {}
-        episodes = sync.sonarr_get("episode", seriesId=serie["id"]) if serie.get("id") else []
-    except (requests.RequestException, ValueError):
-        return []
+        return int(value or 0)
+    except (TypeError, ValueError):  # Sonarr's odd number sorts last, it does not end the run
+        return 0
+
+
+def aired(ep: dict, now: datetime) -> bool:
+    try:
+        return bool(ep.get("airDateUtc")) and sync.parse_time(ep["airDateUtc"]) <= now
+    except (TypeError, ValueError):
+        return False
+
+
+def stand_ins(tvdb: int, show: dict) -> list[tuple[int, dict]]:
+    """Up to STAND_INS programmes already matched for a programmes series on its service, each as the series to try,
+    with the match's episode code and name under "stand_in". Kept matches only: matching one asks Sonarr, searches
+    the service and writes the programmes file. A match is the series' when its episode is, by each Sonarr's own
+    episode ids (another Sonarr's are kept under its name); a miss is no match. Aired episodes first (an early
+    match may have no tracks yet), the latest first; one try a programme, however many episodes share it. None
+    when no Sonarr answers."""
     kept = read_json(sync.PROGRAMMES_FILE, {})
-    if not isinstance(kept, dict) or not isinstance(episodes, list):
+    if not isinstance(kept, dict):
         return []
-    latest = sorted(
-        (ep for ep in episodes if isinstance(ep, dict)),
-        key=lambda ep: (int(ep.get("seasonNumber") or 0), int(ep.get("episodeNumber") or 0)),
-        reverse=True,
-    )
-    found = []
-    for ep in latest:
-        match = kept.get(f":{show['service']}:{ep.get('id')}")
-        if isinstance(match, dict) and isinstance(match.get("title"), str) and match["title"].strip():
-            found.append((tvdb, {**show, "title": match["title"].strip()}))
-    return found[:STAND_INS]
+    now = datetime.now(timezone.utc)
+    ranked = []
+    for inst in [None, *sync._coord_sonarrs().values()]:
+        with sync.on_instance(inst):
+            connection = (sync.sonarr_url(), sync.sonarr_headers())
+            try:
+                serie = sync.sonarr_series({tvdb}).get(tvdb) or {}
+                if not serie.get("id") or (sync.sonarr_url(), sync.sonarr_headers()) != connection:
+                    continue  # not in this Sonarr, or its connection changed: its ids may not be these
+                episodes = sync.sonarr_get("episode", connection=connection, seriesId=serie["id"])
+            except (requests.RequestException, ValueError):
+                continue
+        for ep in episodes if isinstance(episodes, list) else []:
+            match = isinstance(ep, dict) and kept.get(
+                f"{(inst or {}).get('name', '')}:{show['service']}:{ep.get('id')}"
+            )
+            if isinstance(match, dict) and isinstance(match.get("title"), str) and match["title"].strip():
+                key = (aired(ep, now), number(ep.get("seasonNumber")), number(ep.get("episodeNumber")))
+                ranked.append((key, match))
+    found: dict[str, tuple[int, dict]] = {}
+    for _, match in sorted(ranked, key=lambda pick: pick[0], reverse=True):
+        title = match["title"].strip()
+        stand_in = {"code": str(match.get("code") or ""), "name": str(match.get("name") or "")}
+        found.setdefault(title, (tvdb, {**show, "title": title, "stand_in": stand_in}))
+    return list(found.values())[:STAND_INS]
 
 
 def picked_controls(config: dict, before: dict) -> dict[str, tuple[list[tuple[int, dict]], list[int], str]]:
