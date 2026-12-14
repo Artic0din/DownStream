@@ -19,6 +19,7 @@ for each post-script variable. Proxy credentials, API keys and tokens stay with 
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
 import os
@@ -79,6 +80,34 @@ DEFAULT_TIMEOUT = 120.0
 
 KILL_GRACE = 5.0
 """Seconds between asking a timed-out script's process group to stop and killing it."""
+
+
+KILL_ON_JOB_CLOSE = 0x2000
+"""JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Windows ends every process in a job when its last handle closes."""
+
+_EXTENDED_LIMIT_INFORMATION = 9
+"""JobObjectExtendedLimitInformation, the info class that carries ``LimitFlags``."""
+
+
+class _JobLimits(ctypes.Structure):
+    """JOBOBJECT_EXTENDED_LIMIT_INFORMATION, with its basic-limit and IO-counter members inlined."""
+
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+        ("IoInfo", ctypes.c_uint64 * 6),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
 
 
 class Entry(NamedTuple):
@@ -307,14 +336,64 @@ def _entries(event: str, mode: str, overrides: Sequence[str] = ()) -> Iterator[E
         yield Entry(command, bool(entry.get("wait", False)), _timeout(entry, command), _pass_env(entry, command))
 
 
-def _stop(proc: subprocess.Popen[bytes]) -> None:
+def _kernel32() -> Any:
+    """kernel32 with the Job Object calls typed, so a handle passes through ctypes whole."""
+    kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+    handle = ctypes.c_void_p
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
+    kernel32.CreateJobObjectW.restype = handle
+    kernel32.SetInformationJobObject.argtypes = (handle, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.AssignProcessToJobObject.argtypes = (handle, handle)
+    kernel32.TerminateJobObject.argtypes = (handle, ctypes.c_uint32)
+    kernel32.CloseHandle.argtypes = (handle,)
+    return kernel32
+
+
+def _set_job_limits(kernel32: Any, job: int, flags: int) -> bool:
+    info = _JobLimits(LimitFlags=flags)
+    return bool(
+        kernel32.SetInformationJobObject(job, _EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info))
+    )
+
+
+def _job(proc: subprocess.Popen[bytes]) -> int | None:
+    """Put a waited Windows script in a Job Object, so a timeout ends every process it started.
+
+    ``taskkill /T`` follows parent links and misses a grandchild whose parent already exited; a job
+    holds every descendant whatever its ancestry. None when Windows refuses one: ``_stop`` then
+    falls back to ``taskkill``.
+    """
+    kernel32 = _kernel32()
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        log.debug("Could not create a job object for the post-script; a timeout falls back to taskkill")
+        return None
+    # shortcut: the script runs for the moment before it joins, so a child started in that instant escapes;
+    # launch it suspended (Popen drops the thread handle, so resume with NtResumeProcess) if that ever matters.
+    handle = int(proc._handle)  # type: ignore[attr-defined]
+    if _set_job_limits(kernel32, job, KILL_ON_JOB_CLOSE) and kernel32.AssignProcessToJobObject(job, handle):
+        return job
+    kernel32.CloseHandle(job)
+    log.debug("Could not put the post-script in a job object; a timeout falls back to taskkill")
+    return None
+
+
+def _release(job: int) -> None:
+    """Close a script's job but leave what it still runs alone, as POSIX leaves a finished script's group."""
+    kernel32 = _kernel32()
+    _set_job_limits(kernel32, job, 0)  # clear KILL_ON_JOB_CLOSE, which now only guards against downstream dying
+    kernel32.CloseHandle(job)
+
+
+def _stop(proc: subprocess.Popen[bytes], job: int | None = None) -> None:
     """Stop a timed-out script and everything it started: SIGTERM to its group, then SIGKILL."""
     if os.name == "nt":
-        # /T also ends the processes the script started; proc.kill() alone ends only the script.
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(  # nosec B603 B607
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=KILL_GRACE
-            )
+        # A job ends every process in it. /T reaches only those whose parent still runs; proc.kill() just the script.
+        if job is None or not _kernel32().TerminateJobObject(job, 1):
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(  # nosec B603 B607
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=KILL_GRACE
+                )
         proc.kill()
         proc.wait()
         return
@@ -368,12 +447,13 @@ def dispatch(event: str, mode: str, context: dict[str, str], overrides: Sequence
         except (OSError, ValueError) as e:
             log.warning("Post-script failed to start (%s): %s", e, redact_text(redact_path(argv[0])))
             continue
+        job = _job(proc) if wait and os.name == "nt" else None
         if wait:
             with console.status(f"Waiting for post-script ({redact_path(argv[0])})...", spinner="dots"):
                 try:
                     rc = proc.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
-                    _stop(proc)
+                    _stop(proc, job)
                     log.warning(
                         "Post-script exceeded its %ss timeout and was stopped: %s",
                         f"{timeout:g}",
@@ -385,6 +465,9 @@ def dispatch(event: str, mode: str, context: dict[str, str], overrides: Sequence
                         context={"event": event, "mode": mode, "command": safe_command, "timeout": timeout},
                     )
                     continue
+                finally:
+                    if job is not None:
+                        _release(job)
             log.debug("Post-script exited %s: %s", rc, safe_command)
             log_event(
                 "post_script_exit",

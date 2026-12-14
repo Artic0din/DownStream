@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import signal
@@ -218,14 +219,152 @@ def test_the_script_stays_unreaped_until_its_group_is_killed(monkeypatch):
     assert proc.returncode is not None
 
 
-def test_windows_timeout_kills_the_script_tree(monkeypatch):
-    runs, calls = [], []
-    proc = type("P", (), {"pid": 4321, "kill": lambda self: calls.append("kill"), "wait": lambda self: 0})()
+def test_timeout_kills_a_grandchild_whose_parent_already_exited(monkeypatch, tmp_path):
+    """Issue #96: on Windows taskkill /T misses an orphan, so only the job object reaches it."""
+    monkeypatch.setattr(ps, "KILL_GRACE", 0.3)
+    ready, survived = tmp_path / "ready", tmp_path / "survived"
+    lifetime = 4  # seconds the grandchild lives past `ready`: longer than the timeout, so only a kill stops it
+    grandchild = (
+        f"import time; open({str(ready)!r}, 'w').close(); time.sleep({lifetime}); open({str(survived)!r}, 'w').close()"
+    )
+    detached = "{'creationflags': 0x208} if os.name == 'nt' else {}"  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    launcher = f"import os, subprocess, sys; subprocess.Popen([sys.executable, '-c', {grandchild!r}], **({detached}))"
+    script = f"import subprocess, sys, time\nsubprocess.run([sys.executable, '-c', {launcher!r}])\ntime.sleep(60)\n"
+    monkeypatch.setattr(
+        config, "post_scripts", [{"command": _py(tmp_path, "script", script), "wait": True, "timeout": 3}]
+    )
+    dispatch("success", "file", {})
+    assert ready.exists(), "the grandchild never started, so the test proves nothing"
+    time.sleep(max(0.0, ready.stat().st_mtime + lifetime + 0.5 - time.time()))
+    assert not survived.exists(), "a process whose parent had exited outlived the timeout"
+
+
+JOB = 0x1F0
+
+
+class _Kernel32:
+    """Stands in for kernel32 off Windows: records each Job Object call and answers it from `results`."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.results: dict[str, int | None] = {"CreateJobObjectW": JOB}
+
+    def __getattr__(self, name: str):
+        def call(*args):
+            if name == "SetInformationJobObject":  # record the flags the struct carries, not its pointer
+                job, info_class, info, size = args
+                args = (job, info_class, info._obj.LimitFlags, size)
+            self.calls.append((name, *args))
+            return self.results.get(name, 1)
+
+        return call
+
+
+class _Proc:
+    pid, _handle = 4321, 0x2A
+
+    def __init__(self, hangs: bool = False) -> None:
+        self.hangs, self.killed = hangs, False
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.hangs and not self.killed and timeout is not None:
+            raise subprocess.TimeoutExpired("script", timeout)
+        return 0
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+@pytest.fixture
+def windows(monkeypatch) -> _Kernel32:
+    kernel32 = _Kernel32()
     monkeypatch.setattr(ps.os, "name", "nt")
+    monkeypatch.setattr(ps, "_kernel32", lambda: kernel32)
+    return kernel32
+
+
+@pytest.fixture
+def taskkills(monkeypatch) -> list[list[str]]:
+    runs: list[list[str]] = []
     monkeypatch.setattr(ps.subprocess, "run", lambda argv, **kw: runs.append(argv))
-    ps._stop(proc)
-    assert runs == [["taskkill", "/F", "/T", "/PID", "4321"]]
-    assert calls == ["kill"]
+    return runs
+
+
+def _set_limits(flags: int) -> tuple:
+    return ("SetInformationJobObject", JOB, 9, flags, ctypes.sizeof(ps._JobLimits))
+
+
+def test_job_limits_match_the_windows_struct_layout():
+    # sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) is 144 on 64-bit Windows and 112 on 32-bit.
+    assert ctypes.sizeof(ps._JobLimits) == (144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112)
+    assert ps._JobLimits.LimitFlags.offset == 16
+
+
+@pytest.mark.parametrize("hangs", [False, True])
+def test_windows_waited_script_runs_in_a_kill_on_close_job(monkeypatch, windows, taskkills, events, hangs):
+    proc = _Proc(hangs)
+    monkeypatch.setattr(ps.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    monkeypatch.setattr(ps.subprocess, "Popen", lambda argv, **kw: proc)
+    monkeypatch.setattr(config, "post_scripts", [{"command": "script.cmd", "wait": True, "timeout": 1}])
+    dispatch("success", "file", {})
+    assert windows.calls == [
+        ("CreateJobObjectW", None, None),
+        _set_limits(ps.KILL_ON_JOB_CLOSE),
+        ("AssignProcessToJobObject", JOB, 0x2A),
+        *([("TerminateJobObject", JOB, 1)] if hangs else []),
+        _set_limits(0),  # a script that exits on time keeps what it started running, as on POSIX
+        ("CloseHandle", JOB),
+    ]
+    assert taskkills == []
+    assert proc.killed is hangs
+    assert events[-1][0] == ("post_script_timeout" if hangs else "post_script_exit")
+
+
+def test_windows_fire_and_forget_script_gets_no_job(monkeypatch, windows, events):
+    monkeypatch.setattr(ps.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    monkeypatch.setattr(ps.subprocess, "Popen", lambda argv, **kw: _Proc())
+    monkeypatch.setattr(config, "post_scripts", [{"command": "script.cmd"}])
+    dispatch("success", "file", {})
+    assert windows.calls == []
+
+
+@pytest.mark.parametrize(
+    "refused,calls",
+    [
+        ("CreateJobObjectW", [("CreateJobObjectW", None, None)]),
+        ("SetInformationJobObject", [("CreateJobObjectW", None, None), _set_limits(0x2000), ("CloseHandle", JOB)]),
+        (
+            "AssignProcessToJobObject",
+            [
+                ("CreateJobObjectW", None, None),
+                _set_limits(0x2000),
+                ("AssignProcessToJobObject", JOB, 0x2A),
+                ("CloseHandle", JOB),
+            ],
+        ),
+    ],
+)
+def test_windows_job_refused_closes_it_and_falls_back(windows, refused, calls):
+    windows.results[refused] = None if refused == "CreateJobObjectW" else 0
+    assert ps._job(_Proc()) is None
+    assert windows.calls == calls
+
+
+def test_windows_timeout_terminates_the_job(windows, taskkills):
+    proc = _Proc()
+    ps._stop(proc, JOB)
+    assert windows.calls == [("TerminateJobObject", JOB, 1)]
+    assert taskkills == []
+    assert proc.killed
+
+
+@pytest.mark.parametrize("job", [None, JOB])
+def test_windows_timeout_without_a_working_job_falls_back_to_taskkill(windows, taskkills, job):
+    windows.results["TerminateJobObject"] = 0
+    proc = _Proc()
+    ps._stop(proc, job)
+    assert taskkills == [["taskkill", "/F", "/T", "/PID", "4321"]]
+    assert proc.killed
 
 
 @pytest.mark.parametrize("disabled", [{"timeout": 0}, {"timeout": None}])
