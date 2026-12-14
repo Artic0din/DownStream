@@ -29,9 +29,17 @@ class EventQueue:
 
     def _load(self) -> dict:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            return data
+        with contextlib.suppress(OSError):
+            self.path.replace(self.path.with_suffix(".json.corrupt"))
+        print("Ignoring corrupt Sonarr event store; starting fresh.", flush=True)
+        return {}
 
     def _save(self, state: dict) -> None:
         write_atomic(self.path, json.dumps(state), sync_dir=True)

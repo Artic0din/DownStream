@@ -152,33 +152,48 @@ def test_events_leave_queued_items_for_import_admission_checks(tmp_path, monkeyp
     }
     monkeypatch.setattr(sync, "in_download_window", lambda: True)
     monkeypatch.setattr(sync, "read_file", lambda *a: {"series": {}})
-    monkeypatch.setattr(sync, "automatic_episodes", lambda config: [{"id": 555}])
+    monkeypatch.setattr(sync, "automatic_episodes", lambda config: [{"id": 555, "series": {"tvdbId": 1}}])
     cancelled = []
     monkeypatch.setattr(sync, "cancel_queued", lambda card, **kw: cancelled.append(card["id"]))
     synced = []
-    monkeypatch.setattr(sync, "sync", lambda config, settings, eps, **kw: synced.append(eps) or 0)
+    monkeypatch.setattr(sync, "run_episodes", lambda _cfg, _settings, eps, *_a, **_kw: synced.append(eps) or 0)
     assert not web.process_sonarr_events(coord)
     assert not cancelled
     assert list(coord.waiting) == ["1", "2"]
-    assert synced == [[{"id": 555}]]
+    assert synced == [[{"id": 555, "series": {"tvdbId": 1}}]]
     assert not queue.pending()
 
 
 def test_event_queue_uses_monotonic_sequence_when_clock_steps_back(tmp_path, monkeypatch):
-    clock = [10_000_000_000]
-    monkeypatch.setattr(events.time, "time_ns", lambda: clock[0])
-    monkeypatch.setattr(events.time, "time", lambda: 100.0)
+    clock = [100.0]
+    monkeypatch.setattr(events.time, "time", lambda: clock[0])
     queue = events.EventQueue(tmp_path)
     queue.configure("", "url", "primary")
     assert queue.accept("", "url", "primary", {**TEST_EVENT, "eventType": "Download"})
     first = queue.pending()[""]
-    clock[0] = 5_000_000_000
+    clock[0] = 50.0
     assert queue.accept("", "url", "primary", {**TEST_EVENT, "eventType": "EpisodeFileDelete"})
     second = queue.pending()[""]
     assert second[1] > first[1]
     queue.complete("", first)
     assert queue.pending()[""] == second
     queue.complete("", second)
+    assert not queue.pending()
+
+
+def test_corrupt_event_store_is_quarantined_and_recovers(tmp_path):
+    queue = events.EventQueue(tmp_path)
+    for bad in ("{not-json", "[]"):
+        corrupt = queue.path.with_suffix(".json.corrupt")
+        corrupt.unlink(missing_ok=True)
+        queue.path.write_text(bad, encoding="utf-8")
+        assert queue.pending() == {}
+        assert corrupt.exists()
+        queue.configure("", "url", "primary")
+        assert queue.accept("", "url", "primary", {**TEST_EVENT, "eventType": "Download"})
+        assert list(queue.pending()) == [""]
+        queue.complete("", queue.pending()[""])
+        assert not queue.pending()
     assert not queue.pending()
 
 
