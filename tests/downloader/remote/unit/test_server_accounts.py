@@ -709,3 +709,24 @@ def test_validate_server_accounts_resolves_alias_from_staged_uncloned_repo(tmp_p
     assert validate_server_accounts(cfg, candidate_services=metadata) == serve["server_accounts"]
     assert _snapshot_services_registry() == before
     assert not (tmp_path / "data" / "services_repos" / slug).exists()
+
+
+def test_staged_clone_stands_in_for_its_stale_live_clone(tmp_path):
+    from downstream.downloader.core import service_repo
+    from downstream.downloader.core import services as services_mod
+
+    spec = "https://github.com/example/stale-services.git"
+    _, _, slug = service_repo.parse_spec(spec)
+    repos = tmp_path / "data" / "services_repos"
+    staged = repos / ".staging-x" / slug
+    for root, alias in ((repos / slug, "stale"), (staged, "fresh")):
+        (root / "NEWSVC").mkdir(parents=True)
+        (root / "NEWSVC" / "__init__.py").write_text(f"class NEWSVC:\n    ALIASES = ('{alias}',)\n", encoding="utf-8")
+    directories = SimpleNamespace(services=[spec], data=tmp_path / "data")
+
+    assert services_mod.discover_candidate_service_paths([spec], data_dir=directories.data, staged={slug: staged}) == [
+        staged / "NEWSVC" / "__init__.py"
+    ]
+    metadata = services_mod.CandidateServiceMetadata.from_directories(directories, staged={slug: staged})
+    assert metadata.get_tag("fresh") == "NEWSVC"
+    assert metadata.get_tag("stale") == "stale"

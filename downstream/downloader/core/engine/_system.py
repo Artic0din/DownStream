@@ -233,6 +233,15 @@ class EmbeddedSystem:
                 store = get_session_store()
                 manager = get_download_manager()
                 staging = service_repo.StagedServiceRepos()
+
+                def _promote_off_loop() -> None:
+                    with services_module.RELOAD_LOCK:  # no lazy service import reads a clone mid-reset
+                        staging.promote()
+
+                def _cleanup_off_loop() -> None:
+                    with services_module.RELOAD_LOCK:
+                        staging.cleanup()
+
                 store.start_drain()
                 try:
                     active_jobs = sum(
@@ -278,6 +287,14 @@ class EmbeddedSystem:
                             explicit_serve,
                             staged=staging.overrides,
                         )
+                        # the validated revisions go live before the config that names them, so a clone
+                        # that cannot take its revision fails the reload with the previous config active
+                        try:
+                            await _finish_off_loop(_promote_off_loop)
+                        except service_repo.PromotionError as exc:
+                            raise EngineError(
+                                APIErrorCode.CONFLICT, f"Could not reload downstream.yaml: {redact_secrets(str(exc))}"
+                            ) from None
                         if server_runtime is not None:
                             outcome = server_runtime.apply_config_reload(
                                 reloaded,
@@ -304,6 +321,7 @@ class EmbeddedSystem:
                                 APIErrorCode.INVALID_INPUT,
                                 f"Could not reload downstream.yaml: {redact_secrets(outcome.error or 'Invalid serve configuration')}",
                             )
+                        staging.commit()
                     else:
                         if cfg_path is None:
                             core_config_module.config_load_error = None
@@ -319,8 +337,6 @@ class EmbeddedSystem:
 
                     def _reload_services_off_loop() -> tuple[str, ...]:
                         with services_module.RELOAD_LOCK:
-                            # the validated revisions go live first, so discovery below does not refetch
-                            staging.promote()
                             old_paths = {p.parent.stem: p for p in services_module.SERVICES}
                             old_tags = set(old_paths) | set(services_module.MODULES)
                             old_commits = dict(services_module.LOADED_COMMITS)
@@ -349,9 +365,9 @@ class EmbeddedSystem:
                     return ReloadResult(reloaded_at=self._runtime.started_at, changed_services=changed)
                 finally:
                     if staging.root is not None:
-                        # a rejected or cancelled reload leaves its staged clones unpromoted
+                        # a rejected or cancelled reload puts back any clone it promoted
                         with suppress(Exception, asyncio.CancelledError):
-                            await asyncio.shield(asyncio.to_thread(staging.cleanup))
+                            await _finish_off_loop(_cleanup_off_loop)
                     with suppress(Exception):
                         store.stop_drain()
 
@@ -376,6 +392,7 @@ async def _finish_off_loop(fn: Callable[[], _T]) -> _T:
             cancelled = True
         except Exception:
             if cancelled:
+                log.warning("a cancelled reload's worker failed", exc_info=True)
                 break
             raise
     if cancelled:

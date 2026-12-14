@@ -1764,3 +1764,94 @@ async def test_reload_stages_new_git_service_repo_before_validation_and_promotes
         core_config_mod.config.__dict__.update(orig_cfg)
         for name in [n for n in sys.modules if n == "STAGEDSVC" or n.endswith(".STAGEDSVC") or ".STAGEDSVC." in n]:
             sys.modules.pop(name, None)
+
+
+@pytest.mark.asyncio
+async def test_reload_fails_and_keeps_the_running_config_when_a_staged_repo_cannot_be_promoted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A clone edited between staging and promotion fails the reload: the validated revision never goes
+    live, the previous config stays active, and the clone keeps its edit."""
+    import copy
+
+    from downstream.downloader.core import binaries, service_repo
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core import services as services_mod
+    from downstream.downloader.core.api.download_manager import get_download_manager
+    from downstream.downloader.core.api.session_store import get_session_store
+    from downstream.downloader.core.engine import EmbeddedEngine
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+
+    if not binaries.Git:
+        pytest.skip("git not found")
+    upstream = tmp_path / "dirty-svcs.git"
+    init = upstream / "DIRTYSVC" / "__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text("class DIRTYSVC:\n    ALIASES = ('fresh',)\n")
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            [str(binaries.Git), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+            cwd=upstream,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    spec = f"file://{upstream}"
+    local_dir = tmp_path / "local_services"
+    local_dir.mkdir()
+    repos = local_dir / "_repos"
+    dest = repos / service_repo.parse_spec(spec)[2]
+    service_repo.shallow_clone(spec, None, dest)  # live and stale: it has no fetch stamp
+    old = service_repo.head(dest)
+    init.write_text("class DIRTYSVC:\n    ALIASES = ('fresh',)\n    X = 2\n")
+    git("commit", "-qam", "newer")
+    cfg_file = tmp_path / "downstream.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "directories": {"services": [str(local_dir), spec], "cache": str(tmp_path / "cache")},
+                "credentials": {"DIRTYSVC": {"p1": "u:p"}},
+                "serve": {"server_accounts": {"fresh": {"p1": "us"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for name in ("SERVICES", "SHADOWED", "LOAD_ERRORS", "DIRTY_REPOS"):
+        monkeypatch.setattr(services_mod, name, list(getattr(services_mod, name)))
+    for name in ("MODULES", "ALIASES", "LOADED_COMMITS"):
+        monkeypatch.setattr(services_mod, name, dict(getattr(services_mod, name)))
+    monkeypatch.setattr(core_config_mod, "get_config_path", lambda: cfg_file)
+    monkeypatch.setattr(get_download_manager(), "list_jobs", lambda: [])
+    monkeypatch.setattr(get_session_store(), "list", lambda: [])
+    real_stage = service_repo.StagedServiceRepos.stage
+
+    def stage_then_edit_live_clone(self, *args, **kwargs):
+        real_stage(self, *args, **kwargs)
+        (dest / "DIRTYSVC" / "__init__.py").write_text("class DIRTYSVC:\n    ALIASES = ('mine',)\n")
+
+    monkeypatch.setattr(service_repo.StagedServiceRepos, "stage", stage_then_edit_live_clone)
+    orig_cfg = dict(core_config_mod.config.__dict__)
+    before_serve = copy.deepcopy(core_config_mod.config.serve)
+    before_services = list(services_mod.SERVICES)
+    eng = EmbeddedEngine()
+    try:
+        with pytest.raises(EngineError) as failed:
+            await eng.system.reload()
+        assert failed.value.code == APIErrorCode.CONFLICT
+        assert "local changes" in failed.value.message
+        assert core_config_mod.config.serve == before_serve
+        assert core_config_mod.config.directories.services == orig_cfg["directories"].services
+        assert service_repo.head(dest) == old
+        assert (dest / "DIRTYSVC" / "__init__.py").read_text() == "class DIRTYSVC:\n    ALIASES = ('mine',)\n"
+        assert not service_repo.stamp_for(dest).exists()
+        assert list(repos.glob(".staging-*")) == []
+        assert services_mod.SERVICES == before_services
+        assert "DIRTYSVC" not in services_mod.MODULES
+    finally:
+        core_config_mod.config.__dict__.clear()
+        core_config_mod.config.__dict__.update(orig_cfg)
