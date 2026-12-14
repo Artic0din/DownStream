@@ -62,6 +62,7 @@ class JobProgress:
     segments_done: float = 0.0
     segments_total: float = 0.0
     speed: str | None = None
+    retry_after: int = 0
     input_prompt: str | None = None
     notice: str | None = None
     qr: str | None = None

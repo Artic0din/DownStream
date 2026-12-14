@@ -9273,6 +9273,9 @@ def test_a_job_serve_never_confirmed_stopped_is_asked_about_first(monkeypatch):
     fake = FakeEngine()
     fake.on_call("jobs.get", get_job)
     web.sonarr_sync.set_engine(fake)
+    fake.on_call("jobs.get", lambda *_a, **_kw: {"status": "cancelled", "completed_time": None})
+    assert "still downloading" in web.still_on_serve([5])
+    fake.on_call("jobs.get", get_job)
     assert "still downloading" in web.still_on_serve([5])
     status["s"] = "completed"
     assert "finished after all" in web.still_on_serve([5])
@@ -22469,3 +22472,49 @@ def test_a_remote_question_told_before_a_restart_is_closed_once_not_asked(tmp_pa
     )
     web.check_remote_logins()
     assert [i["action"].get("done") for i in web.sonarr_sync.read_inbox()["items"]] == [True]
+
+
+def test_downloader_log_ref_only_serves_redacted_matches(monkeypatch):
+    from types import SimpleNamespace
+    from downstream.web import web
+
+    log = "ERROR ref 123abc: api_key=verysecret Open https://auth.test/activate and enter ABCD-1234\nError ref 999aaa: unrelated\nerror ref 123abc: other ABCD-1234\nError ref 123abcd: other-id"
+    monkeypatch.setattr(web, "_engine", lambda _: SimpleNamespace(system=SimpleNamespace(tail=lambda *_: log)))
+
+    def query(ref):
+        return json.loads(asyncio.run(web.downloader_log(SimpleNamespace(query={"ref": ref}))).text)["log"]
+
+    text = query("123abc")
+    assert text.count("123abc") == 2
+    for hidden in ("verysecret", "ABCD-1234", "auth.test", "unrelated", "other-id"):
+        assert hidden not in text
+    with pytest.raises(web.web.HTTPBadRequest):
+        query(".*")
+
+
+def test_bulk_retry_with_options_admits_each_failed_episode_only_once(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    store = web.sonarr_sync.job_store()
+    batch = store.admit(web.download_request([70, 71, 72], "", "manual", False, None)).job_id
+    for i in (70, 71):
+        store.fail_child(batch, f"sonarr:{i}", jobs.classify_failure())
+    store.complete_child(batch, "sonarr:72")
+    monkeypatch.setattr(web, "cdm_refusal", lambda ids: "")
+    monkeypatch.setattr(web, "known_services", lambda: None)
+    monkeypatch.setattr(web.options, "dl_specs", lambda: [{"flag": "--quality", "kind": "text"}])
+    starts = []
+    monkeypatch.setattr(web, "run_sync", lambda ids, **kw: starts.append((ids, kw["batch"], kw["extra"])))
+    body = {"episodeIds": [70, 71, 70], "batch": batch, "retry": True, "options": {"--quality": "720"}}
+    before = web.read_config()
+    for expected in ("added", "already_queued"):
+        response = asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=body))))
+        assert json.loads(response.body)["outcome"] == expected
+    extra = {"options": {"--quality": "720"}, "service_options": {}}
+    assert starts == [([70, 71], batch, extra)]
+    request = store.get_job(batch).request
+    for i in (70, 71):
+        assert request.options_for_item(f"sonarr:{i}")["extra"] == extra
+    assert not request.options_for_item("sonarr:72").get("extra")
+    assert web.read_config() == before

@@ -31,6 +31,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Downloads** gained one-off options for retrying one episode or the failed episodes of a job.
+  Error references open matching log entries. Stalled transfers retry after ten minutes without progress
+  once the old worker has stopped. (#166)
 - **Instant updates from Sonarr** let each connected Sonarr tell DownStream when its library changes.
   Set them up in Settings under Sonarr. Scheduled syncs still run if an update does not arrive. (#167)
 

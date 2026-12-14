@@ -7939,6 +7939,140 @@ def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_anothe
     assert main_worker["episodes"] == [] and [e["id"] for e in other_worker["episodes"]] == [43]
 
 
+@pytest.mark.parametrize("result", ["cancelled", "completed", "refused"])
+def test_stall_retries_only_after_old_worker_exits(tmp_path, monkeypatch, result):
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    sync.set_engine(fake.sync())
+    events = []
+
+    def start(*a, **kw):
+        job_id = "old" if not events else "new"
+        events.append(("start", job_id, clock[0]))
+        return JobStarted(job_id=job_id, status="queued", created_time="")
+
+    def cancel(job_id, **kw):
+        events.append(("cancel", job_id, clock[0]))
+        if result == "refused":
+            raise EngineError(APIErrorCode.SERVICE_ERROR, "cannot confirm")
+        return CancelOutcome(job_id=job_id, action="cancelled")
+
+    def get_job(job_id, **kw):
+        assert clock[0] < 900, "stall was never handled"
+        if job_id == "new":
+            return {"status": "completed", "output_files": ["new.mkv"]}
+        if len(events) > 1:
+            if result == "completed":
+                return {"status": "completed", "output_files": ["old.mkv"]}
+            return {"status": "cancelled", "completed_time": None if clock[0] < 690 else "2026-01-01T01:10:30"}
+        return {"status": "downloading", "progress": 60, "speed": str(clock[0]), "track_progress": [{"progress": 60}]}
+
+    fake.on_call("jobs.start", start)
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.cancel", cancel)
+    payload = {"service": "RTLP", "title_id": "abc"}
+    run = sync.EpisodeRun(episode(111, 1, 2), {"service": "RTLP"}, "manual")
+    if result == "refused":
+        with pytest.raises(sync.JobFailed):
+            sync.run_job_retrying(payload, run, sleep=sync.time.sleep)
+        assert run.card["unconfirmed_job"]["job_id"] == "old"
+    else:
+        files = sync.run_job_retrying(payload, run, sleep=sync.time.sleep)
+        assert files == (["new.mkv"] if result == "cancelled" else ["old.mkv"])
+    assert events == [("start", "old", 0), ("cancel", "old", 600)] + (
+        [("start", "new", 720)] if result == "cancelled" else []
+    )
+
+
+@pytest.mark.parametrize(
+    "waiting",
+    [
+        {"status": "queued"},
+        {"phase": "muxing"},
+        {"phase": "decrypting"},
+        {"input_prompt": {"prompt": "Code"}},
+        {"approval": {"message": "Accept"}},
+        {"retry_after": 90},
+        {"paused": True},
+        {"total_tracks": 1, "completed_tracks": 1},
+        {"progress": 1},
+    ],
+)
+def test_download_wait_or_progress_resets_stall_clock(tmp_path, monkeypatch, waiting):
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    stuck = {"status": "downloading", "progress": 0}
+    polls = iter(
+        [stuck] * 19
+        + [{**stuck, **waiting}] * (1 if "progress" in waiting else 25)
+        + [stuck] * 19
+        + [{"status": "completed", "output_files": ["ok"]}]
+    )
+    fake.on_call("jobs.get", lambda *a, **kw: next(polls))
+    fake.on_call("jobs.cancel", lambda *a, **kw: pytest.fail("cancelled a healthy job"))
+    assert sync.follow_job(fake.sync(), {}, None, 0, job_id="old") == ["ok"]
+
+
+@pytest.mark.parametrize(
+    ("downloaded", "total", "expected_prefix"),
+    [
+        ("Decrypting", None, "decrypting "),
+        ("Merging", 10, "merging "),
+    ],
+)
+def test_real_progress_decrypting_and_merging_reset_stall_clock(
+    tmp_path, monkeypatch, downloaded, total, expected_prefix
+):
+    from downstream.downloader.core.api.progress import build_job_progress_callables
+    from downstream.downloader.core.tracks import Audio, Video
+
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+
+    updates: list[dict] = []
+    video = Video(
+        "https://example.invalid/v1",
+        "en",
+        id_="v1",
+        codec=Video.Codec.AVC,
+        range_=Video.Range.SDR,
+        bitrate=4_000_000,
+        width=1920,
+        height=1080,
+    )
+    audio = Audio(
+        "https://example.invalid/a1",
+        "en",
+        id_="a1",
+        codec=Audio.Codec.AAC,
+        bitrate=128_000,
+    )
+    cbs = build_job_progress_callables([video, audio], [lambda **kw: None, lambda **kw: None], updates.append)
+    cbs[1](downloaded="Downloaded")
+    cbs[0](total=100, completed=100)
+    cbs[0](downloaded=downloaded, completed=0, total=total)
+    emitted = updates[-1]
+    assert emitted["completed_tracks"] == 1
+    assert emitted["total_tracks"] == 2
+    assert emitted["phase"].startswith(expected_prefix)
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    stuck = {"status": "downloading", "progress": 0}
+    wait_snapshot = {"status": "downloading", **emitted}
+    polls = iter([stuck] * 19 + [wait_snapshot] * 25 + [stuck] * 19 + [{"status": "completed", "output_files": ["ok"]}])
+    fake.on_call("jobs.get", lambda *a, **kw: next(polls))
+    fake.on_call("jobs.cancel", lambda *a, **kw: pytest.fail("cancelled a healthy job during " + expected_prefix))
+    assert sync.follow_job(fake.sync(), {}, None, 0, job_id="old") == ["ok"]
+
+
 def test_the_sign_in_hint_waits_for_two_quiet_minutes(tmp_path, monkeypatch):
     # A download whose tracks move is not waiting for a sign-in
     sync = load(tmp_path, monkeypatch)
@@ -13166,3 +13300,28 @@ def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monke
     else:
         assert sync.wrong_number(show, ep, "S01E01", run) is None
     assert len(calls) == (1 if change == "replaced" else 2)
+
+
+def test_recovered_cancellation_does_not_free_worker_until_it_exits(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    run = sync.EpisodeRun(episode(111, 1, 2), {"service": "RTLP"}, "manual")
+    run.card["unconfirmed_job"] = {"backend": "", "job_id": "old"}
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    record = {"status": "cancelled", "completed_time": None}
+    reads = []
+
+    def get_job(*_, **kw):
+        reads.append(True)
+        if len(reads) == 3:
+            record["completed_time"] = "2026-01-01T10:00:00"
+        return record.copy()
+
+    fake.on_call("jobs.get", get_job)
+    sync.set_engine(fake.sync())
+    assert sync.observe_attempt(record, "old").status == "downloading"
+    assert sync.unconfirmed_still_on(run) == "old"
+    with pytest.raises(sync.JobFailed) as error:
+        sync.follow_job(sync.ENGINE, {}, run, 0, "old")
+    assert error.value.status == "cancelled"
+    assert len(reads) == 3
+    assert sync.observe_attempt(record, "old").status == "cancelled"

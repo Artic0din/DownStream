@@ -87,6 +87,7 @@ def build_job_progress_callables(
     fractions = [0.0] * total
     done = [False] * total
     started = [False] * total
+    states: list[str] = ["downloading"] * total
     seg_done = [0.0] * total
     seg_total = [0.0] * total
     speeds: list[str | None] = [None] * total
@@ -100,14 +101,20 @@ def build_job_progress_callables(
         progress = (
             sum(w * f for w, f in zip(weights, fractions, strict=False)) * DOWNLOAD_PROGRESS_CEILING / total_weight
         )
-        active = [labels[i] for i in range(total) if started[i] and not done[i]]
-        if active:
-            phase = "downloading " + ", ".join(active[:3])
+        active_indices = [i for i in range(total) if started[i] and not done[i]]
+        active = [labels[i] for i in active_indices]
+        if active_indices:
+            active_states = {states[i] for i in active_indices}
+            if active_states <= {"decrypting", "merging"}:
+                verb = "decrypting" if "decrypting" in active_states else "merging"
+            else:
+                verb = "downloading"
+            phase = f"{verb} " + ", ".join(active[:3])
             if len(active) > 3:
                 phase += f" (+{len(active) - 3} more)"
         else:
             phase = f"downloading {completed}/{total} tracks"
-        active_i = next((i for i in range(total) if started[i] and not done[i]), None)
+        active_i = active_indices[0] if active_indices else None
         shape = (phase, tuple(started), tuple(done), tuple(f >= 1.0 for f in fractions))
         now = time.monotonic()
         if shape == last_shape and now - last_emit < PROGRESS_EMIT_INTERVAL:
@@ -148,7 +155,13 @@ def build_job_progress_callables(
             _dl = kwargs.get("downloaded")
             if isinstance(_dl, str) and _dl.endswith("/s"):
                 speeds[index] = _dl
-            if kwargs.get("downloaded") in JOB_PROGRESS_TERMINAL_STATES:
+            if _dl == "Decrypting":
+                states[index] = "decrypting"
+            elif _dl == "Merging":
+                states[index] = "merging"
+            elif isinstance(_dl, str) and _dl not in JOB_PROGRESS_TERMINAL_STATES:
+                states[index] = "downloading"
+            if _dl in JOB_PROGRESS_TERMINAL_STATES:
                 done[index] = True
                 fractions[index] = 1.0
             elif counts["total"]:

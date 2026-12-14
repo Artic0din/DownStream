@@ -5841,7 +5841,19 @@ async def cancel_job(request):
 
 
 async def downloader_log(request):
-    return web.json_response({"log": _engine(request).system.tail(400, "\n")})
+    ref = request.query.get("ref")
+    if ref is not None and not re.fullmatch("[a-f0-9]{6,32}", ref):
+        raise web.HTTPBadRequest(text="Invalid error reference")
+    log = _engine(request).system.tail(400, "\n")
+    if ref:
+        fragments = sonarr_sync.legacy_approval_fragments(log)
+        matching = re.compile(rf"\bref {ref}\b", re.I)
+        log = "\n".join(
+            no_credentials(sonarr_sync.without_approval(line, fragments))
+            for line in log.splitlines()
+            if matching.search(line)
+        )
+    return web.json_response({"log": log})
 
 
 async def stop_run(request):
@@ -11929,7 +11941,8 @@ def still_on_serve(
             continue
         label = c.get("sxxeyy") or c.get("series") or "title"
         try:
-            status = eng.jobs.get(u["job_id"]).get("status")
+            record = eng.jobs.get(u["job_id"])
+            status = "downloading" if sonarr_sync.stopping_worker(record) else record.get("status")
         except EngineError as e:
             if (
                 e.http_status != 404

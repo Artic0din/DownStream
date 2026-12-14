@@ -1138,7 +1138,14 @@ def durable_child(batch: str | None, episode_id: int | None, sonarr: str | None 
     return COORDINATOR.durable_child(batch, episode_id, sonarr)
 
 
+def stopping_worker(record: dict) -> bool:
+    # Live workers are marked cancelled before they exit. Older servers omit the timestamp field.
+    return record.get("status") == "cancelled" and "completed_time" in record and not record["completed_time"]
+
+
 def observe_attempt(record: dict, attempt_id: str) -> jobs.AttemptObservation:
+    if stopping_worker(record):
+        return jobs.AttemptObservation("downloading", attempt_id=attempt_id)
     status: object = record.get("status")
     match status:
         case "failed":
@@ -3103,7 +3110,10 @@ def unconfirmed_still_on(run: EpisodeRun | None) -> str | None:
         return None
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
     try:
-        status = _coord_engine(coord).jobs.get(pending["job_id"]).get("status")
+        record = _coord_engine(coord).jobs.get(pending["job_id"])
+        if stopping_worker(record):
+            return pending["job_id"]
+        status = record.get("status")
     except EngineError as e:
         if not _is_not_found(e):
             raise
@@ -3233,6 +3243,31 @@ def submit_job(engine: SyncEngine, payload: dict, run: EpisodeRun | None) -> str
     return job_id
 
 
+STALL_AFTER = 600
+
+
+def download_progress(job: dict) -> tuple:
+    """Ignore throughput and ETA changes when no more media has arrived."""
+    tracks = tuple((t.get("index"), t.get("label"), t.get("progress")) for t in job.get("track_progress") or [])
+    return (
+        job.get("current_title"),
+        job.get("progress"),
+        job.get("completed_tracks"),
+        job.get("phase"),
+        job.get("segments_done"),
+        tracks,
+    )
+
+
+def waiting_for_download(job: dict) -> bool:
+    return bool(
+        job.get("status") != "downloading"
+        or str(job.get("phase") or "").lower().startswith(("mux", "decrypt", "merg", "repack"))
+        or (job.get("total_tracks") and int(job.get("completed_tracks") or 0) >= int(job["total_tracks"]))
+        or any(job.get(k) for k in ("input_prompt", "notice", "retry_after", "paused"))
+    )
+
+
 def follow_job(
     engine: SyncEngine,
     payload: dict,
@@ -3269,6 +3304,17 @@ def follow_job(
         False,
         None,
     )
+    last_progress, moved_at = None, time.monotonic()
+    cancelling_stall = stopping_since = None
+
+    def uncertain_stop(reason="No download progress for ten minutes.") -> None:
+        if run:
+            run.card["unconfirmed_job"] = {"backend": "", "job_id": job_id}
+            run.save()
+        if work is not None:
+            work_claimed.pop(work, None)
+        raise JobFailed(f"{reason} Could not confirm the worker stopped.", "unconfirmed")
+
     secret_approval_fragments: set[str] = set()
 
     def give_up() -> None:
@@ -3287,6 +3333,11 @@ def follow_job(
             job = engine.jobs.get(job_id)
             misses, busy_since = 0, None
         except EngineError as e:
+            last_progress = None
+            if stopping_since is not None:
+                uncertain_stop("Cancellation is pending.")
+            if cancelling_stall is not None:
+                uncertain_stop()
             if e.retry_after:
                 busy_since = time.monotonic() if busy_since is None else busy_since
                 if time.monotonic() - busy_since >= BUSY_GIVE_UP:
@@ -3306,6 +3357,13 @@ def follow_job(
             time.sleep(max(poll, 5))
             continue
         status = job.get("status")
+        if cancelling_stall is None and stopping_worker(job):
+            if stopping_since is None:
+                stopping_since = time.monotonic()
+            if time.monotonic() - stopping_since >= 120:
+                uncertain_stop("Cancellation is pending.")
+            time.sleep(poll)
+            continue
         if run and not stop_asked and status not in TERMINAL and run.id in coord.stop_waiting:
             try:
                 engine.jobs.cancel(job_id)
@@ -3317,6 +3375,37 @@ def follow_job(
         snapshot_approval = approval_from_job(job)
         active_approval = None if status in TERMINAL else snapshot_approval
         secret_approval_fragments.update(approval_fragments(job, snapshot_approval))
+        if cancelling_stall is not None:
+            # The manager marks cancellation immediately but stamps completed_time only after reaping the worker.
+            if status == "cancelled" and job.get("completed_time"):
+                if run and run.id in coord.stop_waiting:
+                    break
+                if isinstance(run, EpisodeRun):
+                    run.ended_attempt = job_id
+                if work is not None:
+                    work_claimed.pop(work, None)
+                raise JobFailed("Download stalled for ten minutes and was stopped", "stalled")
+            if status not in ("completed", "failed"):
+                if time.monotonic() - cancelling_stall >= 120:
+                    uncertain_stop()
+                time.sleep(poll)
+                continue
+        held = coord.pause_all_active or (run and run.card.get("batch") in coord.paused_jobs)
+        progress_key = download_progress(job)
+        if stop_asked or active_approval or held or waiting_for_download(job):
+            last_progress = None
+        elif last_progress != progress_key:
+            last_progress, moved_at = progress_key, time.monotonic()
+        elif time.monotonic() - moved_at >= STALL_AFTER:
+            try:
+                outcome = engine.jobs.cancel(job_id)
+            except EngineError:
+                uncertain_stop()
+            if outcome.action != "cancelled":
+                uncertain_stop()
+            cancelling_stall = time.monotonic()
+            time.sleep(poll)
+            continue
         if run and status == "downloading":
             done = job.get("total_tracks") and int(job.get("completed_tracks") or 0) >= int(
                 job.get("total_tracks") or 0
@@ -3753,7 +3842,7 @@ def retrying(payload: dict, run: EpisodeRun | None, sleep, *, job_id: str | None
             if (
                 wait is None
                 or getattr(e, "status", "failed") == "cancelled"
-                or not (transient_engine_error or TRANSIENT.search(cause))
+                or not (transient_engine_error or getattr(e, "status", "") == "stalled" or TRANSIENT.search(cause))
             ):
                 raise
             if run:
