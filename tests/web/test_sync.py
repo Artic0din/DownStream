@@ -13520,6 +13520,48 @@ def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monke
     assert len(calls) == (1 if change == "replaced" else 2)
 
 
+@pytest.mark.parametrize(
+    ("case", "probes", "resumes", "expected"),
+    [("failed", 2, 1, {}), ("repaused", 3, 2, {}), ("repaused_fresh", 3, 2, None)],
+)
+def test_failed_refresh_after_resume_keeps_the_conflict(tmp_path, monkeypatch, case, probes, resumes, expected):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual", batch="batch")
+    coord = run.coordinator
+    old = {"listed": ["S01E01"], "number_conflicts": [101]}
+    fresh = {"listed": ["S01E01"], "number_conflicts": []}
+    calls, resumed = [], []
+
+    def lookup(*_):
+        calls.append("probe")
+        if len(calls) == 1:
+            coord.pause_job("batch", True)
+            return old
+        if len(calls) == 2 and case != "failed":
+            coord.pause_job("batch", True)  # paused again during the refresh probe
+        if len(calls) == 3 and case == "repaused_fresh":
+            return fresh
+        raise RuntimeError("listing unavailable")
+
+    wait = coord.await_job_resume
+
+    def resume(*args):
+        resumed.append(args[1])
+        key, (started, kept) = next(iter(sync.title_matches.items()))
+        sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, kept)  # the pause outlived the listing
+        coord.pause_job("batch", False)
+        return wait(*args)
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    monkeypatch.setattr(coord, "await_job_resume", resume)
+    assert sync.wrong_number(show, ep, "S01E01", run) == expected
+    assert len(calls) == probes
+    assert resumed == ["batch"] * resumes
+    assert not coord.is_paused("batch")
+
+
 def test_recovered_cancellation_does_not_free_worker_until_it_exits(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     run = sync.EpisodeRun(episode(111, 1, 2), {"service": "RTLP"}, "manual")

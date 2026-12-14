@@ -4717,8 +4717,11 @@ def wrong_number(show: dict, ep: dict, asked: str, run) -> dict | None:
             run.id, batch, lambda: (child := run.durable_child()) is None or child.state in jobs.ACTIVE_CHILD_STATES
         ):
             raise JobFailed("Stopped before it started", "cancelled")
-        # A long pause can outlive the listing, or another probe may have replaced it.
-        found = service_listing(show, ep, run)
+        # A long pause can outlive the listing, or another probe may have replaced it; a failed refresh keeps
+        # what the listing said before the pause rather than asking the number as if nothing were in the way.
+        refreshed = service_listing(show, ep, run)
+        if refreshed is not None:
+            found = refreshed
     if not found:
         return None
     hit = (found.get("available") or {}).get(ep["id"])
