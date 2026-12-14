@@ -16,6 +16,7 @@ from downstream.web.files import no_credentials, read_json, write_atomic
 CHECK_EVERY = timedelta(days=1)
 RETRY_AFTER = 900  # seconds before a check held back by a running download looks again
 SERIES_TRIED = 10  # series of a service tried before it is called failing: a title may be refused (not entitled, to buy) while the service is well
+STAND_INS = 3  # kept programmes tried for one programmes series: one may have left the service while the others play
 STAGE_TIMEOUT = 120  # seconds a stage may take, however its request behaves
 STAGES = {"search": "Search", "list": "Listing", "tracks": "Tracks"}
 SIGNED_OUT = (
@@ -252,19 +253,48 @@ def skipped(now: datetime, why: str, backend: str) -> dict:
     }
 
 
+def stand_ins(tvdb: int, show: dict) -> list[tuple[int, dict]]:
+    """Up to STAND_INS programmes already matched for a programmes series on its service, its latest episodes first,
+    each as the series to try. Kept matches only: matching one asks Sonarr, searches the service and writes the
+    programmes file. A match is the series' when its episode is, by Sonarr's episode ids; a miss is no match. None
+    when Sonarr does not answer. The main Sonarr's only: another Sonarr's matches are kept under its name."""
+    try:
+        serie = sync.sonarr_series({tvdb}).get(tvdb) or {}
+        episodes = sync.sonarr_get("episode", seriesId=serie["id"]) if serie.get("id") else []
+    except (requests.RequestException, ValueError):
+        return []
+    kept = read_json(sync.PROGRAMMES_FILE, {})
+    if not isinstance(kept, dict) or not isinstance(episodes, list):
+        return []
+    latest = sorted(
+        (ep for ep in episodes if isinstance(ep, dict)),
+        key=lambda ep: (int(ep.get("seasonNumber") or 0), int(ep.get("episodeNumber") or 0)),
+        reverse=True,
+    )
+    found = []
+    for ep in latest:
+        match = kept.get(f":{show['service']}:{ep.get('id')}")
+        if isinstance(match, dict) and isinstance(match.get("title"), str) and match["title"].strip():
+            found.append((tvdb, {**show, "title": match["title"].strip()}))
+    return found[:STAND_INS]
+
+
 def picked_controls(config: dict, before: dict) -> dict[str, tuple[list[tuple[int, dict]], list[int], str]]:
     """Each service a series uses: the series (TVDB id and title) to try, in order, every series of it in config
     order, and why none can be tried. None is relayed (--remote). The order starts with the one that stood for the
     service last time; when its last result was a failure, with the one its probe named, and only that one is tried
-    (so a service that is down is not asked ten times a day), else up to SERIES_TRIED. No series to try: every series
-    of the service is relayed ("relay"), or its series are separate programmes found one episode at a time, with no
-    title of their own to list ("programmes")."""
+    (so a service that is down is not asked ten times a day), else up to SERIES_TRIED. A service with only
+    programmes series and nothing pasted is tried through programmes already matched for them (stand_ins), each of
+    a series tried in turn, after a failure too. No series to try: every series of the service is relayed
+    ("relay"), or its series are separate programmes found one episode at a time, none matched yet ("programmes")."""
     every: dict[str, list[tuple[int, dict]]] = {}
     relayed = set()
+    programmes = []
     series = config.get("series") or {}
-    for show in series.values() if isinstance(series, dict) else []:
+    for tvdb, show in series.items() if isinstance(series, dict) else []:
         if isinstance(show, dict) and show.get("programmes") is True and show.get("service"):
-            every.setdefault(show["service"], [])  # checked through a programme pasted for it, else told as skipped
+            every.setdefault(show["service"], [])  # checked through a programme pasted for it, else one kept
+            programmes.append((tvdb, show))
     for tvdb, control in sync.configured_controls(config):
         tag = control.get("service")
         if not tag:
@@ -274,17 +304,24 @@ def picked_controls(config: dict, before: dict) -> dict[str, tuple[list[tuple[in
             relayed.add(tag)
         elif all(tvdb != seen for seen, _ in every[tag]):
             every[tag].append((tvdb, control))
+    bare = {tag for tag, series in every.items() if not series}  # a service with a series of its own is as before
+    for tvdb, show in programmes:
+        if show["service"] in bare and not sync.stacked(show, config)[0].get("--remote"):
+            every[show["service"]] += stand_ins(tvdb, show)
     picked = {}
     for tag, series in every.items():
         last = before.get(tag) or {}
         failing = last.get("ok") is False
-        ring = [tvdb for tvdb, _ in series]
+        ring = list(dict.fromkeys(tvdb for tvdb, _ in series))
         series = sorted(
             series,
             key=lambda pick: pick[0] != ((last.get("next") or last.get("tvdb")) if failing else last.get("tvdb")),
         )  # stable
         picked[tag] = (
-            series[: 1 if failing else SERIES_TRIED],
+            # after a failure only the probe's series, with each of its stand-ins: one kept programme may be gone
+            [pick for pick in series if pick[0] == series[0][0]][:STAND_INS]
+            if failing and series
+            else series[:SERIES_TRIED],
             ring,
             "relay" if tag in relayed else "programmes",
         )
