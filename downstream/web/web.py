@@ -9499,19 +9499,26 @@ async def push_status(request):
 
 async def push_subscribe(request):
     coord = _coordinator(request)
-    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
+    is_default = _is_default_coord(coord)
+    push = sonarr_sync.PUSH if is_default else coord.push()
+    lock = CONFIG_LOCK if is_default else coord.config_store.lock
     body = await json_object(request)
+
+    def _subscribe() -> int:
+        with lock:
+            auth = read_auth() if is_default else read_auth(coord)
+            if request.cookies.get(SESSION_COOKIE) and not logged_in(request, auth):
+                raise web.HTTPUnauthorized(text="Sign in required")
+            push.subscribe(body.get("subscription") or {}, str(body.get("label") or ""))
+            return len(push.subscriptions())
+
     try:
-        await asyncio.to_thread(
-            push.subscribe,
-            body.get("subscription") or {},
-            str(body.get("label") or ""),
-        )
+        devices = await asyncio.to_thread(_subscribe)
     except ValueError as e:
         raise web.HTTPBadRequest(text=no_credentials(e))
     except OSError as e:
         raise web.HTTPServiceUnavailable(text=f"Could not read the list of devices: {no_credentials(e)}")
-    return web.json_response({"devices": len(push.subscriptions())})
+    return web.json_response({"devices": devices})
 
 
 async def push_unsubscribe(request):
@@ -9555,9 +9562,23 @@ async def inbox_action(request):
     if request.match_info["action"] == "read":
         change = lambda box: box.update(read_at=datetime.now(timezone.utc).isoformat())
     else:  # clear
-        change = lambda box: box.update(
-            items=[i for i in box["items"] if (i.get("action") and not i["action"].get("done"))]
-        )
+        now = time.time()
+
+        def change(box: dict) -> None:
+            box["items"] = [
+                i
+                for i in box["items"]
+                if (
+                    i.get("action")
+                    and not i["action"].get("done")
+                    and not (
+                        isinstance(exp := i["action"].get("expires_at"), (int, float))
+                        and not isinstance(exp, bool)
+                        and exp < now
+                    )
+                )
+            ]
+
     if is_default:
         await asyncio.to_thread(sonarr_sync.change_inbox, change)
     else:
@@ -13298,14 +13319,17 @@ async def setup_restore(request):
 
 
 async def login(request):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
     password = str((await json_object(request)).get("password") or "")
     if not await password_try(request, password):
         raise web.HTTPUnauthorized(text="Wrong password")
     if (
-        revoked_sessions() is None
+        is_default and revoked_sessions() is None
     ):  # the list of revoked sessions is lost: a new secret ends every old session, then an empty list
         await asyncio.to_thread(restart_sessions)
-    return with_session(request, web.json_response({"logged_in": True}), read_config()["auth"])
+    auth = read_auth() if is_default else read_auth(coord)
+    return with_session(request, web.json_response({"logged_in": True}), auth)
 
 
 def restart_sessions() -> None:
@@ -13339,8 +13363,8 @@ async def logout(request):
                     push = sonarr_sync.PUSH if is_default else coord.push()
                     try:
                         await asyncio.to_thread(push.unsubscribe, endpoint)
-                    except OSError:
-                        pass
+                    except OSError as e:
+                        print(f"Push: could not drop device on logout: {no_credentials(e)}", flush=True)
     response = web.json_response({"logged_in": False})
     response.del_cookie(SESSION_COOKIE, path="/")
     return response
@@ -13540,6 +13564,10 @@ async def change_password(request):
     def _save_password() -> dict:
         with lock:  # a sync's write in between would bring the old password back
             config = read_config() if is_default else read_config(coord)
+            try:
+                push.unsubscribe_all()
+            except OSError as e:
+                raise web.HTTPServiceUnavailable(text=f"Could not revoke push devices: {no_credentials(e)}") from None
             # A new secret too: every other open session is logged out. The API key stays.
             config["auth"].update(
                 password=hashed,
@@ -13550,10 +13578,7 @@ async def change_password(request):
                 write_config(config)
             else:
                 coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
-            auth = config["auth"]
-        # Same worker so request cancellation after commit still unsubscribes push devices.
-        push.unsubscribe_all()
-        return auth
+            return config["auth"]
 
     auth = await asyncio.to_thread(_save_password)
     return with_session(request, web.json_response({"ok": True}), auth)
@@ -13571,15 +13596,16 @@ async def logout_others(request):
             config = read_config() if is_default else read_config(coord)
             if request.cookies.get(SESSION_COOKIE) and not logged_in(request, config["auth"]):
                 raise web.HTTPUnauthorized(text="Sign in required")
+            try:
+                push.unsubscribe_all()
+            except OSError as e:
+                raise web.HTTPServiceUnavailable(text=f"Could not revoke push devices: {no_credentials(e)}") from None
             config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
             if is_default:
                 write_config(config)
             else:
                 coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
-            auth = config["auth"]
-        # Same worker so request cancellation after commit still unsubscribes push devices.
-        push.unsubscribe_all()
-        return auth
+            return config["auth"]
 
     auth = await asyncio.to_thread(_rotate_secret)
     return with_session(request, web.json_response({"ok": True}), auth)

@@ -6,6 +6,8 @@ import importlib
 import json
 import secrets
 import struct
+import time
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -232,5 +234,113 @@ def test_coordinator_password_change_and_logout_others_scope_push_revocation(web
             assert (await client.post("/api/password", json=new, cookies=c2, headers=PAGE)).status == 200
             assert coord.push().subscriptions() == []
             assert len(web.sonarr_sync.PUSH.subscriptions()) == 1
+
+    asyncio.run(go())
+
+
+def test_coordinator_login_issues_session_signed_with_coordinator_secret(web, tmp_path):
+    alt_dir = tmp_path / "alt-login"
+    alt_secret_word = "distinct-coord-login"
+    coord = web.JobCoordinator(data_dir=alt_dir)
+    alt_auth = {"password": web.hash_password(alt_secret_word), "secret": secrets.token_hex(32)}
+    coord.config_store.write(
+        {"auth": alt_auth, "settings": {}},
+        writer=web.write_atomic,
+        serializer=web._dump_config_preserving_comments,
+    )
+
+    async def go():
+        async with TestClient(TestServer(web.build_app(coordinator=coord, register_loops=False))) as alt_client:
+            r = await alt_client.post("/api/login", json={"password": alt_secret_word}, headers=PAGE)
+            assert r.status == 200
+            cookie = r.cookies[web.SESSION_COOKIE].value
+            assert (await alt_client.get("/api/counts", headers=PAGE)).status == 200
+            assert (
+                web.logged_in(
+                    type("Req", (), {"cookies": {web.SESSION_COOKIE: cookie}, "headers": {}})(),
+                    web.read_auth(),
+                )
+                is False
+            )
+
+    asyncio.run(go())
+
+
+def test_inbox_clear_drops_expired_unfinished_actions(web):
+    past = time.time() - 60
+    future = time.time() + 3600
+    web.sonarr_sync.inbox_add("success", "Done", "Imported")
+    web.sonarr_sync.inbox_add(
+        "warning",
+        "Expired ask",
+        "Too late",
+        action={"kind": "input", "id": "exp", "run": "r-exp", "expires_at": past},
+    )
+    web.sonarr_sync.inbox_add(
+        "warning",
+        "Fresh ask",
+        "Wait",
+        action={"kind": "input", "id": "live", "run": "r-live", "expires_at": future},
+    )
+
+    async def steps(client):
+        await signed_in(client)
+        cleared = await (await client.post("/api/inbox/clear", headers=PAGE)).json()
+        return cleared
+
+    cleared = run(web, steps)
+    assert [i["title"] for i in cleared["items"]] == ["Fresh ask"]
+
+
+def test_push_revocation_failure_prevents_credential_change_and_subscribe_rechecks_session(web, tmp_path, monkeypatch):
+    alt_dir = tmp_path / "alt-rev"
+    alt_secret_word = "coord-rev-passphrase"
+    coord = web.JobCoordinator(data_dir=alt_dir)
+    alt_auth = {"password": web.hash_password(alt_secret_word), "secret": secrets.token_hex(16)}
+    coord.config_store.write(
+        {"auth": alt_auth, "settings": {}},
+        writer=web.write_atomic,
+        serializer=web._dump_config_preserving_comments,
+    )
+
+    def fail_unsubscribe_all():
+        raise OSError("disk read-only")
+
+    monkeypatch.setattr(coord.push(), "unsubscribe_all", fail_unsubscribe_all)
+
+    async def go():
+        async with TestClient(TestServer(web.build_app(coordinator=coord, register_loops=False))) as client:
+            cookie = {web.SESSION_COOKIE: web.session_value(alt_auth)}
+            r1 = await client.post("/api/logout-others", json={}, cookies=cookie, headers=PAGE)
+            assert r1.status == 503
+            r2 = await client.post(
+                "/api/password",
+                json={"current": alt_secret_word, "new": "another-horse-battery"},
+                cookies=cookie,
+                headers=PAGE,
+            )
+            assert r2.status == 503
+            assert coord.config_store.read_auth() == alt_auth
+
+            stale_cookie = {web.SESSION_COOKIE: web.session_value(alt_auth)}
+            new_auth = {**alt_auth, "secret": secrets.token_hex(16)}
+            coord.config_store.write(
+                {"auth": new_auth, "settings": {}},
+                writer=web.write_atomic,
+                serializer=web._dump_config_preserving_comments,
+            )
+            fake_req = type(
+                "Req",
+                (),
+                {
+                    "app": {"coordinator": coord},
+                    "cookies": stale_cookie,
+                    "headers": PAGE,
+                    "json": AsyncMock(return_value={"subscription": DEVICE, "label": "Phone"}),
+                },
+            )()
+            with pytest.raises(web.web.HTTPUnauthorized):
+                await web.push_subscribe(fake_req)
+            assert coord.push().subscriptions() == []
 
     asyncio.run(go())

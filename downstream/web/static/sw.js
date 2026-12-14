@@ -7,7 +7,8 @@ self.addEventListener('push', e => {
   try { msg = e.data?.json() || {}; } catch { /* not JSON: its text is never shown, the fallback is */ }
   const title = typeof msg.title === 'string' && msg.title.trim() || 'DownStream';
   const body = typeof msg.body === 'string' && msg.body.trim() || 'Open the inbox to see what changed.';
-  e.waitUntil(self.registration.showNotification(title, { body, icon: '/icon-192.png', tag: title, data: { url: '/#/inbox' } }));
+  const opts = { body, icon: '/icon-192.png', data: { url: '/#/inbox' }, ...(msg.tag ? { tag: String(msg.tag) } : {}) };
+  e.waitUntil(self.registration.showNotification(title, opts));
 });
 self.addEventListener('notificationclick', e => {
   e.notification.close();

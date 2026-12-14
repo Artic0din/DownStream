@@ -1,5 +1,5 @@
 // Inbox: what waits for you first, each linked to the screen that answers it, then every notification, newest first
-import { LATE, api, ask, busy, confirmed, empty, esc, failed, glyph, ic, paint, say, skeleton, when } from 'app';
+import { LATE, api, ask, busy, confirmed, empty, esc, failed, glyph, ic, live, paint, say, skeleton, when } from 'app';
 
 const head = actions => `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Inbox</h1><div class="tb-acts">${actions}</div></div>`;
 const LEVEL = { success: ['ok', 'check'], warning: ['warn', 'alert'], error: ['bad', 'x'] };
@@ -20,7 +20,7 @@ function row(i, readAt) {
 }
 
 export function render(root) {
-  let alive = true;
+  let alive = true, loading = false, dirty = false, armed = false;
   root.innerHTML = `${head('')}${skeleton(4)}<span class="sr" role="status">Loading the inbox</span>`;
 
   function draw(box) {
@@ -34,11 +34,17 @@ export function render(root) {
   }
 
   async function load() {
+    if (!alive) return;
+    if (loading) { dirty = true; return; }
+    loading = true;
     try {
       const box = await api('/api/inbox');
       if (alive) draw(box);
     } catch (e) {
       if (alive) paint(root, failed('Inbox', 'Can’t Load the Inbox', e.message));
+    } finally {
+      loading = false;
+      if (dirty && alive) { dirty = false; load(); }
     }
   }
 
@@ -62,5 +68,8 @@ export function render(root) {
     }
   });
   load();
-  return () => { alive = false; };
+  const stop = live(() => { if (armed) load(); });
+  armed = true;
+  const timer = setInterval(() => load(), 15000);
+  return () => { alive = false; stop(); clearInterval(timer); };
 }

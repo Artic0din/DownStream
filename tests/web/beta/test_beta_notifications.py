@@ -226,3 +226,26 @@ def test_a_browser_without_push_says_so(downstream, tmp_path, page: Page):
     server.log_in(page)
     page.goto(f"{server.url}/#/settings/notifications")
     expect(on_screen(page.get_by_role("region", name="This Device"), "Not Supported")).to_be_visible()
+
+
+def test_omitted_target_levels_and_numeric_quiet_hours_render_without_clearing(downstream, tmp_path, page: Page):
+    server = downstream(configured(tmp_path))
+    cfg = server.config()
+    cfg["notifications"] = {"targets": [{"url": TELEGRAM}], "quiet": {"from": 1320, "to": 420}}
+    server.web.write_config(cfg)
+    server.log_in(page)
+    page.goto(f"{server.url}/#/settings/notifications")
+    destinations = page.get_by_role("region", name="Destinations")
+    target_btn = destinations.get_by_role("button", name=re.compile(r"^tgram:"))
+    expect(target_btn).to_contain_text("All")
+    target_btn.click()
+    sheet = page.get_by_role("dialog")
+    for label in ("Downloaded", "Warnings", "Failures"):
+        expect(sheet.get_by_role("switch", name=label)).to_be_checked()
+    sheet.get_by_role("button", name="Cancel").click()
+    quiet_region = page.get_by_role("region", name="Quiet Hours")
+    expect(quiet_region.get_by_label("From")).to_have_value("22:00")
+    expect(quiet_region.get_by_label("To")).to_have_value("07:00")
+    page.get_by_role("region", name="Alerts").get_by_role("switch", name="Low Disk Space").click()
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["notifications"].get("quiet") == {"from": "22:00", "to": "07:00"})

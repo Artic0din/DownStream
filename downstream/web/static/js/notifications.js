@@ -10,6 +10,10 @@ const EVENTS = [['down', 'Sonarr or Downloader Down'], ['cookies', 'Cookies Expi
   ['disk', 'Low Disk Space']];
 const tog = (name, label, on) => `<label class="cell"><span>${label}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${on ? 'checked' : ''}></label>`;
 const shown = url => url.replace(/#\w+$/, '');  // the masked address without the reference the server finds it by
+const allLevels = LEVELS.map(([k]) => k);
+const targetLevels = t => Array.isArray(t?.levels) ? t.levels : allLevels;
+const hhmm = v => typeof v === 'number' && Number.isFinite(v)
+  ? `${String(Math.floor(v / 60) % 24).padStart(2, '0')}:${String(Math.trunc(v) % 60).padStart(2, '0')}` : v || '';
 const which = levels => levels.length === LEVELS.length ? 'All' : levels.length ? LEVELS.filter(([k]) => levels.includes(k)).map(([, l]) => l).join(', ') : 'None';
 
 /* ---------- This device: Web Push ---------- */
@@ -57,7 +61,7 @@ export function render(root) {
     : `${tog('push', 'Notifications', push.state === 'on')}${push.state === 'on'
       ? '<button class="cell go" type="button" data-push-test><span>Send a Test</span></button>' : ''}`;
   const targets = () => `${N().targets.map((t, i) => `<button class="cell go" type="button" data-target="${i}"><div><div class="t ell">${esc(shown(t.url))}</div>
-    <div class="s" data-result="${i}">${esc(which(t.levels))}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('')}
+    <div class="s" data-result="${i}">${esc(which(targetLevels(t)))}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('')}
     <button class="cell go" type="button" data-target="-1"><span>Add Destination</span><span class="trail">${ic('plus')}</span></button>`;
   const testAll = () => N().targets.length ? '<button class="btn sm" type="button" data-test>Test</button>' : '';
 
@@ -68,8 +72,8 @@ export function render(root) {
       <section aria-labelledby="nt-t" data-targets>${sec('nt-t', 'Destinations', testAll())}<div class="group">${targets()}</div></section>
     </div><div><form data-messages novalidate>
       <section aria-labelledby="nt-m">${sec('nt-m', 'Messages')}<div class="group">${LEVELS.map(([k, l]) => tog(k, l, N()[k] !== false)).join('')}</div></section>
-      <section aria-labelledby="nt-q">${sec('nt-q', 'Quiet Hours')}<div class="group">${field('quiet_from', 'From', { type: 'time', value: quiet.from })}
-        ${field('quiet_to', 'To', { type: 'time', value: quiet.to })}</div></section>
+      <section aria-labelledby="nt-q">${sec('nt-q', 'Quiet Hours')}<div class="group">${field('quiet_from', 'From', { type: 'time', value: hhmm(quiet.from) })}
+        ${field('quiet_to', 'To', { type: 'time', value: hhmm(quiet.to) })}</div></section>
       <section aria-labelledby="nt-a">${sec('nt-a', 'Alerts')}<div class="group">${EVENTS.map(([k, l]) => tog(`ev_${k}`, l, events[k] !== false)).join('')}</div></section>
       <div class="formfoot"><button class="btn primary" disabled>Save</button></div></form></div></div>`);
   }
@@ -115,7 +119,7 @@ export function render(root) {
   function destination(i) {
     const t = N().targets[i], d = sheet(t ? 'Destination' : 'Add Destination', `<div class="group">${field('url', 'URL', { type: 'url',
       attrs: `autocomplete="off" spellcheck="false" autocapitalize="off" ${t ? `placeholder="${esc(shown(t.url))}"` : 'placeholder="tgram://"'}` })}
-      ${LEVELS.map(([k, l]) => tog(k, l, !t || t.levels.includes(k))).join('')}</div>${t
+      ${LEVELS.map(([k, l]) => tog(k, l, !t || targetLevels(t).includes(k))).join('')}</div>${t
       ? '<div class="group out"><button class="cell destructive" type="button" data-remove>Remove Destination</button></div>' : ''}`, {
       action: t ? 'Save' : 'Add',
       submit: async form => {
