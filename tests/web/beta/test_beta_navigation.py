@@ -321,6 +321,24 @@ def test_settings_opens_with_no_audio_languages_saved(downstream, tmp_path, scre
     expect(screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Audio\b"))).to_be_visible()
 
 
+def test_tab_from_the_last_episode_picked_goes_to_download(downstream, tmp_path, screen):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/series/900001/episodes")
+    screen.get_by_role("checkbox").last.focus()
+    screen.keyboard.press("Space")
+    screen.keyboard.press("Tab")
+    bar = screen.get_by_role("toolbar", name="Selection")
+    get = bar.get_by_role("button", name="Download")
+    expect(get).to_be_focused()
+    if wide(screen):  # beside the heading, as before it moved after the list
+        box, title = get.bounding_box(), screen.get_by_role("heading", name="Episodes", level=1).bounding_box()
+        assert title["y"] <= box["y"] + box["height"] / 2 <= title["y"] + title["height"]
+    else:  # at the foot of the screen, in the tab bar's place
+        box = bar.bounding_box()
+        assert box["y"] + box["height"] == screen.viewport_size["height"] - 12
+
+
 def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, screen):
     server = downstream(rich(tmp_path))
     server.log_in(screen)

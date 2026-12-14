@@ -49,6 +49,12 @@
 .eptop::before { content: ""; position: absolute; inset: 0; z-index: -1; background: color-mix(in oklch, var(--bg) 86%, transparent); -webkit-backdrop-filter: blur(24px);
   backdrop-filter: blur(24px); }
 .eptop .titlebar { padding: var(--s1) 0 var(--s3); align-items: center; } .eplist .sec { margin-top: var(--s6); align-items: center; }
+/* wide: the selection bar, after the list for Tab, laid over the heading's row and stuck with it */
+@container app (min-width: 800px) {
+  .main:has(> .eptop) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-content: start; } .main:has(> .eptop) > * { grid-column: 1 / -1; }
+  .main > .eptop { grid-row: 1; margin-bottom: 0; }  /* a grid keeps margins apart: the list's own top margin is the gap, as when they collapsed */
+  .eptop ~ .selbar { grid-area: 1 / 2; position: sticky; top: 0; z-index: 3; align-items: last baseline; padding-bottom: var(--s3); }
+}
 @container main (min-width: 760px) {
   .ep { grid-template-columns: 160px minmax(0, 1fr) auto; gap: var(--s4); } .eplist .ep { grid-template-columns: 24px 160px minmax(0, 1fr) auto; }
   .cols .ep { grid-template-columns: 104px minmax(0, 1fr) auto; }

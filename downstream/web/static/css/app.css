@@ -56,8 +56,8 @@ body { background: var(--bg); }
 [hidden] { display: none !important; }
 .app :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; box-shadow: 0 0 0 6px var(--focus-halo); }
 .app [tabindex="-1"]:is(h1, h2, p):focus { outline: 0; box-shadow: none; }
-.scroll { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; scroll-padding-block: 120px 104px; }
-.main { min-height: 100%; padding: 0 var(--pad) 120px var(--pad-l); container: main / inline-size; }
+.scroll { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; scroll-padding-block: 120px calc(72px + 2rem); }
+.main { min-height: 100%; padding: 0 var(--pad) calc(88px + 2rem) var(--pad-l); container: main / inline-size; }
 .ic { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .num { font-variant-numeric: tabular-nums; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -67,10 +67,10 @@ body { background: var(--bg); }
   box-shadow: 0 0 0 0.5px var(--sep), 0 10px 30px oklch(0 0 0 / 0.14), inset 0 0.5px 0 light-dark(oklch(1 0 0 / 0.8), oklch(1 0 0 / 0.1)); }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .material { background: var(--elevated); } }
 @media (prefers-reduced-transparency: reduce) { .material { background: var(--elevated); -webkit-backdrop-filter: none; backdrop-filter: none; } }
-.tabbar { position: absolute; z-index: 4; left: var(--s4); right: var(--s4); bottom: var(--s3); height: 62px; border-radius: 31px;
-  display: grid; grid-template-columns: repeat(5, 1fr); padding: 4px; }
+.tabbar { position: absolute; z-index: 4; left: var(--s4); right: var(--s4); bottom: var(--s3); min-height: 62px; border-radius: 31px;
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 4px; }
 .tabbar a { position: relative; display: grid; place-items: center; align-content: center; gap: 2px; border-radius: 27px; color: var(--label-2);
-  font: 500 var(--t-cap)/1.1 var(--font); }
+  font: 500 var(--t-cap)/1.1 var(--font); text-align: center; overflow-wrap: anywhere; hyphens: auto; }
 .tabbar a .ic { width: 24px; height: 24px; }
 .tabbar a[aria-current] { color: var(--label); background: var(--control-2); font-weight: 600; }
 .dot { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--warn-fill); color: var(--on-warn-fill);
