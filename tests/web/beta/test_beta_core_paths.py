@@ -245,6 +245,7 @@ def test_5_downloads(downstream, tmp_path, screen):
     nav(screen, "Downloads").click()
     expect(heading(screen, "Downloads")).to_be_visible()
     screen.get_by_role("link", name=re.compile("Harbor Lights S01E03")).click()  # the failed run's log, as plain text
+    screen.get_by_role("button", name="View Details").click()
     log = screen.get_by_role("log")
     expect(log).to_contain_text("Download failed: session expired")  # FAILED_LOG
     expect(log).to_contain_text(OVERWRITING)

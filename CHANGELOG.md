@@ -97,6 +97,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **Downloads puts what needs you first, and a failed run offers its fix.** On a phone, waiting imports, questions and the
+  tools sit above History. A failed run's log offers the step that fixes it, and its raw log opens with View Details.
+  The Schedule's Next Sync is wider, counts late episodes, and sits under the days on a tablet. (#195)
 - Whole-season selections now include episodes above 999. Selections that exclude all their episodes
   now download nothing.
 - **Restored the parked-work log and the Stan Android TV contract.** A follow-up ablation, aimed at those decisions, put both documents at least two points above the checks-only baseline. The glossary stayed below that bar, so it remains pruned. (#150)

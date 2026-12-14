@@ -288,6 +288,8 @@ def test_a_log_line_keeps_nothing_of_the_line_it_erased(downstream, tmp_path, wi
     )
     downloads(downstream, tmp_path, wide, f"#/downloads/log/{FAILED_RUN}")
     log = wide.get_by_role("log")
+    expect(log).to_have_count(0)  # folded away until asked for
+    wide.get_by_role("button", name="View Details").click()
     expect(log).to_contain_text("completed")
     assert log.evaluate("e => e.textContent") == "downloading Harbor Lights\ncompleted Harbor Lights\n"
 
@@ -329,9 +331,12 @@ def test_a_wide_window_opens_and_closes_a_log_in_place(downstream, tmp_path, wid
     field.fill("4815")
     row = wide.get_by_role("link", name=re.compile("^Harbor Lights S01E03"))
     row.click()
-    expect(wide.get_by_role("log")).to_be_visible()
     expect(row).to_be_focused()
     assert wide.evaluate("location.hash") == f"#/downloads/log/{FAILED_RUN}"
+    expect(wide.get_by_role("log")).to_have_count(0)
+    wide.get_by_role("button", name="View Details").click()
+    expect(wide.get_by_role("log")).to_be_visible()
+    expect(wide.get_by_role("button", name="Hide Details")).to_have_attribute("aria-expanded", "true")
     with wide.context.expect_page() as tab:  # the open row's link is still its log's
         row.click(modifiers=["ControlOrMeta"])
     assert tab.value.url.endswith(f"#/downloads/log/{FAILED_RUN}")
@@ -374,7 +379,7 @@ def test_a_run_whose_episode_is_queued_again_offers_no_retry(downstream, tmp_pat
     }
     answer(screen, "runs", [queued, FAILED])
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
-    expect(screen.get_by_role("log")).to_be_visible()
+    expect(screen.get_by_role("button", name="View Details")).to_be_visible()
     expect(screen.get_by_role("button", name="Retry Harbor Lights S01E03")).to_have_count(0)
 
 
@@ -409,6 +414,7 @@ def test_a_retry_answered_after_a_log_was_opened_again_leaves_it_open(downstream
         "link", name="Downloads"
     ).click()  # back, then a log, before the server answers
     page.get_by_role("link", name=re.compile(f"^Harbor Lights {then['sxxeyy']}")).click()
+    page.get_by_role("button", name="View Details").click()
     expect(page.get_by_role("log", name=f"Harbor Lights {then['sxxeyy']} log")).to_be_visible()
     assert held, "the retry was not asked"
     held[0].fulfill(content_type="application/json", body="{}")
@@ -707,9 +713,10 @@ def test_waiting_to_import_sits_where_the_design_puts_it(downstream, tmp_path, s
     streams(screen, [LIVE[0]])
     answer(screen, "runs", [LIVE[0], FAILED])
     downloads(downstream, tmp_path, screen, seed=True)
-    if screen.viewport_size["width"] == 390:  # its link, a section's gap below Now
+    if screen.viewport_size["width"] == 390:  # its link, a section's gap above Now
         link = screen.get_by_role("link", name=re.compile("^Waiting to Import"))
         assert link.evaluate("a => getComputedStyle(a.parentElement).marginTop") == "32px"
+        assert link.bounding_box()["y"] < screen.get_by_role("heading", name="Now", exact=True).bounding_box()["y"]
     else:  # beside Now, level with it
         now, waiting = (
             screen.get_by_role("heading", name=n, exact=True).bounding_box()["y"] for n in ("Now", "Waiting to Import")
@@ -816,3 +823,125 @@ def test_error_reference_shows_matching_log_entry_as_text(downstream, tmp_path, 
     dialog = screen.get_by_role("dialog")
     expect(dialog).to_contain_text("<b>missing</b>")
     expect(dialog.locator("b")).to_have_count(0)
+
+
+def test_a_phone_puts_what_needs_the_user_and_its_tools_above_history(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    queued = {
+        **EPISODE,
+        "id": "waiting-2004",
+        "sxxeyy": "S02E04",
+        "waiting": True,
+        "episodeId": 2004,
+        "outcome": "running",
+    }
+    history = [{**FAILED, "id": f"{FAILED_RUN}-{n}", "episodeId": 3000 + n} for n in range(25)]
+    streams(page, [ASKING, LIVE[1]])
+    answer(page, "busy", {"running": True, "queued": 1, "approvals": [], "audio_questions": 2})
+    answer(page, "runs", [ASKING, LIVE[1], queued, *history])
+    downloads(downstream, tmp_path, page, seed=True)
+    main = page.get_by_role("main")
+    order = [
+        main.get_by_role("region", name=ASKING["prompt"]["text"]),
+        main.get_by_role("link", name=re.compile("^Waiting to Import")),
+        main.get_by_role("link", name="Languages, 2 need you"),
+        main.get_by_role("heading", name="Now", exact=True),
+        main.get_by_role("heading", name="Queued", exact=True),
+        main.get_by_role("link", name="Catch-Up"),
+        main.get_by_role("link", name="Stats"),
+        main.get_by_role("heading", name="History", exact=True),
+    ]
+    tops = [place.bounding_box()["y"] for place in order]
+    assert tops == sorted(tops), tops
+    expect(main.get_by_role("link", name=re.compile("^Languages"))).to_have_count(1)  # once, where it needs the user
+    assert_accessible(page)
+
+
+@pytest.mark.parametrize(
+    "run, action, href",
+    [
+        ({"cause": "session expired"}, "Sign In", "#/services"),
+        ({"cause": "Download failed", "auth_failures": {"ATVP": "2026-12-14T18:00:00"}}, "Sign In", "#/services"),
+        ({"cause": "Download failed", "failure_code": "AUTH_FAILED"}, "Sign In", "#/services"),
+        ({"outcome": "import", "cause": "Sonarr refused it"}, "Review Import", "#/downloads/waiting"),
+        (
+            {
+                "cause": "A download of this episode already waits in the downloads folder",
+                "detail": "Import it or delete it in Activity, Waiting in downloads, then try again",
+            },
+            "Review Import",
+            "#/downloads/waiting",
+        ),
+        ({"cause": "No space left on device"}, "Review Storage", "#/settings"),
+        ({"cause": "Download failed", "failure_stage": "storage"}, "Review Storage", "#/settings"),
+        ({"cause": "Only 1 GB left; room kept free exceeded"}, "Review Storage", "#/settings"),
+        (
+            {
+                "cause": "Only 2.1 GB free in /downloads, less than the 10 GB to keep free",
+                "detail": "Make room in the downloads folder",
+            },
+            "Review Storage",
+            "#/settings",
+        ),
+        ({"cause": "S01E03 on ATVP is another episode, by its title"}, "Review Numbering", "#/series/900001/setup"),
+        ({"cause": "Title unmatched"}, "Review Numbering", "#/series/900001/setup"),
+        ({"outcome": "unavailable", "cause": "Not on ATVP yet, service unavailable"}, "Retry Later", None),
+        ({"cause": "Service timed out"}, None, None),  # Retry already tries it again
+    ],
+    ids=[
+        "sign-in",
+        "auth-failures-map",
+        "failure-code-auth",
+        "import",
+        "waiting-in-downloads",
+        "storage",
+        "failure-stage-storage",
+        "room-kept-free",
+        "free-space-preflight",
+        "numbering",
+        "unmatched-numbering",
+        "unavailable",
+        "timed-out",
+    ],
+)
+def test_a_failed_run_offers_the_step_that_fixes_it(downstream, tmp_path, page, run, action, href):
+    page.set_viewport_size({"width": 390, "height": 844})
+    answer(page, "runs", [{**FAILED, **run}])
+    answer(page, "ui/download", {"outcome": "added"})
+    downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
+    main = page.get_by_role("main")
+    expect(main.get_by_role("link", name="Diagnostic")).to_be_visible()
+    for other in ("Sign In", "Review Import", "Review Storage", "Review Numbering", "Retry Later", "Enter Code"):
+        if other != action:
+            expect(main.get_by_text(other, exact=True)).to_have_count(0)
+    if href:
+        expect(main.get_by_role("link", name=action)).to_have_attribute("href", href)
+    elif action:
+        with page.expect_request(re.compile(r"/api/ui/download$")) as asked:
+            main.get_by_role("button", name=action).click()
+        assert asked.value.post_data_json["episodeIds"] == [1003]
+
+
+def test_a_run_whose_service_asks_for_a_code_offers_to_enter_it(downstream, tmp_path, screen):
+    streams(screen, [ASKING])
+    answer(screen, "runs", [ASKING, FAILED])
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    screen.get_by_role("link", name="Enter Code").click()
+    expect(screen.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_be_visible()
+    if screen.viewport_size["width"] == 1280:  # the question beside the log: its field takes the focus
+        expect(screen.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_be_focused()
+    else:  # back to Downloads, the question first
+        assert screen.evaluate("location.hash") == "#/downloads"
+
+
+def test_storage_failure_and_paused_job_keep_their_direct_recovery_actions(downstream, tmp_path, screen):
+    paused_storage = [{**PAUSED[0], "pause": {"scope": "shared", "code": "storage"}}]
+    storage_fail = {**FAILED, "cause": "No space left on device"}
+    streams(screen, [ASKING])
+    answer(screen, "runs", [ASKING, *paused_storage, storage_fail])
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    main = screen.get_by_role("main")
+    expect(main.get_by_role("link", name="Review Storage")).to_have_count(
+        2 if screen.viewport_size["width"] == 1280 else 1
+    )
+    assert_accessible(screen)

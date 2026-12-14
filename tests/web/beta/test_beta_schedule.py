@@ -3,6 +3,7 @@
 
 import re
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
@@ -131,21 +132,30 @@ def test_a_week_with_nothing_airing_and_nothing_late(downstream, tmp_path, scree
     assert_accessible(screen)
 
 
-def test_next_sync_is_beside_the_days_from_1024px(downstream, tmp_path, page):
-    page.set_viewport_size({"width": 1024, "height": 800})
+@pytest.mark.parametrize("width", [768, 1024, 1280, 1440])
+def test_next_sync_is_beside_the_days_once_both_have_room(downstream, tmp_path, page, width):
+    page.set_viewport_size({"width": width, "height": 800})
     schedule(downstream, tmp_path, page)
-    expect(page.get_by_role("heading", name="Next Sync")).to_be_visible()
-    expect(page.get_by_role("region", name="Next Sync")).to_be_visible()
-    # Read both columns in one frame, after the loading placeholder has gone.
-    days_right, sync_left = page.wait_for_function(
+    sync = page.get_by_role("region", name="Next Sync")
+    expect(sync).to_be_visible()
+    expect(sync.get_by_text("1 Late")).to_be_visible()  # the overdue count, beside the heading
+    # Read both columns and the late row in one frame, after the loading placeholder has gone.
+    days, column, title, button, words = page.wait_for_function(
         """() => {
             const grid = document.querySelector('.sched:not([aria-hidden="true"])');
             const days = grid?.querySelector(':scope > .days')?.getBoundingClientRect();
             const sync = grid?.querySelector(':scope > .sync')?.getBoundingClientRect();
-            return days?.width && days.height && sync?.width && sync.height && [days.right, sync.left];
+            const t = grid?.querySelector('.late .t'), b = grid?.querySelector('.late .btn'), w = grid?.querySelector('.late .s.warn');
+            return days?.width && sync?.width && b && [days.toJSON(), sync.toJSON(), [t.scrollWidth, t.clientWidth, t.scrollHeight, t.clientHeight, getComputedStyle(t).webkitLineClamp],
+                b.getBoundingClientRect().toJSON(), w.getBoundingClientRect().toJSON()];
         }"""
     ).json_value()
-    assert sync_left >= days_right
+    if width >= 1280:  # beside the days, wide enough for a late row
+        assert column["left"] >= days["right"] and column["width"] == 360
+    else:  # under them, the full width: a tablet's days are not squeezed
+        assert column["top"] >= days["bottom"] and column["width"] == days["width"]
+    assert title[0] <= title[1] and title[2] <= title[3] + 1 and title[4] == "2", "the late series' title is cut"
+    assert button["top"] >= words["bottom"] and button["left"] == words["left"]  # Download under the episode's words
 
 
 def test_up_next_alone_this_week(downstream, tmp_path, screen):

@@ -2473,6 +2473,11 @@ class EpisodeRun:
                 with self.coordinator.jobs_lock:
                     self.coordinator.paused_jobs.add(batch)
         self.card.update(cause=no_credentials(cause), detail=no_credentials(detail))
+        if outcome in ("failed", "unavailable"):
+            if self.failure_code:
+                self.card["failure_code"] = self.failure_code
+            if self.failure_stage:
+                self.card["failure_stage"] = self.failure_stage
         self.log.close()
         ended = datetime.now(timezone.utc).isoformat()
         self.card.update(ended=ended, outcome=outcome)

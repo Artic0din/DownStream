@@ -1114,6 +1114,23 @@ def test_a_run_redacts_credentials_before_saving_a_failure(tmp_path, monkeypatch
     assert card["detail"] == "Authorization: Bearer ***"
 
 
+def test_a_failed_or_unavailable_run_records_failure_code_and_stage_on_its_card(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual", "S02E05")
+    run.failure_code = "AUTH_FAILED"
+    run.failure_stage = "storage"
+    run.finish("failed", "Download failed")
+    card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
+    assert card["failure_code"] == "AUTH_FAILED"
+    assert card["failure_stage"] == "storage"
+
+    ok_run = sync.EpisodeRun(episode(111, 2, 6), {"service": "RTLP"}, "manual", "S02E06")
+    ok_run.failure_code = "STALE"
+    ok_run.finish("downloaded", "")
+    ok_card = json.loads((tmp_path / "runs" / f"{ok_run.id}.json").read_text())
+    assert "failure_code" not in ok_card and "failure_stage" not in ok_card
+
+
 def test_a_signed_url_keeps_no_query_in_a_run_or_what_it_tells(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     error = "403 Client Error: Forbidden for url: https://cdn.example/seg.mp4?hdnea=fixture"
