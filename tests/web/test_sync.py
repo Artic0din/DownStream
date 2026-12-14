@@ -13598,3 +13598,57 @@ def test_combined_numbers_ignores_part_keys(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     assert sync.combined_numbers({"episode_map": {"S13E02.2": "S13E02", "S13E03": "S13E02"}}, 13, 2) == [2, 3]
     assert sync.combined_numbers({"episode_map": {"S13E02.2": "S13E02"}}, 13, 2) == [2]
+
+
+@responses.activate
+def test_import_into_sonarr_forces_combined_leftover_replacement(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    out = sync.episode_folder(episode(111, 1, 1))
+    out.mkdir(parents=True)
+    (out / "Show.S01E01-E02.mkv").touch()
+    first = {**episode(111, 1, 1), "hasFile": True, "episodeFileId": 16}
+    second = {**episode(111, 1, 2), "hasFile": True, "episodeFileId": 16}
+    responses.get(f"{SONARR}/api/v5/series", json=[{"id": 7, "tvdbId": 111, "title": "Show", "qualityProfileId": 1}])
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    sonarr_sees_folder()
+    responses.post(f"{SONARR}/api/v5/command", json={"id": 1})
+    responses.get(f"{SONARR}/api/v5/command/1", json={"status": "completed"})
+    for n in (101, 102):
+        responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": True, "episodeFileId": 16})
+        responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": True, "episodeFileId": 88})
+
+    sync.import_into_sonarr(out, "", 111, 1, 1)
+    assert [c["files"][0]["episodeIds"] for c in commands()] == [[101, 102]]
+
+
+@responses.activate
+def test_add_track_falls_back_to_full_download_for_combined_episodes(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    (tmp_path / "config.yaml").write_text(
+        "series:\n  111: {service: RTLP, title: https://rtl/show, episode_map: {S01E02: S01E01}}\n"
+    )
+    ep = {**episode(111, 1, 1), "hasFile": True, "episodeFileId": 16}
+    responses.get(f"{SONARR}/api/v5/episode", json=[ep])
+    monkeypatch.setattr(sync, "import_episode", lambda *a, **kw: pytest.fail("should fallback"))
+    assert sync.add_track_outcome(101, "fr") == "fallback"
+
+
+def test_finalize_combined_filename_is_idempotent(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    calls = []
+    titles = {"Show.S01E01.1080p.mkv": "Show S01E01 Pilot", "Show.S01E01-E02.1080p.mkv": "Show S01E01-E02 Pilot"}
+    use_tools(monkeypatch, sync, fake_tools(calls, None, titles))
+    out = tmp_path / "dl"
+    out.mkdir()
+    (out / "Show.S01E01.1080p.mkv").touch()
+
+    sync.finalize(out, "S01E01-E02", "Show")
+    renamed = out / "Show.S01E01-E02.1080p.mkv"
+    assert [p.name for p in out.glob("*.mkv")] == [renamed.name]
+
+    calls.clear()
+    sync.finalize(out, "S01E01-E02", "Show")
+    assert [p.name for p in out.glob("*.mkv")] == [renamed.name]
+    assert [c for c in calls if isinstance(c, list) and c[0] == "mkvpropedit"] == [
+        ["mkvpropedit", "-q", str(renamed), "--edit", "info", "--set", "title=Show S01E01-E02 Pilot"]
+    ]

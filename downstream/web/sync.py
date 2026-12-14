@@ -3846,9 +3846,9 @@ def videos_in(folder: Path) -> list[Path]:
 
 # In a file name, Downloader writes a part .Part.N: a bare number after the episode is its resolution
 # (S17E03.1080p) or the start of its title (S02E01.1000.Days), never a part.
-SXXEYY = re.compile(r"S\d{2,}E\d{2,}(?:\.Part\.\d+)?", re.IGNORECASE)
+SXXEYY = re.compile(r"S\d{2,}E\d{2,}(?:-E\d{2,})*(?:\.Part\.\d+)?", re.IGNORECASE)
 # In an MKV title (Show S29E05.1 All Stars), it writes a part .N, and spaces around the rest.
-TITLE_SXXEYY = re.compile(r"S\d{2,}E\d{2,}(?:\.\d+)?", re.IGNORECASE)
+TITLE_SXXEYY = re.compile(r"S\d{2,}E\d{2,}(?:-E\d{2,})*(?:\.\d+)?", re.IGNORECASE)
 
 
 def parse_time(value: str) -> datetime:
@@ -5519,13 +5519,19 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
             return "handled"
         return "fallback"
     show = season_page(show, ep["seasonNumber"])
+    combined = len(combined_numbers(show, ep["seasonNumber"], ep["episodeNumber"])) > 1
     if (
-        show.get("programmes") or int(show.get("parts") or 0) > 1
-    ):  # found by title, or in parts: the whole episode again
+        show.get("programmes") or int(show.get("parts") or 0) > 1 or combined
+    ):  # found by title, in parts, or combined: the whole episode again
         if observing and not abandon_retained_audio_attempt(batch, durable, backend_hint, out):
             return "handled"
+        reason = (
+            "separate programmes"
+            if show.get("programmes")
+            else ("in parts" if int(show.get("parts") or 0) > 1 else "combined")
+        )
         print(
-            f"Add the audio: {ep['series']['title']} is {'separate programmes' if show.get('programmes') else 'in parts'}, the episode is downloaded again",
+            f"Add the audio: {ep['series']['title']} is {reason}, the episode is downloaded again",
             flush=True,
         )
         return "fallback"
@@ -6394,7 +6400,14 @@ def better_than_library(ep: dict, candidate: dict, *, fills_gap: bool = False) -
     return new_key > old_key or (fills_gap and equal), why
 
 
-def import_episode(ep: dict, out: Path, replace: bool = False, *, covered: list[dict] | None = None) -> None:
+def import_episode(
+    ep: dict,
+    out: Path,
+    replace: bool = False,
+    *,
+    covered: list[dict] | None = None,
+    replace_all: bool = False,
+) -> None:
     """Import by series and episode id: Sonarr need not recognise the file name.
 
     An episode that already has a file is only replaced by a better one, unless
@@ -6451,7 +6464,9 @@ def import_episode(ep: dict, out: Path, replace: bool = False, *, covered: list[
                 raise FileChanged("Sonarr imported another file for this episode while the replacement downloaded")
         fills_gap = len(group) > 1 and None in before.values()
         for member in group:
-            if before[member["id"]] and (not replace or (member["id"] != ep["id"] and not member.get("checkedFileId"))):
+            if before[member["id"]] and (
+                not replace or (not replace_all and member["id"] != ep["id"] and not member.get("checkedFileId"))
+            ):
                 better, why = better_than_library(member, candidates[0], fills_gap=fills_gap)
                 trace(f"{'better' if better else 'not better'}: {why}")
                 if not better:
@@ -6880,7 +6895,7 @@ def import_into_sonarr(out: Path, inst: str, tvdb: int, season: int, number: int
         numbers = [int(n) for n in combined[2].upper().split("-E")]
         if int(combined[1]) != season or number not in numbers or not members.keys() >= set(numbers):
             raise ValueError("The combined filename does not match this Sonarr season")
-        import_episode(ep, out, replace=True, covered=[members[n] for n in numbers])
+        import_episode(ep, out, replace=True, covered=[members[n] for n in numbers], replace_all=True)
     else:
         import_episode(ep, out, replace=True)
     for card in sorted(_coord_runs_dir().glob(f"*-{tvdb}-S{season:02}E{number:02}.json"), reverse=True):
