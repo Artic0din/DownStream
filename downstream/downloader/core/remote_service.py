@@ -1244,18 +1244,22 @@ class RemoteService(TitleSource):
 
         # sent with the server CDM too: a capped server hands the tracks above its cap to this device
         cdm = self.local_cdm
+        cdm_clients = list(getattr(self.ctx.obj, "cdm_clients", ()))
+        # an entry keyed only by client kind loads its device once the service picks its kind, over the relay
+        own_device = cdm is not None or bool(cdm_clients)
         cdm_name = params.get("cdm_name")
         cdm_only = bool(params.get("cdm_only"))
-        if cdm_only and cdm is None:
+        if cdm_only and not own_device:
             raise click.ClickException(f"--cdm-only over --remote needs a local CDM for {self.service_tag}")
         expected = self.expected_server_cdm
-        cdm_entry = cdm is not None and self.ctx.obj.cdm_entry and expected is None
+        own_entry = self.ctx.obj.cdm_entry if cdm is not None else own_device and ci_get(config.cdm, self.service_tag)
+        cdm_entry = expected is None and bool(own_entry)
         if not (cdm_entry or cdm_name or expected is not None) and ci_get(config.cdm, self.service_tag):
             self.log.warning(
                 f"The cdm entry for {self.service_tag} did not load a device for this remote session, "
                 "so the server decides who licenses it"
             )
-        if cdm is not None and (cdm_entry or cdm_name or cdm_only):
+        if own_device and (cdm_entry or cdm_name or cdm_only):
             self._server_cdm_request = expected = False
 
         create_data: SessionCreate = {
@@ -1264,16 +1268,17 @@ class RemoteService(TitleSource):
             **login,
             **route,
             **session_request(params, self._service_params),
-            "plugins": session_plugins(getattr(self.ctx.obj, "cdm_for", None) if cdm is not None else None),
+            "plugins": session_plugins(getattr(self.ctx.obj, "cdm_for", None) if own_device else None),
         }
-        if cdm is not None:
+        if own_device:
             if expected is False:
                 create_data["server_cdm"] = False
-            create_data.update(device_facts(cdm))
+            if cdm is not None:
+                create_data.update(device_facts(cdm))
             # only a run with client kinds sends them, so an older server sees the create it always did
-            if cdm_clients := list(getattr(self.ctx.obj, "cdm_clients", ())):
+            if cdm_clients:
                 create_data["cdm_clients"] = cdm_clients
-        service_config = dict(self._client_config) if cdm is not None else {}
+        service_config = dict(self._client_config) if own_device else {}
         if self._client_preferences:
             service_config["preferences"] = self._client_preferences
         if service_config:

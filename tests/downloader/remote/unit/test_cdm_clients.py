@@ -553,3 +553,100 @@ def test_title_cdm_client_is_captured_under_work_and_survives_other_title_tracks
     first, _ = asyncio.run(run())
     assert first["seen"] == ["tv"]
     assert first["keys"] == {"0" * 32: "1" * 32}
+
+
+class SignInService(Service):
+    """A service that picks its first client kind at sign-in and signs in on that kind's device, as NF and AMZN do."""
+
+    def __init__(self, ctx: Any) -> None:
+        self.ctx = ctx
+
+    def authenticate(self, cookies: Any = None, credential: Any = None) -> None:
+        self.cdm_client = self.cdm_clients[0]
+        self.follow_cdm_client()
+        self.signed_in_on = self.ctx.obj.cdm
+
+    def get_titles(self) -> Any:
+        raise NotImplementedError
+
+    def get_tracks(self, title: Any) -> Any:
+        raise NotImplementedError
+
+    def get_chapters(self, title: Any) -> Any:
+        raise NotImplementedError
+
+
+@pytest.mark.parametrize(
+    ("tag", "entry"),
+    [
+        ("NF", {"android": "android_l3", "web": "chromecdm_l3"}),
+        ("AMZN", {"tv": "android_tv_l3", "web": "chromecdm_l3"}),
+    ],
+)
+@pytest.mark.parametrize("server_cdm", [False, True], ids=["no-server-cdm", "server-cdm-not-asked"])
+def test_an_entry_keyed_only_by_client_kind_relays_the_device_of_the_kind_the_service_picks(
+    monkeypatch: pytest.MonkeyPatch, tag: str, entry: dict[str, str], server_cdm: bool
+) -> None:
+    """#191 review: with no ``default`` key the client loads no device before the service picks its kind, so its session
+    create still asks for its own device by kind, and the service's follow_cdm_client() loads it over the relay."""
+    from pywidevine import DeviceTypes
+
+    from downstream.downloader.core import remote_channel
+    from downstream.downloader.core.cdm.choice import service_clients
+
+    kinds = service_clients({tag: entry}, tag, {})
+    assert choose_cdm({tag: entry}, tag).device is None
+    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE": entry}, raising=False)
+    body = json.loads(json.dumps(sent_create(lambda system, quality=None: None, local_cdm=None, kinds=kinds)))
+    policy = KeyPolicy({"server_cdm": server_cdm})
+    licensing = handlers.session_licensing(policy, tag, body)
+
+    assert "cdm_type" not in body and body["cdm_clients"] == list(kinds) and body["server_cdm"] is False
+    assert licensing.licensor is Licensor.CLIENT_DEVICE
+
+    device = SimpleNamespace(is_playready=False, security_level=3, system_id=4464, device_type=DeviceTypes.ANDROID)
+    client = remote_keys(server_cdm=False)
+    client.log = logging.getLogger("test")
+    client.ctx.obj.cdm_clients = kinds
+    client.ctx.obj.follow_client = lambda own: setattr(
+        own.ctx.obj, "cdm", device if reported_client(own) == kinds[0] else None
+    )
+
+    def relay(call: dict[str, Any]) -> dict[str, Any]:
+        answer = remote_channel.ServerMessages(client).answer_cdm(call)
+        if "error" in answer:
+            raise RuntimeError(answer["error"])
+        return answer
+
+    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
+    monkeypatch.setattr(handlers.Services, "load", lambda tag: SignInService)
+    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a, **k: pytest.fail("the client's device licenses"))
+    monkeypatch.setattr(
+        handlers, "instantiate_service", lambda parent_ctx, cls, *rest: cls(SimpleNamespace(obj=parent_ctx.obj))
+    )
+    served = launch_session(
+        tag,
+        "t",
+        body,
+        licensing=licensing,
+        policy=policy,
+        input_bridge=SimpleNamespace(request_cdm=relay),
+        cdm_clients=handlers.client_kinds(body["cdm_clients"]),
+    ).service
+    served.authenticate()
+
+    assert client.cdm_client == kinds[0] and client.local_cdm is device
+    assert served.signed_in_on.device_type is DeviceTypes.ANDROID
+    assert (served.signed_in_on.security_level, served.signed_in_on.system_id) == (3, 4464)
+
+
+def test_a_default_entry_keyed_only_by_client_kind_sends_its_kinds_and_leaves_the_licensor_to_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        handlers.config, "cdm", {"default": {"tv": "android_tv_l3", "web": "chromecdm_l3"}}, raising=False
+    )
+    body = sent_create(lambda system, quality=None: None, local_cdm=None, kinds=("tv", "web"))
+
+    assert body["cdm_clients"] == ["tv", "web"] and "server_cdm" not in body

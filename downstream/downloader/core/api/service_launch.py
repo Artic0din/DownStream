@@ -126,11 +126,16 @@ def choose_session_cdm(policy: KeyPolicy, service: str, data: dict[str, Any]) ->
     """``(server_cdm, max_height)`` for a new remote session."""
     if not policy.allows("server_cdm", service):
         return False, None
-    if data.get("server_cdm") is False and data.get("cdm_type"):
+    if data.get("server_cdm") is False and client_has_device(data):
         if not server_device_requested(Services.load(service), data):
             return False, None
     cap = policy.max_height(service)
-    return licence_cap.session_fits(cap, service, data.get("quality"), bool(data.get("cdm_type"))), cap
+    return licence_cap.session_fits(cap, service, data.get("quality"), client_has_device(data)), cap
+
+
+def client_has_device(data: dict[str, Any]) -> bool:
+    """True when the client sent its device, or the client kinds it loads a device for once the service picks one."""
+    return bool(data.get("cdm_type") or client_kinds(data.get("cdm_clients")))
 
 
 def session_licensing(policy: KeyPolicy, service: str, data: dict[str, Any]) -> LicensingMode:
@@ -138,7 +143,7 @@ def session_licensing(policy: KeyPolicy, service: str, data: dict[str, Any]) -> 
     use_server_cdm, max_height = choose_session_cdm(policy, service, data)
     if use_server_cdm:
         return LicensingMode(Licensor.SERVER_CDM, max_height)
-    if data.get("cdm_type"):
+    if client_has_device(data):
         return LicensingMode(Licensor.CLIENT_DEVICE, max_height, policy.allows("server_vault", service))
     return LicensingMode(Licensor.NO_DEVICE, max_height)
 
