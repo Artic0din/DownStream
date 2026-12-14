@@ -98,6 +98,9 @@ def relay_prompts(progress_callback: ProgressSink, on_parent_close: Callable[[],
             finally:
                 progress_callback({"input_prompt": None, "qr": None})
 
+    from downstream.downloader.core import remote_service
+
+    remote_service.report_retry_after = lambda seconds: progress_callback({"retry_after": seconds})
     set_prompt_handler(ask)
     set_notice_handler(lambda message, qr: progress_callback({"notice": message, "qr": qr}))
     set_approval_handler(

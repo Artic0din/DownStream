@@ -97,7 +97,33 @@ function queue(waiting) {
 const retryButton = h => `<button class="btn sm" type="button" data-retry="${esc(h.id)}" aria-label="Retry ${esc(name(h))}">${ic('retry')}Retry</button>`;
 const requeueButton = h => `<button class="btn sm" type="button" data-requeue="${esc(h.id)}" aria-label="Queue ${esc(name(h))} again">${ic('retry')}Queue Again</button>`;
 const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log" data-own data-key="log:${esc(h.id)}"></pre>`;
+function failedItems(h) {
+  if (!h.batch) return [];
+  const seen = new Set(), ids = [];
+  for (const item of S.runs) {
+    if (item.batch !== h.batch || item.instance !== h.instance || item.service !== h.service || seen.has(item.episodeId)) continue;
+    seen.add(item.episodeId);
+    if (item.outcome === 'failed' && again(item)) ids.push(item.episodeId);
+  }
+  return ids;
+}
+function retryOptions(h) {
+  if (!again(h)) return '';
+  const ids = failedItems(h);
+  const button = (attr, title) => `<button class="btn sm" type="button" data-${attr}="${esc(h.id)}">${title}</button>`;
+  return button('retry-options', 'Retry With Options') + (ids.length > 1 ? button('retry-batch', `Retry ${ids.length} Failed With Options`) : '');
+}
+function reference(h) {
+  const ref = /\(ref ([a-f0-9]{6,32})\)/.exec([h.cause, h.detail].join(' '))?.[1];
+  return ref ? `<button class="btn sm" type="button" data-error-ref="${ref}">Error ref ${ref}</button>` : '';
+}
+async function showReference(ref) {
+  const d = sheet(`Error ref ${ref}`, '<pre class="log" role="log">Loading…</pre>', { cancel: 'Close' });
+  const answer = await api(`/api/downloader/log?ref=${ref}`).catch(e => ({ log: e.message }));
+  d.querySelector('pre').textContent = answer.log || 'This error is no longer in the recent log.';
+}
 const logActs = (h, showRetry = true) => `<div class="acts">${showRetry && again(h) ? retryButton(h) : ''}${h.outcome === 'cancelled' && h.episodeId ? requeueButton(h) : ''}
+  ${retryOptions(h)}${reference(h)}
   <a class="btn sm" href="/api/runs/${esc(h.id)}/diagnostic" download>Diagnostic</a>
   ${h.batch ? `<button class="btn sm danger" type="button" data-job-del="${esc(h.batch)}">Delete Job</button>` : ''}</div>${h.batch ? note(`jd:${h.batch}`) : ''}${note(`rq:${h.id}`)}`;
 const FILTERS = [['all', 'All', () => true], ['downloaded', 'Imported', h => h.outcome === 'downloaded'], ['failed', 'Failed', h => h.outcome === 'failed'],
@@ -300,9 +326,9 @@ const act = (button, label, key, call, done) => busy(button, label, async () => 
   await refresh();
   if (button.isConnected) return LATE;
 });
-async function openJobOpts(batch, service) {
+async function openJobOpts(batch, service, retry = null) {
   const [cur, cfg] = await Promise.all([
-    api(`/api/jobs/${encodeURIComponent(batch)}/options`).catch(e => e),
+    retry ? { options: {}, service_options: {} } : api(`/api/jobs/${encodeURIComponent(batch)}/options`).catch(e => e),
     Array.isArray(library?.dl_options) ? null : api('/api/ui/config').catch(() => null),
   ]);
   if (cur instanceof Error) {
@@ -321,14 +347,19 @@ async function openJobOpts(batch, service) {
     draw();
   }
   const eeSpecs = explicitEmptySpecs(dlOpts), eeSkip = new Set(eeSpecs.map(o => o.flag));
-  const d = sheet('Job Options', `<div class="group">${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.options, eeSkip) })}
+  const d = sheet(retry ? 'Retry With Options' : 'Job Options', `<div class="group">${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.options, eeSkip) })}
     ${explicitEmptyFields('job', cur.options, eeSpecs)}
     ${field('service_options', 'Service Options (--flag value)', { type: 'textarea', value: fmtOpts(cur.service_options) })}</div>`, {
-    action: 'Save',
+    action: retry ? 'Retry' : 'Save',
     submit: async form => {
-      await api(`/api/jobs/${encodeURIComponent(batch)}/options`, {
-        service, options: collectOpts(form, form.options.value, 'job', eeSpecs), service_options: parseOpts(form.service_options.value),
-      });
+      const opts = { service, options: collectOpts(form, form.options.value, 'job', eeSpecs), service_options: parseOpts(form.service_options.value) };
+      if (retry) {
+        await api('/api/ui/download', { ...opts, ...retry, retry: true });
+        say('Retry queued');
+        await refresh();
+        return;
+      }
+      await api(`/api/jobs/${encodeURIComponent(batch)}/options`, opts);
       say('Job options saved');
     },
   });
@@ -368,6 +399,12 @@ function onClick(e) {
   if (d.jobStop) act(b, 'Stopping', `js:${d.jobStop}`, () => api(`/api/jobs/${encodeURIComponent(d.jobStop)}/stop`, {}));
   if (d.jobDel) confirmed('Delete this job?', 'Delete').then(yes => yes && act(b, 'Deleting', `jd:${d.jobDel}`,
     () => api(`/api/jobs/${encodeURIComponent(d.jobDel)}`, undefined, 'DELETE')));
+  if (d.errorRef) showReference(d.errorRef);
+  if (d.retryOptions || d.retryBatch) {
+    const h = S.runs.find(item => item.id === (d.retryOptions || d.retryBatch));
+    if (h && again(h)) openJobOpts(h.batch, h.service, { episodeIds: d.retryBatch ? failedItems(h) : [h.episodeId],
+      ...(h.batch ? { batch: h.batch } : {}), ...(h.instance ? { sonarr: h.instance } : {}) });
+  }
   if (d.jobOpts) openJobOpts(d.jobOpts, d.jobSvc || '');
   if (d.stop) act(b, 'Stopping', `s:${d.stop}`, () => api(`/api/runs/${d.stop}/stop`, {}));
   if (d.resume) act(b, 'Resuming', `r:${d.resume}`, () => api(`/api/jobs/${d.resume}/resume`, {}));

@@ -61,7 +61,9 @@ class JobProgress:
     track_progress: list[dict[str, Any]] = field(default_factory=list)
     segments_done: float = 0.0
     segments_total: float = 0.0
+    bytes_downloaded: int = 0
     speed: str | None = None
+    retry_after: int = 0
     input_prompt: str | None = None
     notice: str | None = None
     qr: str | None = None

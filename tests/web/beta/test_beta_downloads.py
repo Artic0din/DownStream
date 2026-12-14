@@ -776,3 +776,43 @@ def test_the_details_the_design_draws(downstream, tmp_path, wide):
     status = wide.locator(".titlebar .status")
     expect(status).to_be_visible()
     assert status.evaluate("s => getComputedStyle(s).marginTop") == "6px"
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_retry_options_only_retry_distinct_failed_items_in_this_job(downstream, tmp_path, screen, bulk):
+    failed = {**FAILED, "batch": BATCH}
+    answer(
+        screen,
+        "runs",
+        [
+            failed,
+            {**OTHER, "batch": BATCH},
+            {**failed, "id": FAILED_RUN + "-previous"},
+            {**OTHER, "batch": "other-job", "episodeId": 1008},
+            DONE,
+        ],
+    )
+    answer(screen, "ui/download", {"outcome": "added"})
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    button = "Retry 2 Failed With Options" if bulk else "Retry With Options"
+    screen.get_by_role("button", name=button, exact=True).click()
+    dialog = screen.get_by_role("dialog")
+    dialog.get_by_label("Download Options (--flag value)").fill("--quality 720")
+    dialog.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")
+    assert_accessible(screen)
+    with screen.expect_request(re.compile(r"/api/ui/download$")) as request:
+        dialog.get_by_role("button", name="Retry", exact=True).click()
+    data = request.value.post_data_json
+    assert data["episodeIds"] == ([1003, 1007] if bulk else [1003])
+    assert data["options"] == {"--quality": "720"} and data["retry"] and data["batch"] == BATCH
+    expect(dialog).to_have_count(0)
+
+
+def test_error_reference_shows_matching_log_entry_as_text(downstream, tmp_path, screen):
+    answer(screen, "runs", [{**FAILED, "cause": "Failed (ref 123abc)"}])
+    answer(screen, "downloader/log", {"log": "Error ref 123abc: <b>missing</b>"})
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    screen.get_by_role("button", name="Error ref 123abc").click()
+    dialog = screen.get_by_role("dialog")
+    expect(dialog).to_contain_text("<b>missing</b>")
+    expect(dialog.locator("b")).to_have_count(0)

@@ -8007,6 +8007,255 @@ def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_anothe
     assert main_worker["episodes"] == [] and [e["id"] for e in other_worker["episodes"]] == [43]
 
 
+@pytest.mark.parametrize("result", ["cancelled", "completed", "refused"])
+def test_stall_retries_only_after_old_worker_exits(tmp_path, monkeypatch, result):
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    sync.set_engine(fake.sync())
+    events = []
+
+    def start(*a, **kw):
+        job_id = "old" if not events else "new"
+        events.append(("start", job_id, clock[0]))
+        return JobStarted(job_id=job_id, status="queued", created_time="")
+
+    def cancel(job_id, **kw):
+        events.append(("cancel", job_id, clock[0]))
+        if result == "refused":
+            raise EngineError(APIErrorCode.SERVICE_ERROR, "cannot confirm")
+        return CancelOutcome(job_id=job_id, action="cancelled")
+
+    def get_job(job_id, **kw):
+        assert clock[0] < 900, "stall was never handled"
+        if job_id == "new":
+            return {"status": "completed", "output_files": ["new.mkv"]}
+        if len(events) > 1:
+            if result == "completed":
+                return {"status": "completed", "output_files": ["old.mkv"]}
+            return {"status": "cancelled", "completed_time": None if clock[0] < 690 else "2026-01-01T01:10:30"}
+        return {"status": "downloading", "progress": 60, "speed": str(clock[0]), "track_progress": [{"progress": 60}]}
+
+    fake.on_call("jobs.start", start)
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.cancel", cancel)
+    payload = {"service": "RTLP", "title_id": "abc"}
+    run = sync.EpisodeRun(episode(111, 1, 2), {"service": "RTLP"}, "manual")
+    if result == "refused":
+        with pytest.raises(sync.JobFailed):
+            sync.run_job_retrying(payload, run, sleep=sync.time.sleep)
+        assert run.card["unconfirmed_job"]["job_id"] == "old"
+    else:
+        files = sync.run_job_retrying(payload, run, sleep=sync.time.sleep)
+        assert files == (["new.mkv"] if result == "cancelled" else ["old.mkv"])
+    assert events == [("start", "old", 0), ("cancel", "old", 600)] + (
+        [("start", "new", 720)] if result == "cancelled" else []
+    )
+
+
+@pytest.mark.parametrize(
+    "waiting",
+    [
+        {"status": "queued"},
+        {"phase": "muxing"},
+        {"phase": "decrypting"},
+        {"input_prompt": {"prompt": "Code"}},
+        {"approval": {"message": "Accept"}},
+        {"retry_after": 90},
+        {"paused": True},
+        {"total_tracks": 1, "completed_tracks": 1},
+        {"authentication": {"state": "waiting"}},
+        {"authentication": {"state": "renewing"}},
+        {"bytes_downloaded": 65536},
+        {"progress": 1},
+    ],
+)
+def test_download_wait_or_progress_resets_stall_clock(tmp_path, monkeypatch, waiting):
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    stuck = {"status": "downloading", "progress": 0}
+    polls = iter(
+        [stuck] * 19
+        + [{**stuck, **waiting}] * (1 if ("progress" in waiting or "bytes_downloaded" in waiting) else 25)
+        + [stuck] * 19
+        + [{"status": "completed", "output_files": ["ok"]}]
+    )
+    fake.on_call("jobs.get", lambda *a, **kw: next(polls))
+    fake.on_call("jobs.cancel", lambda *a, **kw: pytest.fail("cancelled a healthy job"))
+    assert sync.follow_job(fake.sync(), {}, None, 0, job_id="old") == ["ok"]
+
+
+@pytest.mark.parametrize("state", ["authenticated", "ready"])
+def test_non_active_authentication_states_still_trigger_stall(tmp_path, monkeypatch, state):
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    cancels = []
+
+    def get_job(*_a, **_kw):
+        if cancels:
+            return {"status": "cancelled", "completed_time": "2026-01-01T01:10:00"}
+        return {"status": "downloading", "progress": 0, "authentication": {"state": state}}
+
+    def cancel(job_id, **_kw):
+        cancels.append(job_id)
+        return CancelOutcome(job_id=job_id, action="cancelled")
+
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.cancel", cancel)
+    with pytest.raises(sync.JobFailed) as error:
+        sync.follow_job(fake.sync(), {}, None, 0, job_id="old")
+    assert error.value.status == "stalled"
+    assert cancels == ["old"]
+
+
+def test_stall_cancel_missing_completed_time_fails_fast_unconfirmed(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    cancelled = []
+
+    def get_job(*_a, **_kw):
+        if cancelled:
+            return {"status": "cancelled"}
+        return {"status": "downloading", "progress": 0}
+
+    def cancel(job_id, **_kw):
+        cancelled.append(job_id)
+        return CancelOutcome(job_id=job_id, action="cancelled")
+
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.cancel", cancel)
+    run = sync.EpisodeRun(episode(111, 1, 2), {"service": "RTLP"}, "manual")
+    with pytest.raises(sync.JobFailed) as error:
+        sync.follow_job(fake.sync(), {}, run, 0, job_id="old")
+    assert error.value.status == "unconfirmed"
+    assert clock[0] == 630
+    assert run.card["unconfirmed_job"] == {"backend": "", "job_id": "old"}
+
+
+@pytest.mark.parametrize("outcome", ["removed", "not_found"])
+def test_stall_cancel_when_worker_already_gone_is_stalled(tmp_path, monkeypatch, outcome):
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+
+    def cancel(job_id, **_kw):
+        if outcome == "not_found":
+            raise EngineError(APIErrorCode.JOB_NOT_FOUND, "missing")
+        return CancelOutcome(job_id=job_id, action="removed")
+
+    fake.on_call("jobs.get", lambda *_a, **_kw: {"status": "downloading", "progress": 0})
+    fake.on_call("jobs.cancel", cancel)
+    run = sync.EpisodeRun(episode(111, 1, 2), {"service": "RTLP"}, "manual")
+    with pytest.raises(sync.JobFailed) as error:
+        sync.follow_job(fake.sync(), {}, run, 0, job_id="old")
+    assert error.value.status == "stalled"
+    assert run.ended_attempt == "old"
+    assert "unconfirmed_job" not in run.card
+
+
+def test_resume_durable_attempt_resubmits_on_confirmed_stall(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+    store = sync.job_store()
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 102),), {}, None)).job_id
+    store.start_child_attempt(batch, "sonarr:102", "old", backend="")
+    child = store.get_job(batch).children[0]
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    cancelled = []
+
+    def get_job(*_a, **_kw):
+        if cancelled:
+            return {"status": "cancelled", "completed_time": "2026-01-01T01:10:00"}
+        return {"status": "downloading", "progress": 0}
+
+    def cancel(job_id, **_kw):
+        cancelled.append(job_id)
+        return CancelOutcome(job_id=job_id, action="cancelled")
+
+    fake.on_call("jobs.get", get_job)
+    fake.on_call("jobs.cancel", cancel)
+    sync.set_engine(fake.sync())
+    run = sync.EpisodeRun(episode(111, 1, 2), {"service": "RTLP"}, "manual", batch=batch)
+    run.card["attempts"] = 1
+
+    assert sync.resume_durable_attempt(run, batch, child, "") == "submit"
+    assert store.get_job(batch).children[0].attempt_job_id is None
+    assert run.card["attempts"] == 2
+    assert run.ended_attempt == "old"
+
+
+@pytest.mark.parametrize(
+    ("downloaded", "total", "expected_prefix"),
+    [
+        ("Decrypting", None, "decrypting "),
+        ("Merging", 10, "merging "),
+    ],
+)
+def test_real_progress_decrypting_and_merging_reset_stall_clock(
+    tmp_path, monkeypatch, downloaded, total, expected_prefix
+):
+    from downstream.downloader.core.api.progress import build_job_progress_callables
+    from downstream.downloader.core.tracks import Audio, Video
+
+    sync = load(tmp_path, monkeypatch)
+    clock = [0]
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
+
+    updates: list[dict] = []
+    video = Video(
+        "https://example.invalid/v1",
+        "en",
+        id_="v1",
+        codec=Video.Codec.AVC,
+        range_=Video.Range.SDR,
+        bitrate=4_000_000,
+        width=1920,
+        height=1080,
+    )
+    audio = Audio(
+        "https://example.invalid/a1",
+        "en",
+        id_="a1",
+        codec=Audio.Codec.AAC,
+        bitrate=128_000,
+    )
+    cbs = build_job_progress_callables([video, audio], [lambda **kw: None, lambda **kw: None], updates.append)
+    cbs[1](downloaded="Downloaded")
+    cbs[0](total=100, completed=100)
+    cbs[0](downloaded=downloaded, completed=0, total=total)
+    emitted = updates[-1]
+    assert emitted["completed_tracks"] == 1
+    assert emitted["total_tracks"] == 2
+    assert emitted["phase"].startswith(expected_prefix)
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    stuck = {"status": "downloading", "progress": 0}
+    wait_snapshot = {"status": "downloading", **emitted}
+    polls = iter([stuck] * 19 + [wait_snapshot] * 25 + [stuck] * 19 + [{"status": "completed", "output_files": ["ok"]}])
+    fake.on_call("jobs.get", lambda *a, **kw: next(polls))
+    fake.on_call("jobs.cancel", lambda *a, **kw: pytest.fail("cancelled a healthy job during " + expected_prefix))
+    assert sync.follow_job(fake.sync(), {}, None, 0, job_id="old") == ["ok"]
+
+
 def test_the_sign_in_hint_waits_for_two_quiet_minutes(tmp_path, monkeypatch):
     # A download whose tracks move is not waiting for a sign-in
     sync = load(tmp_path, monkeypatch)
@@ -13252,6 +13501,31 @@ def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monke
     else:
         assert sync.wrong_number(show, ep, "S01E01", run) is None
     assert len(calls) == (1 if change == "replaced" else 2)
+
+
+def test_recovered_cancellation_does_not_free_worker_until_it_exits(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    run = sync.EpisodeRun(episode(111, 1, 2), {"service": "RTLP"}, "manual")
+    run.card["unconfirmed_job"] = {"backend": "", "job_id": "old"}
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    record = {"status": "cancelled", "completed_time": None}
+    reads = []
+
+    def get_job(*_, **kw):
+        reads.append(True)
+        if len(reads) == 3:
+            record["completed_time"] = "2026-01-01T10:00:00"
+        return record.copy()
+
+    fake.on_call("jobs.get", get_job)
+    sync.set_engine(fake.sync())
+    assert sync.observe_attempt(record, "old").status == "downloading"
+    assert sync.unconfirmed_still_on(run) == "old"
+    with pytest.raises(sync.JobFailed) as error:
+        sync.follow_job(sync.ENGINE, {}, run, 0, "old")
+    assert error.value.status == "cancelled"
+    assert len(reads) == 3
+    assert sync.observe_attempt(record, "old").status == "cancelled"
 
 
 @responses.activate
