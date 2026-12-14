@@ -4655,7 +4655,7 @@ def test_a_save_refuses_an_unknown_release_time_zone(tmp_path, monkeypatch):
 
         asyncio.run(web.save_config(SimpleNamespace(json=body)))
 
-    for bad in ("Paris", "Europe/Nowhere", "../etc/passwd"):
+    for bad in ("Paris", "Europe/Nowhere", "../etc/passwd", "Factory", "europe/paris"):  # a browser reads none of them
         with pytest.raises(web.web.HTTPBadRequest) as refused:
             save(bad)
         assert refused.value.text == "The release time zone of 7 must be a time zone name, like Europe/Paris"
@@ -4663,6 +4663,52 @@ def test_a_save_refuses_an_unknown_release_time_zone(tmp_path, monkeypatch):
     assert web.read_config()["series"][7]["release_zone"] == "Europe/Paris"
     save("")
     assert "release_zone" not in web.read_config()["series"][7]
+
+
+def test_a_learned_release_time_is_asked_for_on_a_zone_typed_but_not_saved(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    monkeypatch.setattr(web.sonarr_sync, "LOCAL", web.sonarr_sync.ZoneInfo("Australia/Melbourne"))
+    seen = {  # aired 21:00 Paris, out 06:02 Paris the day after (14:02 in Melbourne)
+        "a": {"tvdbId": 7, "aired": "2026-07-13T19:00:00Z", "available": "2026-07-14T04:02:00Z"},
+        "b": {"tvdbId": 7, "aired": "2026-07-20T19:00:00Z", "available": "2026-07-21T04:02:00Z"},
+    }
+    monkeypatch.setattr(web, "read_json_cached", lambda *_: seen)
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {7: {"service": "iV"}}})
+
+    def suggested(query):
+        answer = asyncio.run(web.release_seen(SimpleNamespace(match_info={"tvdb": "7"}, query=query)))
+        return json.loads(answer.text)["suggestion"]["time"]
+
+    assert suggested({}) == "14:00"  # its saved zone: the local one
+    assert suggested({"zone": "Europe/Paris"}) == "06:00"
+    assert suggested({"zone": ""}) == "14:00"  # cleared in the sheet: local again
+
+
+def test_a_release_burst_in_a_local_hour_repeated_lasts_its_minutes(tmp_path, monkeypatch):
+    """Melbourne's clocks go back an hour at 03:00 on 5 April 2026. A 01:30 Tokyo release is 02:30 there the second
+    time round (16:30Z); its burst ended 02:40 by the wall clock, the first 02:40 (15:40Z): before it began."""
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    monkeypatch.setattr(web.sonarr_sync, "LOCAL", web.sonarr_sync.ZoneInfo("Australia/Melbourne"))
+    show = {"service": "NINE", "release_time": "01:30", "release_zone": "Asia/Tokyo"}
+    ep = {"id": 7, "airDateUtc": "2026-04-04T15:00:00Z", "series": {"tvdbId": 1}, "hasFile": False}
+    monkeypatch.setattr(web, "read_config", lambda: {"series": {1: show}})
+    monkeypatch.setattr(web, "calendar_episodes", lambda *_: [ep])
+    monkeypatch.setattr(web.sonarr_sync, "episode_folder", lambda _: tmp_path / "not-yet")
+    assert web.sonarr_sync.release_slot(show, ep).fold == 1
+    assert web.due_in(datetime(2026, 4, 4, 16, 31, tzinfo=timezone.utc), None) == [7]
+    assert web.due_in(datetime(2026, 4, 4, 16, 41, tzinfo=timezone.utc), None) == []  # its 10 minutes are up
 
 
 def test_a_save_refuses_a_start_date_that_is_not_a_date(tmp_path, monkeypatch):

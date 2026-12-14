@@ -227,8 +227,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
   const tog = (name, label, checked) => `<label class="cell"><span>${label}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${checked ? 'checked' : ''}></label>`;
   const bc = u.broadcast || {}, fb = u.fallback || {};
   const sug = rel?.suggestion ? `<div class="cell"><div><div class="t">Learned Release Time</div><div class="s">${esc(rel.suggestion.time)} (day ${
-    esc(rel.suggestion.day ?? 0)}, ${rel.seen} seen)</div></div><button class="btn sm" type="button" data-apply-rel="${esc(rel.suggestion.time)}" data-apply-day="${
-    esc(rel.suggestion.day ?? 0)}">Apply</button></div>` : '';
+    esc(rel.suggestion.day ?? 0)}, ${rel.seen} seen)</div></div><button class="btn sm" type="button" data-apply-rel>Apply</button></div>` : '';
   const profNote = profs.profiles?.length ? `Known: ${profs.profiles.join(', ')}` : '';
   const svcOptNote = Array.isArray(svcOpts) && svcOpts.length ? `Flags: ${svcOpts.slice(0, 6).map(o => o.flag).join(', ')}` : '';
   const origSince = (u.since || '').slice(0, 10), dayNames = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
@@ -353,9 +352,12 @@ async function seriesSettingsSheet(s, u, onSaved) {
   d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
   d.querySelector('form').addEventListener('click', async e => {
     const b = e.target.closest('button');
-    if (b?.dataset.applyRel) {
-      d.querySelector('[name="release_time"]').value = b.dataset.applyRel;
-      d.querySelector('[name="release_day"]').value = b.dataset.applyDay || '0';
+    if (b?.matches('[data-apply-rel]')) {  // learnt on the saved zone's clock: on one typed since, asked again on that one
+      const zone = d.querySelector('[name="release_zone"]').value.trim(), ask = `/api/series/${s.tvdbId}/release?zone=${encodeURIComponent(zone)}`;
+      const got = zone === (u.release_zone || '') ? rel.suggestion : (await api(ask).catch(err => say(err.message)))?.suggestion;
+      if (!got) return;
+      d.querySelector('[name="release_time"]').value = got.time;
+      d.querySelector('[name="release_day"]').value = String(got.day ?? 0);
       say('Applied learned release time');
     }
     if (b?.matches('[data-local-lang]')) {
@@ -710,7 +712,7 @@ function setUp(root, s, u) {
       const unseen = u?.season_offset || u?.episode_offset || Object.keys(u?.episode_map || {}).length;
       const numbering = { ...moved(), ...(st.accept ? { season_map: { ...(moved() ? {} : u?.season_map), ...st.probe.season_map },
         ...(unseen ? {} : { sonarr_order: s.order }) } : {}) };
-      const hour = st.service !== u?.service ? { release_time: '', release_day: 0 } : {};
+      const hour = st.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
       saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbering, ...hour }, u ? 'Saved' : `Managing ${s.title}`,
         `#/series/${s.tvdbId}`, true);
     }

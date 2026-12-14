@@ -125,3 +125,51 @@ def test_a_release_time_is_suggested_on_the_series_zone_clock(monkeypatch) -> No
     }
     assert sync.release_zone({"release_zone": "Europe/Paris"}) == PARIS
     assert sync.release_zone({}) is MELBOURNE
+
+
+def test_episodes_on_one_date_abroad_keep_their_gap_across_local_midnight(monkeypatch) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    # 15:30 and 16:30 in Paris on 14 July: 23:30 the 14th and 00:30 the 15th in Melbourne
+    eps = [
+        {"id": n, "seriesId": 9, "seasonNumber": 1, "episodeNumber": n, "airDateUtc": f"2026-07-14T{12 + n}:30:00Z"}
+        for n in (1, 2)
+    ]
+    monkeypatch.setattr(sync, "series_episodes", lambda *_: eps)
+    show = {"release_time": "23:30", "release_zone": "Europe/Paris", "release_gap": 60}
+    assert [sync.release_slot(show, e) for e in eps] == [
+        datetime(2026, 7, 14, 21, 30, tzinfo=timezone.utc),
+        datetime(2026, 7, 14, 22, 30, tzinfo=timezone.utc),
+    ]
+
+
+def test_a_release_gap_is_minutes_that_pass_across_a_clock_going_back(monkeypatch) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    eps = [
+        {"id": n, "seriesId": 9, "seasonNumber": 1, "episodeNumber": n, "airDateUtc": f"2026-10-25T1{n}:00:00Z"}
+        for n in (1, 2)
+    ]
+    monkeypatch.setattr(sync, "series_episodes", lambda *_: eps)
+    show = {"release_time": "02:30", "release_zone": "Europe/Paris", "release_gap": 60}
+    # 02:30 the first time round in Paris (CEST, 00:30Z), then an hour later: 02:30 again (CET), not 03:30
+    assert [sync.release_slot(show, e) for e in eps] == [
+        datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc),
+        datetime(2026, 10, 25, 1, 30, tzinfo=timezone.utc),
+    ]
+
+
+def test_a_broadcast_evening_is_dated_on_the_release_zone_calendar(monkeypatch) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    ep = {"id": 1, "seriesId": 9, "seasonNumber": 1, "episodeNumber": 1, "airDateUtc": "2026-01-13T00:00:00Z"}
+    monkeypatch.setattr(sync, "series_episodes", lambda *_: [ep])
+    broadcast = {"start": "2026-01-13", "time": "07:00", "every": "weekly", "days": [1]}
+    # 07:00 Tuesday in Melbourne is 21:00 Monday in Paris: out 23:30 that Monday there
+    show = {"release_time": "23:30", "release_zone": "Europe/Paris", "broadcast": broadcast}
+    assert sync.release_slot(show, ep) == datetime(2026, 1, 12, 22, 30, tzinfo=timezone.utc)
+    assert sync.release_slot({**show, "release_zone": ""}, ep) == datetime(2026, 1, 13, 23, 30, tzinfo=MELBOURNE)
+
+
+@pytest.mark.parametrize("name", ["Factory", "posixrules", "europe/paris", "Nowhere/Town"])
+def test_a_zone_no_browser_reads_is_the_local_one(monkeypatch, name) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    assert sync.release_zone({"release_zone": name}) is MELBOURNE
+    assert name not in sync.release_zones() and "Europe/Paris" in sync.release_zones()

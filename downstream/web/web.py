@@ -1233,6 +1233,11 @@ def public_config(config: dict) -> dict:
                 if isinstance(show.get("sonarrs"), dict)
                 else {}
             ),
+            **(
+                {"release_zone": ""}  # typed by hand, a zone the server does not read: the page shows local time too
+                if show.get("release_zone") and str(show["release_zone"]) not in sonarr_sync.release_zones()
+                else {}
+            ),
         }
         for key, show in config["series"].items()
     }
@@ -1329,7 +1334,8 @@ def merge_page_changes(body: dict, current: dict) -> None:
                 for key in (
                     "release_time",
                     "release_day",
-                ):  # learnt for the source it had, not the one picked here
+                    "release_zone",
+                ):  # learnt for (or the clock of) the source it had, not the one picked here
                     if key not in own:
                         merged.pop(key, None)
             taken[unit] = merged
@@ -2175,12 +2181,10 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
                 raise web.HTTPBadRequest(text=f"The release time of {key} must look like 23:30")
             series[int(key)]["release_time"] = release_time
         if zone := str(show.get("release_zone") or "").strip():  # the clock its release time is on: a service abroad
-            try:
-                sonarr_sync.ZoneInfo(zone)
-            except (KeyError, ValueError):
+            if zone not in sonarr_sync.release_zones():
                 raise web.HTTPBadRequest(
                     text=f"The release time zone of {key} must be a time zone name, like Europe/Paris"
-                ) from None
+                )
             series[int(key)]["release_zone"] = zone
         try:  # minutes between two episodes of the same evening
             gap = int(show.get("release_gap") or 0)
@@ -3506,7 +3510,7 @@ def due_in(now: datetime, inst: dict | None) -> list[int]:
         burst_for = timedelta(minutes=float(sonarr_sync.SETTINGS["burst_minutes"]))
         if (
             slot
-            and slot <= now < slot + burst_for
+            and slot <= now < slot.astimezone(timezone.utc) + burst_for  # in UTC: a repeated local hour cuts no burst
             and not ep["hasFile"]
             and not sonarr_sync.episode_folder(ep).exists()
         ):
@@ -9817,7 +9821,10 @@ async def release_seen(request):
     """When this series' episodes were seen coming out on the service, and the time that suggests."""
     tvdb = int(request.match_info["tvdb"])
     seen = await asyncio.to_thread(read_json_cached, sonarr_sync.SEEN_FILE, {})
-    show = (await asyncio.to_thread(read_config))["series"].get(tvdb) or {}
+    zone = request.query.get("zone")  # one typed in its settings, not saved yet: the time on that clock
+    show = (
+        {"release_zone": zone} if zone is not None else (await asyncio.to_thread(read_config))["series"].get(tvdb) or {}
+    )
     entries = [e for e in seen.values() if e.get("tvdbId") == tvdb]
     suggestion = sonarr_sync.suggest_release(entries, sonarr_sync.release_zone(show))
     return web.json_response({"suggestion": suggestion, "seen": len(entries)})

@@ -715,7 +715,9 @@ def test_what_the_server_sends_is_drawn_as_text(downstream, tmp_path, page):
 
 def test_a_new_page_or_service_keeps_no_numbering_or_release_of_the_old_one(downstream, tmp_path, page):
     config = configured(tmp_path)
-    config["series"][900001].update(season_map={1: 3}, release_day=-1, release_time="21:00")
+    config["series"][900001].update(
+        season_map={1: 3}, release_day=-1, release_time="21:00", release_zone="Europe/Paris"
+    )
     server = opened(downstream, tmp_path, page, "/900001/setup", config)
     picked(page, "Disney+")
     page.get_by_label("Series", exact=True).fill(PASTED_TITLE)
@@ -728,7 +730,7 @@ def test_a_new_page_or_service_keeps_no_numbering_or_release_of_the_old_one(down
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["series"][900001]["service"] == "DSNP")
     saved = server.config()["series"][900001]
-    assert not {"season_map", "sonarr_order", "release_day", "release_time"} & saved.keys(), saved
+    assert not {"season_map", "sonarr_order", "release_day", "release_time", "release_zone"} & saved.keys(), saved
 
 
 def test_accepting_numbering_keeps_the_order_of_episode_numbering_it_did_not_show(downstream, tmp_path, page):
@@ -1048,6 +1050,59 @@ def test_a_release_time_already_gone_is_not_coming_up(downstream, tmp_path, page
     expect(tile).to_contain_text("Apple TV+")
     expect(tile).not_to_contain_text("Today")
     expect(page.locator(".feature")).to_have_count(0)
+
+
+def test_a_release_time_abroad_is_shown_at_the_instant_the_server_tries_it(downstream, tmp_path, page):
+    """A time a clock change skips or repeats is read with the offset before it, as Python reads it (fold=0)."""
+    opened(downstream, tmp_path, page)
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+    walls = [
+        (2026, 10, 25, 2, 30, "Europe/Paris"),  # repeated
+        (2026, 3, 8, 2, 30, "America/New_York"),  # skipped
+        (2026, 4, 5, 2, 30, "Australia/Melbourne"),
+        (2026, 10, 4, 2, 30, "Australia/Melbourne"),
+        (2026, 10, 4, 2, 15, "Australia/Lord_Howe"),  # half an hour forward
+        (2026, 7, 14, 6, 0, "Europe/Paris"),
+    ]
+    shown = page.evaluate(
+        """async walls => { const { zoned } = await import('/js/series.js');
+        return walls.map(([y, mo, d, h, mi, tz]) => zoned(Date.UTC(y, mo - 1, d, h, mi), tz).getTime()); }""",
+        walls,
+    )
+    assert shown == [datetime(*wall, tzinfo=ZoneInfo(tz)).timestamp() * 1000 for *wall, tz in walls]
+
+
+@MELBOURNE
+def test_a_release_zone_this_browser_cannot_read_is_shown_on_local_time(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900001].update(release_time="06:00", release_zone="Factory")  # typed into config.yaml by hand
+    server = signed_in(downstream, tmp_path, page, config)
+    page.clock.set_fixed_time(datetime(NOW.year, 12, 31, 10, tzinfo=MEL))
+    changed(page, "state", airing(f"{NOW.year + 1}-01-01T09:00:00Z"))
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Tomorrow 06:00")
+
+
+def test_a_learned_release_time_applied_after_typing_a_zone_is_on_that_zone_clock(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    asked = []
+
+    def learned(route: Route):
+        asked.append(route.request.url)
+        paris = "zone=Europe%2FParis" in route.request.url  # 06:00 in Paris; 14:00 on this server's clock
+        suggestion = {"time": "06:00" if paris else "14:00", "day": 1, "episodes": 3, "between": [None, None]}
+        route.fulfill(json={"suggestion": suggestion, "seen": 3})
+
+    page.route(re.compile(r"/api/series/900001/release(\?.*)?$"), learned)
+    page.get_by_role("button", name="Series Settings").click()
+    apply, at = page.get_by_role("button", name="Apply", exact=True), page.get_by_label("Release Time", exact=True)
+    apply.click()
+    expect(at).to_have_value("14:00")
+    page.get_by_label("Release Time Zone").fill(" Europe/Paris ")
+    apply.click()
+    expect(at).to_have_value("06:00")  # not the 14:00 learnt on the saved zone's clock, read as Paris time
+    expect(page.get_by_label("Release Day Offset")).to_have_value("1")
+    assert len(asked) == 2 and asked[1].endswith("?zone=Europe%2FParis")
 
 
 @MELBOURNE
