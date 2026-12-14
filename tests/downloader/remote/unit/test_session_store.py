@@ -11,16 +11,20 @@ import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from downstream.downloader.core.api import handlers
 from downstream.downloader.core.api import session_store as session_store_module
 from downstream.downloader.core.api.input_bridge import AUTH_INPUT_TIMEOUT, InputBridge
 from downstream.downloader.core.api.request_cache import write_client_cache
 from downstream.downloader.core.api.session_handlers import session_delete_handler
 from downstream.downloader.core.api.session_store import PendingCreate, SessionEntry, SessionStore
+from downstream.downloader.core.cacher import Cacher
 from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import AuthStatus
+from tests.downloader.remote.sessions import stub_service_build
 
 pytestmark = pytest.mark.unit
 
@@ -300,3 +304,49 @@ def test_the_client_cache_is_written_under_the_session_root(
 
     assert (old / TAG / "tokens.json").read_text(encoding="utf8") == "{}"
     _assert_no_session_cache(new)
+
+
+async def test_an_upload_lands_where_authentication_reads_it_when_a_reload_moves_the_cache_mid_build(
+    store: SessionStore, moved_cache: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reload during the service build still lets the login read the client's cache, and the delete removes it."""
+    old, new = moved_cache
+    Cacher("seed", "profile").set({"seen": "client"})
+    upload = (old / "seed" / "profile.json").read_bytes()
+    read: list = []
+
+    class Service:
+        cache: Any = None
+        log = None
+        login_cookies = None
+
+        def authenticate(self, cookies: Any, credential: Any) -> None:
+            read.append(self.cache.get("profile").data)
+
+        def close(self) -> None:
+            pass
+
+    def build() -> Service:
+        monkeypatch.setattr(config.directories, "cache", new)  # a SIGHUP lands while the service builds
+        return Service()
+
+    monkeypatch.setattr(session_store_module, "session_store", store)
+    monkeypatch.setattr(handlers, "validate_service", lambda *_: "EXAMPLE")
+    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *_, **__: (None, []))
+    monkeypatch.setattr(handlers, "server_account_for", lambda *_: None)
+    monkeypatch.setattr(handlers.Services, "load", lambda *_: Service)
+    stub_service_build(monkeypatch, build)
+    body = {
+        "service": "EXAMPLE",
+        "title_id": "t",
+        "cache": {"profile": base64.b64encode(zlib.compress(upload)).decode()},
+    }
+
+    session_id = json.loads((await handlers.session_create_handler(body)).body)["session_id"]
+    await asyncio.gather(*store._logins)
+    assert store.peek(session_id).cache_root == new
+    response = await session_delete_handler(session_id)
+
+    assert read == [{"seen": "client"}]
+    assert "profile" in json.loads(response.body)["cache"]
+    _assert_no_session_cache(old, new)

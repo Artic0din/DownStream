@@ -261,6 +261,8 @@ async def create_session_payload(
     try:
         pending.require_live()
         service_instance, cookies, credential, launched_licensing = await asyncio.to_thread(build_service)
+        # The service's Cacher reads the live root, which a reload during the build can move: the upload goes there
+        session_cache_root = Path(config.directories.cache)
         licensing = launched_licensing or licensing
         if log_buffer:
             service_instance.log = SessionLogMirror(service_instance.log, log_buffer)
