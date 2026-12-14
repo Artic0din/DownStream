@@ -6,6 +6,7 @@ import hmac
 import json
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from downstream.web.files import write_atomic
@@ -24,8 +25,9 @@ def digest(text: str) -> str:
 class EventQueue:
     """One dirty marker per connection. Only the exact generation reconciled can be cleared."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, clock: Callable[[], float] | None = None):
         self.path = directory / "sonarr-events.json"
+        self.clock = clock  # seconds since the epoch, for telling a replay from a new event; None: the system clock
 
     def _load(self) -> dict:
         try:
@@ -111,7 +113,7 @@ class EventQueue:
                 return False
             if body["eventType"] == "Test":
                 return True
-            now = time.time()
+            now = self.clock() if self.clock else time.time()
             fingerprint = digest(json.dumps(body, sort_keys=True))
             recent = {k: v for k, v in entry.get("recent", {}).items() if 0 <= now - v < 60}
             if fingerprint in recent:

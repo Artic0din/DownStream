@@ -865,3 +865,18 @@ def test_our_hook_is_found_past_a_notification_without_headers():
 
     assert web.hook_token(other) == ""
     assert web.downstream_hook(lambda method: Listed(), OLD_KEY) == ours
+
+
+def test_event_queue_tells_replays_by_its_own_clock(tmp_path):
+    clock = [1000.0]
+    queue = events.EventQueue(tmp_path, clock=lambda: clock[0])
+    queue.configure("", "url", "primary")
+    body = {**TEST_EVENT, "eventType": "Download"}
+    assert queue.accept("", "url", "primary", body)
+    first = queue.pending()[""]
+    clock[0] += 59
+    assert queue.accept("", "url", "primary", body)
+    assert queue.pending()[""] == first  # the same delivery within a minute: nothing new
+    clock[0] += 1
+    assert queue.accept("", "url", "primary", body)
+    assert queue.pending()[""][1] > first[1]  # a minute on, the same body is a new change
