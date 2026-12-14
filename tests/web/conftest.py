@@ -1,5 +1,6 @@
 import atexit
 import os
+import socket
 import tempfile
 import threading
 
@@ -33,6 +34,20 @@ for name in (
     "SONARR_DOWNLOADS",
 ):
     os.environ.pop(name, None)
+
+
+@pytest.fixture(autouse=True)
+def push_example_resolves(monkeypatch):
+    """The tests' push endpoints are on push.example, which Push now resolves (#187): a public answer here, no real DNS."""
+    real = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host == "push.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.215.14", port))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
 
 # asyncio's own default pool and the one web.configure_executor installs in its place.
 _DEFAULT_EXECUTOR_THREADS = ("asyncio_", "downstream-io")

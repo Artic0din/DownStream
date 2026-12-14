@@ -9785,13 +9785,15 @@ async def push_subscribe(request):
     push = sonarr_sync.PUSH if is_default else coord.push()
     lock = CONFIG_LOCK if is_default else coord.config_store.lock
     body = await json_object(request)
+    sub = body.get("subscription") or {}
 
     def _subscribe() -> int:
+        push.check(sub)  # it resolves the endpoint's name: outside the lock, so a slow resolver holds up no Save
         with lock:
             auth = read_auth() if is_default else read_auth(coord)
             if auth.get("password") and not signed_in(request, auth):
                 raise web.HTTPUnauthorized(text="Sign in required")
-            push.subscribe(body.get("subscription") or {}, str(body.get("label") or ""))
+            push.add(sub, str(body.get("label") or ""))
             return len(push.subscriptions())
 
     try:
