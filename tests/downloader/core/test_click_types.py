@@ -183,3 +183,21 @@ def test_large_explicit_selection_is_compact(expression):
     assert wanted_selects(keys, 100000, 100001) is expression.endswith("-S100000")
     assert not wanted_selects(keys, 100001, 1)
     assert not wanted_selects(parse("S2024", "-" + expression), 2024, 999)
+
+
+def test_long_unicode_digits_fail_with_bad_parameter():
+    with pytest.raises(click.BadParameter):
+        parse("S" + "\u0661" * 5000)
+
+
+@pytest.mark.parametrize("token", ["2x5..1x2", "1x5..1x2", "!2x5..1x2", "2x5..1x"])
+def test_reversed_compact_interval_fails(token):
+    with pytest.raises(click.BadParameter):
+        parse(token)
+
+
+def test_exclusion_only_selection_takes_everything_else():
+    keys = parse("-S03")
+    assert wanted_selects(keys, 1, 1) is True
+    assert wanted_selects(keys, 3, 1) is False
+    assert wanted_selects((), 1, 1) is False

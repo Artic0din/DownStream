@@ -27,7 +27,7 @@ def rename(name: str | None) -> str:
     return "" if value is None else str(value)
 
 
-OPEN_KEY = re.compile(r"(!?)(\d+)x(\d+)\+")
+OPEN_KEY = re.compile(r"(!?)(\d+)x(\d+)\+", re.ASCII)
 
 
 def wanted_selects(wanted: Collection[str], season: int, number: int, *extra: str) -> bool:
@@ -48,7 +48,9 @@ def wanted_selects(wanted: Collection[str], season: int, number: int, *extra: st
                 marks.add(mark)
     if "!" in marks or any(f"!{k}" in wanted for k in keys):
         return False
-    return "" in marks or any(k in wanted for k in keys)
+    if "" in marks or any(k in wanted for k in keys):
+        return True
+    return bool(wanted) and all(k.startswith("!") for k in wanted)
 
 
 class Title:

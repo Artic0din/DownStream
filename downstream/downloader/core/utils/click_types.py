@@ -192,11 +192,11 @@ class SeasonRange(click.ParamType):
     MAX_DATE_SPAN = 1000
     MAX_EXPANDED_KEYS = 10_000  # Keep small selections compatible with consumers of individual keys.
 
-    DATE_TOKEN = re.compile(r"^(?P<left>\d{4}-\d{2}-\d{2})(:(?P<right>\d{4}-\d{2}-\d{2}))?$")
+    DATE_TOKEN = re.compile(r"^(?P<left>\d{4}-\d{2}-\d{2})(:(?P<right>\d{4}-\d{2}-\d{2}))?$", re.ASCII)
     TOKEN = re.compile(
         r"^(?:S(?P<season>\d+)(E(?P<episode>\d+)(\.(?P<part>\d+))?)?"
         r"|((?P<disc>\d+)x)?(?P<track>\d+))$",
-        re.IGNORECASE,
+        re.IGNORECASE | re.ASCII,
     )
 
     def parse_date_token(self, token: str, match: re.Match) -> list[str]:
@@ -278,7 +278,13 @@ class SeasonRange(click.ParamType):
         for token in tokens:
             if re.search(r"[0-9]{100,}", token):
                 self.fail("Episode selection number is too long")
-            if self.PARSED_KEY.fullmatch(token) or WANTED_INTERVAL.fullmatch(token):
+            if self.PARSED_KEY.fullmatch(token):
+                computed.append(token)
+                continue
+            if bounds := WANTED_INTERVAL.fullmatch(token):
+                _, first, start, last, end = bounds.groups()
+                if (int(first), int(start)) > (int(last), int(end) if end else int(start)):
+                    self.fail(f"Invalid range, left side cannot be bigger than right side: {token}")
                 computed.append(token)
                 continue
             mark = (
@@ -332,7 +338,7 @@ class SeasonRange(click.ParamType):
                     computed.extend(f"{mark}{s}x{e}" for e in range(first, to_episode + 1))
         return list(dict.fromkeys(computed))
 
-    PARSED_KEY = re.compile(r"^!?(0|[1-9]\d*)x(0|[1-9]\d*)(\.[1-9]\d?|\+)?$")
+    PARSED_KEY = re.compile(r"^!?(0|[1-9]\d*)x(0|[1-9]\d*)(\.[1-9]\d?|\+)?$", re.ASCII)
 
     def convert(
         self, value: str | list, param: click.Parameter | None = None, ctx: click.Context | None = None
