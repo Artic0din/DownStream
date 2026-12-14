@@ -1291,6 +1291,8 @@ def download(
 
                 _data_accumulated = 0
                 _bytes_since_yield = 0
+                _bytes_since_heartbeat = 0
+                _last_heartbeat = _time()
                 emit_progress = (not segmented) or part_mode
                 if register is not None:
                     register(stream, True)
@@ -1327,9 +1329,18 @@ def download(
                                     yield dict(downloaded=format_speed(_data_accumulated / (time_since or 1)))
                                 last_speed_refresh = now
                                 _data_accumulated = 0
+                        else:
+                            _bytes_since_heartbeat += download_size
+                            now = _time()
+                            if now - _last_heartbeat > PROGRESS_WINDOW:
+                                yield dict(bytes_received=_bytes_since_heartbeat)
+                                _bytes_since_heartbeat = 0
+                                _last_heartbeat = now
 
                     if emit_progress and _bytes_since_yield > 0:
                         yield dict(advance=_bytes_since_yield)
+                    elif not emit_progress and _bytes_since_heartbeat > 0:
+                        yield dict(bytes_received=_bytes_since_heartbeat)
                 finally:
                     if parent_tracked:
                         _leave_parent_transfer()
@@ -2215,7 +2226,8 @@ def requests(
                     etag=etag,
                     **req_kwargs,
                 ):
-                    pass
+                    if byte_advance := _ev.get("advance"):
+                        event_queue.put(dict(bytes_received=byte_advance))
             except BaseException as exc:
                 abort.set()  # stop the sibling parts of this segment, and only those
                 if not isinstance(exc, Exception):
@@ -2329,15 +2341,20 @@ def requests(
             submit(queue_depth)
 
         pending_advance = 0
+        pending_bytes = 0
 
         def drained() -> Iterator[dict[str, Any]]:
-            """The queued worker events; their advances add up in pending_advance."""
-            nonlocal pending_advance, total_bytes
+            """The queued worker events; their advances and byte heartbeats add up."""
+            nonlocal pending_advance, pending_bytes, total_bytes
             while True:
                 try:
                     event = event_queue.get_nowait()
                 except Empty:
                     return
+                bytes_received = event.get("bytes_received")
+                if bytes_received:
+                    pending_bytes += bytes_received
+                    continue
                 advance = event.get("advance")
                 if advance:
                     pending_advance += advance
@@ -2353,6 +2370,9 @@ def requests(
             while pending or remaining:
                 yield from drained()
 
+                if pending_bytes > 0:
+                    yield dict(bytes_received=pending_bytes)
+                    pending_bytes = 0
                 if pending_advance > 0:
                     yield dict(advance=pending_advance)
                     pending_advance = 0
@@ -2481,6 +2501,10 @@ def requests(
                 event = event_queue.get_nowait()
             except Empty:
                 break
+            bytes_received = event.get("bytes_received")
+            if bytes_received:
+                pending_bytes += bytes_received
+                continue
             advance = event.get("advance")
             if advance:
                 pending_advance += advance
@@ -2490,6 +2514,8 @@ def requests(
                 total_bytes += written
             yield event
 
+        if pending_bytes > 0:
+            yield dict(bytes_received=pending_bytes)
         if pending_advance > 0:
             yield dict(advance=pending_advance)
         elapsed = time.monotonic() - start_time

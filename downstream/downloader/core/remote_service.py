@@ -175,6 +175,7 @@ def sendable_preferences(preferences: Any) -> dict[str, Any]:
 
 RETRY_AFTER_MAX = 3600
 RETRY_AFTER_LOCK = Lock()
+report_retry_after: Callable[[int], None] | None = None
 RATE_LIMIT_TRIES = 3
 TUNNEL_SLOT_POLL = 15
 PROBE_TIMEOUT = 30.0
@@ -263,11 +264,18 @@ def wait_retry_after(seconds: int, reason: str = "Rate limited by the server") -
             return
         log.info(f"{reason}, retrying in {math.ceil(deadline - time.monotonic())}s")
         spinner = Spinner("dots")
-        with SyncLive(Padding(spinner, (0, 5)), console=console, refresh_per_second=12.5, transient=True):
-            while (left := deadline - time.monotonic()) > 0:
-                spinner.update(text=f"{reason}, retrying in {math.ceil(left)} seconds...")
-                time.sleep(min(CANCEL_POLL, left))
-                require_run()
+        report = report_retry_after
+        if report:
+            report(min(seconds, RETRY_AFTER_MAX))
+        try:
+            with SyncLive(Padding(spinner, (0, 5)), console=console, refresh_per_second=12.5, transient=True):
+                while (left := deadline - time.monotonic()) > 0:
+                    spinner.update(text=f"{reason}, retrying in {math.ceil(left)} seconds...")
+                    time.sleep(min(CANCEL_POLL, left))
+                    require_run()
+        finally:
+            if report:
+                report(0)
 
 
 class RemoteError(SystemExit):

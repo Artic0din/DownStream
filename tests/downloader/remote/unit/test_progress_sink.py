@@ -138,3 +138,49 @@ def test_skipped_subtitle_counts_as_done():
     cbs[0](downloaded="[yellow]SKIPPED")
     assert updates[-1]["completed_tracks"] == 1
     assert updates[-1]["progress"] == pytest.approx(DOWNLOAD_PROGRESS_CEILING)
+
+
+def test_decrypting_phase_emits_immediately(monkeypatch: pytest.MonkeyPatch):
+    from downstream.downloader.core.api import progress as progress_module
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(progress_module.time, "monotonic", lambda: clock["now"])
+    updates: list[dict] = []
+    cbs = build_job_progress_callables([Video(2160, "DV")], [noop], updates.append)
+
+    cbs[0](total=100, completed=100)
+    assert updates[-1]["phase"] == "downloading video 2160p DV"
+
+    cbs[0](downloaded="Decrypting", completed=0, total=None)
+    assert updates[-1]["phase"] == "decrypting video 2160p DV"
+
+
+def test_merging_phase_persists_through_advance_and_recovers_to_downloading():
+    updates: list[dict] = []
+    cbs = build_job_progress_callables([Video(2160, "DV")], [noop], updates.append)
+
+    cbs[0](downloaded="Merging", completed=0, total=10)
+    assert updates[-1]["phase"] == "merging video 2160p DV"
+
+    cbs[0](advance=1)
+    assert updates[-1]["phase"] == "merging video 2160p DV"
+
+    cbs[0](downloaded="2.0 MB/s")
+    assert updates[-1]["phase"] == "downloading video 2160p DV"
+
+
+def test_decrypting_waits_until_other_downloading_tracks_finish(monkeypatch: pytest.MonkeyPatch):
+    from downstream.downloader.core.api import progress as progress_module
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(progress_module.time, "monotonic", lambda: clock["now"])
+    updates: list[dict] = []
+    cbs = build_job_progress_callables([Video(2160, "DV"), Audio("en-US", "2.0")], [noop, noop], updates.append)
+
+    cbs[0](total=100, completed=100)
+    cbs[1](total=100, completed=20)
+    cbs[0](downloaded="Decrypting", completed=0, total=None)
+    assert updates[-1]["phase"] == "downloading video 2160p DV, audio en-US 2.0"
+
+    cbs[1](downloaded="Downloaded")
+    assert updates[-1]["phase"] == "decrypting video 2160p DV"

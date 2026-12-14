@@ -289,3 +289,25 @@ def test_a_serve_403_keeps_its_own_error_code(client: RemoteClient) -> None:
         client.get("/api/services")
 
     assert e.value.kind == APIErrorCode.FORBIDDEN
+
+
+def test_remote_rate_wait_reaches_job_progress_and_clears_on_cancellation(monkeypatch):
+    from contextlib import nullcontext
+    from downstream.downloader.core import remote_service
+    from downstream.downloader.core.api.job_channel import JobProgress, apply_progress
+
+    record = JobProgress()
+    monkeypatch.setattr(remote_service, "SyncLive", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(remote_service, "require_run", lambda: None)
+    monkeypatch.setattr(
+        remote_service, "report_retry_after", lambda seconds: apply_progress(record, {"retry_after": seconds})
+    )
+
+    def cancel(_):
+        assert record.retry_after == 900
+        raise InterruptedError
+
+    monkeypatch.setattr(remote_service.time, "sleep", cancel)
+    with pytest.raises(InterruptedError):
+        remote_service.wait_retry_after(900)
+    assert record.retry_after == 0

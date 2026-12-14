@@ -31,6 +31,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Downloads** gained one-off options for retrying one episode or the failed episodes of a job.
+  Error references open matching log entries. Stalled transfers retry after ten minutes without progress
+  once the old worker has stopped. (#166)
 - Combined episodes now share one download and one Sonarr file when their mappings point to the same episode. (#165)
 - Enabling Try unlisted codecs now gives a higher quality step priority over a lower listed one. (#165)
 - **Instant updates from Sonarr** let each connected Sonarr tell DownStream when its library changes.

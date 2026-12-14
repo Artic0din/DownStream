@@ -338,6 +338,9 @@ class Tracks:
                             Some downloaders can report completed slightly below total
                             before emitting the final "Downloaded" state.
                             """
+                            kwargs.pop("bytes_received", None)
+                            if not kwargs:
+                                return
                             if "total" in kwargs:
                                 if kwargs["total"] is None:
                                     # Progress.update() ignores total=None; an un-started task pulses

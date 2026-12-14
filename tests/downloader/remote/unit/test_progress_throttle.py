@@ -112,3 +112,65 @@ def test_concurrent_writers_do_not_clobber_each_other(tmp_path: Path):
     payload = json.loads(target.read_text(encoding="utf-8"))
     assert set(payload) == {"writer", "tick"}
     assert [p.name for p in tmp_path.iterdir()] == ["progress.json"]
+
+
+def test_segmented_bytes_received_reaches_job_progress_without_hitting_inner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import importlib
+    from types import SimpleNamespace
+    from downstream.downloader.core.api.job_channel import JobProgress, apply_progress
+
+    dl = importlib.import_module("downstream.downloader.core.downloaders.requests")
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(progress_module.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dl, "PROGRESS_WINDOW", 1.0)
+
+    updates: list[dict] = []
+    inner_calls: list[dict] = []
+    state = JobProgress()
+
+    def sink(update: dict) -> None:
+        updates.append(update)
+        apply_progress(state, update)
+
+    cbs = build_job_progress_callables([Video()], [lambda **kw: inner_calls.append(kw)], sink)
+
+    class SlowSession:
+        def get(self, url, **_kw):
+            def iter_content(chunk_size=None):
+                yield b"aaaa"
+                clock["now"] += 1.5
+                yield b"bbbbbb"
+                clock["now"] += 1.5
+                yield b"cc"
+
+            return SimpleNamespace(
+                status_code=200,
+                headers={"Content-Length": "12"},
+                raise_for_status=lambda: None,
+                iter_content=iter_content,
+                close=lambda: None,
+            )
+
+    events = []
+    for ev in dl.requests(
+        urls=["https://example.invalid/0.ts", "https://example.invalid/1.ts"],
+        output_dir=tmp_path,
+        filename="{i}.ts",
+        session=SlowSession(),
+        max_workers=1,
+    ):
+        events.append(ev)
+        if "bytes_received" in ev:
+            cbs[0](bytes_received=ev["bytes_received"])
+        elif ev.get("advance"):
+            cbs[0](advance=ev["advance"])
+    clock["now"] += progress_module.PROGRESS_EMIT_INTERVAL + 0.1
+    cbs[0](downloaded="Downloaded")
+
+    assert any("bytes_received" in ev for ev in events)
+    assert sum(c["advance"] for c in inner_calls if "advance" in c) == 2
+    assert all("bytes_received" not in c for c in inner_calls)
+    assert state.bytes_downloaded == 24
