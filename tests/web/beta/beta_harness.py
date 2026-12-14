@@ -213,6 +213,7 @@ class FakeSonarr:
         self.files: dict[int, int] = {}  # episode id -> the file an import gave it
         self.added: list[dict] = []  # episodes a test adds to the series' own, as airing_this_week does
         self.changed: dict[int, dict] = {}  # series id -> fields a test sets on it (seasonType, monitored: Sonarr 5's)
+        self.radarr: list[dict] = []  # Radarr's movies (#132), as /api/v3/movie lists them
 
     def episodes(self, sid: int) -> list[dict]:
         return [
@@ -270,6 +271,9 @@ class FakeSonarr:
                 return response(url, {"message": "Unauthorized"}, 401)
             if url == f"{RADARR_URL}/api/v3/system/status":
                 return response(url, {"version": "5.14.0.9383"})
+            if url == f"{RADARR_URL}/api/v3/movie":
+                tmdb = (params or {}).get("tmdbId")
+                return response(url, [m for m in self.radarr if not tmdb or m["tmdbId"] == int(tmdb)])
             return response(url, {"message": "NotFound"}, 404)
         if not url.startswith(f"{SONARR_URL}/api/v5/"):
             raise requests.ConnectionError(f"offline: no {url} in the beta tests")
@@ -616,6 +620,8 @@ class FakeDownloader:
             ((t, s) for _, _, t, url, s in SERIES if title_id in (url, url.rsplit("/", 1)[1])),
             (None, None),
         )
+        if title_id == FILM_URL:  # a film's own page (#132): one movie, the year Radarr gives
+            return TitlesResult(titles=[{"type": "movie", "name": FILM["title"], "year": FILM["year"]}])
         if title is None:
             raise self.error(404, "no such title")
         return TitlesResult(
@@ -788,6 +794,20 @@ def configured(data: Path) -> dict:
             }
         },
     }
+
+
+FILM_URL = "https://tv.apple.com/movie/the-long-harbor/umc.cmc.longharbor"
+FILM = {"id": 1, "tmdbId": 700001, "title": "The Long Harbor", "year": 2021, "monitored": True, "hasFile": False}
+
+
+def with_radarr(data: Path) -> dict:
+    """configured, with Radarr set up and The Long Harbor's page pasted on it, not yet given a service."""
+    config = configured(data)
+    config["settings"].update(
+        {"radarr_url": RADARR_URL, "radarr_api_key": RADARR_KEY, "radarr_downloads": "/radarr-dl"}
+    )
+    config["movies"] = {FILM["tmdbId"]: {"title": FILM_URL, "options": {"--proxy": "http://user:hunter2@proxy:3128"}}}
+    return config
 
 
 def upgradable(data: Path) -> dict:

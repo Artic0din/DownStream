@@ -543,3 +543,101 @@ def sync_missing(missing: list[dict], entries: dict[int, dict], config: dict, ur
             failed = 1
             print(f"{describe(movie)} not downloaded: {no_credentials(e)}", flush=True)
     return failed
+
+
+# ---- The page: Radarr's movies with where each stands, and a download asked for by hand (#132) ----
+
+SETUP = ("service", "title", "ladder", "audio", "subtitles", "hold", "skip")  # what the page sets; options stay in YAML
+
+
+class NotNow(RuntimeError):
+    """A download asked for that can't start now: the page shows why."""
+
+
+def setup_of(entry: dict) -> dict:
+    """A movie's setup as the page edits it: never its options, which may hold a proxy's login."""
+    return {k: entry[k] for k in SETUP if entry.get(k) not in (None, "", [])}
+
+
+def where(movie: dict, entry: dict, own: dict, busy: set[int], downloads: Path) -> tuple[str, str]:
+    """(status, why): imported, downloading (or handed to Radarr), held (or skipped), else missing; why, the last
+    thing that went wrong, while it still counts."""
+    tmdb = int(movie["tmdbId"])
+    if movie.get("hasFile"):
+        return "imported", ""
+    if tmdb in busy or own.get("pending") or waiting(tmdb, downloads):
+        return "downloading", ""
+    if entry.get("hold") or entry.get("skip"):
+        return "held", ""
+    key = setup_key(entry)
+    why = next(
+        (
+            own[k]["why"]
+            for k in ("failed", "stopped", "miss")
+            if (own.get(k) or {}).get("why") and (k == "failed" or own[k].get("for") == key)
+        ),
+        "",
+    )
+    return "missing", why
+
+
+def listing(url: str, key: str, coord) -> list[dict]:
+    """Every movie Radarr has, with its art, its setup here and where it stands, by title."""
+    with sonarr_sync.on_coordinator(coord) as coord:
+        entries = movie_entries(sonarr_sync.read_file(coord))
+        state, busy, downloads = read_state(coord), active_movies(coord), sonarr_sync._coord_downloads(coord)
+        out = []
+        for m in radarr.radarr_movies(url, key):
+            if not isinstance(m.get("tmdbId"), int):
+                continue
+            art = {i.get("coverType"): i.get("remoteUrl") for i in m.get("images") or [] if isinstance(i, dict)}
+            entry = entries.get(m["tmdbId"]) or {}
+            status, why = where(m, entry, state.get(str(m["tmdbId"])) or {}, busy, downloads)
+            out.append(
+                {
+                    "tmdbId": m["tmdbId"],
+                    "title": str(m.get("title") or ""),
+                    "year": m.get("year") or None,
+                    "overview": str(m.get("overview") or ""),
+                    "poster": art.get("poster"),
+                    "fanart": art.get("fanart"),
+                    "monitored": bool(m.get("monitored")),
+                    "status": status,
+                    "why": said(why, key),
+                    "setup": setup_of(entry),
+                }
+            )
+        return sorted(out, key=lambda m: m["title"].lower())
+
+
+def download_now(tmdb: int, coord) -> None:
+    """The movie downloaded now, as the sync would, a miss or a stop forgotten: asked for by hand. What waits for it
+    is handed to Radarr instead."""
+    with sonarr_sync.on_coordinator(coord) as coord:
+        url, key = radarr_setup(coord)
+        if not url:
+            raise NotNow("Set up Radarr in Settings › Connections first")
+        config = sonarr_sync.read_file(coord)
+        entry = movie_entries(config).get(tmdb) or {}
+        if not entry.get("service"):
+            raise NotNow("Pick a service for this movie first")
+        found = [m for m in radarr.radarr_movies(url, key, tmdb_id=tmdb) if m.get("tmdbId") == tmdb]
+        if len(found) != 1:
+            raise NotNow(f"Radarr has no movie with TMDB id {tmdb}")
+        movie, downloads = found[0], sonarr_sync._coord_downloads(coord)
+        if movie.get("hasFile"):
+            raise NotNow(f"Radarr already has {describe(movie)}")
+        if tmdb in active_movies(coord):
+            raise NotNow(f"{describe(movie)} is downloading already")
+        change_state(coord, tmdb, failed=None, stopped=None, miss=None)
+        if waiting(tmdb, downloads) or (read_state(coord).get(str(tmdb)) or {}).get("pending"):
+            import_and_tell(movie, entry, downloads, url, key, coord)
+            return
+        _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
+        match = matched(entry, movie, config, coord, engine, manual=True)
+        thread = dispatch(movie_request(entry, movie, match, config, downloads, engine), coord)
+        if thread is None:
+            raise NotNow(f"{describe(movie)} can't start now: it is queued already, or no download has room")
+        follower = threading.Thread(target=after_download, args=(thread, movie, downloads, coord), daemon=True)
+        follower.start()
+        coord.track_sync_thread(follower)
