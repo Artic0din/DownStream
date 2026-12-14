@@ -139,9 +139,10 @@ export function render(root) {
   // Download Again replaces the files on disk: only once the episodes picked, as seen when asked, are confirmed; Cancel sends nothing (#248)
   async function go(button) {
     const kind = button.dataset.go, picked = L.items.filter(i => i.lacks === kind && sel.has(i.episodeId)), episodeIds = picked.map(i => i.episodeId);
+    const episodeFileIds = Object.fromEntries(picked.filter(i => i.episodeFileId).map(i => [i.episodeId, i.episodeFileId]));  // the files seen: none newer replaced
     if (kind !== 'preferred' && (!await confirmed(`Replace ${plural(picked.length, 'Episode', 'Episodes')}?`, 'Replace',
       `Replaces the file on disk of ${picked.map(i => `${i.series} ${i.sxxeyy}`).join(', ')}.`) || !alive)) return;
-    const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : () => api('/api/ui/download', { episodeIds, replace: true });
+    const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : () => api('/api/ui/download', { episodeIds, replace: true, episodeFileIds });
     press(button, kind === 'preferred' ? 'Watching' : 'Queuing', call, error => {
       if (error) {
         err.go = { title: kind === 'preferred' ? 'Not Watched' : 'Not Queued', text: error.message };

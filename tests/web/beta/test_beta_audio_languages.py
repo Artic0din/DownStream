@@ -278,7 +278,7 @@ def test_a_download_refused_and_a_question_no_longer_waiting(downstream, tmp_pat
 
 
 def test_download_again_asks_before_replacing_the_files_picked(downstream, tmp_path, screen):
-    # #248: the picked episodes listed before any file on disk is replaced; Cancel sends nothing
+    # #248: the picked episodes listed before any file on disk is replaced; Cancel sends nothing; the files seen are sent
     item = {
         "tvdbId": 900001,
         "series": "Harbor Lights",
@@ -289,10 +289,19 @@ def test_download_again_asks_before_replacing_the_files_picked(downstream, tmp_p
         "lacks": "accepted",
     }
     items = [
-        {**item, "episodeId": 1000 + n, "number": n, "sxxeyy": f"S01E0{n}", "want": "en, fr", "waiting": False}
+        {
+            **item,
+            "episodeId": 1000 + n,
+            "episodeFileId": 5000 + n,
+            "number": n,
+            "sxxeyy": f"S01E0{n}",
+            "want": "en, fr",
+            "waiting": False,
+        }
         for n in (1, 2, 3)
     ]
-    answer(screen, "languages", scan(items=items))
+    running = {"running": True, "done": 0, "total": 1, "series": "Harbor Lights", "errors": 0}
+    answer(screen, "languages", scan(items=items, scan=running))  # asked again each second while it runs
     asked = []
     screen.on("request", lambda r: r.url.endswith("/api/ui/download") and asked.append(r.post_data_json))
     open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
@@ -307,9 +316,12 @@ def test_download_again_asks_before_replacing_the_files_picked(downstream, tmp_p
     assert not asked  # cancelled: no file replaced
     expect(screen.get_by_role("button", name="Download Again 2")).to_be_enabled()  # still picked
     screen.get_by_role("button", name="Download Again 2").click()
+    newer = [{**i, "episodeFileId": i["episodeFileId"] + 1000} for i in items]  # replaced on disk while asked
+    with screen.expect_response(re.compile(r"/api/languages$")):
+        answer(screen, "languages", scan(items=newer))
     with screen.expect_request(re.compile(r"/api/ui/download$")):
         confirm.get_by_role("button", name="Replace").click()
-    assert asked == [{"episodeIds": [1001, 1003], "replace": True}]
+    assert asked == [{"episodeIds": [1001, 1003], "replace": True, "episodeFileIds": {"1001": 5001, "1003": 5003}}]
 
 
 def test_languages_that_cannot_load_say_why(downstream, tmp_path, screen):
