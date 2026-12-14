@@ -36,6 +36,20 @@ function edits(form, C) {
   return out;
 }
 
+function workerRoutes(form, cfg) {
+  const out = {}, curMap = cfg.service_defaults || {};
+  for (const el of form.querySelectorAll('[data-svc-worker]')) {
+    const tag = el.dataset.svcWorker, val = el.value;
+    if (val === (curMap[tag]?.worker || '')) continue;
+    const { worker: _, ...rest } = curMap[tag] || {};
+    out[tag] = val ? { ...rest, worker: val } : { options: {}, service_options: {}, ...rest };
+  }
+  return out;
+}
+
+const hasChanges = (form, cfg) =>
+  Boolean(Object.keys(edits(form, cfg.settings)).length || Object.keys(workerRoutes(form, cfg)).length);
+
 // A sheet's action stays off until each password in it is typed, and what else it needs: every refused try counts toward the lockout
 function needs(d, ready = () => true) {
   const form = d.querySelector('form'), go = form.querySelector('.primary');
@@ -46,7 +60,8 @@ function needs(d, ready = () => true) {
 }
 
 export function render(root) {
-  let config, session, alive = true;
+  let config, session, services = [], serviceNames = {}, alive = true;
+  const svcLabel = tag => serviceNames[tag] || tag;
   root.innerHTML = `${title}<div class="two"><div>${sec('', 'Sonarr')}${skeleton(3)}${sec('', 'Downloader')}${skeleton(3)}</div>
     <div>${sec('', 'Account')}${skeleton(2)}</div></div><span class="sr" role="status">Loading settings</span>`;
   // A failure under the heading, in the server's words: an alert, so it is heard
@@ -83,6 +98,18 @@ export function render(root) {
     const ok = what => health[what].ok ? passed(health[what]) : '';
     const extraSonarrs = (C.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div><div class="t">${esc(inst.name)}</div>
       <div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
+    const workers = (C.workers || []).map((w, i) => `<button class="cell go" type="button" data-worker-edit="${i}">
+      <div><div class="t">${esc(w.name)}</div><div class="s ell">${esc(w.url)}${w.enabled === false ? ' · Disabled' : ''}</div></div>
+      <span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
+    const workerOpts = (cur = '') => {
+      const list = [['', 'Built-in'], ...(C.workers || []).map(w => [w.name, w.enabled === false ? `${w.name} (Disabled)` : w.name])];
+      if (cur && !list.some(([v]) => v === cur)) list.push([cur, cur]);
+      return list.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`).join('');
+    };
+    const hasWorkers = (C.workers || []).length || Object.values(config.service_defaults || {}).some(d => d?.worker);
+    const svcWorkers = hasWorkers && services.length ? services.map((t, i) => `<div class="fcell">
+      <label for="wk-svc-${i}">${esc(svcLabel(t))}</label><select class="field" id="wk-svc-${i}"
+      data-svc-worker="${esc(t)}">${workerOpts(config.service_defaults?.[t]?.worker || '')}</select></div>`).join('') : '';
     paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>
       <section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
         ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
@@ -98,6 +125,11 @@ export function render(root) {
         ${put('downloader_command', 'Command', { attrs: 'placeholder="downloader"' })}
         ${put('cookies_dir', 'Cookies Folder')}${put('cache_dir', 'Cache Folder')}${put('downloader_config_dir', 'Config Folder')}
         ${test('downloader', 'Downloader')}${goRow('#/settings/downloader', 'Tools and Log')}</div></section>
+      <section aria-labelledby="set-workers">${sec('set-workers', 'Workers')}<div class="group">${workers}
+        <button class="cell go" type="button" data-worker-edit="-1"><span>Add Worker</span><span class="trail">${ic('plus')}</span></button>
+        </div></section>
+      ${svcWorkers ? `<section aria-labelledby="set-wk-svc">${sec('set-wk-svc', 'Service Routing')}
+        <div class="group">${svcWorkers}</div></section>` : ''}
       <section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}
         ${key('tmdb_api_key', '', 'TMDB API Key')}${put('country', 'Country', { attrs: 'maxlength="2" placeholder="AU"' })}
         ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}${goRow('#/settings/notifications', 'Notifications')}</div></section>
@@ -141,6 +173,10 @@ export function render(root) {
     try {
       const [saved, me, health] = await Promise.all([api('/api/ui/config'), api('/api/session'), api('/api/status')]);
       [config, session] = [saved.config, me];
+      serviceNames = saved.service_names || {};
+      const known = [...(saved.services || []), ...Object.keys(config.service_defaults || {}),
+        ...Object.values(config.series || {}).map(s => s.service).filter(Boolean)];
+      services = [...new Set(known)].sort((a, b) => svcLabel(a).localeCompare(svcLabel(b)));
       if (alive) draw(health);
     } catch (e) {
       if (alive) paint(root, failed('Settings', 'Can’t Load Settings', e.message));
@@ -172,7 +208,7 @@ export function render(root) {
     say(connected(answer));
   }
 
-  function drawn(form, asked) {
+  function drawn(form, asked, askedRoutes = {}) {
     const C = config.settings, now = values(form);
     for (const name in asked) {
       if (BOOLS.includes(name)) continue;
@@ -180,8 +216,81 @@ export function render(root) {
     }
     for (const name of BOOLS) if (form[name] && form[name].checked === Boolean(asked[name])) form[name].checked = !!C[name];
     for (const name of KEYS) if (form[name]) form[name].placeholder = C[`${name}_set`] ? MASK : '';
+    for (const el of form.querySelectorAll('[data-svc-worker]')) {
+      const t = el.dataset.svcWorker;
+      if (el.value === askedRoutes[t]) el.value = config.service_defaults?.[t]?.worker || '';
+    }
     form.downloader_downloads.placeholder = C.downloads ?? '';
     modes(form);
+  }
+
+  function workerSheet(idx) {
+    const list = config.settings.workers || [], cur = idx >= 0 ? list[idx] : {};
+    const d = sheet(idx >= 0 ? `Worker: ${cur.name}` : 'Add Worker', `<div class="group">
+      ${field('name', 'Name', { value: cur.name || '', attrs: 'placeholder="eu-worker" autocomplete="off" spellcheck="false" required' })}
+      ${field('url', 'URL', { value: cur.url || '', type: 'url', attrs: 'placeholder="http://worker:8788" autocomplete="off" spellcheck="false" required' })}
+      ${field('api_key', 'API Key', { type: 'password', attrs: `autocomplete="off" ${cur.api_key_set ? `placeholder="${MASK}"` : ''}` })}
+      ${field('downloads', 'Downloads Folder', { value: cur.downloads || '', attrs: `autocomplete="off" spellcheck="false" placeholder="${esc(config.settings.downloads || '')}"` })}
+      ${field('max_concurrent', 'Max Concurrent', { value: cur.max_concurrent ?? 0, type: 'number', attrs: 'min="0" max="16"' })}
+      <label class="cell"><span>Enabled</span><input class="switch" type="checkbox" role="switch" name="enabled" ${cur.enabled !== false ? 'checked' : ''}></label>
+      <div class="cell"><div data-wk-tested><span class="quiet">Connection</span></div>
+      <div class="trail"><button class="btn sm" type="button" data-wk-test>Test</button></div></div></div>
+      ${idx >= 0 ? '<div class="stack"><button class="btn danger block" type="button" data-worker-del>Remove Worker</button></div>' : ''}`, {
+      action: 'Save',
+      submit: async form => {
+        const v = values(form), key = v.api_key.trim();
+        const maxC = v.max_concurrent.trim() === '' ? 0 : Number(v.max_concurrent);
+        const item = { name: v.name.trim(), url: v.url.trim(), downloads: v.downloads.trim(),
+          max_concurrent: maxC, enabled: form.elements.enabled.checked, ...(key ? { api_key: key } : {}) };
+        const next = idx >= 0 ? list.map((x, j) => j === idx ? { ...x, ...item } : x) : [...list, item];
+        const units = { settings: { workers: next } }, sd = {};
+        if (idx >= 0 && cur.name && cur.name !== item.name) {
+          for (const [t, ent] of Object.entries(config.service_defaults || {})) if (ent?.worker === cur.name) sd[t] = { ...ent, worker: item.name };
+        }
+        if (Object.keys(sd).length) units.service_defaults = sd;
+        config = await save(config, units);
+        if (alive) { say('Worker saved'); await load(); }
+      },
+    });
+    const wform = d.querySelector('form'), wrow = d.querySelector('[data-wk-tested]'), wbtn = d.querySelector('[data-wk-test]');
+    wform.addEventListener('input', () => { wrow.innerHTML = '<span class="quiet">Connection</span>'; });
+    wbtn.addEventListener('click', async () => {
+      const v = values(wform), snap = [v.name, v.url, v.api_key, v.downloads];
+      wrow.innerHTML = '<span class="status"><span class="spin" aria-hidden="true"></span>Testing</span>';
+      wbtn.setAttribute('aria-disabled', 'true');
+      const ans = await api('/api/workers/test', { name: v.name.trim(), url: v.url.trim(), api_key: v.api_key.trim(), downloads: v.downloads.trim() }).catch(err => err);
+      wbtn.removeAttribute('aria-disabled');
+      const now = values(wform);
+      if (!alive || !d.isConnected || snap.some((val, j) => [now.name, now.url, now.api_key, now.downloads][j] !== val)) return;
+      if (ans instanceof Error) { wrow.innerHTML = `<div class="s bad">${esc(ans.message)}</div>`; return say(ans.message); }
+      if (!ans.ok) { const msg = (ans.errors || []).join('; ') || 'Worker check failed'; wrow.innerHTML = `<div class="s bad">${esc(msg)}</div>`; return say(msg); }
+      const info = ans.services?.length != null ? ` · ${ans.services.length} service${ans.services.length === 1 ? '' : 's'}` : '';
+      wrow.innerHTML = `<span class="status ok">${glyph('ok', 'check')}Connected${esc(info)}</span>`;
+      say(`Connected${info}`);
+    });
+    d.querySelector('[data-worker-del]')?.addEventListener('click', async e => {
+      const btn = e.currentTarget, used = Object.values(config.service_defaults || {}).some(ent => ent?.worker === cur.name);
+      const note = used ? 'Services using it will switch back to Built-in.' : '';
+      if (!await confirmed(`Remove ${cur.name || 'this worker'}?`, 'Remove', note) || !alive) return;
+      busy(btn, 'Removing', async () => {
+        try {
+          const sd = {}, units = { settings: { workers: list.filter((_, j) => j !== idx) } };
+          for (const [t, ent] of Object.entries(config.service_defaults || {})) {
+            if (ent?.worker === cur.name) { const { worker: _, ...rest } = ent; sd[t] = { options: {}, service_options: {}, ...rest }; }
+          }
+          if (Object.keys(sd).length) units.service_defaults = sd;
+          config = await save(config, units);
+          d.close('ok');
+          if (alive) { say('Worker removed'); await load(); }
+        } catch (err) {
+          if (!alive) return;
+          d.querySelector('#wk-del-err')?.remove();
+          btn.insertAdjacentHTML('afterend', `<p class="fnote bad" id="wk-del-err">${ic('alert')}${esc(err.message)}</p>`);
+          say(err.message);
+        }
+        return LATE;
+      });
+    });
   }
 
   function sonarrSheet(idx) {
@@ -331,6 +440,7 @@ export function render(root) {
       });
     }
     if (button?.dataset.sonarrEdit != null) return sonarrSheet(+button.dataset.sonarrEdit);
+    if (button?.dataset.workerEdit != null) return workerSheet(+button.dataset.workerEdit);
     if (button?.dataset.test) test(button.dataset.test, button);
     if (SHEETS[button?.dataset.act]) SHEETS[button.dataset.act]();
     if (button?.dataset.act === 'unkey' && await confirmed('Delete the API key?', 'Delete')) {
@@ -360,23 +470,28 @@ export function render(root) {
     }
   });
   // An edit takes back the last refusal and the test of what it changed; Save is on while the form differs from what is saved
-  root.addEventListener('input', e => {
+  const onEdit = e => {
     const form = e.target.form;
     if (!form?.matches('.settings')) return;
-    form.querySelector('.savebar .btn').disabled = !Object.keys(edits(form, config.settings)).length;
+    form.querySelector('.savebar .btn').disabled = !hasChanges(form, config);
     form.querySelector('#settings-err')?.remove();
     for (const what in TESTED) {
       if (TESTED[what].includes(e.target.name)) untested(what);
     }
     modes(form);
-  });
+  };
+  root.addEventListener('input', onEdit);
+  root.addEventListener('change', onEdit);
   root.addEventListener('submit', e => {
     e.preventDefault();
-    const form = e.target, button = form.querySelector('.savebar .btn'), changed = edits(form, config.settings), asked = values(form);
+    const form = e.target, button = form.querySelector('.savebar .btn');
+    const changed = edits(form, config.settings), routes = workerRoutes(form, config), asked = values(form);
+    const askedRoutes = Object.fromEntries([...form.querySelectorAll('[data-svc-worker]')].map(el => [el.dataset.svcWorker, el.value]));
+    const units = { ...(Object.keys(changed).length ? { settings: changed } : {}), ...(Object.keys(routes).length ? { service_defaults: routes } : {}) };
     const finish = async (extra = {}) => {
-      config = await save(config, 'settings', changed, extra);
-      drawn(form, asked);
-      button.disabled = !Object.keys(edits(form, config.settings)).length;
+      config = await save(config, units, undefined, extra);
+      drawn(form, asked, askedRoutes);
+      button.disabled = !hasChanges(form, config);
       if (alive) say('Saved');
     };
     if ('proxy_auth_header' in changed || 'proxy_auth_from' in changed) {
@@ -393,7 +508,7 @@ export function render(root) {
         return LATE;
       }
       return LATE;
-    }).then(() => { button.disabled = !Object.keys(edits(form, config.settings)).length; });
+    }).then(() => { button.disabled = !hasChanges(form, config); });
   });
   load();
   return () => { alive = false; };

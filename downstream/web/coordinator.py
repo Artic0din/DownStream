@@ -22,7 +22,7 @@ import itertools
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Coroutine, Iterator, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +30,10 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from downstream.downloader.core.engine import (
+    APIErrorCode,
     Engine,
+    EngineError,
+    RemoteWorkerEngine,
     SyncEngine,
     get_default_engine,
     get_default_loop_bridge,
@@ -220,6 +223,11 @@ class JobCoordinator:
 
         self._engine_lock = threading.Lock()
         self._engine: SyncEngine | None = None
+        self._worker_engines: dict[str, tuple[tuple[str, str], SyncEngine]] = {}
+        self._worker_downloads: dict[str, str] = {}
+        self._worker_overrides: dict[str, SyncEngine] = {}
+        self._attempt_bindings: dict[str, tuple[str, SyncEngine, str]] = {}
+        self._retired_engines: list[SyncEngine] = []
         if engine is not None:
             self.set_engine(engine)
 
@@ -340,6 +348,210 @@ class JobCoordinator:
             previous = self._engine
             self._engine = wrapped
         return previous if previous is not None else wrapped
+
+    @staticmethod
+    def _close_async_engine(client: Engine | None) -> None:
+        if client is None or not hasattr(client, "close"):
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None:
+            running.create_task(client.close())
+            return
+        with contextlib.suppress(Exception):
+            get_default_loop_bridge().run(client.close(), timeout=2.0)
+
+    def worker_config(self, name: str) -> dict[str, Any] | None:
+        """Return a copy of configured worker entry ``name``, or None when absent."""
+        wanted = str(name or "").strip()
+        if not wanted:
+            return None
+        workers = self.settings_snapshot().values.get("workers") or ()
+        for entry in workers:
+            if isinstance(entry, Mapping) and str(entry.get("name") or "").strip() == wanted:
+                return dict(entry)
+        lowered = wanted.lower()
+        for entry in workers:
+            if isinstance(entry, Mapping) and str(entry.get("name") or "").strip().lower() == lowered:
+                return dict(entry)
+        return None
+
+    def has_cached_worker_engine(self, name: str) -> bool:
+        """Return whether ``name`` has an explicit override or cached HTTP engine."""
+        worker_name = str(name or "").strip()
+        if not worker_name:
+            return False
+        cache_key = worker_name.lower()
+        with self._engine_lock:
+            return (
+                cache_key in self._worker_engines
+                or worker_name in self._worker_overrides
+                or any(k.lower() == cache_key for k in self._worker_overrides)
+            )
+
+    def cached_worker_downloads(self, name: str) -> str | None:
+        """Return the last seen worker-local downloads path for ``name``, or None if uncached."""
+        worker_name = str(name or "").strip().lower()
+        if not worker_name:
+            return None
+        with self._engine_lock:
+            return self._worker_downloads.get(worker_name)
+
+    def bind_attempt(self, job_id: str, worker_name: str, engine: SyncEngine, downloads: str = "") -> None:
+        """Pin an active attempt ``job_id`` to its original worker engine and downloads mount."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return
+        with self._engine_lock:
+            self._attempt_bindings[jid] = (str(worker_name or "").strip().lower(), engine, str(downloads or "").strip())
+
+    def unbind_attempt(self, job_id: str) -> None:
+        """Release an attempt binding and close any retired engine no longer referenced."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return
+        to_close: list[Engine] = []
+        with self._engine_lock:
+            self._attempt_bindings.pop(jid, None)
+            if self._retired_engines:
+                in_use = {eng for _, eng, _ in self._attempt_bindings.values()}
+                still_retired: list[SyncEngine] = []
+                for eng in self._retired_engines:
+                    if eng in in_use:
+                        still_retired.append(eng)
+                    else:
+                        to_close.append(eng.async_engine)
+                self._retired_engines = still_retired
+        for client in to_close:
+            self._close_async_engine(client)
+
+    def attempt_engine(self, job_id: str | None) -> SyncEngine | None:
+        """Return the original SyncEngine bound to ``job_id``, if any."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return None
+        with self._engine_lock:
+            binding = self._attempt_bindings.get(jid)
+            return binding[1] if binding is not None else None
+
+    def attempt_downloads(self, job_id: str | None) -> str | None:
+        """Return the original worker downloads path bound to ``job_id``, if any."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return None
+        with self._engine_lock:
+            binding = self._attempt_bindings.get(jid)
+            return binding[2] if binding is not None else None
+
+    def worker_engine(
+        self,
+        name: str,
+        *,
+        worker_cfg: Mapping[str, Any] | None = None,
+        allow_cached: bool = False,
+    ) -> SyncEngine:
+        """Return a cached SyncEngine for named worker ``name``, recreating if url/key changed."""
+        worker_name = str(name or "").strip()
+        if not worker_name:
+            return self.engine
+        cache_key = worker_name.lower()
+        retired: Engine | None = None
+        with self._engine_lock:
+            override = self._worker_overrides.get(worker_name)
+            if override is None:
+                override = next((eng for k, eng in self._worker_overrides.items() if k.lower() == cache_key), None)
+            if override is not None:
+                if worker_cfg is not None:
+                    self._worker_downloads[cache_key] = str(worker_cfg.get("downloads") or "").strip()
+                return override
+            cfg = worker_cfg if worker_cfg is not None else self.worker_config(worker_name)
+            if cfg is None:
+                if allow_cached and (cached_only := self._worker_engines.get(cache_key)) is not None:
+                    return cached_only[1]
+                if worker_name == "serve":
+                    return self.engine
+                raise EngineError(
+                    APIErrorCode.SERVICE_UNAVAILABLE,
+                    f"Worker {worker_name!r} is not configured",
+                    retryable=False,
+                )
+            self._worker_downloads[cache_key] = str(cfg.get("downloads") or "").strip()
+            url = str(cfg.get("url") or "").strip().rstrip("/")
+            api_key = str(cfg.get("api_key") or "")
+            key = (url, api_key)
+            cached = self._worker_engines.get(cache_key)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            if cached is not None:
+                if any(eng is cached[1] for _, eng, _ in self._attempt_bindings.values()):
+                    self._retired_engines.append(cached[1])
+                else:
+                    retired = cached[1].async_engine
+            client = RemoteWorkerEngine(name=worker_name, url=url, api_key=api_key)
+            wrapped = SyncEngine(client, bridge=get_default_loop_bridge())
+            self._worker_engines[cache_key] = (key, wrapped)
+        if retired is not None:
+            self._close_async_engine(retired)
+        return wrapped
+
+    def set_worker_engine(self, name: str, engine: Engine | SyncEngine | None) -> None:
+        """Register or clear an explicit SyncEngine/Engine override for worker ``name`` (testing seam)."""
+        worker_name = str(name or "").strip()
+        with self._engine_lock:
+            if engine is None:
+                self._worker_overrides.pop(worker_name, None)
+            else:
+                wrapped = (
+                    engine if isinstance(engine, SyncEngine) else SyncEngine(engine, bridge=get_default_loop_bridge())
+                )
+                self._worker_overrides[worker_name] = wrapped
+
+    def close_workers(self) -> None:
+        """Close and clear all cached worker HTTP engines."""
+        with self._engine_lock:
+            cached = [sync_eng for _, sync_eng in self._worker_engines.values()]
+            cached.extend(self._retired_engines)
+            self._worker_engines.clear()
+            self._worker_downloads.clear()
+            self._attempt_bindings.clear()
+            self._retired_engines.clear()
+        seen: set[int] = set()
+        for sync_eng in cached:
+            if id(sync_eng) not in seen:
+                seen.add(id(sync_eng))
+                self._close_async_engine(sync_eng.async_engine)
+
+    async def aclose_workers(self) -> None:
+        """Asynchronously close and clear all cached worker HTTP engines on app shutdown."""
+        with self._engine_lock:
+            cached = [sync_eng for _, sync_eng in self._worker_engines.values()]
+            cached.extend(self._retired_engines)
+            self._worker_engines.clear()
+            self._worker_downloads.clear()
+            self._attempt_bindings.clear()
+            self._retired_engines.clear()
+        seen: set[int] = set()
+        for sync_eng in cached:
+            if id(sync_eng) in seen:
+                continue
+            seen.add(id(sync_eng))
+            client = sync_eng.async_engine
+            if hasattr(client, "close"):
+                with contextlib.suppress(Exception):
+                    await client.close()
+
+    def worker_concurrency_limit(self, name: str, *, worker_cfg: Mapping[str, Any] | None = None) -> int:
+        """Return effective concurrent download limit for worker ``name`` (fallback: downloads_at_once)."""
+        worker_name = str(name or "").strip()
+        if worker_name:
+            cfg = worker_cfg if worker_cfg is not None else self.worker_config(worker_name)
+            if isinstance(cfg, Mapping):
+                limit = int(cfg.get("max_concurrent") or 0)
+                if limit > 0:
+                    return limit
+        return int(self.settings_snapshot().values.get("downloads_at_once") or 0)
 
     @property
     def pause_all_active(self) -> bool:

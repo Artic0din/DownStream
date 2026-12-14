@@ -2084,3 +2084,92 @@ def test_combined_stopped_sibling_is_completed_when_owner_retries(store, tmp_pat
     assert [child.state for child in job.children] == ["completed", "completed"]
     reloaded = jobs.JobStore(tmp_path / "jobs.json").get_job(BATCH)
     assert [child.state for child in reloaded.children] == ["completed", "completed"]
+
+
+def test_covered_items_and_destination_path_conflicts_refuse_admission_and_retry(store, tmp_path):
+    primary = jobs.JobItemRequest(
+        "sonarr:10",
+        "Episode 10",
+        covered_items=("sonarr:10", "sonarr:11"),
+        destination_path="/downloads/Show/Season 01/S01E10-E11.mkv",
+    )
+    res_first = store.admit(replace(REQUEST, items=(primary,)), job_id=BATCH)
+    assert isinstance(res_first, jobs.Added)
+
+    # Secondary episode already covered on admission item must refuse even before claim_episodes().
+    overlap_req = replace(REQUEST, items=(jobs.episode_item(None, 11),))
+    res_overlap = store.admit(overlap_req, job_id="20261214-010000-000001")
+    assert isinstance(res_overlap, jobs.Refused) and res_overlap.code == "partial_overlap"
+
+    # Unrelated episode targeting same normalized destination path must refuse with destination_conflict.
+    same_dest = jobs.JobItemRequest(
+        "sonarr:99",
+        "Episode 99",
+        destination_path="/downloads//Show/Season 01/S01E10-E11.mkv/",
+    )
+    res_dest = store.admit(replace(REQUEST, items=(same_dest,)), job_id="20261214-010000-000002")
+    assert isinstance(res_dest, jobs.Refused) and res_dest.code == "destination_conflict"
+
+    # Retrying a failed child whose destination is now reserved by another active job is refused cleanly.
+    store.fail_child(BATCH, primary.id, jobs.FailureClassification("child", "download"))
+    res_second = store.admit(
+        replace(
+            REQUEST,
+            items=(
+                jobs.JobItemRequest(
+                    "sonarr:50", "Episode 50", destination_path="/downloads/Show/Season 01/S01E10-E11.mkv"
+                ),
+            ),
+        ),
+        job_id="20261214-010000-000003",
+    )
+    assert isinstance(res_second, jobs.Added)
+    with pytest.raises(jobs.JobStoreError) as exc_info:
+        store.retry_item(BATCH, primary.id)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert "active elsewhere" in str(exc_info.value.__cause__)
+
+
+def test_attempt_generation_and_ownership_reject_stale_worker_results(store, tmp_path):
+    item = jobs.episode_item(None, 21)
+    store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
+    now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    store.set_child_submission(BATCH, item.id, jobs.Submission("worker-a", "NF", "title", "/dl", (), now))
+    job = store.start_child_attempt(BATCH, item.id, "attempt-1", backend="worker-a")
+    assert job.children[0].attempt_generation == 1
+    assert (
+        store.verify_attempt_ownership(BATCH, item.id, attempt_id="attempt-1", backend="worker-a", generation=1).id
+        == job.children[0].id
+    )
+
+    # Stale attempt ID, wrong backend, and stale generation are rejected before mutation.
+    for kw in (
+        {"expected_attempt_id": "attempt-old"},
+        {"expected_backend": "worker-b"},
+        {"expected_generation": 0},
+    ):
+        with pytest.raises(jobs.AttemptConflict):
+            store.complete_child(BATCH, item.id, **kw)
+
+    # Fail and retry bumps generation monotonically across reload and invalidates attempt-1.
+    store.fail_child(
+        BATCH,
+        item.id,
+        jobs.FailureClassification("child", "download"),
+        expected_attempt_id="attempt-1",
+        expected_backend="worker-a",
+        expected_generation=1,
+    )
+    store.retry_item(BATCH, item.id)
+    store.start_child_attempt(BATCH, item.id, "attempt-2", backend="worker-b")
+    reloaded = jobs.JobStore(tmp_path / "jobs.json").get_job(BATCH)
+    assert reloaded.children[0].attempt_generation == 2
+
+    with pytest.raises(jobs.AttemptConflict):
+        store.complete_child(BATCH, item.id, expected_attempt_id="attempt-1", expected_generation=1)
+    finished = store.complete_child(
+        BATCH, item.id, expected_attempt_id="attempt-2", expected_backend="worker-b", expected_generation=2
+    )
+    assert finished.children[0].state == "completed"
+    with pytest.raises(jobs.AttemptConflict):
+        store.complete_child(BATCH, item.id, expected_attempt_id="attempt-2", expected_generation=2)

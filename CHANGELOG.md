@@ -31,6 +31,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Optional independent download workers.** Keep using the built-in downloader by default, or add external Downloader worker instances under **Settings › Workers**, test their health and capabilities, and route individual services to them with shared path mapping, atomic staging, stale-result rejection, and restart recovery. (#169)
 - **Downloader updates from upstream.** (#170)
   - A service can let `dl --list-titles` and `POST /api/list-titles` list titles without signing in, by setting
     `ANONYMOUS_LIST_TITLES`. No adapter sets it yet. The API key check on the route is unchanged.

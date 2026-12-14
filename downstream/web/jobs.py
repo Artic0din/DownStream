@@ -93,6 +93,7 @@ RefusalCode = Literal[
     "invalid_request",
     "active_failed_child",
     "partial_overlap",
+    "destination_conflict",
     "retry_conflict",
     "persistence_failed",
     "reconciliation_failed",
@@ -282,9 +283,17 @@ class JobItemRequest:
     label: str
     selector: str | None = None
     sonarr_episode_id: int | None = None
+    covered_items: tuple[str, ...] = ()
+    destination_path: str | None = None
 
     def __post_init__(self) -> None:
-        _strip_fields(self, id=self.id, label=self.label, selector=self.selector)
+        _strip_fields(
+            self,
+            id=self.id,
+            label=self.label,
+            selector=self.selector,
+            destination_path=self.destination_path,
+        )
         if self.selector is not None and self.id.startswith("direct:"):
             object.__setattr__(self, "selector", direct_selector(self.selector))
         if (episode_id := self.sonarr_episode_id) is not None:
@@ -292,6 +301,20 @@ class JobItemRequest:
                 not isinstance(episode_id, bool) and episode_id > 0,
                 "Expected a positive Sonarr episode ID",
             )
+        if self.covered_items:
+            covered = tuple(sorted({_expect(item, str).strip() for item in self.covered_items}))
+            _require(all(covered), "Expected non-empty covered item IDs")
+            object.__setattr__(self, "covered_items", covered)
+
+    def to_dict(self) -> dict[str, object]:
+        record = asdict(self)
+        if self.covered_items:
+            record["covered_items"] = list(self.covered_items)
+        else:
+            record.pop("covered_items")
+        if self.destination_path is None:
+            record.pop("destination_path")
+        return record
 
     @classmethod
     def from_dict(cls, value: object) -> "JobItemRequest":
@@ -301,6 +324,8 @@ class JobItemRequest:
             _expect(item["label"], str),
             _optional(item["selector"], str),
             _optional(item["sonarr_episode_id"], int),
+            tuple(_expect(v, str) for v in _sequence(item.get("covered_items", []))),
+            _optional(item.get("destination_path"), str),
         )
 
 
@@ -327,7 +352,7 @@ class NormalizedJobRequest:
         return {
             "service": self.service,
             "title_id": self.title_id,
-            "items": [asdict(item) for item in self.items],
+            "items": [item.to_dict() for item in self.items],
             "effective_options": _thaw_json(self.effective_options),
             "sonarr": self.sonarr,
         }
@@ -566,6 +591,7 @@ class JobChild:
     attempt_history: tuple[str, ...] = ()
     covered_items: tuple[str, ...] = ()
     coverage_owner: bool = False
+    attempt_generation: int = 0
 
     def __post_init__(self) -> None:
         _strip_fields(self, id=self.id, attempt_job_id=self.attempt_job_id)
@@ -575,6 +601,10 @@ class JobChild:
         _require(
             not isinstance(self.interruption_count, bool) and self.interruption_count >= 0,
             "Invalid interruption count",
+        )
+        _require(
+            not isinstance(self.attempt_generation, bool) and self.attempt_generation >= 0,
+            "Invalid attempt generation",
         )
         _require(
             self.failure is None or self.state != "completed",
@@ -587,6 +617,7 @@ class JobChild:
 
     def to_dict(self) -> dict[str, object]:
         record = asdict(self)
+        record["request"] = self.request.to_dict()
         record["attempt_history"] = list(self.attempt_history)
         if self.covered_items:
             record["covered_items"] = list(self.covered_items)
@@ -596,6 +627,8 @@ class JobChild:
         record.pop("submission")
         if self.attempt_backend is None:
             record.pop("attempt_backend")
+        if self.attempt_generation == 0:
+            record.pop("attempt_generation")
         if self.submission is not None:
             record["submission"] = asdict(self.submission) | {"started_at": self.submission.started_at.isoformat()}
         return record
@@ -616,6 +649,7 @@ class JobChild:
             tuple(_expect(v, str) for v in _sequence(child.get("attempt_history", []))),
             tuple(_expect(v, str) for v in _sequence(child.get("covered_items", []))),
             _expect(child.get("coverage_owner", False), bool),
+            _expect(child.get("attempt_generation", 0), int),
         )
 
 
@@ -953,6 +987,28 @@ def _check_attempt_owner(child: JobChild, identifier: str, document: StoreDocume
         raise AttemptConflict("Attempt already belongs to another child")
 
 
+def _require_attempt_match(
+    child: JobChild,
+    *,
+    expected_attempt_id: str | None = None,
+    expected_backend: str | None = None,
+    expected_generation: int | None = None,
+) -> None:
+    if child.state in TERMINAL_CHILD_STATES:
+        raise AttemptConflict("Stale worker result: item already finished")
+    if expected_attempt_id is not None and child.attempt_job_id != expected_attempt_id:
+        raise AttemptConflict("Stale worker result: attempt ID mismatch")
+    if expected_backend is not None:
+        if child.attempt_job_id is not None:
+            if (child.attempt_backend or "") != expected_backend:
+                raise AttemptConflict("Stale worker result: worker backend mismatch")
+        elif child.submission is not None:
+            if (child.submission.backend or "") != expected_backend:
+                raise AttemptConflict("Stale worker result: worker backend mismatch")
+    if expected_generation is not None and child.attempt_generation != expected_generation:
+        raise AttemptConflict("Stale worker result: attempt generation mismatch")
+
+
 def _reconcile_child(child: JobChild, result: AttemptStatus | AttemptObservation) -> JobChild:
     observed = result if isinstance(result, AttemptObservation) else AttemptObservation(result)
     if observed.attempt_id and observed.attempt_id not in child.attempt_history:
@@ -1024,10 +1080,61 @@ def _propagate_combined_outcome(children: Sequence[JobChild], updated: JobChild)
     ]
 
 
+def _normalized_destination(path: str | None) -> str | None:
+    if not path:
+        return None
+    text = str(path).strip().replace("\\", "/")
+    while "//" in text and not text.startswith("//"):
+        text = text.replace("//", "/")
+    trimmed = text.rstrip("/")
+    return trimmed or ("/" if text.startswith("/") else None)
+
+
+def _requested_item_keys(items: Sequence[JobItemRequest]) -> set[str]:
+    keys: set[str] = set()
+    for item in items:
+        keys.add(item.id)
+        keys.update(item.covered_items)
+    return keys
+
+
+def _requested_destinations(
+    items: Sequence[JobItemRequest],
+    request: NormalizedJobRequest | None = None,
+) -> set[str]:
+    dests: set[str] = set()
+    for item in items:
+        if norm := _normalized_destination(item.destination_path):
+            dests.add(norm)
+    if request is not None and isinstance(opt_dest := request.effective_options.get("destination_path"), str):
+        if norm := _normalized_destination(opt_dest):
+            dests.add(norm)
+    return dests
+
+
+def _destinations_overlap(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    try:
+        p_left, p_right = Path(left), Path(right)
+        return p_left.is_relative_to(p_right) or p_right.is_relative_to(p_left)
+    except ValueError:
+        return False
+
+
+def _child_item_keys(child: JobChild) -> set[str]:
+    return {child.request.id, *child.request.covered_items, *child.covered_items}
+
+
 def _existing_admission(
     active: Sequence[DownstreamJob], request: NormalizedJobRequest
 ) -> AlreadyQueued | Refused | None:
-    return _check_active_jobs(active, {item.id for item in request.items}, request=request)
+    return _check_active_jobs(
+        active,
+        _requested_item_keys(request.items),
+        request=request,
+        requested_destinations=_requested_destinations(request.items, request=request),
+    )
 
 
 def _check_active_jobs(
@@ -1036,6 +1143,7 @@ def _check_active_jobs(
     *,
     request: NormalizedJobRequest | None = None,
     retry: bool = False,
+    requested_destinations: set[str] | None = None,
 ) -> AlreadyQueued | Refused | None:
     if request and request.direct:
         targets = {i.selector for i in request.items if i.id in requested}
@@ -1048,9 +1156,7 @@ def _check_active_jobs(
         }
     for job in active:
         for child in job.children:
-            if child.state == "failed" and (
-                child.request.id in requested or requested.intersection(child.covered_items)
-            ):
+            if child.state == "failed" and requested.intersection(_child_item_keys(child)):
                 return Refused(
                     "active_failed_child",
                     f"{child.request.label} failed in active job {job.id}. Retry that item in Activity.",
@@ -1065,8 +1171,7 @@ def _check_active_jobs(
         labels = [
             child.request.label
             for child in job.children
-            if child.state != "cancelled"
-            and (child.request.id in requested or requested.intersection(child.covered_items))
+            if child.state != "cancelled" and requested.intersection(_child_item_keys(child))
         ]
         if labels:
             return Refused(
@@ -1074,6 +1179,26 @@ def _check_active_jobs(
                 f"Already in active job {job.id}: {', '.join(labels)}. Change the selection or wait for that job to finish.",
                 job.id,
             )
+    if requested_destinations:
+        for job in active:
+            job_dest = (
+                _normalized_destination(opt_dest)
+                if isinstance(opt_dest := job.request.effective_options.get("destination_path"), str)
+                else None
+            )
+            for child in job.children:
+                if child.state == "cancelled":
+                    continue
+                child_dest = _normalized_destination(child.request.destination_path) or job_dest
+                if child_dest and any(
+                    _destinations_overlap(child_dest, req_dest) for req_dest in requested_destinations
+                ):
+                    return Refused(
+                        "destination_conflict",
+                        f"Destination {child_dest} is already reserved by active job {job.id}.",
+                        job.id,
+                        child.id,
+                    )
     return None
 
 
@@ -1529,7 +1654,16 @@ class JobStore:
         return self._change_child(job_id, item_id, claim)
 
     def set_child_submission(self, job_id: str, item_id: str, submission: Submission | None) -> DownstreamJob:
-        return self._change_child(job_id, item_id, lambda child, _: replace(child, submission=submission))
+        def update(child: JobChild, _: StoreDocument) -> JobChild:
+            if submission is not None and child.submission is None and child.attempt_job_id is None:
+                return replace(
+                    child,
+                    submission=submission,
+                    attempt_generation=child.attempt_generation + 1,
+                )
+            return replace(child, submission=submission)
+
+        return self._change_child(job_id, item_id, update)
 
     def start_child_attempt(
         self,
@@ -1552,16 +1686,46 @@ class JobStore:
                 child.attempt_job_id in (None, identifier),
                 "Item already has an attempt",
             )
+            same_attempt = child.attempt_job_id == identifier
+            next_gen = (
+                child.attempt_generation
+                if same_attempt or child.submission is not None
+                else child.attempt_generation + 1
+            )
             return replace(
                 child,
                 state=state,
                 attempt_job_id=identifier,
                 attempt_backend=backend,
+                attempt_generation=next_gen,
                 failure=None,
                 submission=None,
             )
 
         return self._change_child(job_id, child_or_item_id, start, now=now)
+
+    def verify_attempt_ownership(
+        self,
+        job_id: str,
+        child_or_item_id: str,
+        *,
+        attempt_id: str | None = None,
+        backend: str | None = None,
+        generation: int | None = None,
+    ) -> JobChild:
+        job = self.get_job(job_id)
+        if job is None:
+            raise ValueError("Unknown job")
+        child = job.find_child(child_or_item_id)
+        if child is None:
+            raise ValueError("Unknown job item")
+        _require_attempt_match(
+            child,
+            expected_attempt_id=attempt_id,
+            expected_backend=backend,
+            expected_generation=generation,
+        )
+        return child
 
     def clear_child_attempt(self, job_id: str, item_id: str, attempt_job_id: str) -> DownstreamJob:
         def clear(child: JobChild, _: StoreDocument) -> JobChild:
@@ -1587,8 +1751,21 @@ class JobStore:
         *,
         paused: bool | None = None,
         now: datetime | None = None,
+        expected_attempt_id: str | None = None,
+        expected_backend: str | None = None,
+        expected_generation: int | None = None,
     ) -> DownstreamJob:
-        return self._finish_child(job_id, child_or_item_id, "completed", None, paused, now)
+        return self._finish_child(
+            job_id,
+            child_or_item_id,
+            "completed",
+            None,
+            paused,
+            now,
+            expected_attempt_id=expected_attempt_id,
+            expected_backend=expected_backend,
+            expected_generation=expected_generation,
+        )
 
     def cancel_child(
         self,
@@ -1597,11 +1774,43 @@ class JobStore:
         *,
         paused: bool | None = None,
         now: datetime | None = None,
+        expected_attempt_id: str | None = None,
+        expected_backend: str | None = None,
+        expected_generation: int | None = None,
     ) -> DownstreamJob:
-        return self._finish_child(job_id, child_or_item_id, "cancelled", None, paused, now)
+        return self._finish_child(
+            job_id,
+            child_or_item_id,
+            "cancelled",
+            None,
+            paused,
+            now,
+            expected_attempt_id=expected_attempt_id,
+            expected_backend=expected_backend,
+            expected_generation=expected_generation,
+        )
 
-    def stop_child(self, job_id: str, child_or_item_id: str, *, paused: bool | None = None) -> DownstreamJob:
-        return self._finish_child(job_id, child_or_item_id, "stopped", None, paused, None)
+    def stop_child(
+        self,
+        job_id: str,
+        child_or_item_id: str,
+        *,
+        paused: bool | None = None,
+        expected_attempt_id: str | None = None,
+        expected_backend: str | None = None,
+        expected_generation: int | None = None,
+    ) -> DownstreamJob:
+        return self._finish_child(
+            job_id,
+            child_or_item_id,
+            "stopped",
+            None,
+            paused,
+            None,
+            expected_attempt_id=expected_attempt_id,
+            expected_backend=expected_backend,
+            expected_generation=expected_generation,
+        )
 
     def fail_child(
         self,
@@ -1611,8 +1820,21 @@ class JobStore:
         *,
         paused: bool | None = None,
         now: datetime | None = None,
+        expected_attempt_id: str | None = None,
+        expected_backend: str | None = None,
+        expected_generation: int | None = None,
     ) -> DownstreamJob:
-        return self._finish_child(job_id, child_or_item_id, "failed", failure, paused, now)
+        return self._finish_child(
+            job_id,
+            child_or_item_id,
+            "failed",
+            failure,
+            paused,
+            now,
+            expected_attempt_id=expected_attempt_id,
+            expected_backend=expected_backend,
+            expected_generation=expected_generation,
+        )
 
     def fail_unstarted_children(
         self, job_id: str, item_ids: Collection[str], failure: FailureClassification
@@ -1709,9 +1931,22 @@ class JobStore:
         failure: FailureClassification | None,
         paused: bool | None,
         now: datetime | None,
+        *,
+        expected_attempt_id: str | None = None,
+        expected_backend: str | None = None,
+        expected_generation: int | None = None,
     ) -> DownstreamJob:
+        enforced = any(v is not None for v in (expected_attempt_id, expected_backend, expected_generation))
+
         def finish(child: JobChild, _: StoreDocument) -> JobChild:
-            if child.state in TERMINAL_CHILD_STATES:
+            if enforced:
+                _require_attempt_match(
+                    child,
+                    expected_attempt_id=expected_attempt_id,
+                    expected_backend=expected_backend,
+                    expected_generation=expected_generation,
+                )
+            elif child.state in TERMINAL_CHILD_STATES:
                 return child
             return replace(
                 child,
@@ -2014,13 +2249,18 @@ def _retry_job(
         bool(selected) and (item_ids is None or len({c.id for c in selected}) == len(item_ids)),
         "Job items are not eligible to retry",
     )
-    selected_ids = {key for child in selected for key in (child.request.id, *child.covered_items)}
+    selected_ids = {key for child in selected for key in _child_item_keys(child)}
+    selected_dests = _requested_destinations(
+        [child.request for child in selected],
+        request=job.request if job.request.direct else None,
+    )
     active = [other for other in document.jobs if other.id != job.id and other.state in ACTIVE_JOB_STATES]
     conflict = _check_active_jobs(
         active,
         selected_ids,
         request=job.request if job.request.direct else None,
         retry=True,
+        requested_destinations=selected_dests,
     )
     if isinstance(conflict, Refused):
         return conflict

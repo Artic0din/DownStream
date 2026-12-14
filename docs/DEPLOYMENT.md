@@ -40,6 +40,16 @@ Mount private assets at `/config` (`DOWNSTREAM_CONFIG_DIR=/config`):
 
 Do **not** bind-mount a legacy `/services` folder over the container unless you intentionally want to override specific built-in adapters. To override one or more adapters temporarily, mount a separate host directory (for example `/overrides`) and set `DOWNSTREAM_SERVICES_DIR=/overrides`; any adapter not present in that directory automatically falls back to the built-in copy in `site-packages/downstream/services/`.
 
+## Optional Independent Workers
+
+By default DownStream runs all downloads through its single built-in `EmbeddedEngine`. When you want specific services to download on separate hosts (for example behind regional egress or dedicated IPs), you can attach optional independent Downloader workers (`downstream-dl serve`).
+
+1. Run an independent `downstream-dl serve` instance with its own `/config` (cookies, CDMs, `serve.api_secret`) and **mount the same shared downloads storage** as the main DownStream container.
+2. Add the worker in **Settings › Workers › Add Worker** (or under `settings.workers` in `config.yaml`) with its `name`, base `url`, `api_key` (`X-Secret-Key`), worker-local `downloads` mount path (if it differs from DownStream's `/downloads`), optional `max_concurrent` limit (`0` to `16`, `0` falls back to `downloads_at_once`), and `enabled` toggle. Use **Test** (`POST /api/workers/test`) to verify health, service catalogue, CDM readiness, and path mapping before saving.
+3. Assign a service to a worker under **Settings › Service Routing** (`service_defaults.<SERVICE>.worker`). Unassigned services continue using the built-in engine.
+4. Direct downloads executed on workers or the built-in engine stage outputs under `<downloads>/.downstream-staging/<run_id>` and atomically move completed files (including auxiliary sidecars and samples) into the target folder according to `existing_file_policy` (`replace`, `skip`, or `keep_both`), refusing collisions cleanly when no policy is set.
+5. Worker `api_key` values are redacted in UI reads (`api_key_set: true`) and offsite/YAML backups, and preserved across partial edits as long as the worker URL is unchanged. Use `https://` for worker URLs whenever traffic crosses an untrusted network; plain `http://` is intended only for private LAN or internal Docker bridge networks. Editing a worker's address, key, or downloads path is rejected while it owns active downloads, while removing or unassigning a worker rolls new downloads back to the built-in engine immediately and lets already submitted in-flight attempts finish or cancel cleanly on their original worker.
+
 ## Environment Variable Migration Table
 
 DownStream reads canonical `DOWNSTREAM_*` variables first and falls back to allowlisted legacy aliases non-destructively (leaving legacy files untouched on disk for safe rollback).
