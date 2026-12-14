@@ -88,12 +88,48 @@ def test_a_search_takes_the_film_of_radarrs_year_over_a_remake_of_the_same_title
     fake.catalogue.titles[("RTLP", "thing-1982")] = [{"type": "movie", "name": "The Thing", "year": 1982}]
     found = find(movies, sync, fake, {"service": "RTLP"}, THING)
     assert found == {"title": "thing-1982", "name": "The Thing", "year": 1982, "how": "title and year"}
-    # a film listed a year off is still it; with only the remake, none is taken
-    fake.catalogue.titles[("RTLP", "thing-1982")] = [{"type": "movie", "name": "The Thing", "year": 1983}]
-    assert find(movies, sync, fake, {"service": "RTLP"}, THING)["title"] == "thing-1982"
     del fake.catalogue.titles[("RTLP", "thing-1982")]
     with pytest.raises(sync.Unmatched, match="from 2011, not 1982"):
         find(movies, sync, fake, {"service": "RTLP"}, THING)
+
+
+def test_without_its_id_a_film_a_year_off_or_undated_is_never_taken_on_its_own(env):
+    sync, movies, _, fake, _ = env
+    fake.catalogue.search_results[("RTLP", "The Thing")] = [{"title": "The Thing", "id": "thing"}]
+    for year, shown in ((1983, "1983"), (None, "an unknown year")):
+        fake.catalogue.titles[("RTLP", "thing")] = [{"type": "movie", "name": "The Thing", "year": year}]
+        with pytest.raises(sync.Unmatched, match=f"from {shown}, not 1982"):
+            find(movies, sync, fake, {"service": "RTLP"}, THING)
+    # its id on the listing: taken, whatever the year
+    fake.catalogue.titles[("RTLP", "thing")][0]["tmdb_id"] = "1091"
+    assert find(movies, sync, fake, {"service": "RTLP"}, THING)["how"] == "id"
+    # a pasted page stays the override: a year off is still it
+    fake.catalogue.titles[("RTLP", "https://rtl/thing")] = [{"type": "movie", "name": "The Thing", "year": 1983}]
+    assert find(movies, sync, fake, {"service": "RTLP", "title": "https://rtl/thing"}, THING)["how"] == "pasted"
+
+
+def test_the_films_ids_from_the_service_tell_it_apart_through_the_search(env):
+    sync, movies, _, fake, _ = env
+    fake.catalogue.search_results[("RTLP", "The Matrix")] = [
+        {"title": "The Matrix", "id": "a", "tmdb_id": "999"},  # the ids a SearchResult sends: strings
+        {"title": "The Matrix", "id": "b", "tmdb_id": "603"},
+    ]
+    fake.catalogue.titles[("RTLP", "a")] = [{"type": "movie", "name": "The Matrix", "year": 1999}]
+    fake.catalogue.titles[("RTLP", "b")] = [{"type": "movie", "name": "The Matrix"}]  # undated, yet its id says
+    assert find(movies, sync, fake, {"service": "RTLP"}, MATRIX) == {
+        "title": "b",
+        "name": "The Matrix",
+        "year": None,
+        "how": "id",
+    }
+
+
+def test_one_of_its_ids_agreeing_is_enough_another_tmdb_id_alone_is_not(env):
+    _, movies, _, _, _ = env
+    assert movies.same_ids({"tmdb_id": "1", "imdb_id": "TT0133093"}, MATRIX) is True
+    assert movies.same_ids({"tmdb_id": "1", "imdb_id": "tt1"}, MATRIX) is False
+    assert movies.same_ids({"tmdb_id": "1"}, MATRIX) is False
+    assert movies.same_ids({"name": "The Matrix"}, MATRIX) is None
 
 
 def test_two_films_of_the_same_title_and_year_are_told_apart_by_their_ids_or_not_taken(env):
@@ -375,6 +411,167 @@ def test_a_movie_radarr_got_elsewhere_is_not_imported_over(env):
     assert movies.import_movie(MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR) is None
     assert [c.request.method for c in responses.calls] == ["GET"]
     assert movies.waiting(603, downloads)  # kept for a look by hand
+
+
+@responses.activate
+def test_radarrs_words_never_carry_its_api_key_to_the_state_the_log_or_a_notification(env, capsys):
+    sync, movies, downloads, _, told = env
+    folder = waiting_file(downloads)
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    responses.post(f"{URL}/api/v3/command", json={"id": 9}, status=201)
+    responses.get(f"{URL}/api/v3/command/9", json={"id": 9, "status": "failed", "exception": f"Key {KEY.upper()} bad"})
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR) is True
+    assert told[-1][2] == "Radarr's import failed: Key ••• bad"
+
+    responses.reset()  # Radarr takes the file, yet not to this movie: the movie stopped, its cause kept
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+
+    def scan(request):
+        (folder / "film.mkv").unlink()
+        return 201, {}, json.dumps({"id": 10})
+
+    responses.add_callback(responses.POST, f"{URL}/api/v3/command", callback=scan)
+    responses.get(f"{URL}/api/v3/command/10", json={"id": 10, "status": "completed", "message": f"{KEY} refused"})
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR) is True
+    state = movies.read_state(sync.COORDINATOR)["603"]
+    assert state["stopped"]["why"].endswith("has no new file: ••• refused")
+    shown = json.dumps(state) + json.dumps(told) + capsys.readouterr().out
+    assert KEY.lower() not in shown.lower()
+
+
+@responses.activate
+def test_a_scan_whose_check_failed_is_checked_again_before_any_new_download(env, monkeypatch):
+    sync, movies, downloads, _, told = env
+    folder = waiting_file(downloads)
+    looks = {"n": 0}
+
+    def movie_now(request):
+        looks["n"] += 1
+        if looks["n"] == 2:  # the check after the scan: Radarr out of reach just then
+            raise requests.ConnectionError("refused")
+        return 200, {}, json.dumps({**MATRIX, "hasFile": False})
+
+    responses.add_callback(responses.GET, f"{URL}/api/v3/movie/1", callback=movie_now)
+
+    def scan(request):
+        (folder / "film.mkv").unlink()  # Radarr took the file
+        return 201, {}, json.dumps({"id": 9})
+
+    responses.add_callback(responses.POST, f"{URL}/api/v3/command", callback=scan)
+    responses.get(f"{URL}/api/v3/command/9", json={"id": 9, "status": "completed"})
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR) is True
+    assert movies.read_state(sync.COORDINATOR)["603"]["pending"]["old"] is None
+
+    radarr_list([{**MATRIX, "hasFile": False}])
+    sent = []
+    monkeypatch.setattr(movies, "dispatch", lambda request, coord: sent.append(request))
+    assert movies.sync_movies() == 0  # Radarr may still be importing it: waited for, never downloaded again
+    assert sent == [] and "pending" in movies.read_state(sync.COORDINATOR)["603"]
+
+    # Radarr has it now: recorded as imported, the check done
+    responses.replace(responses.GET, f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": True, "movieFile": {"id": 77}})
+    assert movies.sync_movies() == 0
+    state = movies.read_state(sync.COORDINATOR)["603"]
+    assert sent == [] and "pending" not in state and state["imported"]["file"] == 77
+
+
+@responses.activate
+def test_a_scan_left_unchecked_past_the_import_wait_without_a_file_stops_the_movie(env, monkeypatch):
+    sync, movies, _, _, told = env
+    movies.change_state(sync.COORDINATOR, 603, pending={"old": None, "at": 1})
+    radarr_list([{**MATRIX, "hasFile": False}])
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    sent = []
+    monkeypatch.setattr(movies, "dispatch", lambda request, coord: sent.append(request))
+    assert movies.sync_movies() == 1
+    state = movies.read_state(sync.COORDINATOR)["603"]
+    assert sent == [] and "pending" not in state and state["stopped"]["for"] == ["RTLP", "https://rtl/matrix"]
+    assert movies.sync_movies() == 0 and sent == []  # stopped: not downloaded again and again
+
+
+@responses.activate
+def test_a_scan_left_unchecked_for_a_movie_radarr_no_longer_misses_is_dropped(env):
+    sync, movies, _, _, _ = env
+    movies.change_state(sync.COORDINATOR, 603, pending={"old": None, "at": 1})
+    radarr_list([{**MATRIX, "hasFile": True}])
+    assert movies.sync_movies() == 0
+    assert "pending" not in movies.read_state(sync.COORDINATOR)["603"]
+
+
+@responses.activate
+def test_the_import_is_checked_on_the_radarr_set_up_now_by_the_movies_tmdb_id(env):
+    sync, movies, downloads, _, _ = env
+    folder = waiting_file(downloads)
+    # the Radarr set up since the download: its movie 1 is another film, The Matrix is its 42
+    responses.get(f"{URL}/api/v3/movie/1", json={**THING, "id": 1, "hasFile": True, "movieFile": {"id": 5}})
+    imported = {"done": False}
+    responses.add_callback(
+        responses.GET,
+        f"{URL}/api/v3/movie/42",
+        callback=lambda _: (
+            200,
+            {},
+            json.dumps({**MATRIX, "id": 42, "hasFile": imported["done"], "movieFile": {"id": 78}}),
+        ),
+    )
+    responses.get(f"{URL}/api/v3/movie", json=[{**MATRIX, "id": 42, "hasFile": False}])
+
+    def scan(request):
+        (folder / "film.mkv").unlink()
+        imported["done"] = True
+        return 201, {}, json.dumps({"id": 9})
+
+    responses.add_callback(responses.POST, f"{URL}/api/v3/command", callback=scan)
+    responses.get(f"{URL}/api/v3/command/9", json={"id": 9, "status": "completed"})
+    assert movies.import_movie(MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR) == 78
+    assert any(c.request.url.endswith("/api/v3/movie?tmdbId=603") for c in responses.calls)
+
+
+@responses.activate
+def test_a_radarr_without_the_movie_is_never_sent_its_file(env):
+    sync, movies, downloads, _, _ = env
+    waiting_file(downloads)
+    responses.get(f"{URL}/api/v3/movie/1", json={**THING, "id": 1, "hasFile": False})
+    responses.get(f"{URL}/api/v3/movie", json=[{**THING, "id": 1}])
+    with pytest.raises(RuntimeError, match="no movie with TMDB id 603"):
+        movies.import_movie(MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR)
+    assert all(c.request.method == "GET" for c in responses.calls) and movies.waiting(603, downloads)
+
+
+def test_one_import_of_a_movie_at_a_time(env, monkeypatch):
+    sync, movies, downloads, _, _ = env
+    ran = []
+    monkeypatch.setattr(movies, "import_movie", lambda *a: ran.append(1))
+    movies.importing.add(603)  # the download's follower hands it over now
+    try:
+        assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR) is False
+    finally:
+        movies.importing.discard(603)
+    assert ran == []
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR) is False
+    assert ran == [1] and movies.importing == set()
+
+
+def test_a_coordinators_own_radarr_is_the_one_asked(env):
+    _, movies, _, _, _ = env
+    other = type(
+        "Coord",
+        (),
+        {
+            "settings_snapshot": lambda self: type(
+                "S",
+                (),
+                {
+                    "values": {
+                        "radarr_url": "http://other:7878/",
+                        "radarr_api_key": "other-key",
+                    }
+                },
+            )()
+        },
+    )()
+    assert movies.radarr_setup(other) == ("http://other:7878", "other-key")
+    assert movies.radarr_setup() == (URL, KEY)
 
 
 # ---- Radarr down, or none set up ----

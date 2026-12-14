@@ -1,5 +1,5 @@
 # the keyword arguments a peer's search result may carry beyond the positional five
-OPTIONAL_SEARCH_FIELDS = ("image", "entitlement", "channel")
+OPTIONAL_SEARCH_FIELDS = ("image", "entitlement", "channel", "tmdb_id", "imdb_id")
 
 
 class SearchResult:
@@ -13,6 +13,8 @@ class SearchResult:
         image: str | None = None,
         entitlement: str | None = None,
         channel: str | None = None,
+        tmdb_id: str | int | None = None,
+        imdb_id: str | None = None,
     ) -> None:
         """
         A search result for any title type a service can give.
@@ -29,6 +31,8 @@ class SearchResult:
             image: An optional URL to artwork or a poster image for the search result.
             entitlement: Whether the title is included in the viewer's plan, when known.
             channel: The partner channel carrying the title, when known.
+            tmdb_id: The title's TMDB id, when the service gives it: a film is then told apart from a remake.
+            imdb_id: The title's IMDb id (tt...), when the service gives it.
         """
         if not isinstance(id_, (str, int)):
             raise TypeError(f"Expected id_ to be a {str} or {int}, not {type(id_)}")
@@ -46,6 +50,10 @@ class SearchResult:
             raise TypeError(f"Expected entitlement to be a {str}, not {type(entitlement)}")
         if not isinstance(channel, (str, type(None))):
             raise TypeError(f"Expected channel to be a {str}, not {type(channel)}")
+        if isinstance(tmdb_id, bool) or not isinstance(tmdb_id, (str, int, type(None))):
+            raise TypeError(f"Expected tmdb_id to be a {str} or {int}, not {type(tmdb_id)}")
+        if not isinstance(imdb_id, (str, type(None))):
+            raise TypeError(f"Expected imdb_id to be a {str}, not {type(imdb_id)}")
 
         self.id = id_
         self.title = title
@@ -55,6 +63,8 @@ class SearchResult:
         self.image = image
         self.entitlement = entitlement
         self.channel = channel
+        self.tmdb_id = None if tmdb_id is None else str(tmdb_id)  # a string, as a relay peer forwards it
+        self.imdb_id = imdb_id
 
     def to_dict(self) -> dict[str, str | int | None]:
         """The result as the REST API returns it. Each optional field is sent only when set."""
@@ -71,6 +81,10 @@ class SearchResult:
             result["entitlement"] = self.entitlement
         if self.channel is not None:
             result["channel"] = self.channel
+        if self.tmdb_id:
+            result["tmdb_id"] = self.tmdb_id
+        if self.imdb_id:
+            result["imdb_id"] = self.imdb_id
         return result
 
 

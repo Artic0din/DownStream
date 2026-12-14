@@ -16,13 +16,15 @@ without seasons, episodes or `since`:
         skip: true                   # never downloaded
 
 With Radarr set up, each sync takes the movies Radarr monitors and has no file for, that have a service here and
-are neither held nor skipped. Each is matched on its service by title and year (its TMDB or IMDb id first, when the
-service lists one), so a remake or another film of the same name is never taken for it, and downloaded as one
-direct job: a film, so no `wanted`. It lands in radarr-<tmdb>/<Title (Year)> of the downloads folder. A video
-waiting there is the "already downloaded" marker: it is handed to Radarr (DownloadedMoviesScan, the folder as
-Radarr sees it), never downloaded again, and Radarr's import is followed to its end and checked: the movie must
-have a new file. An import Radarr ended without one, the file gone, stops the movie's automatic downloads until
-its service or title changes here, so a file Radarr puts elsewhere is never downloaded again and again.
+are neither held nor skipped. Each is matched on its service by its TMDB or IMDb id when the service lists one, else
+by its title and Radarr's very year, so a remake or another film of the same name is never taken for it (a listing a
+year off or undated is left for its URL to be pasted), and downloaded as one direct job: a film, so no `wanted`. It
+lands in radarr-<tmdb>/<Title (Year)> of the downloads folder. A video waiting there is the "already downloaded"
+marker: it is handed to Radarr (DownloadedMoviesScan, the folder as Radarr sees it), never downloaded again, and
+Radarr's import is followed to its end and checked on the Radarr set up now, by the movie's TMDB id: the movie must
+have a new file. A scan whose outcome went unread (Radarr out of reach just then) is checked again at the next sync
+before anything is downloaded. An import Radarr ended without one, the file gone, stops the movie's automatic
+downloads until its service or title changes here, so a file Radarr puts elsewhere is never downloaded again and again.
 """
 
 from __future__ import annotations
@@ -42,20 +44,30 @@ from downstream.web import jobs, options, radarr
 from downstream.web import sync as sonarr_sync
 from downstream.web.files import no_credentials, read_json, write_atomic
 
-STATE_FILE = "movies.json"  # per TMDB id: its match on the service, a miss, and an import that went wrong
-YEAR_SLACK = 1  # a film listed a year off Radarr's is still it (released one year, out the next); two is another film
+STATE_FILE = "movies.json"  # per TMDB id: its match on the service, a miss, a scan left unchecked, an import gone wrong
+YEAR_SLACK = (
+    1  # a pasted page listed a year off Radarr's is still it (released one year, out the next); two is another film
+)
 SEARCH_LOOKS = 3  # search results listed when looking for the film: each is one listing on the service
 NOT_FLAGS = {"service", "title_id", "wanted", "service_params", "output_dir"}
 
 sweep_lock = threading.Lock()  # one movie sync at a time
 last_failure: dict[str, str] = {}  # why the last sync could not ask Radarr: told once per cause
+importing: set[int] = set()  # movies handed to Radarr right now: the sync and a download's follower never both
+importing_lock = threading.Lock()
 
 
-def radarr_setup() -> tuple[str, str]:
-    """Radarr's URL and API key, from one settings snapshot: a save between two reads would send the new key to the
-    old URL. ("", "") when no Radarr is set up."""
-    settings = sonarr_sync.SETTINGS
+def radarr_setup(coord=None) -> tuple[str, str]:
+    """The coordinator's Radarr URL and API key, from one settings snapshot: a save between two reads would send the
+    new key to the old URL. ("", "") when no Radarr is set up."""
+    settings = sonarr_sync._coord_settings(coord)
     return str(settings.get("radarr_url") or "").rstrip("/"), str(settings.get("radarr_api_key") or "")
+
+
+def said(text, key: str) -> str:
+    """Radarr's own words, never its API key: a command's message can quote a request it logged."""
+    text = str(text or "")
+    return re.sub(re.escape(key), "•••", text, flags=re.IGNORECASE) if key else text
 
 
 def movie_entries(config: dict) -> dict[int, dict]:
@@ -123,11 +135,15 @@ def names_of(movie: dict) -> set[str]:
 
 
 def same_ids(listed: dict, movie: dict) -> bool | None:
-    """Whether a listing's own TMDB or IMDb id is this movie's; None when it gives neither."""
+    """Whether a listing is this movie by its own TMDB or IMDb id: True when one of them is its, False when they only
+    differ, None when it gives neither."""
+    found = None
     for theirs, ours in (("tmdb_id", "tmdbId"), ("imdb_id", "imdbId")):
         if listed.get(theirs) and movie.get(ours):
-            return str(listed[theirs]).strip().lower() == str(movie[ours]).strip().lower()
-    return None
+            if str(listed[theirs]).strip().lower() == str(movie[ours]).strip().lower():
+                return True
+            found = False
+    return found
 
 
 def year_of(listed: dict) -> int | None:
@@ -140,8 +156,8 @@ def describe(movie: dict) -> str:
 
 
 def pick(films: list[dict], movie: dict, service: str) -> dict:
-    """The one film that is this movie: by its TMDB or IMDb id when listed; else by its title, then its year (the
-    very year first, then a year off). Unmatched when none or several are."""
+    """The one film that is this movie: by its TMDB or IMDb id when listed; else by its title and Radarr's very year,
+    for a listing a year off or with no year may be a remake. Unmatched when none or several are."""
     by_id = [f for f in films if same_ids(f, movie)]
     if len(by_id) == 1:
         return by_id[0]
@@ -151,25 +167,20 @@ def pick(films: list[dict], movie: dict, service: str) -> dict:
         for f in (by_id or films)
         if same_ids(f, movie) is not False and sonarr_sync.title_key(f.get("name") or f.get("title")) in names
     ]
-    if year and alike:
-        exact = [f for f in alike if year_of(f) == int(year)]
-        near = [f for f in alike if (y := year_of(f)) is not None and abs(y - int(year)) <= YEAR_SLACK]
-        undated = [f for f in alike if year_of(f) is None]
-        chosen = exact or near or undated
-        if not chosen:
-            others = ", ".join(sorted({str(year_of(f)) for f in alike}))
-            raise sonarr_sync.Unmatched(
-                f"{service} has {movie.get('title')} from {others}, not {year}: another film of that title? "
-                "Paste the film's URL on the movie"
-            )
-        alike = chosen
-    if len(alike) == 1:
-        return alike[0]
-    raise sonarr_sync.Unmatched(
-        f"{len(alike)} films on {service} are {describe(movie)}: paste the film's URL on the movie"
-        if alike
-        else f"No film on {service} is {describe(movie)} yet"
-    )
+    dated = [f for f in alike if year and year_of(f) == int(year)]
+    if len(dated) == 1:
+        return dated[0]
+    if dated:
+        raise sonarr_sync.Unmatched(
+            f"{len(dated)} films on {service} are {describe(movie)}: paste the film's URL on the movie"
+        )
+    if alike:  # its title, never its year: a remake, or a listing that can't tell
+        others = ", ".join(sorted({str(year_of(f) or "an unknown year") for f in alike}))
+        raise sonarr_sync.Unmatched(
+            f"{service} has {movie.get('title')} from {others}, not {year or 'a year Radarr gives'}: another film of "
+            "that title? Paste the film's URL on the movie"
+        )
+    raise sonarr_sync.Unmatched(f"No film on {service} is {describe(movie)} yet")
 
 
 def find_film(entry: dict, movie: dict, engine: SyncEngine, params: dict) -> dict:
@@ -318,6 +329,22 @@ def dispatch(request: jobs.NormalizedJobRequest, coord) -> threading.Thread | No
 # ---- The import: Radarr takes the file, and is checked to have it ----
 
 
+def this_radarrs(url: str, key: str, movie: dict) -> dict:
+    """The movie as the Radarr at `url` has it, by its TMDB id: Radarr's own id for it, from the list a sync read, is
+    another film's on a Radarr set up since."""
+    tmdb = int(movie["tmdbId"])
+    with contextlib.suppress(requests.HTTPError):  # no such id on this Radarr: looked up by TMDB id below
+        own = radarr.radarr_movie(url, key, int(movie["id"]))
+        if own.get("tmdbId") == tmdb:
+            return own
+    found = [m for m in radarr.radarr_movies(url, key, tmdb_id=tmdb) if m.get("tmdbId") == tmdb]
+    if len(found) != 1:
+        raise RuntimeError(
+            f"Radarr has no movie with TMDB id {tmdb} ({describe(movie)}): was another Radarr set up since?"
+        )
+    return found[0]
+
+
 def wait_for_radarr(url: str, key: str, command: dict) -> dict:
     """Follow Radarr's command to its end: asking is not importing."""
     if not (command_id := command.get("id")):
@@ -336,45 +363,62 @@ def wait_for_radarr(url: str, key: str, command: dict) -> dict:
             )
         time.sleep(sonarr_sync.IMPORT_POLL)
     if command.get("status") != "completed":
-        why = command.get("exception") or command.get("message") or command.get("status")
+        why = said(command.get("exception") or command.get("message") or command.get("status"), key)
         raise RuntimeError(f"Radarr's import failed: {why}")
     return command
 
 
+def verified(
+    movie: dict, entry: dict, downloads: Path, url: str, key: str, coord, old, message: str, *, settled: bool = True
+) -> int | None:
+    """Radarr checked to have the movie's new file (not `old`): its id, the download's folder cleared. Without one, an
+    import Radarr may still be running (not `settled`) is waited for (None); else why is raised, and the movie stopped
+    when its file is gone too."""
+    tmdb = int(movie["tmdbId"])
+    after = this_radarrs(url, key, movie)
+    file_id = (after.get("movieFile") or {}).get("id")
+    if not (after.get("hasFile") and file_id and file_id != old):
+        if not settled:
+            return None
+        why = f"Radarr finished the import but {describe(movie)} has no new file: {message or 'see Activity in Radarr'}"
+        fields: dict = {"pending": None}
+        if not waiting(tmdb, downloads):  # the file is gone, yet not to this movie: downloading it again would loop
+            fields["stopped"] = {"why": why, "for": setup_key(entry), "at": time.time()}
+        change_state(coord, tmdb, **fields)
+        raise RuntimeError(why)
+    if not waiting(tmdb, downloads):
+        shutil.rmtree(movie_root(tmdb, downloads), ignore_errors=True)
+    change_state(coord, tmdb, imported={"file": file_id, "at": time.time()}, failed=None, pending=None)
+    return int(file_id)
+
+
 def import_movie(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> int | None:
-    """Hand what waits for the movie to Radarr and check Radarr has its new file: the file's id; None when Radarr
-    already had one (what waits stays, for a look by hand)."""
+    """Hand what waits for the movie to Radarr and check Radarr has its new file: the file's id. None when Radarr
+    already had one (what waits stays, for a look by hand), or when nothing waits and no scan is left unchecked."""
     tmdb = int(movie["tmdbId"])
     root = movie_root(tmdb, downloads)
     files = waiting(tmdb, downloads)
     if not files:
-        return None
-    before = radarr.radarr_movie(url, key, int(movie["id"]))
+        if not (pending := (read_state(coord).get(str(tmdb)) or {}).get("pending")):
+            return None
+        # a scan whose outcome went unread (Radarr out of reach just then): checked now, before any new download
+        settled = time.time() - float(pending.get("at") or 0) > sonarr_sync.IMPORT_WAIT
+        return verified(movie, entry, downloads, url, key, coord, pending.get("old"), "", settled=settled)
+    before = this_radarrs(url, key, movie)
     if before.get("hasFile"):
         print(f"Radarr already has {describe(movie)}: its download waits in {root.name}", flush=True)
         return None
     old = (before.get("movieFile") or {}).get("id")
     top = root / files[0].relative_to(root).parts[0]
     folder = top if top.is_dir() else root
+    change_state(coord, tmdb, pending={"old": old, "at": time.time()})  # kept until Radarr is seen to have the file
     command = wait_for_radarr(
         url,
         key,
         radarr.downloaded_movies_scan(url, key, sonarr_sync.seen_by("radarr_downloads", folder)),
     )
-    after = radarr.radarr_movie(url, key, int(movie["id"]))
-    file_id = (after.get("movieFile") or {}).get("id")
-    if not (after.get("hasFile") and file_id and file_id != old):
-        why = (
-            f"Radarr finished the import but {describe(movie)} has no new file: "
-            f"{command.get('message') or 'see Activity in Radarr'}"
-        )
-        if not waiting(tmdb, downloads):  # the file is gone, yet not to this movie: downloading it again would loop
-            change_state(coord, tmdb, stopped={"why": why, "for": setup_key(entry), "at": time.time()})
-        raise RuntimeError(why)
-    if not waiting(tmdb, downloads):
-        shutil.rmtree(root, ignore_errors=True)
-    change_state(coord, tmdb, imported={"file": file_id, "at": time.time()}, failed=None)
-    return int(file_id)
+    here = {**movie, "id": before["id"]}  # the movie's id on this Radarr
+    return verified(here, entry, downloads, url, key, coord, old, said(command.get("message"), key))
 
 
 def after_download(thread: threading.Thread, movie: dict, downloads: Path, coord) -> None:
@@ -383,14 +427,28 @@ def after_download(thread: threading.Thread, movie: dict, downloads: Path, coord
     with sonarr_sync.on_coordinator(coord):
         if int(movie["tmdbId"]) in active_movies(coord):
             return  # paused or waiting again: the next sync imports it once it is done
-        url, key = radarr_setup()
+        url, key = radarr_setup(coord)
         entry = movie_entries(sonarr_sync.read_file(coord)).get(int(movie["tmdbId"]))
         if url and entry:
             import_and_tell(movie, entry, downloads, url, key, coord)
 
 
 def import_and_tell(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> bool:
-    """import_movie, with its outcome told; True when it failed."""
+    """import_movie, with its outcome told; True when it failed. Once at a time per movie: a second scan of the same
+    file would race the first, and could stop the movie while the first still imports it."""
+    tmdb = int(movie["tmdbId"])
+    with importing_lock:
+        if tmdb in importing:
+            return False  # handed to Radarr already, by the sync or the download's follower
+        importing.add(tmdb)
+    try:
+        return tell_import(movie, entry, downloads, url, key, coord)
+    finally:
+        with importing_lock:
+            importing.discard(tmdb)
+
+
+def tell_import(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> bool:
     notifications = (sonarr_sync.read_file(coord).get("notifications")) or {}
     tmdb = int(movie["tmdbId"])
     try:
@@ -413,7 +471,7 @@ def import_and_tell(movie: dict, entry: dict, downloads: Path, url: str, key: st
 def sync_movies(*, coordinator=None) -> int:
     """One pass over Radarr's monitored missing movies: what waits imported, the rest matched and downloaded.
     0 when all went well (or no Radarr, or no movie is set up), 1 when something failed."""
-    url, key = radarr_setup()
+    url, key = radarr_setup(coordinator)
     if not url:
         return 0
     if not sweep_lock.acquire(blocking=False):
@@ -444,12 +502,16 @@ def sync_movies(*, coordinator=None) -> int:
 def sync_missing(missing: list[dict], entries: dict[int, dict], config: dict, url: str, key: str, coord) -> int:
     downloads = sonarr_sync._coord_downloads(coord)
     busy, state, failed = active_movies(coord), read_state(coord), 0
+    listed = {str(m.get("tmdbId")) for m in missing}
+    for tmdb in [t for t, own in state.items() if t not in listed and isinstance(own, dict) and own.get("pending")]:
+        change_state(coord, int(tmdb), pending=None)  # Radarr has it now, or wants it no more: nothing left to check
     for movie in missing:
         tmdb = movie.get("tmdbId")
         entry = entries.get(tmdb) if isinstance(tmdb, int) else None
         if not entry or not wanted(entry) or tmdb in busy or not movie.get("id"):
             continue
-        if waiting(tmdb, downloads):  # downloaded already: Radarr is asked again, nothing downloaded twice
+        # downloaded already, or handed to Radarr unchecked: Radarr is asked again, nothing downloaded twice
+        if waiting(tmdb, downloads) or (state.get(str(tmdb)) or {}).get("pending"):
             failed |= import_and_tell(movie, entry, downloads, url, key, coord)
             continue
         if ((state.get(str(tmdb)) or {}).get("stopped") or {}).get("for") == setup_key(entry):

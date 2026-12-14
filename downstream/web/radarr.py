@@ -67,9 +67,12 @@ def radarr_status(url: str, key: str) -> str:
     return version
 
 
-def radarr_movies(url: str, key: str, *, monitored: bool | None = None, missing: bool | None = None) -> list[dict]:
-    """Radarr's movies, from /api/v3/movie. monitored and missing (no file yet) filter when given."""
-    movies = _call("GET", url, key, "movie")
+def radarr_movies(
+    url: str, key: str, *, monitored: bool | None = None, missing: bool | None = None, tmdb_id: int | None = None
+) -> list[dict]:
+    """Radarr's movies, from /api/v3/movie (the one of a TMDB id, given tmdb_id). monitored and missing (no file yet)
+    filter when given."""
+    movies = _call("GET", url, key, "movie", **({"params": {"tmdbId": int(tmdb_id)}} if tmdb_id else {}))
     if not isinstance(movies, list):
         raise RadarrProtocolError("Radarr returned an unexpected movie list")
     return [

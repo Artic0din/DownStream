@@ -43,6 +43,7 @@ def _make_canary_sentinels() -> dict[str, str]:
         "service_proxy_cred",
         "series_proxy_cred",
         "fallback_proxy_cred",
+        "movie_proxy_cred",
         "controld_token",
         "engine_yaml_secret",
         "wvd_cdm_secret",
@@ -165,6 +166,15 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
                 },
             }
         },
+        "movies": {
+            603: {
+                "service": "NF",
+                "title": "https://www.netflix.com/title/20557937",
+                "options": {
+                    "--proxy": f"http://erin:{CANARY_SENTINELS['movie_proxy_cred']}@film-proxy.example.invalid:3128",
+                },
+            }
+        },
     }
     web_mod.write_config(seeded_config)
 
@@ -180,6 +190,8 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
         assert r_manual.status == 200
         manual_text = (await r_manual.json())["text"]
         _assert_zero_canaries(manual_text, "manual /api/backup")
+        backed_up = yaml.safe_load(manual_text)["movies"][603]  # the movie's setup travels, its credentials never
+        assert backed_up["options"]["--proxy"] == "http://film-proxy.example.invalid:3128"
 
         # 2. Scheduled backup (make_backup, or the startup watch_backups file if just written).
         scheduled_path = web_mod.make_backup() or (web_mod.saved_backups()[0] if web_mod.saved_backups() else None)
@@ -204,6 +216,7 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
         # and engine files (downstream.yaml, WVDs, Cookies) are completely untouched.
         parsed = yaml.safe_load(manual_text)
         parsed["series"][67890] = {"service": "STAN", "title": "https://www.stan.com.au/watch/show"}
+        parsed["movies"][604] = {"service": "NF", "title": "https://www.netflix.com/title/604"}
         r_restore = await client.post(
             "/api/restore",
             json={"password": password, "text": yaml.safe_dump(parsed)},
@@ -212,7 +225,8 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
         assert r_restore.status == 200, await r_restore.text()
 
     after = web_mod.read_config()
-    assert 67890 in after["series"]
+    assert 67890 in after["series"] and 604 in after["movies"]
+    assert CANARY_SENTINELS["movie_proxy_cred"] in after["movies"][603]["options"]["--proxy"]
     assert after["auth"] == auth_block
     assert after["settings"]["sonarr_api_key"] == CANARY_SENTINELS["sonarr_api_key"]
     assert after["settings"]["sonarrs"][0]["api_key"] == CANARY_SENTINELS["extra_sonarr_key"]
@@ -273,3 +287,40 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     assert engine_yaml.read_text(encoding="utf-8") == engine_yaml_content
     assert wvd_file.read_bytes() == wvd_bytes
     assert cookie_file.read_text(encoding="utf-8") == cookie_content
+
+
+async def test_the_page_sees_a_movies_proxy_masked_and_a_save_keeps_the_movies_unmasked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    password = CANARY_SENTINELS["ui_password_secret"]
+    proxy = f"http://erin:{CANARY_SENTINELS['movie_proxy_cred']}@film-proxy.example.invalid:3128"
+    movies = {603: {"service": "NF", "title": "https://www.netflix.com/title/20557937", "options": {"--proxy": proxy}}}
+    web_mod.write_config(
+        {
+            **web_mod.read_config(),
+            "auth": {"password": web_mod.hash_password(password), "secret": CANARY_SENTINELS["ui_session_secret"]},
+            "movies": movies,
+        }
+    )
+    import ruamel.yaml
+
+    def unreadable(*a, **kw):  # a config.yaml the comment-keeping writer can't read: written plainly instead
+        raise ruamel.yaml.YAMLError("unreadable")
+
+    monkeypatch.setattr(ruamel.yaml.YAML, "load", unreadable)
+    async with TestClient(TestServer(web_mod.app)) as client:
+        h = {"X-DownStream": "1"}
+        assert (await client.post("/api/login", json={"password": password}, headers=h)).status == 200
+        public = (await (await client.get("/api/ui/config", headers=h)).json())["config"]
+        assert CANARY_SENTINELS["movie_proxy_cred"] not in str(public)  # the movie's proxy masked, as a series' is
+        assert public["movies"]["603"]["options"]["--proxy"] == "http://•••@film-proxy.example.invalid:3128"
+        body = {
+            **public,
+            "defaults": {"--quality": "1080"},
+            "changed": ["defaults"],
+            "base": {"defaults": public["versions"]["defaults"]},
+        }
+        reply = await client.put("/api/ui/config", json=body, headers=h)
+        assert reply.status == 200, await reply.text()
+    assert web_mod.read_config()["movies"] == movies

@@ -50,6 +50,7 @@ client_log = logging.getLogger("remote_service")
 
 EPISODE_PLACEHOLDER_NAME = re.compile(r"Episode ?#?\d+", re.IGNORECASE)
 MANIFEST_DATA_KEYS = ("hls", "dash", "ism")
+EXTERNAL_ID_KEYS = ("tmdb_id", "imdb_id")  # in a film's title.data, put there by its service
 ATTACHMENT_INLINE_LIMIT = 20 * 1024 * 1024
 PSSHLESS_DRM_TYPES = ("clearkeyctr",)
 # the client rebuilds no clearkey, clearkeycenc or sampleaes entry: it parses the manifest again
@@ -144,6 +145,8 @@ def serialize_title(title: Title_T, service: Any) -> dict[str, Any]:
         result["anime"] = title.anime
     if isinstance(title, (Episode, Movie)) and getattr(title, "metadata_provider", None) is not None:
         result["metadata_provider"] = title.metadata_provider
+    if isinstance(title, Movie) and isinstance(_data, dict):  # a film's own ids, when its service gives them
+        result.update(external_ids(_data))
 
     if availability is not None:
         result["availability"] = availability
@@ -174,6 +177,15 @@ def song_fields(title: Song) -> dict[str, Any]:
     return {
         **{field: getattr(title, field, None) for field in SONG_FIELDS},
         "music_data": {key: metadata[key] for key in MUSIC_DATA_KEYS if metadata.get(key) not in (None, "")},
+    }
+
+
+def external_ids(data: dict[str, Any]) -> dict[str, str]:
+    """The TMDB and IMDb ids a service put in a title's data, as strings: what tells a film from a remake."""
+    return {
+        key: str(data[key])
+        for key in EXTERNAL_ID_KEYS
+        if isinstance(data.get(key), (str, int)) and not isinstance(data[key], bool) and str(data[key]).strip()
     }
 
 
@@ -285,6 +297,8 @@ def apply_title_fields(title: Title_T, info: dict[str, Any]) -> None:
             setattr(title, key, info[key])
 
     extra = {k: info[k] for k in ("date", "cover_url") if info.get(k) is not None}
+    if isinstance(title, Movie):
+        extra.update(external_ids(info))
     series_cover_url = info.get("series_cover_url")
     if isinstance(title, Episode) and isinstance(series_cover_url, str) and series_cover_url:
         extra["series_cover_url"] = series_cover_url
