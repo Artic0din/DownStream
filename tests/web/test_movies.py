@@ -206,7 +206,7 @@ def radarr_list(movies_listed: list[dict]) -> None:
 
 @responses.activate
 def test_the_sync_downloads_monitored_missing_movies_set_up_here_and_nothing_else(env, monkeypatch):
-    sync, movies, downloads, _, _ = env
+    sync, movies, downloads, fake, _ = env
     set_config(
         sync,
         movies={
@@ -227,6 +227,8 @@ def test_the_sync_downloads_monitored_missing_movies_set_up_here_and_nothing_els
             {"id": 608, "tmdbId": 608, "title": "Off", "monitored": False, "hasFile": False},
         ]
     )
+    for page in ("held", "skip", "no-service", "owned", "unmonitored"):  # each a film: only its setup keeps it out
+        fake.catalogue.titles[("RTLP", f"https://rtl/{page}")] = [{"type": "movie", "name": page, "year": None}]
     sent = []
     monkeypatch.setattr(movies, "dispatch", lambda request, coord: sent.append(request))
     assert movies.sync_movies() == 0

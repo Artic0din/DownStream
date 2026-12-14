@@ -312,3 +312,36 @@ def test_health_checks_radarr_after_downloader_and_sonarr_are_updated(tmp_path, 
     web.health.update({"downloader": {"ok": None}, "sonarr": {"ok": None}})
     web.check_health()
     assert (seen["downloader"]["ok"], seen["sonarr"]["ok"]) == (True, True)
+
+
+class _Stop(BaseException):
+    """Ends run_automatic_syncs after one round: its own `except Exception` lets it through."""
+
+
+@pytest.mark.parametrize(
+    ("radarr_url", "auth", "rounds"),
+    [("http://radarr:7878", True, 1), ("", True, 0), ("http://radarr:7878", False, 0)],
+    ids=["radarr-and-setup", "no-radarr", "setup-not-done"],
+)
+async def test_the_automatic_sync_runs_the_movie_sync_only_with_radarr_and_the_setup_done(
+    tmp_path, monkeypatch, radarr_url, auth, rounds
+):
+    web = reloaded_web(tmp_path, monkeypatch)
+    if auth:
+        web.write_config({**web.read_config(), "auth": {"password": "x", "secret": "y"}})
+    monkeypatch.setattr(web.sonarr_sync, "SONARR", "")  # no Sonarr round
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "radarr_url", radarr_url)
+    due = iter([web.datetime.now(web.timezone.utc)])
+
+    def next_sync(now):
+        try:
+            return next(due)  # the first round at once
+        except StopIteration:
+            raise _Stop from None
+
+    ran = []
+    monkeypatch.setattr(web, "next_sync", next_sync)
+    monkeypatch.setattr(web.movies, "sync_movies", lambda: ran.append(1))
+    with pytest.raises(_Stop):
+        await web.run_automatic_syncs()
+    assert len(ran) == rounds
