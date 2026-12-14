@@ -96,7 +96,7 @@ def test_state_and_cdm_details_redact_downloader_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(web.sonarr_sync, "all_services", lambda: (_ for _ in ()).throw(error))
     monkeypatch.setattr(web, "sonarr_series", lambda: [])
     monkeypatch.setattr(web, "sonarrs_of_series", lambda ids: ({}, []))
-    monkeypatch.setattr(web, "read_config", lambda: {})
+    monkeypatch.setattr(web, "read_config", lambda *_: {})  # state reads its coordinator's
     monkeypatch.setattr(web, "public_config", lambda config: {})
     monkeypatch.setattr(web, "update_info", lambda: None)
     monkeypatch.setattr(web, "dl_options", lambda: [])
@@ -11689,14 +11689,14 @@ def test_a_broadcast_schedule_dates_the_series_tile_and_its_episodes(tmp_path, m
 
     importlib.reload(downstream.web.sync)
     web = importlib.reload(downstream.web.web)
-    monkeypatch.setattr(web.sonarr_sync, "LOCAL", web.sonarr_sync.ZoneInfo("Australia/Melbourne"))
     # Sunday evenings at 20:30 Melbourne from 20 December, where Sonarr has Fridays
     plan = {"start": "2026-12-20", "time": "20:30", "every": "weekly", "days": [6]}
     config = {
+        "settings": {**web.read_config()["settings"], "timezone": "Australia/Melbourne"},  # whatever the host's TZ
         "series": {
             2: {"service": "NINE", "broadcast": plan},
             4: {"service": "NINE"},
-        }
+        },
     }
     web.write_config({**web.read_config(), **config, "auth": {"password": web.hash_password("pw"), "secret": "x" * 64}})
     library = [{"id": 3, "tvdbId": 2, "title": "Scheduled"}, {"id": 5, "tvdbId": 4, "title": "Plain"}]
@@ -11722,6 +11722,13 @@ def test_a_broadcast_schedule_dates_the_series_tile_and_its_episodes(tmp_path, m
         2: "2026-12-20T09:30:00Z"
     }  # Sonarr's nextAiring would say Friday 18th
     assert web.broadcast_next(web.read_config(), datetime(2026, 12, 28, tzinfo=timezone.utc)) == {2: None}
+    # aired 20:30 on the 20th but out at 22:00 (11:00Z): still next until it is out, then the next evening
+    out_later = {**config, "series": {**config["series"], 2: {**config["series"][2], "release_time": "22:00"}}}
+    assert web.broadcast_next(config, datetime(2026, 12, 20, 10, tzinfo=timezone.utc)) == {2: "2026-12-27T09:30:00Z"}
+    assert web.broadcast_next(out_later, datetime(2026, 12, 20, 10, tzinfo=timezone.utc)) == {2: "2026-12-20T09:30:00Z"}
+    assert web.broadcast_next(out_later, datetime(2026, 12, 20, 11, 30, tzinfo=timezone.utc)) == {
+        2: "2026-12-27T09:30:00Z"
+    }
 
     async def go():
         async with TestClient(TestServer(web.app)) as browser:
