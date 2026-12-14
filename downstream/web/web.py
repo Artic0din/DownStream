@@ -8606,6 +8606,12 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
     stories is looked for by them, by the most exact evidence there is: the same stories in any order, else stories
     that are alike, else stories spelt with other spaces (#322)."""
     named = [(title, id_) for id_, titles in titles_of(sonarr_eps, tmdb_eps).items() for title in titles]
+    # what Sonarr itself calls an episode: its title, and TVDB's for that very episode, never TMDB's guess by air date
+    own = titles_of(sonarr_eps, [t for t in tmdb_eps if t.get("episodeId")])
+    owners: dict[str, set] = {}
+    for id_, titles in own.items():
+        for title in titles:
+            owners.setdefault(title, set()).add(id_)
     key = lambda t: f"S{t['season']:02}E{t['number']:02}"
     keys_by_name: dict[str, set] = {}
     for t in service_eps:
@@ -8614,15 +8620,26 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
     for title, id_ in named:
         if title in keys_by_name:
             exact.setdefault(id_, set()).add(title)
-    elsewhere = lambda id_, name: bool(exact.get(id_)) and name not in exact[id_]
 
-    def one_of(t: dict, name: str, ids: set[int]) -> set[int]:
-        """Of several episodes a title fits, the one it names, when it names one."""
+    def elsewhere(id_: int, name: str, by_own: bool = False) -> bool:
+        """Whether an episode has its very title elsewhere on the service, so is that one, not `name`. For one `name`
+        fits by Sonarr's own title, a title TMDB dates to it that Sonarr gives another episode is not its very title:
+        where the two disagree Sonarr's holds (#103)."""
+        very = {
+            title
+            for title in exact.get(id_, ())
+            if not by_own or title in own[id_] or not owners.get(title, set()) - {id_}
+        }
+        return bool(very) and name not in exact[id_]
+
+    def one_of(t: dict, name: str, ids: set[int], by_own: set[int] | frozenset[int] = frozenset()) -> set[int]:
+        """Of several episodes a title fits, the one it names, when it names one (`by_own`: those it fits by Sonarr's
+        own title)."""
         if len(ids) > 1:
             # one that has its very title elsewhere on the service is that one, not this: iPlayer's "Back on the
             # Psych Ward" fits Sonarr's "Back in the Psych Ward" and "On the Psych Ward", the latter its own S01E17
             # (by mj23au)
-            ids = {i for i in ids if not elsewhere(i, name)}
+            ids = {i for i in ids if not elsewhere(i, name, i in by_own)}
         if len(ids) > 1 and (first := first_story(t.get("name"))):
             # stories joined by "/" hold both their titles: the first names the episode (9Now's RBT Ep 166 is
             # "Pretty Little Penny", its second story a 2024 episode's); none so named, nothing is picked as before.
@@ -8661,8 +8678,6 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
 
     listed = [(t, name) for t in service_eps if (name := usable_title(t.get("name"))) and len(keys_by_name[name]) == 1]
 
-    # what Sonarr itself calls an episode: its title, and TVDB's for that very episode, never TMDB's guess by air date
-    own = titles_of(sonarr_eps, [t for t in tmdb_eps if t.get("episodeId")])
     part_clashes = lambda name, id_: any(parts_conflict(name, ot) for ot in own.get(id_, ()))
 
     def fits_title(t: dict, name: str) -> list[tuple[str, int]]:
@@ -8672,12 +8687,25 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
             hits.extend(
                 (other, id_)
                 for other, id_ in named
-                if other == first and id_ not in seen and not elsewhere(id_, name) and not part_clashes(name, id_)
+                if other == first
+                and id_ not in seen
+                and not elsewhere(id_, name, other in own[id_])
+                and not part_clashes(name, id_)
             )
         return hits
 
     fits = [fits_title(t, name) for t, name in listed]
-    whole = [one_of(t, name, {id_ for _, id_ in hits}) for (t, name), hits in zip(listed, fits)]
+    # only a fit by the very words of Sonarr's own title outranks a TMDB-dated one: "Back in the Psych Ward" merely
+    # alike to the service's "Back on the Psych Ward" must not hold on to an episode against Sonarr's exact one (#103)
+    whole = [
+        one_of(
+            t,
+            name,
+            {id_ for _, id_ in hits},
+            {id_ for other, id_ in hits if other in own[id_] and other in (name, first_story(t.get("name")))},
+        )
+        for (t, name), hits in zip(listed, fits)
+    ]
     matches = agreed(found_in((t, ids) for (t, _), ids in zip(listed, whole)))
     # Left over: Sonarr's title as the last part of the service's ("Brazil" for iPlayer's "Investigates: Sex in
     # Strange Places: Brazil"), when that part is the whole of one Sonarr title still unmatched, no number in it, and

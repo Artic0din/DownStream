@@ -10472,6 +10472,68 @@ def test_a_title_tmdb_dates_to_an_episode_is_not_its_when_another_is_itself_titl
     ) == {"S09E01": 2}
 
 
+def test_a_title_tmdb_dates_to_the_wrong_episode_does_not_keep_it_from_its_own_title():
+    from downstream.web.web import match_by_title
+
+    ep = lambda id_, title, date: {
+        "id": id_,
+        "seasonNumber": 1,
+        "episodeNumber": id_,
+        "title": title,
+        "airDate": date,
+    }
+    got = lambda names, sonarr, tmdb: {
+        k: m["episodeId"]
+        for k, m in match_by_title(
+            [{"season": 9, "number": n, "name": name} for n, name in enumerate(names, 1)],
+            sonarr,
+            tmdb,
+        ).items()
+    }
+    rbt = [
+        ep(1, "Passed in Not Passed Out", "2024-05-01"),
+        ep(2, "Pretty Little Penny", "2026-11-05"),
+        ep(3, "Not Old and Silly", "2026-11-12"),
+    ]
+    dated = lambda name: [{"names": [name], "air_date": "2026-11-05", "season": 21, "number": 6}]  # episode 2's day
+    # TMDB dates Sonarr's "Not Old and Silly" (episode 3) to episode 2: the story title is still episode 2, not the
+    # 2024 episode its second story names, and "Not Old and Silly" is still episode 3 (#103)
+    listing = ["Pretty Little Penny/Passed in Not Passed Out", "Not Old and Silly"]
+    assert got(listing, rbt, dated("Not Old and Silly")) == {"S09E01": 2, "S09E02": 3}
+    assert got(listing[::-1], rbt, dated("Not Old and Silly")) == {"S09E01": 3, "S09E02": 2}  # in either order
+    assert got(listing, rbt, []) == {"S09E01": 2, "S09E02": 3}  # as without TMDB's title
+    # the same where only the first story, its number not the whole name's, fits the episode's own title
+    numbered = [ep(1, "Mobbed 5", "2024-05-01"), ep(2, "Night Shift 2", "2026-11-05"), rbt[2]]
+    assert got(["Night Shift 2/Mobbed 5", "Not Old and Silly"], numbered, dated("Not Old and Silly")) == {
+        "S09E01": 2,
+        "S09E02": 3,
+    }
+    # a title TMDB dates to an episode that Sonarr gives no other still keeps it from a name it only partly fits
+    assert got(
+        ["Pretty Little Penny/Passed in Not Passed Out", "Brand New Day"],
+        rbt,
+        dated("Brand New Day"),
+    ) == {"S09E01": 1, "S09E02": 2}
+    # one fitting a name only through a title TMDB dates to it is still kept from it by the title Sonarr gives another
+    shift = [ep(1, "Night Shift/Mobbed", "2026-11-01"), ep(2, "Something Else", "2026-11-05")]
+    assert got(
+        ["Night Shift / Mobbed", "Mobbed / Night Shift"],
+        shift,
+        dated("Night Shift/Mobbed"),
+    ) == {"S09E01": 1}
+    # a title only alike to the service's is no fit by Sonarr's own title: "Back in the Psych Ward", a third
+    # episode's title TMDB dates to it, does not keep Sonarr's exact "Back on the Psych Ward" from its title
+    ward = [
+        ep(1, "Back in the Psych Ward", "2026-11-05"),
+        ep(2, "Back on the Psych Ward", "2026-11-12"),
+        ep(3, "Not Old and Silly", "2026-11-19"),
+    ]
+    assert got(["Back on the Psych Ward", "Not Old and Silly"], ward, dated("Not Old and Silly")) == {
+        "S09E01": 2,
+        "S09E02": 3,
+    }
+
+
 def test_the_story_rules_never_replace_what_the_whole_title_finds():
     from downstream.web.web import match_by_title, stories
 
