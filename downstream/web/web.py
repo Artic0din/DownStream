@@ -9665,6 +9665,76 @@ def retried_alike(
     return picks[0] if all(p == picks[0] for p in picks) else None
 
 
+def _retried_groups(
+    ids: list[int],
+    batch: str,
+    instance: str,
+    numbering: dict | None,
+    replace: bool,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> list[tuple[list[int], dict | None, bool, str]]:
+    """Group retried episodes by their preserved (numbering, replace, audio) settings."""
+    is_default = _is_default_coord(coordinator)
+    grouped: dict[tuple[str, bool, str], tuple[list[int], dict | None, bool, str]] = {}
+    for episode_id in ids:
+        ep_num = (
+            numbering
+            if numbering is not None
+            else (
+                retried_numbering([episode_id], batch, instance)
+                if is_default
+                else retried_numbering([episode_id], batch, instance, coordinator=coordinator)
+            )
+        )
+        ep_rep = replace or (
+            retried_replace([episode_id], batch, instance)
+            if is_default
+            else retried_replace([episode_id], batch, instance, coordinator=coordinator)
+        )
+        ep_aud = (
+            retried_audio([episode_id], batch, instance)
+            if is_default
+            else retried_audio([episode_id], batch, instance, coordinator=coordinator)
+        )
+        key = (json.dumps(ep_num, sort_keys=True), ep_rep, ep_aud)
+        if key not in grouped:
+            grouped[key] = ([], ep_num, ep_rep, ep_aud)
+        grouped[key][0].append(episode_id)
+    return list(grouped.values())
+
+
+def _grouped_retry_request(
+    ids: list[int],
+    sonarr_name: str,
+    groups: list[tuple[list[int], dict | None, bool, str]],
+    extra: dict | None,
+    found_for: dict[int, int],
+) -> jobs.NormalizedJobRequest:
+    per_item: dict[str, dict[str, object]] = {}
+    for g_ids, g_num, g_rep, g_aud in groups:
+        for episode_id in g_ids:
+            item_id = jobs.episode_item(sonarr_name or None, episode_id).id
+            item_req = download_request(
+                [episode_id],
+                sonarr_name,
+                "retry",
+                g_rep,
+                g_num,
+                **({"audio": g_aud} if g_aud else {}),
+                **({"extra": extra} if extra is not None else {}),
+                **({"episode_file_ids": {str(episode_id): found_for[episode_id]}} if episode_id in found_for else {}),
+            )
+            per_item[item_id] = item_req.runtime_options()
+    items = tuple(jobs.episode_item(sonarr_name or None, episode_id) for episode_id in ids)
+    effective: dict[str, object] = {
+        "kind": "retry",
+        **({"extra": extra} if extra is not None else {}),
+        "item_options": per_item,
+    }
+    return jobs.NormalizedJobRequest(None, None, items, effective, sonarr_name or None)
+
+
 def cdm_refusal(ids: list[int], *, coordinator: JobCoordinator | None = None) -> str:
     """Why these episodes can't be downloaded: a service among theirs has no CDM at all. Sonarr is asked
     which series they belong to only when a series' service lacks one."""
@@ -9826,6 +9896,48 @@ def start_admitted_download(
             (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
 
 
+def start_admitted_retry_groups(
+    result: jobs.Added,
+    groups: list[tuple[list[int], dict | None, bool, str]],
+    *,
+    sonarr: str,
+    extra: dict | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> None:
+    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.COORDINATOR if is_default else coordinator
+    assert active is not None
+    coord_kw = {} if is_default else {"coordinator": active}
+    previous: threading.Thread | None = None
+    any_started = False
+    try:
+        for g_ids, g_num, g_rep, g_aud in groups:
+            after_kw = {"after": previous} if previous is not None else {}
+            extra_kw = {"extra": extra} if extra is not None else {}
+            started = run_sync(
+                g_ids,
+                replace=g_rep,
+                kind="retry",
+                numbering=g_num,
+                batch=result.job_id,
+                sonarr=sonarr,
+                audio=g_aud,
+                **extra_kw,
+                **after_kw,
+                **coord_kw,
+            )
+            if isinstance(started, jobs.Refused):
+                raise admission_refusal(started)
+            if isinstance(started, threading.Thread):
+                any_started = True
+                previous = started
+            else:
+                previous = None
+    finally:
+        if not any_started:
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
+
+
 async def request_admission(
     store: jobs.JobStore,
     normalized: jobs.NormalizedJobRequest,
@@ -9834,6 +9946,7 @@ async def request_admission(
     *,
     check_new_job: Callable[[], None],
     coordinator: JobCoordinator | None = None,
+    retry_groups: list[tuple[list[int], dict | None, bool, str]] | None = None,
     **options,
 ) -> jobs.AdmissionResult:
     is_default = _is_default_coord(coordinator)
@@ -9841,6 +9954,14 @@ async def request_admission(
     launch = (
         functools.partial(start_admitted_direct_download, **coord_kw)
         if normalized.direct
+        else functools.partial(
+            start_admitted_retry_groups,
+            groups=retry_groups,
+            sonarr=str(options.get("sonarr") or ""),
+            extra=options.get("extra"),
+            **coord_kw,
+        )
+        if retry_groups
         else functools.partial(start_admitted_download, ids=ids, **coord_kw, **options)
     )
     started_at = datetime.now(timezone.utc)
@@ -10470,23 +10591,30 @@ async def _download(request):
             raise web.HTTPConflict(text=why)
 
     retry = body.get("retry") is True
-    if retry and numbering is None:
-        numbering = await asyncio.to_thread(retried_numbering, ids, batch, sonarr_name, **coord_kw)
-    if retry and not replace:
-        replace = await asyncio.to_thread(retried_replace, ids, batch, sonarr_name, **coord_kw)
-    audio = await asyncio.to_thread(retried_audio, ids, batch, sonarr_name, **coord_kw) if retry else ""
+    retry_groups: list[tuple[list[int], dict | None, bool, str]] | None = None
+    audio = ""
+    if retry:
+        groups = await asyncio.to_thread(_retried_groups, ids, batch, sonarr_name, numbering, replace, **coord_kw)
+        if len(groups) > 1:
+            retry_groups = groups
+        else:
+            _, numbering, replace, audio = groups[0]
     kind = "retry" if retry else "manual"
-    normalized = download_request(
-        ids,
-        sonarr_name,
-        kind,
-        replace,
-        numbering,
-        **({"audio": audio} if audio else {}),
-        **({"extra": extra} if extra is not None else {}),
-        **(
-            {"episode_file_ids": {str(i): file for i, file in found_for.items()}} if found_for else {}
-        ),  # checked again on import (#570)
+    normalized = (
+        _grouped_retry_request(ids, sonarr_name, retry_groups, extra, found_for)
+        if retry_groups is not None
+        else download_request(
+            ids,
+            sonarr_name,
+            kind,
+            replace,
+            numbering,
+            **({"audio": audio} if audio else {}),
+            **({"extra": extra} if extra is not None else {}),
+            **(
+                {"episode_file_ids": {str(i): file for i, file in found_for.items()}} if found_for else {}
+            ),  # checked again on import (#570)
+        )
     )
     # before admission and its deadline (Sonarr may take longer). A job it overlaps answers it as admission would, and
     # at once: that job may end before admission looks again, which would then admit it unchecked
@@ -10521,7 +10649,8 @@ async def _download(request):
                 sonarr_name,
                 audio,
                 extra,
-                **coord_kw,
+                coordinator=coord if not is_default else None,
+                retry_groups=retry_groups,
             )
         )
         try:
@@ -10542,6 +10671,7 @@ async def _download(request):
         sonarr=sonarr_name,
         audio=audio,
         **({"extra": extra} if extra is not None else {}),
+        retry_groups=retry_groups,
         **coord_kw,
     )
     if isinstance(result, jobs.Refused):
@@ -10566,6 +10696,7 @@ async def retry_download(
     extra: dict | None = None,
     *,
     coordinator: JobCoordinator | None = None,
+    retry_groups: list[tuple[list[int], dict | None, bool, str]] | None = None,
 ) -> web.Response:
     is_default = _is_default_coord(coordinator)
     active = sonarr_sync.COORDINATOR if is_default else coordinator
@@ -10577,28 +10708,41 @@ async def retry_download(
     reserved, before, updated = staged
     unstarted = {item.id for item in normalized.items}
     try:
-        remaining = []
-        for i in reversed(ids):
-            if extra is None and await join_job(batch, i, replace, sonarr_name, first=True, **coord_kw):
-                unstarted.discard(jobs.episode_item(sonarr_name or None, i).id)
-            else:
-                remaining.append(i)
-        if remaining:
+        if retry_groups:
             if not reserved:
                 reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
             reserved = False
             await asyncio.to_thread(
-                start_admitted_download,
+                start_admitted_retry_groups,
                 jobs.Added(batch),
-                list(reversed(remaining)),
-                replace=replace,
-                kind="retry",
-                numbering=numbering,
+                retry_groups,
                 sonarr=sonarr_name,
-                audio=audio,
-                **({"extra": extra} if extra is not None else {}),
+                extra=extra,
                 **coord_kw,
             )
+        else:
+            remaining = []
+            for i in reversed(ids):
+                if extra is None and await join_job(batch, i, replace, sonarr_name, first=True, **coord_kw):
+                    unstarted.discard(jobs.episode_item(sonarr_name or None, i).id)
+                else:
+                    remaining.append(i)
+            if remaining:
+                if not reserved:
+                    reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
+                reserved = False
+                await asyncio.to_thread(
+                    start_admitted_download,
+                    jobs.Added(batch),
+                    list(reversed(remaining)),
+                    replace=replace,
+                    kind="retry",
+                    numbering=numbering,
+                    sonarr=sonarr_name,
+                    audio=audio,
+                    **({"extra": extra} if extra is not None else {}),
+                    **coord_kw,
+                )
     except Exception:
         await asyncio.to_thread(rollback_activity_retry, store, before, updated, unstarted, **coord_kw)
         raise

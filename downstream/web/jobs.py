@@ -1081,7 +1081,8 @@ def activity_retry_duplicate(job: DownstreamJob, request: NormalizedJobRequest) 
         return True
     overrides = job.request.effective_options.get("item_options")
     return isinstance(overrides, Mapping) and all(
-        child.request.id in overrides and _canonical_json(overrides[child.request.id]) == request._options_json
+        child.request.id in overrides
+        and _canonical_json(overrides[child.request.id]) == _canonical_json(request.options_for_item(child.request.id))
         for child in items
     )
 
@@ -1971,8 +1972,10 @@ def _retry_job(
     if effective_options is not None and not request.direct:
         options = request.runtime_options()
         overrides = _object(options.get("item_options", {}))
+        per_item = effective_options.get("item_options")
         for item_id in selected_ids:
-            overrides[item_id] = {**effective_options}
+            chosen = per_item.get(item_id) if isinstance(per_item, Mapping) else None
+            overrides[item_id] = {**_object(chosen)} if isinstance(chosen, Mapping) else {**effective_options}
         options["item_options"] = overrides
         request = replace(request, effective_options=options)
     return replace(

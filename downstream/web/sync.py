@@ -3244,6 +3244,7 @@ def submit_job(engine: SyncEngine, payload: dict, run: EpisodeRun | None) -> str
 
 
 STALL_AFTER = 600
+ACTIVE_AUTH_STATES = frozenset({"waiting", "renewing", "repairing", "fallback"})
 
 
 def download_progress(job: dict) -> tuple:
@@ -3255,15 +3256,18 @@ def download_progress(job: dict) -> tuple:
         job.get("completed_tracks"),
         job.get("phase"),
         job.get("segments_done"),
+        job.get("bytes_downloaded"),
         tracks,
     )
 
 
 def waiting_for_download(job: dict) -> bool:
+    auth = job.get("authentication")
     return bool(
         job.get("status") != "downloading"
         or str(job.get("phase") or "").lower().startswith(("mux", "decrypt", "merg", "repack"))
         or (job.get("total_tracks") and int(job.get("completed_tracks") or 0) >= int(job["total_tracks"]))
+        or (isinstance(auth, dict) and auth.get("state") in ACTIVE_AUTH_STATES)
         or any(job.get(k) for k in ("input_prompt", "notice", "retry_after", "paused"))
     )
 
@@ -3314,6 +3318,13 @@ def follow_job(
         if work is not None:
             work_claimed.pop(work, None)
         raise JobFailed(f"{reason} Could not confirm the worker stopped.", "unconfirmed")
+
+    def finish_stalled() -> None:
+        if isinstance(run, EpisodeRun):
+            run.ended_attempt = job_id
+        if work is not None:
+            work_claimed.pop(work, None)
+        raise JobFailed("Download stalled for ten minutes and was stopped", "stalled")
 
     secret_approval_fragments: set[str] = set()
 
@@ -3380,11 +3391,9 @@ def follow_job(
             if status == "cancelled" and job.get("completed_time"):
                 if run and run.id in coord.stop_waiting:
                     break
-                if isinstance(run, EpisodeRun):
-                    run.ended_attempt = job_id
-                if work is not None:
-                    work_claimed.pop(work, None)
-                raise JobFailed("Download stalled for ten minutes and was stopped", "stalled")
+                finish_stalled()
+            if status == "cancelled" and "completed_time" not in job:
+                uncertain_stop()
             if status not in ("completed", "failed"):
                 if time.monotonic() - cancelling_stall >= 120:
                     uncertain_stop()
@@ -3399,8 +3408,16 @@ def follow_job(
         elif time.monotonic() - moved_at >= STALL_AFTER:
             try:
                 outcome = engine.jobs.cancel(job_id)
-            except EngineError:
+            except EngineError as e:
+                if _is_not_found(e):
+                    if run and run.id in coord.stop_waiting:
+                        break
+                    finish_stalled()
                 uncertain_stop()
+            if outcome.action == "removed":
+                if run and run.id in coord.stop_waiting:
+                    break
+                finish_stalled()
             if outcome.action != "cancelled":
                 uncertain_stop()
             cancelling_stall = time.monotonic()
@@ -7382,6 +7399,18 @@ def resume_durable_attempt(
         return "finished"
     except JobFailed as error:
         if error.status == "cancelled":
+            run.finish("stopped")
+        elif (
+            error.status == "stalled"
+            and current_child.attempt_job_id
+            and run.ended_attempt == current_child.attempt_job_id
+        ):
+            store.clear_child_attempt(batch, current_child.id, current_child.attempt_job_id)
+            if _coord_await_job_resume(run, batch, coordinator=coord):
+                run.say("\r\n\x1b[33mDownload stalled for ten minutes and was stopped: trying again\x1b[0m")
+                run.card["attempts"] = run.card.get("attempts", 1) + 1
+                run.save()
+                return "submit"
             run.finish("stopped")
         else:
             cause = no_credentials(error.cause)

@@ -90,6 +90,7 @@ def build_job_progress_callables(
     states: list[str] = ["downloading"] * total
     seg_done = [0.0] * total
     seg_total = [0.0] * total
+    bytes_done = [0] * total
     speeds: list[str | None] = [None] * total
     last_emit = 0.0
     last_shape: tuple[Any, ...] | None = None
@@ -135,6 +136,7 @@ def build_job_progress_callables(
                 ],
                 "segments_done": seg_done[active_i] if active_i is not None else 0.0,
                 "segments_total": seg_total[active_i] if active_i is not None else 0.0,
+                "bytes_downloaded": sum(bytes_done),
                 "speed": speeds[active_i] if active_i is not None else None,
             }
         )
@@ -144,6 +146,9 @@ def build_job_progress_callables(
 
         def tee(*args: Any, **kwargs: Any) -> None:
             started[index] = True
+            bytes_received = kwargs.pop("bytes_received", None)
+            if bytes_received:
+                bytes_done[index] += int(bytes_received)
             if kwargs.get("total"):
                 counts["total"] = kwargs["total"]
             if kwargs.get("completed") is not None:
@@ -168,7 +173,8 @@ def build_job_progress_callables(
                 # max() keeps the fraction monotonic across the download->decrypt callable reuse.
                 fractions[index] = max(fractions[index], min(1.0, counts["completed"] / counts["total"]))
             emit()
-            return inner(*args, **kwargs)
+            if args or kwargs:
+                return inner(*args, **kwargs)
 
         return tee
 

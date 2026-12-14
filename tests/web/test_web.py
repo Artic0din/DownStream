@@ -22518,3 +22518,70 @@ def test_bulk_retry_with_options_admits_each_failed_episode_only_once(tmp_path, 
         assert request.options_for_item(f"sonarr:{i}")["extra"] == extra
     assert not request.options_for_item("sonarr:72").get("extra")
     assert web.read_config() == before
+
+
+def test_bulk_retry_preserves_distinct_per_episode_settings(tmp_path, monkeypatch):
+    import threading
+    from downstream.web import jobs
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    runs_dir = web.sonarr_sync.RUNS_DIR
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    num_70 = {"episode_map": {"S01E01": "S02E01"}}
+    (runs_dir / "20261214-010000-001-111-S01E01.json").write_text(
+        json.dumps({"episodeId": 70, "instance": "", "batch": "20261214-010000-aaaaaa", "numbering": num_70})
+    )
+    (runs_dir / "20261214-010001-001-111-S01E02.json").write_text(
+        json.dumps(
+            {
+                "episodeId": 71,
+                "instance": "",
+                "batch": "20261214-010000-aaaaaa",
+                "replace": True,
+                "audio_override": "fr",
+            }
+        )
+    )
+    store = web.sonarr_sync.job_store()
+    batch = store.admit(
+        web.download_request([70, 71, 72], "", "manual", False, None),
+        job_id="20261214-010000-aaaaaa",
+    ).job_id
+    for i in (70, 71):
+        store.fail_child(batch, f"sonarr:{i}", jobs.classify_failure())
+    store.complete_child(batch, "sonarr:72")
+    monkeypatch.setattr(web, "cdm_refusal", lambda ids: "")
+    monkeypatch.setattr(web, "known_services", lambda: None)
+    monkeypatch.setattr(web.options, "dl_specs", lambda: [{"flag": "--quality", "kind": "text"}])
+    starts = []
+    threads = [threading.Thread(), threading.Thread()]
+
+    def fake_run_sync(ids, **kw):
+        t = threads[len(starts)]
+        starts.append((ids, kw["batch"], kw["numbering"], kw["replace"], kw["audio"], kw["extra"], kw.get("after")))
+        return t
+
+    monkeypatch.setattr(web, "run_sync", fake_run_sync)
+    body = {"episodeIds": [70, 71], "batch": batch, "retry": True, "options": {"--quality": "720"}}
+    for expected in ("added", "already_queued"):
+        response = asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=body))))
+        assert json.loads(response.body)["outcome"] == expected
+
+    extra = {"options": {"--quality": "720"}, "service_options": {}}
+    assert starts == [
+        ([70], batch, num_70, False, "", extra, None),
+        ([71], batch, None, True, "fr", extra, threads[0]),
+    ]
+    request = store.get_job(batch).request
+    assert dict(request.options_for_item("sonarr:70")) == {
+        "kind": "retry",
+        "replace": False,
+        "numbering": num_70,
+        "extra": extra,
+    }
+    assert dict(request.options_for_item("sonarr:71")) == {
+        "kind": "retry",
+        "replace": True,
+        "audio": "fr",
+        "extra": extra,
+    }
