@@ -211,7 +211,7 @@ def find_film(entry: dict, movie: dict, engine: SyncEngine, params: dict) -> dic
     results = engine.catalogue.search(
         service, str(movie.get("title") or movie.get("originalTitle")), options=params
     ).results
-    films = []
+    films, unlisted = [], None
     for result in [r for r in results if sonarr_sync.title_key(r.get("title")) in names][:SEARCH_LOOKS]:
         if not (found := result.get("id") or result.get("url")):
             continue
@@ -221,11 +221,18 @@ def find_film(entry: dict, movie: dict, engine: SyncEngine, params: dict) -> dic
                 for t in engine.catalogue.list_titles(service, str(found), options=params).titles
                 if t.get("type") == "movie"
             ]
-        except EngineError:
+        except EngineError as e:
+            if e.retryable:  # the service failed just now, not the film: kept to raise over a miss
+                unlisted = unlisted or e
             continue  # one result the service can't list: the others still count
         if len(listed) == 1:  # a series or a collection is not the film's own page
             films.append({**result, **listed[0], "title": result.get("title"), "page": str(found)})
-    film = pick(films, movie, service)
+    try:
+        film = pick(films, movie, service)
+    except sonarr_sync.Unmatched:
+        if unlisted:  # the film may be the result it failed to list: looked for again at the next sync, not tomorrow
+            raise unlisted from None
+        raise
     how = "id" if same_ids(film, movie) else "title and year"
     return {"title": film["page"], "name": film.get("name") or film.get("title"), "year": year_of(film), "how": how}
 
@@ -260,12 +267,15 @@ def matched(entry: dict, movie: dict, config: dict, coord, engine: SyncEngine, *
 def movie_request(
     entry: dict, movie: dict, match: dict, config: dict, downloads: Path, engine: SyncEngine
 ) -> jobs.NormalizedJobRequest:
-    """The film's direct job: one item with no selector, so Downloader is sent no `wanted`. Its options: the
-    defaults, its service's and its own, its audio and subtitles, then its quality ladder against its tracks."""
+    """The film's direct job: one item with no selector, so Downloader is sent no `wanted`. Its options:
+    downstream.yaml's dl:, the defaults, its service's and its own, its audio and subtitles, then its quality ladder
+    against its tracks."""
     tmdb, service = int(movie["tmdbId"]), str(entry["service"])
     show = {**entry, "service": service}
     dl, own = sonarr_sync.stacked(show, config)
-    params = options.to_params(dl, options.dl_specs())
+    dl_config = options.from_dl_config(engine.system.config().dl, service)  # downstream.yaml's, as for an episode
+    dl_config.pop("skip_existing", None)  # the archive would skip a film Radarr has lost since: nothing to import
+    params = {**dl_config, **options.to_params(dl, options.dl_specs())}
     if audio := entry.get("audio"):
         params["a_lang"] = [str(a) for a in ([audio] if isinstance(audio, str) else audio)]
     if subtitles := entry.get("subtitles"):
@@ -497,6 +507,7 @@ def sync_movies(*, coordinator=None) -> int:
                 return 0
             notifications = config.get("notifications") or {}
             try:
+                asked = time.time()  # an import after this is not in Radarr's answer
                 missing = radarr.radarr_movies(url, key, monitored=True, missing=True)
                 last_failure.pop("radarr", None)
             except (requests.RequestException, ValueError) as e:
@@ -506,12 +517,14 @@ def sync_movies(*, coordinator=None) -> int:
                 last_failure["radarr"] = why
                 print(f"Movie sync stopped: {why}", flush=True)
                 return 1
-            return sync_missing(missing, entries, config, url, key, coord)
+            return sync_missing(missing, entries, config, url, key, coord, asked)
     finally:
         sweep_lock.release()
 
 
-def sync_missing(missing: list[dict], entries: dict[int, dict], config: dict, url: str, key: str, coord) -> int:
+def sync_missing(
+    missing: list[dict], entries: dict[int, dict], config: dict, url: str, key: str, coord, asked: float
+) -> int:
     downloads = sonarr_sync._coord_downloads(coord)
     busy, state, failed = active_movies(coord), read_state(coord), 0
     listed = {str(m.get("tmdbId")) for m in missing}
@@ -529,6 +542,8 @@ def sync_missing(missing: list[dict], entries: dict[int, dict], config: dict, ur
             continue
         if (own.get("stopped") or {}).get("for") == setup_key(entry):
             continue  # an import Radarr ended without its file: not downloaded again until its setup changes
+        if float((own.get("imported") or {}).get("at") or 0) >= asked:
+            continue  # its download's follower imported it after Radarr listed it missing: Radarr has it now
         try:
             _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
             match = matched(entry, movie, config, coord, engine)
