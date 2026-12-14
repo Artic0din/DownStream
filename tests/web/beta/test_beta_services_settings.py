@@ -663,7 +663,7 @@ def test_series_settings_saved_draws_the_series_again_once_settings_was_visited(
     page.evaluate("location.hash = '#/series/900001'")
     page.get_by_role("button", name="Series Settings").click()
     sheet = page.get_by_role("dialog")
-    sheet.get_by_label("Release Time").fill("23:30")
+    sheet.get_by_label("Release Time", exact=True).fill("23:30")
     page.evaluate(DRAWN_BEFORE)
     sheet.get_by_role("button", name="Save").click()
     expect(sheet).to_have_count(0)
