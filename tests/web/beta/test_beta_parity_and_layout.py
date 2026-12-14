@@ -244,6 +244,22 @@ def _with_fanart(server, fanart_url: str) -> None:
         )
 
 
+def _banner_boxes(page: Page, card: str, art: str):
+    # A redraw can detach the visible element before a second call measures it.
+    # Wait only for layout. Compare the actual dimensions outside the wait.
+    return page.wait_for_function(
+        """([card, art]) => {
+            const cards = document.querySelectorAll(card);
+            if (cards.length !== 1) return false;
+            const images = cards[0].querySelectorAll(art);
+            if (images.length !== 1 || getComputedStyle(images[0]).visibility !== 'visible') return false;
+            const boxes = [cards[0], images[0]].map(el => el.getBoundingClientRect().toJSON());
+            return boxes.every(box => box.width > 0 && box.height > 0) && boxes;
+        }""",
+        arg=[card, art],
+    ).json_value()
+
+
 def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, screen: Page):
     page = screen
     fanart = _seed_art_svg(page)
@@ -254,9 +270,7 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     expect(page.locator(".feature")).to_be_visible()
     expect(page.locator(".feature .veil")).to_have_count(0)
     if page.viewport_size["width"] >= 800:
-        feat_box = page.locator(".feature").bounding_box()
-        band_box = page.locator(".feature .band").bounding_box()
-        assert feat_box and band_box
+        feat_box, band_box = _banner_boxes(page, ".feature", ".band")
         # Full-bleed fanart: must span the full feature card width, not a right-half 2-column split slab
         assert band_box["width"] >= feat_box["width"] - 4, f"feature band split: {band_box} vs {feat_box}"
         assert abs(band_box["x"] - feat_box["x"]) <= 4, f"feature band offset right: {band_box} vs {feat_box}"
@@ -270,9 +284,7 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     )
     assert "blur" not in art_backdrop.lower(), f"unexpected blur veil on hero art: {art_backdrop}"
     if page.viewport_size["width"] >= 800:
-        hero_box = page.locator(".hero").bounding_box()
-        art_box = page.locator(".hero .art").bounding_box()
-        assert hero_box and art_box
+        hero_box, art_box = _banner_boxes(page, ".hero", ".art")
         assert art_box["width"] >= hero_box["width"] - 4
     assert_accessible(page)
 
