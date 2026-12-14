@@ -2777,6 +2777,28 @@ def test_authentication_setup_uses_a_configured_programme_url_when_the_series_ha
     assert calls == [("RTLP", None, True, {})]
 
 
+def test_authentication_setup_without_a_series_uses_the_services_defaults(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sync,
+        "read_file",
+        lambda: {"series": {}, "service_defaults": {"RTLP": {"options": {"--profile": "viewer"}}}},
+    )
+    calls = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, *, title_id=None, auth_only=False, options=None, policy=None: (
+            calls.append((service, title_id, auth_only, options))
+            or AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
+    )
+    sync.set_engine(fake.sync())
+
+    assert sync.start_authentication_setup("RTLP")["state"] == "authenticating"
+    assert calls == [("RTLP", None, True, {"profile": "viewer"})]
+
+
 def test_authentication_setup_waits_while_session_is_still_authenticating(tmp_path, monkeypatch):
     """Do not delete the session or finish setup while status is still 'authenticating' so login cookies finish saving."""
     sync = load(tmp_path, monkeypatch)

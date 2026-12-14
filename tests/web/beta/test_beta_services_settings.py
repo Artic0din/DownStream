@@ -59,7 +59,10 @@ def test_services_without_a_managed_series_can_be_connected(downstream, tmp_path
     assert not checks
     assert_accessible(page)
     available.get_by_role("region", name="Disney+").get_by_role("button", name="Sign In").click()
-    expect(on_screen(page, said(page, "/api/downloader/authentication/DSNP", {}))).to_be_visible()  # the server's terms
+    sheet = page.get_by_role("dialog")
+    expect(sheet.get_by_label(SIGN_IN_PROMPT)).to_be_visible()  # no series needed to sign in
+    sheet.get_by_role("button", name="Cancel").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
     available.get_by_role("region", name="Apple TV+").get_by_role("button", name="Add Cookies").click()
     page.get_by_role("dialog").get_by_label("Cookies").fill(".tv.apple.com\tTRUE\t/\tTRUE\t2000000000\tsession\tbeta\n")
     page.get_by_role("dialog").get_by_role("button", name="Save").click()
@@ -100,6 +103,36 @@ def test_backend_service_key_and_unconnected_statuses(downstream, tmp_path, page
     available.get_by_role("region", name="Disney+ (alt)").get_by_role("button", name="Sign In").click()
     wait_until(lambda: bool(auth_calls))
     assert auth_calls[0][1] == {"backend": "alt"}
+
+
+def test_a_sign_in_asked_by_address_opens_that_backend_once(downstream, tmp_path, page: Page):
+    page.route(
+        re.compile(r"/api/status\?auth=1$"),
+        lambda route: route.fulfill(
+            json={
+                "downloader": {"ok": True},
+                "authentication": {"DSNP": {"state": "validated"}, "DSNP@alt": {"needs_user_action": True}},
+                "authentication_methods": {"DSNP": ["credentials"], "DSNP@alt": ["credentials"]},
+            }
+        ),
+    )
+    page.route(
+        re.compile(r"/api/downloader/authentication/DSNP$"),
+        lambda route: route.fulfill(status=400, body="No credentials", content_type="text/plain"),
+    )
+    with page.expect_request(re.compile(r"/api/downloader/authentication/DSNP$")) as asked:
+        visit(
+            downstream,
+            tmp_path,
+            page,
+            "services?signin=DSNP&return=%23%2Fseries",
+            {**configured(tmp_path), "series": {}},
+        )
+    assert asked.value.post_data_json == {"backend": "alt"}  # the backend that needs it, not the first key
+    expect(page).to_have_url(re.compile(r"#/services$"))  # asked once: a reload does not ask again
+    expect(page.get_by_role("navigation").get_by_role("link", name="Services").first).to_have_attribute(
+        "aria-current", "page"
+    )
 
 
 def test_downloader_out_of_reach_is_the_screen(downstream, tmp_path, page: Page):

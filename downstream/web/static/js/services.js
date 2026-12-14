@@ -12,16 +12,14 @@ const told = (title, text) => sheet(title, `<p class="fnote bad" role="alert">${
 const more = `<nav class="group ways narrow-only" aria-label="More services">${goRow('#/services/devices', 'Devices')}</nav>`;
 const kept = f => f.unreadable ? 'Unreadable' : f.expired ? 'Expired' : f.expires ? `Expires ${day(f.expires * 1000)}` : 'Session';
 
-export function render(root) {
+export function render(root, { query = '' } = {}) {
   let S = null, alive = true, names = null, following = false, signing = '';  // signing: the one service signing in
-  // A sign-in asked for elsewhere (Series' Needs Sign-In), opened once loaded; signed in, the screen goes back where it was asked
-  let back = null;
-  try {
-    back = JSON.parse(sessionStorage.getItem('ds:svc:return') || 'null');
-    sessionStorage.removeItem('ds:svc:return');
-  } catch {}
-  let start = back?.service;
-  if (!/^#\/[\w/-]*$/.test(back?.returnHash)) back = null;
+  // A sign-in asked for elsewhere (#/services?signin=<tag>&return=<hash>), opened once loaded; signed in, the screen
+  // goes back where it was asked. Asked once: the address drops it, so a reload does not ask again
+  const asked = new URLSearchParams(query);
+  if (query) history.replaceState(null, '', '#/services');
+  let start = asked.get('signin') || '', back = { service: start, returnHash: asked.get('return') };
+  if (!start || !/^#\/[\w/-]*$/.test(back.returnHash)) back = null;
   const parts = t => { const i = t.indexOf('@'); return i < 0 ? [t, ''] : [t.slice(0, i), t.slice(i + 1)]; };
   const name = t => { const [tag, b] = parts(t); return b ? `${S.names[tag] || tag} (${b})` : S.names[tag] || tag; };
   const on = t => { const [tag] = parts(t); return S.cookies.used.includes(tag) || S.cookies.files[tag]?.length || S.auth[t]?.state === 'validated'; };
@@ -110,7 +108,9 @@ export function render(root) {
     signIns(status.authentication);
     draw(at);
     if (checks.running) follow();
-    const ask = start, t = ask && (Object.keys(S.methods).find(k => k === ask || k.startsWith(`${ask}@`)) || ask);
+    // Of the keys asked for (the service, or one backend), the one that needs a sign-in, the very key asked first
+    const keys = start ? Object.keys(S.methods).filter(k => k === start || k.startsWith(`${start}@`)).sort((a, b) => (b === start) - (a === start)) : [],
+      t = keys.find(k => S.auth[k]?.needs_user_action) || keys[0];
     start = '';
     if (S.methods[t]?.some(m => m !== 'cookies')) signIn(t);
     else if (S.methods[t]?.includes('cookies')) addCookies(t);
@@ -168,7 +168,7 @@ export function render(root) {
         <div><button class="btn sm" type="button" data-copy>${ic('copy')}Copy Code</button></div>` : ''}</div>` : ''}
         <div class="cell"><span class="status"><span class="spin" aria-hidden="true"></span>${message ? 'Waiting for approval' : 'Signing in'}</span></div></div>`, {
         submit: async answer => {  // accepted, the sheet shows what the sign-in does next: asks again, goes on (it can be cancelled) or ends
-          await api(`${url}/input`, { response: answer.response.value, ...extra });
+          await api(`/api/downloader/authentication/${encodeURIComponent(tag)}/input`, { response: answer.response.value, ...extra });
           shown = null;
           sent++;
           await new Promise(go => { moved = go; });

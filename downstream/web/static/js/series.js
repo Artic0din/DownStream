@@ -10,6 +10,8 @@ export function ladderOf(C, u = {}) {
   return name !== 'off' && C.quality_ladders.some(l => l.name === name) ? name : '';
 }
 export const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
+// Every service a managed series downloads from: its own and its season pages'
+const uses = u => u ? pages(u).map(p => p.service) : [];
 export const progress = c => Number(c.live?.progress) || 0;
 export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -101,8 +103,9 @@ export function liveRuns(fn) {
 }
 
 /* ---------- The library ---------- */
-const signs = s => { const u = S.config.series[s.tvdbId]; return !!(u && Object.entries(S.authentication || {})
-  .some(([k, a]) => (k === u.service || k.startsWith(`${u.service}@`)) && a?.needs_user_action)); };
+// The sign-in key (its service, or service@backend) a managed series waits on, or ''
+const signs = s => { const u = S.config.series[s.tvdbId]; return u && Object.keys(S.authentication || {})
+  .find(k => (k === u.service || k.startsWith(`${u.service}@`)) && S.authentication[k]?.needs_user_action) || ''; };
 const FILTERS = { '': ['All', () => 1], on: ['Managed', u => u], off: ['Not Managed', u => !u], miss: ['Missing Episodes', (u, s) => u && !unmonitored(s) && s.missing],
   need: ['Needs Attention', (u, s, c) => u && (signs(s) || S.health[s.tvdbId] || held(s) || c.some(x => x.tvdbId === s.tvdbId && x.prompt))] };
 let view;
@@ -155,7 +158,7 @@ function feature({ kind, s, c }, next) {
     <div class="copy">${status}${logo(s, 'h2', s.fanart)}${meta ? `<div class="meta">${meta}</div>` : ''}
     ${kind === 'run' ? `<div class="bar"><i style="--p:${progress(c)}%"></i></div>` : ''}<div class="acts">
     ${kind === 'ask' ? '<a class="btn primary" href="#/downloads">Answer</a>' : ''}
-    ${kind === 'sign' ? `<a class="btn primary" href="#/services" data-signin="${esc(tag)}">Sign In</a>` : ''}
+    ${kind === 'sign' ? `<a class="btn primary" href="#/services?signin=${encodeURIComponent(signs(s))}&return=${encodeURIComponent(location.hash)}">Sign In</a>` : ''}
     ${kind === 'next' && s.missing && !unmonitored(s) ? `<button class="btn" type="button" data-dl-series="${s.tvdbId}">${ic('down')}Download Missing</button>` : ''}
     <a class="btn ${/ask|sign/.test(kind) ? '' : 'primary'}" href="#/series/${s.tvdbId}">${kind === 'held' ? 'Check Numbering' : 'Open Series'}</a>
     </div></div></div></section>`;
@@ -195,7 +198,7 @@ export function render(root) {
   redraw = refresh;
   const draw = () => {
     const k = q.toLocaleLowerCase(), list = S.series.filter(s => [s.title, ...s.altTitles || []].some(t => t.toLocaleLowerCase().includes(k))
-      && (!service || S.config.series[s.tvdbId]?.service === service) && FILTERS[filter][1](S.config.series[s.tvdbId], s, cards));
+      && (!service || uses(S.config.series[s.tvdbId]).includes(service)) && FILTERS[filter][1](S.config.series[s.tvdbId], s, cards));
     const on = list.filter(s => S.config.series[s.tvdbId]), off = list.filter(s => !S.config.series[s.tvdbId]), none = q ? `No Results for “${q}”` : 'No Matching Series';
     const sec = (id, h, l) => l.length ? `<section aria-labelledby="${id}"><div class="sec"><h2 id="${id}" tabindex="-1">${h}
       <span class="n num" aria-hidden="true">${l.length}</span></h2></div><div class="grid ${view}">${l.map(s => `<div data-tvdb="${s.tvdbId}"></div>`).join('')}</div></section>` : '';
@@ -208,7 +211,7 @@ export function render(root) {
     refresh();
   };
   const bar = () => {
-    const tags = [...new Set(Object.values(S.config.series).map(u => u.service).filter(Boolean))], o = (k, l, v) => `<option value="${esc(k)}"${k === v ? ' selected' : ''}>${esc(l)}</option>`;
+    const tags = [...new Set(Object.values(S.config.series).flatMap(uses).filter(Boolean))], o = (k, l, v) => `<option value="${esc(k)}"${k === v ? ' selected' : ''}>${esc(l)}</option>`;
     if (!tags.includes(service)) service = '';
     if (!FILTERS[filter]) filter = '';
     root.querySelector('[data-bar]').innerHTML = `<select class="btn sm" data-f aria-label="Show">${Object.keys(FILTERS).map(k => o(k, FILTERS[k][0], filter)).join('')}</select>
@@ -234,8 +237,7 @@ export function render(root) {
     keep();
   });
   root.addEventListener('click', e => {
-    const t = e.target.closest('[data-open], [data-clear], [data-jump], [data-dl-series], [data-view], [data-signin]');
-    if (t?.dataset.signin) return sessionStorage.setItem('ds:svc:return', JSON.stringify({ service: t.dataset.signin, returnHash: location.hash }));
+    const t = e.target.closest('[data-open], [data-clear], [data-jump], [data-dl-series], [data-view]');
     if (t?.matches('[data-view]')) {
       view = view === 'list' ? 'grid' : 'list';
       t.setAttribute('aria-pressed', view === 'list');

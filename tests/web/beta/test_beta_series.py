@@ -1314,6 +1314,16 @@ def test_series_reload_preserves_filter_and_narrow_clear_focuses_select(downstre
     expect(page.get_by_label("Show")).to_have_value("")
 
 
+def test_service_filter_counts_a_season_pages_service(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900001]["season_pages"] = {"2": {"url": "harbor-lights-2", "service": "DSNP"}}
+    server = signed_in(downstream, tmp_path, page, config)
+    page.goto(f"{server.url}/#/series")
+    page.get_by_label("Service", exact=True).select_option("DSNP")  # no series has it as its own service
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile("^The Long Field"))).to_have_count(0)
+
+
 def test_needs_attention_updates_when_live_prompt_arrives(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     live_card = {
