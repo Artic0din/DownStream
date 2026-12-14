@@ -7,18 +7,45 @@ DownStream signs its messages with a VAPID key made on first use and kept in its
 import base64
 import json
 import os
+import socket
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import requests
 from cryptography.hazmat.primitives import serialization
 from py_vapid import Vapid01
 from pywebpush import WebPushException, webpush
 
+from downstream.downloader.core.tunnel import is_ip_literal, is_public_ip
 from downstream.web.files import PRIVATE, no_credentials, read_json, write_atomic
 
 # The VAPID subject: Apple refuses an address it cannot take for real (".invalid": 403 BadJwtToken)
 CONTACT = "mailto:" + os.environ.get("PUSH_CONTACT", "downstream@example.com")
 _lock = threading.Lock()
+
+
+def check_endpoint(endpoint: str, strict: bool = True) -> None:
+    """Refuse a push endpoint that is not https or whose host is not a public address, so a signed-in page cannot make
+    DownStream post to this machine, its network or a cloud metadata address. Self-hosted push servers on a public
+    address still work. Not strict, a name that does not resolve passes: send checks it again before it posts."""
+    try:
+        parts = urlsplit(endpoint)
+        host, port = parts.hostname, parts.port or 443
+    except ValueError:
+        host = None
+    if not endpoint.startswith("https://") or not host:
+        raise ValueError("Not a push subscription")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        if strict or is_ip_literal(host):
+            raise ValueError(f"{host} does not resolve to a public address") from None
+        return
+    # shortcut: requests resolves the name again when it connects, so a name whose answer changes after this check
+    # (DNS rebinding) still reaches a local address; pin the checked IP into the connection if that is in scope.
+    if not all(is_public_ip(str(info[4][0])) for info in infos):
+        raise ValueError(f"{host} is not a public address")
 
 
 class Push:
@@ -53,8 +80,9 @@ class Push:
         write_atomic(self.subs_file, json.dumps(subs), PRIVATE)  # each device's push keys
 
     def subscribe(self, sub: dict, label: str = "") -> None:
-        if not str(sub.get("endpoint", "")).startswith("https://") or not (sub.get("keys") or {}).get("p256dh"):
+        if not (sub.get("keys") or {}).get("p256dh"):
             raise ValueError("Not a push subscription")
+        check_endpoint(str(sub.get("endpoint", "")), strict=False)
         with _lock:
             subs = [s for s in self.subscriptions(strict=True) if s["endpoint"] != sub["endpoint"]]
             subs.append({"endpoint": sub["endpoint"], "keys": sub["keys"], "label": label[:80]})
@@ -77,7 +105,15 @@ class Push:
         key, sent, gone = str(self.key_file), 0, []
         self.last_error = ""
         self.vapid()  # made on first use
+        session = requests.Session()
+        session.max_redirects = 0  # a push service answers itself: a redirect could lead past check_endpoint
         for s in subs:
+            try:
+                check_endpoint(s["endpoint"])
+            except ValueError as e:  # saved before the check, or its name now resolves elsewhere
+                self.last_error = str(e)
+                print(f"Push: {e}", flush=True)
+                continue
             try:
                 webpush(
                     subscription_info={"endpoint": s["endpoint"], "keys": s["keys"]},
@@ -86,6 +122,7 @@ class Push:
                     vapid_claims={"sub": CONTACT},
                     ttl=86400,
                     timeout=10,
+                    requests_session=session,
                 )
                 sent += 1
             except WebPushException as e:
@@ -103,6 +140,7 @@ class Push:
                 host = s["endpoint"].split("/")[2]
                 self.last_error = f"{host} could not be reached. Check the DownStream log."
                 print(f"Push: {host}: {no_credentials(e)}", flush=True)
+        session.close()
         for endpoint in gone:
             try:
                 self.unsubscribe(endpoint)

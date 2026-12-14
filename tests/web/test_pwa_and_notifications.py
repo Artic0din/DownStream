@@ -203,6 +203,19 @@ def test_single_device_logout_unsubscribes_only_caller_and_requires_login(web):
     run(web, steps)
 
 
+def test_a_signed_in_page_cannot_subscribe_a_local_address(web):
+    # #187: the endpoint is the page's to give, so it must not point the server's own posts at its network
+    metadata = {"endpoint": "https://169.254.169.254/latest/meta-data/", "keys": {"p256dh": "k", "auth": "a"}}
+
+    async def steps(client):
+        await signed_in(client)
+        r = await client.post("/api/push/subscribe", json={"subscription": metadata}, headers=PAGE)
+        return r.status, await r.text()
+
+    assert run(web, steps) == (400, "169.254.169.254 is not a public address")
+    assert web.sonarr_sync.PUSH.subscriptions() == []
+
+
 def test_coordinator_password_change_and_logout_others_scope_push_revocation(web, tmp_path):
     alt_dir = tmp_path / "alt-coord"
     alt_secret_word = "distinct-coord-passphrase"
