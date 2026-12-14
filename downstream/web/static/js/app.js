@@ -469,11 +469,11 @@ async function route() {
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
-  place = hash;
-  leave();
-  leave = () => {};
   show(changed => {
     if (mine !== turn) return;
+    place = hash;
+    leave();
+    leave = () => {};
     wear(worn);
     app.innerHTML = shell(hash);
     counts();
