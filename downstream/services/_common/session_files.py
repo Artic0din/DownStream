@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import stat
+import sys
 import tempfile  # noqa: F401 - kept on module for service test monkeypatches of tempfile.mkstemp
 import threading
 import weakref
@@ -18,6 +19,7 @@ from downstream.downloader.core.utils.atomic_io import (
     exclusive_file_lock,
     write_atomic,
 )
+from downstream.services._common import windows_files
 
 
 __all__ = [
@@ -35,6 +37,8 @@ __all__ = [
 # Existing shared-lock callers can hold the transaction for SBS's 30-minute approval window.
 SESSION_LOCK_TIMEOUT_SECONDS = 1_860.0
 SESSION_LOCK_POLL_SECONDS = 0.05
+_WINDOWS = sys.platform == "win32"
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
 
 JsonObject = dict[str, object]
 
@@ -51,24 +55,66 @@ class SessionFileLockError(OSError):
     """The private lock file could not be opened or acquired."""
 
 
+def _is_link_or_special(file_stat: os.stat_result) -> bool:
+    return (
+        not stat.S_ISREG(file_stat.st_mode)
+        or getattr(file_stat, "st_reparse_tag", 0) != 0
+        # Windows fstat reports a reparse point opened as itself only through its file attributes.
+        or bool(getattr(file_stat, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    )
+
+
 def _is_unsafe_session_stat(file_stat: os.stat_result) -> bool:
-    if not stat.S_ISREG(file_stat.st_mode) or getattr(file_stat, "st_reparse_tag", 0) != 0:
+    if _is_link_or_special(file_stat):
         return True
     if hasattr(os, "geteuid"):
         return file_stat.st_uid != os.geteuid() or bool(stat.S_IMODE(file_stat.st_mode) & 0o077)
     return False
 
 
-def _reject_unsafe_leaf_without_nofollow(path: Path, label: str) -> None:
-    """When O_NOFOLLOW is unavailable (Windows), reject existing symlinks or NTFS reparse points before open."""
-    if hasattr(os, "O_NOFOLLOW"):
+def _open_session_file(path: Path) -> int | None:
+    """Open an existing session file without following a link; None when it is missing.
+
+    Raises UnsafeSessionFileError for a link, a non-regular file, or one another user owns or can
+    read or write, checked on the opened descriptor. Any other open failure stays an OSError.
+    """
+    try:
+        descriptor = windows_files.open_existing(path) if _WINDOWS else os.open(path, _READ_FLAGS)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        try:
+            unsafe = _is_unsafe_session_stat(os.lstat(path))
+        except OSError:
+            unsafe = True
+        if unsafe:
+            raise UnsafeSessionFileError(f"Private session must be a regular owner-only file: {path}") from error
+        raise
+    try:
+        if _is_unsafe_session_stat(os.fstat(descriptor)) or (
+            _WINDOWS and any(windows_files.foreign_owner_or_access(descriptor))
+        ):
+            raise UnsafeSessionFileError(f"Private session must be a regular owner-only file: {path}")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _reject_unsafe_existing(path: Path) -> None:
+    """Reject an existing session file that is a link, not a regular file, or not owner-only."""
+    if _WINDOWS:
+        # NTFS owner and DACL are read from a handle opened on the file itself.
+        descriptor = _open_session_file(path)
+        if descriptor is not None:
+            os.close(descriptor)
         return
     try:
-        leaf_stat = os.lstat(path)
+        existing = path.lstat()
     except FileNotFoundError:
         return
-    if not stat.S_ISREG(leaf_stat.st_mode) or getattr(leaf_stat, "st_reparse_tag", 0) != 0:
-        raise UnsafeSessionFileError(f"{label} must be a regular owner-only file: {path}")
+    if _is_unsafe_session_stat(existing):
+        raise UnsafeSessionFileError(f"Private session must be a regular owner-only file: {path}")
 
 
 class ActivityBridge(Protocol):
@@ -113,16 +159,19 @@ def _exclusive_session_lock(
 ) -> Generator[None, None, None]:
     canonical = _canonical_session_path(session_path)
     lock_path = canonical.with_name(f"{canonical.name}.lock")
-    _reject_unsafe_leaf_without_nofollow(lock_path, "Private lock")
 
     def validate_fd(descriptor: int) -> None:
         file_stat = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(file_stat.st_mode)
-            or getattr(file_stat, "st_reparse_tag", 0) != 0
-            or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
-        ):
+        foreign_owner, foreign_access = (
+            windows_files.foreign_owner_or_access(descriptor)
+            if _WINDOWS
+            else (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid(), False)
+        )
+        if _is_link_or_special(file_stat) or foreign_owner:
             raise UnsafeSessionFileError(f"Private lock must be a regular owner-only file: {lock_path}")
+        # The lock holds no secret, so a lock left open to others is repaired rather than refused.
+        if foreign_access:
+            windows_files.restrict_to_owner(descriptor)
         if hasattr(os, "fchmod") and stat.S_IMODE(file_stat.st_mode) != PRIVATE:
             os.fchmod(descriptor, PRIVATE)
 
@@ -146,29 +195,23 @@ def _exclusive_session_lock(
         validate_fd=validate_fd,
         on_busy=make_busy_error,
         on_lock_error=make_lock_error,
+        opener=windows_files.open_lock if _WINDOWS else None,
     ):
         yield
 
 
 def _read_private_json(session_path: Path) -> JsonObject | None:
     """Read one owner-only regular JSON file without following a path race."""
-    _reject_unsafe_leaf_without_nofollow(session_path, "Private session")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        descriptor = os.open(session_path, flags)
-    except FileNotFoundError:
-        return None
+        descriptor = _open_session_file(session_path)
+    except UnsafeSessionFileError:
+        raise
     except OSError as error:
         # An owner-only file that cannot be opened (for example mode 000) is unreadable, not unsafe.
-        try:
-            unsafe = _is_unsafe_session_stat(os.lstat(session_path))
-        except OSError:
-            unsafe = True
-        error_type = UnsafeSessionFileError if unsafe else ValueError
-        raise error_type(f"Private session must be a regular owner-only file: {session_path}") from error
+        raise ValueError(f"Private session must be a regular owner-only file: {session_path}") from error
+    if descriptor is None:
+        return None
     try:
-        if _is_unsafe_session_stat(os.fstat(descriptor)):
-            raise UnsafeSessionFileError(f"Private session must be a regular owner-only file: {session_path}")
         session_file = os.fdopen(descriptor, "r", encoding="utf-8")
         descriptor = -1
         with session_file:
@@ -185,15 +228,15 @@ def _read_private_json(session_path: Path) -> JsonObject | None:
 
 def _write_private_json(session_path: Path, state: Mapping[str, object]) -> None:
     session_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        existing = session_path.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        if _is_unsafe_session_stat(existing):
-            raise UnsafeSessionFileError(f"Private session must be a regular owner-only file: {session_path}")
+    _reject_unsafe_existing(session_path)
     payload = json.dumps(state, separators=(",", ":"), sort_keys=True) + "\n"
-    write_atomic(session_path, payload, mode=PRIVATE, sync_dir=True)
+    write_atomic(
+        session_path,
+        payload,
+        mode=PRIVATE,
+        sync_dir=True,
+        opener=windows_files.create_new if _WINDOWS else None,
+    )
 
 
 def _write_private_json_or_warn(session_path: Path, state: Mapping[str, object], *, service: str) -> bool:
@@ -395,12 +438,7 @@ class SessionStore:
         """Reject an existing symlink, non-regular, wrong-owner, or non-private file."""
         path = self._resolve_path(require_configured=True)
         assert path is not None
-        try:
-            existing = path.lstat()
-        except FileNotFoundError:
-            return
-        if _is_unsafe_session_stat(existing):
-            raise UnsafeSessionFileError(f"Private session must be a regular owner-only file: {path}")
+        _reject_unsafe_existing(path)
 
     @contextmanager
     def lock(self, *, timeout: float | None = None) -> Generator[Path | None, None, None]:
