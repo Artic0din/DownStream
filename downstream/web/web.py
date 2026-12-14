@@ -13619,8 +13619,10 @@ def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
 
 async def session(request):
     """What the page must show first: the setup, the login, or the app."""
-    config = _coord_read_config(_coordinator(request))
-    auth, settings = config["auth"], sonarr_sync.load_settings(config)
+    coord = _coordinator(request)
+    config = _coord_read_config(coord)
+    load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings
+    auth, settings = config["auth"], load(config)
     by_proxy = proxy_user(request) if auth.get("password") else ""  # the setup comes first, whatever the proxy says
     body = {
         "configured": bool(auth.get("password")),

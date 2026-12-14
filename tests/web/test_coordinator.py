@@ -2089,3 +2089,69 @@ def test_two_isolated_apps_sign_in_revoke_and_change_account_independently(
     assert web.read_config()["auth"] == default_before
     assert not web.LOGGED_OUT_FILE.exists()
     assert "language" not in (web.read_config().get("settings") or {})
+
+
+def test_session_setup_takes_environment_defaults_from_the_request_coordinator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    monkeypatch.setenv("TZ", "Australia/Melbourne")  # what the process-wide store reads
+    root = tmp_path / "iso"
+    store = ConfigStore(
+        root / "config.yaml",
+        data_dir=root,
+        env_getter=lambda name: "Pacific/Auckland" if name == "TZ" else None,
+    )
+    coord = JobCoordinator(data_dir=root, config_store=store, engine=FakeEngine())
+    app = web.build_app(coordinator=coord, register_loops=False)
+    assert web.sonarr_sync.load_settings({})["timezone"] == "Australia/Melbourne"
+
+    async def exercise() -> dict:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.get("/api/session")
+            assert resp.status == 200
+            return await resp.json()
+
+    body = asyncio.run(exercise())
+    assert body["configured"] is False
+    assert body["setup"]["timezone"] == "Pacific/Auckland"
+
+
+def test_an_isolated_coordinator_guards_its_config_and_logouts_with_its_own_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    coord = JobCoordinator(data_dir=tmp_path / "iso", engine=FakeEngine())
+
+    assert web._coord_config_lock(coord) is coord.config_store.lock
+    assert web._coord_config_lock(coord) is not web.CONFIG_LOCK
+    assert web._coord_logged_out(coord) == (coord.logged_out_file(), coord.logged_out_lock)
+    assert web._coord_logged_out(coord)[1] is web._coord_logged_out(coord)[1]
+    assert coord.logged_out_lock is not web.LOGGED_OUT_LOCK
+
+    # Two logouts at once on the one app: each reads the list then writes it back, and must not drop the other's.
+    auth = {"secret": "iso-secret"}
+    first, second = web.session_value(auth), web.session_value(auth)
+    both_read = threading.Barrier(2, timeout=0.5)
+    real_read = web.read_json
+
+    def read_then_wait(path, empty, strict=False, **kwargs):
+        value = real_read(path, empty, strict=strict, **kwargs)
+        if path == coord.logged_out_file():
+            try:
+                both_read.wait()  # the two reads before either write, if nothing keeps them apart
+            except threading.BrokenBarrierError:
+                pass
+        return value
+
+    monkeypatch.setattr(web, "read_json", read_then_wait)
+    threads = [threading.Thread(target=web.forget_session, args=(v, coord)) for v in (first, second)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    closed = real_read(coord.logged_out_file(), {})
+    assert {first.rpartition(".")[2], second.rpartition(".")[2]} <= set(closed)
+    assert not web.LOGGED_OUT_FILE.exists()
