@@ -63,3 +63,65 @@ def test_release_slot_uses_melbourne_local_date_across_dst_transitions(
     post_spring_slot = sync.release_slot(show, {"airDateUtc": "2026-10-04T13:30:00Z"})
     assert post_spring_slot == datetime(2026, 10, 5, 19, 30, tzinfo=MELBOURNE)
     assert post_spring_slot.astimezone(timezone.utc) == datetime(2026, 10, 5, 8, 30, tzinfo=timezone.utc)
+
+
+PARIS = ZoneInfo("Europe/Paris")
+
+
+@pytest.mark.parametrize(
+    ("aired_utc", "expected_utc"),
+    [
+        # Paris on CEST (+2), Melbourne on AEST (+10): 06:00 Paris is 04:00Z, Melbourne's date is already the 15th.
+        ("2026-07-14T19:00:00Z", datetime(2026, 7, 14, 4, 0, tzinfo=timezone.utc)),
+        # Paris on CET (+1), Melbourne on AEDT (+11): 06:00 Paris is 05:00Z.
+        ("2026-01-13T20:00:00Z", datetime(2026, 1, 13, 5, 0, tzinfo=timezone.utc)),
+        # Either side of Paris springing forward (29 March) while Melbourne holds until 5 April.
+        ("2026-03-24T20:00:00Z", datetime(2026, 3, 24, 5, 0, tzinfo=timezone.utc)),
+        ("2026-03-31T19:00:00Z", datetime(2026, 3, 31, 4, 0, tzinfo=timezone.utc)),
+        # Either side of Melbourne springing forward (4 October) while Paris holds until 25 October.
+        ("2026-09-29T19:00:00Z", datetime(2026, 9, 29, 4, 0, tzinfo=timezone.utc)),
+        ("2026-10-06T19:00:00Z", datetime(2026, 10, 6, 4, 0, tzinfo=timezone.utc)),
+    ],
+)
+def test_release_slot_keeps_a_foreign_release_time_on_its_own_clock(monkeypatch, aired_utc, expected_utc) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    slot = sync.release_slot({"release_time": "06:00", "release_zone": "Europe/Paris"}, {"airDateUtc": aired_utc})
+    assert slot == expected_utc
+    assert slot.astimezone(PARIS).strftime("%H:%M") == "06:00"
+    assert slot.tzinfo is MELBOURNE  # handed on in local time, like every other slot
+
+
+def test_release_slot_with_a_zone_counts_days_and_gaps_on_that_clock(monkeypatch) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    show = {"release_time": "23:30", "release_zone": "Europe/Paris", "release_day": 1}
+    # aired 21:00 Paris on 13 January (07:00 the 14th in Melbourne): the day after there is the 14th, 23:30 Paris
+    slot = sync.release_slot(show, {"airDateUtc": "2026-01-13T20:00:00Z"})
+    assert slot == datetime(2026, 1, 14, 22, 30, tzinfo=timezone.utc)
+
+
+def test_release_slot_without_a_usable_zone_stays_on_local_time(monkeypatch) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    ep = {"airDateUtc": "2026-07-14T19:00:00Z"}
+    local = sync.release_slot({"release_time": "06:00"}, ep)
+    assert local == datetime(2026, 7, 15, 6, 0, tzinfo=MELBOURNE)
+    assert sync.release_slot({"release_time": "06:00", "release_zone": "Nowhere/Town"}, ep) == local  # hand-edited
+    # no own time: midnight (days before) is the local one, whatever the zone
+    assert sync.release_slot({"release_day": -1, "release_zone": "Europe/Paris"}, ep) == datetime(
+        2026, 7, 14, 0, 0, tzinfo=MELBOURNE
+    )
+
+
+def test_a_release_time_is_suggested_on_the_series_zone_clock(monkeypatch) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    seen = [  # aired 21:00 Paris, out at 06:02 Paris the day after, in summer and in winter
+        {"aired": "2026-07-13T19:00:00Z", "available": "2026-07-14T04:02:00Z"},
+        {"aired": "2026-01-12T20:00:00Z", "available": "2026-01-13T05:02:00Z"},
+    ]
+    assert sync.suggest_release(seen, PARIS) == {
+        "time": "06:00",
+        "day": 1,
+        "episodes": 2,
+        "between": [None, "06:02"],
+    }
+    assert sync.release_zone({"release_zone": "Europe/Paris"}) == PARIS
+    assert sync.release_zone({}) is MELBOURNE

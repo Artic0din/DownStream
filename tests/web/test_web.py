@@ -4639,6 +4639,32 @@ def as_page_sends(web, body: dict, versions: dict | None = None) -> dict:
     return {**body, "changed": units, "base": {u: versions.get(u) for u in units}}
 
 
+def test_a_save_refuses_an_unknown_release_time_zone(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    monkeypatch.setattr(web, "known_services", lambda: None)
+    show = {"service": "iV", "title": "https://example.com/show", "release_time": "06:00"}
+
+    def save(zone):
+        async def body():
+            return as_page_sends(web, {"series": {"7": {**show, "release_zone": zone}}})
+
+        asyncio.run(web.save_config(SimpleNamespace(json=body)))
+
+    for bad in ("Paris", "Europe/Nowhere", "../etc/passwd"):
+        with pytest.raises(web.web.HTTPBadRequest) as refused:
+            save(bad)
+        assert refused.value.text == "The release time zone of 7 must be a time zone name, like Europe/Paris"
+    save(" Europe/Paris ")
+    assert web.read_config()["series"][7]["release_zone"] == "Europe/Paris"
+    save("")
+    assert "release_zone" not in web.read_config()["series"][7]
+
+
 def test_a_save_refuses_a_start_date_that_is_not_a_date(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace

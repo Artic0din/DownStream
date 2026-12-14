@@ -2174,6 +2174,14 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             if not CLOCK_TIME.fullmatch(release_time):
                 raise web.HTTPBadRequest(text=f"The release time of {key} must look like 23:30")
             series[int(key)]["release_time"] = release_time
+        if zone := str(show.get("release_zone") or "").strip():  # the clock its release time is on: a service abroad
+            try:
+                sonarr_sync.ZoneInfo(zone)
+            except (KeyError, ValueError):
+                raise web.HTTPBadRequest(
+                    text=f"The release time zone of {key} must be a time zone name, like Europe/Paris"
+                ) from None
+            series[int(key)]["release_zone"] = zone
         try:  # minutes between two episodes of the same evening
             gap = int(show.get("release_gap") or 0)
         except (TypeError, ValueError):
@@ -9809,8 +9817,10 @@ async def release_seen(request):
     """When this series' episodes were seen coming out on the service, and the time that suggests."""
     tvdb = int(request.match_info["tvdb"])
     seen = await asyncio.to_thread(read_json_cached, sonarr_sync.SEEN_FILE, {})
+    show = (await asyncio.to_thread(read_config))["series"].get(tvdb) or {}
     entries = [e for e in seen.values() if e.get("tvdbId") == tvdb]
-    return web.json_response({"suggestion": sonarr_sync.suggest_release(entries), "seen": len(entries)})
+    suggestion = sonarr_sync.suggest_release(entries, sonarr_sync.release_zone(show))
+    return web.json_response({"suggestion": suggestion, "seen": len(entries)})
 
 
 async def list_leftovers(request):

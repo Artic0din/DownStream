@@ -17,9 +17,24 @@ export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const thisYear = d => d.getFullYear() === new Date().getFullYear();
 export const weekday = d => `${day(d, { weekday: 'short' })} ${day(d, { day: 'numeric', month: 'short' })}`;
+// The wall clock of zone tz at instant d
+const clockIn = (d, tz) => Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric',
+  day: 'numeric', hour: 'numeric', minute: 'numeric' }).formatToParts(d).filter(p => p.type !== 'literal').map(p => [p.type, Number(p.value)]));
+// The instant zone tz's clock reads y-mo-d h:mi (as sync.py release_slot builds it)
+export function zoned(y, mo, d, h, mi, tz) {
+  const want = Date.UTC(y, mo, d, h, mi);
+  let at = want;
+  for (let i = 0; i < 2; i++) { const c = clockIn(new Date(at), tz); at += want - Date.UTC(c.year, c.month - 1, c.day, c.hour, c.minute); }
+  return new Date(at);
+}
 export function release(tvdb, iso) {
   if (!iso) return null;
   const u = S.config.series[tvdb] || {}, own = !!u.release_time || (u.release_day || 0) < 0, d = new Date(iso);
+  if (u.release_time && u.release_zone) {  // its time on its zone's clock, the day it airs there: shown in this browser's
+    const c = clockIn(d, u.release_zone), [h, m] = u.release_time.split(':').map(Number);
+    const at = zoned(c.year, c.month - 1, c.day + (u.release_day || 0), h || 0, m || 0, u.release_zone);
+    return { date: new Date(at.getFullYear(), at.getMonth(), at.getDate()), time: hm(at), at };
+  }
   const date = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (own ? u.release_day || 0 : 0)), time = own ? u.release_time || '00:00' : hm(d);
   const [h, m] = time.split(':').map(Number);
   return { date, time, at: new Date(date.getFullYear(), date.getMonth(), date.getDate(), h || 0, m || 0) };

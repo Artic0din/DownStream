@@ -6631,6 +6631,9 @@ def test_a_release_time_is_learnt_once_clear_and_never_over_one_set(tmp_path, mo
     assert learnt == [(111, sync.suggest_release(list(seen.values()))["time"], 0)] and told == [
         "Release time set: Show"
     ]
+    learnt.clear()
+    sync.learn_release(ep, {"service": "RTLP", "release_zone": "America/New_York"}, {})
+    assert learnt[0][1:] == ("17:00", 0)  # 23:00 in Paris: stored on the series' own clock
 
 
 def test_a_learnt_release_time_is_told_once_for_the_whole_run(tmp_path, monkeypatch):

@@ -237,6 +237,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
   const body = `<div class="adv-sec"><h3>Schedule & Timing</h3><div class="group">${tog('hide_schedule', 'Hide from Schedule', hidden)}
     ${field('since', 'Download Since', { value: origSince, attrs: 'placeholder="YYYY-MM-DD"' })}
     ${field('release_time', 'Release Time', { value: u.release_time || '', attrs: 'placeholder="23:30"' })}
+    ${field('release_zone', 'Release Time Zone', { value: u.release_zone || '', attrs: 'placeholder="Local" autocapitalize="off" spellcheck="false"' })}
     ${field('release_day', 'Release Day Offset', { value: String(u.release_day ?? 0), type: 'number', attrs: 'min="-14" max="1"' })}
     ${field('release_gap', 'Gap Between Episodes (min)', { value: String(u.release_gap ?? 0), type: 'number', attrs: 'min="0" max="600"' })}${sug}</div></div>
     <div class="adv-sec"><h3>Broadcast</h3><div class="group">
@@ -307,6 +308,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
       const edits = {
         since: sinceIn === origSince ? u.since : sinceIn,
         release_time: g('release_time').trim(),
+        release_zone: g('release_zone').trim(),
         release_day: Number(g('release_day') || 0),
         release_gap: Number(g('release_gap') || 0),
         broadcast,
