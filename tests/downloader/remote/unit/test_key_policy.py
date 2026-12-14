@@ -68,7 +68,20 @@ def test_a_grant_covers_every_service_or_the_listed_tags(name, setting, service,
     assert KeyPolicy({name: setting}).allows(name, service) is allowed
 
 
-MALFORMED_GRANTS = ["example", "false", "true", 1, 2, {"EXAMPLE": True}, ["EXAMPLE", 7], ["EXAMPLE", " "], {"EXAMPLE"}]
+MALFORMED_GRANTS = [
+    None,
+    "example",
+    "false",
+    "true",
+    1,
+    2,
+    {"EXAMPLE": True},
+    ["EXAMPLE", 7],
+    ["EXAMPLE", " "],
+    [" EXAMPLE "],
+    ["EXAMPLE\n"],
+    {"EXAMPLE"},
+]
 
 
 @pytest.mark.parametrize("name", GRANTS)
@@ -82,9 +95,15 @@ def test_a_malformed_grant_grants_nothing_and_fails_the_entry_check(name, settin
     assert problem == f"serve.users.u.{name} must be true, false or a list of service tags, not {setting!r}"
 
 
-@pytest.mark.parametrize("setting", [True, False, None, [], ["EXAMPLE", "other"]])
+@pytest.mark.parametrize("setting", [True, False, [], ["EXAMPLE", "other"]])
 def test_a_well_formed_grant_passes_the_entry_check(setting):
     assert KeyPolicy(dict.fromkeys(GRANTS, setting)).entry_error("serve.users.u") is None
+
+
+def test_an_omitted_grant_passes_the_entry_check_and_grants_nothing():
+    policy = KeyPolicy({"username": "u"})
+    assert policy.entry_error("serve.users.u") is None
+    assert all(policy.grant(name) is False for name in GRANTS)
 
 
 def test_the_server_cdm_grant_gives_the_server_vault():

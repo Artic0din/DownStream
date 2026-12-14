@@ -63,13 +63,14 @@ def rate_limit_error(where: str, value: Any) -> str | None:
 
 
 def grant_error(where: str, name: str, value: Any) -> str | None:
-    """Why *value* cannot serve as the ``name`` grant, or None when it can. Unset is fine.
+    """Why *value* cannot serve as the ``name`` grant, or None when it can.
 
-    A grant is true, false or a list of service tags. :meth:`KeyPolicy.grant` reads anything else as no grant.
+    A grant is true, false or a list of service tags with no surrounding spaces. An explicit null is refused:
+    only an omitted key means no grant. :meth:`KeyPolicy.grant` reads anything else as no grant.
     """
-    if value is None or isinstance(value, bool):
+    if isinstance(value, bool):
         return None
-    if isinstance(value, (list, tuple)) and all(isinstance(tag, str) and tag.strip() for tag in value):
+    if isinstance(value, (list, tuple)) and all(isinstance(tag, str) and tag and tag == tag.strip() for tag in value):
         return None
     return f"{where}.{name} must be true, false or a list of service tags, not {value!r}"
 
@@ -200,7 +201,7 @@ class KeyPolicy:
         if not self.configured:
             return True
         value = self._entry.get(name)
-        if grant_error("", name, value):
+        if value is None or grant_error("", name, value):
             return False
         return list(value) if isinstance(value, (list, tuple)) else value is True
 
@@ -348,7 +349,7 @@ class KeyPolicy:
         if tier and tier not in (self.serve.get("tiers") or {}):
             return f"{where}.tier: no such tier '{tier}' under serve.tiers"
         for name in ("server_cdm", "server_vault", "server_accounts"):
-            if problem := grant_error(where, name, entry.get(name)):
+            if name in entry and (problem := grant_error(where, name, entry[name])):
                 return problem
         return (
             rate_limit_error(where, entry.get("rate_limit"))
