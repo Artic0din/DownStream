@@ -3088,7 +3088,8 @@ async def movie_list(request):
     return web.json_response({"radarr": True, "movies": found})
 
 
-MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|orig|all|best")
+# a code with a leading '-' leaves that language out (all, -es), as Downloader's --a-lang and --s-lang take it
+MOVIE_LANGUAGE = re.compile(r"-?[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|orig|all|best")
 
 
 def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int) -> dict:
@@ -3104,7 +3105,9 @@ def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int
         given = body.get(name) or []
         codes = [c for c in re.split(r"[,\s]+", given) if c] if isinstance(given, str) else given
         if not isinstance(codes, list) or not all(isinstance(c, str) and MOVIE_LANGUAGE.fullmatch(c) for c in codes):
-            raise web.HTTPBadRequest(text=f"The {name} languages of {where} must be codes like en, fr")
+            raise web.HTTPBadRequest(
+                text=f"The {name} languages of {where} must be codes like en, fr (-es leaves one out)"
+            )
         setup[name] = list(dict.fromkeys(codes))
     setup.update({flag: True for flag in ("hold", "skip") if body.get(flag) is True})
     return movies.setup_of(setup)
