@@ -1686,7 +1686,7 @@ def broadcast_next(config: dict, now: datetime, coordinator: JobCoordinator | No
                         ),
                         None,
                     )
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):  # wrong YAML types too
                 continue
     return out
 
@@ -8196,7 +8196,7 @@ async def episodes(request):
         ):
             try:  # its zone
                 dates = await asyncio.to_thread(on_coordinator, coord, sonarr_sync.broadcast_dates, show, eps)
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 dates = {}  # a plan typed into config.yaml by hand that nobody can read: Sonarr's dates
     if tvdb := request.query.get("tvdb"):
         if not re.fullmatch(r"[0-9]{1,10}", tvdb):

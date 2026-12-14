@@ -11859,6 +11859,61 @@ def test_a_broadcast_schedule_dates_the_series_tile_and_its_episodes(tmp_path, m
     }
 
 
+def test_a_broadcast_plan_of_the_wrong_yaml_types_is_skipped_not_a_500(tmp_path, monkeypatch):
+    """#250: a plan typed into config.yaml with the wrong types (`broadcast: daily`, `evenings: [1]`) leaves its series
+    on Sonarr's dates; /api/state and the episode page still answer, and a healthy schedule still dates its series."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    healthy = {"start": "2026-12-20", "time": "20:30", "every": "daily"}
+    config = {
+        "settings": {**web.read_config()["settings"], "timezone": "Australia/Melbourne"},
+        "series": {
+            2: {"service": "NINE", "broadcast": "daily"},
+            6: {"service": "NINE", "broadcast": {**healthy, "evenings": [1]}},
+            4: {"service": "NINE", "broadcast": healthy},
+        },
+    }
+    web.write_config({**web.read_config(), **config, "auth": {"password": web.hash_password("pw"), "secret": "x" * 64}})
+    library = [{"id": 3, "tvdbId": 2, "title": "Str"}, {"id": 7, "tvdbId": 6, "title": "List"}]
+    library.append({"id": 5, "tvdbId": 4, "title": "Healthy"})
+    sonarr = "2099-01-01T09:30:00Z"
+    episodes = {
+        i: [{"id": i * 10, "seriesId": i, "seasonNumber": 1, "episodeNumber": 1, "airDateUtc": sonarr}]
+        for i in (3, 5, 7)
+    }
+    monkeypatch.setattr(
+        web.sonarr_sync, "sonarr_get", lambda path, **p: library if path == "series" else episodes[int(p["seriesId"])]
+    )
+    monkeypatch.setattr(web.sonarr_sync, "all_services", lambda: [])
+    web.sonarr_sync.set_engine(FakeEngine(config=EngineConfig(cdm={})))
+    monkeypatch.setattr(
+        web,
+        "sonarr_series",
+        lambda: [{"tvdbId": s["tvdbId"], "title": s["title"], "nextAiring": sonarr} for s in library],
+    )
+    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids: ({}, []))
+    monkeypatch.setattr(web, "update_info", lambda: None)
+    monkeypatch.setattr(web, "dl_options", lambda: [])
+    monkeypatch.setattr(web, "backups_info", lambda: {})
+    monkeypatch.setattr(web, "instances_of_series", lambda: {})
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as browser:
+            await browser.post("/api/login", json={"password": "pw"}, headers={"X-DownStream": "1"})
+            state = await browser.get("/api/state")
+            pages = [await browser.get(f"/api/series/{i}/episodes") for i in (3, 7, 5)]
+            return state.status, await state.json(), [(r.status, await r.json()) for r in pages]
+
+    status, payload, pages = asyncio.run(go())
+    assert status == 200
+    nexts = {s["tvdbId"]: s["nextAiring"] for s in payload["series"]}
+    assert nexts[4] == "2026-12-20T09:30:00Z"  # the healthy schedule still dates its series
+    assert nexts[2] == nexts[6] == sonarr  # the unreadable ones keep Sonarr's
+    assert [status for status, _ in pages] == [200, 200, 200]
+    assert [[e["airDateUtc"] for e in page] for _, page in pages] == [[sonarr], [sonarr], ["2026-12-20T09:30:00Z"]]
+
+
 def test_a_finished_broadcast_schedule_clears_the_tiles_next_airing(tmp_path, monkeypatch):
     """#250: every evening of a series' own schedule past, /api/state says it has no next airing, not Sonarr's date."""
     web = reloaded_web(tmp_path, monkeypatch)
