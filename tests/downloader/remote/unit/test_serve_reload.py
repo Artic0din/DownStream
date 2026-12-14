@@ -17,6 +17,7 @@ from downstream.downloader.core.api.download_manager import DownloadQueueManager
 from downstream.downloader.core.api.events import bus
 from downstream.downloader.core.api.handlers import dashboard_authentication
 from downstream.downloader.core.api.routes import setup_routes
+from downstream.downloader.core.api.session_store import SessionStore
 from downstream.downloader.core.config import config
 
 pytestmark = pytest.mark.unit
@@ -130,6 +131,32 @@ async def test_reload_that_drops_the_dashboard_key_closes_its_routes(
     assert (await client.get("/api/dashboard/status", headers={"X-Secret-Key": "dash"})).status == 404
     bus.publish("job", {"after": "reload"})
     assert b"after" not in await asyncio.wait_for(stream.content.read(), 2)
+
+
+async def test_a_reload_that_moves_the_cache_leaves_no_ended_session_cache_behind(
+    running: tuple[web.Application, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A session made before a SIGHUP that moves directories.cache still has its cache removed when it ends."""
+    app, path = running
+    old, new = tmp_path / "old_cache", tmp_path / "new_cache"
+    monkeypatch.setattr(config.directories, "cache", old)
+    store = SessionStore()
+    tag = "_sessions/k/s/EXAMPLE"
+    entry = await store.create("EXAMPLE", None, session_id="s", cache_tag=tag)
+    (old / tag).mkdir(parents=True)
+    (old / tag / "tokens.json").write_text("{}", encoding="utf8")
+    _write(path, users={"old": {"devices": ["dev"]}})
+    moved = yaml.safe_load(path.read_text(encoding="utf8"))
+    moved["directories"]["cache"] = str(new)
+    path.write_text(yaml.safe_dump(moved), encoding="utf8")
+
+    assert _reload(app) is True
+    assert Path(config.directories.cache) == new
+    entry.idle_since -= store.ttl + 100
+    assert await store.cleanup_expired() == 1
+
+    assert not (old / "_sessions").exists()
+    assert not (new / "_sessions").exists()
 
 
 def test_reload_with_a_limit_changes_the_job_share_only(running: tuple[web.Application, Path]) -> None:

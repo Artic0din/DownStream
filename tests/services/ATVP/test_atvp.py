@@ -14,10 +14,12 @@ from langcodes import Language
 from requests.cookies import RequestsCookieJar
 
 from downstream.services.ATVP import ATVP
+from downstream.downloader.core import binaries
 from downstream.downloader.core.manifests import HLS
 from downstream.downloader.core.service import Service
 from downstream.downloader.core.services import load_service
 from downstream.downloader.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
+from downstream.downloader.core.tracks.selection import select_best_audio
 
 
 CONFIG = {
@@ -1002,6 +1004,100 @@ def test_get_tracks_keeps_distinct_renditions_in_a_real_mixed_cdn_manifest() -> 
     assert len(tracks.videos) == 1
     assert "cdn=vod-ap-" in tracks.videos[0].url
     assert len(tracks.subtitles) == 1
+
+
+ALTERNATE_MIX_MASTER = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-160",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",URI="en-160.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-160",NAME="English Commentary",LANGUAGE="en",CHANNELS="2",URI="en-commentary.m3u8?cdn=vod-ap-aoc.tv.apple.com"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-160",NAME="English Commentary",LANGUAGE="en",CHANNELS="2",URI="en-commentary.m3u8?cdn=vod-ak-aoc.tv.apple.com"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-160",NAME="English",LANGUAGE="en",CHANNELS="2",CHARACTERISTICS="public.accessibility.describes-video",URI="en-ad.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-160",NAME="Français",LANGUAGE="fr",CHANNELS="2",URI="fr-160.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-160",NAME="Commentaire du réalisateur",LANGUAGE="fr",CHANNELS="2",CHARACTERISTICS="public.auxiliary-content",URI="fr-commentary.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-atmos",NAME="English",LANGUAGE="en",CHANNELS="16/JOC",URI="en-atmos.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=1280x720,AUDIO="audio-stereo-160"
+video-160.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS="avc1.64001f,ec-3",RESOLUTION=1280x720,AUDIO="audio-atmos"
+video-atmos.m3u8
+"""
+
+
+def alternate_mix_tracks() -> Tracks:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.movie-1"
+    playable = {
+        "canonicalId": "umc.cmc.movie-1",
+        "isEntitledToPlay": True,
+        "assets": {
+            "hlsUrl": "https://media.example.test/master.m3u8",
+            "fpsKeyServerUrl": "https://play.itunes.apple.com/fps",
+            "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "service"},
+        },
+    }
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=response_data({"playables": [playable]}))})
+    title = SimpleNamespace(id="umc.cmc.movie-1", language=Language.get("en"))
+    manifest = HLS.from_text(ALTERNATE_MIX_MASTER, "https://media.example.test/master.m3u8")
+    with patch("downstream.services.ATVP.HLS.from_url", return_value=manifest):
+        return service_with(session).get_tracks(title)
+
+
+def test_get_tracks_marks_commentary_renditions_as_audio_variants() -> None:
+    tracks = alternate_mix_tracks()
+
+    variants = {(str(t.language), t.name) for t in tracks.audio if t.data.get("audio_variant")}
+    assert variants == {("en", "English Commentary"), ("fr", "Commentaire du réalisateur")}
+    commentary = [t for t in tracks.audio if t.name == "English Commentary"]
+    assert len(commentary) == 1
+    assert "cdn=vod-ap-" in commentary[0].url
+
+
+def test_get_tracks_never_marks_main_atmos_or_descriptive_audio_as_a_variant() -> None:
+    tracks = alternate_mix_tracks()
+
+    main = [t for t in tracks.audio if not t.data.get("audio_variant")]
+    assert sorted((str(t.language), t.joc, t.descriptive) for t in main) == [
+        ("en", 0, False),
+        ("en", 0, True),
+        ("en", 16, False),
+        ("fr", 0, False),
+    ]
+    assert all(t.name is None for t in main)
+
+
+def test_get_tracks_selects_the_main_mix_and_commentary_of_one_language() -> None:
+    tracks = alternate_mix_tracks()
+    tracks.sort_audio()
+
+    picked = select_best_audio(tracks.audio, ["en"], [], audio_description=False, exact_lang=False)
+
+    assert [(t.joc, t.name) for t in picked] == [(16, None), (0, "English Commentary")]
+
+
+def test_get_tracks_muxes_commentary_named_and_not_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tracks = alternate_mix_tracks()
+    tracks.sort_audio()
+    chosen = Tracks(select_best_audio(tracks.audio, ["en"], [], audio_description=False, exact_lang=False))
+    for track in chosen:
+        track.path = tmp_path / f"{track.id}.bin"
+        track.path.write_bytes(b"\x00")
+    captured: list[list[str]] = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_popen(args: list[str], **_: object) -> None:
+        captured.append(args)
+        raise Stop
+
+    monkeypatch.setattr("downstream.downloader.core.tracks.tracks.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("downstream.downloader.core.tracks.tracks.file_track_ids", lambda path: {"audio": 0})
+    monkeypatch.setattr(binaries, "MKVToolNix", Path("mkvmerge"))
+    with pytest.raises(Stop):
+        chosen.mux("Title", delete=False)
+
+    args = captured[0]
+    defaults = [args[i + 1] for i, arg in enumerate(args) if arg == "--default-track"]
+    names = [args[i + 1] for i, arg in enumerate(args) if arg == "--track-name"]
+    assert defaults == ["0:True", "0:False"]
+    assert names[1] == "0:English Commentary"
 
 
 APPLE_AUDIO_GROUPS_MASTER = """#EXTM3U

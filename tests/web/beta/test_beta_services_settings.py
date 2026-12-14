@@ -47,11 +47,89 @@ def said(page: Page, path: str, body: dict) -> str:
     return answer.text()
 
 
-def test_services_without_a_managed_series_say_so(downstream, tmp_path, page: Page):
+def test_services_without_a_managed_series_can_be_connected(downstream, tmp_path, page: Page):
+    checks = []
+    page.on("request", lambda r: r.method == "POST" and r.url.endswith("/api/service-checks") and checks.append(r.url))
     visit(downstream, tmp_path, page, "services", {**configured(tmp_path), "series": {}})
-    expect(page.get_by_role("heading", name="No Services in Use")).to_be_visible()
-    expect(page.get_by_role("link", name="Go to Series")).to_be_visible()
+    available, connected = (page.get_by_role("region", name=n) for n in ("Available Services", "Connected"))
+    expect(available.get_by_role("region", name="Disney+")).to_be_visible()  # a fresh install: nothing connected yet
+    expect(connected).to_have_count(0)
+    expect(page.get_by_role("button", name="Check All")).to_have_attribute("aria-disabled", "true")
+    page.get_by_role("button", name="Check All").click(force=True)
+    assert not checks
     assert_accessible(page)
+    available.get_by_role("region", name="Disney+").get_by_role("button", name="Sign In").click()
+    sheet = page.get_by_role("dialog")
+    expect(sheet.get_by_label(SIGN_IN_PROMPT)).to_be_visible()  # no series needed to sign in
+    sheet.get_by_role("button", name="Cancel").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    available.get_by_role("region", name="Apple TV+").get_by_role("button", name="Add Cookies").click()
+    page.get_by_role("dialog").get_by_label("Cookies").fill(".tv.apple.com\tTRUE\t/\tTRUE\t2000000000\tsession\tbeta\n")
+    page.get_by_role("dialog").get_by_role("button", name="Save").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(connected.get_by_role("region", name="Apple TV+")).to_be_visible()  # its cookies saved, it moves
+    expect(connected.get_by_role("region", name="Apple TV+")).to_contain_text("Connected")
+    expect(connected.get_by_role("region", name="Apple TV+")).not_to_contain_text("Not Checked")
+    expect(page.get_by_role("button", name="Check All")).to_have_attribute("aria-disabled", "true")
+    expect(available.get_by_role("region", name="Apple TV+")).to_have_count(0)
+    assert_accessible(page)
+
+
+def test_backend_service_key_and_unconnected_statuses(downstream, tmp_path, page: Page):
+    page.route(
+        re.compile(r"/api/status\?auth=1$"),
+        lambda route: route.fulfill(
+            json={
+                "downloader": {"ok": True},
+                "authentication": {
+                    "DSNP@alt": {"needs_user_action": True},
+                    "ATVP": {"state": "anonymous"},
+                },
+                "authentication_methods": {"DSNP@alt": ["credentials"], "ATVP": []},
+            }
+        ),
+    )
+    auth_calls = []
+
+    def start_auth(route):
+        auth_calls.append((route.request.url, route.request.post_data_json))
+        route.fulfill(status=400, body="No credentials", content_type="text/plain")
+
+    page.route(re.compile(r"/api/downloader/authentication/DSNP$"), start_auth)
+    visit(downstream, tmp_path, page, "services", {**configured(tmp_path), "series": {}})
+    available = page.get_by_role("region", name="Available Services")
+    expect(available.get_by_role("region", name="Disney+ (alt)")).to_contain_text("Needs Sign-In")
+    expect(available.get_by_role("region", name="Apple TV+")).to_contain_text("No sign-in needed")
+    available.get_by_role("region", name="Disney+ (alt)").get_by_role("button", name="Sign In").click()
+    expect(page.get_by_role("dialog")).to_contain_text("Sign in to Disney+ on the alt worker")
+    assert not auth_calls  # the server refuses a backend's sign-in: none is sent
+
+
+def test_a_sign_in_asked_by_address_explains_that_backend_once(downstream, tmp_path, page: Page):
+    page.route(
+        re.compile(r"/api/status\?auth=1$"),
+        lambda route: route.fulfill(
+            json={
+                "downloader": {"ok": True},
+                "authentication": {"DSNP": {"state": "validated"}, "DSNP@alt": {"needs_user_action": True}},
+                "authentication_methods": {"DSNP": ["credentials"], "DSNP@alt": ["credentials"]},
+            }
+        ),
+    )
+    starts = []
+    page.on(
+        "request", lambda r: r.method == "POST" and "/api/downloader/authentication/" in r.url and starts.append(r.url)
+    )
+    visit(
+        downstream, tmp_path, page, "services?signin=DSNP&return=%23%2Fseries", {**configured(tmp_path), "series": {}}
+    )
+    # the backend that needs it, not the first key: a worker's, so said where to sign in, not started here
+    expect(page.get_by_role("dialog")).to_contain_text("Sign in to Disney+ on the alt worker")
+    assert not starts
+    expect(page).to_have_url(re.compile(r"#/services$"))  # asked once: a reload does not ask again
+    expect(page.get_by_role("navigation").get_by_role("link", name="Services").first).to_have_attribute(
+        "aria-current", "page"
+    )
 
 
 def test_downloader_out_of_reach_is_the_screen(downstream, tmp_path, page: Page):
@@ -1205,7 +1283,7 @@ def test_a_redraw_keeps_focus_on_the_screen_and_leaves_it_elsewhere(downstream, 
     expect(add).to_be_visible()  # loaded, with no check running
     # a button the redraw takes away leaves focus on the heading; a link outside the screen keeps it
     for focused, kept in (
-        (add, page.get_by_role("heading", name="Services")),
+        (add, page.get_by_role("heading", name="Services", exact=True)),
         (series, series),
     ):
         running.append(True)
@@ -1271,7 +1349,7 @@ def test_what_services_did_is_heard_and_focus_returns(downstream, tmp_path, page
     apple.get_by_role("button", name=re.compile("Delete Cookies")).click()
     page.get_by_role("alertdialog").get_by_role("button", name="Delete").click()
     expect(live(page)).to_have_text("Cookies deleted")
-    expect(page.get_by_role("heading", name="Services")).to_be_focused()  # its row is gone
+    expect(page.get_by_role("heading", name="Services", exact=True)).to_be_focused()  # its row is gone
     apple.get_by_role("button", name="Sign In").click()
     page.get_by_role("dialog").get_by_label(SIGN_IN_PROMPT).fill("654321")
     page.get_by_role("dialog").get_by_role("button", name="Send").click()

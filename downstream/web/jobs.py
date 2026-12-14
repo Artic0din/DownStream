@@ -1655,7 +1655,8 @@ class JobStore:
 
     def set_child_submission(self, job_id: str, item_id: str, submission: Submission | None) -> DownstreamJob:
         def update(child: JobChild, _: StoreDocument) -> JobChild:
-            if submission is not None and child.submission is None and child.attempt_job_id is None:
+            # A new or replaced pending submission invalidates results tagged with the old generation.
+            if submission is not None and submission != child.submission and child.attempt_job_id is None:
                 return replace(
                     child,
                     submission=submission,

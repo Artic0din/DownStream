@@ -2777,6 +2777,28 @@ def test_authentication_setup_uses_a_configured_programme_url_when_the_series_ha
     assert calls == [("RTLP", None, True, {})]
 
 
+def test_authentication_setup_without_a_series_uses_the_services_defaults(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sync,
+        "read_file",
+        lambda: {"series": {}, "service_defaults": {"RTLP": {"options": {"--profile": "viewer"}}}},
+    )
+    calls = []
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call(
+        "auth.create_session",
+        lambda service, *, title_id=None, auth_only=False, options=None, policy=None: (
+            calls.append((service, title_id, auth_only, options))
+            or AuthSessionCreated(session_id="session-one", service=service, status=AuthStatus.AUTHENTICATING)
+        ),
+    )
+    sync.set_engine(fake.sync())
+
+    assert sync.start_authentication_setup("RTLP")["state"] == "authenticating"
+    assert calls == [("RTLP", None, True, {"profile": "viewer"})]
+
+
 def test_authentication_setup_waits_while_session_is_still_authenticating(tmp_path, monkeypatch):
     """Do not delete the session or finish setup while status is still 'authenticating' so login cookies finish saving."""
     sync = load(tmp_path, monkeypatch)
@@ -9648,6 +9670,21 @@ def test_a_ladder_that_trusts_its_steps_tries_a_codec_the_listing_lacks(tmp_path
     assert len(downloads) == 1  # without it: nothing outside what the service lists
 
 
+def test_missing_video_codec_matches_single_and_comma_separated_filters(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+
+    def failed(message, code="DOWNLOAD_ERROR"):
+        return sync.missing_video_codec(sync.JobFailed(message, error_code=code))
+
+    assert failed("Download failed: Show: There's no HEVC Video Track...")
+    assert failed("Download failed: Show: There's no DV, HDR10 Video Track...")
+    assert failed("Download failed: Show: There's no H.265, AV1 Video Track...")
+    assert failed("anything", code="TRACK_NOT_FOUND")
+    assert not failed("Download failed: Show: There's no DV, HDR10 Video Track...", code="AUTH_FAILED")
+    assert not failed("Download failed: Show: Every Video Track was excluded by -DV...")
+    assert not failed("Download failed: Show: No Video Track in 1000-2000kbps range...")
+
+
 def test_after_download_posts_the_episode_and_its_file_for_a_script(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     from types import SimpleNamespace
@@ -13501,11 +13538,11 @@ def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monke
     wait = coord.await_job_resume
 
     def resume(*args):
-        key, (started, _) = next(iter(sync.title_matches.items()))
+        key, (started, listed, _) = next(iter(sync.title_matches.items()))
         if change == "replaced":
-            sync.title_matches[key] = (started, fresh)
+            sync.title_matches[key] = (started, listed, fresh)
         else:
-            sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, old)
+            sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, listed, old)
         coord.pause_job("batch", False)
         return wait(*args)
 
@@ -13518,6 +13555,98 @@ def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monke
     else:
         assert sync.wrong_number(show, ep, "S01E01", run) is None
     assert len(calls) == (1 if change == "replaced" else 2)
+
+
+@pytest.mark.parametrize(
+    ("case", "probes", "resumes", "expected"),
+    [("failed", 2, 1, {}), ("repaused", 3, 2, {}), ("repaused_fresh", 3, 2, None)],
+)
+def test_failed_refresh_after_resume_keeps_the_conflict(tmp_path, monkeypatch, case, probes, resumes, expected):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual", batch="batch")
+    coord = run.coordinator
+    old = {"listed": ["S01E01"], "number_conflicts": [101]}
+    fresh = {"listed": ["S01E01"], "number_conflicts": []}
+    calls, resumed = [], []
+
+    def lookup(*_):
+        calls.append("probe")
+        if len(calls) == 1:
+            coord.pause_job("batch", True)
+            return old
+        if len(calls) == 2 and case != "failed":
+            coord.pause_job("batch", True)  # paused again during the refresh probe
+        if len(calls) == 3 and case == "repaused_fresh":
+            return fresh
+        raise RuntimeError("listing unavailable")
+
+    wait = coord.await_job_resume
+
+    def resume(*args):
+        resumed.append(args[1])
+        key, (started, *kept) = next(iter(sync.title_matches.items()))
+        sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, *kept)  # the pause outlived the listing
+        coord.pause_job("batch", False)
+        return wait(*args)
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    monkeypatch.setattr(coord, "await_job_resume", resume)
+    assert sync.wrong_number(show, ep, "S01E01", run) == expected
+    assert len(calls) == probes
+    assert resumed == ["batch"] * resumes
+    assert not coord.is_paused("batch")
+
+
+def test_failed_listing_refresh_keeps_the_prior_listing_for_the_series(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual")
+    old = {"listed": ["S01E01"], "number_conflicts": [101]}
+    calls = []
+
+    def lookup(*_):
+        calls.append("probe")
+        if len(calls) == 1:
+            return old
+        raise RuntimeError("listing unavailable")
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    assert sync.wrong_number(show, ep, "S01E01", run) == {}
+    key, (started, *kept) = next(iter(sync.title_matches.items()))
+    sync.title_matches[key] = (started - sync.TITLE_KEEP - 1, *kept)  # the listing expired
+    assert sync.wrong_number(show, ep, "S01E01", run) == {}  # the refresh fails: the prior listing stands
+    assert sync.wrong_number(show, ep, "S01E01", run) == {}  # kept for the series, not cached as a fresh None
+    assert len(calls) == 2
+
+
+def test_later_failed_refresh_does_not_outrank_an_earlier_successful_one(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    show = {"service": "RTLP", "title": "series"}
+    ep = episode(111, 1, 1)
+    run = sync.EpisodeRun(ep, show, "manual")
+    old = {"listed": ["S01E01"], "number_conflicts": [101]}
+    fresh = {"listed": ["S01E01"], "number_conflicts": []}
+    calls = []
+
+    def lookup(*_):
+        calls.append("probe")
+        if len(calls) == 1:
+            return old
+        if len(calls) == 2:  # while this refresh runs, a later-started one fails and finishes first
+            assert sync.service_listing(show, ep, run) == old
+            return fresh
+        raise RuntimeError("listing unavailable")
+
+    monkeypatch.setattr(sync, "find_by_title", lookup)
+    assert sync.service_listing(show, ep, run) == old
+    key, (checked, *rest) = next(iter(sync.title_matches.items()))
+    sync.title_matches[key] = (checked - sync.TITLE_KEEP - 1, *rest)  # the listing expired
+    assert sync.service_listing(show, ep, run) == fresh
+    assert sync.service_listing(show, ep, run) == fresh  # kept, and the failure's cooldown holds
+    assert len(calls) == 3
 
 
 def test_recovered_cancellation_does_not_free_worker_until_it_exits(tmp_path, monkeypatch):

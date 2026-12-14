@@ -84,6 +84,7 @@ class SEVEN(Service):
     GEOFENCE = ("AU",)
     AUTH_METHODS = ("pairing", "cookies")
     ANONYMOUS_SEARCH = True
+    ANONYMOUS_LIST_TITLES = True
     EPISODE_TITLE = re.compile(r"^(?P<number>\d+)\.\s*(?P<name>.+)$")
     GENERIC_EPISODE_TITLE = re.compile(r"^Episode\s+(?P<number>\d+)\s*-\s*.+$")
     ALT_TAG_EPISODE = re.compile(r"\bS\d+\s*E(?P<number>\d+)\b", re.IGNORECASE)

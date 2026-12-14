@@ -78,7 +78,7 @@ import threading
 import unicodedata
 import uuid
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterator, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -102,7 +102,7 @@ from downstream.downloader.core.engine import (
     get_default_engine,
     get_default_loop_bridge,
 )
-from downstream.downloader.core.placement import numbered_candidate, stage_beside
+from downstream.downloader.core.placement import fit_utf8_name, stage_beside
 from downstream.migration import legacy_web_config_path, resolve_env
 from downstream.web import i18n, jobs, options
 from downstream.web.cdm import NO_CDM
@@ -2071,11 +2071,11 @@ def _authentication_setup_control(service: str) -> tuple[dict, dict]:
     for _, control in configured_controls(config):
         if control.get("service") == service:
             return control, config
-    raise ValueError(f"Configure a {service} series before signing in")
+    return {"service": service}, config  # no series yet: the service's own and the global defaults sign it in
 
 
 def start_authentication_setup(service: str, backend: str = "") -> dict:
-    """Start or reuse one sign-in-only provider authentication session for a configured service."""
+    """Start or reuse one sign-in-only provider authentication session for a service."""
     if not AUTHENTICATION_SERVICE_RE.fullmatch(service) or (
         backend and not AUTHENTICATION_BACKEND_RE.fullmatch(backend)
     ):
@@ -4651,7 +4651,9 @@ def episode_lock(out: Path, *, covered: tuple[Path, ...] = (), wait_until: Calla
 # episodes of a job ask the same.
 find_by_title = None
 TITLE_KEEP = 15 * 60  # ponytail: one listing per series every 15 min; a fresher one only from the page
-title_matches: dict[tuple, tuple[float, dict | None]] = COORDINATOR.title_matches
+# (checked, listed, listing): checked starts the TITLE_KEEP wait, failed refreshes too; listed is when the kept
+# listing's probe started, so only a later-started listing replaces it
+title_matches: dict[tuple, tuple[float, float | None, dict | None]] = COORDINATOR.title_matches
 title_matches_lock = threading.Lock()
 
 
@@ -4669,28 +4671,25 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
     )
     with title_matches_lock:
         started = time.monotonic()
-        when, found = cache.get(tvdb, (None, None))
-    if when is None or started - when > TITLE_KEEP:
+        checked, _, found = cache.get(tvdb, (None, None, None))
+    if checked is None or started - checked > TITLE_KEEP:
         if find_by_title is None:
             return None
         try:
             with on_coordinator(None if coord is COORDINATOR else coord):
                 found = find_by_title(show, ep)
-        except Exception as e:  # a listing that fails changes nothing: the episode is asked for by its number
+        except Exception as e:  # a listing that fails keeps the one before; with none, the number is asked as is
             run.say(f"Could not list {show['service']}'s episodes: {e}")
             found = None
-        # Fetch outside the lock. If another probe started later and already finished,
-        # use its decision for this download as well as the next one.
+        # Fetched outside the lock, so another probe may have finished meanwhile: the newest-started listing wins,
+        # and a failure only restarts the wait, keeping whichever listing is there.
         with title_matches_lock:
-            current, newer = cache.get(tvdb, (None, None))
-            # A failed fetch must not discard another concurrent probe's successful result.
-            if (
-                current is not None
-                and newer is not None
-                and (current >= started or (found is None and current != when))
-            ):
+            checked, listed, newer = cache.get(tvdb, (None, None, None))
+            checked = started if checked is None else max(checked, started)
+            if found is None or (listed is not None and listed >= started):
+                cache[tvdb] = (checked, listed, newer)
                 return newer
-            cache[tvdb] = (started, found)
+            cache[tvdb] = (checked, started, found)
     return found
 
 
@@ -4717,8 +4716,11 @@ def wrong_number(show: dict, ep: dict, asked: str, run) -> dict | None:
             run.id, batch, lambda: (child := run.durable_child()) is None or child.state in jobs.ACTIVE_CHILD_STATES
         ):
             raise JobFailed("Stopped before it started", "cancelled")
-        # A long pause can outlive the listing, or another probe may have replaced it.
-        found = service_listing(show, ep, run)
+        # A long pause can outlive the listing, or another probe may have replaced it; a failed refresh keeps
+        # what the listing said before the pause rather than asking the number as if nothing were in the way.
+        refreshed = service_listing(show, ep, run)
+        if refreshed is not None:
+            found = refreshed
     if not found:
         return None
     hit = (found.get("available") or {}).get(ep["id"])
@@ -6661,7 +6663,7 @@ def missing_video_codec(error: JobFailed | EngineError) -> bool:
     """A single title with a missing codec ends as a download error in the embedded worker."""
     code = getattr(error, "error_code", "")
     return code == "TRACK_NOT_FOUND" or (
-        code == "DOWNLOAD_ERROR" and bool(re.search(r"There's no [A-Za-z0-9_.-]+ Video Track[.]{3}", str(error)))
+        code == "DOWNLOAD_ERROR" and bool(re.search(r"There's no [A-Za-z0-9_., -]+ Video Track[.]{3}", str(error)))
     )
 
 
@@ -8205,6 +8207,34 @@ def _staging_root(coord: JobCoordinator) -> Path:
     return _coord_downloads(coord).resolve() / ".downstream-staging"
 
 
+def _unpublished_marker(coord: JobCoordinator, child: jobs.JobChild) -> Path:
+    """Written before a child downloads and removed once its output is delivered.
+
+    Downloader records its completion receipt before DownStream publishes, so a marker left behind means a receipt
+    may exist for output that never arrived. Writing it up front leaves nothing to write when publication fails.
+    """
+    return _staging_root(coord) / f".unpublished-{hashlib.sha256(child.id.encode()).hexdigest()[:32]}"
+
+
+def _delivered(coord: JobCoordinator, child: jobs.JobChild) -> None:
+    with contextlib.suppress(OSError):  # a marker left behind only makes the next attempt download again
+        _unpublished_marker(coord, child).unlink(missing_ok=True)
+
+
+def _keep_both_stem(dst: Path, tails: list[str], claimed: Container[Path]) -> str:
+    """First ``<stem> (n)`` free for ``dst`` and for each companion ``<stem> (n)<tail>``, cut to fit the longest name."""
+    ends = [dst.suffix, *tails]
+    longest = max(ends, key=lambda end: len(end.encode()))
+    n = 1
+    while len((tail := f" ({n}){longest}").encode()) < 255:
+        fitted = fit_utf8_name(dst.stem, tail)
+        stem = fitted[: len(fitted) - len(longest)]
+        if not any((p := dst.with_name(stem + end)).exists() or p.is_symlink() or p in claimed for end in ends):
+            return stem
+        n += 1
+    raise JobFailed(f"Destination file already exists: {dst.name}")
+
+
 def _staging_has_files(staging: Path) -> bool:
     try:
         return staging.is_dir() and any(staging.iterdir())
@@ -8347,9 +8377,8 @@ def _publish_staged_direct_outputs(
     prefix = remote_staging.replace("\\", "/").rstrip("/") + "/"
     local_prefix = str(staging).replace("\\", "/").rstrip("/") + "/"
     resolved_prefix = str(staging_resolved).replace("\\", "/").rstrip("/") + "/"
-    staged_entries: list[tuple[Path, Path]] = []
+    staged_entries: list[tuple[Path, Path, bool]] = []
     seen_rel: set[Path] = set()
-    found_video = False
     for raw_name in files:
         norm = str(raw_name).replace("\\", "/")
         rel_text = norm
@@ -8377,8 +8406,7 @@ def _publish_staged_direct_outputs(
         if rel_path in seen_rel:
             continue
         seen_rel.add(rel_path)
-        found_video |= _is_direct_video_file(src, no_mux=no_mux)
-        staged_entries.append((rel_path, src))
+        staged_entries.append((rel_path, src, _is_direct_video_file(src, no_mux=no_mux)))
     # Also publish validated auxiliary outputs written into staging (subtitle sidecars, --include-sample).
     for dirpath, dirnames, filenames in os.walk(staging_resolved, followlinks=False):
         cur = Path(dirpath)
@@ -8396,9 +8424,8 @@ def _publish_staged_direct_outputs(
             if rel_path in seen_rel:
                 continue
             seen_rel.add(rel_path)
-            found_video |= _is_direct_video_file(src, no_mux=no_mux)
-            staged_entries.append((rel_path, src))
-    if require_video and not found_video:
+            staged_entries.append((rel_path, src, _is_direct_video_file(src, no_mux=no_mux)))
+    if require_video and not any(is_video for *_, is_video in staged_entries):
         raise JobFailed("Downloader reported no expected file in the output directory")
 
     downloads_root = _coord_downloads(coord)
@@ -8410,7 +8437,7 @@ def _publish_staged_direct_outputs(
     lock_dirs = sorted(
         {
             target_resolved,
-            *((target_resolved / rel_path.parent) for rel_path, _ in staged_entries),
+            *((target_resolved / rel_path.parent) for rel_path, *_ in staged_entries),
         },
         key=lambda p: str(p),
     )
@@ -8420,10 +8447,22 @@ def _publish_staged_direct_outputs(
         run.verify_ownership()
         target_dir = jobs.direct_output_path(str(out), downloads_root)
         planned: list[tuple[Path, Path, Path]] = []
-        claimed_dsts: set[Path] = set()
+        # Destination -> the staged file that will be written there.
+        claimed_dsts: dict[Path, Path] = {}
         skipped_count = 0
-        for rel_path, src in staged_entries:
+        # A sidecar or standalone track named after a video (movie.en.srt) goes with the number keep_both gives it.
+        videos = [rel for rel, _, is_video in staged_entries if is_video]
+        owner_of: dict[Path, Path] = {}
+        for rel, _, is_video in staged_entries:
+            owners = [v for v in videos if v.parent == rel.parent and rel.name.startswith(f"{v.stem}.")]
+            if owners and not is_video:
+                owner_of[rel] = max(owners, key=lambda v: len(v.stem))
+        numbered_stems: dict[Path, str] = {}
+        for rel_path, src, _ in sorted(staged_entries, key=lambda entry: not entry[2]):
             dst = target_dir / rel_path
+            if (owner := owner_of.get(rel_path)) in numbered_stems:
+                dst = dst.with_name(numbered_stems[owner] + rel_path.name[len(owner.stem) :])
+            tails = [rel.name[len(rel_path.stem) :] for rel, video in owner_of.items() if video == rel_path]
             parent = target_dir
             for part in rel_path.parts[:-1]:
                 parent = parent / part
@@ -8433,8 +8472,9 @@ def _publish_staged_direct_outputs(
                 raise JobFailed(f"Destination path is invalid: {dst.name}")
             if dst.is_dir() and not dst.is_symlink():
                 raise JobFailed(f"Destination path is a directory: {dst.name}")
-            exists = dst.exists() or dst.is_symlink() or dst in claimed_dsts
-            if exists:
+            # Under keep_both a video and its companions are numbered together when any of their names is taken.
+            group = [dst, *(dst.with_name(dst.stem + t) for t in tails)] if effective_policy == "keep_both" else [dst]
+            if any(p.exists() or p.is_symlink() or claimed_dsts.get(p, rel_path) != rel_path for p in group):
                 if effective_policy == "skip":
                     skipped_count += 1
                     skipped_list = run.card.get("skipped_files")
@@ -8445,15 +8485,16 @@ def _publish_staged_direct_outputs(
                         skipped_list.append(str(dst))
                     continue
                 if effective_policy == "keep_both":
-                    n = 1
-                    candidate = numbered_candidate(dst, n)
-                    while candidate.exists() or candidate.is_symlink() or candidate in claimed_dsts:
-                        n += 1
-                        candidate = numbered_candidate(dst, n)
-                    dst = candidate
+                    numbered_stems[rel_path] = _keep_both_stem(dst, tails, claimed_dsts)
+                    dst = dst.with_name(numbered_stems[rel_path] + dst.suffix)
                 elif effective_policy != "replace":
                     raise JobFailed(f"Destination file already exists: {dst.name}")
-            claimed_dsts.add(dst)
+            claimed_dsts[dst] = rel_path
+            if effective_policy == "keep_both":
+                # Hold the companions' names now so a later video group cannot take them first.
+                for rel, video in owner_of.items():
+                    if video == rel_path:
+                        claimed_dsts[dst.with_name(dst.stem + rel.name[len(rel_path.stem) :])] = rel
             planned.append((rel_path, src, dst))
 
         if not planned and skipped_count:
@@ -8535,9 +8576,17 @@ def _submit_direct(
     )
     if child.request.selector:
         payload["wanted"] = [child.request.selector]
+    marker = _unpublished_marker(coord, child)
+    if marker.exists():
+        payload["force"] = True  # an undelivered attempt's completion receipt would skip this download
     run.card["command"] = options.command_line(payload)
     run.save()
     try:
+        try:
+            marker.touch()
+        except OSError as exc:
+            run.failure_stage = "storage"
+            raise JobFailed(f"Could not prepare the download: {no_credentials(exc)}") from exc
         is_remote_worker = not _is_builtin_backend(backend_name, coord)
         files = (
             run_job_retrying(payload, run, backend=backend_name) if is_remote_worker else run_job_retrying(payload, run)
@@ -8651,6 +8700,7 @@ def run_direct_child(
                                 no_mux=no_mux or bool(run.card.get("effective_no_mux")),
                                 policy=existing_policy,
                             )
+                            _delivered(coord, child)
                             run.finish(outcome, "", "")
                             return
                         skipped_files = run.card.get("skipped_files") or []
@@ -8671,6 +8721,7 @@ def run_direct_child(
                                 no_mux=no_mux or bool(run.card.get("effective_no_mux")),
                                 skipped_titles=run.card.get("skipped_titles") or [],
                             )
+                        _delivered(coord, child)
                         run.finish(outcome, cause, detail)
                         return
                     finally:
@@ -8682,6 +8733,7 @@ def run_direct_child(
             outcome, cause, detail = _submit_direct(
                 run, request, child, out, require_video=require_video, no_mux=no_mux
             )
+            _delivered(coord, child)
             run.finish(outcome, cause, detail)
         except jobs.AttemptConflict as error:
             run.finish("stale", no_credentials(error))

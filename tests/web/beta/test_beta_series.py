@@ -19,6 +19,7 @@ from beta_harness import (
     PASTED_TITLE,
     SEEDED,
     SERIES,
+    SIGN_IN_PROMPT,
     SONARR_KEY,
     SONARR_URL,
     assert_accessible,
@@ -1241,3 +1242,163 @@ def test_combined_file_preview(downstream, tmp_path, screen):
         expect(screen.locator(f'[data-ep="{episode_id}"]')).to_contain_text("S01E03-E04")
     expect(on_screen(screen, "S01E01-E02")).to_have_count(0)
     assert_accessible(screen)
+
+
+def test_the_library_is_as_it_was_left_when_back_from_a_series(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen)
+    expect(screen.locator(".tile .count").first).to_have_text(
+        re.compile(r"^\d+ missing$")
+    )  # a count says what it counts
+    screen.get_by_label("Show").select_option(label="Not Managed")
+    expect(heading(screen, "Managed")).to_have_count(0)
+    screen.get_by_role("button", name="List").click()
+    expect(screen.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+    if not screen.get_by_role("search").first.is_visible():  # a phone opens its search
+        screen.get_by_role("button", name="Search").click()
+    screen.get_by_role("searchbox").locator("visible=true").fill("long")
+    screen.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    assert_accessible(screen)
+    screen.set_viewport_size({"width": screen.viewport_size["width"], "height": 300})  # short enough to scroll
+    top = screen.locator(".scroll").evaluate("el => (el.scrollTop = 40, el.scrollTop)")
+    assert top > 0
+    screen.evaluate("location.hash = '#/series/900002'")  # as a tap does, with no scroll on the way
+    expect(heading(screen, "The Long Field")).to_be_visible()
+    screen.go_back()
+    expect(screen.get_by_label("Show")).to_have_value("off")
+    expect(screen.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+    expect(screen.get_by_role("searchbox").locator("visible=true")).to_have_value("long")  # in sight on a phone too
+    expect(screen.get_by_role("link", name=re.compile("The Long Field"))).to_be_visible()
+    expect(screen.get_by_role("link", name=re.compile("Harbor Lights"))).to_have_count(0)
+    expect(screen.locator(".scroll")).to_have_js_property("scrollTop", top)
+    screen.get_by_role("searchbox").locator("visible=true").fill("nothing like it")
+    screen.get_by_role("button", name="Clear Search").click()  # clears the filter too: nothing applied unseen
+    expect(screen.get_by_label("Show")).to_have_value("")
+    expect(screen.get_by_role("link", name=re.compile("Harbor Lights"))).to_be_visible()
+
+
+def test_a_service_waiting_on_a_sign_in_leads_there_and_back(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    state = page.request.get(f"{server.url}/api/state").json()
+    state["authentication"]["ATVP"] = {**state["authentication"].get("ATVP", {}), "needs_user_action": True}
+    page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Needs Sign-In")
+    expect(page.locator(".feature")).to_contain_text("Needs Sign-In")  # before what downloads or airs next
+    assert_accessible(page)
+    page.locator(".feature").get_by_role("link", name="Sign In").click()
+    expect(page).to_have_url(re.compile(r"#/services$"))
+    expect(page.get_by_role("heading", name="Services", exact=True)).to_be_visible()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label(SIGN_IN_PROMPT).fill("654321")  # the sign-in opens by itself
+    sheet.get_by_role("button", name="Send").click()
+    expect(page).to_have_url(re.compile(r"#/series$"), timeout=5_000)
+    expect(heading(page, "Managed")).to_be_visible()
+
+
+def test_series_reload_preserves_filter_and_narrow_clear_focuses_select(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(f"{server.url}/#/series")
+    page.get_by_label("Show").select_option("miss")
+    page.get_by_role("button", name="List").click()
+    page.reload()
+    expect(page.get_by_label("Show")).to_have_value("miss")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile("^The Long Field"))).to_have_count(0)
+    expect(page.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".grid.list")).to_be_visible()
+    page.get_by_label("Show").select_option("need")
+    expect(page.get_by_role("button", name="Clear Filters")).to_be_visible()
+    page.get_by_role("button", name="Clear Filters").click()
+    expect(page.get_by_label("Show")).to_be_focused()
+    expect(page.get_by_label("Show")).to_have_value("")
+
+
+def test_service_filter_counts_a_season_pages_service(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900001]["season_pages"] = {"2": {"url": "harbor-lights-2", "service": "DSNP"}}
+    server = signed_in(downstream, tmp_path, page, config)
+    page.goto(f"{server.url}/#/series")
+    page.get_by_label("Service", exact=True).select_option("DSNP")  # no series has it as its own service
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile("^The Long Field"))).to_have_count(0)
+
+
+def test_needs_attention_updates_when_live_prompt_arrives(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    live_card = {
+        "id": "run-prompt",
+        "tvdbId": 900001,
+        "series": "Harbor Lights",
+        "sxxeyy": "S01E03",
+        "prompt": {"id": "p1", "text": "Enter code", "service": "ATVP"},
+    }
+    held = []
+    page.route(
+        re.compile(r"/api/runs/live$"),
+        lambda route: held.append(route),
+    )
+    page.goto(f"{server.url}/#/series")
+    page.get_by_label("Show").select_option("need")
+    expect(on_screen(page, "No Matching Series")).to_be_visible()
+    wait_until(lambda: bool(held))
+    held.pop(0).fulfill(body=f"data: {json.dumps([live_card])}\n\n", content_type="text/event-stream")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+
+
+def test_malformed_series_session_state_falls_back_cleanly(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    page.add_init_script("sessionStorage.setItem('ds:series:state', '{bad json');")
+    page.goto(f"{server.url}/#/series")
+    expect(heading(page, "Managed")).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
+
+
+def _with_state(page, server, change):
+    state = page.request.get(f"{server.url}/api/state").json()
+    change(state)
+    page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
+
+
+def test_a_season_pages_service_waiting_on_a_sign_in_needs_attention(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900001]["season_pages"] = {"2": {"url": "harbor-lights-2", "service": "DSNP"}}
+    server = signed_in(downstream, tmp_path, page, config)
+    _with_state(page, server, lambda s: s["authentication"].update(DSNP={"needs_user_action": True}))
+    page.goto(f"{server.url}/#/series")
+    feature = page.locator(".feature")
+    expect(feature).to_contain_text("Needs Sign-In")
+    expect(feature).to_contain_text("Disney+")  # the season page's service, not the series' own
+    expect(feature.get_by_role("link", name="Sign In")).to_have_attribute("href", re.compile(r"\?signin=DSNP&"))
+    page.get_by_label("Show").select_option("need")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Needs Sign-In")
+
+
+def test_a_worker_waiting_on_a_sign_in_says_where_to_sign_in(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    _with_state(page, server, lambda s: s["authentication"].update({"ATVP@alt": {"needs_user_action": True}}))
+    starts = []
+    page.on(
+        "request", lambda r: r.method == "POST" and "/api/downloader/authentication/" in r.url and starts.append(r.url)
+    )
+    page.goto(f"{server.url}/#/series")
+    page.locator(".feature").get_by_role("link", name="Sign In").click()
+    expect(page).to_have_url(re.compile(r"#/services$"))
+    sheet = page.get_by_role("dialog")
+    expect(sheet).to_contain_text("Sign in to Apple TV+ on the alt worker")  # not a Services screen with nothing open
+    page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    assert_accessible(page)
+    assert not starts  # this server cannot sign a worker in, so it does not try
+    sheet.get_by_role("button", name="Done").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+
+
+def test_a_failing_series_is_featured(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    _with_state(page, server, lambda s: s.update(health={"900001": {"failing": 3, "cause": "Licence refused"}}))
+    page.goto(f"{server.url}/#/series")
+    feature = page.locator(".feature")
+    expect(feature).to_contain_text("Failing")  # before what downloads or airs next
+    expect(feature).to_contain_text("Licence refused")
+    expect(feature.get_by_role("link", name="Open Series")).to_have_attribute("href", "#/series/900001")
+    assert_accessible(page)
