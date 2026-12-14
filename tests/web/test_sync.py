@@ -13652,3 +13652,47 @@ def test_finalize_combined_filename_is_idempotent(tmp_path, monkeypatch):
     assert [c for c in calls if isinstance(c, list) and c[0] == "mkvpropedit"] == [
         ["mkvpropedit", "-q", str(renamed), "--edit", "info", "--set", "title=Show S01E01-E02 Pilot"]
     ]
+
+
+@responses.activate
+def test_wait_for_import_repolls_partial_combined_group_until_settled(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync.time, "sleep", lambda _s: None)
+    out = tmp_path / "dl"
+    out.mkdir()
+    (out / "Show.S01E01-E02.mkv").touch()
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    sonarr_sees_folder()
+    responses.post(f"{SONARR}/api/v5/command", json={"id": 1})
+    responses.get(f"{SONARR}/api/v5/command/1", json={"status": "completed"})
+    polls = {"102": 0}
+
+    def ep_status(ep_id):
+        if ep_id == 102:
+            polls["102"] += 1
+            file_id = 88 if polls["102"] >= 3 else 0
+            return 200, {}, json.dumps({"hasFile": bool(file_id), "episodeFileId": file_id})
+        file_id = 88 if polls["102"] >= 1 else 0
+        return 200, {}, json.dumps({"hasFile": bool(file_id), "episodeFileId": file_id})
+
+    for n in (101, 102):
+        responses.add_callback(responses.GET, f"{SONARR}/api/v5/episode/{n}", callback=lambda _r, eid=n: ep_status(eid))
+
+    sync.import_episode(first, out, covered=[first, second])
+    assert polls["102"] == 3
+
+
+@responses.activate
+def test_combined_explicit_replace_not_skipped_by_imported_meanwhile(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    first = {**episode(111, 1, 1), "hasFile": True, "episodeFileId": 16}
+    second = {**episode(111, 1, 2), "hasFile": True, "episodeFileId": 16}
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    sync.imported_at["", first["id"]] = sync.time.monotonic() + 1
+    calls = []
+    monkeypatch.setattr(sync, "run_job_retrying", lambda payload, *_a, **_kw: calls.append(payload) or [])
+    monkeypatch.setattr(sync, "import_episode", lambda *_a, **_kw: None)
+    config = {"series": {111: {"service": "RTLP", "title": "https://rtl/show", "episode_map": {"S01E02": "S01E01"}}}}
+
+    sync.sync(config, {}, [first], replace=True, manual=True, kind="upgrade")
+    assert len(calls) == 1

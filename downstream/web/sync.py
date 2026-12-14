@@ -6517,7 +6517,13 @@ def import_episode(
             )
             try:
                 if len(group) > 1:
-                    wait_for_import(ep, r.json().get("id"), old_file, before=before)
+                    wait_for_import(
+                        ep,
+                        r.json().get("id"),
+                        old_file,
+                        before=before,
+                        settle_polls=IMPORT_SETTLE_POLLS,
+                    )
                 else:
                     wait_for_import(ep, r.json().get("id"), old_file)
                 return
@@ -6567,7 +6573,14 @@ def imported_file(before: dict[int, int | None], *, settle_polls: int = 0) -> in
     return None
 
 
-def wait_for_import(ep: dict, command_id: int | None, old_file: int | None, *, before: dict | None = None) -> None:
+def wait_for_import(
+    ep: dict,
+    command_id: int | None,
+    old_file: int | None,
+    *,
+    before: dict | None = None,
+    settle_polls: int = 0,
+) -> None:
     """Follow Sonarr's import to its end and check the episode got the new file: asking is not
     importing (a full disk, a permission, a path Sonarr cannot reach all fail quietly)."""
     if not command_id:
@@ -6591,7 +6604,7 @@ def wait_for_import(ep: dict, command_id: int | None, old_file: int | None, *, b
     if command.get("status") != "completed":
         why = command.get("exception") or command.get("message") or command.get("status")
         raise RuntimeError(f"Sonarr's import failed: {why}")
-    file_id = imported_file(before or {ep["id"]: old_file})
+    file_id = imported_file(before or {ep["id"]: old_file}, settle_polls=settle_polls)
     trace(f"Sonarr's import done: {command.get('message') or 'completed'}; episode file {file_id}")
     if not file_id:
         raise NoNewFile(
@@ -8100,8 +8113,8 @@ def _run_episodes_in_context(
                 if len(group) > 1:
                     with coord.jobs_lock:
                         grouped.update(m["id"] for m in group)
-                if imported_map.get(((instance() or {}).get("name", ""), ep["id"]), 0) > started and (
-                    not replace or len(group) > 1
+                if (
+                    imported_map.get(((instance() or {}).get("name", ""), ep["id"]), 0) > started and not replace
                 ):  # a release burst got it since the list was made
                     print(f"{label}: imported meanwhile, nothing to download")
                     if batch and durable:
