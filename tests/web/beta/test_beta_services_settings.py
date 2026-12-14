@@ -1646,7 +1646,7 @@ def test_sonarr_instant_updates_connects_saved_instance(downstream, tmp_path, sc
 
 
 def test_radarr_is_tested_and_saved_in_settings_without_its_key_coming_back(downstream, tmp_path, page: Page):
-    server = visit(downstream, tmp_path, page, "settings")
+    server = visit(downstream, tmp_path, page, "settings/connections")  # beside Sonarr (#196)
     radarr = page.get_by_role("region", name="Radarr")
     radarr.get_by_label("URL").fill("http://radarr-down.test:7878")
     radarr.get_by_label("API Key").fill(RADARR_KEY)
