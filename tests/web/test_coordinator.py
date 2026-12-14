@@ -288,6 +288,7 @@ def test_web_coordinator_registers_all_background_loops(tmp_path: Path, monkeypa
         "watch_updates",
         "watch_backups",
         "watch_queue",
+        "watch_deferred_retries",
         "watch_sonarr_events",
     }
     assert set(web.COORDINATOR.loops.names()) == expected
@@ -448,6 +449,7 @@ def test_build_app_accepts_isolated_coordinator(tmp_path: Path, monkeypatch: pyt
     assert all(sub["engine"] is fake for sub in app._subapps if "engine" in sub)
     assert web.COORDINATOR is not isolated
     assert "watch_queue" in isolated.loops.names()
+    assert "watch_deferred_retries" in isolated.loops.names()
 
 
 def test_config_store_hand_edit_immediately_after_write_triggers_reload_and_freezes_nested(tmp_path: Path):

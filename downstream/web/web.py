@@ -10855,11 +10855,104 @@ def file_changed(found_for: dict[int, int]) -> str:
     )
 
 
+# Retry Later's cooling-off: an episode a service did not have yet is often there within the hour
+RETRY_LATER_SECONDS = 3600
+_DEFERRED_LOCK = threading.Lock()
+
+
+def _deferred_file(coord: JobCoordinator | None = None) -> Path:
+    return (coord or _coordinator()).data_dir() / "deferred_retries.json"
+
+
+def deferred_retries(coord: JobCoordinator | None = None) -> list[dict]:
+    """The episodes Retry Later put off: {"episode", "sonarr", "batch", "at"}, `at` in epoch seconds."""
+    entries = read_json(_deferred_file(coord), [])
+    return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+
+def _keep_deferred(coord: JobCoordinator | None, keep: Callable[[dict], bool], add: Sequence[dict] = ()) -> list[dict]:
+    """Rewrite the put-off episodes: those `keep` says plus `add`; returns those dropped."""
+    path = _deferred_file(coord)
+    with _DEFERRED_LOCK:
+        entries = read_json(path, [], strict=True)
+        entries = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+        kept = [e for e in entries if keep(e)]
+        if add or len(kept) != len(entries):
+            write_atomic(path, json.dumps([*kept, *add]))
+    return [e for e in entries if e not in kept]
+
+
+def defer_retry(body: dict, coord: JobCoordinator | None = None) -> float:
+    """Retry Later: one episode retried once RETRY_LATER_SECONDS pass (watch_deferred_retries), not now."""
+    ids, batch, sonarr = body.get("episodeIds"), body.get("batch", ""), body.get("sonarr", "")
+    if (
+        body.keys() - {"episodeIds", "retry", "defer", "batch", "sonarr"}
+        or body.get("retry") is not True
+        or not (isinstance(ids, list) and len(ids) == 1 and type(ids[0]) is int and ids[0] > 0)
+    ):
+        raise web.HTTPBadRequest(text="Only a retry of one episode can wait")
+    if not isinstance(batch, str) or (batch and not BATCH_ID.fullmatch(batch)):
+        raise web.HTTPBadRequest(text=UNKNOWN_JOB)
+    if not isinstance(sonarr, str):
+        raise web.HTTPBadRequest(text="Choose a Sonarr instance by name")
+    at = time.time() + RETRY_LATER_SECONDS
+    entry = {"episode": ids[0], "sonarr": sonarr, "batch": batch, "at": at}
+    _keep_deferred(coord, lambda e: (e.get("sonarr"), e.get("episode")) != (sonarr, ids[0]), [entry])
+    return at
+
+
+async def run_due_retries(coord: JobCoordinator | None = None, now: float | None = None) -> None:
+    """Retry each put-off episode now due, as its Retry would; one refused for want of room waits for the next look."""
+    now = time.time() if now is None else now
+    due = await asyncio.to_thread(
+        _keep_deferred, coord, lambda e: not (isinstance(e.get("at"), (int, float)) and e["at"] <= now)
+    )
+    for entry in due:
+        body = {
+            "episodeIds": [entry.get("episode")],
+            "retry": True,
+            **({"batch": entry["batch"]} if entry.get("batch") else {}),
+            **({"sonarr": entry["sonarr"]} if entry.get("sonarr") else {}),
+        }
+        try:
+            await _submit_download(coord or _coordinator(), body)
+        except web.HTTPTooManyRequests:
+            await asyncio.to_thread(_keep_deferred, coord, lambda e: True, [entry])
+        except Exception as error:
+            print(
+                f"Could not retry episode {entry.get('episode')} later: {no_credentials(getattr(error, 'text', None) or str(error))}",
+                flush=True,
+            )
+
+
+async def watch_deferred_retries(coordinator: JobCoordinator | None = None):
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await run_due_retries(coordinator)
+        except (OSError, ValueError) as e:
+            print(f"Could not read the episodes to retry later: {no_credentials(e)}", flush=True)
+
+
 async def _download(request):
     coord = _coordinator(request)
+    body = await json_object(request)
+    if body.get("defer") is True:
+        at = await asyncio.to_thread(defer_retry, body, coord)
+        return web.json_response({"deferred": True, "retry_at": at})
+    response = await _submit_download(coord, body)
+    ids, sonarr = body.get("episodeIds"), body.get("sonarr", "")
+    if isinstance(ids, list) and isinstance(sonarr, str):  # tried now: no longer put off
+        with suppress(OSError):  # the download is admitted all the same; a stale entry's retry is then a duplicate
+            await asyncio.to_thread(
+                _keep_deferred, coord, lambda e: not (e.get("sonarr") == sonarr and e.get("episode") in ids)
+            )
+    return response
+
+
+async def _submit_download(coord: JobCoordinator, body: dict):
     is_default = _is_default_coord(coord)
     coord_kw = {} if is_default else {"coordinator": coord}
-    body = await json_object(request)
     if DIRECT_ONLY_KEYS.intersection(body) and SONARR_KEYS.intersection(body):
         raise web.HTTPBadRequest(text="Choose a direct or a Sonarr download")
     if not SONARR_KEYS.intersection(body) and (DIRECT_KEYS.intersection(body) or body.get("retry") is True):
@@ -12788,6 +12881,11 @@ async def runs(request):
     )
     if request.query.get("live"):
         cards = [c for c in cards if c.get("outcome") == "running"]
+    elif cards and (later := await asyncio.to_thread(deferred_retries, coord)):  # Retry Later's time on its cards
+        at = {(e.get("sonarr") or "", e.get("episode")): e.get("at") for e in later}
+        cards = [
+            {**c, "retry_at": t} if (t := at.get((c.get("instance") or "", c.get("episodeId")))) else c for c in cards
+        ]
     return web.json_response(cards)
 
 
@@ -14618,6 +14716,7 @@ _BACKGROUND_LOOPS = (
     ("watch_updates", watch_updates),
     ("watch_backups", watch_backups),
     ("watch_queue", watch_queue),
+    ("watch_deferred_retries", watch_deferred_retries),
     ("watch_sonarr_events", watch_sonarr_events),
 )
 
@@ -14634,6 +14733,8 @@ def register_background_loops(coordinator: JobCoordinator, *, overwrite: bool = 
             coordinator.loops.register(loop_name, functools.partial(watch_queue, coordinator))
         elif loop_name == "watch_alerts":
             coordinator.loops.register(loop_name, functools.partial(watch_alerts, coordinator))
+        elif loop_name == "watch_deferred_retries":
+            coordinator.loops.register(loop_name, functools.partial(watch_deferred_retries, coordinator))
         else:
             coordinator.loops.register(loop_name, loop_fn)
 
@@ -14668,6 +14769,10 @@ def build_app(**options) -> web.Application:
             explicit_coordinator.loops.register("watch_queue", functools.partial(watch_queue, explicit_coordinator))
         if "watch_alerts" not in explicit_coordinator.loops.names():
             explicit_coordinator.loops.register("watch_alerts", functools.partial(watch_alerts, explicit_coordinator))
+        if "watch_deferred_retries" not in explicit_coordinator.loops.names():
+            explicit_coordinator.loops.register(
+                "watch_deferred_retries", functools.partial(watch_deferred_retries, explicit_coordinator)
+            )
     explicit_engine = options.get("engine")
     if explicit_engine is None and explicit_coordinator is not None:
         explicit_engine = explicit_coordinator.async_engine
