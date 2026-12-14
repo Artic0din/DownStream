@@ -1,4 +1,4 @@
-/* The Schedule (#/schedule): its week pager, the airings by day, Next Sync beside them from 680px, the hidden sheet's rows */
+/* The Schedule (#/schedule): its week pager, the airings by day, Next Sync beside them from 920px, the hidden sheet's rows */
 .weekbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); margin: calc(-1 * var(--s3)) 0 var(--s3); }
 .pager { display: flex; align-items: center; gap: var(--s1); }
 .pager .pg { min-width: 7.5em; text-align: center; font: 600 var(--t-sub)/1 var(--font); }
@@ -17,17 +17,18 @@
 .air.dim img { opacity: 0.55; } .air.dim .t { color: var(--label-2); }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) { .air img { transition: scale var(--d2) var(--ease); } .air:hover img { scale: 1.04; } }
 .cell.late { grid-template-columns: minmax(0, 1fr) auto; }
+.cell.late:has(> :is(.btn, .status)) { grid-template-columns: minmax(0, 1fr); gap: var(--s2); }  /* its action under the words, which keep the width */
+.late > :is(.btn, .status) { justify-self: start; margin-left: calc(72px + var(--s3)); }
 .late-go { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s3); align-items: center; min-width: 0; }
 .late .thumb { width: 72px; } .late .when { white-space: nowrap; }
-.late .s.warn { color: var(--warn); font-weight: 600; }
+.late .s.warn { color: var(--warn); font-weight: 600; } .sync .sec > .warn { margin-right: auto; }  /* the late count by the heading, the time at the end */
 @container main (min-width: 680px) {
-  .sched { grid-template-columns: minmax(0, 1fr) 264px; align-items: start; }
-  .sched > .sync { grid-area: 1 / 2; position: sticky; top: var(--s5); }
   .airs { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--s5) var(--s4); }
-  .sync .late .thumb { width: 56px; }  /* keeps 136 px for the late row's text in the narrower column, as 72 px does at 280 */
   .air { grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--s2); }  /* a taller neighbour moves no words */
 }
-@container main (min-width: 760px) {
-  .sched { grid-template-columns: minmax(0, 1fr) 280px; } .airs { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } .sync .late .thumb { width: 72px; }
+@container main (min-width: 760px) { .airs { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } }
+@container main (min-width: 920px) {  /* narrower, beside the days, a late row's title had room for five letters */
+  .sched { grid-template-columns: minmax(0, 1fr) 360px; align-items: start; }
+  .sched > .sync { grid-area: 1 / 2; position: sticky; top: var(--s5); }
 }
 @container app (min-width: 800px) { .pager .icon-btn { width: 36px; height: 36px; } }

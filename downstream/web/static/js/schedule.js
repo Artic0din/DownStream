@@ -49,13 +49,14 @@ const lateSonarr = e => e.instance || e.sonarr || (series(e).id == null ? S?.son
 const late = (list, sent) => `<div class="group">${list.length ? list.map(e => {
   const sn = lateSonarr(e), k = `${sn}:${e.episodeId}`;
   return `<div class="cell lead late">
-  <a class="late-go" href="${e.run ? `#/downloads/log/${esc(e.run)}` : `#/series/${e.tvdbId}`}">${thumb(series(e))}<div><div class="t ell">${esc(e.series)}</div>
+  <a class="late-go" href="${e.run ? `#/downloads/log/${esc(e.run)}` : `#/series/${e.tvdbId}`}">${thumb(series(e))}<div><div class="t clamp2">${esc(e.series)}</div>
   <div class="s clamp2">${epLine(e.sxxeyy, e.title)}</div><div class="s warn">Late since <span class="when">${weekday(at(e))}</span></div></div></a>
   ${e.episodeId ? (sent.has(k) ? '<span class="status">Queued</span>' : `<button class="btn sm" type="button" data-dl="${e.episodeId}" data-sonarr="${esc(sn)}" aria-label="Download ${
     esc(e.series)} ${esc(e.sxxeyy)}">Download</button>`) : ic('chev', 'chev')}</div>`;
 }).join('')
   : '<div class="cell"><span class="quiet">Nothing is late</span></div>'}</div>`;
 const sync = (when, rows) => `<section class="sync" aria-labelledby="ns-h"><div class="sec"><h2 id="ns-h">Next Sync</h2>${when}</div>${rows}</section>`;
+const overdue = n => n ? `<span class="status warn">${glyph('warn', 'bang')}<span class="num">${n} Late</span></span>` : '';
 
 /* ---------- Views ---------- */
 const loading = thisWeek => `${thisWeek ? '<div class="sk feature-sk" aria-hidden="true"></div>' : ''}<div class="sched" aria-hidden="true"><div class="days">
@@ -73,7 +74,7 @@ function week(cal, sch, start, thisWeek, sent, nets) {
       <span class="quiet">${hidden.length ? 'Nothing else shown' : 'Nothing else airs'}</span></div></div></section>`
     : empty('cal', `Nothing Airs ${thisWeek ? 'This' : 'That'} Week`, '', '<button class="btn" type="button" data-week="1">Later Week</button>');
   return `${next ? upNext(next) : ''}<div class="sched"><div class="days">${body}</div>
-    ${sync(`<span class="status">${glyph('', 'sync')}<span class="num">${time(sch.nextSync)}</span></span>`, late(sch.missing, sent))}</div>`;
+    ${sync(`${overdue(sch.missing.length)}<span class="status">${glyph('', 'sync')}<span class="num">${time(sch.nextSync)}</span></span>`, late(sch.missing, sent))}</div>`;
 }
 
 export function render(root) {

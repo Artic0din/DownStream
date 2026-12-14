@@ -36,8 +36,10 @@
 @container main (min-width: 760px) {
   .dl { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(300px, 0.9fr); gap: var(--s7); align-items: start; }
   .dl.idle { grid-template-columns: minmax(0, 1fr); }
-  .dl.idle > [data-key="leftcol"] { display: none; }
-  .dl > div > :first-child, .dl > div > :first-child > :is(.sec, .ask):first-child { margin-top: 0; }
+  /* the first child shown: a phone's ways, hidden wide, can come before it */
+  .dl > div > :is(:first-child, .narrow-only:first-child + *), .dl > div > :is(:first-child, .narrow-only:first-child + *) > :is(.sec, .ask):first-child { margin-top: 0; }
   .job { grid-template-columns: 160px minmax(0, 1fr) auto; gap: var(--s4); }
   .job.small { grid-template-columns: 112px minmax(0, 1fr) auto; }
 }
+/* Idle, the left column holds only a phone's ways, which the sidebar replaces */
+@container app (min-width: 800px) { .dl.idle > [data-key="leftcol"] { display: none; } }

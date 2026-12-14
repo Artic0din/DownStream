@@ -6,7 +6,7 @@ import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, l
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 
 const PAGE_SIZE = 20;
-const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, err: {} };
+const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, details: '', err: {} };
 const LOG = { run: '', ws: null, done: '', tail: '' };
 let root = null, params = {};
 
@@ -26,10 +26,33 @@ const OUT = { downloaded: ['check', 'ok', () => 'Imported'], failed: ['x', 'bad'
   cancelled: ['x', '', () => 'Cancelled'], interrupted: ['bang', '', () => 'Interrupted', true] };
 const out = h => OUT[h.outcome] || ['bang', '', () => h.outcome];
 // Tried again only when its episode neither downloads nor waits in the queue
-const again = h => out(h)[3] && h.episodeId && ![...S.live, ...S.runs.filter(c => c.waiting)].some(c => episode(c) === episode(h));
+const free = h => h.episodeId && ![...S.live, ...S.runs.filter(c => c.waiting)].some(c => episode(c) === episode(h));
+const again = h => out(h)[3] && free(h);
 // Why a job paused itself (sync.py pause_job, from jobs.classify_failure)
 const PAUSED_BY = { proxy: () => 'The proxy failed', provider_access: c => `${svc(c.service)} refused access`, cdm_route: () => 'The CDM failed',
   storage: () => 'The downloads folder can’t be written', output_path: () => 'The episode file can’t be written' };
+
+// A run that went wrong: the one step that puts it right, the first row its outcome, code and words fit (jobs.classify_failure)
+const RECOVERY = [
+  [h => S.live.some(c => c.prompt && c.prompt.service === h.service), 'Enter Code', () => '#/downloads'],
+  [/auth_failed|provider_access|unauthori[sz]ed|sign ?in|log ?in|cookie|session expired|expired session|credentials/, 'Sign In', () => '#/services'],
+  [/^import |not imported|import failed/, 'Review Import', () => '#/downloads/waiting'],
+  [/storage|output_path|no space|disk full|enospc|read-only|not enough free space/, 'Review Storage', () => '#/settings'],
+  [/wrong_number|numbering|another episode, by its title/, 'Review Numbering', h => h.tvdbId ? `#/series/${h.tvdbId}/setup` : ''],
+  [/unavailable|timed? ?out|try again later/, 'Retry Later', null],
+];
+function recoveryAction(h) {
+  if (['downloaded', 'stopped', 'cancelled', 'running'].includes(h.outcome)) return null;
+  const text = [h.outcome, h.error_code || h.pause?.code, h.cause, h.detail].join(' ').toLowerCase();
+  const [, label, to] = RECOVERY.find(([test]) => typeof test === 'function' ? test(h) : test.test(text)) || [];
+  return label ? { label, href: to?.(h) } : null;
+}
+function recovery(h) {
+  const r = recoveryAction(h);
+  if (r?.href) return `<a class="btn sm primary" href="${esc(r.href)}" ${r.label === 'Enter Code' ? 'data-enter-code' : ''}>${r.label}</a>`;
+  return r && r.href === undefined && free(h) && !again(h)  // a run Retry already offers to try again needs no second button
+    ? `<button class="btn sm primary" type="button" data-retry="${esc(h.id)}">${ic('retry')}${r.label}</button>` : '';
+}
 
 /* ---------- Cards and rows ---------- */
 // A download waiting on the user: dark in both themes, lit by its series' art, which can come after a typed answer
@@ -96,7 +119,11 @@ function queue(waiting) {
 }
 const retryButton = h => `<button class="btn sm" type="button" data-retry="${esc(h.id)}" aria-label="Retry ${esc(name(h))}">${ic('retry')}Retry</button>`;
 const requeueButton = h => `<button class="btn sm" type="button" data-requeue="${esc(h.id)}" aria-label="Queue ${esc(name(h))} again">${ic('retry')}Queue Again</button>`;
-const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log" data-own data-key="log:${esc(h.id)}"></pre>`;
+// The raw log, folded away until asked for; written to all the same, so it opens whole
+const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log" id="log-${esc(h.id)}" data-own data-key="log:${esc(h.id)}" ${
+  S.details === h.id ? '' : 'hidden'}></pre>`;
+const detailsButton = h => `<button class="btn sm" type="button" data-details="${esc(h.id)}" aria-expanded="${S.details === h.id}" aria-controls="log-${esc(h.id)}">${
+  S.details === h.id ? 'Hide Details' : 'View Details'}</button>`;
 function failedItems(h) {
   if (!h.batch) return [];
   const seen = new Set(), ids = [];
@@ -122,8 +149,8 @@ async function showReference(ref) {
   const answer = await api(`/api/downloader/log?ref=${ref}`).catch(e => ({ log: e.message }));
   d.querySelector('pre').textContent = answer.log || 'This error is no longer in the recent log.';
 }
-const logActs = (h, showRetry = true) => `<div class="acts">${showRetry && again(h) ? retryButton(h) : ''}${h.outcome === 'cancelled' && h.episodeId ? requeueButton(h) : ''}
-  ${retryOptions(h)}${reference(h)}
+const logActs = (h, showRetry = true) => `<div class="acts">${recovery(h)}${showRetry && again(h) ? retryButton(h) : ''}${
+  h.outcome === 'cancelled' && h.episodeId ? requeueButton(h) : ''}${retryOptions(h)}${reference(h)}${detailsButton(h)}
   <a class="btn sm" href="/api/runs/${esc(h.id)}/diagnostic" download>Diagnostic</a>
   ${h.batch ? `<button class="btn sm danger" type="button" data-job-del="${esc(h.batch)}">Delete Job</button>` : ''}</div>${h.batch ? note(`jd:${h.batch}`) : ''}${note(`rq:${h.id}`)}`;
 const FILTERS = [['all', 'All', () => true], ['downloaded', 'Imported', h => h.outcome === 'downloaded'], ['failed', 'Failed', h => h.outcome === 'failed'],
@@ -148,11 +175,14 @@ const waitingRegion = (body, top) => `<section ${top ? '' : 'class="wide-only"'}
   ? '<div class="titlebar"><h1 class="large" id="wti" tabindex="-1">Waiting to Import</h1>' : '<div class="sec"><h2 id="wti">Waiting to Import</h2>'}</div>${body}</section>`;
 
 /* ---------- Views ---------- */
-// A phone's ways to the places inside Downloads (wide, the sidebar lists them); Languages with its audio questions waiting
-const more = () => `<nav class="group ways narrow-only" aria-label="More downloads" data-key="more">${S.leftovers.length
-  ? goRow('#/downloads/waiting', 'Waiting to Import', `<span class="num">${S.leftovers.length}</span>`) : ''}${goRow('#/downloads/catchup', 'Catch-Up')}
-  ${goRow('#/downloads/upgrades', 'Upgrades')}${goRow('#/downloads/languages', 'Languages', badge(S.questions),
-    S.questions ? `aria-label="${needing('Languages', S.questions)}"` : '')}${goRow('#/downloads/stats', 'Stats')}</nav>`;
+// A phone's ways to the places inside Downloads (wide, the sidebar lists them): what waits on the user near the top,
+// the tools above History, never under twenty runs of it
+const languages = () => goRow('#/downloads/languages', 'Languages', badge(S.questions), S.questions ? `aria-label="${needing('Languages', S.questions)}"` : '');
+const attention = () => S.leftovers.length || S.questions ? `<nav class="group ways narrow-only" aria-label="Needs attention" data-key="attn">${S.leftovers.length
+  ? goRow('#/downloads/waiting', 'Waiting to Import', `<span class="num">${S.leftovers.length}</span>`) : ''}${S.questions ? languages() : ''}</nav>` : '';
+const tools = () => `<nav class="group ways narrow-only" aria-label="More downloads" data-key="more">${goRow('#/downloads/catchup', 'Catch-Up')}
+  ${goRow('#/downloads/upgrades', 'Upgrades')}${S.questions ? '' : languages()}${goRow('#/downloads/stats', 'Stats')}</nav>`;
+const more = () => attention() + tools();
 // Wide, Languages is the one place inside Downloads the sidebar doesn't list: in the title bar, seen without scrolling
 const jump = () => `<a class="jump fwd wide-only" href="#/downloads/languages" ${S.questions ? `aria-label="${needing('Languages', S.questions)}"` : ''}>
   ${ic('lang')}Languages${badge(S.questions)}${ic('chev')}</a>`;
@@ -175,8 +205,7 @@ function list(open) {
     return head() + empty('down', 'No Downloads', 'New episodes download here after they air.') + more();
   }
   const cards = approvals.map(([a, c]) => approvalCard(a, c)).join('') + asking.map(askCard).join('');
-  const activeLeft = [cards && `<div data-key="asks">${cards}</div>`, part('now', 'Now', now.map(jobRow).join('')), queue(waiting)].filter(Boolean);
-  const idle = !activeLeft.length;
+  const idle = !cards && !now.length && !waiting.length;
   const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
   const filtered = history.filter(fdef[2]), openIdx = open ? filtered.findIndex(h => h.id === open) : -1;
   const shownCount = Math.max(S.limit, openIdx + 1), page = filtered.slice(0, shownCount), rest = filtered.length - page.length;
@@ -190,8 +219,9 @@ function list(open) {
     : '<div class="cell"><span class="quiet">No matching downloads</span></div>'}${rest > 0 ? `<button class="cell go" type="button" data-more><span>Show more (${rest})</span>
     <span class="trail">${ic('chev', 'chev')}</span></button>` : ''}</div></section>` : '';
   const right = [S.leftovers.length && waitingRegion(`<div class="group">${leftoverRows()}</div>`), histSec].filter(Boolean);
-  return `${head()}<div class="dl ${idle ? 'idle' : ''}" data-key="dl"><div data-key="leftcol">${activeLeft.join('')}</div>
-    <div data-key="rightcol">${right.join('')}</div></div>${more()}`;
+  const left = [cards && `<div data-key="asks">${cards}</div>`, attention(), part('now', 'Now', now.map(jobRow).join('')), queue(waiting), tools()];
+  return `${head()}<div class="dl ${idle ? 'idle' : ''}" data-key="dl"><div data-key="leftcol">${left.join('')}</div>
+    <div data-key="rightcol">${right.join('')}</div></div>`;
 }
 function logScreen(h) {
   if (!h) return `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Log</h1></div>${S.runs
@@ -366,7 +396,11 @@ async function openJobOpts(batch, service, retry = null) {
   d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
 }
 function onClick(e) {
-  const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {};
+  const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {}, code = root.querySelector('[data-answer] input');
+  if (code && e.target.closest('[data-enter-code]')) {  // the question is on this screen
+    e.preventDefault();
+    return code.focus();
+  }
   if (link && !narrow() && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
     e.preventDefault();
     const run = link.hash.split('/log/')[1], open = run !== params.run;
@@ -388,6 +422,7 @@ function onClick(e) {
     return draw();
   }
   if ('more' in d) { S.limit += PAGE_SIZE; return draw(); }
+  if (d.details) { S.details = S.details === d.details ? '' : d.details; return draw(); }
   if ('clearHist' in d) {
     const what = S.filter === 'failed' ? 'failed' : 'all';
     confirmed(what === 'failed' ? 'Clear Failed History?' : 'Clear Download History?', what === 'failed' ? 'Clear Failed' : 'Clear All')
@@ -428,6 +463,7 @@ export function render(main, p) {
   params = p;
   S.filter = 'all';
   S.limit = PAGE_SIZE;
+  S.details = '';
   draw();
   main.addEventListener('click', onClick);
   main.addEventListener('submit', onSubmit);
