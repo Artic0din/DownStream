@@ -266,6 +266,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Settings keeps edits you have not saved yet.** Visiting another Settings screen, or adding, editing or removing
+  an extra Sonarr, no longer clears them, and leaving Settings asks whether to save or discard them. Download Options
+  keeps what you type while a save is on its way. (#145)
 - Improved the contrast of Stop Job and other red buttons when hovered in light mode. (#175)
 - Fixed episode matching on dedicated season pages, mixed-language listings and crossover episodes. (#163)
 - **Episode matching no longer downloads by number when a service page lists a different programme.** If a service page has enough titled episodes in the same language as Sonarr and almost none of the titles agree, DownStream stops trusting its episode numbers and refuses number-based downloads instead of saving the wrong show; real title matches and hand-set episode mappings still work. (#324)

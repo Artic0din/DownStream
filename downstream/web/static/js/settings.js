@@ -1,5 +1,6 @@
 // Settings: the connections to Sonarr and Downloader and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, ic, language, paint, save, say, sheet, skeleton, values, withPassword } from 'app';
+import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, guard, ic, language, paint, save, say, sheet, skeleton, unmark, values,
+  withPassword } from 'app';
 
 const KEYS = ['sonarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
 const BOOLS = ['release_learn', 'download_window_bursts', 'download_only', 'debug'];
@@ -45,8 +46,38 @@ function needs(d, ready = () => true) {
   return check;
 }
 
+// Edits not yet saved outlive a visit to another screen of Settings: what was typed, its refusal, the config it was typed over
+const SECTION = /^#\/settings(\/|$)/;
+let draft = null, shown = null;  // shown: reads the draft from the Settings form while it is on screen
+const pending = () => { const d = shown ? shown() : draft; return d && Object.keys(d.fields).length ? d : null; };
+addEventListener('beforeunload', e => { if (pending()) e.preventDefault(); });
+guard(async to => {
+  const d = pending();
+  if (!d || SECTION.test(to)) return true;
+  const s = sheet('Save Changes to Settings?', `<div class="stack"><button class="btn primary block lg">Save Changes</button>
+    <button class="btn danger block lg" type="button" data-close value="discard">Discard Changes</button>
+    <button class="btn block lg" type="button" data-close>Continue Editing</button></div>`, { cancel: '', submit: () => save(d.baseConfig, 'settings', d.fields) });
+  const choice = await new Promise(resolve => s.addEventListener('close', () => resolve(s.returnValue), { once: true }));
+  if (choice) draft = null;
+  return !!choice;
+});
+
+// What went wrong saving shows beside the one field it is about, else above Save
+function refuse(form, message, name) {
+  const el = name && form.querySelector(`.fcell [name="${name}"][id]`), note = id => `<p class="fnote bad" id="${id}">${ic('alert')}${esc(message)}</p>`;
+  if (!el) return form.querySelector('.savebar').insertAdjacentHTML('beforebegin', note('settings-err'));
+  el.setAttribute('aria-invalid', 'true');
+  el.setAttribute('aria-describedby', `${el.id}n`);
+  el.closest('.fcell').insertAdjacentHTML('beforeend', note(`${el.id}n`));
+}
+const unrefuse = form => {
+  form.querySelector('#settings-err')?.remove();
+  form.querySelectorAll('[aria-invalid]').forEach(unmark);
+};
+
 export function render(root) {
-  let config, session, alive = true;
+  let config, session, alive = true, saving = null, kept = draft;
+  draft = null;
   root.innerHTML = `${title}<div class="two"><div>${sec('', 'Sonarr')}${skeleton(3)}${sec('', 'Downloader')}${skeleton(3)}</div>
     <div>${sec('', 'Account')}${skeleton(2)}</div></div><span class="sr" role="status">Loading settings</span>`;
   // A failure under the heading, in the server's words: an alert, so it is heard
@@ -71,8 +102,17 @@ export function render(root) {
     if (on) (group.querySelector(`[data-act="${on}"]`) || root.querySelector('h1')).focus();
   }
 
-  function draw(health) {
-    const C = config.settings;
+  // Save is on while the form differs from what is saved, and each section's heading marks the edits it holds
+  function flag(form) {
+    const changed = Object.keys(edits(form, config.settings));
+    form.querySelector('.savebar .btn').disabled = !changed.length;
+    for (const s of form.querySelectorAll('section')) s.querySelector('h2').toggleAttribute('data-edited', changed.some(n => s.querySelector(`[name="${n}"]`)));
+  }
+  const instances = () => (config.settings.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div>
+    <div class="t">${esc(inst.name)}</div><div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
+
+  function draw(health, fields = {}) {
+    const C = { ...config.settings, ...fields };
     const put = (name, label, { of = '', attrs = '', ...o } = {}) => field(name, label,
       { value: C[name] ?? '', attrs: `autocomplete="off" spellcheck="false" ${of ? `aria-label="${of} ${label}"` : ''} ${attrs}`, ...o });
     const key = (name, of, label = 'API Key') => put(name, label, { of, type: 'password', attrs: C[`${name}_set`] ? `placeholder="${MASK}"` : '' });
@@ -81,14 +121,12 @@ export function render(root) {
     const test = (what, name) => `<div class="cell"><div data-tested>${health[what].ok === false ? `<div class="s bad">${esc(health[what].error)}</div>`
       : '<span class="quiet">Connection</span>'}</div><div class="trail"><button class="btn sm" type="button" data-test="${what}" aria-label="Test ${name}">Test</button></div></div>`;
     const ok = what => health[what].ok ? passed(health[what]) : '';
-    const extraSonarrs = (C.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div><div class="t">${esc(inst.name)}</div>
-      <div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
     paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>
       <section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
         ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
         ${put('sonarr_name', 'Instance Name', { of: 'Sonarr' })}${put('sonarr_public_url', 'Browser Address', { type: 'url', of: 'Sonarr' })}
         ${test('sonarr', 'Sonarr')}<button class="cell go" type="button" data-connect-sonarr><span>Set Up Instant Updates</span>
-        <span class="trail">${ic('chev', 'chev')}</span></button>${extraSonarrs}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
+        <span class="trail">${ic('chev', 'chev')}</span></button>${instances()}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
         <span class="trail">${ic('plus')}</span></button></div></section>
       <section aria-labelledby="set-downloader">${sec('set-downloader', 'Downloader', ok('downloader'))}<div class="group"><fieldset class="fcell"><legend>Runs</legend>
         <div class="seg">${['Remote', 'Local'].map(l => `<label><input type="radio" name="downloader_mode" value="${l.toLowerCase()}"
@@ -133,7 +171,11 @@ export function render(root) {
       <section aria-labelledby="set-about">${sec('set-about', 'About')}<div class="group">${row('news', 'What’s New')}</div></section>
       <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div>
     </div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
-    modes(root.querySelector('form'));
+    const form = root.querySelector('form');
+    modes(form);
+    for (const [name, message] of kept?.fieldErrors || []) refuse(form, message, name);
+    kept = null;
+    flag(form);
   }
 
   // The saved config, not /api/state: that one asks Sonarr, and Settings is where a wrong Sonarr address is put right
@@ -141,7 +183,7 @@ export function render(root) {
     try {
       const [saved, me, health] = await Promise.all([api('/api/ui/config'), api('/api/session'), api('/api/status')]);
       [config, session] = [saved.config, me];
-      if (alive) draw(health);
+      if (alive) draw(health, kept?.fields);
     } catch (e) {
       if (alive) paint(root, failed('Settings', 'Can’t Load Settings', e.message));
     }
@@ -172,16 +214,28 @@ export function render(root) {
     say(connected(answer));
   }
 
-  function drawn(form, asked) {
+  function drawn(form, asked, mine = {}) {
     const C = config.settings, now = values(form);
     for (const name in asked) {
-      if (BOOLS.includes(name)) continue;
+      if (BOOLS.includes(name) || name in mine) continue;
       if (form[name] && now[name] === asked[name]) form[name].value = KEYS.includes(name) ? '' : C[name] ?? '';
     }
-    for (const name of BOOLS) if (form[name] && form[name].checked === Boolean(asked[name])) form[name].checked = !!C[name];
+    for (const name of BOOLS) if (form[name] && !(name in mine) && form[name].checked === Boolean(asked[name])) form[name].checked = !!C[name];
     for (const name of KEYS) if (form[name]) form[name].placeholder = C[`${name}_set`] ? MASK : '';
     form.downloader_downloads.placeholder = C.downloads ?? '';
     modes(form);
+  }
+
+  // An instance saved or taken out: its rows drawn again from what the save answered, the form's own edits kept as typed
+  async function saveSonarrs(sonarrs, said) {
+    const form = root.querySelector('form.settings'), mine = edits(form, config.settings);
+    config = await save(config, 'settings', { sonarrs });
+    if (!alive) return;
+    say(said);
+    root.querySelectorAll('[data-sonarr-edit]:not([data-sonarr-edit="-1"])').forEach(b => b.remove());
+    root.querySelector('[data-sonarr-edit="-1"]').insertAdjacentHTML('beforebegin', instances());
+    drawn(form, values(form), mine);
+    flag(form);
   }
 
   function sonarrSheet(idx) {
@@ -202,10 +256,7 @@ export function render(root) {
         const v = values(form);
         const item = { name: v.name.trim(), url: v.url.trim(), downloads: v.downloads.trim(), quality_ladder: v.quality_ladder,
           library_sonarr_root: v.library_sonarr_root.trim(), library_local_root: v.library_local_root.trim(), ...(v.api_key.trim() ? { api_key: v.api_key.trim() } : {}) };
-        const next = idx >= 0 ? list.map((x, j) => j === idx ? { ...x, ...item } : x) : [...list, item];
-        config = await save(config, 'settings', { sonarrs: next });
-        say('Sonarr saved');
-        await load();
+        await saveSonarrs(idx >= 0 ? list.map((x, j) => j === idx ? { ...x, ...item } : x) : [...list, item], 'Sonarr saved');
       },
     });
     d.querySelector('[data-sonarr-del]')?.addEventListener('click', async e => {
@@ -213,10 +264,8 @@ export function render(root) {
       if (!await confirmed(`Remove ${cur.name || 'this Sonarr instance'}?`, 'Remove')) return;
       busy(btn, 'Removing', async () => {
         try {
-          config = await save(config, 'settings', { sonarrs: list.filter((_, j) => j !== idx) });
+          await saveSonarrs(list.filter((_, j) => j !== idx), 'Sonarr removed');
           d.close('ok');
-          say('Sonarr removed');
-          await load();
         } catch (err) {
           d.querySelector('#sn-del-err')?.remove();
           btn.insertAdjacentHTML('afterend', `<p class="fnote bad" id="sn-del-err">${ic('alert')}${esc(err.message)}</p>`);
@@ -363,8 +412,8 @@ export function render(root) {
   root.addEventListener('input', e => {
     const form = e.target.form;
     if (!form?.matches('.settings')) return;
-    form.querySelector('.savebar .btn').disabled = !Object.keys(edits(form, config.settings)).length;
-    form.querySelector('#settings-err')?.remove();
+    flag(form);
+    unrefuse(form);
     for (const what in TESTED) {
       if (TESTED[what].includes(e.target.name)) untested(what);
     }
@@ -374,9 +423,10 @@ export function render(root) {
     e.preventDefault();
     const form = e.target, button = form.querySelector('.savebar .btn'), changed = edits(form, config.settings), asked = values(form);
     const finish = async (extra = {}) => {
-      config = await save(config, 'settings', changed, extra);
+      saving = changed;  // on its way: not an edit to ask about on leaving
+      try { config = await save(config, 'settings', changed, extra); } finally { saving = null; }
       drawn(form, asked);
-      button.disabled = !Object.keys(edits(form, config.settings)).length;
+      flag(form);
       if (alive) say('Saved');
     };
     if ('proxy_auth_header' in changed || 'proxy_auth_from' in changed) {
@@ -387,14 +437,27 @@ export function render(root) {
       try {
         await finish();
       } catch (error) {
-        form.querySelector('#settings-err')?.remove();
-        form.querySelector('.savebar').insertAdjacentHTML('beforebegin', `<p class="fnote bad" id="settings-err">${ic('alert')}${esc(error.message)}</p>`);
+        const names = Object.keys(changed);
+        unrefuse(form);
+        refuse(form, error.message, error.status === 400 && names.length === 1 && names[0]);
         if (alive) say(error.message);
         return LATE;
       }
       return LATE;
-    }).then(() => { button.disabled = !Object.keys(edits(form, config.settings)).length; });
+    }).then(() => flag(form));
   });
+  shown = () => {
+    const form = root.querySelector('form.settings');
+    if (!form) return kept;  // not drawn yet: the draft it came in with
+    const fields = edits(form, config.settings), fieldErrors = [...form.querySelectorAll('.fnote.bad')]
+      .map(p => [p.closest('.fcell')?.querySelector('[name]')?.name || '', p.textContent]);
+    for (const k in saving) if (fields[k] === saving[k]) delete fields[k];
+    return { fields, fieldErrors, baseConfig: config };
+  };
   load();
-  return () => { alive = false; };
+  return () => {
+    draft = SECTION.test(location.hash) ? shown() : null;
+    shown = null;
+    alive = false;
+  };
 }

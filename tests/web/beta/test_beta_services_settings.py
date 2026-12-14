@@ -280,6 +280,118 @@ def test_an_edit_made_while_saving_is_still_to_save(downstream, tmp_path, page: 
     expect(save).to_be_disabled()
 
 
+def test_an_extra_sonarr_saved_or_removed_keeps_the_edits_not_yet_saved(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings")
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    cache.fill("/srv/cache-1")
+    page.get_by_role("button", name="Add Sonarr Instance").click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label("Name").fill("sonarr-4k")
+    sheet.get_by_label("URL").fill("http://sonarr-4k.test:8989")
+    sheet.get_by_label("API Key").fill("a-4k-key")
+    sheet.get_by_label("Quality Ladder").select_option("off")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).to_have_count(0)
+    instance = page.get_by_role("button", name=re.compile("sonarr-4k"))
+    expect(instance).to_be_visible()
+    expect(cache).to_have_value("/srv/cache-1")
+    instance.click()
+    sheet.get_by_role("button", name="Remove Instance").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Remove").click()
+    expect(sheet).to_have_count(0)
+    expect(instance).to_have_count(0)
+    expect(cache).to_have_value("/srv/cache-1")
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["settings"].get("cache_dir") == "/srv/cache-1")
+    assert not server.config()["settings"].get("sonarrs")
+
+
+def test_a_draft_outlives_a_visit_to_another_settings_screen(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings")
+    sonarr = page.get_by_role("region", name="Sonarr")
+    url = sonarr.get_by_label("URL")
+    url.fill("http://sonarr.elsewhere.test:8989")  # its key belongs to the old address
+    page.get_by_role("button", name="Save").click()
+    refusal = on_screen(sonarr, "A new Sonarr URL needs its API key too")  # beside the field it is about
+    expect(refusal).to_be_visible()
+    expect(url).to_have_attribute("aria-invalid", "true")
+    page.get_by_role("link", name="Download Options").click()
+    expect(page.get_by_role("heading", name="Download Options")).to_be_visible()
+    page.get_by_role("main").get_by_role("link", name="Settings").click()
+    expect(url).to_have_value("http://sonarr.elsewhere.test:8989")
+    expect(refusal).to_be_visible()
+    expect(url).to_have_attribute("aria-invalid", "true")
+    expect(page.locator("#set-sonarr")).to_have_attribute("data-edited", "")
+    expect(page.locator("#set-downloader")).not_to_have_attribute("data-edited", "")
+    expect(page.get_by_role("button", name="Save")).to_be_enabled()
+    sonarr.get_by_label("API Key").fill("the-new-sonarr-key")
+    expect(refusal).to_have_count(0)
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["settings"]["sonarr_url"] == "http://sonarr.elsewhere.test:8989")
+    expect(page.locator("#set-sonarr")).not_to_have_attribute("data-edited", "")
+
+
+def test_leaving_settings_with_edits_not_yet_saved_asks_first(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings")
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    unloading = "() => !dispatchEvent(new Event('beforeunload', { cancelable: true }))"  # true: the browser asks first
+    assert not page.evaluate(unloading)
+    cache.fill("/srv/cache-1")
+    assert page.evaluate(unloading)
+    series = page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Series\b"))
+    sheet = page.get_by_role("dialog")
+    series.click()
+    sheet.get_by_role("button", name="Continue Editing").click()
+    expect(sheet).to_have_count(0)
+    expect(page).to_have_url(re.compile(r"#/settings$"))
+    expect(cache).to_have_value("/srv/cache-1")
+    series.click()
+    sheet.get_by_role("button", name="Discard Changes").click()
+    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    assert not page.evaluate(unloading)
+    page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Settings\b")).click()
+    expect(cache).to_have_value("")
+    cache.fill("/srv/cache-2")
+    page.get_by_role("link", name="Download Options").click()  # within Settings: nothing asked
+    expect(page.get_by_role("heading", name="Download Options")).to_be_visible()
+    series.click()
+    sheet.get_by_role("button", name="Save Changes").click()
+    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    assert server.config()["settings"]["cache_dir"] == "/srv/cache-2"
+    assert not page.evaluate(unloading)
+
+
+def test_an_option_typed_while_saving_is_still_to_save(downstream, tmp_path, page: Page):
+    held = []
+    page.route(
+        re.compile(r"/api/ui/config$"),
+        lambda route: held.append(route) if route.request.method == "PUT" else route.fallback(),
+    )
+    server = visit(downstream, tmp_path, page, "settings/options")
+    defaults = page.get_by_role("region", name="Global Defaults").get_by_label(re.compile(r"^Download Options"))
+    per_service = page.get_by_role("region", name="Per-Service Options")
+    per_service.get_by_label("Service", exact=True).select_option("ATVP")
+    service = per_service.get_by_label(re.compile(r"Download Options$"))
+    defaults.fill("--quality 1080")
+    save = page.get_by_role("button", name="Save")
+    save.click()
+    while not held:
+        page.wait_for_timeout(20)
+    defaults.fill("--quality 720")  # while the save is on its way
+    service.fill("--quality 2160")
+    page.unroute(re.compile(r"/api/ui/config$"))
+    held[0].continue_()
+    wait_until(lambda: server.config().get("defaults", {}).get("--quality") == "1080")
+    expect(defaults).to_have_value("--quality 720")
+    expect(service).to_have_value("--quality 2160")
+    expect(service).to_be_focused()
+    expect(save).to_be_enabled()
+    save.click()
+    wait_until(lambda: server.config()["defaults"].get("--quality") == "720")
+    assert server.config()["service_defaults"]["ATVP"]["options"] == {"--quality": "2160"}
+    expect(save).to_be_disabled()
+
+
 def test_settings_open_while_sonarr_is_down(downstream, tmp_path, page: Page):
     page.route(
         re.compile(r"/api/state$"),

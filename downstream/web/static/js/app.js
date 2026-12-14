@@ -401,7 +401,9 @@ async function triggerSync() {
 
 /* ---------- Shell and routes ---------- */
 export let turn = 0;
-let leave = () => {};
+let leave = () => {}, place = '', guarded = null;
+// A screen may hold back a change of place: false keeps it on screen, at the address it had
+export const guard = fn => { guarded = fn; };
 
 function shell(hash) {
   const within = ([h]) => hash === h || hash.startsWith(`${h}/`), tab = [...SECTIONS, INBOX].find(within), here = tab?.[3]?.find(within) || tab;
@@ -452,7 +454,7 @@ async function route() {
     history.replaceState(null, '', '#/series');
     return route();
   }
-  const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
+  const [pattern, label, file, style] = found, hash = place = location.hash, match = hash.match(pattern), mine = ++turn;
   syncErr = '';
   ask();
   checkSync();
@@ -527,7 +529,11 @@ app.addEventListener('click', e => {
   else if (button?.hasAttribute('data-sync')) { if (!off(button)) triggerSync(); }
   else if (button && !off(button)) signOut(button);
 });
-addEventListener('hashchange', () => shown === 'app' && route());
+addEventListener('hashchange', async () => {
+  if (shown !== 'app') return;
+  if (guarded && await guarded(location.hash) === false) history.replaceState(null, '', place);
+  else route();
+});
 
 /* ---------- Sign-in ---------- */
 function signIn(err = '', password = '') {

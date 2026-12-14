@@ -100,7 +100,7 @@ export function collectOpts(container, text, prefix, specs) {
 
 export function render(root) {
   let config = null, tag = '', specs = [], dlOpts = [], profiles = [], alive = true, dirty = false;
-  let draftDef = null, draftSvc = {}, dirtySvc = new Set();
+  let draftDef = null, draftSvc = {}, dirtySvc = new Set(), defRev = 0, svcRev = {};  // edits counted, so a save tells those made while it was on its way
   root.innerHTML = `${head()}${skeleton(3)}<span class="sr" role="status">Loading download options</span>`;
   const eeSpecs = () => explicitEmptySpecs(dlOpts.length ? dlOpts : S?.dl_options);
 
@@ -159,7 +159,8 @@ export function render(root) {
 
   function markDirty(target) {
     if (target.form?.id !== 'f-opts' || target.id === 'opt-svc') return;
-    if (tag && target.name?.startsWith('svc')) dirtySvc.add(tag);
+    if (tag && target.name?.startsWith('svc')) dirtySvc.add(tag), svcRev[tag] = (svcRev[tag] || 0) + 1;
+    else defRev++;
     dirty = true;
     snap();
     root.querySelector('[form="f-opts"]').disabled = false;
@@ -176,6 +177,7 @@ export function render(root) {
     const form = e.target, btn = root.querySelector('[form="f-opts"]'), ee = eeSpecs();
     busy(btn, 'Saving', async () => {
       snap();
+      const defSent = defRev, svcSent = { ...svcRev };
       let units;
       try {
         const def = draftDef || { text: form.defaults.value, ee: readExplicitEmpty(form, 'def', ee) };
@@ -202,8 +204,12 @@ export function render(root) {
       }
       config = saved;
       if (S) S.config = saved;
-      dirty = false, draftDef = null, draftSvc = {}, dirtySvc = new Set();
-      draw();
+      // What was edited again meanwhile is still to save and stays as typed: the form is drawn again only when nothing is
+      if (defRev === defSent) draftDef = null;
+      for (const t of dirtySvc) if (svcRev[t] === svcSent[t]) dirtySvc.delete(t), delete draftSvc[t];
+      dirty = defRev !== defSent || dirtySvc.size > 0;
+      if (dirty) root.querySelector('.callout')?.remove();
+      else draw();
       say('Saved');
       return LATE;
     });
