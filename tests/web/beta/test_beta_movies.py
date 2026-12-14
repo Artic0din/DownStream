@@ -7,6 +7,8 @@ disk) and Quiet Coast (not set up); the fake Downloader lists The Long Harbor's 
 import json
 import re
 
+import pytest
+
 from playwright.sync_api import Page, expect
 
 from beta_harness import FILM, FILM_URL, assert_accessible, configured, on_screen, wait_until, with_radarr
@@ -189,3 +191,36 @@ def test_an_import_that_fails_while_the_movie_is_open_shows_with_its_retry(
     expect(page.get_by_role("button", name="Retry")).to_be_visible()
     expect(page.get_by_label("Audio Languages")).to_have_value("de")
     assert page.evaluate("window.kept") == 1
+
+
+@pytest.mark.parametrize("screen_of", ["shelf", "movie"])
+def test_an_import_that_ends_before_the_live_stream_first_answers_shows_on_its_first_message(
+    downstream, tmp_path, page: Page, monkeypatch, screen_of
+):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    page.route("**/api/runs/live", lambda route: route.abort())  # the stream's first message: only once let through
+    page.goto(f"{server.url}/#/movies" + ("" if screen_of == "shelf" else f"/{FILM['tmdbId']}"))
+
+    def shown(word: str):
+        if screen_of == "shelf":
+            return page.get_by_role("main").get_by_role("link", name=re.compile(rf"^The Long Harbor, 2021, {word}"))
+        return page.locator(".hero .meta").filter(has_text=word)
+
+    expect(shown("Downloading")).to_be_visible()
+    import_ends(server, monkeypatch)  # Radarr has the file before the browser has heard from the stream at all
+    page.unroute("**/api/runs/live")
+    expect(shown("On Disk")).to_be_visible(timeout=15_000)  # the stream back, and its first message is the import's end
+
+
+def test_a_refresh_that_fails_keeps_the_shelf_shown(downstream, tmp_path, page: Page, monkeypatch):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    page.goto(f"{server.url}/#/movies")
+    downloading = page.get_by_role("main").get_by_role("link", name=re.compile(r"^The Long Harbor, 2021, Downloading"))
+    expect(downloading).to_be_visible()
+    page.route("**/api/movies", lambda route: route.fulfill(status=502, body="Radarr is down"))
+    with page.expect_response("**/api/movies") as answer:
+        import_ends(server, monkeypatch)  # the shelf loads again, and Radarr can't be reached
+    assert answer.value.status == 502
+    page.wait_for_timeout(300)  # the failed answer handled
+    expect(page.get_by_role("heading", name="Can’t Reach Radarr")).to_be_hidden()
+    expect(downloading).to_be_visible()

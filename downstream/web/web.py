@@ -3085,7 +3085,8 @@ async def movie_list(request):
         found = await asyncio.to_thread(movies.listing, url, key, coord)
     except (requests.RequestException, ValueError) as e:
         raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
-    return web.json_response({"radarr": True, "movies": found})
+    # ended: the imports ended as it answers, for the Movies screens to load again on a later one the stream tells (#257)
+    return web.json_response({"radarr": True, "movies": found, "ended": movies.imports_ended})
 
 
 MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|orig|all|best")
