@@ -862,6 +862,7 @@ def test_a_phone_puts_what_needs_the_user_and_its_tools_above_history(downstream
     [
         ({"cause": "session expired"}, "Sign In", "#/services"),
         ({"cause": "Download failed", "auth_failures": {"ATVP": "2026-12-14T18:00:00"}}, "Sign In", "#/services"),
+        ({"cause": "Download failed", "failure_code": "AUTH_FAILED"}, "Sign In", "#/services"),
         ({"outcome": "import", "cause": "Sonarr refused it"}, "Review Import", "#/downloads/waiting"),
         (
             {
@@ -872,6 +873,8 @@ def test_a_phone_puts_what_needs_the_user_and_its_tools_above_history(downstream
             "#/downloads/waiting",
         ),
         ({"cause": "No space left on device"}, "Review Storage", "#/settings"),
+        ({"cause": "Download failed", "failure_stage": "storage"}, "Review Storage", "#/settings"),
+        ({"cause": "Only 1 GB left; room kept free exceeded"}, "Review Storage", "#/settings"),
         (
             {
                 "cause": "Only 2.1 GB free in /downloads, less than the 10 GB to keep free",
@@ -881,17 +884,22 @@ def test_a_phone_puts_what_needs_the_user_and_its_tools_above_history(downstream
             "#/settings",
         ),
         ({"cause": "S01E03 on ATVP is another episode, by its title"}, "Review Numbering", "#/series/900001/setup"),
+        ({"cause": "Title unmatched"}, "Review Numbering", "#/series/900001/setup"),
         ({"outcome": "unavailable", "cause": "Not on ATVP yet, service unavailable"}, "Retry Later", None),
         ({"cause": "Service timed out"}, None, None),  # Retry already tries it again
     ],
     ids=[
         "sign-in",
         "auth-failures-map",
+        "failure-code-auth",
         "import",
         "waiting-in-downloads",
         "storage",
+        "failure-stage-storage",
+        "room-kept-free",
         "free-space-preflight",
         "numbering",
+        "unmatched-numbering",
         "unavailable",
         "timed-out",
     ],
@@ -924,3 +932,16 @@ def test_a_run_whose_service_asks_for_a_code_offers_to_enter_it(downstream, tmp_
         expect(screen.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_be_focused()
     else:  # back to Downloads, the question first
         assert screen.evaluate("location.hash") == "#/downloads"
+
+
+def test_storage_failure_and_paused_job_keep_their_direct_recovery_actions(downstream, tmp_path, screen):
+    paused_storage = [{**PAUSED[0], "pause": {"scope": "shared", "code": "storage"}}]
+    storage_fail = {**FAILED, "cause": "No space left on device"}
+    streams(screen, [ASKING])
+    answer(screen, "runs", [ASKING, *paused_storage, storage_fail])
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    main = screen.get_by_role("main")
+    expect(main.get_by_role("link", name="Review Storage")).to_have_count(
+        2 if screen.viewport_size["width"] == 1280 else 1
+    )
+    assert_accessible(screen)

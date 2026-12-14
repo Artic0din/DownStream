@@ -34,17 +34,17 @@ const PAUSED_BY = { proxy: () => 'The proxy failed', provider_access: c => `${sv
 
 // A run that went wrong: the one step that puts it right, the first row its outcome, code and words fit (jobs.classify_failure)
 const RECOVERY = [
-  [h => S.live.some(c => c.prompt && c.prompt.service === h.service), 'Enter Code', () => '#/downloads'],
-  [/auth_failed|provider_access|unauthori[sz]ed|not logged|authenticat|sign ?in|log ?in|cookie|session expired|expired session|credentials/, 'Sign In', () => '#/services'],
   [/^import |not imported|import failed|waiting in downloads/, 'Review Import', () => '#/downloads/waiting'],
-  [/storage|output_path|no space|disk full|enospc|read-only|not enough free space|make room|to keep free|erofs|permission denied/, 'Review Storage', () => '#/settings'],
-  [/wrong_number|numbering|another episode, by its title/, 'Review Numbering', h => h.tvdbId ? `#/series/${h.tvdbId}/setup` : ''],
+  [/storage|output_path|no space|disk full|enospc|read-only|not enough free space|make room|to keep free|room kept free|erofs|permission denied/, 'Review Storage', () => '#/settings'],
+  [/wrong_number|numbering|unmatched|invalid_title|another episode, by its title/, 'Review Numbering', h => h.tvdbId ? `#/series/${h.tvdbId}/setup` : ''],
+  [h => (!h.paused || h.pause?.code === 'provider_access') && h.outcome !== 'unavailable' && S.live.some(c => c.prompt && c.prompt.service === h.service), 'Enter Code', () => '#/downloads'],
+  [/auth_failed|provider_access|unauthori[sz]ed|not logged|authenticat|sign ?in|log ?in|cookie|session expired|expired session|credentials/, 'Sign In', () => '#/services'],
   [/unavailable|timed? ?out|try again later/, 'Retry Later', null],
 ];
 function recoveryAction(h) {
-  if (['downloaded', 'stopped', 'cancelled', 'running'].includes(h.outcome)) return null;
+  if (h.paused ? !h.pause?.code : ['downloaded', 'stopped', 'cancelled', 'running'].includes(h.outcome)) return null;
   const auth = Object.keys(h.auth_failures || {}).length && 'auth_failed';
-  const text = [h.outcome, h.error_code || h.pause?.code, auth, h.cause, h.detail].filter(Boolean).join(' ').toLowerCase();
+  const text = [h.outcome, h.failure_code, h.failure_stage, h.error_code, h.pause?.code, auth, h.cause, h.detail].filter(Boolean).join(' ').toLowerCase();
   const [, label, to] = RECOVERY.find(([test]) => typeof test === 'function' ? test(h) : test.test(text)) || [];
   return label ? { label, href: to?.(h) } : null;
 }
@@ -107,10 +107,10 @@ function queue(waiting) {
     aria-label="Remove ${esc(name(c))} from the queue">${ic('x', 'b')}</button></div>`).join('');
   const batches = [...new Set(held.map(c => c.batch))];
   const jobs = batches.map(batch => {
-    const cs = held.filter(c => c.batch === batch), all = S.runs.filter(c => c.batch === batch), why = PAUSED_BY[cs[0].pause?.code]?.(cs[0]);
+    const cs = held.filter(c => c.batch === batch), all = S.runs.filter(c => c.batch === batch), why = PAUSED_BY[cs[0].pause?.code]?.(cs[0]), rec = recovery(cs[0]);
     return `<div class="job small" data-key="p:${esc(batch)}">${thumb(cs[0])}<div><div class="t">${esc(cs[0].series)}</div>
       <div class="s">${cs.map(c => esc(c.sxxeyy)).join(', ')} · ${all.filter(c => c.outcome === 'downloaded').length} of ${all.length} done</div>
-      ${why ? `<div class="status warn">${glyph('warn', 'pause')}${esc(why)}</div>` : ''}${note(`r:${batch}`)}${note(`js:${batch}`)}</div>
+      ${why ? `<div class="status warn">${glyph('warn', 'pause')}${esc(why)}</div>` : ''}${rec ? `<div class="job-acts">${rec}</div>` : ''}${note(`r:${batch}`)}${note(`js:${batch}`)}</div>
       <div class="tb-acts"><button class="btn sm" type="button" data-resume="${esc(batch)}" aria-label="Resume ${esc(cs[0].series)}">${ic('play', 'fill')}Resume</button>
       <button class="icon-btn" type="button" data-job-stop="${esc(batch)}" aria-label="Stop ${esc(cs[0].series)} job">${ic('stop', 'fill')}</button></div></div>`;
   }).join('');

@@ -146,7 +146,7 @@ def test_next_sync_is_beside_the_days_once_both_have_room(downstream, tmp_path, 
             const days = grid?.querySelector(':scope > .days')?.getBoundingClientRect();
             const sync = grid?.querySelector(':scope > .sync')?.getBoundingClientRect();
             const t = grid?.querySelector('.late .t'), b = grid?.querySelector('.late .btn'), w = grid?.querySelector('.late .s.warn');
-            return days?.width && sync?.width && b && [days.toJSON(), sync.toJSON(), [t.scrollWidth, t.clientWidth],
+            return days?.width && sync?.width && b && [days.toJSON(), sync.toJSON(), [t.scrollWidth, t.clientWidth, t.scrollHeight, t.clientHeight, getComputedStyle(t).webkitLineClamp],
                 b.getBoundingClientRect().toJSON(), w.getBoundingClientRect().toJSON()];
         }"""
     ).json_value()
@@ -154,7 +154,7 @@ def test_next_sync_is_beside_the_days_once_both_have_room(downstream, tmp_path, 
         assert column["left"] >= days["right"] and column["width"] == 360
     else:  # under them, the full width: a tablet's days are not squeezed
         assert column["top"] >= days["bottom"] and column["width"] == days["width"]
-    assert title[0] <= title[1], "the late series' title is cut"
+    assert title[0] <= title[1] and title[2] <= title[3] + 1 and title[4] == "2", "the late series' title is cut"
     assert button["top"] >= words["bottom"] and button["left"] == words["left"]  # Download under the episode's words
 
 

@@ -337,16 +337,19 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
         expect(jump.get_by_text("1", exact=True)).to_be_visible()
         assert_accessible(screen)
     else:
+        attn = screen.get_by_role("navigation", name="Needs attention")
+        expect(attn.get_by_role("link", name=re.compile(r"^Languages, 1 needs you"))).to_have_attribute(
+            "href", "#/downloads/languages"
+        )
+        expect(attn.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
         for name, href in [
             ("Catch-Up", "catchup"),
             ("Upgrades", "upgrades"),
-            ("Languages, 1 needs you", "languages"),
             ("Stats", "stats"),
         ]:
             expect(rows.get_by_role("link", name=re.compile(rf"^{name}"))).to_have_attribute(
                 "href", f"#/downloads/{href}"
             )
-        expect(rows.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
         assert_accessible(screen)
         rows.get_by_role("link", name="Upgrades").click()
         expect(screen.get_by_role("heading", name="Upgrades", level=1)).to_be_visible()
