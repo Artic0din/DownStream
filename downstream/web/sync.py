@@ -78,7 +78,7 @@ import threading
 import unicodedata
 import uuid
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -117,7 +117,7 @@ from downstream.web.config_store import (
 )
 from downstream.web.coordinator import RETRY_FIRST as RETRY_FIRST
 from downstream.web.coordinator import JobCoordinator
-from downstream.web.files import no_credentials, read_json, write_atomic
+from downstream.web.files import fsync_directory, no_credentials, read_json, write_atomic
 from downstream.web.push import Push
 
 TERMINAL = {"completed", "failed", "cancelled"}
@@ -8332,6 +8332,37 @@ def _publish_journal_path(staging: Path, coord: JobCoordinator) -> Path:
     return _coord_runs_dir(coord) / "publish-journals" / f"{staging.name}.json"
 
 
+def _plain_under(path: Path, root: Path) -> bool:
+    """True when ``path`` sits below ``root`` with no ``..`` and no symlinked folder between them."""
+    if ".." in path.parts or path == root or not path.is_relative_to(root):
+        return False
+    probe = root
+    for part in path.relative_to(root).parts[:-1]:
+        probe /= part
+        if probe.is_symlink():
+            return False
+    return True
+
+
+def _flush_publish(paths: list[Path]) -> None:
+    """Make moved files and their folder entries durable before the journal that can undo them goes."""
+    for path in paths:
+        with contextlib.suppress(OSError):  # best effort: some network shares refuse fsync
+            if path.is_file() and not path.is_symlink():
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+    for folder in sorted({path.parent for path in paths}, key=str):
+        with contextlib.suppress(OSError):
+            fsync_directory(folder)
+
+
+def _journal_paths(entries: list[dict]) -> list[Path]:
+    return [Path(p) for entry in entries for p in (entry["src"], entry["dst"], *entry["backups"])]
+
+
 def _published_by_journal(entry: dict, dst: Path, backups: list[Path]) -> bool:
     """True when ``dst`` holds the staged file a journal entry moved, not an original it had yet to back up."""
     if dst.is_symlink() or not dst.is_file():
@@ -8347,7 +8378,7 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
 
     A publish whose every file reached its destination is kept, and its destinations are returned. Any other is
     moved back into staging, the originals it replaced are restored, and ``[]`` is returned. ``None`` means an
-    entry could not be restored: keep staging and its backups.
+    entry could not be restored: keep the journal, staging and the backups.
     """
     staging = staging.resolve()
     journal = _publish_journal_path(staging, coord)
@@ -8360,9 +8391,8 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
         for item in raw:
             src, dst = Path(item["src"]), Path(item["dst"])
             backups = [Path(p) for p in item["backups"]]
-            if not src.is_relative_to(staging) or any(
-                ".." in p.parts or not p.is_relative_to(root) for p in (src, dst, *backups)
-            ):
+            # Checked now, not when written: a worker can swap a staging folder for a symlink after the kill.
+            if not _plain_under(src, staging) or not all(_plain_under(p, root) for p in (dst, *backups)):
                 raise ValueError("path outside the downloads folder")
             if type(item["size"]) is not int or type(item["mtime"]) not in (int, float):
                 raise ValueError("bad file stamp")
@@ -8372,8 +8402,13 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
     with contextlib.ExitStack() as stack:
         for lock_dir in sorted({dst.parent.resolve() for _, _, dst, _ in entries}, key=str):
             stack.enter_context(_publish_lock(lock_dir))
+        if read_json(journal, [], strict=True, invalid_raises=True) != raw:
+            return None  # settled or rewritten while this waited for the locks: act on nothing stale
         if all(not src.exists() and _published_by_journal(item, dst, backups) for item, src, dst, backups in entries):
+            _flush_publish(_journal_paths(raw))
             journal.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                fsync_directory(journal.parent)
             for *_, backups in entries:
                 for backup in backups:
                     with contextlib.suppress(OSError):
@@ -8389,21 +8424,48 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
                         src.parent.mkdir(parents=True, exist_ok=True)
                         _move_with_exdev_fallback(dst, src)
                 backup = next((p for p in backups if p.is_file() and not p.is_symlink()), None)
-                if backup is not None and not dst.exists() and not dst.is_symlink():
-                    os.replace(backup, dst)
+                if backup is not None:
+                    if dst.exists() or dst.is_symlink():
+                        restored = False  # another file holds the destination now: the backup is the only original
+                    else:
+                        os.replace(backup, dst)
             except OSError:
                 restored = False
         if not restored:
             return None
+        _flush_publish(_journal_paths(raw))
         journal.unlink(missing_ok=True)
         return []
 
 
-def _discard_staging(staging: Path, coord: JobCoordinator) -> None:
-    """Delete a run's staging folder, first settling any interrupted publish; keep it when that fails."""
+def _discard_staging(staging: Path, coord: JobCoordinator) -> bool:
+    """Delete a run's staging folder, first settling any interrupted publish; keep it, and say so, when that fails."""
     with contextlib.suppress(OSError):
         if _settle_publish_journal(staging, coord) is not None:
             shutil.rmtree(staging, ignore_errors=True)
+            return True
+    return False
+
+
+def settle_publish_journals(records: Iterable[jobs.DownstreamJob], coordinator: JobCoordinator | None = None) -> None:
+    """At startup, settle each interrupted publish whose attempt will not resume (a worker that forgot it, say).
+
+    A live attempt's resumed run settles its own journal when it publishes again.
+    """
+    coord = current_coordinator(coordinator)
+    live = {
+        (job.id, child.id)
+        for job in records
+        if job.state in jobs.ACTIVE_JOB_STATES
+        for child in job.children
+        if child.attempt_job_id
+    }
+    runs_dir = _coord_runs_dir(coord)
+    for journal in sorted((runs_dir / "publish-journals").glob("*.json")):
+        card = read_json(runs_dir / journal.name, {})  # the run that wrote it: its card shares the staging's name
+        if isinstance(card, dict) and (card.get("batch"), card.get("childId")) in live:
+            continue
+        _discard_staging(_staging_root(coord) / journal.stem, coord)
 
 
 def _publish_staged_direct_outputs(
@@ -8423,6 +8485,7 @@ def _publish_staged_direct_outputs(
         raise JobFailed("Downloader completed without reported output")
     coord = run.coordinator
     staging_resolved = _validate_staging_dir(staging, coord)
+    run.verify_ownership()
     try:
         kept = _settle_publish_journal(staging_resolved, coord)
     except OSError as exc:
@@ -8495,7 +8558,6 @@ def _publish_staged_direct_outputs(
     target_dir = jobs.direct_output_path(str(out), downloads_root)
     target_dir.mkdir(parents=True, exist_ok=True)
     target_resolved = target_dir.resolve()
-    backup_root = staging_resolved / ".backup"
 
     lock_dirs = sorted(
         {
@@ -8555,44 +8617,41 @@ def _publish_staged_direct_outputs(
         try:
             # Recorded before the first move, so a kill part way through is settled by the next publish or cleanup.
             entries = []
-            for index, (rel_path, src, dst) in enumerate(planned):
+            for index, (_, src, dst) in enumerate(planned):
                 stamp = src.stat()
                 entries.append(
                     {
                         "src": str(src),
                         "dst": str(dst),
                         "had_original": effective_policy == "replace" and dst.exists(),
-                        "backups": [
-                            str(backup_root / rel_path),
-                            str(dst.parent / f".downstream-backup-{run.id}-{index}.tmp"),
-                        ],
+                        # Beside the destination: one filesystem, and out of the staging a worker can write.
+                        "backups": [str(dst.parent / f".downstream-backup-{run.id}-{index}.tmp")],
                         "size": stamp.st_size,
                         "mtime": stamp.st_mtime,
                     }
                 )
             write_atomic(journal, json.dumps(entries), sync_dir=True)
-            for (rel_path, src, dst), entry in zip(planned, entries, strict=True):
+            for (_, src, dst), entry in zip(planned, entries, strict=True):
                 run.verify_ownership()
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if effective_policy == "replace" and dst.exists():
                     backup = Path(entry["backups"][0])
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        os.replace(dst, backup)
-                    except OSError as exc:
-                        if exc.errno != errno.EXDEV:
-                            raise
-                        backup = Path(entry["backups"][1])
-                        os.replace(dst, backup)
+                    os.replace(dst, backup)
                     backups.append((dst, backup))
+                moved.append((src, dst))  # first: a cross-device copy can land and then fail to remove its source
                 _move_with_exdev_fallback(src, dst)
-                moved.append((src, dst))
+            _flush_publish(_journal_paths(entries))
             journal.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                fsync_directory(journal.parent)
         except (OSError, jobs.AttemptConflict) as exc:
             undone = True
             for src, dst in reversed(moved):
                 try:
-                    _move_with_exdev_fallback(dst, src)
+                    if src.exists():
+                        dst.unlink(missing_ok=True)
+                    else:
+                        _move_with_exdev_fallback(dst, src)
                 except OSError:
                     undone = False
             for dst, backup in reversed(backups):
@@ -8602,6 +8661,7 @@ def _publish_staged_direct_outputs(
                     undone = False
             if undone:
                 with contextlib.suppress(OSError):
+                    _flush_publish(_journal_paths(entries))
                     journal.unlink(missing_ok=True)
             if isinstance(exc, jobs.AttemptConflict):
                 raise
@@ -8692,8 +8752,7 @@ def _submit_direct(
                 skipped_titles=run.card.get("skipped_titles") or [],
             )
     finally:
-        if not _has_unconfirmed_attempt(run):
-            _discard_staging(staging, coord)
+        if not _has_unconfirmed_attempt(run) and _discard_staging(staging, coord):
             run.card.pop("staging_dir", None)
 
 
@@ -8751,7 +8810,11 @@ def run_direct_child(
                         if (
                             staging is not None
                             and output_files
-                            and (_staging_has_files(staging) or not _is_builtin_backend(active_backend, coord))
+                            and (
+                                _staging_has_files(staging)
+                                or _publish_journal_path(staging, coord).exists()
+                                or not _is_builtin_backend(active_backend, coord)
+                            )
                         ):
                             remote_staging = str(
                                 run.card.get("reported_output_dir")
@@ -8792,8 +8855,11 @@ def run_direct_child(
                         run.finish(outcome, cause, detail)
                         return
                     finally:
-                        if staging is not None and not _has_unconfirmed_attempt(run):
-                            _discard_staging(staging, coord)
+                        if (
+                            staging is not None
+                            and not _has_unconfirmed_attempt(run)
+                            and _discard_staging(staging, coord)
+                        ):
                             run.card.pop("staging_dir", None)
             else:
                 out = _prepare_direct_output(run, request)
