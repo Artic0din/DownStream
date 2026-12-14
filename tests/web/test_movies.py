@@ -12,7 +12,8 @@ import requests
 import responses
 import yaml
 
-from downstream.downloader.core.engine import EngineConfig, FakeEngine, JobStarted
+from downstream.downloader.core.engine import EngineConfig, EngineError, FakeEngine, JobStarted
+from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import jobs
 
 URL = "http://radarr:7878"
@@ -198,6 +199,26 @@ def test_a_miss_is_kept_a_day_and_a_match_until_the_movie_changes_service_or_tit
     assert len(fake.recorded("catalogue.list_titles")) == 1  # the match is kept
 
 
+def test_a_listing_the_service_failed_just_now_keeps_no_miss_one_it_refuses_still_does(env):
+    sync, movies, _, fake, _ = env
+    coord, engine, config = sync.COORDINATOR, fake.sync(), sync.read_file()
+    entry = {"service": "RTLP"}
+    fake.catalogue.search_results[("RTLP", "The Matrix")] = [{"title": "The Matrix", "id": "m"}]
+    fake.catalogue.titles[("RTLP", "m")] = [{"type": "movie", "name": "The Matrix", "year": 1999}]
+    reset = EngineError(APIErrorCode.NETWORK_ERROR, "Connection reset", retryable=True)
+    fake.fail_next("catalogue.list_titles", reset)
+    with pytest.raises(EngineError, match="Connection reset"):
+        movies.matched(entry, MATRIX, config, coord, engine)
+    assert "miss" not in (movies.read_state(coord).get("603") or {})
+    assert movies.matched(entry, MATRIX, config, coord, engine)["title"] == "m"  # the service back: found at once
+
+    fake.catalogue.search_results[("RTLP", "The Thing")] = [{"title": "The Thing", "id": "t"}]
+    fake.fail_next("catalogue.list_titles", EngineError(APIErrorCode.NOT_FOUND, "No such title"))
+    with pytest.raises(sync.Unmatched):
+        movies.matched(entry, THING, config, coord, engine)
+    assert movies.read_state(coord)["1091"]["miss"]["for"] == ["RTLP", ""]
+
+
 # ---- Discovery and the download ----
 
 
@@ -352,6 +373,58 @@ def test_the_movies_options_audio_subtitles_and_ladder_reach_its_job(env, monkey
     assert "--wanted" not in dl and "--service" not in dl and "--title-id" not in dl
 
 
+def test_a_movie_download_inherits_downstream_yamls_dl_defaults_under_its_own(env):
+    sync, movies, downloads, fake, _ = env
+    fake.system.config_data = EngineConfig(
+        dl={
+            "proxy": "http://yaml:3128",
+            "quality": [1080],
+            "a_lang": ["de"],
+            "skip_existing": True,  # as for an episode: the archive would skip a film Radarr has lost since
+            "RTLP": {"s_lang": ["de"]},
+        },
+        cdm={},
+    )
+    config = set_config(sync, defaults={"--quality": "720"})
+    entry = {"service": "RTLP", "title": "https://rtl/matrix", "audio": ["fr"]}
+    request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert (dl["--proxy"], dl["--quality"], dl["--a-lang"], dl["--s-lang"]) == (
+        "http://yaml:3128",
+        [720],
+        ["fr"],
+        ["de"],
+    )
+    assert "--skip-existing" not in dl
+
+
+def test_a_movie_download_sends_no_proxy_whose_login_the_engines_config_masked(env):
+    sync, movies, downloads, fake, _ = env
+    fake.system.config_data = EngineConfig(
+        dl={"proxy": "http://***@yaml:3128", "proxy_download": "http://***@media:3128", "quality": [1080]}, cdm={}
+    )
+    config = sync.read_file()
+    entry = {"service": "RTLP", "title": "https://rtl/matrix"}
+    request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert "--proxy" not in dl and "--proxy-download" not in dl and dl["--quality"] == [1080]
+    # the movie's own proxies still go
+    entry["options"] = {"--proxy": "http://own:3128", "--proxy-download": "http://ownmedia:3128"}
+    request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert (dl["--proxy"], dl["--proxy-download"]) == ("http://own:3128", "http://ownmedia:3128")
+
+
+def test_a_movies_own_false_flag_beats_downstream_yamls_true(env):
+    sync, movies, downloads, fake, _ = env
+    fake.system.config_data = EngineConfig(dl={"no_audio": True, "no_subs": True}, cdm={})
+    config = sync.read_file()
+    entry = {"service": "RTLP", "title": "https://rtl/matrix", "options": {"--no-audio": False}}
+    request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert "--no-audio" not in dl and dl["--no-subs"] is True
+
+
 # ---- Radarr's import, checked ----
 
 
@@ -476,6 +549,45 @@ def test_a_scan_whose_check_failed_is_checked_again_before_any_new_download(env,
     assert movies.sync_movies() == 0
     state = movies.read_state(sync.COORDINATOR)["603"]
     assert sent == [] and "pending" not in state and state["imported"]["file"] == 77
+
+
+@responses.activate
+def test_a_movie_its_follower_imported_after_radarr_listed_it_missing_is_not_downloaded_again(env, monkeypatch):
+    sync, movies, _, _, _ = env
+    coord, late = sync.COORDINATOR, {"import": True}
+
+    def listed(request):  # the download's follower imports it while Radarr answers: the answer is from before
+        if late["import"]:
+            movies.change_state(coord, 603, imported={"file": 77, "at": time.time()})
+        return 200, {}, json.dumps([{**MATRIX, "hasFile": False}])
+
+    responses.add_callback(responses.GET, f"{URL}/api/v3/movie", callback=listed)
+    sent = []
+    monkeypatch.setattr(movies, "dispatch", lambda request, coord: sent.append(request))
+    assert movies.sync_movies() == 0
+    assert sent == []
+
+    # imported before Radarr was asked, yet missing now: Radarr lost the file since, so it downloads again
+    late["import"] = False
+    movies.change_state(coord, 603, imported={"file": 77, "at": time.time() - 60})
+    assert movies.sync_movies() == 0
+    assert [r.effective_options["radarr_tmdb"] for r in sent] == [603]
+
+
+@responses.activate
+def test_a_movie_its_follower_imported_while_it_was_matched_is_not_downloaded_again(env, monkeypatch):
+    sync, movies, _, _, _ = env
+    radarr_list([{**MATRIX, "hasFile": False}])
+    sent = []
+    monkeypatch.setattr(movies, "dispatch", lambda request, coord: sent.append(request))
+
+    def matched(entry, movie, config, coord, engine):  # the follower's import lands while the film is matched
+        movies.change_state(coord, 603, imported={"file": 77, "at": time.time()})
+        return {"title": "https://rtl/matrix"}
+
+    monkeypatch.setattr(movies, "matched", matched)
+    assert movies.sync_movies() == 0
+    assert sent == []
 
 
 @responses.activate
