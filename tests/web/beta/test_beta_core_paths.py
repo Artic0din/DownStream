@@ -176,8 +176,11 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     screen.get_by_label("Password").fill(PASSWORD)
     sign_in.click()
     expect(nav(screen, "Downloads")).to_be_visible()
-    screen.context.clear_cookies()  # the session is gone: the next request is refused
-    nav(screen, "Downloads").click()
+    # A background request can already remove the link as soon as the session expires.
+    downloads = nav(screen, "Downloads").get_attribute("href")
+    assert downloads == "#/downloads"
+    screen.context.clear_cookies()
+    screen.evaluate("hash => { location.hash = hash; }", downloads)
     expect(sign_in).to_be_visible()
 
 

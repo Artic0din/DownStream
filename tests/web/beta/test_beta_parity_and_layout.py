@@ -270,10 +270,13 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     )
     assert "blur" not in art_backdrop.lower(), f"unexpected blur veil on hero art: {art_backdrop}"
     if page.viewport_size["width"] >= 800:
-        hero_box = page.locator(".hero").bounding_box()
-        art_box = page.locator(".hero .art").bounding_box()
-        assert hero_box and art_box
-        assert art_box["width"] >= hero_box["width"] - 4
+        # The detail view can rerender between two separate measurements.
+        art = page.locator(".hero .art")
+        expect(art).to_be_visible()
+        art_width, hero_width = art.evaluate(
+            "el => [el.getBoundingClientRect().width, el.closest('.hero').getBoundingClientRect().width]"
+        )
+        assert hero_width > 0 and art_width >= hero_width - 4
     assert_accessible(page)
 
 
