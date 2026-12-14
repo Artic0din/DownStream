@@ -17,9 +17,24 @@ export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const thisYear = d => d.getFullYear() === new Date().getFullYear();
 export const weekday = d => `${day(d, { weekday: 'short' })} ${day(d, { day: 'numeric', month: 'short' })}`;
+// Zone tz's clock at instant t (ms), to the minute, as ms read as UTC; a zone this browser lacks throws a RangeError
+const wall = (t, tz) => { const c = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric',
+  month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }).formatToParts(t).filter(p => p.type !== 'literal').map(p => [p.type, +p.value]));
+  return Date.UTC(c.year, c.month - 1, c.day, c.hour, c.minute); };
+// The instant zone tz's clock reads w (ms read as UTC). A time a clock change skips or repeats takes the offset before it,
+// as Python's fold=0 does in sync.py release_slot: w is before the change while w less the larger offset still is
+export function zoned(w, tz) {
+  const off = t => wall(t, tz) - t, before = off(w - 864e5), after = off(w + 864e5);
+  return new Date(w - (off(w - Math.max(before, after)) === before ? before : after));
+}
 export function release(tvdb, iso) {
   if (!iso) return null;
   const u = S.config.series[tvdb] || {}, own = !!u.release_time || (u.release_day || 0) < 0, d = new Date(iso);
+  if (u.release_time && u.release_zone) try {  // its time on its zone's clock, the day it airs there: shown in this browser's
+    const a = new Date(wall(+d, u.release_zone)), [h, m] = u.release_time.split(':').map(Number);
+    const at = zoned(Date.UTC(a.getUTCFullYear(), a.getUTCMonth(), a.getUTCDate() + (u.release_day || 0), h || 0, m || 0), u.release_zone);
+    return { date: new Date(at.getFullYear(), at.getMonth(), at.getDate()), time: hm(at), at };
+  } catch { /* a zone this browser lacks: local time, as the server falls back to */ }
   const date = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (own ? u.release_day || 0 : 0)), time = own ? u.release_time || '00:00' : hm(d);
   const [h, m] = time.split(':').map(Number);
   return { date, time, at: new Date(date.getFullYear(), date.getMonth(), date.getDate(), h || 0, m || 0) };

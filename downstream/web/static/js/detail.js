@@ -227,8 +227,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
   const tog = (name, label, checked) => `<label class="cell"><span>${label}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${checked ? 'checked' : ''}></label>`;
   const bc = u.broadcast || {}, fb = u.fallback || {};
   const sug = rel?.suggestion ? `<div class="cell"><div><div class="t">Learned Release Time</div><div class="s">${esc(rel.suggestion.time)} (day ${
-    esc(rel.suggestion.day ?? 0)}, ${rel.seen} seen)</div></div><button class="btn sm" type="button" data-apply-rel="${esc(rel.suggestion.time)}" data-apply-day="${
-    esc(rel.suggestion.day ?? 0)}">Apply</button></div>` : '';
+    esc(rel.suggestion.day ?? 0)}, ${rel.seen} seen)</div></div><button class="btn sm" type="button" data-apply-rel>Apply</button></div>` : '';
   const profNote = profs.profiles?.length ? `Known: ${profs.profiles.join(', ')}` : '';
   const svcOptNote = Array.isArray(svcOpts) && svcOpts.length ? `Flags: ${svcOpts.slice(0, 6).map(o => o.flag).join(', ')}` : '';
   const origSince = (u.since || '').slice(0, 10), dayNames = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
@@ -237,6 +236,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
   const body = `<div class="adv-sec"><h3>Schedule & Timing</h3><div class="group">${tog('hide_schedule', 'Hide from Schedule', hidden)}
     ${field('since', 'Download Since', { value: origSince, attrs: 'placeholder="YYYY-MM-DD"' })}
     ${field('release_time', 'Release Time', { value: u.release_time || '', attrs: 'placeholder="23:30"' })}
+    ${field('release_zone', 'Release Time Zone', { value: u.release_zone || '', attrs: 'placeholder="Local" autocapitalize="off" spellcheck="false"' })}
     ${field('release_day', 'Release Day Offset', { value: String(u.release_day ?? 0), type: 'number', attrs: 'min="-14" max="1"' })}
     ${field('release_gap', 'Gap Between Episodes (min)', { value: String(u.release_gap ?? 0), type: 'number', attrs: 'min="0" max="600"' })}${sug}</div></div>
     <div class="adv-sec"><h3>Broadcast</h3><div class="group">
@@ -307,6 +307,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
       const edits = {
         since: sinceIn === origSince ? u.since : sinceIn,
         release_time: g('release_time').trim(),
+        release_zone: g('release_zone').trim(),
         release_day: Number(g('release_day') || 0),
         release_gap: Number(g('release_gap') || 0),
         broadcast,
@@ -349,11 +350,16 @@ async function seriesSettingsSheet(s, u, onSaved) {
     },
   });
   d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
+  let applies = 0;
   d.querySelector('form').addEventListener('click', async e => {
     const b = e.target.closest('button');
-    if (b?.dataset.applyRel) {
-      d.querySelector('[name="release_time"]').value = b.dataset.applyRel;
-      d.querySelector('[name="release_day"]').value = b.dataset.applyDay || '0';
+    if (b?.matches('[data-apply-rel]')) {  // learnt on the saved zone's clock: on one typed since, asked again on that one
+      const field = d.querySelector('[name="release_zone"]'), zone = field.value.trim(), n = ++applies;
+      const ask = `/api/series/${s.tvdbId}/release?zone=${encodeURIComponent(zone)}`;
+      const got = zone === (u.release_zone || '') ? rel.suggestion : (await api(ask).catch(err => say(err.message)))?.suggestion;
+      if (!got || n !== applies || zone !== field.value.trim()) return;  // a later Apply, or a zone typed since, wins
+      d.querySelector('[name="release_time"]').value = got.time;
+      d.querySelector('[name="release_day"]').value = String(got.day ?? 0);
       say('Applied learned release time');
     }
     if (b?.matches('[data-local-lang]')) {
@@ -758,7 +764,7 @@ function setUp(root, s, u) {
       if (set && !st.numbering) return oops(set, 'Choose how its seasons are numbered'), set.querySelector('input').focus();  // nothing saved until then
       const edit = root.querySelector('[data-edit]');
       if (st.numbering === 'edit' && !fits()) return oops(edit, 'Write each season as sonarr: service, such as 1: 2'), edit.querySelector('textarea').focus();
-      const hour = st.service !== u?.service ? { release_time: '', release_day: 0 } : {};
+      const hour = st.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
       saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbered(), ...hour }, u ? 'Saved' : `Managing ${s.title}`,
         `#/series/${s.tvdbId}`, true);
     }
