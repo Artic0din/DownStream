@@ -604,6 +604,42 @@ def test_rehook_failure_is_logged_without_credentials_and_still_reconnects(tmp_p
     assert "super-sonarr-key" not in out and "Could not move" not in out
 
 
+def test_a_save_never_hooks_a_changed_sonarr_that_was_never_connected(tmp_path, monkeypatch):
+    from downstream.web import web
+
+    queue = events.EventQueue(tmp_path)
+    monkeypatch.setattr(web, "event_queue", lambda coord: queue)
+    old = {"name": "4K", "url": "https://4k.invalid"}
+    assert web.follow_sonarr_hooks([old], [{"name": "UHD", "url": old["url"]}], web.COORDINATOR) == []
+    assert web.follow_sonarr_hooks([old], [], web.COORDINATOR) == []
+    assert not queue.path.exists()
+
+
+def test_a_failed_reconnect_is_logged_without_credentials_and_the_next_sonarr_still_moves(
+    tmp_path, monkeypatch, capsys
+):
+    import responses
+
+    first = {"name": "4K", "url": "https://4k.invalid", "api_key": "super-sonarr-key"}
+    second = {"name": "HD", "url": "https://hd.invalid", "api_key": "k-hd"}
+    web, _ = connected(tmp_path, monkeypatch, "4K", first["url"])
+    targets = {"UHD": first["url"], "FHD": second["url"]}
+    monkeypatch.setattr(
+        web, "sonarr_event_target", lambda name, coord: (targets[name], {"X-Api-Key": "super-sonarr-key"})
+    )
+    with responses.RequestsMock() as server:
+        server.get(first["url"] + "/api/v5/connection/schema", status=500)
+        server.get(second["url"] + "/api/v5/connection/schema", json=SCHEMA)
+        server.get(second["url"] + "/api/v5/connection", json=[hook(4, "HD")])
+        server.put(second["url"] + "/api/v5/connection/4", json={"id": 4})
+        renamed = [(first, {**first, "name": "UHD"}, OLD_KEY), (second, {**second, "name": "FHD"}, OLD_KEY)]
+        web.rehook_sonarrs(renamed, web.COORDINATOR)
+        assert sent_url(server.calls[-1]) == "https://home.invalid/api/sonarr/webhook?sonarr=FHD"
+    out = capsys.readouterr().out
+    assert "Could not move instant updates to Sonarr UHD" in out and "Sonarr FHD" not in out
+    assert "super-sonarr-key" not in out
+
+
 FOUR_K = {"name": "sonarr-4k", "url": "http://sonarr4k:8989", "api_key": "k4", "quality_ladder": "1080p"}
 
 
