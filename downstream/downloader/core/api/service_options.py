@@ -183,6 +183,13 @@ def part_key_suffix(part: int | None) -> str:
     return f".{part}" if part is not None else ""
 
 
+def discrete_episode_key(season: object, episode: object, part: int | None) -> str:
+    """Only the wanted expression may request an open range."""
+    if not (str(season).isdecimal() and str(episode).isdecimal() and (part is None or str(part).isdecimal())):
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, "Invalid season, episode or part")
+    return f"{season}x{episode}{part_key_suffix(part)}"
+
+
 def listed_titles(titles: Any) -> list[Any]:
     """The result of a service's get_titles() as a list."""
     if titles is None:

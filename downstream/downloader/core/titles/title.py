@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from abc import abstractmethod
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,7 @@ from downstream.downloader.core.constants import (
     DYNAMIC_RANGE_MAP,
     SPACED_AUDIO_CODECS,
     VIDEO_CODEC_MAP,
+    WANTED_INTERVAL,
 )
 from downstream.downloader.core.tracks import Tracks, Video
 from downstream.downloader.core.utilities import spoken_language, standard_resolution
@@ -22,6 +25,32 @@ def rename(name: str | None) -> str:
     """Return the user's `codec_names` override for a filename label, read here so per-service overrides are covered."""
     value = config.codec_names.get(name, name) if name else name
     return "" if value is None else str(value)
+
+
+OPEN_KEY = re.compile(r"(!?)(\d+)x(\d+)\+", re.ASCII)
+
+
+def wanted_selects(wanted: Collection[str], season: int, number: int, *extra: str) -> bool:
+    """Whether parsed ``-w`` keys select ``{season}x{number}`` or one of the ``extra`` keys.
+
+    An open key ``{s}x{e}+`` takes episode e and every later one of season s. A ``!`` key excludes and wins.
+    """
+    keys = (f"{season}x{number}", *extra)
+    marks = {
+        m[1]
+        for k in wanted
+        if k.endswith("+") and (m := OPEN_KEY.fullmatch(k)) and int(m[2]) == season and int(m[3]) <= number
+    }
+    for key in wanted:
+        if ".." in key and (bounds := WANTED_INTERVAL.fullmatch(key)):
+            mark, first, start, last, end = bounds.groups()
+            if (int(first), int(start)) <= (season, number) <= (int(last), int(end) if end else number):
+                marks.add(mark)
+    if "!" in marks or any(f"!{k}" in wanted for k in keys):
+        return False
+    if "" in marks or any(k in wanted for k in keys):
+        return True
+    return bool(wanted) and all(k.startswith("!") for k in wanted)
 
 
 class Title:

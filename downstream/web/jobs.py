@@ -376,7 +376,7 @@ def _direct_text(value: object, limit: int, field_name: str, *, spaces: bool = F
 
 
 def direct_selector(value: str) -> str:
-    match = re.fullmatch(r"S([0-9]{1,4})E([0-9]{1,4})(?:\.([0-9]{1,2}))?", value, re.I)
+    match = re.fullmatch(r"S([0-9]{1,4})E([0-9]{1,10})(?:\.([0-9]{1,2}))?", value, re.I)
     if not match:
         raise DirectRequestValidationError("Invalid selector")
     season, episode, part = match.groups()
@@ -499,7 +499,7 @@ class DirectDownloadRequest:
             if selector is None:
                 _direct_require(len(self.items) == 1, "Select one film or one or more episodes")
             else:
-                selector = _direct_text(selector, 16, "selector")
+                selector = _direct_text(selector, 19, "selector")
             key = ":".join(quote(v, safe="") for v in (service, title, identity))
             items.append(JobItemRequest("direct:" + key, label, selector))
         _direct_require(
