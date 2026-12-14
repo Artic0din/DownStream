@@ -247,7 +247,7 @@ class _Kernel32:
 
     def __init__(self) -> None:
         self.calls: list[tuple] = []
-        self.results: dict[str, int | None] = {"CreateJobObjectW": JOB}
+        self.results: dict[str, object] = {"CreateJobObjectW": JOB, "NtResumeProcess": 0}
 
     def __getattr__(self, name: str):
         def call(*args):
@@ -255,7 +255,10 @@ class _Kernel32:
                 job, info_class, info, size = args
                 args = (job, info_class, info._obj.LimitFlags, size)
             self.calls.append((name, *args))
-            return self.results.get(name, 1)
+            result = self.results.get(name, 1)
+            if isinstance(result, BaseException):
+                raise result
+            return result
 
         return call
 
@@ -280,6 +283,8 @@ def windows(monkeypatch) -> _Kernel32:
     kernel32 = _Kernel32()
     monkeypatch.setattr(ps.os, "name", "nt")
     monkeypatch.setattr(ps, "_kernel32", lambda: kernel32)
+    monkeypatch.setattr(ps, "_ntdll", lambda: kernel32)
+    monkeypatch.setattr(ps.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
     return kernel32
 
 
@@ -294,60 +299,91 @@ def _set_limits(flags: int) -> tuple:
     return ("SetInformationJobObject", JOB, 9, flags, ctypes.sizeof(ps._JobLimits))
 
 
+JOINED = [("CreateJobObjectW", None, None), _set_limits(0x2000), ("AssignProcessToJobObject", JOB, 0x2A)]
+RESUME = ("NtResumeProcess", 0x2A)
+
+
+def _popen(monkeypatch, proc: _Proc) -> list[dict]:
+    launches: list[dict] = []
+    monkeypatch.setattr(ps.subprocess, "Popen", lambda argv, **kw: launches.append(kw) or proc)
+    return launches
+
+
 def test_job_limits_match_the_windows_struct_layout():
     # sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) is 144 on 64-bit Windows and 112 on 32-bit.
     assert ctypes.sizeof(ps._JobLimits) == (144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112)
     assert ps._JobLimits.LimitFlags.offset == 16
 
 
-@pytest.mark.parametrize("hangs", [False, True])
-def test_windows_waited_script_runs_in_a_kill_on_close_job(monkeypatch, windows, taskkills, events, hangs):
+@pytest.mark.parametrize("hangs,terminates", [(False, True), (True, True), (True, False)])
+def test_windows_waited_script_runs_in_a_kill_on_close_job(monkeypatch, windows, taskkills, events, hangs, terminates):
     proc = _Proc(hangs)
-    monkeypatch.setattr(ps.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
-    monkeypatch.setattr(ps.subprocess, "Popen", lambda argv, **kw: proc)
+    launches = _popen(monkeypatch, proc)
+    windows.results["TerminateJobObject"] = int(terminates)
     monkeypatch.setattr(config, "post_scripts", [{"command": "script.cmd", "wait": True, "timeout": 1}])
     dispatch("success", "file", {})
+    assert launches[0]["creationflags"] == 0x200 | ps.CREATE_SUSPENDED
     assert windows.calls == [
-        ("CreateJobObjectW", None, None),
-        _set_limits(ps.KILL_ON_JOB_CLOSE),
-        ("AssignProcessToJobObject", JOB, 0x2A),
-        *([("TerminateJobObject", JOB, 1)] if hangs else []),
-        _set_limits(0),  # a script that exits on time keeps what it started running, as on POSIX
+        *JOINED,
+        RESUME,  # the script runs only once it is in the job, so no child it starts escapes
+        # On time, it keeps what it started running, as on POSIX. After a timeout KILL_ON_JOB_CLOSE
+        # stays set, so closing the job ends whatever a failed TerminateJobObject and taskkill /T missed.
+        *([("TerminateJobObject", JOB, 1)] if hangs else [_set_limits(0)]),
         ("CloseHandle", JOB),
     ]
-    assert taskkills == []
+    assert taskkills == ([] if terminates else [["taskkill", "/F", "/T", "/PID", "4321"]])
     assert proc.killed is hangs
     assert events[-1][0] == ("post_script_timeout" if hangs else "post_script_exit")
 
 
 def test_windows_fire_and_forget_script_gets_no_job(monkeypatch, windows, events):
-    monkeypatch.setattr(ps.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
-    monkeypatch.setattr(ps.subprocess, "Popen", lambda argv, **kw: _Proc())
+    launches = _popen(monkeypatch, _Proc())
     monkeypatch.setattr(config, "post_scripts", [{"command": "script.cmd"}])
     dispatch("success", "file", {})
+    assert launches[0]["creationflags"] == 0x200
     assert windows.calls == []
 
 
 @pytest.mark.parametrize(
     "refused,calls",
     [
-        ("CreateJobObjectW", [("CreateJobObjectW", None, None)]),
-        ("SetInformationJobObject", [("CreateJobObjectW", None, None), _set_limits(0x2000), ("CloseHandle", JOB)]),
-        (
-            "AssignProcessToJobObject",
-            [
-                ("CreateJobObjectW", None, None),
-                _set_limits(0x2000),
-                ("AssignProcessToJobObject", JOB, 0x2A),
-                ("CloseHandle", JOB),
-            ],
-        ),
+        ("CreateJobObjectW", [("CreateJobObjectW", None, None), RESUME]),
+        ("SetInformationJobObject", [*JOINED[:2], ("CloseHandle", JOB), RESUME]),
+        ("AssignProcessToJobObject", [*JOINED, ("CloseHandle", JOB), RESUME]),
     ],
 )
-def test_windows_job_refused_closes_it_and_falls_back(windows, refused, calls):
+def test_windows_job_refused_closes_it_and_still_starts_the_script(windows, refused, calls):
     windows.results[refused] = None if refused == "CreateJobObjectW" else 0
-    assert ps._job(_Proc()) is None
+    proc = _Proc()
+    assert ps._job(proc) is None
     assert windows.calls == calls
+    assert not proc.killed
+
+
+def test_windows_interrupted_job_setup_closes_the_job_and_starts_the_script(windows):
+    windows.results["AssignProcessToJobObject"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        ps._job(_Proc())
+    assert windows.calls == [*JOINED, ("CloseHandle", JOB), RESUME]
+
+
+def test_windows_interrupt_entering_the_wait_still_releases_the_job(monkeypatch, windows, events):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    _popen(monkeypatch, _Proc())
+    monkeypatch.setattr(ps.console, "status", interrupted)
+    monkeypatch.setattr(config, "post_scripts", [{"command": "script.cmd", "wait": True}])
+    with pytest.raises(KeyboardInterrupt):
+        dispatch("success", "file", {})
+    assert windows.calls == [*JOINED, RESUME, _set_limits(0), ("CloseHandle", JOB)]
+
+
+def test_windows_script_that_cannot_resume_is_killed_not_left_suspended(windows):
+    windows.results["NtResumeProcess"] = 0xC0000022  # STATUS_ACCESS_DENIED
+    proc = _Proc()
+    assert ps._job(proc) == JOB
+    assert proc.killed
 
 
 def test_windows_timeout_terminates_the_job(windows, taskkills):
