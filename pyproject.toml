@@ -136,7 +136,7 @@ asyncio_mode = "auto"
 markers = [
     "unit: fast, mocked tests (default)",
     "live: end-to-end tests against a running serve (opt-in via --live)",
-    "slow: tests that hit real services and may take >10s",
+    "slow: tests that take >10s: real services, or long offline runs such as the 10,000 recovery scenarios",
     "process: tests that start processes and time their signals or terminals",
 ]
 filterwarnings = [
