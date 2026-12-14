@@ -1,6 +1,9 @@
 import atexit
 import os
+import socket
 import tempfile
+
+import pytest
 
 # Importing the app loads config.yaml from its data folder, by default this machine's install (#585): every test gets a
 # temporary one, and a test that needs its own sets DOWNSTREAM_DATA itself. A DOWNSTREAM_DATA exported in the shell
@@ -30,3 +33,16 @@ for name in (
     "SONARR_DOWNLOADS",
 ):
     os.environ.pop(name, None)
+
+
+@pytest.fixture(autouse=True)
+def push_example_resolves(monkeypatch):
+    """The tests' push endpoints are on push.example, which Push now resolves (#187): a public answer here, no real DNS."""
+    real = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host == "push.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.215.14", port))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)

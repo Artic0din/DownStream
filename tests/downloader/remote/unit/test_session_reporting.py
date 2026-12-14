@@ -45,6 +45,38 @@ def test_unknown_track_resolves_to_the_live_title() -> None:
     assert find_title_for_track("nope", entry) is entry.title_map["t3"]
 
 
+def test_a_reused_track_id_resolves_to_the_title_that_registered_it_last() -> None:
+    """Licence callbacks and active-title tracking must agree on which episode owns a shared track id."""
+    entry = make_entry()
+    track = SimpleNamespace(id="shared")
+    entry.add_tracks("t1", SimpleNamespace(videos=[track], audio=[], subtitles=[]))  # type: ignore[arg-type]
+    entry.add_tracks("t3", SimpleNamespace(videos=[track], audio=[], subtitles=[]))  # type: ignore[arg-type]
+    entry.current_title_id = "t1"
+
+    entry.mark_track_active("shared")
+
+    assert find_title_for_track("shared", entry) is entry.title_map["t3"]
+    assert list(entry.active_titles) == ["t3"]
+
+
+def test_the_recorded_owner_wins_over_the_registration_order() -> None:
+    entry = make_entry()
+    entry.tracks_by_title = {"t1": {"shared": object()}, "t3": {"shared": object()}}
+    entry.track_owners["shared"] = "t1"
+    assert find_title_for_track("shared", entry) is entry.title_map["t1"]
+
+
+def test_a_session_without_track_owners_falls_back_to_the_latest_registration() -> None:
+    title_map = {"t1": FakeTitle("Example Show 2024 S01E01"), "t3": FakeTitle("Example Show 2024 S01E03")}
+    session = SimpleNamespace(
+        tracks_by_title={"t1": {"shared": object()}, "t3": {"shared": object()}},
+        title_map=title_map,
+        current_title_id="t1",
+    )
+    assert find_title_for_track("shared", session) is title_map["t3"]
+    assert find_title_for_track("nope", session) is title_map["t1"]
+
+
 def argv_line(argv: list[str], credentials: dict[str, str] | None = None) -> str:
     """Mirror the argv capture in RemoteService.authenticate."""
     secrets = [v for v in (credentials or {}).values() if isinstance(v, str) and len(v) >= 4]

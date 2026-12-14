@@ -10,6 +10,8 @@ export function ladderOf(C, u = {}) {
   return name !== 'off' && C.quality_ladders.some(l => l.name === name) ? name : '';
 }
 export const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
+// Every service a managed series downloads from: its own and its season pages'
+const uses = u => u ? pages(u).map(p => p.service) : [];
 export const progress = c => Number(c.live?.progress) || 0;
 export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -101,9 +103,16 @@ export function liveRuns(fn) {
 }
 
 /* ---------- The library ---------- */
+// The sign-in key (a service it uses, or service@backend) a managed series waits on, or ''
+const signs = s => { const mine = uses(S.config.series[s.tvdbId]); return Object.keys(S.authentication || {})
+  .find(k => mine.includes(k.split('@')[0]) && S.authentication[k]?.needs_user_action) || ''; };
+const FILTERS = { '': ['All', () => 1], on: ['Managed', u => u], off: ['Not Managed', u => !u], miss: ['Missing Episodes', (u, s) => u && !unmonitored(s) && s.missing],
+  need: ['Needs Attention', (u, s, c) => u && (signs(s) || S.health[s.tvdbId] || held(s) || c.some(x => x.tvdbId === s.tvdbId && x.prompt))] };
+let view;
 function tileState(s, cards) {
   const mine = cards.filter(c => c.tvdbId === s.tvdbId), run = mine.find(running);
   if (mine.some(c => c.prompt)) return { flag: ['warn', 'ask', 'Question'] };
+  if (signs(s)) return { flag: ['bad auth', 'key', 'Needs Sign-In'] };
   if (S.health[s.tvdbId]) return { flag: ['bad', 'bang', 'Failing'] };
   if (held(s)) return { flag: ['warn', 'pause', 'Held'] };
   if (unmonitored(s)) return { flag: ['neutral', 'pause', 'Unmonitored'] };
@@ -115,10 +124,12 @@ function tileState(s, cards) {
 function tile(s, cards) {
   const u = S.config.series[s.tvdbId], st = u ? tileState(s, cards) : {}, r = release(s.tvdbId, s.nextAiring), n = u && !unmonitored(s) && s.missing;
   const sub = st.sub || (upcoming(r) ? soon(r) : u ? svc(u.service) : s.network || '');
-  const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', ');
+  const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', '), count = n ? `${n} missing` : '';
+  if (view === 'list') return `<a class="tile row" href="#/series/${s.tvdbId}">${mini(s)}<span class="t"><b class="ell">${esc(s.title)}</b>
+    <span class="sub ell">${esc(st.flag?.[2] || sub)}</span></span>${count && `<span class="count">${count}</span>`}</a>`;
   return `<a class="tile" href="#/series/${s.tvdbId}">${s.poster ? `<div class="poster" aria-hidden="true">${img(s.poster)}`
-    : `<div class="poster type" style="--cw:${String(n || '').length}" aria-hidden="true"><span class="k">${esc([s.network, s.year].filter(Boolean)
-    .join(' · '))}</span><span class="pt">${esc(s.title)}</span>`}${n ? `<span class="count">${n}</span>` : ''}
+    : `<div class="poster type" style="--cw:${count.length};--hue:${s.tvdbId * 47}" aria-hidden="true"><span class="k">${esc([s.network, s.year].filter(Boolean)
+    .join(' · '))}</span><span class="pt">${esc(s.title)}</span>`}${count && `<span class="count">${count}</span>`}
     ${st.flag ? `<span class="flag ${st.flag[0]}">${ic(st.flag[1])}${st.flag[2]}</span>` : ''}
     ${st.line == null ? '' : `<span class="line"><i style="--p:${st.line}%"></i></span>`}</div>
     ${s.poster ? `<div class="name ell" aria-hidden="true">${esc(s.title)}</div>` : ''}<span class="sr">${esc(name)}</span>
@@ -126,8 +137,9 @@ function tile(s, cards) {
 }
 function pick(cards) {
   const of = c => S.config.series[c.tvdbId] && S.series.find(s => s.tvdbId === c.tvdbId);
-  const asking = cards.find(c => c.prompt && of(c)), hold = S.series.find(s => held(s));
-  if (!asking && hold) return { kind: 'held', s: hold };
+  const asking = cards.find(c => c.prompt && of(c)), sign = S.series.find(signs), hold = S.series.find(s => held(s));
+  const fail = S.series.find(s => S.config.series[s.tvdbId] && S.health[s.tvdbId]);
+  if (!asking && (sign || fail || hold)) return { kind: sign ? 'sign' : fail ? 'fail' : 'held', s: sign || fail || hold };
   const c = asking || cards.find(c => running(c) && of(c));
   if (c) return { kind: c.prompt ? 'ask' : 'run', s: of(c), c };
   const s = S.series.filter(s => S.config.series[s.tvdbId] && upcoming(release(s.tvdbId, s.nextAiring)))
@@ -136,18 +148,22 @@ function pick(cards) {
 }
 function feature({ kind, s, c }, next) {
   const status = kind === 'ask' ? `<span class="status warn">${glyph('warn', 'ask')}Needs Your Answer</span>`
+    : kind === 'sign' ? `<span class="status bad">${glyph('bad', 'key')}Needs Sign-In</span>`
+    : kind === 'fail' ? `<span class="status bad">${glyph('bad', 'bang')}Failing</span>`
     : kind === 'held' ? `<span class="status warn">${glyph('warn', 'pause')}New Episodes Held</span>`
     : kind === 'run' ? `<span class="status">${glyph('', 'down')}Downloading · <span class="num">${pct(progress(c))}</span></span>`
     : `<span class="status">${glyph('', 'clock')}New Episode ${esc(soon(release(s.tvdbId, s.nextAiring)))}</span>`;
   const e = next?.tvdb === s.tvdbId && next.e;
-  const meta = kind === 'held' ? `Sonarr now numbers it in ${esc(orderName(s, s.order))}`
-    : c ? `${epLine(c.sxxeyy, c.title)} · ${esc(svc(c.service))}` : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
+  const meta = kind === 'sign' ? esc(svc(signs(s).split('@')[0])) : kind === 'fail' ? esc(S.health[s.tvdbId].cause || '')
+    : kind === 'held' ? `Sonarr now numbers it in ${esc(orderName(s, s.order))}` : c ? `${epLine(c.sxxeyy, c.title)} · ${esc(svc(c.service))}`
+    : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
   return `<section class="stage card feature" aria-labelledby="ft-h"><div class="in">${amb(s)}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
     <div class="copy">${status}${logo(s, 'h2', s.fanart)}${meta ? `<div class="meta">${meta}</div>` : ''}
     ${kind === 'run' ? `<div class="bar"><i style="--p:${progress(c)}%"></i></div>` : ''}<div class="acts">
     ${kind === 'ask' ? '<a class="btn primary" href="#/downloads">Answer</a>' : ''}
+    ${kind === 'sign' ? `<a class="btn primary" href="#/services?signin=${encodeURIComponent(signs(s))}&return=${encodeURIComponent(location.hash)}">Sign In</a>` : ''}
     ${kind === 'next' && s.missing && !unmonitored(s) ? `<button class="btn" type="button" data-dl-series="${s.tvdbId}">${ic('down')}Download Missing</button>` : ''}
-    <a class="btn ${kind === 'ask' ? '' : 'primary'}" href="#/series/${s.tvdbId}">${kind === 'held' ? 'Check Numbering' : 'Open Series'}</a>
+    <a class="btn ${/ask|sign/.test(kind) ? '' : 'primary'}" href="#/series/${s.tvdbId}">${kind === 'held' ? 'Check Numbering' : 'Open Series'}</a>
     </div></div></div></section>`;
 }
 const searchBox = cls => `<form class="search ${cls}" role="search">${ic('search')}<input type="search" aria-label="Search Series" placeholder="Search"
@@ -156,16 +172,22 @@ const searchBox = cls => `<form class="search ${cls}" role="search">${ic('search
 let nextOf = null, redraw = () => {};
 
 export function render(root) {
-  let q = '', cards = [];
+  let raw = {};
+  try { raw = JSON.parse(sessionStorage.getItem('ds:series:state') || '{}'); } catch {}
+  const was = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}, sc = root.closest('.scroll');
+  let { q = '', filter = '', service = '' } = was, cards = [], ready = false, needSet = '';
+  view = was.view || 'grid';
+  const keep = () => { try { sessionStorage.setItem('ds:series:state', JSON.stringify({ q, filter, service, view, scroll: ready ? sc.scrollTop : was.scroll || 0 })); } catch {} };
+  addEventListener('pagehide', keep);
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h">Series</h1><div class="tb-acts">
     <a class="jump" href="#not-managed" data-jump hidden></a>${searchBox('wide-only')}<button class="icon-btn narrow-only" type="button"
-    data-open aria-label="Search" aria-expanded="false" aria-controls="series-box">${ic('search')}</button></div></div>
-    <div id="series-box" class="narrow-only" hidden>${searchBox('')}</div><div data-body><div class="sk feature-sk" aria-hidden="true"></div>
+    data-open aria-label="Search" aria-expanded="${!!q}" aria-controls="series-box">${ic('search')}</button></div></div>
+    <div id="series-box" class="narrow-only" ${q ? '' : 'hidden'}>${searchBox('')}</div><div class="fbar" data-bar></div><div data-body><div class="sk feature-sk" aria-hidden="true"></div>
     <div class="sec" aria-hidden="true"><i class="sk"></i></div><div class="grid" aria-hidden="true">${'<div><div class="poster sk"></div><i class="sk"></i></div>'.repeat(9)}</div>
     <span class="sr" role="status">Loading series</span></div>`;
   const body = root.querySelector('[data-body]'), jump = root.querySelector('[data-jump]'), mine = turn;
   const refresh = () => {
-    const p = !q && pick(cards);
+    const p = !q && !filter && !service && pick(cards);
     if (p?.kind === 'next' && (nextOf?.tvdb !== p.s.tvdbId || nextOf.at !== p.s.nextAiring)) {
       const mine = nextOf = { tvdb: p.s.tvdbId, at: p.s.nextAiring };
       episodesOf(p.s).then(eps => {
@@ -178,27 +200,53 @@ export function render(root) {
   };
   redraw = refresh;
   const draw = () => {
-    const k = q.toLocaleLowerCase(), list = S.series.filter(s => [s.title, ...s.altTitles || []].some(t => t.toLocaleLowerCase().includes(k)));
-    const on = list.filter(s => S.config.series[s.tvdbId]), off = list.filter(s => !S.config.series[s.tvdbId]);
+    const k = q.toLocaleLowerCase(), list = S.series.filter(s => [s.title, ...s.altTitles || []].some(t => t.toLocaleLowerCase().includes(k))
+      && (!service || uses(S.config.series[s.tvdbId]).includes(service)) && FILTERS[filter][1](S.config.series[s.tvdbId], s, cards));
+    const on = list.filter(s => S.config.series[s.tvdbId]), off = list.filter(s => !S.config.series[s.tvdbId]), none = q ? `No Results for “${q}”` : 'No Matching Series';
     const sec = (id, h, l) => l.length ? `<section aria-labelledby="${id}"><div class="sec"><h2 id="${id}" tabindex="-1">${h}
-      <span class="n num" aria-hidden="true">${l.length}</span></h2></div><div class="grid">${l.map(s => `<div data-tvdb="${s.tvdbId}"></div>`).join('')}</div></section>` : '';
+      <span class="n num" aria-hidden="true">${l.length}</span></h2></div><div class="grid ${view}">${l.map(s => `<div data-tvdb="${s.tvdbId}"></div>`).join('')}</div></section>` : '';
     body.innerHTML = !S.series.length ? empty('series', 'No Series in Sonarr', 'Add a series in Sonarr and it appears here.')
-      : !list.length ? empty('search', `No Results for “${q}”`, '', '<button class="btn" type="button" data-clear>Clear Search</button>')
+      : !list.length ? empty('search', none, '', `<button class="btn" type="button" data-clear>Clear ${q ? 'Search' : 'Filters'}</button>`)
       : `<div data-k="ft"></div>${sec('managed', 'Managed', on)}${sec('not-managed', 'Not Managed', off)}`;
-    if (S.series.length && !list.length) say(`No Results for “${q}”`);
+    if (S.series.length && !list.length) say(none);
     jump.hidden = !off.length || !on.length;
     jump.innerHTML = `Not Managed <span class="num">${off.length}</span>${ic('chev')}`;
     refresh();
+  };
+  const bar = () => {
+    const tags = [...new Set(Object.values(S.config.series).flatMap(uses).filter(Boolean))], o = (k, l, v) => `<option value="${esc(k)}"${k === v ? ' selected' : ''}>${esc(l)}</option>`;
+    if (!tags.includes(service)) service = '';
+    if (!FILTERS[filter]) filter = '';
+    root.querySelector('[data-bar]').innerHTML = `<select class="btn sm" data-f aria-label="Show">${Object.keys(FILTERS).map(k => o(k, FILTERS[k][0], filter)).join('')}</select>
+      <select class="btn sm" data-s aria-label="Service">${['', ...tags].map(t => o(t, t ? svc(t) : 'All Services', service)).join('')}</select>
+      <button class="btn sm" type="button" data-view aria-pressed="${view === 'list'}">List</button>`;
   };
   root.addEventListener('submit', e => e.preventDefault());
   const search = value => {
     q = value.trim();
     root.querySelectorAll('.search input').forEach(input => { input.value = value; });
+    if (q) {
+      const box = root.querySelector('#series-box');
+      if (box?.hidden) box.hidden = false, root.querySelector('[data-open]')?.setAttribute('aria-expanded', 'true');
+    }
     if (S) draw();
+    keep();
   };
-  root.addEventListener('input', e => search(e.target.value));
+  root.addEventListener('input', e => {
+    const t = e.target;
+    if (t.type === 'search') return search(t.value);
+    t.matches('[data-f]') ? filter = t.value : service = t.value;
+    draw();
+    keep();
+  });
   root.addEventListener('click', e => {
-    const t = e.target.closest('[data-open], [data-clear], [data-jump], [data-dl-series]');
+    const t = e.target.closest('[data-open], [data-clear], [data-jump], [data-dl-series], [data-view]');
+    if (t?.matches('[data-view]')) {
+      view = view === 'list' ? 'grid' : 'list';
+      t.setAttribute('aria-pressed', view === 'list');
+      draw();
+      return keep();
+    }
     if (t?.dataset.dlSeries) {
       const s = S.series.find(x => x.tvdbId === +t.dataset.dlSeries);
       if (!s) return;
@@ -219,15 +267,29 @@ export function render(root) {
       const box = root.querySelector('#series-box'), open = box.hidden;
       box.hidden = !open, t.setAttribute('aria-expanded', open);
       if (open) box.querySelector('input').focus();
+      else search('');
     } else if (t) {
+      filter = service = '';
+      bar();
       search('');
-      [...root.querySelectorAll('.search input')].find(input => input.checkVisibility())?.focus();
+      ([...root.querySelectorAll('.search input')].find(input => input.checkVisibility()) || root.querySelector('[data-f]'))?.focus();
     }
   });
+  const needKey = () => S ? S.series.filter(s => FILTERS.need[1](S.config.series[s.tvdbId], s, cards)).map(s => s.tvdbId).join() : '';
   const stop = liveRuns(c => {
     cards = c;
-    if (S) refresh();
+    const next = needKey(), changed = next !== needSet;
+    needSet = next;
+    if (ready) (filter === 'need' && changed ? draw : refresh)();
   });
-  state().then(() => root.isConnected && draw(), e => mine === turn && paint(root, loadFailed(e)));
-  return stop;
+  state().then(() => {
+    if (!root.isConnected) return;
+    bar();
+    search(q);
+    needSet = needKey();
+    sc.scrollTop = was.scroll || 0;
+    ready = true;
+    keep();
+  }, e => mine === turn && paint(root, loadFailed(e)));
+  return () => { removeEventListener('pagehide', keep); keep(); stop(); };
 }

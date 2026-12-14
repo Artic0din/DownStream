@@ -260,7 +260,7 @@ class JobCoordinator:
         self.sweep_lock = threading.Lock()
         self.instance_failed: dict[str, str] = {}
         self.imported_at: dict[tuple[str, int], float] = {}
-        self.title_matches: dict[tuple[Any, ...], tuple[float, dict[str, Any] | None]] = {}
+        self.title_matches: dict[tuple[Any, ...], tuple[float, float | None, dict[str, Any] | None]] = {}
         self.root_folders_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.broadcast_episodes_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
         self.series_by_tvdb: dict[str, tuple[float, dict[int, dict[str, Any]]]] = {}
@@ -272,6 +272,9 @@ class JobCoordinator:
         self._cards_cache: tuple[int, list[dict[str, Any]]] = (0, [])
         self._push_lock = threading.Lock()
         self._push: Push | None = None
+        # Browser sign-in state: sessions revoked before their end (logged_out.json) and wrong passwords per address.
+        self.logged_out_lock = threading.Lock()
+        self.failed_logins: dict[str, list[float]] = {}
 
         # Per-server download slot fairness state (guarded by slots Condition).
         self.slot_jobs: dict[str, list[str]] = {}
@@ -309,6 +312,9 @@ class JobCoordinator:
         if self._upgrades_file is not None:
             return self._upgrades_file() if callable(self._upgrades_file) else self._upgrades_file
         return self.data_dir() / "upgrades.json"
+
+    def logged_out_file(self) -> Path:
+        return self.data_dir() / "logged_out.json"
 
     def now(self) -> datetime:
         """Return current UTC timestamp from the injected clock."""

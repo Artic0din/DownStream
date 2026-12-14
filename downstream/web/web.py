@@ -1471,6 +1471,21 @@ def write_config(config: dict) -> None:
     CONFIG_STORE.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
 
 
+def _coord_config_lock(coord: JobCoordinator | None = None):
+    return CONFIG_LOCK if _is_default_coord(coord) else coord.config_store.lock  # type: ignore[union-attr]
+
+
+def _coord_read_config(coord: JobCoordinator | None = None) -> dict:
+    return read_config() if _is_default_coord(coord) else read_config(coord)
+
+
+def _coord_write_config(coord: JobCoordinator | None, config: dict) -> None:
+    if _is_default_coord(coord):
+        write_config(config)
+    else:
+        coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)  # type: ignore[union-attr]
+
+
 def _apply_config_settings(config: dict) -> None:
     with sonarr_sync._sonarr_series_lock:
         previous = (sonarr_sync.SONARR, sonarr_sync.HEADERS)
@@ -9782,13 +9797,15 @@ async def push_subscribe(request):
     push = sonarr_sync.PUSH if is_default else coord.push()
     lock = CONFIG_LOCK if is_default else coord.config_store.lock
     body = await json_object(request)
+    sub = body.get("subscription") or {}
 
     def _subscribe() -> int:
+        push.check(sub)  # it resolves the endpoint's name: outside the lock, so a slow resolver holds up no Save
         with lock:
             auth = read_auth() if is_default else read_auth(coord)
             if auth.get("password") and not signed_in(request, auth):
                 raise web.HTTPUnauthorized(text="Sign in required")
-            push.subscribe(body.get("subscription") or {}, str(body.get("label") or ""))
+            push.add(sub, str(body.get("label") or ""))
             return len(push.subscriptions())
 
     try:
@@ -13060,15 +13077,15 @@ def logged_in(request, auth: dict) -> bool:
     expected = hmac.new(auth["secret"].encode(), signed.encode(), "sha256").hexdigest()
     if not hmac.compare_digest(signature.encode(), expected.encode()):
         return False
-    revoked = revoked_sessions()
+    revoked = revoked_sessions(_coordinator(request))
     return revoked is not None and signature not in revoked  # a list it can't read: no session is trusted
 
 
-def revoked_sessions() -> dict | None:
+def revoked_sessions(coord: JobCoordinator | None = None) -> dict | None:
     """The sessions closed before their end, or None when the list can't be read or makes no sense: then none is
     trusted (logged_in), and the next login with the password starts afresh (login)."""
     try:
-        return read_json_cached(LOGGED_OUT_FILE, {}, strict=True, invalid_raises=True)
+        return read_json_cached(_coord_logged_out(coord)[0], {}, strict=True, invalid_raises=True)
     except OSError:
         return None
 
@@ -13082,20 +13099,28 @@ LOGGED_OUT_FILE = sonarr_sync.DATA / "logged_out.json"  # sessions closed before
 LOGGED_OUT_LOCK = threading.Lock()  # two logouts at once each read, then write the whole list: one would drop the other
 
 
-def forget_session(value: str) -> None:
+def _coord_logged_out(coord: JobCoordinator | None = None) -> tuple[Path, threading.Lock]:
+    """The revoked-session list and its lock: the module's for the default app, the coordinator's own otherwise."""
+    if _is_default_coord(coord):
+        return LOGGED_OUT_FILE, LOGGED_OUT_LOCK
+    return coord.logged_out_file(), coord.logged_out_lock  # type: ignore[union-attr]
+
+
+def forget_session(value: str, coord: JobCoordinator | None = None) -> None:
     """Log out for good: the cookie, copied before, is refused until it would have expired."""
     session = read_session(value)
     if not session:
         return
     expires, _, signature = session
-    with LOGGED_OUT_LOCK:
+    path, lock = _coord_logged_out(coord)
+    with lock:
         closed = {
             sig: until
-            for sig, until in read_json(LOGGED_OUT_FILE, {}, strict=True, invalid_raises=True).items()
+            for sig, until in read_json(path, {}, strict=True, invalid_raises=True).items()
             if until > time.time()
         }  # the expired ones go
-        write_atomic(LOGGED_OUT_FILE, json.dumps({**closed, signature: expires}), PRIVATE)
-        _invalidate_json_cache(LOGGED_OUT_FILE)
+        write_atomic(path, json.dumps({**closed, signature: expires}), PRIVATE)
+        _invalidate_json_cache(path)
 
 
 def with_session(request, response, auth: dict):
@@ -13115,12 +13140,17 @@ def with_session(request, response, auth: dict):
 LOGIN_TRIES = 5  # per address, in 5 minutes
 
 
-def recent_failures(ip: str, now: float) -> list[float]:
+def _coord_failed_logins(coord: JobCoordinator | None = None) -> dict[str, list[float]]:
+    return failed_logins if _is_default_coord(coord) else coord.failed_logins  # type: ignore[union-attr]
+
+
+def recent_failures(ip: str, now: float, coord: JobCoordinator | None = None) -> list[float]:
     """This address's wrong passwords of the last 5 minutes, or a 429 when there were too many. Per address only:
     a cap on all addresses together would let anyone lock the owner out."""
-    for key in [k for k, times in failed_logins.items() if not any(now - t < 300 for t in times)]:
-        failed_logins.pop(key, None)  # forgotten after 5 minutes: the table never grows
-    recent = [t for t in failed_logins.get(ip, []) if now - t < 300]
+    failed = _coord_failed_logins(coord)
+    for key in [k for k, times in failed.items() if not any(now - t < 300 for t in times)]:
+        failed.pop(key, None)  # forgotten after 5 minutes: the table never grows
+    recent = [t for t in failed.get(ip, []) if now - t < 300]
     if len(recent) >= LOGIN_TRIES:
         raise web.HTTPTooManyRequests(text="Too many wrong passwords: wait 5 minutes")
     return recent
@@ -13133,13 +13163,15 @@ async def password_try(request, password: str) -> bool:
     """One password check under login's limits. The try is counted before scrypt runs, so tries sent all at
     once count all the same, and a right password forgives this address's tries."""
     ip, now = client_ip(request), time.time()
-    recent_failures(ip, now)  # 429 when there were too many
-    failed_logins.setdefault(ip, []).append(now)  # no await since the check: nothing slips in between
-    stored = read_auth(_coordinator(request)).get("password")
+    coord = _coordinator(request)
+    failed = _coord_failed_logins(coord)
+    recent_failures(ip, now, coord)  # 429 when there were too many
+    failed.setdefault(ip, []).append(now)  # no await since the check: nothing slips in between
+    stored = read_auth(coord).get("password")
     async with password_slots:
         ok = bool(stored) and await asyncio.to_thread(password_ok, password, stored)
     if ok:
-        failed_logins.pop(ip, None)
+        failed.pop(ip, None)
     return ok
 
 
@@ -13192,10 +13224,11 @@ async def api_key_action(request):
     action = request.match_info["action"]
     if action == "new":
         await reauth(request, str((await json_object(request)).get("password") or ""))
+    coord = _coordinator(request)
 
     def _apply_api_key() -> tuple[str | None, str | None]:
-        with CONFIG_LOCK:  # a sync's write in between would bring a revoked key back
-            config = read_config()
+        with _coord_config_lock(coord):  # a sync's write in between would bring a revoked key back
+            config = _coord_read_config(coord)
             for k in ("api_key", "api_key_created"):
                 config["auth"].pop(k, None)
             key = None
@@ -13205,7 +13238,7 @@ async def api_key_action(request):
                     api_key=hashlib.sha256(key.encode()).hexdigest(),
                     api_key_created=datetime.now(timezone.utc).isoformat(),
                 )
-            write_config(config)
+            _coord_write_config(coord, config)
             return key, config["auth"].get("api_key_created")
 
     key, created = await asyncio.to_thread(_apply_api_key)
@@ -13588,8 +13621,10 @@ def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
 
 async def session(request):
     """What the page must show first: the setup, the login, or the app."""
-    config = read_config()
-    auth, settings = config["auth"], sonarr_sync.load_settings(config)
+    coord = _coordinator(request)
+    config = _coord_read_config(coord)
+    load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings
+    auth, settings = config["auth"], load(config)
     by_proxy = proxy_user(request) if auth.get("password") else ""  # the setup comes first, whatever the proxy says
     body = {
         "configured": bool(auth.get("password")),
@@ -13789,22 +13824,21 @@ async def login(request):
     password = str((await json_object(request)).get("password") or "")
     if not await password_try(request, password):
         raise web.HTTPUnauthorized(text="Wrong password")
-    if (
-        is_default and revoked_sessions() is None
-    ):  # the list of revoked sessions is lost: a new secret ends every old session, then an empty list
-        await asyncio.to_thread(restart_sessions)
+    if revoked_sessions(coord) is None:  # the list of revoked sessions is lost: a new secret ends every old session
+        await asyncio.to_thread(restart_sessions, coord)
     auth = read_auth() if is_default else read_auth(coord)
     return with_session(request, web.json_response({"logged_in": True}), auth)
 
 
-def restart_sessions() -> None:
-    with CONFIG_LOCK:
-        config = read_config()
+def restart_sessions(coord: JobCoordinator | None = None) -> None:
+    with _coord_config_lock(coord):
+        config = _coord_read_config(coord)
         config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
-        write_config(config)
-    with LOGGED_OUT_LOCK:
-        write_atomic(LOGGED_OUT_FILE, "{}", PRIVATE)
-        _invalidate_json_cache(LOGGED_OUT_FILE)
+        _coord_write_config(coord, config)
+    path, lock = _coord_logged_out(coord)
+    with lock:
+        write_atomic(path, "{}", PRIVATE)
+        _invalidate_json_cache(path)
 
 
 async def logout(request):
@@ -13813,7 +13847,7 @@ async def logout(request):
     auth = read_auth() if is_default else read_auth(coord)
     if logged_in(request, auth):
         try:
-            await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE])
+            await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE], coord)
         except OSError:
             pass  # the list can't be written now: the cookie still goes from this browser
         if getattr(request, "can_read_body", False):
@@ -14048,12 +14082,13 @@ async def set_language(request):
     lang = str((await json_object(request)).get("language") or "")
     if lang not in i18n.languages():
         raise web.HTTPBadRequest(text=f"No translation for {lang!r}")
+    coord = _coordinator(request)
 
     def _save_language() -> None:
-        with CONFIG_LOCK:
-            config = read_config()
+        with _coord_config_lock(coord):
+            config = _coord_read_config(coord)
             config.setdefault("settings", {})["language"] = lang
-            write_config(config)
+            _coord_write_config(coord, config)
 
     await asyncio.to_thread(_save_language)
     return web.json_response({"ok": True})
@@ -14071,13 +14106,11 @@ async def change_password(request):
     hashed = await asyncio.to_thread(hash_password, new)  # scrypt off the event loop and before the lock
 
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    push = sonarr_sync.PUSH if is_default else coord.push()
-    lock = CONFIG_LOCK if is_default else coord.config_store.lock
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
 
     def _save_password() -> dict:
-        with lock:  # a sync's write in between would bring the old password back
-            config = read_config() if is_default else read_config(coord)
+        with _coord_config_lock(coord):  # a sync's write in between would bring the old password back
+            config = _coord_read_config(coord)
             try:
                 push.unsubscribe_all()
             except OSError as e:
@@ -14088,10 +14121,7 @@ async def change_password(request):
                 secret=secrets.token_hex(32),
                 changed=datetime.now(timezone.utc).isoformat(),
             )
-            if is_default:
-                write_config(config)
-            else:
-                coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
+            _coord_write_config(coord, config)
             return config["auth"]
 
     auth = await asyncio.to_thread(_save_password)
@@ -14101,13 +14131,11 @@ async def change_password(request):
 async def logout_others(request):
     """A new session secret, the password kept: every device but this one logs in again."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    push = sonarr_sync.PUSH if is_default else coord.push()
-    lock = CONFIG_LOCK if is_default else coord.config_store.lock
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
 
     def _rotate_secret() -> dict:
-        with lock:
-            config = read_config() if is_default else read_config(coord)
+        with _coord_config_lock(coord):
+            config = _coord_read_config(coord)
             if request.cookies.get(SESSION_COOKIE) and not logged_in(request, config["auth"]):
                 raise web.HTTPUnauthorized(text="Sign in required")
             try:
@@ -14115,10 +14143,7 @@ async def logout_others(request):
             except OSError as e:
                 raise web.HTTPServiceUnavailable(text=f"Could not revoke push devices: {no_credentials(e)}") from None
             config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
-            if is_default:
-                write_config(config)
-            else:
-                coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
+            _coord_write_config(coord, config)
             return config["auth"]
 
     auth = await asyncio.to_thread(_rotate_secret)
