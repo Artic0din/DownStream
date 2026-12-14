@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,6 +45,8 @@ LOGIN_WAIT = 5.0
 SWEEP_INTERVAL = 5.0
 
 DRAIN_WARNING = "This server restarts for an update after the open downloads finish; this download continues"
+
+CacheTarget = tuple[str | None, Path | None]  # a session cache tag and the cache root it was made under
 
 
 def session_not_found(session_id: str) -> APIError:
@@ -75,6 +77,7 @@ class SessionEntry:
     creator_ip: str | None = None
     owner_key: str | None = None  # X-Secret-Key that owns this session
     cache_tag: str | None = None
+    cache_root: Path | None = None  # directories.cache when the session was made; a config reload can move the live one
     server_account: str | None = None  # profile name when the server lent its own account
     licensing: LicensingMode = NO_DEVICE
     client_auth: bool = False  # the login is the client's: it succeeded without a server account
@@ -386,6 +389,7 @@ class SessionStore:
         creator_ip: str | None = None,
         server_account: str | None = None,
         cache_tag: str | None = None,
+        cache_root: Path | None = None,
         policy: KeyPolicy | None = None,
         licensing: LicensingMode = NO_DEVICE,
         client_auth: bool = False,
@@ -400,7 +404,7 @@ class SessionStore:
 
         It replaces the remote session that the client has under the id of ``pending``, and raises when that has ended.
         """
-        ended_tags: list[str | None] = []
+        ended_tags: list[CacheTarget] = []
         async with self._lock:
             if self._closing:
                 if pending is not None:
@@ -432,6 +436,7 @@ class SessionStore:
                 creator_ip=creator_ip,
                 server_account=server_account,
                 cache_tag=cache_tag,
+                cache_root=Path(cache_root if cache_root is not None else config.directories.cache),
                 policy=policy,
                 licensing=licensing,
                 client_auth=client_auth,
@@ -459,8 +464,8 @@ class SessionStore:
                 entry.touch()
                 return entry
             log.info(f"Session {sanitize_log(session_id)} expired (elapsed={entry.idle_seconds:.0f}s)")
-            cache_tag = self._retire(entry, "expired")
-        await self.remove_cache_dirs([cache_tag])
+            target = self._retire(entry, "expired")
+        await self.remove_cache_dirs([target])
         return None
 
     def peek(self, session_id: str) -> SessionEntry | None:
@@ -477,19 +482,19 @@ class SessionStore:
             entry = self._sessions.get(session_id)
             if not entry:
                 return False
-            cache_tag = self._retire(entry, "closed")
+            target = self._retire(entry, "closed")
             log.info(f"Deleted session {sanitize_log(session_id)}")
-        await self.remove_cache_dirs([cache_tag])
+        await self.remove_cache_dirs([target])
         return True
 
     async def cleanup_expired(self) -> int:
         """Remove all expired sessions. Returns count of removed sessions."""
         async with self._lock:
             expired = [entry for entry in self._sessions.values() if self._expired(entry)]
-            cache_tags = [self._retire(entry, "expired") for entry in expired]
+            targets = [self._retire(entry, "expired") for entry in expired]
             if expired:
                 log.info(f"Cleaned up {len(expired)} expired sessions")
-        await self.remove_cache_dirs(cache_tags)
+        await self.remove_cache_dirs(targets)
         return len(expired)
 
     def _idle_limit(self, entry: SessionEntry) -> float:
@@ -502,8 +507,8 @@ class SessionStore:
             return True
         return not entry.in_use and entry.idle_seconds > self._idle_limit(entry)
 
-    def _retire(self, entry: SessionEntry, reason: str | None) -> str | None:
-        """End a remote session under the store lock and return its cache tag, for removal outside the lock.
+    def _retire(self, entry: SessionEntry, reason: str | None) -> CacheTarget:
+        """End a remote session under the store lock and return its cache tag and root, for removal outside the lock.
 
         A reason goes to the dashboard delete event and schedules a staged service reload; the shutdown
         retire passes None and does neither.
@@ -515,7 +520,7 @@ class SessionStore:
         if reason is not None:
             _publish("delete", entry, reason)
             _schedule_pending_reload(entry.service_tag)
-        return entry.cache_tag
+        return entry.cache_tag, entry.cache_root
 
     async def _end_after_work(self, entry: SessionEntry, busy: bool) -> None:
         """Close the service once its login and the request that holds the lock return, on a worker thread.
@@ -529,7 +534,7 @@ class SessionStore:
             if entry.service_instance is not None:
                 await asyncio.to_thread(entry.close_service)
             if busy:
-                await self.remove_cache_dirs([entry.cache_tag])
+                await self.remove_cache_dirs([(entry.cache_tag, entry.cache_root)])
 
     def track_login(self, task: asyncio.Task[None]) -> None:
         """Hold a strong reference to a task that can outlive its remote session, so that close() can wait for it."""
@@ -562,11 +567,11 @@ class SessionStore:
             self._closing = True
             for item in self._pending.values():
                 item.ended = True
-            cache_tags = [self._retire(entry, None) for entry in list(self._sessions.values())]
+            targets = [self._retire(entry, None) for entry in list(self._sessions.values())]
         try:
-            if cache_tags:
-                log.info(f"Closed {len(cache_tags)} remote session(s) at shutdown")
-            await self.remove_cache_dirs(cache_tags)
+            if targets:
+                log.info(f"Closed {len(targets)} remote session(s) at shutdown")
+            await self.remove_cache_dirs(targets)
             if self._logins:
                 _, pending = await asyncio.wait(set(self._logins), timeout=LOGIN_WAIT)
                 if pending:
@@ -583,33 +588,42 @@ class SessionStore:
                 self._closing = False
 
     @classmethod
-    async def remove_cache_dirs(cls, cache_tags: builtins.list[str | None]) -> None:
-        """Remove the cache directories of ended remote sessions on a worker thread, outside the store lock."""
-        if any(cache_tags):
-            await asyncio.to_thread(lambda: [cls.cleanup_cache_dir(tag) for tag in cache_tags])
+    async def remove_cache_dirs(cls, cache_tags: Sequence[str | None | CacheTarget]) -> None:
+        """Remove the cache directories of ended remote sessions on a worker thread, outside the store lock.
+
+        Each item is a ``(cache_tag, cache_root)`` pair from ``_retire``, or a bare tag under the live cache root.
+        """
+        targets = [tag if isinstance(tag, tuple) else (tag, None) for tag in cache_tags]
+        if any(tag for tag, _ in targets):
+            await asyncio.to_thread(lambda: [cls.cleanup_cache_dir(tag, cache_root=root) for tag, root in targets])
 
     @staticmethod
     def cleanup_cache_dir(cache_tag: str | None, *, cache_root: Path | None = None) -> None:
-        """Remove the remote session cache directory and empty parents."""
+        """Remove the remote session cache directory and empty parents, under ``cache_root`` and the live cache root.
+
+        ``cache_root`` is the root the session was made under. A config reload can move ``directories.cache`` after
+        that, and the service's Cacher then writes the same tag under the new root.
+        """
         if not cache_tag:
             return
         import shutil
 
-        base_dir = Path(cache_root) if cache_root is not None else config.directories.cache
-        cache_dir = base_dir / cache_tag
-        if cache_dir.is_dir():
-            try:
-                shutil.rmtree(cache_dir)
-            except Exception as e:
-                log.warning(f"Failed to remove session cache {cache_dir}: {e}")
-        for parent in cache_dir.parents:
-            if parent == base_dir:
-                break
-            try:
-                if parent.is_dir() and not any(parent.iterdir()):
-                    parent.rmdir()
-            except OSError:
-                break
+        live_root = Path(config.directories.cache)
+        for base_dir in dict.fromkeys((Path(cache_root) if cache_root is not None else live_root, live_root)):
+            cache_dir = base_dir / cache_tag
+            if cache_dir.is_dir():
+                try:
+                    shutil.rmtree(cache_dir)
+                except Exception as e:
+                    log.warning(f"Failed to remove session cache {cache_dir}: {e}")
+            for parent in cache_dir.parents:
+                if parent == base_dir:
+                    break
+                try:
+                    if parent.is_dir() and not any(parent.iterdir()):
+                        parent.rmdir()
+                except OSError:
+                    break
 
     @staticmethod
     def publish_update(entry: SessionEntry) -> None:

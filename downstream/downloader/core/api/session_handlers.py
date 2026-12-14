@@ -10,6 +10,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -219,6 +220,7 @@ async def create_session_payload(
     session_id = pending.session_id
     session_cache_dir = f"_sessions/{request_cache.api_key_namespace(request)}/{uuid.uuid4()}/{normalized_service}"
     session_cache_tag = None if server_login else session_cache_dir
+    session_cache_root = Path(config.directories.cache)  # a config reload can move the live root before cleanup
     if server_account:
         region = data.get("proxy_region") or data.get("client_region")
         if region is not None and not (isinstance(region, str) and re.fullmatch(r"[A-Za-z]{2}", region)):
@@ -263,7 +265,9 @@ async def create_session_payload(
         if log_buffer:
             service_instance.log = SessionLogMirror(service_instance.log, log_buffer)
         if cache_data and session_cache_tag:
-            await asyncio.to_thread(request_cache.write_client_cache, cache_data, session_cache_tag)
+            await asyncio.to_thread(
+                request_cache.write_client_cache, cache_data, session_cache_tag, cache_root=session_cache_root
+            )
         session = await store.create(
             normalized_service,
             service_instance,
@@ -271,6 +275,7 @@ async def create_session_payload(
             creator_ip=pending.creator_ip,
             server_account=(profile or "default") if server_account else None,
             cache_tag=session_cache_tag,
+            cache_root=session_cache_root,
             policy=policy,
             licensing=licensing,
             client_auth=not server_login
@@ -292,7 +297,7 @@ async def create_session_payload(
             except (Exception, SystemExit):
                 pass
         if entry is None or entry.cache_tag != session_cache_tag:
-            await SessionStore.remove_cache_dirs([session_cache_tag])
+            await SessionStore.remove_cache_dirs([(session_cache_tag, session_cache_root)])
         raise
 
     if store.peek(session_id) is not session:
@@ -332,7 +337,7 @@ async def create_session_payload(
         finally:
             session.channel.send(status_message(session))
             if store.peek(session_id) is not session:
-                SessionStore.cleanup_cache_dir(session_cache_tag)
+                SessionStore.cleanup_cache_dir(session_cache_tag, cache_root=session_cache_root)
 
     session.login = asyncio.create_task(run_auth())
     store.track_login(session.login)
@@ -830,7 +835,11 @@ async def session_delete_handler(session_id: str, request: web.Request | None = 
 
     session.end()
     cache_tag = session.cache_tag
-    cache_data = request_cache.collect_cache_files(cache_tag) if cache_tag and client_owns_login(session) else {}
+    cache_data = (
+        request_cache.collect_cache_files(cache_tag, cache_root=session.cache_root)
+        if cache_tag and client_owns_login(session)
+        else {}
+    )
 
     await store.delete(session_id)
 

@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import threading
 import time
+import zlib
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from downstream.downloader.core.api import session_store as session_store_module
 from downstream.downloader.core.api.input_bridge import AUTH_INPUT_TIMEOUT, InputBridge
-from downstream.downloader.core.api.session_store import SessionEntry, SessionStore
+from downstream.downloader.core.api.request_cache import write_client_cache
+from downstream.downloader.core.api.session_handlers import session_delete_handler
+from downstream.downloader.core.api.session_store import PendingCreate, SessionEntry, SessionStore
+from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import AuthStatus
 
 pytestmark = pytest.mark.unit
@@ -107,7 +115,9 @@ async def test_close_ends_every_session_and_removes_its_cache_dir(
     """A shutdown ends each session without a delete event or a staged service reload."""
     removed: list = []
     published: list = []
-    monkeypatch.setattr(SessionStore, "cleanup_cache_dir", staticmethod(removed.append))
+    monkeypatch.setattr(
+        SessionStore, "cleanup_cache_dir", staticmethod(lambda tag, cache_root=None: removed.append(tag))
+    )
     monkeypatch.setattr(session_store_module, "_publish", lambda *a, **k: published.append(a))
     monkeypatch.setattr(session_store_module, "_schedule_pending_reload", lambda tag: published.append(tag))
     a = await store.create("EXAMPLE", _FakeService(), input_bridge=InputBridge(), cache_tag="_sessions/k/s/EXAMPLE")
@@ -126,7 +136,9 @@ async def test_close_ends_every_session_and_removes_its_cache_dir(
 
 async def test_get_expiry_removes_cache_dir(store: SessionStore, monkeypatch: pytest.MonkeyPatch) -> None:
     removed: list = []
-    monkeypatch.setattr(SessionStore, "cleanup_cache_dir", staticmethod(removed.append))
+    monkeypatch.setattr(
+        SessionStore, "cleanup_cache_dir", staticmethod(lambda tag, cache_root=None: removed.append(tag))
+    )
     entry = await store.create("EXAMPLE", _FakeService())
     entry.cache_tag = "_sessions/k/s/EXAMPLE"
     entry.idle_since = time.monotonic() - store.ttl - 100
@@ -165,3 +177,126 @@ def test_add_tracks_registers_every_track_of_a_title() -> None:
     entry.add_tracks("t2", SimpleNamespace(videos=[other], audio=[], subtitles=[]))  # type: ignore[arg-type]
     assert entry.tracks == {"v": video, "a": audio, "s": subtitle, "o": other}
     assert entry.tracks_by_title == {"t1": {"v": video, "a": audio, "s": subtitle}, "t2": {"o": other}}
+
+
+TAG = "_sessions/k/s/EXAMPLE"
+
+
+def _seed(root: Path, name: str = "tokens", text: str = "{}") -> None:
+    """Write one cache file of the session under ``root``, as the service's Cacher would."""
+    (root / TAG).mkdir(parents=True, exist_ok=True)
+    (root / TAG / f"{name}.json").write_text(text, encoding="utf8")
+
+
+@pytest.fixture
+def moved_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
+    """The cache root a session starts under, and the root a later config reload moves ``directories.cache`` to."""
+    old, new = tmp_path / "old_cache", tmp_path / "new_cache"
+    old.mkdir()
+    new.mkdir()
+    monkeypatch.setattr(config.directories, "cache", old)
+    return old, new
+
+
+def _assert_no_session_cache(*roots: Path) -> None:
+    for root in roots:
+        assert not (root / "_sessions").exists(), f"orphaned session cache under {root}"
+
+
+async def test_a_session_keeps_the_cache_root_it_was_created_under(
+    store: SessionStore, moved_cache: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old, new = moved_cache
+    entry = await store.create("EXAMPLE", None, cache_tag=TAG)
+    pinned = await store.create("EXAMPLE", None, cache_tag=TAG, cache_root=new)
+    monkeypatch.setattr(config.directories, "cache", new)
+
+    assert entry.cache_root == old
+    assert pinned.cache_root == new
+
+
+@pytest.mark.parametrize("ending", ["delete", "get", "sweep", "close", "evict", "replace"])
+async def test_an_ended_session_cache_is_removed_from_its_creation_root_after_a_cache_move(
+    store: SessionStore, moved_cache: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """A reload that moves directories.cache leaves no session cache behind in the old root, nor in the new one."""
+    old, new = moved_cache
+    entry = await store.create("EXAMPLE", None, session_id="s", cache_tag=TAG)
+    _seed(old)
+    monkeypatch.setattr(config.directories, "cache", new)
+    _seed(new, "refreshed")  # the service's Cacher follows the live root after the reload
+
+    if ending == "delete":
+        assert await store.delete("s")
+    elif ending == "get":
+        entry.idle_since = time.monotonic() - store.ttl - 100
+        assert await store.get("s") is None
+    elif ending == "sweep":
+        entry.idle_since = time.monotonic() - store.ttl - 100
+        assert await store.cleanup_expired() == 1
+    elif ending == "close":
+        await store.close()
+    elif ending == "evict":
+        monkeypatch.setattr(type(store), "max_sessions", property(lambda _: 1))
+        await store.create("OTHER", None, session_id="other")
+    else:
+        await store.create("EXAMPLE", None, pending=PendingCreate("s", "EXAMPLE", owner_key="k", creator_ip=None))
+
+    assert entry.retired
+    _assert_no_session_cache(old, new)
+
+
+async def test_a_busy_session_cache_is_removed_from_its_creation_root_once_its_request_returns(
+    store: SessionStore, moved_cache: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deferred removal after a request that held the lock still targets the root the session started under."""
+    old, new = moved_cache
+    entry = await store.create("EXAMPLE", None, session_id="s", cache_tag=TAG)
+    async with entry.lock:
+        assert await store.delete("s")
+        monkeypatch.setattr(config.directories, "cache", new)
+        _seed(old)  # the request's service thread still writes after the delete
+        _seed(new, "refreshed")
+    await asyncio.gather(*list(store._logins))
+
+    _assert_no_session_cache(old, new)
+
+
+async def test_remove_cache_dirs_still_takes_plain_tags(moved_cache: tuple[Path, Path]) -> None:
+    old, _ = moved_cache
+    _seed(old)
+
+    await SessionStore.remove_cache_dirs([TAG, None])
+
+    _assert_no_session_cache(old)
+
+
+async def test_delete_returns_the_client_cache_from_both_roots_and_removes_them(
+    store: SessionStore, moved_cache: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The client gets back the files it started with and those its service refreshed under the moved root."""
+    old, new = moved_cache
+    monkeypatch.setattr(session_store_module, "session_store", store)
+    await store.create("EXAMPLE", None, session_id="s", cache_tag=TAG, client_auth=True)
+    _seed(old, "tokens", '{"v": "old"}')
+    _seed(old, "profile", '{"v": "kept"}')
+    monkeypatch.setattr(config.directories, "cache", new)
+    _seed(new, "tokens", '{"v": "new"}')
+
+    response = await session_delete_handler("s")
+
+    cache = {k: zlib.decompress(base64.b64decode(v)).decode() for k, v in json.loads(response.body)["cache"].items()}
+    assert cache == {"tokens": '{"v": "new"}', "profile": '{"v": "kept"}'}
+    _assert_no_session_cache(old, new)
+
+
+def test_the_client_cache_is_written_under_the_session_root(
+    moved_cache: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old, new = moved_cache
+    monkeypatch.setattr(config.directories, "cache", new)
+
+    write_client_cache({"tokens": base64.b64encode(zlib.compress(b"{}")).decode()}, TAG, cache_root=old)
+
+    assert (old / TAG / "tokens.json").read_text(encoding="utf8") == "{}"
+    _assert_no_session_cache(new)
