@@ -57,7 +57,7 @@ export function episodesOf(s) {
 export async function ask(ids, { sonarr = '', retry = false, replace = false, files } = {}) {
   const queued = [];
   let refusal = '', job;
-  for (const episodeIds of Array.isArray(ids[0]) ? ids : retry ? ids.map(id => [id]) : [ids]) {
+  for (const episodeIds of Array.isArray(ids[0]) ? ids : [ids]) {
     const error = await api('/api/ui/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}),
       ...(files && { episodeFileIds: files(episodeIds) }) })
       .then(a => void (job = a?.job_id), e => e);

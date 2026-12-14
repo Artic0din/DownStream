@@ -1,6 +1,6 @@
 // One series (#451): its detail, its set-up (all a series not managed shows) and its episodes. Params: tvdb, and view
 // 'setup' or 'episodes'.
-import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, save, say, sheet, skeleton, state, svc,
+import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, redraw, save, say, sheet, skeleton, state, svc,
   turn, unmark, when } from 'app';
 import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, weekday } from './series.js';
@@ -139,7 +139,7 @@ const saved = (button, tvdb, edits, words, to, check = false) => busy(button, 'S
   say(words);
   if (!button.isConnected) return LATE;
   recheck = check ? tvdb : 0;
-  if (location.hash === to) dispatchEvent(new HashChangeEvent('hashchange'));  // set up from its own address: drawn again
+  if (location.hash === to) redraw();  // set up from its own address: drawn again
   else location.hash = to;
 });
 
@@ -514,7 +514,7 @@ function detail(root, s, u, watch) {
       drawSeasons();
       root.querySelector(`[data-season-toggle="${n}"]`)?.focus();
     }
-    if (t?.matches('[data-ser-settings]')) seriesSettingsSheet(s, S.config.series[s.tvdbId] || u, () => dispatchEvent(new HashChangeEvent('hashchange')));
+    if (t?.matches('[data-ser-settings]')) seriesSettingsSheet(s, S.config.series[s.tvdbId] || u, redraw);
     if (t?.matches('[data-all]')) download([[idle().map(e => e.id), retry()]], t, sent, refresh);
     // A check of this series alone, or Stop; refused (one is running), the server's words under Missing
     for (const [k, path] of [['upcheck', 'check'], ['upstop', 'stop']]) if (t?.matches(`[data-${k}]`)) busy(t, k === 'upcheck' ? 'Checking' : 'Stopping', async () => {

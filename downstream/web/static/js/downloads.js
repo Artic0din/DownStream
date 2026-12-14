@@ -1,7 +1,7 @@
 // Downloads (#452): the questions and approvals a download waits on, what downloads now, the queue and the paused jobs,
 // what waits in the downloads folder, and the history with each run's log. The page is one view of the state S: each
 // change draws it again and the page is morphed into it, so a typed answer, focus and a busy button stay as they are.
-import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, when, img,
+import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, time, when, img,
   epLine, goRow, badge, needing, applySyncLog, onSync, syncErr, isSyncing } from 'app';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 
@@ -51,9 +51,11 @@ function recoveryAction(h) {
 function recovery(h) {
   const r = recoveryAction(h);
   if (r?.href) return `<a class="btn sm primary" href="${esc(r.href)}" ${r.label === 'Enter Code' ? `data-enter-code="${esc(h.service || '')}"` : ''}>${r.label}</a>`;
-  return r && r.href === undefined && free(h) && !again(h)  // a run Retry already offers to try again needs no second button
-    ? `<button class="btn sm primary" type="button" data-retry="${esc(h.id)}">${ic('retry')}${r.label}</button>` : '';
+  if (!r || r.href !== undefined || !free(h) || again(h)) return '';  // a run Retry already offers to try again needs no second button
+  return h.retry_at ? `<span class="status">${glyph('', 'clock')}${esc(retriesAt(h.retry_at))}</span>`  // put off already (POST /api/ui/download defer)
+    : `<button class="btn sm primary" type="button" data-retry-later="${esc(h.id)}">${ic('retry')}${r.label}</button>`;
 }
+const retriesAt = at => `Retries at ${time(at * 1000)}`;
 
 /* ---------- Cards and rows ---------- */
 // A download waiting on the user: dark in both themes, lit by its series' art, which can come after a typed answer
@@ -415,15 +417,11 @@ function onClick(e) {
     return link.focus({ preventScroll: true });
   }
   if (!b) return;
-  const c = S.runs?.find(r => r.id === (d.unqueue || d.retry || d.requeue)), i = S.leftovers.find(f => f.folder === d.delete);
+  const c = S.runs?.find(r => r.id === (d.unqueue || d.retry || d.retryLater || d.requeue)), i = S.leftovers.find(f => f.folder === d.delete);
   if (d.hfilter) {
-    S.filter = d.hfilter;
-    S.limit = PAGE_SIZE;
+    S.filter = d.hfilter; S.limit = PAGE_SIZE;
     const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
-    if (params.run && !fdef[2](S.runs?.find(r => r.id === params.run) || {})) {
-      history.replaceState(null, '', '#/downloads');
-      params = {};
-    }
+    if (params.run && !fdef[2](S.runs?.find(r => r.id === params.run) || {})) { history.replaceState(null, '', '#/downloads'); params = {}; }
     return draw();
   }
   if ('more' in d) { S.limit += PAGE_SIZE; return draw(); }
@@ -453,6 +451,8 @@ function onClick(e) {
   if (d.retry && c) act(b, 'Retrying', `h:${c.id}`, () => api('/api/ui/download', { episodeIds: [c.episodeId], retry: true,
     ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }),
     () => location.hash === `#/downloads/log/${c.id}` && narrow() && location.replace('#/downloads'));
+  if (d.retryLater && c) act(b, 'Scheduling', `h:${c.id}`, () => api('/api/ui/download', { episodeIds: [c.episodeId], retry: true, defer: true,
+    ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }).then(r => say(retriesAt(r.retry_at))));
   if (d.import) act(b, 'Importing', `f:${d.import}`, () => api('/api/leftovers/import', { folder: d.import }));
   if (i) confirmed(`Delete ${label(i)}?`, 'Delete').then(yes => yes && act(b, 'Deleting', `f:${i.folder}`, () => api('/api/leftovers/delete', { folder: i.folder })));
   if (d.copy) navigator.clipboard.writeText(d.copy).then(() => say('Code copied'), error => say(error.message));

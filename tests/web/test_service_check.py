@@ -1115,3 +1115,215 @@ def test_a_full_run_makes_only_the_documented_engine_calls(tmp_path, monkeypatch
     for op, _args, kwargs in fake.calls:
         if op in ALLOWED:
             assert (kwargs.get("options") or {}).get("profile") == "yaml"
+
+
+def _programmes(check, tmp_path, monkeypatch, config: str, kept: dict, episodes=None) -> None:
+    """A config with programmes series, Sonarr's episodes of each (series id = TVDB id) and the kept programmes."""
+    (tmp_path / "config.yaml").write_text(config + "notifications: {urls: []}\n")
+    write_atomic(check.sync.PROGRAMMES_FILE, json.dumps(kept))
+    monkeypatch.setattr(
+        check.sync,
+        "sonarr_series",
+        lambda wanted, keep=3600: {tvdb: {"id": tvdb, "title": "Docs"} for tvdb in wanted},
+    )
+    every = episodes or {
+        222: [
+            {"id": 7, "seasonNumber": 1, "episodeNumber": 1},
+            {"id": 9, "seasonNumber": 1, "episodeNumber": 3},
+            {"id": 8, "seasonNumber": 1, "episodeNumber": 2},
+        ]
+    }
+
+    def sonarr_get(path, **params):
+        assert path == "episode"
+        return every.get(params["seriesId"], [])
+
+    monkeypatch.setattr(check.sync, "sonarr_get", sonarr_get)
+
+
+PROGRAMMES_ONLY = "series:\n  111: {service: RTLP, title: show-1}\n  222: {service: IP, programmes: true}\n"
+
+
+def test_a_programmes_only_service_is_checked_through_a_kept_programme(check, tmp_path, monkeypatch):
+    kept = {
+        ":IP:7": {"title": "film-7", "code": "S01E01", "name": "Seven", "how": "title"},
+        ":IP:9": {"title": "brand-9", "code": "S04E02", "name": "Nine", "how": "title, in its series"},
+    }
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
+    before = check.sync.PROGRAMMES_FILE.read_bytes()
+
+    result = check.run_check(NOW)["services"]["IP"]
+
+    assert result["ok"] is True and "skipped" not in result and result["tvdb"] == 222 and result["tried"] == 1
+    assert result["stages"]["list"]["ok"] is True and result["stages"]["tracks"]["ok"] is True
+    asked = [(op, p["title_id"]) for op, p in check.serve.calls if p["service"] == "IP" and op != "catalogue.search"]
+    assert asked == [
+        ("catalogue.list_titles", "brand-9"),
+        ("catalogue.list_tracks", "brand-9"),
+    ]  # the latest episode's programme
+    assert set(check.serve.ops()) == ALLOWED
+    assert check.sync.PROGRAMMES_FILE.read_bytes() == before  # nothing matched or kept by the check
+
+
+def test_a_programmes_only_service_with_no_usable_kept_programme_stays_skipped(check, tmp_path, monkeypatch):
+    kept = {
+        "miss::IP:9": {"at": 1, "why": "Not found on the service"},  # a miss is no match
+        ":ITVX:9": {"title": "old-service", "code": "S01E03", "name": "Nine", "how": "title"},  # the service it had
+        ":IP:44": {"title": "removed-series", "code": "S01E01", "name": "Gone", "how": "title"},  # no episode of it
+        "Other:IP:9": {"title": "other-sonarr", "code": "S01E03", "name": "Nine", "how": "title"},
+    }
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
+
+    results = check.run_check(NOW)["services"]
+
+    assert results["IP"]["skipped"] == "programmes" and results["IP"]["stages"] == {}
+    assert {payload["service"] for _, payload in check.serve.calls} == {"RTLP"}
+
+
+def test_a_programmes_only_service_stays_skipped_when_sonarr_does_not_answer(check, tmp_path, monkeypatch):
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, {":IP:9": {"title": "brand-9"}})
+
+    def down(path, **params):
+        raise check.sync.requests.ConnectionError("refused")
+
+    monkeypatch.setattr(check.sync, "sonarr_get", down)
+
+    assert check.run_check(NOW)["services"]["IP"]["skipped"] == "programmes"
+
+
+def test_a_stale_kept_programme_does_not_fail_the_service_when_another_plays(check, tmp_path, monkeypatch):
+    kept = {
+        ":IP:9": {"title": "gone-9", "code": "S01E03", "name": "Nine", "how": "title"},
+        ":IP:8": {"title": "film-8", "code": "S01E02", "name": "Eight", "how": "title"},
+    }
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
+    check.serve.by_title[("catalogue.list_titles", "gone-9")] = _err("Title not found")
+
+    result = check.run_check(NOW)["services"]["IP"]
+
+    assert result["ok"] is True and result["tried"] == 2 and check.sent == []
+
+    # the run after a failure: every kept programme of the probe's series is tried again, not only the first
+    write_atomic(
+        check.sync.SERVICE_CHECKS_FILE,
+        json.dumps({"services": {"IP": {"ok": False, "tvdb": 222, "next": 222, "failed": ["list"]}}}),
+    )
+    check.serve.calls.clear()
+    after = check.run_check(NOW + timedelta(days=1))["services"]["IP"]
+
+    assert after["ok"] is True and after["tried"] == 2
+    listed = [p["title_id"] for op, p in check.serve.calls if op == "catalogue.list_titles" and p["service"] == "IP"]
+    assert listed == ["gone-9", "film-8"]
+
+
+def test_a_programmes_only_service_fails_when_no_kept_programme_plays(check, tmp_path, monkeypatch):
+    kept = {f":IP:{i}": {"title": f"p-{i}", "code": "S01E01", "name": "", "how": "title"} for i in (7, 8, 9)}
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
+    check.serve.replies["catalogue.list_titles"] = _err("Title not found")
+
+    result = check.run_check(NOW)["services"]["IP"]
+
+    assert result["ok"] is False and result["failed"] == ["list", "tracks"] and result["next"] == 222
+    assert result["tried"] == check.STAND_INS
+
+
+def test_a_relayed_programmes_series_is_not_checked_through_a_kept_programme(check, tmp_path, monkeypatch):
+    config = "series:\n  222: {service: IP, programmes: true, options: {--remote: true}}\n"
+    _programmes(check, tmp_path, monkeypatch, config, {":IP:9": {"title": "brand-9"}})
+
+    result = check.run_check(NOW)["services"]["IP"]
+
+    assert result["skipped"] == "programmes" and check.serve.calls == []
+
+
+def test_kept_programmes_are_not_tried_for_a_service_with_a_series_of_its_own(check, tmp_path, monkeypatch):
+    config = "series:\n  111: {service: IP, title: show-1}\n  222: {service: IP, programmes: true}\n"
+    _programmes(check, tmp_path, monkeypatch, config, {":IP:9": {"title": "brand-9"}})
+    check.serve.replies["catalogue.list_titles"] = _err("Title not found")
+
+    result = check.run_check(NOW)["services"]["IP"]
+
+    assert result["ok"] is False and result["tvdb"] == 111 and result["tried"] == 1
+    assert {p["title_id"] for op, p in check.serve.calls if op != "catalogue.search"} == {"show-1"}
+
+
+def _listed(check, service: str = "IP") -> list:
+    return [p["title_id"] for op, p in check.serve.calls if op == "catalogue.list_titles" and p["service"] == service]
+
+
+def test_a_programme_kept_by_another_sonarr_is_tried_through_that_sonarr(check, tmp_path, monkeypatch):
+    kept = {"4K:IP:55": {"title": "uhd-55", "code": "S01E05", "name": "Five", "how": "title"}}
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
+    monkeypatch.setattr(check.sync, "SONARRS", {"4K": {"name": "4K", "url": "http://4k", "api_key": "k"}})
+    ids = {"": 222, "4K": 50}  # each Sonarr its own series and episode ids
+    monkeypatch.setattr(
+        check.sync,
+        "sonarr_series",
+        lambda wanted, keep=3600: {t: {"id": ids[(check.sync.instance() or {}).get("name", "")]} for t in wanted},
+    )
+    asked = []
+
+    def sonarr_get(path, connection=None, **params):
+        asked.append(connection[0])
+        return [{"id": 55, "seasonNumber": 1, "episodeNumber": 5}] if params["seriesId"] == 50 else []
+
+    monkeypatch.setattr(check.sync, "sonarr_get", sonarr_get)
+
+    result = check.run_check(NOW)["services"]["IP"]
+
+    assert result["ok"] is True and _listed(check) == ["uhd-55"]
+    assert asked[-1] == "http://4k"
+
+
+def test_episodes_sharing_one_kept_programme_take_one_try(check, tmp_path, monkeypatch):
+    episodes = {222: [{"id": i, "seasonNumber": 1, "episodeNumber": i} for i in (6, 7, 8, 9)]}
+    kept = {f":IP:{i}": {"title": "gone", "code": f"S01E0{i}", "name": "", "how": "title"} for i in (7, 8, 9)}
+    kept[":IP:6"] = {"title": "film-6", "code": "S01E06", "name": "", "how": "title"}
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept, episodes)
+    check.serve.by_title[("catalogue.list_titles", "gone")] = _err("Title not found")
+
+    result = check.run_check(NOW)["services"]["IP"]
+
+    assert result["ok"] is True and result["tried"] == 2 and _listed(check) == ["gone", "film-6"]
+
+
+def test_a_kept_programme_is_searched_by_its_name_and_its_own_episode_asked(check, tmp_path, monkeypatch):
+    kept = {":IP:9": {"title": "brand-9", "code": "S04E02", "name": "Nine", "how": "title, in its series"}}
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
+
+    check.run_check(NOW)
+
+    calls = [(op, p) for op, p in check.serve.calls if p["service"] == "IP"]
+    assert [p["query"] for op, p in calls if op == "catalogue.search"] == ["Nine"]
+    assert [p["wanted"] for op, p in calls if op == "catalogue.list_tracks"] == [["S04E02"]]
+
+
+def test_odd_episode_numbers_and_early_matches_do_not_crowd_out_a_playable_programme(check, tmp_path, monkeypatch):
+    soon = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+    episodes = {
+        222: [
+            {"id": 9, "seasonNumber": 1, "episodeNumber": 9, "airDateUtc": soon},
+            {"id": 8, "seasonNumber": "x", "episodeNumber": None, "airDateUtc": "2020-01-01T00:00:00Z"},
+        ]
+    }
+    kept = {
+        ":IP:9": {"title": "early-9", "code": "S01E09", "name": "", "how": "title"},
+        ":IP:8": {"title": "film-8", "code": "S01E08", "name": "", "how": "title"},
+    }
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept, episodes)
+
+    result = check.run_check(NOW)["services"]["IP"]
+
+    assert result["ok"] is True and _listed(check) == ["film-8"]  # aired first, the odd numbers sorted, not raised
+
+
+def test_a_sonarr_whose_connection_changes_mid_check_gives_no_kept_programme(check, tmp_path, monkeypatch):
+    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, {":IP:9": {"title": "brand-9"}})
+
+    def moved(wanted, keep=3600):
+        monkeypatch.setattr(check.sync, "SONARR", "http://elsewhere")
+        return {t: {"id": t} for t in wanted}
+
+    monkeypatch.setattr(check.sync, "sonarr_series", moved)
+
+    assert check.run_check(NOW)["services"]["IP"]["skipped"] == "programmes"

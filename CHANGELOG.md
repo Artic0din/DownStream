@@ -272,6 +272,14 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **Retrying every missing episode of a series is one request, and each episode keeps how it was last asked.**
+  Retry on a series page asked for each episode by itself, so after 20 the rest were refused with "Too many downloads
+  requested at once". It now sends them together: each is downloaded with its own last numbering, Replace anyway and
+  audio language, as one download that takes one place in the queue. (#108)
+- **Settings keeps edits you have not saved yet.** Visiting another Settings screen, or adding, editing or removing
+  an extra Sonarr or a worker, no longer clears them or your Service Routing choices, and leaving Settings asks whether
+  to save or discard them. A save refused after you left Settings keeps its edits for your return. Download Options
+  keeps what you type while a save is on its way. (#145)
 - **Instant updates follow a Sonarr you rename, move or remove in Settings.** Renaming another Sonarr or changing its
   address no longer needs Set Up Instant Updates again, and removing one takes DownStream's webhook out of that Sonarr
   instead of leaving it failing. (#182)

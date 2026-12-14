@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from downstream.downloader.core import __code_hash__, __version__
 from downstream.downloader.core import config as core_config_module
+from downstream.downloader.core import service_repo
 from downstream.downloader.core import services as services_module
 from downstream.downloader.core.api import handlers
 from downstream.downloader.core.api.download_manager import get_download_manager
@@ -230,6 +232,16 @@ class EmbeddedSystem:
             async with self._runtime.reload_lock():
                 store = get_session_store()
                 manager = get_download_manager()
+                staging = service_repo.StagedServiceRepos()
+
+                def _promote() -> None:
+                    with services_module.RELOAD_LOCK:  # no lazy service import reads a clone mid-reset
+                        staging.promote()
+
+                def _cleanup_off_loop() -> None:
+                    with services_module.RELOAD_LOCK:
+                        staging.cleanup()
+
                 store.start_drain()
                 try:
                     active_jobs = sum(
@@ -261,26 +273,46 @@ class EmbeddedSystem:
                         explicit_serve = (
                             server_runtime.options.explicit_serve_cfg if server_runtime is not None else None
                         )
+                        await _finish_off_loop(
+                            lambda: staging.stage(
+                                reloaded.directories.services,
+                                data_dir=reloaded.directories.data,
+                                force=bool(reloaded.services_repo_force),
+                            )
+                        )
                         candidate_services = await asyncio.to_thread(
                             services_module.CandidateServiceMetadata.for_server_accounts,
                             reloaded.directories,
                             reloaded.serve,
                             explicit_serve,
+                            staged=staging.overrides,
                         )
-                        if server_runtime is not None:
-                            outcome = server_runtime.apply_config_reload(
-                                reloaded,
-                                config_path=cfg_path,
-                                resolve_candidate_services=True,
-                                candidate_services=candidate_services,
-                            )
-                        else:
-                            outcome = apply_standalone_config_reload(
-                                reloaded,
-                                config_path=cfg_path,
-                                resolve_candidate_services=True,
-                                candidate_services=candidate_services,
-                            )
+                        # promote only once the config is accepted (a forced reset must not discard local
+                        # edits for a rejected reload) and before it applies, so a failed promotion keeps
+                        # the previous config.
+                        # shortcut: promotion's local git calls block the loop, move them off it if a
+                        # reload ever runs while requests are served
+                        try:
+                            if server_runtime is not None:
+                                outcome = server_runtime.apply_config_reload(
+                                    reloaded,
+                                    config_path=cfg_path,
+                                    resolve_candidate_services=True,
+                                    candidate_services=candidate_services,
+                                    before_apply=_promote,
+                                )
+                            else:
+                                outcome = apply_standalone_config_reload(
+                                    reloaded,
+                                    config_path=cfg_path,
+                                    resolve_candidate_services=True,
+                                    candidate_services=candidate_services,
+                                    before_apply=_promote,
+                                )
+                        except service_repo.PromotionError as exc:
+                            raise EngineError(
+                                APIErrorCode.CONFLICT, f"Could not reload downstream.yaml: {redact_secrets(str(exc))}"
+                            ) from None
                         if not outcome.applied:
                             if outcome.restart_required:
                                 raise EngineError(
@@ -293,6 +325,7 @@ class EmbeddedSystem:
                                 APIErrorCode.INVALID_INPUT,
                                 f"Could not reload downstream.yaml: {redact_secrets(outcome.error or 'Invalid serve configuration')}",
                             )
+                        staging.commit()
                     else:
                         if cfg_path is None:
                             core_config_module.config_load_error = None
@@ -308,16 +341,16 @@ class EmbeddedSystem:
 
                     def _reload_services_off_loop() -> tuple[str, ...]:
                         with services_module.RELOAD_LOCK:
-                            from downstream.downloader.core import service_repo
-
                             old_paths = {p.parent.stem: p for p in services_module.SERVICES}
                             old_tags = set(old_paths) | set(services_module.MODULES)
                             old_commits = dict(services_module.LOADED_COMMITS)
                             new_paths_list, new_shadowed = services_module.discover_services()
                             new_paths = {p.parent.stem: p for p in new_paths_list}
-                            changed_tags = (old_tags ^ set(new_paths)) | {
-                                t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]
-                            }
+                            changed_tags = (
+                                (old_tags ^ set(new_paths))
+                                | {t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]}
+                                | services_module.restart_reimports(new_paths)
+                            )
                             repo_heads: dict[Path, str | None] = {}
                             for tag, path in new_paths.items():
                                 source = path.parent.parent
@@ -333,24 +366,41 @@ class EmbeddedSystem:
                                 services_module.reload_services(changed_tags)
                             return tuple(sorted(changed_tags))
 
-                    reload_task = asyncio.ensure_future(asyncio.to_thread(_reload_services_off_loop))
-                    cancelled = False
-                    while not reload_task.done():
-                        try:
-                            await asyncio.shield(reload_task)
-                        except asyncio.CancelledError:
-                            cancelled = True
-                        except Exception:
-                            if cancelled:
-                                break
-                            raise
-                    if cancelled:
-                        raise asyncio.CancelledError
-                    changed = reload_task.result()
+                    changed = await _finish_off_loop(_reload_services_off_loop)
                     self._runtime.started_at = datetime.now(UTC)
                     return ReloadResult(reloaded_at=self._runtime.started_at, changed_services=changed)
                 finally:
+                    if staging.root is not None:
+                        # a rejected or cancelled reload puts back any clone it promoted
+                        with suppress(Exception, asyncio.CancelledError):
+                            await _finish_off_loop(_cleanup_off_loop)
                     with suppress(Exception):
                         store.stop_drain()
 
         return await self._runtime.run("reload", _op, policy=policy, allow_config_error=True)
+
+
+_T = TypeVar("_T")
+
+
+async def _finish_off_loop(fn: Callable[[], _T]) -> _T:
+    """Run ``fn`` in a worker thread and wait for it to finish even when cancelled, then re-raise the cancellation.
+
+    The reload lock and drain stay held until the worker exits, so a cancelled reload never
+    leaves a thread mutating services or staging clones after cleanup.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(fn))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            if cancelled:
+                log.warning("a cancelled reload's worker failed", exc_info=True)
+                break
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+    return task.result()
