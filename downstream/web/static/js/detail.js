@@ -727,7 +727,7 @@ function setUp(root, s, u) {
       d.addEventListener('close', () => {
         if (!d.returnValue || d.returnValue === st.service) return;
         st.service = d.returnValue, st.results = null, drop(), changed();
-        named();
+        setTimeout(named);  // once a search given up has let go of its button: idle() would drop this one
       }, { once: true });
     }
     if (t?.matches('[data-look]')) look();
@@ -747,7 +747,7 @@ function setUp(root, s, u) {
       if (p === LATE) return LATE;
       if (p instanceof Error) oops(t.parentElement, p.message);
       else {
-        st.probe = p, st.numbering = '', st.map = fmtKV(p.season_map), draw();
+        st.probe = p, st.numbering = '', st.map = fmtKV({ ...(moved() ? {} : u?.season_map), ...p.season_map }), draw();  // the whole map, as Suggested keeps
         root.querySelector('[data-numbering], [data-save]').scrollIntoView({ block: 'nearest' });  // the choice it asks for, else Save
         say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
       }

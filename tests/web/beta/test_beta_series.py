@@ -534,6 +534,35 @@ def test_a_result_picked_after_a_check_drops_that_check(downstream, tmp_path, pa
     assert check.value.post_data_json["show"]["title"] == results.nth(1).get_attribute("value")
 
 
+def test_editing_numbering_keeps_the_seasons_a_check_leaves_alone(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900002] = {
+        "service": "ATVP",
+        "title": SERIES[1][3],
+        "since": (NOW - timedelta(days=60)).isoformat(),
+        "season_map": {3: 4},
+    }
+    server = opened(downstream, tmp_path, page, "/900002/setup", config)
+    page.get_by_role("button", name="Check").click()
+    page.get_by_role("radio", name="Edit Numbering").check()
+    expect(page.get_by_label("Season Map (sonarr: service)")).to_have_value(
+        "1: 2\n3: 4"
+    )  # the suggestion, by the one kept
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["series"][900002].get("season_map") == {1: 2, 3: 4})
+
+
+def test_a_service_changed_while_a_search_is_out_is_searched_for(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900002")
+    searches = held(page, r"series/search")
+    picked(page, "Apple TV+")  # searched for by its name, the answer held
+    until(page, lambda: searches)
+    with page.expect_request(re.compile(r"/api/series/search$")) as again:
+        picked(page, "Disney+")
+    assert again.value.post_data_json["show"]["service"] == "DSNP"
+    searches[0].fulfill(response=searches[0].fetch())
+
+
 def test_a_worker_waiting_on_sign_in_leaves_set_up_here_open(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     state = page.request.get(f"{server.url}/api/state").json()
