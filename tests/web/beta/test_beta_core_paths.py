@@ -193,7 +193,7 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     server.log_in(screen)
     screen.goto(server.url)
     expect(heading(screen, "Managed")).to_be_visible()
-    expect(heading(screen, "Not Managed")).to_be_visible()
+    expect(heading(screen, "Available to Manage")).to_be_visible()
     screen.get_by_role("link", name=re.compile("The Long Field")).click()
     expect(heading(screen, "The Long Field")).to_be_visible()
     screen.get_by_role("button", name=re.compile("^Service")).click()
@@ -204,7 +204,7 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     screen.get_by_role("button", name="Check").click()
     expect(on_screen(screen, re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
     screen.get_by_role("radio", name="Use Suggested Numbering").check()  # Sonarr's season 1 is the service's 2
-    screen.get_by_role("button", name="Manage Series").click()
+    screen.get_by_role("button", name="Start Managing").click()
     managed = lambda: server.config()["series"].get(900002) or {}
     wait_until(
         lambda: (
@@ -287,8 +287,8 @@ def test_5_downloads(downstream, tmp_path, screen):
     wait_until(lambda: len(jobs_for(server, "S01E04")) > held, 15)  # the held episode downloads
     assert not paused()
     if screen.viewport_size["width"] == 390:  # a screen of its own there, behind a row of Downloads (the mockup)
-        screen.get_by_role("link", name=re.compile("Waiting to Import")).click()
-    waiting = screen.get_by_role("region", name="Waiting to Import")
+        screen.get_by_role("link", name=re.compile("Ready to Import")).click()
+    waiting = screen.get_by_role("region", name="Ready to Import")
     waiting.get_by_role("button", name=re.compile("Import Harbor Lights S01E02")).click()
     wait_until(
         lambda: 1002 in server.sonarr.files and not (tmp_path / "downloads" / WAITING_TO_IMPORT).exists(),
@@ -337,12 +337,16 @@ def test_7_settings(downstream, tmp_path, screen):
     screen.goto(server.url)
     nav(screen, "Settings").click()  # from wherever a signed-in visit lands
     expect(heading(screen, "Settings")).to_be_visible()
+    main = screen.get_by_role("main")
+    main.get_by_role("link", name=re.compile(r"^Connections\b")).click()  # the index's places (#196)
     sonarr = screen.get_by_role("region", name="Sonarr")
     sonarr.get_by_role("button", name="Test").click()
     expect(sonarr.get_by_text("Connected")).to_be_visible()
     sonarr.get_by_label("Downloads Folder").fill(MOVED_DOWNLOADS)
     screen.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["settings"]["sonarr_downloads"] == MOVED_DOWNLOADS)
+    main.get_by_role("link", name="Settings", exact=True).click()
+    main.get_by_role("link", name=re.compile(r"^Account & Security\b")).click()
     screen.get_by_role("button", name="Password").click()
     screen.get_by_role("dialog").get_by_label("Current Password").fill(PASSWORD)
     screen.get_by_role("dialog").get_by_label("New Password").fill("a-new-beta-password")
@@ -356,6 +360,8 @@ def test_7_settings(downstream, tmp_path, screen):
     screen.get_by_role("button", name="Delete API Key").click()
     screen.get_by_role("alertdialog").get_by_role("button", name="Delete").click()
     wait_until(lambda: "api_key" not in server.config()["auth"])
+    main.get_by_role("link", name="Settings", exact=True).click()
+    main.get_by_role("link", name=re.compile(r"^Maintenance\b")).click()
     screen.get_by_role("button", name="Download Backup").click()  # POST /api/backup asks for the password again
     screen.get_by_role("dialog").get_by_label("Password").fill("a-new-beta-password")
     with screen.expect_download() as backup:

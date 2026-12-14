@@ -67,7 +67,7 @@ def scan(**found) -> dict:
 
 
 def test_8_audio_and_languages(downstream, tmp_path, screen):
-    server = open_at(downstream, tmp_path, screen, "settings")
+    server = open_at(downstream, tmp_path, screen, "settings/downloads")
     ask_audio(1004, watched=True)
     screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Audio\b")).click()
     expect(screen.get_by_role("heading", name="Audio", exact=True)).to_be_visible()

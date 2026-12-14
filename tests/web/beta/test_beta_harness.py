@@ -483,7 +483,7 @@ def test_path_schedule(downstream, tmp_path, page):
     week = page.request.get(f"{server.url}/api/calendar?start={start}&days=24").json()
     found = {(e["series"], e["sxxeyy"]): e for e in week}
     assert found["Harbor Lights", "S01E06"]["managed"] and not found["Harbor Lights", "S01E06"]["hasFile"]  # Up Next
-    assert not found["The Long Field", "S01E06"]["managed"]  # Not Managed
+    assert not found["The Long Field", "S01E06"]["managed"]  # Available to Manage
     assert found["Harbor Lights", "S01E07"]["finale"] == "season"
     late = page.request.get(f"{server.url}/api/schedule").json()
     assert late["nextSync"] and [(e["series"], e["sxxeyy"], e["run"]) for e in late["missing"]] == [

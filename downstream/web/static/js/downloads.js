@@ -35,7 +35,7 @@ const PAUSED_BY = { proxy: () => 'The proxy failed', provider_access: c => `${sv
 // A run that went wrong: the one step that puts it right, the first row its outcome, code and words fit (jobs.classify_failure)
 const RECOVERY = [
   [/^import |not imported|import failed|waiting in downloads/, 'Review Import', () => '#/downloads/waiting'],
-  [/storage|output_path|no space|disk full|enospc|read-only|not enough free space|make room|to keep free|room kept free|erofs|permission denied/, 'Review Storage', () => '#/settings'],
+  [/storage|output_path|no space|disk full|enospc|read-only|not enough free space|make room|to keep free|room kept free|erofs|permission denied/, 'Review Storage', () => '#/settings/downloads'],
   [/wrong_number|numbering|unmatched|invalid_title|another episode, by its title/, 'Review Numbering', h => h.tvdbId ? `#/series/${h.tvdbId}/setup` : ''],
   [h => (!h.paused || h.pause?.code === 'provider_access') && h.outcome !== 'unavailable' && S.live.some(c => c.prompt && c.prompt.service === h.service), 'Enter Code', () => '#/downloads'],
   [/auth_failed|provider_access|unauthori[sz]ed|not logged|authenticat|sign ?in|log ?in|cookie|session expired|expired session|credentials/, 'Sign In', () => '#/services'],
@@ -154,11 +154,11 @@ async function showReference(ref) {
 }
 const logActs = (h, showRetry = true) => `<div class="acts">${recovery(h)}${showRetry && again(h) ? retryButton(h) : ''}${
   h.outcome === 'cancelled' && h.episodeId ? requeueButton(h) : ''}${retryOptions(h)}${reference(h)}${detailsButton(h)}
-  <a class="btn sm" href="/api/runs/${esc(h.id)}/diagnostic" download>Diagnostic</a>
+  <a class="btn sm" href="/api/runs/${esc(h.id)}/diagnostic" download>Download Diagnostic Report</a>
   ${h.batch ? `<button class="btn sm danger" type="button" data-job-del="${esc(h.batch)}">Delete Job</button>` : ''}</div>${h.batch ? note(`jd:${h.batch}`) : ''}${note(`rq:${h.id}`)}`;
 const FILTERS = [['all', 'All', () => true], ['downloaded', 'Imported', h => h.outcome === 'downloaded'], ['failed', 'Failed', h => h.outcome === 'failed'],
   ['stopped', 'Stopped', h => ['stopped', 'cancelled', 'interrupted'].includes(h.outcome)],
-  ['other', 'Other', h => !['downloaded', 'failed', 'stopped', 'cancelled', 'interrupted'].includes(h.outcome)]];
+  ['kept', 'Downloaded Only', h => ['kept', 'import'].includes(h.outcome)], ['unavailable', 'Unavailable', h => h.outcome === 'unavailable']];
 const historyRows = (history, open) => history.map(h => {
   const [icon, cls, text] = out(h), sel = h.id === open, retry = again(h);
   const trailBtn = retry && !sel ? retryButton(h) : h.outcome === 'cancelled' && h.episodeId && !sel ? requeueButton(h)
@@ -175,23 +175,20 @@ const leftoverRows = () => S.leftovers.map(i => `<div class="leftrow" data-key="
   aria-label="Import ${esc(label(i))}">Import</button><button class="btn sm danger" type="button" data-delete="${esc(i.folder)}"
   aria-label="Delete ${esc(label(i))}">${ic('trash')}Delete</button></div></div>`).join('');
 const waitingRegion = (body, top) => `<section ${top ? '' : 'class="wide-only"'} aria-labelledby="wti" data-key="wait">${top
-  ? '<div class="titlebar"><h1 class="large" id="wti" tabindex="-1">Waiting to Import</h1>' : '<div class="sec"><h2 id="wti">Waiting to Import</h2>'}</div>${body}</section>`;
+  ? '<div class="titlebar"><h1 class="large" id="wti" tabindex="-1">Ready to Import</h1>' : '<div class="sec"><h2 id="wti">Ready to Import</h2>'}</div>${body}</section>`;
 
 /* ---------- Views ---------- */
-// A phone's ways to the places inside Downloads (wide, the sidebar lists them): what waits on the user near the top,
+// A phone's ways to the places inside Downloads, the sidebar's own in its order (#196): what waits on the user near the top,
 // the tools above History, never under twenty runs of it
-const languages = () => goRow('#/downloads/languages', 'Languages', badge(S.questions), S.questions ? `aria-label="${needing('Languages', S.questions)}"` : '');
-const attention = () => S.leftovers.length || S.questions ? `<nav class="group ways narrow-only" aria-label="Needs attention" data-key="attn">${S.leftovers.length
-  ? goRow('#/downloads/waiting', 'Waiting to Import', `<span class="num">${S.leftovers.length}</span>`) : ''}${S.questions ? languages() : ''}</nav>` : '';
+const attention = () => S.leftovers.length ? `<nav class="group ways narrow-only" aria-label="Needs attention" data-key="attn">${
+  goRow('#/downloads/waiting', 'Ready to Import', `<span class="num">${S.leftovers.length}</span>`)}</nav>` : '';
 const tools = () => `<nav class="group ways narrow-only" aria-label="More downloads" data-key="more">${goRow('#/downloads/catchup', 'Catch-Up')}
-  ${goRow('#/downloads/upgrades', 'Upgrades')}${S.questions ? '' : languages()}${goRow('#/downloads/stats', 'Stats')}</nav>`;
+  ${goRow('#/downloads/upgrades', 'Upgrades')}${goRow('#/downloads/languages', 'Languages', badge(S.questions),
+  S.questions ? `aria-label="${needing('Languages', S.questions)}"` : '')}${goRow('#/downloads/stats', 'Stats')}</nav>`;
 const more = () => attention() + tools();
-// Wide, Languages is the one place inside Downloads the sidebar doesn't list: in the title bar, seen without scrolling
-const jump = () => `<a class="jump fwd wide-only" href="#/downloads/languages" ${S.questions ? `aria-label="${needing('Languages', S.questions)}"` : ''}>
-  ${ic('lang')}Languages${badge(S.questions)}${ic('chev')}</a>`;
 function head() {
   const errLine = syncErr ? `<p class="fnote bad">${ic('alert')}${esc(syncErr)}</p>` : '';
-  return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1><div class="tb-acts">${jump()}</div></div>${errLine}${note('load')}${note('clear')}`;
+  return `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Downloads</h1></div>${errLine}${note('load')}${note('clear')}`;
 }
 const back = `<div class="navrow"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>Now</h2></div><div class="jobs">${
@@ -238,7 +235,7 @@ const waitingScreen = () => back + waitingRegion(S.leftovers.length ? `<div clas
   : S.runs ? empty('tray', 'Nothing Waiting', 'Episodes that finish downloading but don’t import show up here.') : skeleton(2), true);
 const narrow = () => root?.closest('.app').clientWidth < 800;  // no root: the screen was left before an answer came
 function view() {
-  const pushed = params.view === 'waiting' ? 'Waiting to Import' : params.run && narrow() ? 'Log' : '';
+  const pushed = params.view === 'waiting' ? 'Ready to Import' : params.run && narrow() ? 'Log' : '';
   if (!S.runs && S.err.load) return pushed ? back + failed(pushed, 'Can’t Load Downloads', S.err.load) : failed('Downloads', 'Can’t Load Downloads', S.err.load) + more();
   if (params.view === 'waiting') return waitingScreen();
   const h = params.run && S.runs?.find(c => c.id === params.run);

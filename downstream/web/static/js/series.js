@@ -121,7 +121,7 @@ export function liveRuns(fn) {
 // The sign-in key (a service it uses, or service@backend) a managed series waits on, or ''
 const signs = s => { const mine = uses(S.config.series[s.tvdbId]); return Object.keys(S.authentication || {})
   .find(k => mine.includes(k.split('@')[0]) && S.authentication[k]?.needs_user_action) || ''; };
-const FILTERS = { '': ['All', () => 1], on: ['Managed', u => u], off: ['Not Managed', u => !u], miss: ['Missing Episodes', (u, s) => u && !unmonitored(s) && s.missing],
+const FILTERS = { '': ['All', () => 1], on: ['Managed', u => u], off: ['Available to Manage', u => !u], miss: ['Missing Episodes', (u, s) => u && !unmonitored(s) && s.missing],
   need: ['Needs Attention', (u, s, c) => u && (signs(s) || S.health[s.tvdbId] || held(s) || c.some(x => x.tvdbId === s.tvdbId && x.prompt))] };
 let view;
 function tileState(s, cards) {
@@ -222,10 +222,10 @@ export function render(root) {
       <span class="n num" aria-hidden="true">${l.length}</span></h2></div><div class="grid ${view}">${l.map(s => `<div data-tvdb="${s.tvdbId}"></div>`).join('')}</div></section>` : '';
     body.innerHTML = !S.series.length ? empty('series', 'No Series in Sonarr', 'Add a series in Sonarr and it appears here.')
       : !list.length ? empty('search', none, '', `<button class="btn" type="button" data-clear>Clear ${q ? 'Search' : 'Filters'}</button>`)
-      : `<div data-k="ft"></div>${sec('managed', 'Managed', on)}${sec('not-managed', 'Not Managed', off)}`;
+      : `<div data-k="ft"></div>${sec('managed', 'Managed', on)}${sec('not-managed', 'Available to Manage', off)}`;
     if (S.series.length && !list.length) say(none);
     jump.hidden = !off.length || !on.length;
-    jump.innerHTML = `Not Managed <span class="num">${off.length}</span>${ic('chev')}`;
+    jump.innerHTML = `Available to Manage <span class="num">${off.length}</span>${ic('chev')}`;
     refresh();
   };
   const bar = () => {

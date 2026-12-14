@@ -361,7 +361,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 .tb-acts { display: flex; align-items: center; gap: var(--s3); }
 .jump { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; font: 600 var(--t-sub)/1 var(--font); color: var(--label-2); }
 .jump .ic { width: 16px; height: 16px; rotate: 90deg; stroke-width: 2.4; }
-.tb-acts:has(.jump.fwd) { flex-wrap: wrap; justify-content: flex-end; } .jump.fwd .ic { rotate: none; }
 .sec .n { margin-left: 3px; font-weight: 500; color: var(--label-2); } .sec .btn { align-self: center; } .sec h2:focus { outline: 0; } .sec > .sk { width: 120px; height: 20px; }
 .inline-err { display: flex; gap: var(--s2); align-items: flex-start; padding: var(--s3) var(--s4); color: var(--bad); font-size: var(--t-foot); }
 .inline-err .ic { width: 16px; height: 16px; margin-top: 1px; }

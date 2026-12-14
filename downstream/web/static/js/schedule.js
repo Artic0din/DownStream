@@ -28,8 +28,8 @@ const EARLY = 14;  // the most days a service has an episode before it airs (syn
 const FINALE = { season: 'Season Finale', series: 'Series Finale', midseason: 'Mid-Season Finale' };  // TVDB's finaleType
 const series = e => S?.series.find(s => s.tvdbId === e.tvdbId) || { title: e.series };
 const thumb = s => s.fanart ? `<div class="thumb">${img(s.fanart, '', LAZY)}</div>` : `<div class="thumb none">${ic('series')}</div>`;
-const mark = e => e.hasFile ? ['ok', 'check', 'Downloaded'] : e.waitingImport ? ['warn', 'tray', 'Waiting to Import']
-  : !e.managed ? ['', '', 'Not Managed'] : FINALE[e.finale] ? ['', '', FINALE[e.finale]] : null;
+const mark = e => e.hasFile ? ['ok', 'check', 'Downloaded'] : e.waitingImport ? ['warn', 'tray', 'Ready to Import']
+  : !e.managed ? ['', '', 'Available to Manage'] : FINALE[e.finale] ? ['', '', FINALE[e.finale]] : null;
 function air(e, nets) {
   const s = series(e), m = mark(e), entry = nets?.[s.tmdbId];
   const provs = (entry?.providers || []).slice(0, 2).map(p => p.name).filter(Boolean).join(' · ') || entry?.name || '';
@@ -81,7 +81,7 @@ export function render(root) {
   const today = key(Date.now()), sent = new Set();
   let start = today, data = null, error = '', asked = 0, saving = Promise.resolve(), last = new Map(), gone = false;
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Schedule</h1><button class="btn" type="button" data-sheet disabled>
-    Hidden <span class="num" data-n></span></button></div><div class="weekbar"><div class="pager" role="group" aria-label="Week">
+    Hidden Series <span class="num" data-n></span></button></div><div class="weekbar"><div class="pager" role="group" aria-label="Week">
     <button class="icon-btn" type="button" data-week="-1" aria-label="Earlier Week">${ic('back', 'b')}</button><span class="pg num" aria-live="polite" data-span></span>
     <button class="icon-btn" type="button" data-week="1" aria-label="Later Week">${ic('back', 'b fwd')}</button></div>
     <button class="btn sm" type="button" data-week="0">This Week</button></div><div data-body></div>`;

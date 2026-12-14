@@ -6,6 +6,10 @@ Where this design and an issue differ, the design wins.
 - Core screens: approved as Shelf v6 on 2026-12-05, recorded in the body of #447.
 - Thirteen brought-back screens: approved on 2026-12-06, recorded in
   [this comment on #447](https://github.com/Artic0din/DownStream/issues/447#issuecomment-7445272489).
+- Settings index, secondary navigation and wording: #196 supersedes Shelf v6 where they differ.
+  `#/settings` is an index of five places, each its own screen: Connections, Downloads, Automation, Maintenance and Account & Security.
+  The sidebar and a phone list the same places inside Downloads and Services.
+  The labels in `src/` follow #196; the drawn Settings screen there is still the single form it replaced.
 
 ## What is here
 

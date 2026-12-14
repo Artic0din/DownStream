@@ -18,7 +18,12 @@ const row = (act, label, trail = '') => `<button class="cell go" type="button" d
 const MODES = { remote: ['downloader_url', 'downloader_api_key', 'downloader_downloads'], local: ['downloader_command'] };
 const passed = a => `<span class="status ok">${glyph('ok', 'check')}${esc(connected(a))}</span>`;
 
+// The index's five places (#196): each draws its own sections only when opened
+const PARTS = [['connections', 'Connections'], ['downloads', 'Downloads'], ['automation', 'Automation'], ['maintenance', 'Maintenance'],
+  ['account', 'Account & Security']];
+
 function modes(form) {
+  if (!form.downloader_mode) return;
   for (const [mode, names] of Object.entries(MODES)) names.forEach(name => { form[name].closest('.fcell').hidden = form.downloader_mode.value !== mode; });
 }
 
@@ -26,7 +31,7 @@ function edits(form, C) {
   const v = values(form), hidden = MODES[v.downloader_mode === 'local' ? 'remote' : 'local'], out = {};
   for (const [k, x] of Object.entries(v)) {
     if (hidden.includes(k) || BOOLS.includes(k)) continue;
-    if (KEYS.includes(k)) { if (x) out[k] = x; }
+    if (KEYS.includes(k)) { if (x && x !== C[k]) out[k] = x; }  // C holds a key only while a save sends it
     else if (NUMS.includes(k)) { const n = Number(x); if (x !== '' && n !== Number(C[k] ?? 0)) out[k] = n; }
     else if (x !== String(C[k] ?? '')) out[k] = x;
   }
@@ -65,7 +70,11 @@ const SECTION = /^#\/settings(\/|$)/;
 let draft = null, shown = null, prompt = null, leaving = null, era = 0;  // shown: reads the draft from the Settings form while it is on screen
 // A refused save's draft under the edits made since, which win; era: a sign-in's, so a save of one signed out since is forgotten
 const over = (d, k) => k ? { ...d, fields: { ...d.fields, ...k.fields }, routes: { ...d.routes, ...k.routes } } : d;
-const pending = () => { const d = shown ? shown() : draft; return d && Object.keys({ ...d.fields, ...d.routes }).length ? d : null; };
+// What of a draft the place drawn in form holds (at = true), or the other places do; a refusal not about one field goes with the place shown
+const split = (d, form, at) => d && { ...d, fields: Object.fromEntries(Object.entries(d.fields).filter(([n]) => !!form.elements[n] === at)),
+  routes: !!form.querySelector('[data-svc-worker]') === at ? d.routes : {}, fieldErrors: (d.fieldErrors || []).filter(([n]) => (!n || !!form.elements[n]) === at) };
+const held = d => !!d && Object.keys({ ...d.fields, ...d.routes }).length > 0;
+const pending = () => { const d = shown ? shown() : draft; return held(d) ? d : null; };
 addEventListener('beforeunload', e => { if (pending()) e.preventDefault(); });
 guard(async to => {
   while (leaving) await leaving;  // the prompt's Save on its way is answered first: a Discard asked after it can't be outrun by it
@@ -130,12 +139,15 @@ const unrefuse = form => {
   form.querySelectorAll('[aria-invalid]').forEach(unmark);
 };
 
-export function render(root) {
-  let config, session, services = [], serviceNames = {}, alive = true, kept = draft, saving = null;  // saving: what a save on its way sends
+export function render(root, { part }) {
+  // saving: what a save on its way sends; rest: the draft's edits of the other places, kept as they were while this one is open
+  let config, session, services = [], serviceNames = {}, alive = true, kept = draft, saving = null, rest = null;
   draft = null;
-  const svcLabel = tag => serviceNames[tag] || tag;
-  root.innerHTML = `${title}<div class="two"><div>${sec('', 'Sonarr')}${skeleton(3)}${sec('', 'Downloader')}${skeleton(3)}</div>
-    <div>${sec('', 'Account')}${skeleton(2)}</div></div><span class="sr" role="status">Loading settings</span>`;
+  const svcLabel = tag => serviceNames[tag] || tag, name = PARTS.find(([p]) => p === part)?.[1] || 'Settings';
+  const back = part ? `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>` : '';
+  const head = part ? `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">${esc(name)}</h1></div>` : title;
+  root.innerHTML = `${head}${part ? `<div class="two"><div>${skeleton(4)}</div><div>${skeleton(2)}</div></div>` : skeleton(PARTS.length)}
+    <span class="sr" role="status">Loading settings</span>`;
   // A failure under the heading, in the server's words: an alert, so it is heard
   const oops = error => { root.querySelector('[data-err]').innerHTML = `${ic('alert')}${esc(error.message)}`; };
 
@@ -172,6 +184,10 @@ export function render(root) {
   const instances = () => (config.settings.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div>
     <div class="t">${esc(inst.name)}</div><div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
 
+  const quality = C => C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off';
+  const audio = C => String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', ');
+  const backups = C => C.backup_every_days ? `Every ${C.backup_every_days} ${C.backup_every_days === 1 ? 'Day' : 'Days'}` : 'Off';
+
   function draw(health, k = null) {
     const C = { ...config.settings, ...k?.fields };
     const put = (name, label, { of = '', attrs = '', ...o } = {}) => field(name, label,
@@ -194,9 +210,9 @@ export function render(root) {
     const svcWorkers = hasWorkers && services.length ? services.map((t, i) => `<div class="fcell">
       <label for="wk-svc-${i}">${esc(svcLabel(t))}</label><select class="field" id="wk-svc-${i}"
       data-svc-worker="${esc(t)}">${workerOpts(k?.routes?.[t] ?? (config.service_defaults?.[t]?.worker || ''))}</select></div>`).join('') : '';
-    paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>
-      <section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
-        ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
+    const parts = {
+      connections: [`<section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">
+        ${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
         ${put('sonarr_name', 'Instance Name', { of: 'Sonarr' })}${put('sonarr_public_url', 'Browser Address', { type: 'url', of: 'Sonarr' })}
         ${test('sonarr', 'Sonarr')}<button class="cell go" type="button" data-connect-sonarr><span>Set Up Instant Updates</span>
         <span class="trail">${ic('chev', 'chev')}</span></button>${instances()}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
@@ -210,52 +226,74 @@ export function render(root) {
         ${put('downloader_downloads', 'Downloads Folder', { of: 'Downloader', attrs: `placeholder="${esc(C.downloads)}"` })}
         ${put('downloader_command', 'Command', { attrs: 'placeholder="downloader"' })}
         ${put('cookies_dir', 'Cookies Folder')}${put('cache_dir', 'Cache Folder')}${put('downloader_config_dir', 'Config Folder')}
-        ${test('downloader', 'Downloader')}${goRow('#/settings/downloader', 'Tools and Log')}</div></section>
-      <section aria-labelledby="set-workers">${sec('set-workers', 'Workers')}<div class="group">${workers}
+        ${test('downloader', 'Downloader')}${goRow('#/settings/downloader', 'Tools and Log')}</div></section>`,
+      `<section aria-labelledby="set-workers">${sec('set-workers', 'Workers')}<div class="group">${workers}
         <button class="cell go" type="button" data-worker-edit="-1"><span>Add Worker</span><span class="trail">${ic('plus')}</span></button>
         </div></section>
       ${svcWorkers ? `<section aria-labelledby="set-wk-svc">${sec('set-wk-svc', 'Service Routing')}
-        <div class="group">${svcWorkers}</div></section>` : ''}
-      <section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}
+        <div class="group">${svcWorkers}</div></section>` : ''}`],
+      downloads: [`<section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}
+        ${put('min_free_gb', 'Minimum Free Disk (GB)', { type: 'number', attrs: 'min="0" max="100000"' })}
         ${key('tmdb_api_key', '', 'TMDB API Key')}${put('country', 'Country', { attrs: 'maxlength="2" placeholder="AU"' })}
-        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}${goRow('#/settings/notifications', 'Notifications')}</div></section>
-      <section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
-        ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off')}</span>`)}
-        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', '))}</span>`)}
-        ${goRow('#/settings/options', 'Download Options', Object.keys(config.defaults || {}).length ? `${Object.keys(config.defaults).length} flags` : '')}</div></section>
-    </div><div>
-      <section aria-labelledby="set-auto">${sec('set-auto', 'Automation')}<div class="group">
+        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}</div></section>`,
+      `<section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
+        ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(quality(C))}</span>`)}
+        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(audio(C))}</span>`)}
+        ${goRow('#/settings/options', 'Download Options', Object.keys(config.defaults || {}).length ? `${Object.keys(config.defaults).length} flags` : '')}</div></section>`],
+      automation: [`<section aria-labelledby="set-auto">${sec('set-auto', 'Syncing')}<div class="group">
         ${put('sync_every_hours', 'Sync Every (hours)', { type: 'number', attrs: 'min="1" max="24"' })}
         ${put('auto_days', 'Auto-Download Window (days)', { type: 'number', attrs: 'min="1" max="90"' })}
-        ${put('burst_every_seconds', 'Burst Check (seconds)', { type: 'number', attrs: 'min="10" max="600"' })}
-        ${put('burst_minutes', 'Burst Duration (minutes)', { type: 'number', attrs: 'min="1" max="120"' })}
+        ${put('burst_every_seconds', 'Frequent Release Checks (seconds)', { type: 'number', attrs: 'min="10" max="600"' })}
+        ${put('burst_minutes', 'Frequent Release Checks For (minutes)', { type: 'number', attrs: 'min="1" max="120"' })}
         ${put('late_warning_hours', 'Late Warning (hours)', { type: 'number', attrs: 'min="0" max="720"' })}
         ${put('downloads_at_once', 'Downloads at Once', { type: 'number', attrs: 'min="0" max="10"' })}
-        ${put('min_free_gb', 'Minimum Free Disk (GB)', { type: 'number', attrs: 'min="0" max="100000"' })}
-        ${put('leftovers_days', 'Keep Leftovers (days)', { type: 'number', attrs: 'min="0" max="365"' })}
-        ${tog('release_learn', 'Learn Release Times')}
+        ${tog('release_learn', 'Learn Release Times')}</div></section>`,
+      `<section aria-labelledby="set-win">${sec('set-win', 'Download Window')}<div class="group">
         ${put('download_from', 'Download Window Start', { attrs: 'placeholder="01:00"' })}
         ${put('download_to', 'Download Window End', { attrs: 'placeholder="06:00"' })}
-        ${tog('download_window_bursts', 'Run Bursts Inside Window Only')}
+        ${tog('download_window_bursts', 'Frequent Release Checks Inside Window Only')}</div></section>
+      <section aria-labelledby="set-after">${sec('set-after', 'After Downloading')}<div class="group">
         ${tog('download_only', 'Download Only (Skip Sonarr Import)')}
-        ${put('after_download_url', 'After-Download Webhook', { type: 'url', attrs: 'placeholder="https://"' })}</div></section>
-      <section aria-labelledby="set-hist">${sec('set-hist', 'History & Proxy Auth')}<div class="group">
+        ${put('leftovers_days', 'Keep Unimported Downloads (days)', { type: 'number', attrs: 'min="0" max="365"' })}
+        ${put('after_download_url', 'After-Download Webhook', { type: 'url', attrs: 'placeholder="https://"' })}
+        ${goRow('#/settings/notifications', 'Notifications')}</div></section>`],
+      maintenance: [`<section aria-labelledby="set-hist">${sec('set-hist', 'History')}<div class="group">
         ${put('history_days', 'History Days', { type: 'number', attrs: 'min="1" max="3650"' })}
         ${put('history_keep', 'History Keep', { type: 'number', attrs: 'min="10" max="5000"' })}
-        ${tog('debug', 'Debug Mode')}
+        ${tog('debug', 'Debug Mode')}</div></section>`,
+      `<section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}
+        ${goRow('#/settings/backups', 'Automatic Backups', backups(C))}</div></section>
+      <section aria-labelledby="set-about">${sec('set-about', 'About')}<div class="group">${row('news', 'What’s New')}</div></section>`],
+      account: [`<section aria-labelledby="set-acct">${sec('set-acct', 'Account')}<div class="group" data-account>${account()}</div></section>`,
+      `<section aria-labelledby="set-proxy">${sec('set-proxy', 'Reverse Proxy')}<div class="group">
         ${put('proxy_auth_header', 'Reverse-Proxy Auth Header', { attrs: 'placeholder="Remote-User"' })}
-        ${put('proxy_auth_from', 'Trusted Proxy CIDRs', { attrs: 'placeholder="127.0.0.1/32"' })}</div></section>
-      <section aria-labelledby="set-acct">${sec('set-acct', 'Account')}<div class="group" data-account>${account()}</div></section>
-      <section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}
-        ${goRow('#/settings/backups', 'Automatic Backups', C.backup_every_days ? `Every ${C.backup_every_days} ${C.backup_every_days === 1 ? 'Day' : 'Days'}` : 'Off')}</div></section>
-      <section aria-labelledby="set-about">${sec('set-about', 'About')}<div class="group">${row('news', 'What’s New')}</div></section>
-      <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div>
-    </div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
-    const form = root.querySelector('form');
+        ${put('proxy_auth_from', 'Trusted Proxy CIDRs', { attrs: 'placeholder="127.0.0.1/32"' })}</div></section>`],
+    };
+    if (!part) return index(health, parts);
+    paint(root, `${head}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>${parts[part][0]}</div>
+      <div>${parts[part][1]}</div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
+    const form = root.querySelector('form'), here = split(k, form, true);
     modes(form);
-    for (const [name, message] of [...moved(k), ...k?.fieldErrors || []]) refuse(form, message, name);
+    for (const [name, message] of [...moved(here), ...here?.fieldErrors || []]) refuse(form, message, name);
+    rest = split(k, form, false);
     kept = null;
     flag(form);
+  }
+
+  // The index: each place with what it holds now, and Unsaved where the draft has edits of it (#196)
+  function index(health, parts) {
+    const C = config.settings, key = session.api_key, link = what => health[what].ok ? 'Connected' : health[what].ok === false ? 'Not Connected' : 'Not Checked';
+    const n = C.sync_every_hours, down = health.sonarr.ok === false || health.downloader.ok === false;
+    const said = { connections: `Sonarr ${link('sonarr')} · Downloader ${link('downloader')}`, downloads: `Quality ${quality(C)}${audio(C) ? ` · ${audio(C)}` : ''}`,
+      automation: n ? `Sync Every ${n} ${n === 1 ? 'Hour' : 'Hours'}` : '', maintenance: `Automatic Backups ${backups(C)}`,
+      account: [session.password_changed && `Password Changed ${day(session.password_changed)}`, key.set ? `API Key Created ${day(key.created)}` : 'No API Key']
+        .filter(Boolean).join(' · ') };
+    const edited = p => kept && (Object.keys(kept.fields).some(f => parts[p].join('').includes(` name="${f}"`))
+      || Object.keys(kept.routes).length > 0 && parts[p].join('').includes('data-svc-worker'));
+    paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><div class="settings"><div class="group">${PARTS.map(([p, label]) =>
+      `<a class="cell go" href="#/settings/${p}"><div><div class="t">${esc(label)}</div><div class="s ell ${p === 'connections' && down ? 'bad' : ''}">${esc(said[p])}</div></div>
+      <span class="trail">${edited(p) ? '<span class="status warn">Unsaved</span>' : ''}${ic('chev', 'chev')}</span></a>`).join('')}</div>
+      <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div></div>`);
   }
 
   // The saved config, not /api/state: that one asks Sonarr, and Settings is where a wrong Sonarr address is put right
@@ -269,7 +307,7 @@ export function render(root) {
       services = [...new Set(known)].sort((a, b) => svcLabel(a).localeCompare(svcLabel(b)));
       if (alive) draw(health, kept);
     } catch (e) {
-      if (alive) paint(root, failed('Settings', 'Can’t Load Settings', e.message));
+      if (alive) paint(root, back + failed(name, `Can’t Load ${name}`, e.message));
     }
   }
 
@@ -310,7 +348,7 @@ export function render(root) {
       const t = el.dataset.svcWorker;
       if (el.value === askedRoutes[t]) el.value = config.service_defaults?.[t]?.worker || '';
     }
-    form.downloader_downloads.placeholder = C.downloads ?? '';
+    if (form.downloader_downloads) form.downloader_downloads.placeholder = C.downloads ?? '';
     modes(form);
   }
 
@@ -407,7 +445,7 @@ export function render(root) {
       ${field('url', 'URL', { value: cur.url || '', type: 'url', attrs: 'placeholder="http://sonarr:8989"' })}
       ${field('api_key', 'API Key', { type: 'password', attrs: cur.api_key_set ? `placeholder="${MASK}"` : '' })}
       ${field('downloads', 'Downloads Folder', { value: cur.downloads || '' })}
-      <div class="fcell"><label for="sn-lad">Quality Ladder</label><select class="field" id="sn-lad" name="quality_ladder">${ladders.map(([v, l]) =>
+      <div class="fcell"><label for="sn-lad">Quality Priority</label><select class="field" id="sn-lad" name="quality_ladder">${ladders.map(([v, l]) =>
         `<option value="${esc(v)}" ${v === (cur.quality_ladder || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>
       ${field('library_sonarr_root', 'Library Folder (Sonarr)', { value: cur.library_sonarr_root || '' })}
       ${field('library_local_root', 'Library Folder (DownStream)', { value: cur.library_local_root || '' })}</div>
@@ -465,8 +503,9 @@ export function render(root) {
           }
           throw e;
         }
-        say('Backup restored');
-        await load();
+        draft = null;  // every draft was typed over the config the backup replaced
+        if (alive) say('Backup restored');
+        await shown?.drop();
       },
     });
     const input = d.querySelector('[type="file"]');
@@ -584,12 +623,14 @@ export function render(root) {
   root.addEventListener('input', onEdit);
   root.addEventListener('change', onEdit);
   // The form's edits saved: the answer drawn in, edits made while it was on its way kept as typed. Refused once
-  // Settings was left, what it sent is a draft again, its refusal beside it: in Settings open again, else for its return
-  const commit = (form, extra = {}) => {
-    const chosen = picks(form), asked = values(form), before = config, changes = units(edits(form, config.settings), workerRoutes(chosen, config));
+  // Settings was left, what it sent is a draft again, its refusal beside it: in Settings open again, else for its return. also: other places' edits sent with it,
+  // over the config they were typed over, so a change made elsewhere since is refused, not overwritten
+  const commit = (form, extra = {}, also = null) => {
+    const chosen = picks(form), asked = values(form), before = held(also) ? also.baseConfig : config;
+    const changes = units({ ...also?.fields, ...edits(form, config.settings) }, workerRoutes({ ...also?.routes, ...chosen }, config));
     const mine = era, p = (async () => {
       try {
-        config = await save(config, changes, undefined, extra);
+        config = await save(before, changes, undefined, extra);
       } catch (e) {
         const names = Object.keys(changes.settings || {}), sent = Object.entries(changes.service_defaults || {}).map(([t, v]) => [t, v.worker || '']);
         const d = { fields: { ...changes.settings }, routes: Object.fromEntries(sent), baseConfig: before,
@@ -599,6 +640,7 @@ export function render(root) {
       } finally {
         if (saving?.changes === changes) saving = null;
       }
+      if (also) rest = null;
       drawn(form, asked, chosen);
       flag(form);
       if (alive) say('Saved');
@@ -628,26 +670,30 @@ export function render(root) {
   });
   const read = () => {
     const form = root.querySelector('form.settings');
-    if (!form) return kept;  // not drawn yet: the draft it came in with
+    if (!form) return kept;  // the index, or not drawn yet: the draft it came in with
     // a save on its way counts as made: what it sends is not asked about, what was typed over it since is
     const sent = saving?.changes || {}, after = { ...config, settings: { ...config.settings, ...sent.settings },
       service_defaults: { ...config.service_defaults, ...sent.service_defaults } };
     const chosen = picks(form), fieldErrors = [...form.querySelectorAll('.fnote.bad')]
       .map(p => [p.closest('.fcell')?.querySelector('[name]')?.name || '', p.textContent]);
-    return { fields: edits(form, after.settings), routes: Object.fromEntries(Object.keys(workerRoutes(chosen, after)).map(t => [t, chosen[t]])),
-      fieldErrors, baseConfig: after, form, save: async extra => { await saving?.done; return commit(root.querySelector('form.settings'), extra); } };
+    // another place's edits keep the config they were typed over: a change made elsewhere since is still seen as one
+    const fields = edits(form, after.settings), routes = Object.fromEntries(Object.keys(workerRoutes(chosen, after)).map(t => [t, chosen[t]]));
+    return { fields: { ...rest?.fields, ...fields }, routes: { ...rest?.routes, ...routes }, fieldErrors: [...rest?.fieldErrors || [], ...fieldErrors],
+      baseConfig: held(rest) ? rest.baseConfig : after, form, save: async extra => { await saving?.done; return commit(root.querySelector('form.settings'), extra, rest); } };
   };
   // A save refused after this screen's last visit: what it sent comes back where nothing was typed since, its refusal beside it
   read.take = d => {
     const form = root.querySelector('form.settings');
-    if (!form) return void (kept = over(d, kept));  // not drawn yet: drawn with it
-    const typed = edits(form, config.settings), routed = workerRoutes(picks(form), config);
+    if (!form) return void ((kept = over(d, kept)) && !part && config && load());  // drawn with it: the index drawn again to mark it
+    const here = split(d, form, true), typed = edits(form, config.settings), routed = workerRoutes(picks(form), config);
     for (const [n, v] of Object.entries(d.fields)) if (form[n] && !(n in typed)) BOOLS.includes(n) ? form[n].checked = !!v : form[n].value = v;
     for (const el of form.querySelectorAll('[data-svc-worker]')) if (el.dataset.svcWorker in d.routes && !(el.dataset.svcWorker in routed)) el.value = d.routes[el.dataset.svcWorker];
-    for (const [name, message] of [...moved(d), ...d.fieldErrors]) refuse(form, message, name);
+    for (const [name, message] of [...moved(here), ...here.fieldErrors]) refuse(form, message, name);
+    rest = over(split(d, form, false), rest);
     modes(form);
     flag(form);
   };
+  read.drop = () => { kept = rest = null; return config && load(); };  // drawn again without them
   shown = read;
   load();
   return () => {

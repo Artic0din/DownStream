@@ -104,7 +104,7 @@ def test_remote_login_question_is_answered_where_the_check_waits(downstream, tmp
     ]
     server.log_in(screen)
     screen.goto(f"{server.url}/#/series/900001{where}")
-    screen.get_by_role("button", name="Check", exact=True).click()
+    screen.get_by_role("button", name="Check Episodes", exact=True).click()
 
     question = screen.get_by_role("heading", name="Enter the 6-digit code sent to your phone")
     expect(question).to_be_visible(timeout=10_000)  # the server looks every 3 s, the page every 2 s
@@ -136,7 +136,7 @@ def test_the_series_own_question_comes_before_one_naming_no_service(downstream, 
         ),
         10,
     )
-    screen.get_by_role("button", name="Check", exact=True).click()
+    screen.get_by_role("button", name="Check Episodes", exact=True).click()
 
     expect(screen.get_by_role("heading", name="Apple TV+ code")).to_be_visible(timeout=10_000)
     expect(screen.get_by_role("heading", name="Another PIN")).to_have_count(0)

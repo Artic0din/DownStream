@@ -102,7 +102,7 @@ function dlMore() {
   const row = (href, label, trail = '', aria = '') => `<a class="cell go" href="${href}" ${aria ? `aria-label="${aria}"` : ''}>
     <span>${label}</span><span class="trail">${trail}${ic('chev', 'chev')}</span></a>`;
   return `<nav class="group dlmore narrow-only" aria-label="More downloads" style="margin-top:var(--s7)">
-    ${row('#/waiting', 'Waiting to Import', `<span class="num">${DATA.leftovers.items.length}</span>`)}
+    ${row('#/waiting', 'Ready to Import', `<span class="num">${DATA.leftovers.items.length}</span>`)}
     ${row('#/downloads/catchup', 'Catch-Up')}
     ${row('#/downloads/upgrades', 'Upgrades', up ? `<span class="num">${up}</span>` : '')}
     ${row('#/downloads/languages', 'Languages', q ? `<span class="dot-in" aria-hidden="true">${q}</span>` : lg ? `<span class="num">${lg}</span>` : '',
@@ -131,9 +131,9 @@ const FINALE = { season: 'Season Finale', series: 'Series Finale', midseason: 'M
 function airCard(e) {
   const s = byTvdb(e.tvdbId), t = fmtTime(slotOf(e)), past = slotOf(e) <= NOW;
   const state = e.hasFile ? `<span class="status ok">${glyph('ok', 'check')}Downloaded</span>`
-    : e.waitingImport ? `<span class="status warn">${glyph('warn', 'tray')}Waiting to Import</span>`
-    : !e.managed ? '<span class="status">Not Managed</span>' : e.finale ? `<span class="status">${FINALE[e.finale]}</span>` : '';
-  const name = [s.title, epLine(e.sxxeyy, e.title), `${dayLabel(dayKey(slotOf(e)))} ${t}`, e.hasFile ? 'Downloaded' : '', !e.managed ? 'Not Managed' : '',
+    : e.waitingImport ? `<span class="status warn">${glyph('warn', 'tray')}Ready to Import</span>`
+    : !e.managed ? '<span class="status">Available to Manage</span>' : e.finale ? `<span class="status">${FINALE[e.finale]}</span>` : '';
+  const name = [s.title, epLine(e.sxxeyy, e.title), `${dayLabel(dayKey(slotOf(e)))} ${t}`, e.hasFile ? 'Downloaded' : '', !e.managed ? 'Available to Manage' : '',
     e.finale ? FINALE[e.finale] : ''].filter(Boolean).join(', ');
   return `<a class="air ${!e.managed || e.hasFile ? 'dim' : ''}" href="#/series/${e.tvdbId}" aria-label="${esc(name)}">
     <div class="ashot">${s.fanart ? img(thumbOf(s) || s.fanart) : `<span class="none">${ic('series')}</span>`}
@@ -157,7 +157,7 @@ function lateRows(sch) {
 }
 // The week pager has a row of its own under the title, so at 390 nothing wraps above the heading
 const schedHead = (start, { later = false, off = false } = {}) => `${pageHead('Schedule', `<button type="button" class="btn" data-sheet2="hidden" ${off ? 'disabled' : ''}>
-  Hidden <span class="num">${C.hidden_series.length}</span></button>`, true)}<div class="weekbar"><div class="pager" role="group" aria-label="Week">
+  Hidden Series <span class="num">${C.hidden_series.length}</span></button>`, true)}<div class="weekbar"><div class="pager" role="group" aria-label="Week">
   <button type="button" class="icon-btn" data-week="-1" aria-label="Earlier Week" ${off ? 'disabled' : ''}>${ic('back', 'b')}</button>
   <span class="pg num" aria-live="polite">${weekSpan(start)}</span>
   <button type="button" class="icon-btn" data-week="1" aria-label="Later Week" ${off ? 'disabled' : ''}>${ic('fwd', 'b')}</button></div>
@@ -227,7 +227,7 @@ function upgradeRows(items, sel) {
     { n: list.length, sub: `${plural(list.length, 'Episode', 'Episodes')} · ${esc(list[0].ladder)}`, ...cardPick(list, sel, i => !i.running) })).join('')}</div>`;
 }
 // The series a check passes over, worked out from the config as scan_upgrades does (web.py:6818): no ladder at any level, or upgrades off
-const skippedSeries = () => S.series.filter(managed).map(s => ({ s, why: (S.config.series[s.tvdbId] || {}).skip_upgrades ? 'Upgrades Off' : !ladderOf(s.tvdbId).name ? 'No Ladder' : '' }))
+const skippedSeries = () => S.series.filter(managed).map(s => ({ s, why: (S.config.series[s.tvdbId] || {}).skip_upgrades ? 'Upgrades Off' : !ladderOf(s.tvdbId).name ? 'No Quality Priority' : '' }))
   .filter(x => x.why).sort((a, b) => a.s.title.localeCompare(b.s.title));
 function skippedRows() {
   const list = skippedSeries();
@@ -366,18 +366,18 @@ function ladderCard(l, i) {
 function quality({ dirty = false, refused = '' } = {}) {
   const services = S.services.slice().sort((a, b) => svcName(a).localeCompare(svcName(b)));
   const series = S.series.filter(managed);
-  const svcRows = services.map(t => `<div class="cell"><span>${svcName(t)}</span>${inlineSel(`Ladder for ${svcName(t)}`, ladderOpts('Same as Default'), (C.service_defaults[t] || {}).ladder || '')}</div>`).join('');
+  const svcRows = services.map(t => `<div class="cell"><span>${svcName(t)}</span>${inlineSel(`Quality Priority for ${svcName(t)}`, ladderOpts('Same as Default'), (C.service_defaults[t] || {}).ladder || '')}</div>`).join('');
   const serRows = series.map(s => { const u = S.config.series[s.tvdbId], eff = ladderOf(s.tvdbId);
     return `<div class="cell lead serrow">${mini(s)}<div><div class="t ell" ${ko(s)}>${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${eff.name ? esc(eff.name) : 'Off'}</div>`}
-      <div class="ser-ctl">${inlineSel(`Ladder for ${s.title}`, ladderOpts(`Same as ${svcName(u.service)}`), u.ladder || '')}
+      <div class="ser-ctl">${inlineSel(`Quality Priority for ${s.title}`, ladderOpts(`Same as ${svcName(u.service)}`), u.ladder || '')}
       <label class="chk"><input class="tick sm" type="checkbox" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div></div></div>`; }).join('');
   const G = DATA.groups, groups = G.groups.map(g => `<div class="cell"><div><div class="t mt">${esc(g.group)}</div><div class="s">${esc(g.where)}</div>
     <div class="s clamp2">${g.series.map(id => esc(byTvdb(id).title)).join(', ')}</div></div><span class="trail num">${g.series.length}</span></div>`).join('')
     + (G.none.length ? `<div class="cell"><div><div class="t">No Group</div><div class="s clamp2">${G.none.map(id => esc(byTvdb(id).title)).join(', ')}</div></div><span class="trail num">${G.none.length}</span></div>` : '');
-  return shell('settings', `${backTo('#/settings', 'Settings')}${pageHead('Quality', `<a class="btn" href="#/settings/quality/new">${ic('plus')}New Ladder</a>${saveBtn('f-quality', dirty)}`)}
+  return shell('settings', `${backTo('#/settings', 'Settings')}${pageHead('Quality', `<a class="btn" href="#/settings/quality/new">${ic('plus')}New Quality Priority</a>${saveBtn('f-quality', dirty)}`)}
     ${notSaved(refused)}<form data-settings data-quality id="f-quality"><div class="two"><div>
-      <section aria-labelledby="q-l">${secH('q-l', 'Ladders', LAD().length)}${LAD().length ? `<div class="ladders">${LAD().map(ladderCard).join('')}</div>`
-        : '<div class="group"><div class="cell"><span class="none-row">No Ladders</span></div></div>'}</section>
+      <section aria-labelledby="q-l">${secH('q-l', 'Quality Priorities', LAD().length)}${LAD().length ? `<div class="ladders">${LAD().map(ladderCard).join('')}</div>`
+        : '<div class="group"><div class="cell"><span class="none-row">No Quality Priorities</span></div></div>'}</section>
       <section aria-labelledby="q-u">${secH('q-u', 'Upgrades')}<div class="group">
         ${num('Check Every', SET.upgrade_check_days, 'days', { max: 365, zero: 'Never' })}${num('Ask Again After', SET.upgrade_recheck_days, 'days', { max: 3650, zero: 'Always' })}
         ${num('Spread Rechecks', SET.upgrade_recheck_spread, '%', { max: 90 })}${num('Aired Within', SET.upgrade_max_age_years, 'years', { max: 100, zero: 'Any' })}
@@ -406,7 +406,7 @@ function stepEditor(st, i, n) {
 // refused: the server's 400 or 409 for the save (check_ladders, web.py:1532), over the form; a new ladder is one column (nothing uses it yet)
 function ladderEdit(i = 0, { refused = '', steps = null, name = null, dirty = false, fresh = false } = {}) {
   const l = fresh ? { name: '', steps: [{ codec: '', range: '', min: 0, max: 0 }] } : LAD()[i], list = steps || l.steps, u = fresh ? [] : usedBy(l.name);
-  const title = fresh ? 'New Ladder' : esc(l.name), named = !!(name ?? l.name).trim();
+  const title = fresh ? 'New Quality Priority' : esc(l.name), named = !!(name ?? l.name).trim();
   const main = `<div class="group">${field('Name', name ?? l.name, { attrs: 'maxlength="40" autocomplete="off" data-ladname' })}</div>
     <section aria-labelledby="st-h">${secH('st-h', 'Steps', list.length, `<button type="button" class="btn sm" data-addstep>${ic('plus')}Add Step</button>`)}
     <ol class="lsteps">${list.map((st, k) => stepEditor(st, k, list.length)).join('')}</ol></section>`;
@@ -414,7 +414,7 @@ function ladderEdit(i = 0, { refused = '', steps = null, name = null, dirty = fa
     <form data-settings data-ladder="${fresh ? 'new' : i}" id="f-ladder">${fresh ? `<div class="onecol">${main}</div>` : `<div class="cols flush"><div>${main}</div><div>
     <section aria-labelledby="ub-h">${secH('ub-h', 'Used By')}<div class="group">${u.length ? u.map(x => `<div class="cell"><span>${esc(x)}</span></div>`).join('')
       : '<div class="cell"><span class="quiet">Not Used</span></div>'}</div></section>
-    <div class="group" style="margin-top:var(--s6)"><button type="button" class="cell destructive" data-delladder="${i}">Delete Ladder</button></div></div></div>`}</form>`);
+    <div class="group" style="margin-top:var(--s6)"><button type="button" class="cell destructive" data-delladder="${i}">Delete Quality Priority</button></div></div></div>`}</form>`);
 }
 // What Delete says: units that name it are emptied in the same save; an extra Sonarr left without one downloads nothing until
 // another is chosen (sync.py:5458)

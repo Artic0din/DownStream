@@ -292,7 +292,7 @@ def test_series_detail_desktop_layout_and_collapsed_seasons(downstream, tmp_path
     expect(page.get_by_role("heading", name="Seasons", exact=True)).to_be_visible()
 
     # Stop Managing sits beside Check in the Service card
-    check_btn = page.get_by_role("button", name="Check", exact=True)
+    check_btn = page.get_by_role("button", name="Check Episodes", exact=True)
     stop_btn = page.get_by_role("button", name="Stop Managing", exact=True)
     expect(check_btn).to_be_visible()
     expect(stop_btn).to_be_visible()
@@ -455,10 +455,10 @@ def test_floating_bars_leave_what_they_reveal_clear_at_375px(downstream, tmp_pat
     page.get_by_role("button", name="Check").click()
     pressable(page, page.get_by_role("radio", name="Use Suggested Numbering"))  # the choice the check asks for (#193)
     page.get_by_role("radio", name="Use Suggested Numbering").check()
-    page.get_by_role("button", name="Manage Series").focus()  # scrolled to, as a Tab to it is
-    pressable(page, page.get_by_role("button", name="Manage Series"))
+    page.get_by_role("button", name="Start Managing").focus()  # scrolled to, as a Tab to it is
+    pressable(page, page.get_by_role("button", name="Start Managing"))
 
-    page.goto(f"{server.url}/#/settings")
+    page.goto(f"{server.url}/#/settings/connections")
     page.get_by_role("region", name="Sonarr").get_by_label("Downloads Folder").fill("/elsewhere")
     expect(page.get_by_role("navigation", name="DownStream")).to_be_hidden()  # Save holds the bottom edge
     page.locator(".scroll").evaluate("el => el.scrollTo(0, 0)")
@@ -810,8 +810,8 @@ def test_zero_yaml_settings_and_series_roundtrip_preserve_comments_and_keys(down
     server.log_in(page)
 
     # 1. Edit standard config.yaml settings in Settings GUI (History limits + Debug + Reverse-proxy auth)
-    page.goto(f"{server.url}/#/settings")
-    expect(page.get_by_role("heading", name="Settings", level=1)).to_be_visible()
+    page.goto(f"{server.url}/#/settings/maintenance")
+    expect(page.get_by_role("heading", name="Maintenance", level=1)).to_be_visible()
     page.get_by_label("History Days").fill("45")
     page.get_by_label("Debug Mode").check()
     page.get_by_role("button", name="Save").click()

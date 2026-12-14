@@ -6,7 +6,7 @@ import { LATE, api, banner, busy, day, esc, failed, field, glyph, ic, paint, sav
 const STALE = 'These settings were changed elsewhere since this page was loaded. Reload the page, then make your change again.';
 const OFFSITE = ['backup_remote_url', 'backup_remote_user', 'backup_remote_secret', 'backup_remote_bucket', 'backup_remote_region', 'backup_passphrase'];
 const SECRETS = ['backup_remote_secret', 'backup_passphrase'];  // saved, never shown: sent only when typed
-const head = `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div><div class="titlebar"><h1 class="large" id="view-h">Backups</h1></div>`;
+const head = `<div class="navrow"><a class="back" href="#/settings/maintenance">${ic('back')}Maintenance</a></div><div class="titlebar"><h1 class="large" id="view-h">Backups</h1></div>`;
 const sec = (id, title, extra = '') => `<div class="sec"><h2 id="${id}">${title}</h2>${extra}</div>`;
 // A number as people read it in a row: label leading, the field and its unit trailing; empty means what placeholder says
 const num = (name, label, value, unit, { min = 0, max, placeholder = '' }) => `<div class="cell"><label for="bk-${name}">${label}</label>

@@ -43,7 +43,7 @@ function deleteText(C, name) {
   const who = usedBy(C, name).filter(x => !x.startsWith('Sonarr ')), other = (C.settings.sonarrs || []).filter(o => onLadder(o, name)).map(o => o.name);
   const many = who.length > 1 || /^([2-9]|\d{2,}) Series$/.test(who[0] || '');
   return [who.length && `${list(who)} ${many ? 'stop' : 'stops'} using it.`,
-    other.length && `Sonarr ${list(other)} stops downloading until you choose another ladder for it.`].filter(Boolean).join(' ');
+    other.length && `Sonarr ${list(other)} stops downloading until you choose another quality priority for it.`].filter(Boolean).join(' ');
 }
 
 /* ---------- Parts ---------- */
@@ -70,20 +70,20 @@ function ladderCard(C, l, i) {
 function quality(C, groups) {
   const names = C.quality_ladders.map(l => [l.name, l.name]), choices = inherit => [['', inherit], ['off', 'Off'], ...names];
   const services = [...(S.services || [])].sort((a, b) => svc(a).localeCompare(svc(b))), series = managed(C), title = id => S.series.find(s => s.tvdbId === id)?.title ?? id;
-  const svcRows = services.map(t => `<div class="cell"><span>${esc(svc(t))}</span>${inline(`Ladder for ${svc(t)}`, choices('Same as Default'),
+  const svcRows = services.map(t => `<div class="cell"><span>${esc(svc(t))}</span>${inline(`Quality Priority for ${svc(t)}`, choices('Same as Default'),
     C.service_defaults[t]?.ladder, `data-svc="${esc(t)}"`)}</div>`).join('');
   const serRows = series.map(s => { const u = C.series[s.tvdbId], eff = ladderOf(C, u);
     return `<div class="cell lead serrow">${mini(s)}<div><div class="t ell">${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${esc(eff || 'Off')}</div>`}
-      <div class="ser-ctl">${inline(`Ladder for ${s.title}`, choices(`Same as ${svc(u.service)}`), u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"
+      <div class="ser-ctl">${inline(`Quality Priority for ${s.title}`, choices(`Same as ${svc(u.service)}`), u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"
       type="checkbox" data-up="${s.tvdbId}" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div></div></div>`; }).join('');
   const groupRows = groups.groups.map(g => `<div class="cell"><div><div class="t mt">${esc(g.group)}</div>${g.where ? `<div class="s">${esc(g.where)}</div>` : ''}
     <div class="s clamp2">${esc(g.series.map(title).join(', '))}</div></div><span class="trail num">${g.series.length}</span></div>`).join('')
     + (groups.none.length ? `<div class="cell"><div><div class="t">No Group</div><div class="s clamp2">${esc(groups.none.map(title).join(', '))}</div></div>
     <span class="trail num">${groups.none.length}</span></div>` : '');
-  return `${back('#/settings', 'Settings')}${head('Quality', `<a class="btn" href="#/settings/quality/new">${ic('plus')}New Ladder</a>
+  return `${back('#/settings/downloads', 'Downloads')}${head('Quality', `<a class="btn" href="#/settings/quality/new">${ic('plus')}New Quality Priority</a>
     <button class="btn primary" form="f-quality" disabled>Save</button>`)}<div data-refused></div><form id="f-quality" novalidate><div class="two"><div>
-    <section aria-labelledby="q-l">${sec('q-l', 'Ladders', names.length)}${names.length ? `<div class="ladders">${C.quality_ladders.map((l, i) => ladderCard(C, l, i)).join('')}</div>`
-      : '<div class="group"><div class="cell"><span class="none-row">No Ladders</span></div></div>'}</section>
+    <section aria-labelledby="q-l">${sec('q-l', 'Quality Priorities', names.length)}${names.length ? `<div class="ladders">${C.quality_ladders.map((l, i) => ladderCard(C, l, i)).join('')}</div>`
+      : '<div class="group"><div class="cell"><span class="none-row">No Quality Priorities</span></div></div>'}</section>
     <section aria-labelledby="q-u">${sec('q-u', 'Upgrades')}<div class="group">${NUMBERS.map(([k, t, u, max, zero]) => num(k, t, C.settings[k], u, max, zero)).join('')}
       ${TOGGLES.map(([k, t]) => `<label class="cell tog"><span>${t}</span><input class="switch" type="checkbox" role="switch" name="${k}" ${C.settings[k] ? 'checked' : ''}></label>`).join('')}
     </div></section></div><div>
@@ -128,17 +128,17 @@ function ladderPage(C, i, was) {
   const main = `<div class="group">${field('name', 'Name', { value: was.name, attrs: 'maxlength="40" autocomplete="off" spellcheck="false"' })}</div>
     <section aria-labelledby="st-h">${sec('st-h', 'Steps', `<span data-n>${was.steps.length}</span>`, `<button type="button" class="btn sm" data-add>${ic('plus')}Add Step</button>`)}
     <ol class="lsteps"></ol></section>`;
-  return `${back('#/settings/quality', 'Quality')}${head(fresh ? 'New Ladder' : was.name, `<button class="btn primary" form="f-ladder" disabled>${fresh ? 'Create' : 'Save'}</button>`)}
+  return `${back('#/settings/quality', 'Quality')}${head(fresh ? 'New Quality Priority' : was.name, `<button class="btn primary" form="f-ladder" disabled>${fresh ? 'Create' : 'Save'}</button>`)}
     <div data-refused></div><form id="f-ladder" novalidate>${fresh ? `<div class="onecol">${main}</div>` : `<div class="cols flush"><div>${main}</div><div>
     <section aria-labelledby="ub-h">${sec('ub-h', 'Used By')}<div class="group">${u.length ? u.map(x => `<div class="cell"><span>${esc(x)}</span></div>`).join('')
       : '<div class="cell"><span class="quiet">Not Used</span></div>'}</div></section>
-    <div class="group del"><button type="button" class="cell destructive" data-del>Delete Ladder</button></div></div></div>`}</form>`;
+    <div class="group del"><button type="button" class="cell destructive" data-del>Delete Quality Priority</button></div></div></div>`}</form>`;
 }
 
 export function render(root, { ladder }) {
   let gone = false, C;
-  root.innerHTML = `${back(ladder ? '#/settings/quality' : '#/settings', ladder ? 'Quality' : 'Settings')}<div class="titlebar pg sub"><h1 class="large" id="view-h">${
-    ladder === 'new' ? 'New Ladder' : 'Quality'}</h1></div>${skeleton(4)}<span class="sr" role="status">Loading quality</span>`;
+  root.innerHTML = `${back(ladder ? '#/settings/quality' : '#/settings/downloads', ladder ? 'Quality' : 'Downloads')}<div class="titlebar pg sub"><h1 class="large" id="view-h">${
+    ladder === 'new' ? 'New Quality Priority' : 'Quality'}</h1></div>${skeleton(4)}<span class="sr" role="status">Loading quality</span>`;
   const refuse = e => {
     const slot = root.querySelector('[data-refused]');
     slot.innerHTML = notSaved(e);
@@ -244,7 +244,7 @@ export function render(root, { ladder }) {
     C = S.config;
     ladder ? editor(ladder === 'new' ? -1 : +ladder) : page(groups);
   }, e => {
-    if (!gone) paint(root, `${back('#/settings', 'Settings')}${failed('Quality', 'Can’t Load Quality', e.message)}`);
+    if (!gone) paint(root, `${back('#/settings/downloads', 'Downloads')}${failed('Quality', 'Can’t Load Quality', e.message)}`);
   });
   return () => { gone = true; };
 }

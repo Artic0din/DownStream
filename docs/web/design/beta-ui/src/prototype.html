@@ -109,7 +109,7 @@ const ROUTES = [
   [/^#\/series\/(\d+)\/episodes$/, 2, m => [episodes(byTvdb(+m[1]), { loading: true }), 'Episodes']],
   [/^#\/series\/(\d+)$/, 1, m => { const s = byTvdb(+m[1]); return s ? [managed(s) ? detail(s) : setupSeries(s), s.title] : [shelf(), 'Series']; }],
   [/^#\/downloads$/, 0, () => [downloads(), 'Downloads']],
-  [/^#\/waiting$/, 1, () => [waiting(), 'Waiting to Import']],
+  [/^#\/waiting$/, 1, () => [waiting(), 'Ready to Import']],
   [/^#\/log\/(.+)$/, 1, m => { const h = DATA.history.find(x => x.id === m[1]) || DATA.history[1];
     return [wideMain() ? downloads({ sel: h.id }) : runLog(h), `${h.series} ${h.sxxeyy}`]; }],
   [/^#\/services$/, 0, () => [services(), 'Services']],

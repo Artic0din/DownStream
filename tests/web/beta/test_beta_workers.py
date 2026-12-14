@@ -73,7 +73,7 @@ def test_workers_crud_test_routing_and_rollback(downstream, tmp_path, screen: Pa
     server.log_in(page)
 
     with mock_worker_server() as (worker_url, worker_state):
-        page.goto(f"{server.url}/#/settings")
+        page.goto(f"{server.url}/#/settings/connections")
         workers_region = page.get_by_role("region", name="Workers")
         expect(workers_region).to_be_visible()
 
@@ -155,7 +155,7 @@ def test_settings_proxy_auth_save_passes_confirmation_password(downstream, tmp_p
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.set_viewport_size({"width": 1280, "height": 800})
-    page.goto(f"{server.url}/#/settings")
+    page.goto(f"{server.url}/#/settings/account")
     proxy_sec = page.get_by_role("region", name=re.compile(r"Reverse Proxy|Sign-?In", re.I))
     header_input = page.get_by_label("Reverse-Proxy Auth Header")
     expect(header_input).to_be_visible()

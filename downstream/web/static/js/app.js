@@ -5,7 +5,8 @@ const NOT_LOADED = 'This screen didn’t load. Try again.';
 export const LATE = Symbol('late');
 
 const SECTIONS = [['#/series', 'Series', 'series'], ['#/schedule', 'Schedule', 'cal'], ['#/downloads', 'Downloads', 'down',
-  [['#/downloads/catchup', 'Catch-Up', 'catchup'], ['#/downloads/upgrades', 'Upgrades', 'up'], ['#/downloads/stats', 'Stats', 'stats']]],
+  [['#/downloads/catchup', 'Catch-Up', 'catchup'], ['#/downloads/upgrades', 'Upgrades', 'up'], ['#/downloads/languages', 'Languages', 'lang'],
+  ['#/downloads/stats', 'Stats', 'stats']]],
   ['#/services', 'Services', 'key', [['#/services/devices', 'Devices', 'chip']]], ['#/settings', 'Settings', 'gear']];
 const INBOX = ['#/inbox', 'Inbox', 'tray'];  // the sidebar's last place; on a phone, a button by Sync Now (the tab bar holds five)
 const ROUTES = [
@@ -20,6 +21,11 @@ const ROUTES = [
   [/^#\/services(?:\?(?<query>.*))?$/, 'Services', 'services.js', 'services.css'],
   [/^#\/services\/devices$/, 'Devices', 'devices.js', 'devices.css'],
   [/^#\/settings$/, 'Settings', 'settings.js', 'settings.css'],
+  [/^#\/settings\/(?<part>connections)$/, 'Connections', 'settings.js', 'settings.css'],
+  [/^#\/settings\/(?<part>downloads)$/, 'Downloads', 'settings.js', 'settings.css'],
+  [/^#\/settings\/(?<part>automation)$/, 'Automation', 'settings.js', 'settings.css'],
+  [/^#\/settings\/(?<part>maintenance)$/, 'Maintenance', 'settings.js', 'settings.css'],
+  [/^#\/settings\/(?<part>account)$/, 'Account & Security', 'settings.js', 'settings.css'],
   [/^#\/settings\/quality(?:\/(?<ladder>new|\d+))?$/, 'Quality', 'quality.js', 'quality.css'],
   [/^#\/settings\/audio$/, 'Audio', 'audio.js', 'audio.css'],
   [/^#\/settings\/options$/, 'Options', 'options.js', 'options.css'],
@@ -320,7 +326,8 @@ function counts() {
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
     ...Object.values(c.season_pages || {}).map(p => p.service)]));
   const need = { '#/downloads': waits + (b?.audio_questions ?? 0),
-    '#/services': Object.entries(S?.authentication || {}).filter(([t, a]) => a.needs_user_action && used.has(t)).length, '#/inbox': b?.unread };
+    '#/services': Object.entries(S?.authentication || {}).filter(([t, a]) => a.needs_user_action && used.has(t)).length, '#/inbox': b?.unread,
+    '#/downloads/languages': b?.audio_questions };
   const plain = { '#/series': S?.series?.length, '#/downloads': b && b.running + b.queued };
   for (const link of app.querySelectorAll(':is(.side, .tabbar, .mbar) a')) {
     link.querySelector('.dot, .n')?.remove();

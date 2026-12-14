@@ -2,7 +2,7 @@
 // Destinations come masked from /api/ui/config and go back masked when untouched: the server puts the real one back.
 import { LATE, api, banner, busy, confirmed, esc, failed, field, glyph, ic, paint, save, say, sheet, skeleton } from 'app';
 
-const head = `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>
+const head = `<div class="navrow"><a class="back" href="#/settings/automation">${ic('back')}Automation</a></div>
   <div class="titlebar"><h1 class="large" id="view-h">Notifications</h1></div>`;
 const sec = (id, title, extra = '') => `<div class="sec"><h2 id="${id}">${title}</h2>${extra}</div>`;
 const LEVELS = [['success', 'Downloaded'], ['warning', 'Warnings'], ['error', 'Failures']];

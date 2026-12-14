@@ -122,8 +122,8 @@ def test_quality_saves_its_settings_and_a_ladder_renamed_with_whoever_uses_it(do
 
 def test_a_new_ladder_is_created_and_an_unused_one_deleted(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "settings/quality")
-    page.get_by_role("link", name="New Ladder").click()
-    expect(heading(page, "New Ladder")).to_be_visible()
+    page.get_by_role("link", name="New Quality Priority").click()
+    expect(heading(page, "New Quality Priority")).to_be_visible()
     create = page.get_by_role("button", name="Create")
     expect(create).to_be_disabled()  # no name yet
     assert_accessible(page)
@@ -146,7 +146,7 @@ def test_a_new_ladder_is_created_and_an_unused_one_deleted(downstream, tmp_path,
     page.get_by_role("link", name=re.compile(r"^Archival ")).click()
     expect(page.get_by_role("heading", name="Archival", level=1)).to_be_visible()
     expect(on_screen(page, "Not Used")).to_be_visible()
-    page.get_by_role("button", name="Delete Ladder").click()
+    page.get_by_role("button", name="Delete Quality Priority").click()
     dialog = page.get_by_role("alertdialog", name="Delete Archival?")
     expect(dialog).to_be_visible()
     dialog.get_by_role("button", name="Delete").click()
@@ -160,7 +160,7 @@ def test_a_new_ladder_is_created_and_an_unused_one_deleted(downstream, tmp_path,
 
 def test_deleting_a_ladder_in_use_says_who_stops_using_it(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "settings/quality/0")
-    page.get_by_role("button", name="Delete Ladder").click()
+    page.get_by_role("button", name="Delete Quality Priority").click()
     dialog = page.get_by_role("alertdialog", name="Delete 1080p?")
     expect(dialog).to_contain_text("Default stops using it.")
     dialog.get_by_role("button", name="Delete").click()
@@ -201,9 +201,9 @@ def test_a_save_after_a_change_elsewhere_offers_reload(downstream, tmp_path, pag
 
 def test_quality_lists_services_series_and_release_groups(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "settings/quality")
-    page.get_by_label("Ladder for Harbor Lights").select_option("Archival")
+    page.get_by_label("Quality Priority for Harbor Lights").select_option("Archival")
     page.get_by_role("checkbox", name="Upgrades for Harbor Lights").uncheck()
-    page.get_by_label("Ladder for Apple TV+").select_option("off")
+    page.get_by_label("Quality Priority for Apple TV+").select_option("off")
     page.get_by_role("switch", name="Replace Other Groups’ Files").check()
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["series"][900001].get("ladder") == "Archival")
@@ -229,7 +229,7 @@ def test_upgrades_says_what_it_did_not_check_and_why(downstream, tmp_path, page)
     server = opened(downstream, tmp_path, page, "downloads/upgrades", both(config))
     config = page.request.get(f"{server.url}/api/state").json()["config"]
     expect(page.get_by_role("region", name=re.compile(r"^Not Checked 2"))).to_be_visible()
-    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights No Ladder"))).to_have_attribute(
+    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights No Quality Priority"))).to_have_attribute(
         "href", "#/settings/quality"
     )
     assert save_config(
@@ -318,7 +318,7 @@ def test_a_save_ended_after_leaving_quality_reaches_the_next_screen(downstream, 
     with page.expect_response(lambda r: r.request.method == "PUT"):
         held[0].continue_()
     page.evaluate("location.hash = '#/downloads/upgrades'")  # reads the config the page holds
-    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights No Ladder"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights No Quality Priority"))).to_be_visible()
 
 
 def test_a_series_only_in_another_sonarr_is_not_listed_as_not_checked(downstream, tmp_path, page):

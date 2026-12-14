@@ -34,7 +34,7 @@ export function render(root) {
   // The main Sonarr's series (another's only: no id) a check passes over, worked out from the config as upgrade_candidates does (web.py): upgrades off, or no ladder
   // for it nor for a season on a page of its own (pages)
   const skipped = () => (S?.series || []).filter(s => s.id != null).map(s => [s, S.config.series[s.tvdbId]]).filter(([, u]) => u?.service)
-    .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !pages(u).some(p => ladderOf(S.config, p)) && 'No Ladder']).filter(([, why]) => why);
+    .map(([s, u]) => [s, u.skip_upgrades ? 'Upgrades Off' : !pages(u).some(p => ladderOf(S.config, p)) && 'No Quality Priority']).filter(([, why]) => why);
   const never = () => !U.items.length && !U.checked && !U.stopped && !U.scan.running && !U.errors;
 
   function draw() {

@@ -167,7 +167,7 @@ function feature(p) {
     ${logoOrTitle(s, 'h2', 'ft-h')}${meta ? `<div class="meta">${meta}</div>` : ''}${bar}<div class="acts">${acts}</div></div></div></section>`;
 }
 const seriesHead = (off = 0, q = '', open = false) => `<div class="titlebar"><h1 class="large" id="view-h">Series</h1><div class="tb-acts">
-  ${off ? `<a class="jump" href="#not-managed">Not Managed <span class="num">${off}</span>${ic('chev')}</a>` : ''}
+  ${off ? `<a class="jump" href="#not-managed">Available to Manage <span class="num">${off}</span>${ic('chev')}</a>` : ''}
   ${searchBox(q, 'wide-only')}<button class="icon-btn narrow-only" data-search aria-label="Search" aria-expanded="${open}">${ic('search')}</button></div></div>`;
 const searchBox = (q, cls) => `<form class="search ${cls}" role="search">${ic('search')}<input type="search" aria-label="Search Series" placeholder="Search"
   value="${esc(q)}" autocomplete="off" spellcheck="false"></form>`;
@@ -181,7 +181,7 @@ function series({ list = S.series, pick = heroPick(), q = '', open = false } = {
   if (q && !list.length) return shell('series', `${seriesHead(0, q, true)}${box}${empty('search', `No Results for “${esc(q)}”`, '',
     '<button class="btn" data-clearsearch>Clear Search</button>')}`);
   return shell('series', `${seriesHead(off.length, q, !!box)}${box}${pick ? feature(pick) : ''}${on.length ? sec('managed', 'Managed', on) : ''}
-    ${off.length ? sec('not-managed', 'Not Managed', off) : ''}`);
+    ${off.length ? sec('not-managed', 'Available to Manage', off) : ''}`);
 }
 const seriesLoading = () => shell('series', `${seriesHead()}<div class="sk feature-sk" aria-hidden="true"></div><div class="sec">
   <span class="sk l" style="width:120px;height:20px"></span></div><div class="grid" aria-hidden="true">${Array.from({ length: 9 }, () =>
@@ -255,7 +255,7 @@ function serviceGroup(s, { check = '' } = {}) {
     : '<div><div>Listing</div><div class="s">Not checked yet</div></div>');
   return `<div class="group"><button class="cell" data-pick="${s.tvdbId}"><div><div class="t">Service</div><div class="s ell">${esc(show.title.replace('https://', ''))}</div>
     </div><span class="trail">${svcName(show.service)}${ic('chev', 'chev')}</span></button>
-    <div class="cell">${ck}<div class="trail"><button class="btn sm" data-probe>Check</button></div></div></div>
+    <div class="cell">${ck}<div class="trail"><button class="btn sm" data-probe>Check Episodes</button></div></div></div>
     <div class="group"><button class="cell destructive" data-stop="${s.tvdbId}">Stop Managing</button></div>`;
 }
 const epLink = (s, primary = false) => `<a class="btn ${primary ? 'primary' : ''} lg" href="#/series/${s.tvdbId}/episodes">All Episodes</a>`;
@@ -298,8 +298,8 @@ function setupSeries(s = byTvdb(367506), { checked = false, err = false } = {}) 
     <div class="trail">${glyph('ok', 'check')}<span class="sr">Found</span></div></div></div>
     <div class="sec"><h2>Numbering</h2></div><div class="group"><div class="cell"><div>Sonarr season ${from} is season ${to} on ${svcName(svc)}</div>
     <div class="trail"><button class="btn sm">Accept</button></div></div></div>
-    <div class="stack"><button class="btn primary block lg">Manage Series</button></div>`
-    : results ? `${results}<div class="stack"><button class="btn primary block lg">Check</button></div>` : '';
+    <div class="stack"><button class="btn primary block lg">Start Managing</button></div>`
+    : results ? `${results}<div class="stack"><button class="btn primary block lg">Check Episodes</button></div>` : '';
   return shell('series', `${detailHero(s)}<div class="after-hero"><div class="cols"><div><div class="sec"><h2>Set Up</h2></div>
     <div class="group">${svcCell}${search}</div>${whereToWatch(s)}</div><div>${right}</div></div></div>`);
 }
@@ -456,7 +456,7 @@ const leftoverRows = (items = DATA.leftovers.items, busy = '') => items.map(i =>
   <div class="btnrow"><button class="btn sm" data-import="${i.folder}" aria-label="Import ${n}">Import</button>
   <button class="btn sm danger" aria-label="Delete ${n}" data-del="${i.folder}" data-confirm="Delete ${n}?">${ic('trash')}Delete</button></div></div>`; }).join('');
 const waitingRegion = (body, h = 'h2') => `<section aria-labelledby="wti"><${h === 'h1' ? 'div class="titlebar" style="padding-top:var(--s2)"'
-  : 'div class="sec"'}><${h} id="wti" class="${h === 'h1' ? 'large' : ''}">Waiting to Import</${h}></div>${body}</section>`;
+  : 'div class="sec"'}><${h} id="wti" class="${h === 'h1' ? 'large' : ''}">Ready to Import</${h}></div>${body}</section>`;
 const syncBtn = (sync = false) => `<button class="btn sync" data-state="${sync ? 'busy' : 'idle'}" ${sync ? 'aria-disabled="true"' : ''}>
   <span class="swap" aria-hidden="true">${ic('sync', 's-idle')}<span class="s-busy"><span class="spin"></span></span>${ic('check', 's-done')}</span>
   <span class="swap lbl"><span class="s-idle">Sync Now</span><span class="s-busy">Syncing</span><span class="s-done">Synced</span></span></button>`;
