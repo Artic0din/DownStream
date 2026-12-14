@@ -4651,7 +4651,9 @@ def episode_lock(out: Path, *, covered: tuple[Path, ...] = (), wait_until: Calla
 # episodes of a job ask the same.
 find_by_title = None
 TITLE_KEEP = 15 * 60  # ponytail: one listing per series every 15 min; a fresher one only from the page
-title_matches: dict[tuple, tuple[float, dict | None]] = COORDINATOR.title_matches
+# (checked, listed, listing): checked starts the TITLE_KEEP wait, failed refreshes too; listed is when the kept
+# listing's probe started, so only a later-started listing replaces it
+title_matches: dict[tuple, tuple[float, float | None, dict | None]] = COORDINATOR.title_matches
 title_matches_lock = threading.Lock()
 
 
@@ -4669,28 +4671,25 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
     )
     with title_matches_lock:
         started = time.monotonic()
-        when, found = cache.get(tvdb, (None, None))
-    if when is None or started - when > TITLE_KEEP:
+        checked, _, found = cache.get(tvdb, (None, None, None))
+    if checked is None or started - checked > TITLE_KEEP:
         if find_by_title is None:
             return None
         try:
             with on_coordinator(None if coord is COORDINATOR else coord):
                 found = find_by_title(show, ep)
-        except Exception as e:  # a listing that fails changes nothing: the episode is asked for by its number
+        except Exception as e:  # a listing that fails keeps the one before; with none, the number is asked as is
             run.say(f"Could not list {show['service']}'s episodes: {e}")
             found = None
-        # Fetch outside the lock. If another probe started later and already finished,
-        # use its decision for this download as well as the next one.
+        # Fetched outside the lock, so another probe may have finished meanwhile: the newest-started listing wins,
+        # and a failure only restarts the wait, keeping whichever listing is there.
         with title_matches_lock:
-            current, newer = cache.get(tvdb, (None, None))
-            # A failed fetch must not discard another concurrent probe's successful result.
-            if (
-                current is not None
-                and newer is not None
-                and (current >= started or (found is None and current != when))
-            ):
+            checked, listed, newer = cache.get(tvdb, (None, None, None))
+            checked = started if checked is None else max(checked, started)
+            if found is None or (listed is not None and listed >= started):
+                cache[tvdb] = (checked, listed, newer)
                 return newer
-            cache[tvdb] = (started, found)
+            cache[tvdb] = (checked, started, found)
     return found
 
 
@@ -4717,8 +4716,11 @@ def wrong_number(show: dict, ep: dict, asked: str, run) -> dict | None:
             run.id, batch, lambda: (child := run.durable_child()) is None or child.state in jobs.ACTIVE_CHILD_STATES
         ):
             raise JobFailed("Stopped before it started", "cancelled")
-        # A long pause can outlive the listing, or another probe may have replaced it.
-        found = service_listing(show, ep, run)
+        # A long pause can outlive the listing, or another probe may have replaced it; a failed refresh keeps
+        # what the listing said before the pause rather than asking the number as if nothing were in the way.
+        refreshed = service_listing(show, ep, run)
+        if refreshed is not None:
+            found = refreshed
     if not found:
         return None
     hit = (found.get("available") or {}).get(ep["id"])
