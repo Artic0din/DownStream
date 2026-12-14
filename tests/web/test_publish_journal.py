@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import importlib
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -66,19 +68,38 @@ def _kill_on_move(sync, monkeypatch, nth: int, *, after: bool = False, copy_only
     real = sync._move_with_exdev_fallback
     calls = 0
 
-    def move(src: Path, dst: Path) -> None:
+    def move(src: Path, dst: Path, on_copy=None) -> None:
         nonlocal calls
         calls += 1
         if calls == nth and copy_only:
-            shutil.copy2(src, dst)  # an EXDEV copy landed but the source was not yet removed
-            raise Killed
+            with monkeypatch.context() as m:  # the real cross-device path, killed after the copy lands
+                _cross_device(sync, m, kill_at=src)
+                real(src, dst, on_copy)
         if calls == nth and not after:
             raise Killed
-        real(src, dst)
+        real(src, dst, on_copy)
         if calls == nth:
             raise Killed
 
     monkeypatch.setattr(sync, "_move_with_exdev_fallback", move)
+
+
+def _cross_device(sync, m, *, kill_at: Path) -> None:
+    """Every rename out of ``kill_at``'s folder crosses a filesystem, and removing ``kill_at`` is a kill."""
+    real_replace, real_unlink = sync.os.replace, Path.unlink
+
+    def replace(src, dst):
+        if Path(src).parent == kill_at.parent:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_replace(src, dst)
+
+    def unlink(self, missing_ok=False):
+        if self == kill_at:
+            raise Killed
+        return real_unlink(self, missing_ok=missing_ok)
+
+    m.setattr(sync.os, "replace", replace)
+    m.setattr(Path, "unlink", unlink)
 
 
 def _contents(folder: Path) -> dict[str, str]:
@@ -190,6 +211,7 @@ def test_journal_naming_paths_outside_downloads_is_refused(env, tmp_path):
         "size": stamp.st_size,
         "mtime": stamp.st_mtime,
     }
+    entry["ino"] = stamp.st_ino
     journal.write_text(json.dumps([entry]))
 
     with pytest.raises(sync.JobFailed, match="interrupted publish"):
@@ -285,12 +307,12 @@ def test_failed_in_process_rollback_keeps_the_journal(env, monkeypatch):
     real_move = sync._move_with_exdev_fallback
     calls = 0
 
-    def flaky_move(src, dst):
+    def flaky_move(src, dst, on_copy=None):
         nonlocal calls
         calls += 1
         if calls in (2, 3):  # the sidecar move fails, then moving movie.mkv back fails too
             raise OSError("move failed")
-        return real_move(src, dst)
+        return real_move(src, dst, on_copy)
 
     monkeypatch.setattr(sync, "_move_with_exdev_fallback", flaky_move)
     with pytest.raises(sync.JobFailed, match="Failed to publish download atomically"):
@@ -309,13 +331,13 @@ def test_cross_device_copy_whose_source_removal_fails_is_rolled_back(env, monkey
     real_move = sync._move_with_exdev_fallback
     calls = 0
 
-    def move(src, dst):
+    def move(src, dst, on_copy=None):
         nonlocal calls
         calls += 1
         if calls == 3:  # the new sidecar, with no original, lands but its staged source cannot be removed
             shutil.copy2(src, dst)
             raise OSError("unlink failed")
-        return real_move(src, dst)
+        return real_move(src, dst, on_copy)
 
     monkeypatch.setattr(sync, "_move_with_exdev_fallback", move)
     with pytest.raises(sync.JobFailed, match="Failed to publish download atomically"):
@@ -356,3 +378,98 @@ def test_published_files_are_flushed_before_the_journal_goes(env, monkeypatch):
     _publish(sync, run, stage, out)
 
     assert {out / name for name in FILES} <= set(flushed) and not journal.exists()
+
+
+def test_another_file_of_the_same_size_and_time_is_never_taken_for_the_publish(env, monkeypatch):
+    sync, run, stage, out = env
+    real_move = sync._move_with_exdev_fallback
+    _kill_on_move(sync, monkeypatch, 2)
+    with pytest.raises(Killed):
+        _publish(sync, run, stage, out)
+    monkeypatch.setattr(sync, "_move_with_exdev_fallback", real_move)
+    # A different file, the published one's size and time, takes movie.mkv's place before recovery.
+    impostor = out / "impostor.tmp"
+    impostor.write_text("NEW movie.mkv")
+    shutil.copystat(out / FILES[0], impostor)
+    os.replace(impostor, out / FILES[0])
+
+    assert sync._discard_staging(stage, sync.COORDINATOR) is False
+
+    assert (out / FILES[0]).read_text() == "NEW movie.mkv"
+    assert [p.read_text() for p in out.glob(".downstream-backup-*")] == [f"old {FILES[0]}"]
+    assert sync._publish_journal_path(stage, sync.COORDINATOR).is_file() and stage.is_dir()
+
+
+def test_a_superseded_attempt_leaves_staging_and_the_journal_alone(env, monkeypatch):
+    sync, run, stage, out = env
+    _kill_on_move(sync, monkeypatch, 2)
+    with pytest.raises(Killed):
+        _publish(sync, run, stage, out)
+    journal = sync._publish_journal_path(stage, sync.COORDINATOR)
+    store = sync.job_store()
+    batch, child_id = run.card["batch"], run.card["childId"]
+    store.start_child_attempt(batch, child_id, "attempt-1", backend="")
+    # A retry hands the item to generation 2 while generation 1 resumes to publish what it downloaded.
+    store.fail_child(batch, child_id, jobs.FailureClassification("child", "download"))
+    store.retry_item(batch, child_id)
+    store.start_child_attempt(batch, child_id, "attempt-2", backend="")
+
+    def resumed(stale, *_):
+        stale.attempt_generation = 1
+        stale.card.update(job_id="attempt-1", staging_dir=str(stage), output_files=[FILES[0]])
+        return "downloaded"
+
+    monkeypatch.setattr(sync, "resume_durable_attempt", resumed)
+    sync.run_direct_child(store.get_job(batch), store.get_job(batch).children[0])
+
+    assert journal.is_file() and stage.is_dir()
+    assert (out / "movie.mkv").read_text() == "new movie.mkv"
+    assert store.get_job(batch).children[0].attempt_job_id == "attempt-2"
+
+
+def _fail_journal_sync(sync, monkeypatch, stage) -> None:
+    journal_dir = sync._publish_journal_path(stage, sync.COORDINATOR).parent
+    real_sync = sync.fsync_directory
+
+    def fsync_directory(folder):
+        if Path(folder) == journal_dir:
+            raise OSError(errno.EIO, "Input/output error")
+        return real_sync(folder)
+
+    monkeypatch.setattr(sync, "fsync_directory", fsync_directory)
+
+
+def test_an_io_error_syncing_the_journal_folder_keeps_the_backups(env, monkeypatch):
+    sync, run, stage, out = env
+    real_move = sync._move_with_exdev_fallback
+    _kill_on_move(sync, monkeypatch, len(FILES), after=True)
+    with pytest.raises(Killed):
+        _publish(sync, run, stage, out)
+    monkeypatch.setattr(sync, "_move_with_exdev_fallback", real_move)
+    _fail_journal_sync(sync, monkeypatch, stage)
+
+    with pytest.raises(sync.JobFailed, match="Input/output error"):
+        _publish(sync, run, stage, out)
+
+    assert sorted(p.read_text() for p in out.glob(".downstream-backup-*")) == sorted(
+        f"old {name}" for name in FILES[:2]
+    )
+
+
+def test_an_io_error_syncing_the_journal_folder_fails_the_publish(env, monkeypatch):
+    sync, run, stage, out = env
+    _fail_journal_sync(sync, monkeypatch, stage)
+
+    with pytest.raises(sync.JobFailed, match="Input/output error"):
+        _publish(sync, run, stage, out)
+
+    assert _contents(out) == {"movie.en.srt": "old movie.en.srt", "movie.mkv": "old movie.mkv"}
+
+
+@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOTSUP])
+def test_a_share_that_cannot_sync_folders_still_publishes(env, monkeypatch, code):
+    sync, run, stage, out = env
+    monkeypatch.setattr(sync, "fsync_directory", lambda _folder: (_ for _ in ()).throw(OSError(code, "no sync")))
+
+    assert _publish(sync, run, stage, out)[0] == "downloaded"
+    assert _contents(out) == {name: f"new {name}" for name in FILES}

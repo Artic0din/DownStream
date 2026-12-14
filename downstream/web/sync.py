@@ -8337,8 +8337,11 @@ def _has_unconfirmed_attempt(run: EpisodeRun) -> bool:
     return False
 
 
-def _move_with_exdev_fallback(src: Path, dst: Path) -> None:
-    """Atomically move ``src`` to ``dst``, using copy-beside-then-replace when across filesystems."""
+def _move_with_exdev_fallback(src: Path, dst: Path, on_copy: Callable[[os.stat_result], object] | None = None) -> None:
+    """Atomically move ``src`` to ``dst``, using copy-beside-then-replace when across filesystems.
+
+    A copy is a different file from ``src``: ``on_copy`` gets its stat before it takes ``dst``'s name.
+    """
     try:
         os.replace(src, dst)
         return
@@ -8347,6 +8350,8 @@ def _move_with_exdev_fallback(src: Path, dst: Path) -> None:
             raise
     staged = stage_beside(src, dst)
     try:
+        if on_copy is not None:
+            on_copy(staged.stat())
         os.replace(staged, dst)
     except Exception:
         staged.unlink(missing_ok=True)
@@ -8374,19 +8379,35 @@ def _plain_under(path: Path, root: Path) -> bool:
     return True
 
 
+# What a share or filesystem that cannot sync answers; EIO and the rest mean the data may not be on disk.
+FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.EROFS})
+
+
+def _fsync(path: Path, *, folder: bool = False) -> None:
+    """Flush a file, or a folder's entries, to disk; excuse a share that cannot sync, never an I/O error."""
+    try:
+        if folder:
+            fsync_directory(path)
+            return
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, PermissionError):
+        return  # gone, or not this user's to open: nothing here to flush
+    except OSError as exc:
+        if exc.errno not in FSYNC_UNSUPPORTED:
+            raise
+
+
 def _flush_publish(paths: list[Path]) -> None:
     """Make moved files and their folder entries durable before the journal that can undo them goes."""
     for path in paths:
-        with contextlib.suppress(OSError):  # best effort: some network shares refuse fsync
-            if path.is_file() and not path.is_symlink():
-                fd = os.open(path, os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+        if path.is_file() and not path.is_symlink():
+            _fsync(path)
     for folder in sorted({path.parent for path in paths}, key=str):
-        with contextlib.suppress(OSError):
-            fsync_directory(folder)
+        _fsync(folder, folder=True)
 
 
 def _journal_paths(entries: list[dict]) -> list[Path]:
@@ -8394,13 +8415,21 @@ def _journal_paths(entries: list[dict]) -> list[Path]:
 
 
 def _published_by_journal(entry: dict, dst: Path, backups: list[Path]) -> bool:
-    """True when ``dst`` holds the staged file a journal entry moved, not an original it had yet to back up."""
+    """True when ``dst`` is the very file a journal entry moved there, not an original or another file of its size.
+
+    The inode tells them apart. The device number is left out: a network share gets a new one each time it is
+    mounted, and recovery runs after a restart.
+    """
     if dst.is_symlink() or not dst.is_file():
         return False
     if entry["had_original"] and not any(p.is_file() for p in backups):
         return False
     st = dst.stat()
-    return st.st_size == entry["size"] and abs(st.st_mtime - entry["mtime"]) <= PUBLISH_MTIME_SLACK
+    return (
+        st.st_ino == entry["ino"]
+        and st.st_size == entry["size"]
+        and abs(st.st_mtime - entry["mtime"]) <= PUBLISH_MTIME_SLACK
+    )
 
 
 def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] | None:
@@ -8424,7 +8453,7 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
             # Checked now, not when written: a worker can swap a staging folder for a symlink after the kill.
             if not _plain_under(src, staging) or not all(_plain_under(p, root) for p in (dst, *backups)):
                 raise ValueError("path outside the downloads folder")
-            if type(item["size"]) is not int or type(item["mtime"]) not in (int, float):
+            if type(item["ino"]) is not int or type(item["size"]) is not int or type(item["mtime"]) not in (int, float):
                 raise ValueError("bad file stamp")
             entries.append((item, src, dst, backups))
     except (KeyError, TypeError, ValueError) as exc:
@@ -8437,8 +8466,7 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
         if all(not src.exists() and _published_by_journal(item, dst, backups) for item, src, dst, backups in entries):
             _flush_publish(_journal_paths(raw))
             journal.unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                fsync_directory(journal.parent)
+            _fsync(journal.parent, folder=True)  # the journal's removal is on disk before its backups go
             for *_, backups in entries:
                 for backup in backups:
                     with contextlib.suppress(OSError):
@@ -8466,6 +8494,24 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
         _flush_publish(_journal_paths(raw))
         journal.unlink(missing_ok=True)
         return []
+
+
+def _taken_over(run: EpisodeRun) -> bool:
+    """True when another attempt owns the run's child now: its staging and publish journal are no longer this run's."""
+    if run.card.get("outcome"):
+        return bool(run.card.get("stale_result"))
+    try:
+        run.verify_ownership()
+    except jobs.AttemptConflict:
+        with contextlib.suppress(OSError):
+            child = run.durable_child()
+            return child is not None and child.state not in jobs.TERMINAL_CHILD_STATES  # an ended child is no one's
+        return True
+    except OSError:  # the job store, unreadable: cannot tell, so leave it to the owner or the startup sweep
+        return True
+    except ValueError:
+        return False  # the job is gone, so no attempt owns its staging
+    return False
 
 
 def _discard_staging(staging: Path, coord: JobCoordinator) -> bool:
@@ -8667,11 +8713,17 @@ def _publish_staged_direct_outputs(
                         "had_original": effective_policy == "replace" and dst.exists(),
                         # Beside the destination: one filesystem, and out of the staging a worker can write.
                         "backups": [str(dst.parent / f".downstream-backup-{run.id}-{index}.tmp")],
+                        "ino": stamp.st_ino,  # a rename keeps it; a copy across filesystems records its own
                         "size": stamp.st_size,
                         "mtime": stamp.st_mtime,
                     }
                 )
             write_atomic(journal, json.dumps(entries), sync_dir=True)
+
+            def note_copy(entry: dict, copy: os.stat_result) -> None:
+                entry.update(ino=copy.st_ino, size=copy.st_size, mtime=copy.st_mtime)
+                write_atomic(journal, json.dumps(entries), sync_dir=True)
+
             for (_, src, dst), entry in zip(planned, entries, strict=True):
                 run.verify_ownership()
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -8680,11 +8732,10 @@ def _publish_staged_direct_outputs(
                     os.replace(dst, backup)
                     backups.append((dst, backup))
                 moved.append((src, dst))  # first: a cross-device copy can land and then fail to remove its source
-                _move_with_exdev_fallback(src, dst)
+                _move_with_exdev_fallback(src, dst, lambda copy, entry=entry: note_copy(entry, copy))
             _flush_publish(_journal_paths(entries))
             journal.unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                fsync_directory(journal.parent)
+            _fsync(journal.parent, folder=True)  # the journal's removal is on disk before its backups go
         except (OSError, jobs.AttemptConflict) as exc:
             undone = True
             for src, dst in reversed(moved):
@@ -8801,7 +8852,7 @@ def _submit_direct(
                 skipped_titles=run.card.get("skipped_titles") or [],
             )
     finally:
-        if not _has_unconfirmed_attempt(run) and _discard_staging(staging, coord):
+        if not _has_unconfirmed_attempt(run) and not _taken_over(run) and _discard_staging(staging, coord):
             run.card.pop("staging_dir", None)
 
 
@@ -8909,6 +8960,7 @@ def run_direct_child(
                         if (
                             staging is not None
                             and not _has_unconfirmed_attempt(run)
+                            and not _taken_over(run)
                             and _discard_staging(staging, coord)
                         ):
                             run.card.pop("staging_dir", None)
