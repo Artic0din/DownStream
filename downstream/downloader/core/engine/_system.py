@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from downstream.downloader.core import __code_hash__, __version__
 from downstream.downloader.core import config as core_config_module
+from downstream.downloader.core import service_repo
 from downstream.downloader.core import services as services_module
 from downstream.downloader.core.api import handlers
 from downstream.downloader.core.api.download_manager import get_download_manager
@@ -230,6 +232,7 @@ class EmbeddedSystem:
             async with self._runtime.reload_lock():
                 store = get_session_store()
                 manager = get_download_manager()
+                staging = service_repo.StagedServiceRepos()
                 store.start_drain()
                 try:
                     active_jobs = sum(
@@ -261,11 +264,19 @@ class EmbeddedSystem:
                         explicit_serve = (
                             server_runtime.options.explicit_serve_cfg if server_runtime is not None else None
                         )
+                        await _finish_off_loop(
+                            lambda: staging.stage(
+                                reloaded.directories.services,
+                                data_dir=reloaded.directories.data,
+                                force=bool(reloaded.services_repo_force),
+                            )
+                        )
                         candidate_services = await asyncio.to_thread(
                             services_module.CandidateServiceMetadata.for_server_accounts,
                             reloaded.directories,
                             reloaded.serve,
                             explicit_serve,
+                            staged=staging.overrides,
                         )
                         if server_runtime is not None:
                             outcome = server_runtime.apply_config_reload(
@@ -308,8 +319,8 @@ class EmbeddedSystem:
 
                     def _reload_services_off_loop() -> tuple[str, ...]:
                         with services_module.RELOAD_LOCK:
-                            from downstream.downloader.core import service_repo
-
+                            # the validated revisions go live first, so discovery below does not refetch
+                            staging.promote()
                             old_paths = {p.parent.stem: p for p in services_module.SERVICES}
                             old_tags = set(old_paths) | set(services_module.MODULES)
                             old_commits = dict(services_module.LOADED_COMMITS)
@@ -333,24 +344,40 @@ class EmbeddedSystem:
                                 services_module.reload_services(changed_tags)
                             return tuple(sorted(changed_tags))
 
-                    reload_task = asyncio.ensure_future(asyncio.to_thread(_reload_services_off_loop))
-                    cancelled = False
-                    while not reload_task.done():
-                        try:
-                            await asyncio.shield(reload_task)
-                        except asyncio.CancelledError:
-                            cancelled = True
-                        except Exception:
-                            if cancelled:
-                                break
-                            raise
-                    if cancelled:
-                        raise asyncio.CancelledError
-                    changed = reload_task.result()
+                    changed = await _finish_off_loop(_reload_services_off_loop)
                     self._runtime.started_at = datetime.now(UTC)
                     return ReloadResult(reloaded_at=self._runtime.started_at, changed_services=changed)
                 finally:
+                    if staging.root is not None:
+                        # a rejected or cancelled reload leaves its staged clones unpromoted
+                        with suppress(Exception, asyncio.CancelledError):
+                            await asyncio.shield(asyncio.to_thread(staging.cleanup))
                     with suppress(Exception):
                         store.stop_drain()
 
         return await self._runtime.run("reload", _op, policy=policy, allow_config_error=True)
+
+
+_T = TypeVar("_T")
+
+
+async def _finish_off_loop(fn: Callable[[], _T]) -> _T:
+    """Run ``fn`` in a worker thread and wait for it to finish even when cancelled, then re-raise the cancellation.
+
+    The reload lock and drain stay held until the worker exits, so a cancelled reload never
+    leaves a thread mutating services or staging clones after cleanup.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(fn))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            if cancelled:
+                break
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+    return task.result()

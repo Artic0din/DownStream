@@ -4,7 +4,9 @@ import logging
 import re
 import shutil
 import subprocess  # nosec B404 - git is resolved via binaries.find, args are composed locally
+import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +132,18 @@ def clone(url: str, branch: str | None, dest: Path, stamp: Path) -> Path | None:
     if not binaries.Git:
         log.error("git not found on PATH; cannot fetch service repo %s", url)
         return None
+    try:
+        shallow_clone(url, branch, dest)
+    except subprocess.CalledProcessError as e:
+        log.error("failed to clone service repo %s: %s", url, stderr_text(e))
+        return None
+    write_stamp(stamp)
+    log.info("cloned service repo %s", url)
+    return dest
+
+
+def shallow_clone(url: str, branch: str | None, dest: Path) -> None:
+    """``git clone --depth 1`` into ``dest``; a failed clone leaves no half-cloned dir that sticks on retries."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     args = [str(binaries.Git), "clone", "--depth", "1"]
     if branch:
@@ -137,13 +151,9 @@ def clone(url: str, branch: str | None, dest: Path, stamp: Path) -> Path | None:
     args += [url, str(dest)]
     try:
         subprocess.run(args, check=True, capture_output=True)  # nosec B603
-    except subprocess.CalledProcessError as e:
-        log.error("failed to clone service repo %s: %s", url, stderr_text(e))
-        shutil.rmtree(dest, ignore_errors=True)  # don't leave a half-cloned dir that sticks on retries
-        return None
-    write_stamp(stamp)
-    log.info("cloned service repo %s", url)
-    return dest
+    except subprocess.CalledProcessError:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
 
 
 def pull(dest: Path, stamp: Path) -> None:
@@ -181,6 +191,144 @@ def refresh_repo(spec: str) -> tuple[Path | None, list[str]]:
     lines = [f"!{tag}" for tag in discarded]  # ! = local changes discarded
     lines += changed_services(dest, old, head(dest))
     return dest, lines
+
+
+def upstream_ref(dest: Path) -> str | None:
+    """The full name of the remote-tracking ref the clone's branch follows, e.g. ``refs/remotes/origin/main``."""
+    r = subprocess.run(
+        [str(binaries.Git), "-C", str(dest), "rev-parse", "--symbolic-full-name", "@{u}"], capture_output=True
+    )  # nosec B603
+    ref = r.stdout.decode(errors="ignore").strip() if r.returncode == 0 else ""
+    return ref or None
+
+
+STAGING_PREFIX = ".staging-"  # per-reload dir beside the live clones, so promotion is a same-filesystem rename
+
+
+@dataclass(frozen=True)
+class StagedServiceRepo:
+    """A candidate clone fetched beside the live one, pinned to the exact commit a reload validated."""
+
+    spec: str
+    dest: Path  # the live clone dir this revision creates or updates
+    path: Path  # the staged clone dir
+    sha: str
+    force: bool = False
+
+
+def stage_service_repo(
+    spec: str, base: Path, root: Path, *, force: bool = False, ttl: int = DEFAULT_TTL
+) -> StagedServiceRepo | None:
+    """Clone ``spec`` under ``root`` when its live clone under ``base`` is missing or TTL-stale.
+
+    It never writes to the live clone. It returns None, so candidate discovery reads the live
+    clone as it is, when that clone is fresh, when it is dirty and ``force`` is off (promotion
+    would refuse it), when git is missing, or when the clone fails.
+    """
+    if not binaries.Git:
+        return None
+    url, branch, dest_name = parse_spec(spec)
+    dest = base / dest_name
+    if dest.exists():
+        if not is_stale(stamp_for(dest), ttl):
+            return None
+        if not force and is_dirty(dest):
+            return None
+        # an existing clone refreshes the branch it tracks, as `pull` does
+        tracked = upstream_ref(dest)
+        if tracked and tracked.startswith("refs/remotes/origin/"):
+            branch = tracked.removeprefix("refs/remotes/origin/")
+    staged = root / dest_name
+    try:
+        shallow_clone(url, branch, staged)
+    except subprocess.CalledProcessError as e:
+        log.warning("could not stage service repo %s, validating the existing copy: %s", url, stderr_text(e))
+        return None
+    sha = head(staged)
+    if not sha:
+        shutil.rmtree(staged, ignore_errors=True)
+        return None
+    return StagedServiceRepo(spec=spec, dest=dest, path=staged, sha=sha, force=force)
+
+
+def promote_staged_repo(staged: StagedServiceRepo) -> Path:
+    """Make the staged commit live at ``staged.dest`` and stamp it, so the next discovery does not refetch.
+
+    A missing live clone takes the staged clone by rename. An existing clone fetches the exact staged
+    commit from the staged clone (no network), moves its upstream ref there, and resets onto it,
+    which keeps untracked files. A clone that turned dirty since staging raises ``DirtyServiceRepo``
+    unless the reload runs with ``services_repo_force``.
+    """
+    dest = staged.dest
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        staged.path.rename(dest)
+        write_stamp(stamp_for(dest))
+        return dest
+    git = str(binaries.Git)
+    discard_junk_workdir(dest)
+    if not staged.force and is_dirty(dest):
+        raise DirtyServiceRepo(dest)
+    subprocess.run(
+        [git, "-C", str(dest), "fetch", "-q", "--no-tags", "--depth", "1", str(staged.path), staged.sha],
+        check=True,
+        capture_output=True,
+    )  # nosec B603
+    if tracked := upstream_ref(dest):
+        subprocess.run([git, "-C", str(dest), "update-ref", tracked, staged.sha], check=True, capture_output=True)  # nosec B603
+    subprocess.run([git, "-C", str(dest), "reset", "-q", "--hard", staged.sha], check=True, capture_output=True)  # nosec B603
+    write_stamp(stamp_for(dest))
+    return dest
+
+
+class StagedServiceRepos:
+    """The candidate clones of one config reload, held in a ``.staging-*`` dir until promotion or cleanup."""
+
+    def __init__(self) -> None:
+        self.root: Path | None = None
+        self.repos: list[StagedServiceRepo] = []
+
+    def stage(self, service_entries: Any, *, data_dir: Path | None = None, force: bool = False) -> None:
+        """Stage every missing or stale repo spec in ``service_entries`` (blocking: git subprocesses)."""
+        raw = list(service_entries) if isinstance(service_entries, (list, tuple)) else [service_entries]
+        specs: dict[str, str] = {}  # clone dir name -> first spec naming it, as discovery resolves them
+        for entry in raw:
+            if isinstance(entry, str) and is_repo_spec(entry):
+                specs.setdefault(parse_spec(entry)[2], entry)
+        if not specs or not binaries.Git:
+            return
+        base = repos_base(raw, data_dir=data_dir)
+        base.mkdir(parents=True, exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=base))
+        for spec in specs.values():
+            if staged := stage_service_repo(spec, base, self.root, force=force):
+                self.repos.append(staged)
+        if not self.repos:
+            self.cleanup()
+
+    @property
+    def overrides(self) -> dict[str, Path]:
+        """Clone dir name -> staged clone dir, for candidate discovery."""
+        return {staged.dest.name: staged.path for staged in self.repos}
+
+    def promote(self) -> None:
+        """Promote every staged repo. A repo that fails stays as it was for ``discover_services`` to handle."""
+        for staged in self.repos:
+            try:
+                promote_staged_repo(staged)
+            except DirtyServiceRepo:
+                log.warning("service repo %s has local changes, not promoting the staged revision", staged.dest)
+            except (OSError, subprocess.CalledProcessError) as e:
+                detail = stderr_text(e) if isinstance(e, subprocess.CalledProcessError) else str(e)
+                log.warning("could not promote staged service repo %s: %s", staged.dest, detail)
+        self.repos = []
+
+    def cleanup(self) -> None:
+        """Delete the staging dir and whatever was not promoted out of it."""
+        if self.root is not None:
+            shutil.rmtree(self.root, ignore_errors=True)
+            self.root = None
+        self.repos = []
 
 
 def head(dest: Path) -> str | None:
