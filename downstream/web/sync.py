@@ -6393,17 +6393,36 @@ def list_tracks(
     return found.episodes
 
 
+def listed_once(show: dict, config: dict, request: dict, engine: SyncEngine | None = None) -> Callable[[], list[dict]]:
+    """The episode's tracks, asked of the Service once for an attempt (with its quality ladder's filters, when it
+    has one): its language check and its ladder share them, one sign-in, not two. An error is kept and raised again."""
+    got: list = []
+
+    def listing() -> list[dict]:
+        if not got:
+            try:
+                got.append(list_tracks(show, config, request, ladder_of(show, config), engine))
+            except EngineError as e:
+                got.append(e)
+        if isinstance(got[0], EngineError):
+            raise got[0]
+        return got[0]
+
+    return listing
+
+
 def tracks_on_service(
     show: dict,
     config: dict,
     request: dict,
     engine: SyncEngine | None = None,
+    listing: Callable[[], list[dict]] | None = None,
 ) -> dict[str, set[str]] | None:
     """The audio and subtitle languages the service offers for the episode, nothing downloaded (forced subtitles,
     a few lines only, left out); None when it can't tell (an error, no answer): the download then goes on, checked
-    once it is in."""
+    once it is in. listing: the attempt's one listing (listed_once), shared with its quality ladder."""
     try:
-        episodes = list_tracks(show, config, request, engine=engine)
+        episodes = listing() if listing else list_tracks(show, config, request, engine=engine)
     except EngineError as e:
         if e.code is APIErrorCode.AUTH_FAILED:
             raise
@@ -6641,10 +6660,11 @@ def apply_ladder(
     request: dict,
     engine: SyncEngine | None = None,
     listed_fallback: dict | None = None,
+    listing: Callable[[], list[dict]] | None = None,
 ) -> int | None:
     """The series' quality ladder, resolved against the episode's real tracks: the first step that has one sets
     the quality, codec and range asked for. None does: the episode fails, nothing outside the ladder downloaded.
-    The step taken, the service's best now."""
+    The step taken, the service's best now. listing: the attempt's one listing (listed_once), shared."""
     ladder = ladder_of(show, config)
     if not ladder:
         return None
@@ -6653,7 +6673,7 @@ def apply_ladder(
             **({"quality": [asked["quality"]]} if asked.get("quality") else {}),
             **({"vcodec": [asked["vcodec"]]} if asked.get("vcodec") else {}),
         )
-    episodes = list_tracks(show, config, request, ladder, engine)
+    episodes = listing() if listing else list_tracks(show, config, request, ladder, engine)
     if not episodes:  # ponytail: not on the service (yet): the download finds nothing either, and says so as usual
         return None
     return apply_ladder_tracks(show, request, ladder, episodes, listed_fallback)
@@ -9402,16 +9422,18 @@ def _run_episodes_in_context(
                             request["output_dir"] = seen_by_worker(backend_name, out, coord)
                         if profile:  # a fallback profile, its login refused with the series' own
                             request["profile"] = profile
+                        listing = listed_once(use, config, request, active_engine)  # one sign-in for both checks
                         if (
                             any(wanted_langs.values())
-                            and (tracks := tracks_on_service(use, config, request, active_engine)) is not None
+                            and (tracks := tracks_on_service(use, config, request, active_engine, listing=listing))
+                            is not None
                         ):
                             for kind, accepted in wanted_langs.items():
                                 if accepted and not speaks(tracks[kind], accepted):
                                     raise Missing(kind, accepted, tracks[kind])
                         listed_fallback = {}
                         if (
-                            apply_ladder(use, config, request, active_engine, listed_fallback)
+                            apply_ladder(use, config, request, active_engine, listed_fallback, listing=listing)
                             and use is show
                             and ep.get("id")
                             and not use.get("asked_video")

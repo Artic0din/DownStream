@@ -5029,7 +5029,7 @@ def test_a_fallback_profile_with_missing_language_clears_the_authentication_fail
     config = sync.read_file()
     config["series"][111].update(fallback_profiles="alt", audio_accept="fr")
 
-    def tracks(show, config, request, engine=None):
+    def tracks(show, config, request, engine=None, listing=None):
         return {"audio": {"en"}, "subtitles": set()} if request.get("profile") == "alt" else None
 
     def download(payload, run=None):
@@ -5038,7 +5038,7 @@ def test_a_fallback_profile_with_missing_language_clears_the_authentication_fail
     monkeypatch.setattr(sync, "tracks_on_service", tracks)
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "no_cdm", lambda *args, **kwargs: "")
-    monkeypatch.setattr(sync, "apply_ladder", lambda *args: False)
+    monkeypatch.setattr(sync, "apply_ladder", lambda *args, **kwargs: False)
     monkeypatch.setattr(sync, "notify", lambda *args, **kwargs: None)
 
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
@@ -5101,7 +5101,7 @@ def test_fallback_authentication_keeps_its_identity_across_its_profile_retries(t
 
     monkeypatch.setattr(sync, "run_job_retrying", download)
     monkeypatch.setattr(sync, "no_cdm", lambda *args, **kwargs: "")
-    monkeypatch.setattr(sync, "apply_ladder", lambda *args: False)
+    monkeypatch.setattr(sync, "apply_ladder", lambda *args, **kwargs: False)
     monkeypatch.setattr(sync, "by_title", lambda *args: None)
     monkeypatch.setattr(sync, "notify", lambda *args, **kwargs: None)
     for name in ("finalize", "check_audio", "check_subs", "import_episode"):
@@ -5376,7 +5376,7 @@ def test_a_download_asked_in_one_audio_language_asks_it_first_and_accepts_it(tmp
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, engine=None: {
+        lambda show, config, request, engine=None, listing=None: {
             "audio": {"fr", "en"},
             "subtitles": set(),
         },
@@ -5454,7 +5454,7 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_in_it(tmp_p
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, engine=None: {
+        lambda show, config, request, engine=None, listing=None: {
             "audio": {"fr", "en"},
             "subtitles": set(),
         },
@@ -5497,7 +5497,7 @@ def test_a_download_asked_in_one_audio_language_keeps_it_on_an_attempt_the_servi
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, engine=None: {
+        lambda show, config, request, engine=None, listing=None: {
             "audio": {"en"},
             "subtitles": set(),
         },
@@ -5525,7 +5525,7 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_with_proof_
     monkeypatch.setattr(
         sync,
         "tracks_on_service",
-        lambda show, config, request, engine=None: {
+        lambda show, config, request, engine=None, listing=None: {
             "audio": {"fr"},
             "subtitles": set(),
         },
@@ -6036,7 +6036,7 @@ def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypa
     monkeypatch.setattr(
         sync,
         "apply_ladder",
-        lambda show, config, request, engine=None, listed_fallback=None: (
+        lambda show, config, request, engine=None, listed_fallback=None, listing=None: (
             asked.append(
                 (sync.instance() or {}).get("name"),
             )
@@ -10002,6 +10002,110 @@ def test_a_ladder_picks_a_language_every_part_of_the_episode_has(tmp_path, monke
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert [d.get("a_lang") for d in downloads] == [["en"]]
+
+
+def one_listing_setup(tmp_path, monkeypatch, *, language: bool, ladder: bool, error: EngineError | None = None):
+    """A series with a required French audio and/or a 1080p AVC ladder, its service counting its list-tracks."""
+    sync = load(tmp_path, monkeypatch)
+    config = sync.read_file()
+    if language:
+        config["series"][111]["audio_accept"] = "fr"
+    if ladder:
+        config["quality_ladders"] = [
+            {"name": "HD", "steps": [{"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}
+        ]
+        config["series"][111]["ladder"] = "HD"
+    listing = {
+        "episodes": [
+            {
+                "video": [{"height": 1080, "codec": "AVC", "range": "SDR"}],
+                "audio": [{"language": "fr"}],
+                "subtitles": [],
+            }
+        ]
+    }
+    asked = []
+
+    def list_tracks(service, title_id, **kw):
+        asked.append(kw.get("options") or {})
+        if error:
+            raise error
+        return TrackList(raw=listing)
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("catalogue.list_tracks", list_tracks)
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    downloads = []
+    monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
+    sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    return sync, asked, downloads
+
+
+@pytest.mark.parametrize(
+    "language, ladder, ranged",
+    [(True, True, True), (True, False, False), (False, True, True)],
+)
+def test_an_attempt_lists_the_episode_tracks_once(tmp_path, monkeypatch, language, ladder, ranged):
+    # #100: a required language and a quality ladder share one listing, asked with the ladder's filters; either alone
+    # asks once, as before
+    _, asked, downloads = one_listing_setup(tmp_path, monkeypatch, language=language, ladder=ladder)
+    assert len(asked) == 1
+    assert ("range_" in asked[0]) is ranged
+    assert len(downloads) == 1
+    if ladder:
+        assert downloads[0]["vcodec"] == ["AVC"] and downloads[0]["quality"] == [1080]
+
+
+def test_a_shared_listing_error_still_fails_the_ladder_once(tmp_path, monkeypatch):
+    # the language check goes on past it, the ladder fails on it as before: one request, nothing downloaded
+    sync, asked, downloads = one_listing_setup(
+        tmp_path,
+        monkeypatch,
+        language=True,
+        ladder=True,
+        error=EngineError(APIErrorCode.SERVICE_ERROR, "manifest down"),
+    )
+    assert len(asked) == 1 and downloads == []
+    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert "manifest down" in card["cause"]
+
+
+def test_a_shared_listing_authentication_failure_still_stops_the_attempt(tmp_path, monkeypatch):
+    sync, asked, downloads = one_listing_setup(
+        tmp_path,
+        monkeypatch,
+        language=True,
+        ladder=True,
+        error=EngineError(APIErrorCode.AUTH_FAILED, "Authentication failed"),
+    )
+    assert len(asked) == 1 and downloads == []
+    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert set(card["auth_failures"]) == {"RTLP"}
+
+
+def test_listed_once_keeps_its_answer_and_its_error(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    calls = []
+    answers = [[{"video": []}], EngineError(APIErrorCode.SERVICE_ERROR, "down")]
+
+    def fake_list(show, config, request, ladder=None, engine=None):
+        calls.append(ladder)
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, EngineError):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list)
+    monkeypatch.setattr(sync, "ladder_of", lambda show, config: {"name": "HD", "steps": []})
+    listing = sync.listed_once({}, {}, {})
+    assert listing() is listing() and calls == [{"name": "HD", "steps": []}]
+    failing = sync.listed_once({}, {}, {})
+    for _ in range(2):
+        with pytest.raises(EngineError, match="down"):
+            failing()
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("numbering", [None, {}])
