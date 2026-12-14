@@ -286,16 +286,16 @@ def test_stop_managing_asks_first(downstream, tmp_path, screen):
 def test_set_up_shows_each_refusal_where_it_happened(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900002")
     expect(heading(screen, "The Long Field")).to_be_visible()
-    screen.get_by_label("Series", exact=True).fill("The Long Field")
-    with screen.expect_response(re.compile(r"/api/series/search$")) as searched:
-        screen.get_by_role("button", name="Search").click()  # no service chosen yet
-    assert searched.value.status == 400
-    refusal = searched.value.text()
+    expect(screen.get_by_label("Series", exact=True)).to_be_hidden()  # nothing to match until a service is chosen
+    refusal = "Apple TV+ didn't answer"
+    replace(screen, "series/search", 502, refusal)
+    picked(screen, "Apple TV+")  # searched for by its name
     expect(screen.get_by_label("Series", exact=True)).to_have_accessible_description(refusal)
+    expect(screen.get_by_role("dialog")).to_have_count(0)  # the Service sheet closed, not fading over the page
+    screen.unroute(re.compile(r"/api/series/search$"))
     assert_accessible(screen)
     screen.get_by_label("Series", exact=True).fill("https://tv.apple.com/show/no-such-series")
     expect(on_screen(screen, refusal)).to_have_count(0)  # typing takes it back
-    picked(screen, "Apple TV+")
     with screen.expect_response(re.compile(r"/api/probe$")) as checked:
         screen.get_by_role("button", name="Check").click()
     assert not checked.value.ok
@@ -408,9 +408,10 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
         10,
     )
     page.goto(f"{server.url}/#/series/900001/episodes")
-    page.get_by_role("checkbox").first.check()
+    page.get_by_role("checkbox").first.check()  # on disk: replaced once confirmed
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode").click()
     with page.expect_request(re.compile(r"/api/ui/download$")) as sent:
-        page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Download").click()
+        page.get_by_role("alertdialog").get_by_role("button", name="Replace").click()
     assert sent.value.post_data_json["sonarr"] == "sonarr-4k"
     page.goto(f"{server.url}/#/series/900001/setup")
     with page.expect_request(re.compile(r"/api/probe$")) as check:
@@ -429,10 +430,221 @@ def test_accepting_numbering_saves_the_episode_order_it_was_checked_against(down
     }
     server = opened(downstream, tmp_path, page, "/900002/setup", config)
     page.get_by_role("button", name="Check").click()
-    page.get_by_role("button", name="Accept").click()
+    page.get_by_role("radio", name="Use Suggested Numbering").check()
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["series"][900002]["season_map"] == {1: 2})
     assert server.web.sonarr_sync.order_changed(server.config()["series"][900002], server.sonarr.series(2)) == ""
+
+
+def test_episodes_name_what_the_selection_does_and_confirm_a_file_replaced(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001/episodes")
+    sent = []
+    page.on("request", lambda r: r.url.endswith("/api/ui/download") and sent.append(r))
+    bar = page.get_by_role("toolbar", name="Selection")
+    miss, disk = page.locator('.tick[data-kind="miss"]').first, page.locator('.tick[data-kind="disk"]').first
+    miss.check()
+    expect(bar.get_by_role("button", name="Download 1 Episode")).to_be_enabled()
+    disk.check()
+    bar.get_by_role("button", name="Review 2 Episodes").click()  # a mix: each kind listed before anything is sent
+    confirm = page.get_by_role("alertdialog", name="Download 2 Episodes?")
+    expect(confirm).to_contain_text("Downloads S01E03 Episode 3.")  # the very episodes picked, each by its kind
+    expect(confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
+    confirm.get_by_role("button", name="Cancel").click()
+    miss.uncheck()
+    bar.get_by_role("button", name="Replace 1 Episode").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Cancel").click()
+    page.wait_for_timeout(300)
+    assert not sent  # cancelled: no file replaced, nothing downloaded
+
+
+def test_a_replacement_sends_the_file_it_was_confirmed_against(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    live, moved = stream(page), []
+
+    def episodes(route: Route):  # once moved: Sonarr has imported another file for S01E01
+        response = route.fetch()
+        listed = response.json()
+        route.fulfill(
+            response=response, json=[{**e, "episodeFileId": 9999} if moved and e["id"] == 1001 else e for e in listed]
+        )
+
+    page.route(re.compile(r"/api/series/1/episodes$"), episodes)
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    until(page, lambda: live)
+    page.locator('.tick[data-kind="disk"][value="1001"]').check()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode").click()
+    confirm = page.get_by_role("alertdialog", name="Replace 1 Episode?")
+    expect(confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
+    moved.append(True)
+    with page.expect_response(re.compile(r"/api/series/1/episodes$")):
+        live[0].fulfill(**sse([card()], []))  # a run ends while it asks: the list is read again
+    with page.expect_request(re.compile(r"/api/ui/download$")) as sent:
+        confirm.get_by_role("button", name="Replace").click()
+    assert sent.value.post_data_json["episodeFileIds"] == {
+        "1001": 1501
+    }  # the file seen, which the server checks is still there
+
+
+def test_a_redownload_on_detail_asks_before_replacing_its_file(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    sent = []
+    page.on("request", lambda r: r.url.endswith("/api/ui/download") and sent.append(r))
+    page.get_by_role("button", name="Season 1").click()
+    page.get_by_role("button", name=re.compile(r"^Redownload Harbor Lights")).first.click()
+    confirm = page.get_by_role("alertdialog", name=re.compile(r"^Replace S01E0\d\?$"))
+    expect(confirm).to_contain_text(re.compile(r"Replaces the file on disk of S01E0\d"))
+    confirm.get_by_role("button", name="Cancel").click()
+    page.wait_for_timeout(300)
+    assert not sent
+
+
+def test_numbering_a_check_suggests_is_chosen_before_saving(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900002] = {
+        "service": "ATVP",
+        "title": SERIES[1][3],
+        "since": (NOW - timedelta(days=60)).isoformat(),
+    }
+    server = opened(downstream, tmp_path, page, "/900002/setup", config)
+    saves = []
+    page.on("request", lambda r: r.url.endswith("/api/ui/config") and r.method != "GET" and saves.append(r))
+    page.get_by_role("button", name="Check").click()
+    numbering = page.get_by_role("group", name="Numbering")
+    expect(numbering.get_by_role("radio")).to_have_count(3)
+    summary = page.locator("[data-summary]")  # what Save keeps, above it
+    expect(summary).to_contain_text("Not Chosen")
+    page.get_by_role("button", name="Save").click()
+    expect(on_screen(page, "Choose how its seasons are numbered")).to_be_visible()
+    expect(numbering.get_by_role("radio", name="Use Suggested Numbering")).to_be_focused()
+    page.wait_for_timeout(300)
+    assert not saves  # blocked until a choice is made
+    page.get_by_role("radio", name="Keep Original Numbering").check()
+    expect(on_screen(page, "Choose how its seasons are numbered")).to_have_count(0)
+    expect(summary).to_contain_text("Same as Sonarr")
+    page.get_by_role("radio", name="Edit Numbering").check()
+    season_map = page.get_by_label("Season Map (sonarr: service)")
+    for wrong in (
+        "1: x",
+        "2 3",
+        "1: 4\n2 5",
+        "1: 4\n1: 5",
+    ):  # not a number, no separator (alone or by a good line), twice
+        season_map.fill(wrong)
+        page.get_by_role("button", name="Save").click()
+        expect(on_screen(page, "Write each season as sonarr: service, such as 1: 2")).to_be_visible()
+    page.wait_for_timeout(300)
+    assert not saves  # refused whole, never saved with a line dropped
+    season_map.fill("1: 4")
+    expect(summary).to_contain_text("Sonarr season 1 is season 4 on Apple TV+")
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["series"][900002].get("season_map") == {1: 4})
+
+
+def test_a_result_picked_after_a_check_drops_that_check(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900002")
+    errors = []
+    page.on("pageerror", lambda e: errors.append(e))
+    picked(page, "Apple TV+")
+    page.get_by_label("Series", exact=True).fill("h")  # the fake finds both series
+    page.get_by_role("button", name="Search").click()
+    results = page.get_by_role("group", name="Results").get_by_role("radio")
+    expect(results).to_have_count(2)
+    results.first.check()
+    page.get_by_role("button", name="Check").click()
+    expect(heading(page, "Review Episodes")).to_be_visible()
+    results.nth(1).check()  # another result, once the first is checked
+    expect(heading(page, "Review Episodes")).to_have_count(0)  # its check was of the first: nothing of it left to save
+    expect(results.nth(1)).to_be_focused()
+    expect(page.get_by_role("button", name="Check")).to_be_in_viewport()
+    assert not errors
+    with page.expect_request(re.compile(r"/api/probe$")) as check:
+        page.get_by_role("button", name="Check").click()
+    assert check.value.post_data_json["show"]["title"] == results.nth(1).get_attribute("value")
+
+
+def test_editing_numbering_keeps_the_seasons_a_check_leaves_alone(downstream, tmp_path, page):
+    config = configured(tmp_path)
+    config["series"][900002] = {
+        "service": "ATVP",
+        "title": SERIES[1][3],
+        "since": (NOW - timedelta(days=60)).isoformat(),
+        "season_map": {3: 4},
+    }
+    server = opened(downstream, tmp_path, page, "/900002/setup", config)
+    page.get_by_role("button", name="Check").click()
+    page.get_by_role("radio", name="Edit Numbering").check()
+    expect(page.get_by_label("Season Map (sonarr: service)")).to_have_value(
+        "1: 2\n3: 4"
+    )  # the suggestion, by the one kept
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["series"][900002].get("season_map") == {1: 2, 3: 4})
+
+
+def test_a_service_changed_while_a_search_is_out_is_searched_for(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900002")
+    searches = held(page, r"series/search")
+    picked(page, "Apple TV+")  # searched for by its name, the answer held
+    until(page, lambda: searches)
+    with page.expect_request(re.compile(r"/api/series/search$")) as again:
+        picked(page, "Disney+")
+    assert again.value.post_data_json["show"]["service"] == "DSNP"
+    searches[0].fulfill(response=searches[0].fetch())
+
+
+def test_a_worker_waiting_on_sign_in_leaves_set_up_here_open(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    state = page.request.get(f"{server.url}/api/state").json()
+    state["authentication"]["ATVP"] = {**state["authentication"].get("ATVP", {}), "needs_user_action": False}
+    state["authentication"]["ATVP@gpu"] = {
+        "state": "needs_user_action",
+        "needs_user_action": True,
+        "service": "ATVP",
+        "backend": "gpu",
+    }
+    page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
+    page.goto(f"{server.url}/#/series/900002")
+    picked(page, "Apple TV+")
+    expect(heading(page, "Match Series")).to_be_visible()  # set-up searches and checks on this server, signed in
+    expect(page.get_by_role("link", name="Sign In to Apple TV+")).to_have_count(0)  # the worker signs in on its machine
+    expect(page.get_by_role("group", name="Results").get_by_role("radio")).not_to_have_count(0)
+
+
+def test_set_up_guides_each_step_with_one_action_and_signs_in_on_the_way(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    state = page.request.get(f"{server.url}/api/state").json()
+    state["authentication"]["ATVP"] = {**state["authentication"].get("ATVP", {}), "needs_user_action": True}
+    page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
+    page.goto(f"{server.url}/#/series/900002")
+    primary = page.locator("main .btn.primary:visible")
+    expect(heading(page, "Choose Service")).to_be_visible()
+    expect(primary).to_have_text("Choose Service")  # step 1: one action, nothing to match or check yet
+    expect(heading(page, "Match Series")).to_be_hidden()
+    picked(page, "Apple TV+")
+    sign_in = page.get_by_role("link", name="Sign In to Apple TV+")
+    expect(primary).to_have_count(1)
+    expect(sign_in).to_have_attribute("href", "#/services?signin=ATVP&return=%23%2Fseries%2F900002%2Fsetup")
+    expect(heading(page, "Match Series")).to_be_hidden()  # not until it is signed in
+    sign_in.click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label(SIGN_IN_PROMPT).fill("654321")
+    state["authentication"]["ATVP"]["needs_user_action"] = False  # signed in, as the server then says
+    sheet.get_by_role("button", name="Send").click()
+    expect(page).to_have_url(re.compile(r"#/series/900002/setup$"), timeout=5_000)
+    expect(
+        page.get_by_role("button", name=re.compile("^Service")).get_by_text("Apple TV+")
+    ).to_be_visible()  # as it was left
+    expect(heading(page, "Match Series")).to_be_visible()  # step 2: searched for by its name
+    expect(page.get_by_role("radio")).not_to_have_count(0)
+    expect(primary).to_have_text("Check")
+    page.get_by_label("Series", exact=True).fill(SERIES[1][3])  # or its address, pasted
+    page.get_by_role("button", name="Check").click()
+    expect(heading(page, "Review Episodes")).to_be_visible()  # step 3: what it lists, and its numbering
+    expect(heading(page, "Start Managing")).to_be_visible()  # step 4: what is kept, then the one save
+    expect(primary).to_have_text("Manage Series")
+    page.get_by_role("radio", name="Use Suggested Numbering").check()
+    expect(page.locator("[data-summary]")).to_contain_text("Sonarr season 1 is season 2 on Apple TV+")
+    page.get_by_role("button", name="Manage Series").click()
+    wait_until(lambda: server.config()["series"].get(900002, {}).get("season_map") == {1: 2})
 
 
 def test_an_answer_to_a_form_edited_since_is_dropped(downstream, tmp_path, page):
@@ -484,8 +696,9 @@ def test_a_check_answered_after_its_series_was_left_says_nothing(downstream, tmp
 
 
 def press_episodes_download(page: Page) -> None:
-    page.get_by_role("checkbox").first.check()
-    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Download").click()
+    page.get_by_role("checkbox").first.check()  # on disk: replaced once confirmed
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Replace").click()
 
 
 @pytest.mark.parametrize(
@@ -700,7 +913,7 @@ def test_what_the_server_sends_is_drawn_as_text(downstream, tmp_path, page):
     expect(page.locator(".pwned")).to_have_count(0)
     page.goto(f"{server.url}/#/series/900001/setup")
     page.get_by_role("button", name="Check").click()
-    expect(heading(page, "Numbering")).to_be_visible()  # the season map
+    expect(page.get_by_role("group", name="Numbering")).to_be_visible()  # the season map
     expect(page.locator(".pwned")).to_have_count(0)
 
 
@@ -736,7 +949,7 @@ def test_accepting_numbering_keeps_the_order_of_episode_numbering_it_did_not_sho
     }
     server = opened(downstream, tmp_path, page, "/900002/setup", config)
     page.get_by_role("button", name="Check").click()
-    page.get_by_role("button", name="Accept").click()
+    page.get_by_role("radio", name="Use Suggested Numbering").check()
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["series"][900002]["season_map"] == {1: 2})
     assert server.config()["series"][900002]["sonarr_order"] == "dvd"
@@ -835,7 +1048,7 @@ def test_the_feature_asks_for_its_next_episode_once(downstream, tmp_path, page):
     page.goto(f"{server.url}/#/series")
     expect(page.locator(".feature")).to_contain_text("S01E05 · Episode 5")
     page.goto(f"{server.url}/#/series/900002")
-    expect(heading(page, "Set Up")).to_be_visible()
+    expect(heading(page, "Choose Service")).to_be_visible()
     page.goto(f"{server.url}/#/series")
     expect(page.locator(".feature")).to_contain_text("S01E05 · Episode 5")
     assert len(asked) == 1
@@ -1055,7 +1268,7 @@ def test_set_up_checks_without_saving_and_the_series_is_checked_once_managed(dow
     picked(page, "Apple TV+")
     page.get_by_label("Series", exact=True).fill(SERIES[1][3])
     page.get_by_role("button", name="Check").click()
-    page.get_by_role("button", name="Accept").click()
+    page.get_by_role("radio", name="Use Suggested Numbering").check()
     assert "900002" not in (
         json.loads(server.web.SERVICE_LISTS.read_text()) if server.web.SERVICE_LISTS.exists() else {}
     )  # a preview
@@ -1162,12 +1375,13 @@ def test_loading_keeps_the_shape_of_what_loads(downstream, tmp_path, page):
 
 def test_detail_and_set_up_read_as_the_design(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900002")
+    expect(screen.get_by_role("button", name="Choose Service")).to_be_visible()  # the one thing to do first
+    expect(screen.get_by_role("button", name="Check")).to_have_count(0)  # nothing to check yet
+    picked(screen, "Apple TV+")
     expect(screen.get_by_label("Series", exact=True)).to_have_value(
         "The Long Field"
-    )  # the series' own title to search for
-    screen.get_by_label("Series", exact=True).fill("")
-    expect(screen.get_by_role("button", name="Check")).to_have_count(0)  # nothing to check yet
-    screen.get_by_label("Series", exact=True).fill("x")
+    )  # the series' own title, searched for
+    expect(screen.get_by_role("button", name="Choose Service")).to_have_count(0)
     expect(screen.get_by_role("button", name="Check")).to_be_visible()
     if screen.viewport_size["width"] < 800:  # a phone's back button, over the art
         screen.goto(f"{server.url}/#/series/900001")

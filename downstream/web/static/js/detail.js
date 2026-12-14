@@ -494,7 +494,8 @@ function detail(root, s, u, watch) {
     if (t?.matches('[data-again]')) eps = null, load();
     if (t?.matches('[data-dl]')) download([[[+t.dataset.dl], retry()]], t, sent, refresh);
     if (t?.matches('[data-redl]')) {
-      const id = +t.dataset.redl, fid = (eps || []).find(x => x.id === id)?.episodeFileId;
+      const id = +t.dataset.redl, ep = (eps || []).find(x => x.id === id), fid = ep?.episodeFileId;
+      if (!await confirmed(`Replace ${code(ep)}?`, 'Replace', `Replaces the file on disk of ${code(ep)} ${ep.title}.`) || !t.isConnected) return;
       download([[[id], { sonarr: where.sonarr, replace: true, ...(fid ? { files: () => ({ [id]: fid }) } : {}) }]], t, sent, refresh);
     }
     if (t?.dataset.dlSeason != null) {
@@ -600,9 +601,16 @@ function regionSheet(done) {
   d.addEventListener('close', () => d.returnValue === 'ok' && done(), { once: true });
 }
 
-/* ---------- Set up a series: its service, its page there, what the service has, its numbering ---------- */
+/* ---------- Set up a series in four steps: its service, its page there, what the service lists, then managing it ---------- */
+const URLISH = /^https?:\/\//i;
 function setUp(root, s, u) {
-  const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, results: null, probe: null, accept: false };
+  const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, results: null, probe: null, numbering: '', map: '' };
+  const kept = `ds:setup:${s.tvdbId}`;  // the form as it was when Sign In left for Services, which returns here
+  try {
+    const b = JSON.parse(sessionStorage.getItem(kept));
+    if (typeof b?.service === 'string' && typeof b.title === 'string') st.service = b.service, st.title = b.title;
+    sessionStorage.removeItem(kept);
+  } catch {}
   const where = home(s), checkable = () => !!(st.title.trim() || st.results?.length);
   // A search or a check is of the form as it was: once the form changes its answer is not waited for, and its button is as it was
   let drop = () => {};
@@ -610,14 +618,17 @@ function setUp(root, s, u) {
   // Another page or service: the old one's season map is not its, in a check as in a save (a check suggests the new one's)
   const moved = () => (st.service !== u?.service || st.title.trim() !== u?.title) && { season_map: {} };
   const idle = () => !root.querySelector('[aria-busy="true"]');  // one at a time: a check and a search would answer over each other
-  const left = (err = '') => `<button class="cell" type="button" data-pick><span class="t">Service</span><span class="trail">${st.service
-    ? esc(svc(st.service)) : 'Choose'}${ic('chev', 'chev')}</span></button>${field('title', 'Series', { value: st.title, err,
-    attrs: 'autocomplete="off" spellcheck="false"', trail: '<button class="btn sm">Search</button>' })}`;
-  paint(root, `${hero(s, null, u ? [`#/series/${s.tvdbId}`, s.title] : undefined)}<div class="cols"><div><div class="sec"><h2>Set Up</h2></div>
-    <form class="group" novalidate>${left()}</form>${s.tmdbId ? `<section aria-labelledby="ww-h" data-where>${whereToWatch(s, null)}</section>` : ''}</div>
-    <div><div data-right></div><div data-ask></div></div></div>`);
+  // The sign-in its service waits on, or '': this server's own downloader's (a bare tag), which searches and checks; a worker's signs in on its machine
+  const signIn = () => S.authentication?.[st.service]?.needs_user_action ? st.service : '';
+  const on = () => esc(svc(st.service)), sec = (id, h) => `<div class="sec"><h2 id="${id}">${h}</h2></div>`;
+  const match = (err = '') => field('title', 'Series', { value: st.title, err, attrs: 'autocomplete="off" spellcheck="false" placeholder="Title or URL"',
+    trail: '<button class="btn sm">Search</button>' });
+  paint(root, `${hero(s, null, u ? [`#/series/${s.tvdbId}`, s.title] : undefined)}<div class="cols"><div><section aria-labelledby="su-svc">
+    ${sec('su-svc', 'Choose Service')}<div data-svc></div></section>${s.tmdbId ? `<section aria-labelledby="ww-h" data-where>${whereToWatch(s, null)}</section>` : ''}</div>
+    <div><section aria-labelledby="su-match" data-match>${sec('su-match', 'Match Series')}<form class="group" novalidate>${match()}</form><div data-results></div></section>
+    <div data-ask></div><div data-review></div></div></div>`);
   more(root);
-  const form = root.querySelector('form'), right = root.querySelector('[data-right]'), on = () => esc(svc(st.service));
+  const form = root.querySelector('form'), review = root.querySelector('[data-review]');
   let looks = 0;  // the latest lookup wins: one asked again (Try Again, a new region) answers over an older one
   const look = () => {
     const mine = ++looks, at = root.querySelector('[data-where]');
@@ -626,25 +637,47 @@ function setUp(root, s, u) {
       .then(W => mine === looks && (fill(at, whereToWatch(s, W)), W instanceof Error && say(W.message)));
   };
   if (s.tmdbId) look();
+  // What Save keeps of the numbering: the map suggested, typed or as it was (another page or service: none), stamped with the episode
+  // order Sonarr numbers in now (sync.py order_changed) unless episode numbering stays that set-up never showed: its order stays the one to check
+  const typed = () => Object.entries(parseKV(st.map)), whole = kv => kv.every(x => /^\d+$/.test(x));
+  const fits = () => typed().every(whole) && typed().length === st.map.split('\n').filter(l => l.trim()).length;  // each line one season, once
+  const numbered = () => {
+    const unseen = u?.season_offset || u?.episode_offset || Object.keys(u?.episode_map || {}).length;
+    const map = st.numbering === 'suggested' ? { ...(moved() ? {} : u?.season_map), ...st.probe.season_map }
+      : st.numbering === 'edit' ? Object.fromEntries(typed().filter(whole).map(([a, b]) => [a, +b])) : null;
+    return { ...moved(), ...(map ? { season_map: map, ...(unseen ? {} : { sonarr_order: s.order }) } : {}) };
+  };
+  const pairs = () => Object.entries(st.probe?.season_map || {});
+  const summary = () => [['Service', on()], ['Series', esc(st.title.trim())],
+    ['Numbering', pairs().length && !st.numbering ? 'Not Chosen' : numbering({ ...u, service: st.service, ...numbered() }) || 'Same as Sonarr']]
+    .map(([k, v]) => `<div class="cell"><div><div class="t">${k}</div><div class="s ${k === 'Series' ? 'ell' : ''}">${v}</div></div></div>`).join('');
+  const choice = (v, t, sub = '') => `<label class="cell lead"><input class="tick" type="radio" name="numbering" value="${v}" ${st.numbering === v ? 'checked' : ''}>
+    <div><div class="t">${t}</div>${sub && `<div class="s">${sub}</div>`}</div><span></span></label>`;
   const draw = () => {
-    const p = st.probe, pairs = Object.entries(p?.season_map || {}), R = st.results;
-    const results = !R ? '' : `<div class="sec"><h2>Results</h2></div>${R.length ? `<fieldset class="group"><legend class="sr">Results</legend>${R.map(r =>
+    const p = st.probe, R = st.results, k = signIn();
+    fill(root.querySelector('[data-svc]'), `<div class="group"><button class="cell" type="button" data-pick><span class="t">Service</span><span class="trail">${st.service
+      ? on() : 'Choose'}${ic('chev', 'chev')}</span></button></div>${!st.service ? '<div class="stack"><button class="btn primary block lg" type="button" data-pick>Choose Service</button></div>'
+      : k ? `<div class="stack"><a class="btn primary block lg" data-signin href="#/services?signin=${encodeURIComponent(k)}&return=${encodeURIComponent(`#/series/${s.tvdbId}/setup`)}">
+      Sign In to ${on()}</a></div>` : ''}`);
+    root.querySelector('[data-match]').hidden = !st.service || !!k;
+    fill(root.querySelector('[data-results]'), `${!R ? '' : R.length ? `<fieldset class="group"><legend class="sr">Results</legend>${R.map(r =>
       `<label class="cell lead"><input class="tick" type="radio" name="pick" value="${esc(r.url || r.id)}" ${st.title === (r.url || r.id) ? 'checked' : ''}>
       <div><div class="t">${esc(r.title)}</div><div class="s clamp2">${esc([r.label, r.description].filter(Boolean).join(' · '))}</div></div><span></span></label>`)
-      .join('')}</fieldset>` : `<p class="quiet">No Results for “${esc(st.query)}”</p>`}`;
+      .join('')}</fieldset>` : `<p class="quiet">No Results for “${esc(st.query)}”</p>`}${!p && checkable()
+      ? '<div class="stack"><button class="btn primary block lg" type="button" data-check>Check</button></div>' : ''}`);
     const found = p?.titles.length ? `<div class="t">${listed(p.titles)}</div>` : `<div class="status warn">${glyph('warn', 'alert')}No Episodes Found</div>`;
-    fill(right, !p ? `${results}${checkable() ? '<div class="stack"><button class="btn primary block lg" type="button" data-check>Check</button></div>' : ''}`
-      : `<div class="sec"><h2>On ${on()}</h2></div><div class="group"><div class="cell"><div>${found}
+    fill(review, !p ? '' : `<section aria-labelledby="su-review">${sec('su-review', 'Review Episodes')}<div class="group"><div class="cell"><div>${found}
       <div class="s">${esc(p.series || '')}</div></div>${p.titles.length ? `<div class="trail">${glyph('ok', 'check')}<span class="sr">Found</span></div>` : ''}</div></div>
-      ${pairs.length ? `<div class="sec"><h2>Numbering</h2></div><div class="group"><div class="cell"><div>${pairs.map(([a, b]) =>
-        `Sonarr season ${esc(a)} is season ${esc(b)} on ${on()}`).join('<br>')}</div><div class="trail">${st.accept ? `<span class="status ok">${glyph('ok', 'check')}Accepted</span>`
-        : '<button class="btn sm" type="button" data-accept>Accept</button>'}</div></div></div>` : ''}
-      <div class="stack"><button class="btn primary block lg" type="button" data-save>${u ? 'Save' : 'Manage Series'}</button></div>`);
+      ${pairs().length ? `<fieldset class="group" data-numbering><legend class="subh">Numbering</legend>${choice('suggested', 'Use Suggested Numbering',
+        pairs().map(([a, b]) => `Sonarr season ${esc(a)} is season ${esc(b)} on ${on()}`).join('<br>'))}
+      ${choice('original', 'Keep Original Numbering', numbering({ ...u, service: st.service, ...moved() }) || 'Same as Sonarr')}${choice('edit', 'Edit Numbering')}</fieldset>
+      <div class="group" data-edit ${st.numbering === 'edit' ? '' : 'hidden'}>${field('season_map', 'Season Map (sonarr: service)', { type: 'textarea', value: st.map })}</div>` : ''}
+      </section><section aria-labelledby="su-start">${sec('su-start', 'Start Managing')}<div class="group" data-summary>${summary()}</div>
+      <div class="stack"><button class="btn primary block lg" type="button" data-save>${u ? 'Save' : 'Manage Series'}</button></div></section>`);
   };
   const changed = () => { st.probe = null; draw(); };  // a check is of the service and page it asked about
-  draw();
-  form.addEventListener('submit', e => {
-    e.preventDefault();
+  // Matched by name: asked by itself once a service is chosen for a series named, not a page's address
+  const search = () => {
     if (!idle()) return;
     st.query = st.title.trim();
     busy(form.querySelector('.frow .btn'), 'Searching', async () => {
@@ -652,23 +685,39 @@ function setUp(root, s, u) {
       const answer = await answered(api('/api/series/search', { show: { service: st.service }, query: st.query })).finally(stop);
       if (answer === LATE) return LATE;
       if (answer instanceof Error) {  // refused: why, under the field; typing takes it back
-        form.innerHTML = left(answer.message);
+        form.innerHTML = match(answer.message);
         form.querySelector('input').focus();
-      } else st.results = answer.results, changed(), right.scrollIntoView({ block: 'nearest' }), say(plural(st.results.length, 'result', 'results'));
+      } else st.results = answer.results, changed(), form.scrollIntoView({ block: 'nearest' }), say(plural(st.results.length, 'result', 'results'));
       return LATE;
     });
+  };
+  const named = () => st.service && !signIn() && st.title.trim() && !URLISH.test(st.title.trim()) && search();
+  draw();
+  if (!u) named();
+  form.addEventListener('submit', e => {
+    e.preventDefault();
+    search();
   });
   root.addEventListener('input', e => {
     if (e.target.closest('[data-ask]')) return;  // an answer to a remote's question: the check it holds goes on
-    if (e.target.name === 'pick') form.querySelector('input').value = e.target.value, right.querySelector('[data-check]').scrollIntoView({ block: 'nearest' });
+    if (e.target.closest('[data-review]')) {  // the numbering chosen, or typed: what Save keeps, said above it
+      if (e.target.name === 'numbering') st.numbering = e.target.value, unoops(root.querySelector('[data-numbering]'));
+      else st.map = e.target.value, unoops(root.querySelector('[data-edit]'));
+      root.querySelector('[data-edit]').hidden = st.numbering !== 'edit';
+      return fill(root.querySelector('[data-summary]'), summary());
+    }
+    const pick = e.target.name === 'pick';
+    if (pick) form.querySelector('input').value = e.target.value;
     unmark(form.querySelector('input'));
     drop();
     const could = checkable();
     st.title = form.querySelector('input').value;
     if (st.probe || could !== checkable()) changed();  // else the results stay as drawn: a redraw would take focus off the one picked
+    if (pick) root.querySelector('[name="pick"]:checked').focus(), root.querySelector('[data-check]').scrollIntoView({ block: 'nearest' });
   });
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
+    if (e.target.closest('[data-signin]')) try { sessionStorage.setItem(kept, JSON.stringify({ service: st.service, title: st.title })); } catch {}
     if (t?.matches('[data-pick]')) {
       const list = [...S.services].sort((a, b) => svc(a).localeCompare(svc(b))).map(tag => `<button class="cell" type="button"
         aria-pressed="${tag === st.service}" data-close value="${esc(tag)}"><span>${esc(svc(tag))}</span><span class="trail">${tag === st.service
@@ -678,7 +727,7 @@ function setUp(root, s, u) {
       d.addEventListener('close', () => {
         if (!d.returnValue || d.returnValue === st.service) return;
         st.service = d.returnValue, st.results = null, drop(), changed();
-        t.querySelector('.trail').innerHTML = `${on()}${ic('chev', 'chev')}`;
+        setTimeout(named);  // once a search given up has let go of its button: idle() would drop this one
       }, { once: true });
     }
     if (t?.matches('[data-look]')) look();
@@ -686,11 +735,9 @@ function setUp(root, s, u) {
     if (t?.matches('[data-use]')) {  // as picked and typed: a search or check under way is of the form as it was
       const input = form.querySelector('input'), url = t.dataset.use, name = svc(t.dataset.svc);
       st.service = t.dataset.svc, st.title = input.value = url, st.results = null, drop(), unmark(input), changed();
-      form.querySelector('[data-pick] .trail').innerHTML = `${on()}${ic('chev', 'chev')}`;
       input.focus();
       say(url ? `Series URL from ${name}` : `${name}: paste the series’ address from it`);
     }
-    if (t?.matches('[data-accept]')) st.accept = true, draw();  // else saved as it was: the next check suggests it again
     if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
       unoops(t.parentElement);
       const show = { ...u, service: st.service, title: st.title.trim(), ...moved() };
@@ -699,17 +746,20 @@ function setUp(root, s, u) {
         .finally(stop);
       if (p === LATE) return LATE;
       if (p instanceof Error) oops(t.parentElement, p.message);
-      else st.probe = p, st.accept = false, draw(), right.scrollIntoView({ block: 'nearest' }), say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
+      else {
+        st.probe = p, st.numbering = '', st.map = fmtKV({ ...(moved() ? {} : u?.season_map), ...p.season_map }), draw();  // the whole map, as Suggested keeps
+        root.querySelector('[data-numbering], [data-save]').scrollIntoView({ block: 'nearest' });  // the choice it asks for, else Save
+        say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
+      }
       return LATE;
     });
     if (t?.matches('[data-save]')) {
-      // Accepted: the numbering, stamped with the episode order Sonarr numbers in now (sync.py order_changed) unless episode
-      // numbering stays that set-up never showed: its order stays the one to check
-      const unseen = u?.season_offset || u?.episode_offset || Object.keys(u?.episode_map || {}).length;
-      const numbering = { ...moved(), ...(st.accept ? { season_map: { ...(moved() ? {} : u?.season_map), ...st.probe.season_map },
-        ...(unseen ? {} : { sonarr_order: s.order }) } : {}) };
+      const set = root.querySelector('[data-numbering]');
+      if (set && !st.numbering) return oops(set, 'Choose how its seasons are numbered'), set.querySelector('input').focus();  // nothing saved until then
+      const edit = root.querySelector('[data-edit]');
+      if (st.numbering === 'edit' && !fits()) return oops(edit, 'Write each season as sonarr: service, such as 1: 2'), edit.querySelector('textarea').focus();
       const hour = st.service !== u?.service ? { release_time: '', release_day: 0 } : {};
-      saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbering, ...hour }, u ? 'Saved' : `Managing ${s.title}`,
+      saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbered(), ...hour }, u ? 'Saved' : `Managing ${s.title}`,
         `#/series/${s.tvdbId}`, true);
     }
   });
@@ -720,6 +770,7 @@ function setUp(root, s, u) {
 const epPage = (tvdb, title = 'Series', list) => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${esc(tvdb)}">${ic('back')}${esc(title)}</a></div>
   <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1></div></div>${list}<div class="selbar material" role="toolbar" aria-label="Selection">
   <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div>`;
+const VERBS = { miss: ['Download', 'Downloads'], disk: ['Replace', 'Replaces the file on disk of'], up: ['Upgrade', 'Upgrades the file on disk of'] };
 function episodes(root, s, u, watch) {
   const sent = new Set(), where = home(s);
   let eps = null, cards = [], asked = 0, U = null, probeData = null;
@@ -734,10 +785,13 @@ function episodes(root, s, u, watch) {
     return `<label class="ep pick"><input class="tick" type="checkbox" value="${e.id}" data-kind="miss">${body}<span></span></label>`;
   }
   const ticksOf = b => [...b.closest('section').querySelectorAll(`.tick[data-kind="${b.dataset.kind}"]`)];
+  const of = k => [...root.querySelectorAll(`.tick[data-kind="${k}"]:checked`)].map(x => +x.value);
+  // What the selection does, by its kinds: one names it; more than one is reviewed before anything is sent
+  const verb = () => { const k = Object.keys(VERBS).filter(k => of(k).length); return k.length > 1 ? 'Review' : VERBS[k[0]]?.[0] || 'Download'; };
   const count = () => {
-    const n = root.querySelectorAll('.tick:checked').length;
+    const n = root.querySelectorAll('.tick:checked').length, get = root.querySelector('[data-get]');
     root.querySelector('[data-count]').textContent = n ? `${n} Selected` : 'Select Episodes';
-    root.querySelector('[data-get]').disabled = !n;
+    get.disabled = !n, get.innerHTML = `${ic('down')}${n ? `${verb()} ${plural(n, 'Episode', 'Episodes')}` : 'Download'}`;
     for (const b of root.querySelectorAll('[data-season]')) {
       const ticks = ticksOf(b), label = `${ticks.every(x => x.checked) ? 'Deselect' : 'Select'} ${b.dataset.kind === 'up' ? 'Upgrades' : 'Missing'}`;
       b.hidden = !ticks.length, b.textContent = label, b.setAttribute('aria-label', `${label}, ${b.dataset.season}`);
@@ -771,18 +825,24 @@ function episodes(root, s, u, watch) {
   load();
   upgrades();
   root.addEventListener('change', count);
-  root.addEventListener('click', e => {
+  root.addEventListener('click', async e => {
     const t = e.target.closest('button');
     if (t?.dataset.season) {
       const ticks = ticksOf(t), all = ticks.every(x => x.checked);
       ticks.forEach(x => { x.checked = !all; }), count();
     }
     if (t?.matches('[data-get]')) {
-      const of = k => [...root.querySelectorAll(`.tick[data-kind="${k}"]:checked`)].map(x => +x.value);
-      const files = ids => Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
-      const diskFiles = ids => Object.fromEntries((eps || []).filter(e => e.episodeFileId && ids.includes(e.id)).map(e => [e.id, e.episodeFileId]));
-      download([[of('miss'), { sonarr: where.sonarr }], [of('disk'), { sonarr: where.sonarr, replace: true, files: diskFiles }],
-        [of('up'), { sonarr: where.sonarr, replace: true, files }]], t, sent, refresh);
+      // A file on disk is replaced only once the episodes it replaces are seen and confirmed; Cancel sends nothing. The files sent are those
+      // seen then: a list read again while it asks does not change them, so the server refuses one Sonarr has changed since (#535)
+      const v = verb(), n = root.querySelectorAll('.tick:checked').length, sel = Object.fromEntries(Object.keys(VERBS).map(k => [k, of(k)]));
+      const picked = Object.entries(sel).filter(([, ids]) => ids.length);
+      const text = picked.map(([k, ids]) => `${VERBS[k][1]} ${ids.map(id => eps.find(e => e.id === id)).map(e => `${code(e)} ${e.title}`).join(', ')}.`).join('\n');
+      const up = Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && sel.up.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
+      const disk = Object.fromEntries((eps || []).filter(e => e.episodeFileId && sel.disk.includes(e.id)).map(e => [e.id, e.episodeFileId]));
+      const w = v === 'Review' ? 'Download' : v;  // anything but missing episodes replaces a file on disk, an upgrade too: confirmed first
+      if (v !== 'Download' && !await confirmed(`${w} ${plural(n, 'Episode', 'Episodes')}?`, w, text)) return;
+      download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => disk }],
+        [sel.up, { sonarr: where.sonarr, replace: true, files: () => up }]], t, sent, refresh);
     }
   });
 }

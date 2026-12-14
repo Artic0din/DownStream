@@ -93,7 +93,11 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     expect(bar.get_by_role("status")).to_have_text("3 Selected")
     screen.wait_for_function(SETTLED)  # Download's fill eased in: scanned mid-way, its contrast is the animation's
     assert_accessible(screen)
-    bar.get_by_role("button", name="Download").click()
+    bar.get_by_role("button", name="Review 3 Episodes").click()  # a mix: each kind listed first (#193)
+    confirm = screen.get_by_role("alertdialog", name="Download 3 Episodes?")
+    expect(confirm).to_contain_text("Downloads S01E03")
+    expect(confirm).to_contain_text(re.compile(r"Upgrades the file on disk of S01E01 .*, S01E02 "))
+    confirm.get_by_role("button", name="Download").click()
     expect(screen.locator("#live")).to_have_text("3 episodes queued")
     # the missing one beside nothing; the upgrades replacing their files, each the file its find was for (#535)
     assert asked == [
@@ -106,6 +110,30 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     ]
     expect(screen.get_by_role("checkbox", name=re.compile("S01E0[123]"))).to_have_count(0)  # queued: no longer to pick
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
+
+
+def test_upgrades_alone_are_confirmed_before_their_files_are_replaced(downstream, tmp_path, page):
+    opened(
+        downstream,
+        tmp_path,
+        page,
+        "/episodes",
+        before=lambda server: (checked(server, page), page.route(re.compile(r"/api/upgrades\?tvdb="), with_files)),
+    )
+    asked = []
+    page.on("request", lambda r: asked.append(r.post_data_json) if r.url.endswith("/api/ui/download") else None)
+    page.get_by_role("button", name="Select Upgrades, Season 1").click()
+    upgrade = page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Upgrade 2 Episodes")
+    upgrade.click()  # upgrades alone replace files on disk too (#193)
+    confirm = page.get_by_role("alertdialog", name="Upgrade 2 Episodes?")
+    expect(confirm).to_contain_text(re.compile(r"Upgrades the file on disk of S01E01 .*, S01E02 "))
+    confirm.get_by_role("button", name="Cancel").click()
+    page.wait_for_timeout(300)
+    assert not asked  # cancelled: no file replaced
+    upgrade.click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
+    expect(page.locator("#live")).to_have_text("2 episodes queued")
+    assert asked == [{"episodeIds": [1001, 1002], "replace": True, "episodeFileIds": {"1001": 1501, "1002": 1502}}]
 
 
 def test_a_running_check_of_the_series_shows_and_stops(downstream, tmp_path, screen):
