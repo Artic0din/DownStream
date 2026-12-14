@@ -717,7 +717,7 @@ function setUp(root, s, u) {
 
 /* ---------- Episodes: pick the missing ones and the upgrades, and download them ---------- */
 // The selection bar follows the list, so Tab reaches it from the last episode; it is drawn beside the heading or at the foot
-const epPage = (tvdb, title = 'Series', list) => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${tvdb}">${ic('back')}${esc(title)}</a></div>
+const epPage = (tvdb, title = 'Series', list) => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${esc(tvdb)}">${ic('back')}${esc(title)}</a></div>
   <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1></div></div>${list}<div class="selbar material" role="toolbar" aria-label="Selection">
   <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div>`;
 function episodes(root, s, u, watch) {

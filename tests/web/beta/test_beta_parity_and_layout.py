@@ -483,6 +483,7 @@ def test_episodes_download_refusal_stays_outside_selection_bar(downstream, tmp_p
     bar.get_by_role("button", name="Download").click()
     err = on_screen(screen, "Sonarr is unreachable")
     expect(err).to_be_visible()
+    expect(screen.locator(".eptop + .fnote.bad")).to_have_text("Sonarr is unreachable")
     expect(bar.get_by_text("Sonarr is unreachable")).to_have_count(0)
     if screen.viewport_size["width"] >= 800:
         box, title = (
