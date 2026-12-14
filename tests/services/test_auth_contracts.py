@@ -273,7 +273,7 @@ def test_cookie_dispatch_without_title(tag: str, construct: Construct, monkeypat
         for name in ("NetflixId", "SecureNetflixId"):
             jar.set(name, "synthetic", domain=".netflix.com")
         credential = Credential("sample@example.test", "synthetic")
-        service.cdm = object()
+        service.ctx.obj.cdm = object()
         monkeypatch.setattr("downstream.services.NF.is_widevine_cdm", lambda candidate: candidate is service.cdm)
         monkeypatch.setattr(service, "get_widevine_service_certificate", lambda: b"synthetic")
         playback = Mock()
@@ -307,7 +307,7 @@ def test_credentials_dispatch_without_title(tag: str, construct: Construct, monk
     else:
         with pytest.raises(ValueError, match="requires a Widevine or PlayReady CDM"):
             service.authenticate(credential=credential)
-        service.cdm = object()
+        service.ctx.obj.cdm = object()
         monkeypatch.setattr("downstream.services.NF.is_widevine_cdm", lambda candidate: candidate is service.cdm)
         monkeypatch.setattr(service, "_authenticate_android", login)
     with pytest.raises(LoginDispatched):

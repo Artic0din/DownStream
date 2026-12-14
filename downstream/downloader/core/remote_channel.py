@@ -39,7 +39,15 @@ from downstream.downloader.core.remote_protocol import (
     ClientErrorKind,
     LogRecord,
 )
-from downstream.downloader.core.remote_service import RemoteError, cancelled, pause, quiet, require_run, ws_headers
+from downstream.downloader.core.remote_service import (
+    RemoteError,
+    cancelled,
+    device_facts,
+    pause,
+    quiet,
+    require_run,
+    ws_headers,
+)
 from downstream.downloader.core.tunnel import (
     HEARTBEAT,
     env_proxy_hop,
@@ -114,11 +122,27 @@ class ServerMessages:
         from downstream.downloader.core.cdm.client_relay import answer_cdm_call
 
         with self.cdm_lock:
-            answer = answer_cdm_call(self.service.local_cdm, call, self.cdm_sessions)
+            if call.get("op") == "follow":
+                answer = self.follow_device(call.get("client"))
+            else:
+                answer = answer_cdm_call(self.service.local_cdm, call, self.cdm_sessions)
         self.service.log.debug(
             f"Answered a server CDM call: {call.get('op')} ({'refused' if 'error' in answer else 'ok'})"
         )
         return answer
+
+    def follow_device(self, kind: object) -> dict[str, Any]:
+        """Load this machine's device for the client kind of the server's service, and give the server its facts."""
+        follow = getattr(self.service.ctx.obj, "follow_client", None)
+        if not (kind is None or isinstance(kind, str)) or follow is None:
+            return {"error": "this run cannot load a device by client kind"}
+        self.service.cdm_client = kind
+        try:
+            follow(self.service)
+        except Exception as e:
+            return {"error": f"{type(e).__name__}: {e}"}
+        cdm = self.service.local_cdm
+        return {"error": "no local CDM is loaded"} if cdm is None else dict(device_facts(cdm))
 
     def ask_user(self, prompt: str, qr: object = None) -> str:
         """Ask the user the server's prompt, with control characters stripped as the server text can hold any."""

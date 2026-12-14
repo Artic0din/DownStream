@@ -82,7 +82,7 @@ def make_service(*responses: FakeResponse) -> AMZN:
     service.endpoints = service.config["endpoints"]
     service.device_id = "device-id"
     service.marketplace_id = "marketplace-id"
-    service.drm_type = "Widevine"
+    service.ctx = SimpleNamespace(obj=SimpleNamespace(cdm=None))
     return service
 
 
@@ -2197,3 +2197,14 @@ def test_invalid_cdn_preference_is_rejected(preferences: object) -> None:
 def test_configured_cdn_uses_exact_match_not_substring() -> None:
     assert selected_cdn({}, {"cdn": "a"}) == "Akamai"
     assert selected_cdn({}, {"cdn": "fast"}) == "Akamai"
+
+
+def test_playback_asks_for_the_drm_system_of_the_live_cdm() -> None:
+    # #191: core swaps ctx.obj.cdm when cdm_client picks another device, so drm_type is never an __init__ snapshot.
+    service = make_service()
+    assert service._streaming_technology()["drmType"] == "Widevine"
+
+    service.ctx.obj.cdm = SimpleNamespace(is_playready=True)
+
+    assert service._streaming_technology()["drmType"] == "PlayReady"
+    assert service._streaming_technology()["drmKeyScheme"] == "SingleKey"

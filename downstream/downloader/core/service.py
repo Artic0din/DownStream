@@ -192,7 +192,8 @@ class Service(TitleSource):
         LICENSE_FIRST: Every run of the service licenses each track of a title before any track downloads, as with
             `dl --license-first`, locally and over `--remote`. The user cannot turn it off; `--skip-dl` skips it.
         cdm_client: The client kind the service uses, such as `"tv"` or `"web"`; it picks the device of a `cdm` entry
-            keyed by it. Set it when the service knows it: in `__init__`, `authenticate()` or `get_tracks()`.
+            keyed by it. Set it when the service knows it: in `__init__`, `authenticate()` or `get_tracks()`. Call
+            `follow_cdm_client()` after setting it when the same step goes on to use the device.
         cdm_clients: The client kinds the run can license with, in lower case, such as `("tv", "web")`: the client keys
             of the `cdm` entry that the licence reads. Core sets it before `__init__` runs. Read it to pick a client
             path, then set `cdm_client` to the kind of that path.
@@ -562,6 +563,15 @@ class Service(TitleSource):
         if self._input_bridge is not None:
             return self._input_bridge.request_input(prompt, qr=qr)
         return prompt_user(prompt, qr)
+
+    def follow_cdm_client(self) -> None:
+        """Have core load the device of `cdm_client` into `ctx.obj.cdm` now, before the service uses that device.
+
+        Core also follows the kind after `authenticate()` and `get_tracks()`; call this when a step sets `cdm_client`
+        and then uses the device itself, such as a login on the device of the kind.
+        """
+        if follow := getattr(getattr(getattr(self, "ctx", None), "obj", None), "follow_client", None):
+            follow(self)
 
     def observe_authentication(self, observation: AuthenticationObservation) -> None:
         """Publish one redacted authentication lifecycle snapshot to the owning session or job."""

@@ -22,6 +22,7 @@ from pywidevine.cdm import Cdm
 from pywidevine.pssh import PSSH
 from requests.cookies import RequestsCookieJar
 
+from downstream.downloader.core.cdm.choice import reported_client
 from downstream.services.NF import NF, _audio_codec, _subtitle_codec, _video_codec
 import downstream.services.NF.android as nf_android
 from downstream.services.NF.android import AndroidSession, android_cache_entry, read_android_cache, write_android_cache
@@ -172,7 +173,7 @@ def make_service(*responses: FakeResponse, msl: FakeMsl | None = None) -> NF:
     service.config = config()
     service.default_language = None
     service.default_country = None
-    service.cdm = FakeCdm()
+    service.ctx = SimpleNamespace(obj=SimpleNamespace(cdm=FakeCdm()))
     service.track_request = TrackRequest()
     service._playback = WebPlayback(
         msl=msl if msl is not None else FakeMsl(),  # type: ignore[arg-type]
@@ -1515,7 +1516,7 @@ def make_cdm_less_service(*responses: FakeResponse) -> NF:
     # #398: the core search command builds the service with no CDM.
     service = make_service(*responses)
     service.title = "rogue"
-    service.cdm = None
+    service.ctx.obj.cdm = None
     service._playback = None
     return service
 
@@ -2089,3 +2090,154 @@ def test_get_titles_cached_recovers_unreadable_locale_cache_with_title_cache_reg
 
     assert titles[0].name == "The Movie"
     assert service.title_cache.cacher.get(cache_key).data[0].name == "The Movie"
+
+
+def _cookie_jar() -> RequestsCookieJar:
+    cookies = RequestsCookieJar()
+    cookies.set("NetflixId", "cookie-one", domain=".netflix.com")
+    cookies.set("SecureNetflixId", "cookie-two", domain=".netflix.com")
+    return cookies
+
+
+def follow_kinds(service: NF, devices: dict[str | None, object]) -> list[str | None]:
+    """Give ``service`` core's ``follow_client``: it loads the device of the reported kind and records each kind."""
+    followed: list[str | None] = []
+
+    def follow(served: NF) -> None:
+        followed.append(kind := reported_client(served))
+        served.ctx.obj.cdm = devices.get(kind, served.ctx.obj.cdm)
+
+    service.ctx.obj.follow_client = follow
+    return followed
+
+
+def android_cdm() -> FakeCdm:
+    cdm = FakeCdm()
+    cdm.device_type = "ANDROID"  # type: ignore[attr-defined]
+    return cdm
+
+
+@pytest.mark.parametrize(
+    ("with_cookies", "credential", "client"),
+    [(True, None, "web"), (True, Credential("username", "password"), "web"), (False, Credential("u", "p"), "android")],
+)
+def test_authenticate_reports_the_client_kind_and_connects_at_once_without_client_keys(
+    with_cookies: bool, credential: Credential | None, client: str
+) -> None:
+    # #191: a cdm entry with no client keys keeps the device loaded before authenticate().
+    service = make_service()
+    service._playback = None
+    first = service.cdm
+    followed = follow_kinds(service, {})
+
+    with (
+        patch("downstream.services.NF.playback.MslClient.handshake", return_value=FakeMsl()),
+        patch.object(service, "_authenticate_android", return_value=False) as authenticate_android,
+    ):
+        service.authenticate(_cookie_jar() if with_cookies else RequestsCookieJar(), credential)
+
+    assert service.cdm_client == client
+    assert followed == [None]
+    assert service.cdm is first
+    assert (authenticate_android.call_count == 1) is (client == "android")
+    assert isinstance(service._playback, WebPlayback) is (client == "web")
+
+
+def test_web_client_connects_at_authenticate_on_the_device_core_loads_for_it() -> None:
+    service = make_service()
+    service._playback = None
+    service.cdm_clients = ("android", "web")
+    first, web = service.cdm, FakeCdm()
+    follow_kinds(service, {"web": web})
+
+    with patch("downstream.services.NF.playback.MslClient.handshake", return_value=FakeMsl()) as handshake:
+        service.authenticate(_cookie_jar(), Credential("username", "password"))
+
+    assert reported_client(service) == "web"
+    assert isinstance(service._playback, WebPlayback)
+    handshake.assert_called_once()
+    assert web.closed and web.certificate == "public-netflix-certificate"
+    assert not first.closed
+
+
+@pytest.mark.parametrize("title", ["80057281", ""], ids=["download", "sign-in-only"])
+def test_android_sign_in_runs_at_authenticate_on_the_device_core_loads_for_it(title: str) -> None:
+    # #191 review: a deferred Android sign-in left the title metadata request without the session it needs (HTTP 401).
+    service = make_service()
+    service.title = title
+    service._playback = None
+    service.cdm_clients = ("android", "web")
+    service.cdm.device_type = "CHROME"
+    service.cache = SimpleNamespace(service_tag="NF")
+    credential = Credential("username", "password")
+    android, android_session = android_cdm(), object()
+    follow_kinds(service, {"android": android})
+
+    with patch(
+        "downstream.services.NF.load_or_bootstrap_android_session", return_value=(android_session, True)
+    ) as load:
+        service.authenticate(RequestsCookieJar(), credential)
+
+    assert reported_client(service) == "android"
+    assert load.call_args.kwargs["cdm"] is android
+    assert isinstance(service._playback, AndroidPlayback)
+    assert service._playback.android is android_session
+    assert service._playback.cdm is android
+    assert service._fallback_credential is credential
+
+
+def test_android_only_client_key_prefers_credentials_over_cookies() -> None:
+    service = make_service()
+    service.cdm_clients = ("android",)
+
+    with patch.object(service, "_authenticate_android", return_value=False) as authenticate_android:
+        service.authenticate(_cookie_jar(), Credential("username", "password"))
+
+    assert service.cdm_client == "android"
+    authenticate_android.assert_called_once()
+
+
+def test_client_keys_still_require_cookies_or_credentials_at_authenticate() -> None:
+    service = make_service()
+    service.cdm_clients = ("android", "web")
+
+    with pytest.raises(EnvironmentError, match="NetflixId and SecureNetflixId"):
+        service.authenticate(RequestsCookieJar(), None)
+
+
+def test_get_tracks_reads_the_live_cdm() -> None:
+    service = make_service()
+    service.ctx.obj.cdm = SimpleNamespace(drm_system="clearkey")
+
+    with pytest.raises(ValueError, match="requires a Widevine or PlayReady CDM"):
+        service.get_tracks(Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281}))
+
+
+def test_cookie_rejection_falls_back_on_the_android_device_of_the_cdm_entry() -> None:
+    # #191 review: the fallback checked the active Chrome device and raised the rejection instead of signing in.
+    service = make_service(msl=FakeMsl(MslError("Browser session rejected", response_code=4)))
+    service.cdm.device_type = "CHROME"
+    service.cdm_clients = ("android", "web")
+    service.cdm_client = "web"
+    service._fallback_credential = Credential("username", "password")
+    android = android_cdm()
+    followed = follow_kinds(service, {"android": android})
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+    manifest = manifest_payload()
+    devices: list[object] = []
+
+    class FakeAndroidPlayback:
+        def request_manifest(self, item: object) -> dict[str, object]:
+            return manifest
+
+    def fake_auth(credential: Credential, rejected: object = None) -> bool:
+        devices.append(service.cdm)
+        service._playback = FakeAndroidPlayback()  # type: ignore[assignment]
+        return False
+
+    with patch.object(service, "_authenticate_android", side_effect=fake_auth):
+        assert service._request_manifest(title) is manifest
+
+    assert followed == ["android"]
+    assert devices == [android]
+    assert service.cdm_client == "android"

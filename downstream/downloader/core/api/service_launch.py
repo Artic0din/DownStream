@@ -126,11 +126,16 @@ def choose_session_cdm(policy: KeyPolicy, service: str, data: dict[str, Any]) ->
     """``(server_cdm, max_height)`` for a new remote session."""
     if not policy.allows("server_cdm", service):
         return False, None
-    if data.get("server_cdm") is False and data.get("cdm_type"):
+    if data.get("server_cdm") is False and client_has_device(data):
         if not server_device_requested(Services.load(service), data):
             return False, None
     cap = policy.max_height(service)
-    return licence_cap.session_fits(cap, service, data.get("quality"), bool(data.get("cdm_type"))), cap
+    return licence_cap.session_fits(cap, service, data.get("quality"), client_has_device(data)), cap
+
+
+def client_has_device(data: dict[str, Any]) -> bool:
+    """True when the client sent its device, or the client kinds it loads a device for once the service picks one."""
+    return bool(data.get("cdm_type") or client_kinds(data.get("cdm_clients")))
 
 
 def session_licensing(policy: KeyPolicy, service: str, data: dict[str, Any]) -> LicensingMode:
@@ -138,7 +143,7 @@ def session_licensing(policy: KeyPolicy, service: str, data: dict[str, Any]) -> 
     use_server_cdm, max_height = choose_session_cdm(policy, service, data)
     if use_server_cdm:
         return LicensingMode(Licensor.SERVER_CDM, max_height)
-    if data.get("cdm_type"):
+    if client_has_device(data):
         return LicensingMode(Licensor.CLIENT_DEVICE, max_height, policy.allows("server_vault", service))
     return LicensingMode(Licensor.NO_DEVICE, max_height)
 
@@ -321,6 +326,27 @@ def client_device_cdm(
     )
 
 
+def relayed_follow(bridge: InputBridge, server_device: Callable[[], Any]) -> Callable[[Any], None]:
+    """The ``follow_client`` of a client-device session: the client loads its own device for the kind the service
+    reports, and the service gets a stand-in for that device. A client that cannot is asked once per kind."""
+    asked: str | None = None
+
+    def follow(served: Any) -> None:
+        nonlocal asked
+        kind = reported_client(served)
+        if kind == asked:
+            return
+        asked = kind
+        try:
+            facts = bridge.request_cdm({"op": "follow", "client": kind})
+        except (RuntimeError, TimeoutError) as e:
+            log.warning(f"The client kept its device for client {kind}: {e}")
+            return
+        served.ctx.obj.cdm = client_device_cdm(facts, bridge, server_device)
+
+    return follow
+
+
 @dataclass(frozen=True)
 class SessionLaunch:
     """What a remote session chose before its service is built: the session purpose of :func:`launch_served`."""
@@ -500,9 +526,13 @@ def launch_served(
     follow_served_client(service_instance)
 
     if session:
-        stand_in = getattr(getattr(getattr(service_instance, "ctx", None), "obj", None), "cdm", None)
+        served = getattr(getattr(service_instance, "ctx", None), "obj", None)
+        stand_in = getattr(served, "cdm", None)
         if getattr(stand_in, "lent", False) is True:
             licensing = session.licensing.lent()
+        elif served is not None and session.licensing.client_device and not plugins.get(data.get("cdm_type")):
+            # set after the launch: the client answers a relayed call only once its session exists
+            served.follow_client = relayed_follow(session.input_bridge, lend_server_device)
 
     if account:
         account_tag = f"_accounts/{service}/{account}"

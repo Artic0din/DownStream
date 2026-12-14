@@ -139,7 +139,17 @@ class ClientPlugin(TypedDict, total=False):
     device: dict[str, Any]
 
 
-class SessionCreate(ClientLogin, total=False):
+class DeviceFacts(TypedDict, total=False):
+    """The facts of a remote client's device that its stand-in on the server gives: at session create, and in the answer
+    to a relayed ``follow`` CDM call."""
+
+    cdm_type: str
+    cdm_security_level: int
+    cdm_system_id: int
+    cdm_device_type: str
+
+
+class SessionCreate(ClientLogin, DeviceFacts, total=False):
     """The body of a remote session creation."""
 
     service: str
@@ -157,10 +167,6 @@ class SessionCreate(ClientLogin, total=False):
     client_region: str
     proxy_region: str
     server_cdm: bool
-    cdm_type: str
-    cdm_security_level: int
-    cdm_system_id: int
-    cdm_device_type: str
     service_config: dict[str, Any]
     range_: list[str]
     vcodec: list[str]

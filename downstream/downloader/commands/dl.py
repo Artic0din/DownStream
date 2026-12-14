@@ -1910,6 +1910,7 @@ class dl:
                 cdm_entry=self.cdm_from_service_entry(),
                 cdm_for=self.cdm_for,
                 cdm_clients=self.run_cdm_clients(),
+                follow_client=self.follow_service_client,
             ),
         )
 
@@ -3571,11 +3572,18 @@ class dl:
         """The client kind the service reports in ``cdm_client``, read live; it keys the device of a ``cdm`` entry."""
         return reported_client(self.title_source)
 
-    def follow_cdm_client(self) -> None:
+    def follow_service_client(self, service: Any) -> None:
+        """``ctx.obj.follow_client``: load the device of the kind ``service`` reports, which it uses straight away.
+
+        A remote session calls it when the server asks for that device, so the device it relays follows too.
+        """
+        self.follow_cdm_client(relayed=self._remote_service is not None and service is self._remote_service)
+
+    def follow_cdm_client(self, relayed: bool = False) -> None:
         """Load the device for the client kind the service reports, when the kind changed since the last call.
 
-        Over ``--remote`` only the licence device of dl follows: ``ctx.obj.cdm`` stays the first device of the
-        remote session, which the stand-in device of the server describes.
+        Over ``--remote`` only the licence device of dl follows, unless the server asked for it (``relayed``):
+        ``ctx.obj.cdm`` is the device the remote session relays, which the stand-in device of the server describes.
         """
         client = self.cdm_client
         if self.cdm_override or client == self.followed_client:
@@ -3589,7 +3597,7 @@ class dl:
         else:
             self.log.debug(f"The cdm entry of {self.service} gives no device for service client {client}")
         self.cdm = cdm
-        if not self._remote_service and self.title_source and (ctx := self.title_source.ctx) and ctx.obj:
+        if (relayed or not self._remote_service) and self.title_source and (ctx := self.title_source.ctx) and ctx.obj:
             ctx.obj.cdm = cdm
 
     def run_cdm_clients(self) -> tuple[str, ...]:

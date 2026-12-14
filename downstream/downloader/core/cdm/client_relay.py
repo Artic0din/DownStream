@@ -2,8 +2,8 @@
 
 The device never leaves the client. The server sends a ``cdm_call`` and the client runs it on its
 local CDM: ``challenge`` makes a licence challenge, ``keys`` parses a licence and returns its
-non-content keys, and ``close`` closes the CDM session. The client never returns content keys, so a server
-cannot use it to license titles.
+non-content keys, and ``close`` closes the CDM session. ``follow`` loads the client's device for a client kind and
+returns that device's facts. The client never returns content keys, so a server cannot use it to license titles.
 """
 
 from __future__ import annotations

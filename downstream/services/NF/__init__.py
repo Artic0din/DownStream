@@ -6,6 +6,7 @@ import re
 import secrets
 from collections.abc import Generator
 from http.cookiejar import CookieJar
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import click
@@ -249,6 +250,7 @@ class NF(Service):
     Accepts a Netflix title ID or URL. Browser cookies use the web-player path.
     Account credentials use the Android Widevine path, which requests the UHD
     HEVC ladder when a Widevine L1 CDM is selected.
+    A ``cdm`` entry keyed ``android`` / ``web`` picks the device of each path.
     """
 
     ALIASES = ("Netflix",)
@@ -273,9 +275,13 @@ class NF(Service):
             # Serve's search flow passes the raw query text through the constructor.
             self.title = title
         super().__init__(ctx)
-        self.cdm = ctx.obj.cdm
         self._playback: PlaybackClient | None = None
         self._fallback_credential: Credential | None = None
+
+    @property
+    def cdm(self) -> Any:
+        """The run's CDM, read live: core loads the device of ``cdm_client`` into ``ctx.obj.cdm``."""
+        return self.ctx.obj.cdm
 
     def get_titles_cached(self, title_id: str | None = None) -> Titles_T:
         no_cache = bool(self.ctx and self.ctx.parent and self.ctx.parent.params.get("no_cache", False))
@@ -343,6 +349,14 @@ class NF(Service):
         cookie_values = self.session.cookies.get_dict()
         netflix_id = cookie_values.get("NetflixId")
         secure_netflix_id = cookie_values.get("SecureNetflixId")
+        has_cookies = bool(netflix_id and secure_netflix_id)
+        # Cookies win, unless the cdm entry names an android device and no web device.
+        android = bool(credential) and (
+            not has_cookies or ("android" in self.cdm_clients and "web" not in self.cdm_clients)
+        )
+        self.cdm_client = "android" if android else "web"
+        # The sign-in below runs on the device, so core loads this client's device first.
+        self.follow_cdm_client()
         if self.cdm is None:
             # #398: the core search command loads no CDM. Search needs only the
             # browser cookies; get_tracks still refuses to run without a CDM.
@@ -356,7 +370,7 @@ class NF(Service):
         if not (is_widevine_cdm(self.cdm) or is_playready_cdm(self.cdm)):
             raise ValueError("Netflix currently requires a Widevine or PlayReady CDM")
         self._fallback_credential = None
-        if not (netflix_id and secure_netflix_id) and credential:
+        if android and credential:
             restored = self._authenticate_android(credential)
             if restored:
                 self._fallback_credential = credential
@@ -707,6 +721,10 @@ class NF(Service):
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
             )
+            if credential is not None and "android" in self.cdm_clients:
+                # The credential login runs on the android client's device, which the cdm entry names.
+                self.cdm_client = "android"
+                self.follow_cdm_client()
             if credential is None or not has_android_cdm(self.cdm):
                 # Without an Android CDM the credential login cannot run: the cookie rejection is the cause to report.
                 raise

@@ -156,6 +156,7 @@ class AMZN(Service):
     Accepts a Prime Video title ID or a full Amazon/Prime Video detail URL.
     Authentication uses Android TV pairing or browser cookies. Paired playback
     uses Amazon's living-room DASH SDR path; UHD and HDR flows are not included.
+    A ``cdm`` entry keyed ``tv`` / ``web`` picks the device of each path.
     """
 
     _sessions = SessionStore.from_config("AMZN")
@@ -187,7 +188,6 @@ class AMZN(Service):
         self.endpoints: dict[str, str] = {}
         self.marketplace_id = ""
         self.device_id = ""
-        self.drm_type = "Widevine"
         self._paired_refresh_token: str | None = None
         self._tv_session: TVSession | None = None
         self._tv_http: object | None = None
@@ -197,8 +197,14 @@ class AMZN(Service):
         super().__init__(ctx)
         headers = require_object(self.config.get("headers"), "header configuration")
         self.session.headers.update({name: require_string(value, f"{name} header") for name, value in headers.items()})
-        # Match the active CDM family because Amazon gates 1080p licence issuance by DRM system and tier.
-        self.drm_type = "PlayReady" if is_playready_cdm(ctx.obj.cdm) else "Widevine"
+
+    @property
+    def drm_type(self) -> str:
+        """The DRM system of the run's live CDM, which core swaps when ``cdm_client`` picks another device.
+
+        Amazon gates 1080p licence issuance by DRM system and tier, so playback asks for the loaded device's system.
+        """
+        return "PlayReady" if is_playready_cdm(self.ctx.obj.cdm) else "Widevine"
 
     @classmethod
     def parse_title(cls, value: str) -> str:
@@ -422,6 +428,9 @@ class AMZN(Service):
         self._tv_session = None
         self._tv_http = None
         self._paired_authentication = False
+        self.cdm_client = "web"
+        # A retried playback request reads drm_type, so the web device must be live before it.
+        self.follow_cdm_client()
         self._account_configuration_stale = True
         return True
 
@@ -647,6 +656,8 @@ class AMZN(Service):
                 )
             )
         self._paired_authentication = True
+        self.cdm_client = "tv"
+        self.follow_cdm_client()
 
     @staticmethod
     def _https_url(value: object, label: str) -> str:
