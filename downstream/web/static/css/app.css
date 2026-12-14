@@ -239,7 +239,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .sheet .field { background: light-dark(var(--surface-2), oklch(0.3 0.005 270)); }
 .sheet form > .fnote { margin-top: var(--s4); } .sheet .stack { margin-top: var(--s5); }
 .confirm { width: min(340px, calc(100% - 32px)); padding: var(--s5) var(--s5) var(--s4); border-radius: var(--r-card); text-align: center; scale: 0.99; }
-.confirm p { margin-top: var(--s2); font-size: var(--t-sub); color: var(--label-2); } .confirm h2 { font: 700 var(--t-title3)/1.25 var(--font); }
+.confirm p { margin-top: var(--s2); font-size: var(--t-sub); color: var(--label-2); white-space: pre-line; } .confirm h2 { font: 700 var(--t-title3)/1.25 var(--font); }
 .confirm form { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); margin-top: var(--s5); }
 
 @container main (min-width: 760px) {

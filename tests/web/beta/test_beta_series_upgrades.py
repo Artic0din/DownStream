@@ -93,7 +93,11 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     expect(bar.get_by_role("status")).to_have_text("3 Selected")
     screen.wait_for_function(SETTLED)  # Download's fill eased in: scanned mid-way, its contrast is the animation's
     assert_accessible(screen)
-    bar.get_by_role("button", name="Download").click()
+    bar.get_by_role("button", name="Review 3 Episodes").click()  # a mix: each kind listed first (#193)
+    confirm = screen.get_by_role("alertdialog", name="Download 3 Episodes?")
+    expect(confirm).to_contain_text("Downloads S01E03")
+    expect(confirm).to_contain_text(re.compile(r"Upgrades S01E01 .*, S01E02 "))
+    confirm.get_by_role("button", name="Download").click()
     expect(screen.locator("#live")).to_have_text("3 episodes queued")
     # the missing one beside nothing; the upgrades replacing their files, each the file its find was for (#535)
     assert asked == [
