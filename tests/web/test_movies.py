@@ -400,16 +400,29 @@ def test_a_movie_download_inherits_downstream_yamls_dl_defaults_under_its_own(en
 
 def test_a_movie_download_sends_no_proxy_whose_login_the_engines_config_masked(env):
     sync, movies, downloads, fake, _ = env
-    fake.system.config_data = EngineConfig(dl={"proxy": "http://***@yaml:3128", "quality": [1080]}, cdm={})
+    fake.system.config_data = EngineConfig(
+        dl={"proxy": "http://***@yaml:3128", "proxy_download": "http://***@media:3128", "quality": [1080]}, cdm={}
+    )
     config = sync.read_file()
     entry = {"service": "RTLP", "title": "https://rtl/matrix"}
     request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
     dl = request.runtime_options()["options"]
-    assert "--proxy" not in dl and dl["--quality"] == [1080]
-    # the movie's own proxy still goes
-    entry["options"] = {"--proxy": "http://own:3128"}
+    assert "--proxy" not in dl and "--proxy-download" not in dl and dl["--quality"] == [1080]
+    # the movie's own proxies still go
+    entry["options"] = {"--proxy": "http://own:3128", "--proxy-download": "http://ownmedia:3128"}
     request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
-    assert request.runtime_options()["options"]["--proxy"] == "http://own:3128"
+    dl = request.runtime_options()["options"]
+    assert (dl["--proxy"], dl["--proxy-download"]) == ("http://own:3128", "http://ownmedia:3128")
+
+
+def test_a_movies_own_false_flag_beats_downstream_yamls_true(env):
+    sync, movies, downloads, fake, _ = env
+    fake.system.config_data = EngineConfig(dl={"no_audio": True, "no_subs": True}, cdm={})
+    config = sync.read_file()
+    entry = {"service": "RTLP", "title": "https://rtl/matrix", "options": {"--no-audio": False}}
+    request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert "--no-audio" not in dl and dl["--no-subs"] is True
 
 
 # ---- Radarr's import, checked ----

@@ -275,8 +275,12 @@ def movie_request(
     dl, own = sonarr_sync.stacked(show, config)
     dl_config = options.from_dl_config(engine.system.config().dl, service)  # downstream.yaml's, as for an episode
     dl_config.pop("skip_existing", None)  # the archive would skip a film Radarr has lost since: nothing to import
-    if sonarr_sync._drop_yaml_proxy(dl_config.get("proxy")):
-        dl_config.pop("proxy")  # its login masked (http://***@host) by the engine's config: no proxy to log in to
+    for key in ("proxy", "proxy_download"):
+        if key in dl_config and sonarr_sync._drop_yaml_proxy(dl_config[key]):
+            dl_config.pop(key)  # its login masked (http://***@host) by the engine's config: no proxy to log in to
+    for flag, value in dl.items():
+        if value is False:  # to_params drops false flags: the movie's own off still beats downstream.yaml's on
+            dl_config.pop(options.name_of(flag), None)
     params = {**dl_config, **options.to_params(dl, options.dl_specs())}
     if audio := entry.get("audio"):
         params["a_lang"] = [str(a) for a in ([audio] if isinstance(audio, str) else audio)]
