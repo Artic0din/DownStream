@@ -193,6 +193,33 @@ def test_an_import_that_fails_while_the_movie_is_open_shows_with_its_retry(
     assert page.evaluate("window.kept") == 1
 
 
+def test_a_download_that_fails_while_the_movie_is_open_shows_failed_with_its_retry(
+    downstream, tmp_path, page: Page, monkeypatch
+):
+    config = with_radarr(tmp_path)
+    config["movies"][FILM["tmdbId"]]["service"] = "ATVP"
+    server = downstream(config)
+    # the worker fails before any video and never reaches Radarr: no import's end moves the screen, the run's end must
+    monkeypatch.setattr(server.web.movies, "import_and_tell", lambda *a: False)
+    server.sonarr.radarr = [FILM]
+    server.log_in(page)
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    page.get_by_role("button", name="Download").click()
+    expect(page.locator("#live")).to_have_text("The Long Harbor queued")
+    wait_until(lambda: server.downloader.jobs, 10)
+    expect(page.locator(".hero .meta")).to_contain_text("Downloading")
+    page.get_by_label("Audio Languages").fill("de")  # typed, not saved: the download's end keeps it
+    page.evaluate("window.kept = 1")
+    key = server.config()["settings"]["radarr_api_key"]
+    for job in server.downloader.jobs.values():  # the worker exits before any video: nothing for Radarr to import
+        job.update(input_prompt=None, status="failed", error_message=f"Licence refused by {key}")
+    expect(page.locator(".hero .meta")).to_contain_text("Failed", timeout=15_000)
+    expect(page.get_by_role("alert")).to_contain_text("Licence refused by •••")
+    expect(page.get_by_role("button", name="Retry")).to_be_visible()
+    expect(page.get_by_label("Audio Languages")).to_have_value("de")
+    assert key not in page.content() and page.evaluate("window.kept") == 1
+
+
 @pytest.mark.parametrize("screen_of", ["shelf", "movie"])
 def test_an_import_that_ends_before_the_live_stream_first_answers_shows_on_its_first_message(
     downstream, tmp_path, page: Page, monkeypatch, screen_of
