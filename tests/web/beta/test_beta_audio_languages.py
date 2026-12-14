@@ -105,6 +105,7 @@ def test_8_audio_and_languages(downstream, tmp_path, screen):
     assert_accessible(screen)
     screen.get_by_role("checkbox", name=re.compile("S01E01")).check()
     screen.get_by_role("button", name="Download Again 1").click()
+    screen.get_by_role("alertdialog", name="Replace 1 Episode?").get_by_role("button", name="Replace").click()
     expect(screen.get_by_role("heading", name=re.compile("^Without an Accepted Language"))).to_have_count(0)
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
     screen.get_by_role("checkbox", name=re.compile("S01E02")).check()
@@ -264,6 +265,8 @@ def test_a_download_refused_and_a_question_no_longer_waiting(downstream, tmp_pat
     screen.reload()
     screen.get_by_role("checkbox", name=re.compile("S01E01")).check()
     screen.get_by_role("button", name="Download Again 1").click()
+    screen.get_by_role("alertdialog").get_by_role("button", name="Replace").click()
+    expect(screen.get_by_role("alertdialog")).to_have_count(0)
     banner = screen.get_by_role("alert").filter(has_text="Not Queued")
     expect(banner).to_contain_text(BUSY)
     expect(screen.get_by_role("checkbox", name=re.compile("S01E01"))).to_be_checked()  # still picked, to try again
@@ -272,6 +275,53 @@ def test_a_download_refused_and_a_question_no_longer_waiting(downstream, tmp_pat
     question.get_by_role("button", name="Add the Audio, Harbor Lights S01E04").click()
     expect(question.get_by_role("status")).to_have_text(GONE)
     expect(question).to_have_count(0, timeout=4_000)
+
+
+def test_download_again_asks_before_replacing_the_files_picked(downstream, tmp_path, screen):
+    # #248: the picked episodes listed before any file on disk is replaced; Cancel sends nothing; the files seen are sent
+    item = {
+        "tvdbId": 900001,
+        "series": "Harbor Lights",
+        "season": 1,
+        "file": "",
+        "audio": ["ja"],
+        "forced": [],
+        "lacks": "accepted",
+    }
+    items = [
+        {
+            **item,
+            "episodeId": 1000 + n,
+            "episodeFileId": 5000 + n,
+            "number": n,
+            "sxxeyy": f"S01E0{n}",
+            "want": "en, fr",
+            "waiting": False,
+        }
+        for n in (1, 2, 3)
+    ]
+    running = {"running": True, "done": 0, "total": 1, "series": "Harbor Lights", "errors": 0}
+    answer(screen, "languages", scan(items=items, scan=running))  # asked again each second while it runs
+    asked = []
+    screen.on("request", lambda r: r.url.endswith("/api/ui/download") and asked.append(r.post_data_json))
+    open_at(downstream, tmp_path, screen, "downloads/languages", **AUDIO)
+    screen.get_by_role("checkbox", name=re.compile("S01E01")).check()
+    screen.get_by_role("checkbox", name=re.compile("S01E03")).check()
+    screen.get_by_role("button", name="Download Again 2").click()
+    confirm = screen.get_by_role("alertdialog", name="Replace 2 Episodes?")
+    expect(confirm).to_contain_text("Replaces the file on disk of Harbor Lights S01E01, Harbor Lights S01E03.")
+    confirm.get_by_role("button", name="Cancel").click()
+    expect(confirm).to_have_count(0)
+    screen.wait_for_timeout(300)
+    assert not asked  # cancelled: no file replaced
+    expect(screen.get_by_role("button", name="Download Again 2")).to_be_enabled()  # still picked
+    screen.get_by_role("button", name="Download Again 2").click()
+    newer = [{**i, "episodeFileId": i["episodeFileId"] + 1000} for i in items]  # replaced on disk while asked
+    with screen.expect_response(re.compile(r"/api/languages$")):
+        answer(screen, "languages", scan(items=newer))
+    with screen.expect_request(re.compile(r"/api/ui/download$")):
+        confirm.get_by_role("button", name="Replace").click()
+    assert asked == [{"episodeIds": [1001, 1003], "replace": True, "episodeFileIds": {"1001": 5001, "1003": 5003}}]
 
 
 def test_languages_that_cannot_load_say_why(downstream, tmp_path, screen):

@@ -62,6 +62,19 @@ def rate_limit_error(where: str, value: Any) -> str | None:
     return None
 
 
+def grant_error(where: str, name: str, value: Any) -> str | None:
+    """Why *value* cannot serve as the ``name`` grant, or None when it can.
+
+    A grant is true, false or a list of service tags with no surrounding spaces. An explicit null is refused:
+    only an omitted key means no grant. :meth:`KeyPolicy.grant` reads anything else as no grant.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (list, tuple)) and all(isinstance(tag, str) and tag and tag == tag.strip() for tag in value):
+        return None
+    return f"{where}.{name} must be true, false or a list of service tags, not {value!r}"
+
+
 class KeyCdmConfig:
     """The app config as one API key sees it: ``cdm`` is the key's map, every other setting is the server's."""
 
@@ -181,18 +194,16 @@ class KeyPolicy:
         """The ``name`` setting as enforced: True for every service, False, or the service tags it covers.
 
         ``server_proxy`` is a plain bool that only a real yaml ``true`` on an entry (or an internal
-        in-process policy) sets.
+        in-process policy) sets. Any other malformed grant, which serve refuses, grants nothing.
         """
         if name == "server_proxy":
             return self.is_internal or (self.configured and self._entry.get(name) is True)
         if not self.configured:
             return True
-        value = self._entry.get(name, False)
-        if isinstance(value, str):
-            return [value]
-        if isinstance(value, (list, tuple, set)):
-            return list(value)
-        return bool(value)
+        value = self._entry.get(name)
+        if value is None or grant_error("", name, value):
+            return False
+        return list(value) if isinstance(value, (list, tuple)) else value is True
 
     @property
     def local_proxy(self) -> bool:
@@ -337,6 +348,9 @@ class KeyPolicy:
         tier = entry.get("tier")
         if tier and tier not in (self.serve.get("tiers") or {}):
             return f"{where}.tier: no such tier '{tier}' under serve.tiers"
+        for name in ("server_cdm", "server_vault", "server_accounts"):
+            if name in entry and (problem := grant_error(where, name, entry[name])):
+                return problem
         return (
             rate_limit_error(where, entry.get("rate_limit"))
             or licence_cap.setting_error(where, entry.get("server_cdm_max_height"))

@@ -76,8 +76,9 @@ def test_upgrades_check_then_download_replacing_the_file(downstream, tmp_path, s
     expect(on_screen(screen, "1 Selected")).to_be_visible()
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
+    screen.get_by_role("button", name="Download").click()
     with screen.expect_request(re.compile(r"/api/ui/download$")) as sent:
-        screen.get_by_role("button", name="Download").click()
+        screen.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
     assert sent.value.post_data_json["replace"] is True  # a download that replaces the file, not one beside it
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
     expect(pick(screen, "Episode 1")).to_have_count(0)  # queued: no longer to pick
@@ -299,6 +300,7 @@ def test_downloading_every_tick_keeps_focus_on_the_screen(downstream, tmp_path, 
     page.reload()
     page.get_by_role("button", name="Select All of Harbor Lights").click()
     page.get_by_role("button", name="Download").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
     wait_until(lambda: jobs_for(server, "S01E01") or jobs_for(server, "S01E02"), 15)
     expect(page.get_by_role("heading", name="Upgrades", level=1)).to_be_focused()
 
@@ -415,6 +417,7 @@ def test_a_download_refused_part_way_says_what_was_queued(downstream, tmp_path, 
     pick(page, "Episode 1").check()
     page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
     page.get_by_role("button", name="Download").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
     expect(on_screen(page, "Not Queued")).to_be_visible()
     expect(on_screen(page, FULL)).to_be_visible()
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {FULL}")
@@ -444,6 +447,7 @@ def test_each_series_sends_its_finds_files_and_a_file_changed_since_is_said(down
     pick(page, "Episode 1").check()
     page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
     page.get_by_role("button", name="Download").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
     expect(on_screen(page, CHANGED)).to_be_visible()
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {CHANGED}")
     assert asked == [
@@ -451,6 +455,36 @@ def test_each_series_sends_its_finds_files_and_a_file_changed_since_is_said(down
         {"episodeIds": [2001], "replace": True, "episodeFileIds": {"2001": 2501}},
     ]  # each series' own
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
+
+
+def test_upgrades_asks_before_replacing_and_sends_the_files_it_listed(downstream, tmp_path, page):
+    # #248: the picked episodes listed before any file on disk is replaced; Cancel sends nothing
+    server = downstream(both(upgradable(tmp_path)))
+    server.log_in(page)
+    checked(server, page)
+    asked = []
+    page.on("request", lambda r: r.url.endswith("/api/ui/download") and asked.append(r.post_data_json))
+    page.route(re.compile(r"/api/upgrades$"), with_files)
+    page.goto(f"{server.url}/#/downloads/upgrades")
+    pick(page, "Episode 1").check()
+    page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
+    page.get_by_role("button", name="Download").click()
+    confirm = page.get_by_role("alertdialog", name="Upgrade 2 Episodes?")
+    expect(confirm).to_contain_text(
+        "Upgrades the file on disk of Harbor Lights S01E01 Episode 1, The Long Field S01E01 Episode 1."
+    )
+    confirm.get_by_role("button", name="Cancel").click()
+    expect(confirm).to_have_count(0)
+    page.wait_for_timeout(300)
+    assert not asked  # cancelled: no file replaced
+    expect(pick(page, "Episode 1")).to_be_checked()  # still picked, to send once confirmed
+    page.get_by_role("button", name="Download").click()
+    confirm.get_by_role("button", name="Upgrade").click()
+    expect(page.locator("#live")).to_have_text("2 episodes queued", timeout=15_000)
+    assert asked == [
+        {"episodeIds": [1001], "replace": True, "episodeFileIds": {"1001": 1501}},
+        {"episodeIds": [2001], "replace": True, "episodeFileIds": {"2001": 2501}},
+    ]  # the files listed when it asked
 
 
 def test_upgrades_and_quality_that_fail_to_load_try_again(downstream, tmp_path, page):

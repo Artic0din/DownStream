@@ -4276,6 +4276,37 @@ def test_a_live_stream_marks_each_change_to_the_waiting_queue_which_its_cards_le
     ]
 
 
+def test_a_live_stream_marks_each_movie_import_that_ends_after_its_queues_mark(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web, auth, _ = live_stream_app(tmp_path, monkeypatch)
+    waiting: dict = {}
+    monkeypatch.setattr(web.sonarr_sync, "waiting", waiting)
+    monkeypatch.setattr(web.movies, "imports_ended", 0)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            stream = await client.get("/api/runs/live")
+            events = [await next_event(stream)]
+            web.movies.imports_ended = 1  # Radarr has the file now: no card starts or ends
+            events.append(await next_event(stream))
+            waiting["waiting-1004"] = {}  # an episode queued too: both marks
+            events.append(await next_event(stream))
+            mark = events[2].split(b"\n")[0].removeprefix(b"id: ").decode()
+            back = await client.get("/api/runs/live", headers={"Last-Event-ID": mark})  # the browser back after a drop
+            return events + [await next_event(back)], mark
+
+    events, mark = asyncio.run(go())
+    assert mark.endswith("~1") and len(mark) == 18
+    assert events == [
+        b"data: []\n\n",
+        b"id: ~1\ndata: []\n\n",
+        f"id: {mark}\ndata: []\n\n".encode(),
+        b"data: []\n\n",
+    ]
+
+
 def test_a_live_stream_marks_a_queue_changed_to_one_with_the_same_crc32(tmp_path, monkeypatch):
     from aiohttp.test_utils import TestClient, TestServer
 
@@ -5464,6 +5495,51 @@ def test_a_session_cookie_copied_before_logging_out_is_refused_after(tmp_path, m
             return (await (await client.get("/api/session")).json())["logged_in"]
 
     assert asyncio.run(go()) is False
+
+
+def logout_with(web, cookie):
+    """(status, body, the Set-Cookie Max-Age for the session cookie) of one POST /api/logout."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            resp = await client.post("/api/logout", headers={"X-DownStream": "1"}, cookies={web.SESSION_COOKIE: cookie})
+            return resp.status, await resp.text(), resp.cookies[web.SESSION_COOKIE]["max-age"]
+
+    return asyncio.run(go())
+
+
+def test_logout_saves_the_revocation_and_clears_the_cookie(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("pw"), "secret": "s"}})
+    cookie = web.session_value(web.read_auth())
+
+    status, body, max_age = logout_with(web, cookie)
+
+    assert (status, json.loads(body), max_age) == (200, {"logged_in": False}, "0")
+    assert cookie.rpartition(".")[2] in json.loads(web.LOGGED_OUT_FILE.read_text())
+
+
+def test_logout_says_so_when_the_revocation_cannot_be_saved(tmp_path, monkeypatch, capsys):
+    # Only this browser's cookie goes: a copy of it still works until it expires, so the answer is not a plain success
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("pw"), "secret": "s"}})
+    cookie = web.session_value(web.read_auth())
+    real_write = web.write_atomic
+
+    def disk_full(path, *args, **kwargs):
+        if path == web.LOGGED_OUT_FILE:
+            raise OSError(28, "No space left on device")
+        return real_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(web, "write_atomic", disk_full)
+
+    status, body, max_age = logout_with(web, cookie)
+
+    assert (status, body, max_age) == (503, web.LOGOUT_NOT_SAVED, "0")
+    assert "this browser" in body and "until it expires" in body and "Sign Out Other Devices" in body
+    assert not web.LOGGED_OUT_FILE.exists()
+    assert "Logout: could not save the sign-out: [Errno 28] No space left on device" in capsys.readouterr().out
 
 
 def test_a_session_cookie_with_a_non_ascii_digit_is_refused_not_a_500(tmp_path, monkeypatch):
@@ -14486,6 +14562,7 @@ def test_languages_lists_files_without_an_accepted_or_the_preferred_audio(tmp_pa
         and found[12]["forced"] == ["fr"]
     )
     assert found[13]["lacks"] == "accepted" and found[13]["audio"] == ["de"]
+    assert found[13]["episodeFileId"] == 103  # the file Download Again may replace (#248)
     # a double episode: one file, two episodes of Sonarr's, each listed
     eps.append(
         {

@@ -6,6 +6,7 @@ const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
 const noRadarr = () => `<div class="titlebar"><h1 class="large" id="view-h">Movies</h1></div>${empty('play', 'Radarr Isn’t Set Up', '',
   '<a class="btn primary" href="#/settings/connections">Set Up Radarr</a>')}`;
 const cantLoad = e => failed('Movies', e.status === 502 ? 'Can’t Reach Radarr' : 'Can’t Load Movies', e.message);
+const ended = queue => queue.split('~')[1] || '';  // the imports ended, after the stream's mark of its queue (#257)
 
 /* ---------- The shelf ---------- */
 function tile(m) {
@@ -17,7 +18,7 @@ function tile(m) {
     <span class="sr">${esc([m.title, m.year, sub].filter(Boolean).join(', '))}</span><div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }
 function shelf(root) {
-  let q = '', status = '', movies = null, asked = 0;
+  let q = '', status = '', movies = null, asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h">Movies</h1></div><div class="fbar"><form class="search" role="search">${ic('search')}
     <input type="search" aria-label="Search Movies" placeholder="Search" autocomplete="off" spellcheck="false"></form><select class="btn sm" data-f aria-label="Show">
     ${Object.entries({ '': 'All', ...STATUS }).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></div><div data-body>${skeleton(3)}</div>`;
@@ -35,9 +36,11 @@ function shelf(root) {
     api('/api/movies').then(a => {
       if (now !== asked || !root.isConnected) return;
       if (!a.radarr) return paint(root, noRadarr());
-      movies = a.movies;
+      const first = seen === null;
+      seen = a.ended, movies = a.movies;
       draw();
-    }, e => now === asked && mine === turn && paint(root, cantLoad(e)));
+      if (first && last > seen) seen = last, load();  // an import that ended as /api/movies answered, told by the stream first (#257)
+    }, e => now === asked && mine === turn && !movies && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
   };
   root.addEventListener('submit', e => e.preventDefault());
   root.addEventListener('input', e => {
@@ -51,15 +54,17 @@ function shelf(root) {
     draw();
     root.querySelector('input').focus();
   });
-  let ids = null;  // the runs' ids: a download that starts or ends changes where a movie stands
-  const stop = live(cards => { const now = cards.map(c => c.id).join(); if (ids !== null && now !== ids) load(); ids = now; });
+  let ids = null;  // the runs' ids: a download that starts or ends changes where a movie stands, as does an import that ends
+  const stop = live((cards, queue) => { const now = cards.map(c => c.id).join(), more = (last = +ended(queue)) !== (seen ?? last);
+    if (more || ids !== null && now !== ids) { if (more) seen = last; load(); } ids = now; });
   load();
   return stop;
 }
 
 /* ---------- One movie ---------- */
-function movie(root, m) {
-  const u = m.setup, can = ['missing', 'held'].includes(m.status) && u.service, retry = !!m.why;
+function movie(root, m, u = m.setup) {  // u: the setup shown, what was typed when an import's end draws it again
+  const can = ['missing', 'held'].includes(m.status) && m.setup.service, retry = !!m.why, at = turn;
+  root.dataset.was = m.status + m.why;
   const svcs = [['', 'None'], ...[...new Set([...(S?.services || []), u.service].filter(Boolean))].sort().map(t => [t, svc(t)])];
   const ladders = [['', 'Same as Service'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const sel = (name, label, choices) => `<div class="fcell"><label for="mv-${name}">${label}</label><select class="field" id="mv-${name}" name="${name}">${
@@ -92,26 +97,35 @@ function movie(root, m) {
         m.setup = await api(`/api/movies/${m.tmdbId}`, { ...v, hold: form.hold.checked, skip: form.skip.checked }, 'PUT');
       } catch (error) { return refuse(button.parentElement, error.message); }
       say('Saved');
-      open(root, m.tmdbId);
+      open(root, m.tmdbId, false, at);
     });
   });
   root.querySelector('[data-dl]')?.addEventListener('click', e => busy(e.currentTarget, 'Downloading', async () => {
     try { await api(`/api/movies/${m.tmdbId}/download`, {}); } catch (error) { return refuse(root.querySelector('.hero'), error.message); }
     say(`${m.title} queued`);
-    open(root, m.tmdbId);
+    open(root, m.tmdbId, false, at);
   }));
 }
-function open(root, tmdb) {
-  const mine = turn;
+let asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
+function open(root, tmdb, again, mine = turn) {  // mine: the screen's turn, not the one its Save or Download ends in
+  const now = mine === turn ? ++asked : -1;
   return Promise.all([api('/api/movies'), state().catch(() => {})]).then(([a]) => {
-    if (mine !== turn || !root.isConnected) return;
-    const m = a.movies.find(x => x.tmdbId === +tmdb);
-    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m) : paint(root, failed('Movies', 'Can’t Find This Movie', 'Radarr doesn’t list it any more.'));
-  }, e => mine === turn && paint(root, cantLoad(e)));
+    if (mine !== turn || now !== asked || !root.isConnected) return;
+    const m = a.movies.find(x => x.tmdbId === +tmdb), form = root.querySelector('[data-setup]'), first = seen === null;
+    seen = a.ended;
+    if (again && m && root.dataset.was === m.status + m.why) return;  // another movie's import: nothing here changed
+    const typed = again && form && { ...values(form), hold: form.hold.checked, skip: form.skip.checked };
+    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m, typed || m.setup)
+      : paint(root, failed('Movies', 'Can’t Find This Movie', 'Radarr doesn’t list it any more.'));
+    if (first && last > seen) seen = last, open(root, tmdb, true);  // an import that ended as /api/movies answered, told by the stream first (#257)
+  }, e => mine === turn && now === asked && !again && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
 }
 
 export function render(root, { tmdb }) {
   if (!tmdb) return shelf(root);
   root.innerHTML = `<h1 class="sr" id="view-h">Movies</h1><div class="sk feature-sk" aria-hidden="true"></div>${skeleton(3)}`;
+  seen = null;
   open(root, tmdb);
+  // an import that ends after /api/movies answered: the movie shown as Radarr has it now, without leaving (#257)
+  return live((_, queue) => { if ((last = +ended(queue)) !== (seen ?? last)) seen = last, open(root, tmdb, true); });
 }

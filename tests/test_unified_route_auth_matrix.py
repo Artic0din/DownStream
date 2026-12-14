@@ -634,3 +634,67 @@ async def test_invalid_serve_limits_never_fall_back_to_unlimited_access(
         assert outcome.applied is False
         assert "serve.users.u.rate_limit" in (outcome.error or "")
         assert await health("issue89-quoted") == 200
+
+
+async def test_malformed_grants_refuse_their_key_instead_of_widening_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Issue #233: a grant that is not true, false or a list of tags refuses its key on startup and live sync."""
+    import yaml
+
+    from downstream.downloader.core import config as core_config_mod
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        core_config_mod.config,
+        "serve",
+        {
+            "api_secret": "master-secret",
+            "users": {
+                "issue233-int": {"username": "int", "server_cdm": 2},
+                "issue233-map": {"username": "map", "server_accounts": {"EXAMPLE": True}},
+                "issue233-str": {"username": "str", "server_vault": "false"},
+                "issue233-good": {"username": "good", "server_cdm": ["EXAMPLE"], "server_accounts": True},
+            },
+        },
+    )
+    app = create_app(
+        ui_routes=web_mod.UI_ROUTES,
+        v1_routes=web_mod.V1_ROUTES,
+        ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+        v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+        ui_security_headers=web_mod.security_headers,
+        serve_widevine=False,
+        serve_playready=False,
+        enable_dashboard=False,
+    )
+    assert set(app["config"]["users"]) == {"master-secret", "issue233-good"}
+
+    async with TestClient(TestServer(app)) as client:
+
+        async def health(key: str) -> int:
+            return (await client.get("/api/health", headers={"X-Secret-Key": key})).status
+
+        assert [await health(k) for k in ("issue233-int", "issue233-map", "issue233-str")] == [401, 401, 401]
+        assert await health("issue233-good") == 200
+
+        # 1. Live sync after an in-memory edit refuses a key whose grant breaks, and serves a fixed one again.
+        users = core_config_mod.config.serve["users"]
+        users["issue233-good"]["server_cdm"] = {"EXAMPLE": True}
+        users["issue233-int"]["server_cdm"] = True
+        app["_reload_serve_config"]()
+        assert await health("issue233-good") == 401
+        assert await health("issue233-int") == 200
+
+        # 2. A reload from disk names the grant and keeps the running config.
+        cfg_file = tmp_path / "downstream.yaml"
+        cfg_file.write_text(
+            yaml.safe_dump(
+                {"serve": {"api_secret": "master-secret", "users": {"k": {"username": "u", "server_accounts": 2}}}}
+            ),
+            encoding="utf-8",
+        )
+        outcome = app["server_runtime"].reload_from_path(cfg_file)
+        assert outcome.applied is False
+        assert "serve.users.u.server_accounts must be true, false or a list of service tags" in (outcome.error or "")
+        assert await health("issue233-int") == 200

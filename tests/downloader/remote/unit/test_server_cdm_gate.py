@@ -15,7 +15,6 @@ USERS = {
     "tier1key": {"username": "tier1"},
     "tier3key": {"username": "tier3", "server_cdm": True},
     "tier2key": {"username": "tier2", "server_cdm": ["example1"]},
-    "tier2strkey": {"username": "tier2str", "server_cdm": "example1"},
 }
 
 ENTITLEMENTS = [
