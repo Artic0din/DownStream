@@ -175,12 +175,16 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     expect(sign_in).to_be_visible()
     screen.get_by_label("Password").fill(PASSWORD)
     sign_in.click()
-    expect(nav(screen, "Downloads")).to_be_visible()
-    # A background request can already remove the link as soon as the session expires.
-    downloads = nav(screen, "Downloads").get_attribute("href")
-    assert downloads == "#/downloads"
+    downloads = nav(screen, "Downloads")
+    expect(downloads).to_have_attribute("href", "#/downloads")
+    # Only Downloads asks for leftovers. Hold other calls so a background 401 cannot sign us out first.
+    held = []
+    screen.route(f"{server.url}/api/**", lambda route: held.append(route))
+    screen.route(f"{server.url}/api/leftovers", lambda route: route.continue_())
     screen.context.clear_cookies()
-    screen.evaluate("hash => { location.hash = hash; }", downloads)
+    with screen.expect_response(f"{server.url}/api/leftovers") as refused:
+        downloads.click()
+    assert refused.value.status == 401
     expect(sign_in).to_be_visible()
 
 
