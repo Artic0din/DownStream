@@ -437,11 +437,14 @@ def import_movie(movie: dict, entry: dict, downloads: Path, url: str, key: str, 
     # kept until Radarr is seen to have the file, on the Radarr sent the scan
     change_state(coord, tmdb, pending={"old": old, "at": time.time(), "url": url})
     try:
-        command = wait_for_radarr(
-            url,
-            key,
-            radarr.downloaded_movies_scan(url, key, sonarr_sync.seen_by("radarr_downloads", folder)),
-        )
+        queued = radarr.downloaded_movies_scan(url, key, sonarr_sync.seen_by("radarr_downloads", folder))
+    except (requests.HTTPError, radarr.RadarrKeyError) as e:
+        # Radarr refused the scan (4xx), or it was never sent: nothing queued to check. A 5xx may have queued one
+        if isinstance(e, radarr.RadarrKeyError) or (e.response is not None and e.response.status_code < 500):
+            change_state(coord, tmdb, pending=None)
+        raise
+    try:
+        command = wait_for_radarr(url, key, queued)
     except ImportEnded:
         change_state(coord, tmdb, pending=None)  # the next sync scans what still waits again
         raise

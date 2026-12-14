@@ -844,6 +844,28 @@ def test_an_import_whose_poll_lost_radarr_after_it_started_shows_downloading_unt
 
 
 @responses.activate
+def test_a_scan_radarr_refused_or_may_have_queued_shows_failed_or_downloading(env):
+    sync, movies, downloads, _, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    waiting_file(downloads)
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    refused = responses.post(f"{URL}/api/v3/command", json={"message": "Path is invalid"}, status=400)
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, coord) is True
+    state = movies.read_state(coord)["603"]
+    # Radarr queued nothing: no scan to check, the failure shown with its Retry
+    assert not state.get("pending")
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", state["failed"]["why"])]
+
+    responses.remove(refused)
+    responses.post(f"{URL}/api/v3/command", body=requests.Timeout("read timed out"))
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, coord) is True
+    # Radarr may have queued the scan before the reply was lost: checked, never sent twice
+    assert movies.read_state(coord)["603"]["pending"]
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
+
+
+@responses.activate
 def test_a_retry_that_cant_start_keeps_the_last_failure(env, monkeypatch):
     sync, movies, _, _, _ = env
     coord = sync.COORDINATOR
