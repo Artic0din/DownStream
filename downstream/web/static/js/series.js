@@ -166,8 +166,10 @@ let nextOf = null, redraw = () => {};
 
 export function render(root) {
   const was = JSON.parse(sessionStorage.getItem('ds:series:state') || '{}'), sc = root.closest('.scroll');
-  let { q = '', filter = '', service = '' } = was, cards = [];
+  let { q = '', filter = '', service = '' } = was, cards = [], ready = false;
   view = was.view || 'grid';
+  const keep = () => sessionStorage.setItem('ds:series:state', JSON.stringify({ q, filter, service, view, scroll: ready ? sc.scrollTop : was.scroll || 0 }));
+  addEventListener('pagehide', keep);
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h">Series</h1><div class="tb-acts">
     <a class="jump" href="#not-managed" data-jump hidden></a>${searchBox('wide-only')}<button class="icon-btn narrow-only" type="button"
     data-open aria-label="Search" aria-expanded="${!!q}" aria-controls="series-box">${ic('search')}</button></div></div>
@@ -214,13 +216,19 @@ export function render(root) {
   const search = value => {
     q = value.trim();
     root.querySelectorAll('.search input').forEach(input => { input.value = value; });
+    if (q) {
+      const box = root.querySelector('#series-box');
+      if (box?.hidden) box.hidden = false, root.querySelector('[data-open]')?.setAttribute('aria-expanded', 'true');
+    }
     if (S) draw();
+    keep();
   };
   root.addEventListener('input', e => {
     const t = e.target;
     if (t.type === 'search') return search(t.value);
     t.matches('[data-f]') ? filter = t.value : service = t.value;
     draw();
+    keep();
   });
   root.addEventListener('click', e => {
     const t = e.target.closest('[data-open], [data-clear], [data-jump], [data-dl-series], [data-view], [data-signin]');
@@ -228,7 +236,8 @@ export function render(root) {
     if (t?.matches('[data-view]')) {
       view = view === 'list' ? 'grid' : 'list';
       t.setAttribute('aria-pressed', view === 'list');
-      return draw();
+      draw();
+      return keep();
     }
     if (t?.dataset.dlSeries) {
       const s = S.series.find(x => x.tvdbId === +t.dataset.dlSeries);
@@ -255,18 +264,20 @@ export function render(root) {
       filter = service = '';
       bar();
       search('');
-      [...root.querySelectorAll('.search input')].find(input => input.checkVisibility())?.focus();
+      ([...root.querySelectorAll('.search input')].find(input => input.checkVisibility()) || root.querySelector('[data-f]'))?.focus();
     }
   });
   const stop = liveRuns(c => {
     cards = c;
-    if (S) refresh();
+    if (S) (filter === 'need' ? draw : refresh)();
   });
   state().then(() => {
     if (!root.isConnected) return;
     bar();
     search(q);
-    sc.scrollTop = was.scroll;
+    sc.scrollTop = was.scroll || 0;
+    ready = true;
+    keep();
   }, e => mine === turn && paint(root, loadFailed(e)));
-  return () => { sessionStorage.setItem('ds:series:state', JSON.stringify({ q, filter, service, view, scroll: sc.scrollTop })); stop(); };
+  return () => { removeEventListener('pagehide', keep); keep(); stop(); };
 }

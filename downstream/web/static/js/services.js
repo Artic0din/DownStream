@@ -41,7 +41,7 @@ export function render(root) {
   }
 
   function status(t) {
-    const a = S.auth[t] || {}, check = S.checks.services[t];
+    const a = S.auth[t] || {}, check = S.checks.services[t], used = S.cookies.used.includes(t);
     const line = text => text ? `<div class="s">${esc(text)}</div>` : '';
     const signed = a.state === 'validated' && a.validated_at ? `Signed in ${day(a.validated_at)}` : a.state === 'anonymous' ? 'No sign-in needed' : '';
     if (check?.ok === false) {
@@ -50,6 +50,7 @@ export function render(root) {
     }
     if (a.needs_user_action) return `<div class="status warn">${glyph('warn', 'bang')}Needs Sign-In</div>`;
     if (check?.ok) return `<div class="status ok">${glyph('ok', 'check')}Passed · ${when(check.checked)}</div>${line(signed)}`;
+    if (!used) return `<div class="status ok">${glyph('ok', 'check')}Connected</div>${line(signed)}`;
     return `<div class="status">Not Checked</div>${line(signed)}`;
   }
 
@@ -80,7 +81,7 @@ export function render(root) {
     const group = (id, h, list) => list.length ? `<section aria-labelledby="${id}"><div class="sec"><h2 id="${id}">${h}</h2></div>
       <div class="svc-grid">${list.map(card).join('')}</div></section>` : '';
     const refused = S.downloader.proxy_refused;
-    paint(root, `${head(checkAll(S.checks.running ? 'running' : all.some(on) ? '' : 'off'))}<p class="fnote bad" data-err role="alert"></p>${refused ? `<div class="group proxies">
+    paint(root, `${head(checkAll(S.checks.running ? 'running' : S.cookies.used.length ? '' : 'off'))}<p class="fnote bad" data-err role="alert"></p>${refused ? `<div class="group proxies">
       <div class="banner">${glyph('warn lg', 'shield')}<div><div class="t">Downloader Refused Its Proxies</div><div class="s">${when(refused)}</div></div>
       <button class="btn sm" type="button" data-allow>Allow</button></div></div>` : ''}
       ${group('connected', 'Connected', all.filter(on))}${group('available', 'Available Services', all.filter(t => !on(t)))}${more}`);
@@ -137,9 +138,9 @@ export function render(root) {
     const form = d.querySelector('form'), to = home(t);
     d.addEventListener('close', async () => {
       if (d.returnValue !== 'ok' || !form.isConnected) return;
+      say('Cookies saved');
       if (to) return void (location.hash = to);
       await load(`[data-service="${t}"] [data-cookies]`);
-      say('Cookies saved');
     }, { once: true });
   }
 

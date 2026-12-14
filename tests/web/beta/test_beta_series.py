@@ -1255,6 +1255,7 @@ def test_the_library_is_as_it_was_left_when_back_from_a_series(downstream, tmp_p
     if not screen.get_by_role("search").first.is_visible():  # a phone opens its search
         screen.get_by_role("button", name="Search").click()
     screen.get_by_role("searchbox").locator("visible=true").fill("long")
+    screen.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(screen)
     screen.set_viewport_size({"width": screen.viewport_size["width"], "height": 300})  # short enough to scroll
     top = screen.locator(".scroll").evaluate("el => (el.scrollTop = 40, el.scrollTop)")
@@ -1289,3 +1290,37 @@ def test_a_service_waiting_on_a_sign_in_leads_there_and_back(downstream, tmp_pat
     sheet.get_by_role("button", name="Send").click()
     expect(page).to_have_url(re.compile(r"#/series$"), timeout=5_000)
     expect(heading(page, "Managed")).to_be_visible()
+
+
+def test_series_reload_preserves_filter_and_narrow_clear_focuses_select(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(f"{server.url}/#/series")
+    page.get_by_label("Show").select_option("miss")
+    page.get_by_role("button", name="List").click()
+    page.reload()
+    expect(page.get_by_label("Show")).to_have_value("miss")
+    expect(page.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+    page.get_by_label("Show").select_option("need")
+    expect(page.get_by_role("button", name="Clear Filters")).to_be_visible()
+    page.get_by_role("button", name="Clear Filters").click()
+    expect(page.get_by_label("Show")).to_be_focused()
+    expect(page.get_by_label("Show")).to_have_value("")
+
+
+def test_needs_attention_updates_when_live_prompt_arrives(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    live_card = {
+        "id": "run-prompt",
+        "tvdbId": 900001,
+        "series": "Harbor Lights",
+        "sxxeyy": "S01E03",
+        "prompt": {"id": "p1", "text": "Enter code", "service": "ATVP"},
+    }
+    page.route(
+        re.compile(r"/api/runs/live$"),
+        lambda route: route.fulfill(body=f"data: {json.dumps([live_card])}\n\n", content_type="text/event-stream"),
+    )
+    page.goto(f"{server.url}/#/series")
+    page.get_by_label("Show").select_option("need")
+    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()

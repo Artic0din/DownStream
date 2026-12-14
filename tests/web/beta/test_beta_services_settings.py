@@ -52,13 +52,18 @@ def test_services_without_a_managed_series_can_be_connected(downstream, tmp_path
     available, connected = (page.get_by_role("region", name=n) for n in ("Available Services", "Connected"))
     expect(available.get_by_role("region", name="Disney+")).to_be_visible()  # a fresh install: nothing connected yet
     expect(connected).to_have_count(0)
+    expect(page.get_by_role("button", name="Check All")).to_have_attribute("aria-disabled", "true")
     assert_accessible(page)
     available.get_by_role("region", name="Disney+").get_by_role("button", name="Sign In").click()
     expect(on_screen(page, said(page, "/api/downloader/authentication/DSNP", {}))).to_be_visible()  # the server's terms
     available.get_by_role("region", name="Apple TV+").get_by_role("button", name="Add Cookies").click()
     page.get_by_role("dialog").get_by_label("Cookies").fill(".tv.apple.com\tTRUE\t/\tTRUE\t2000000000\tsession\tbeta\n")
     page.get_by_role("dialog").get_by_role("button", name="Save").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
     expect(connected.get_by_role("region", name="Apple TV+")).to_be_visible()  # its cookies saved, it moves
+    expect(connected.get_by_role("region", name="Apple TV+")).to_contain_text("Connected")
+    expect(connected.get_by_role("region", name="Apple TV+")).not_to_contain_text("Not Checked")
+    expect(page.get_by_role("button", name="Check All")).to_have_attribute("aria-disabled", "true")
     expect(available.get_by_role("region", name="Apple TV+")).to_have_count(0)
     assert_accessible(page)
 
