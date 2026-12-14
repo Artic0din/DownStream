@@ -57,7 +57,7 @@ def test_schedule_core_path(downstream, tmp_path, screen):
     expect(up_next.get_by_text(re.compile(r"^Up Next · "))).to_be_visible()  # the next managed episode to come
     expect(up_next.get_by_text("S01E06 · Episode 6")).to_be_visible()
     expect(
-        screen.get_by_role("link", name=re.compile(r"The Long Field S01E06 · Episode 6 Not Managed"))
+        screen.get_by_role("link", name=re.compile(r"The Long Field S01E06 · Episode 6 Available to Manage"))
     ).to_be_visible()
     expect(
         screen.get_by_role("link", name=re.compile(r"Harbor Lights S01E07 · Episode 7 Season Finale"))
@@ -79,8 +79,8 @@ def test_schedule_core_path(downstream, tmp_path, screen):
     wait_until(lambda: server.config().get("hidden_series") == [900002])  # saved at once
     shown.get_by_role("button", name="Done").click()
     expect(screen.get_by_role("link", name=re.compile(r"The Long Field S01E06"))).to_have_count(0)
-    expect(screen.get_by_role("button", name="Hidden 1")).to_be_focused()
-    screen.get_by_role("button", name="Hidden 1").click()
+    expect(screen.get_by_role("button", name="Hidden Series 1")).to_be_focused()
+    screen.get_by_role("button", name="Hidden Series 1").click()
     expect(shown.get_by_role("switch", name="The Long Field")).not_to_be_checked()
     shown.get_by_role("switch", name="The Long Field").click()
     wait_until(lambda: server.config().get("hidden_series") == [])
@@ -205,7 +205,7 @@ def test_an_episode_waiting_to_import_is_not_up_next(downstream, tmp_path, scree
     expect(
         screen.get_by_role(
             "link",
-            name=re.compile(r"Harbor Lights S01E06 · Episode 6 Waiting to Import"),
+            name=re.compile(r"Harbor Lights S01E06 · Episode 6 Ready to Import"),
         )
     ).to_be_visible()
 

@@ -9,7 +9,7 @@ const named = (text, one = false) => {
   return typed.length && (!one || typed.length === 1) && names.every((name, i) => name !== typed[i]) ? names.join(', ') : '';
 };
 const missing = prefer => `When ${esc(named(prefer, true) || codes(prefer).join(', ') || 'Preferred Audio')} Is Missing`;
-const back = `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>`;
+const back = `<div class="navrow"><a class="back" href="#/settings/downloads">${ic('back')}Downloads</a></div>`;
 const head = () => `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Audio</h1>
   <button class="btn primary" form="f-audio" disabled>Save</button></div>`;
 const sec = (id, title) => `<div class="sec"><h2 id="${id}">${title}</h2></div>`;

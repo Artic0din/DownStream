@@ -17,7 +17,7 @@ export function render(root, { view }) {
 
 function tools(root) {
   let U, DS = null, dsNote = null, log = '', logErr = '', used = [], restarting = false, restartErr = '', alive = true;
-  root.innerHTML = `${back('#/settings', 'Settings')}${head('Downloader')}<div class="two flush"><div>${skeleton(4)}${sec('', 'Jobs')}${skeleton(2)}</div>
+  root.innerHTML = `${back('#/settings/connections', 'Connections')}${head('Downloader')}<div class="two flush"><div>${skeleton(4)}${sec('', 'Jobs')}${skeleton(2)}</div>
     <div>${sec('', 'Log')}<div class="group sk ulog-sk" aria-hidden="true"></div></div></div><span class="sr" role="status">Checking Downloader</span>`;
 
   const row = (label, trail, cls = '') => `<div class="cell"><span>${label}</span><span class="trail ${cls}">${trail}</span></div>`;
@@ -67,7 +67,7 @@ function tools(root) {
 
   function draw() {
     const local = U.mode === 'local';
-    const top = `${back('#/settings', 'Settings')}${head('Downloader', local ? `<button type="button" class="btn" data-restart ${restarting ? 'disabled' : ''}>${restarting
+    const top = `${back('#/settings/connections', 'Connections')}${head('Downloader', local ? `<button type="button" class="btn" data-restart ${restarting ? 'disabled' : ''}>${restarting
       ? working('Restarting') : `${ic('retry')}Restart`}</button>` : '')}${restartErr ? banner('bad', 'x', 'Not Restarted', esc(restartErr)) : ''}`;
     if (!U.ok || U.error) {
       return paint(root, `${top}${empty('alert', 'Can’t Reach Downloader', U.error, '<button type="button" class="btn primary" data-again>Try Again</button>', true)}`);

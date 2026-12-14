@@ -180,8 +180,8 @@ def test_an_import_refused_shows_the_servers_words_on_its_row(downstream, tmp_pa
     answer(screen, "leftovers/import", DOWNLOADING, status=409)
     downloads(downstream, tmp_path, screen, seed=True)
     if screen.viewport_size["width"] == 390:
-        screen.get_by_role("link", name=re.compile("Waiting to Import")).click()
-    waiting = screen.get_by_role("region", name="Waiting to Import")
+        screen.get_by_role("link", name=re.compile("Ready to Import")).click()
+    waiting = screen.get_by_role("region", name="Ready to Import")
     waiting.get_by_role("button", name="Import Harbor Lights S01E02").click()
     expect(waiting.get_by_text(DOWNLOADING)).to_be_visible()
     expect(waiting.get_by_role("button", name="Import Harbor Lights S01E02")).not_to_have_attribute(
@@ -714,12 +714,12 @@ def test_waiting_to_import_sits_where_the_design_puts_it(downstream, tmp_path, s
     answer(screen, "runs", [LIVE[0], FAILED])
     downloads(downstream, tmp_path, screen, seed=True)
     if screen.viewport_size["width"] == 390:  # its link, a section's gap above Now
-        link = screen.get_by_role("link", name=re.compile("^Waiting to Import"))
+        link = screen.get_by_role("link", name=re.compile("^Ready to Import"))
         assert link.evaluate("a => getComputedStyle(a.parentElement).marginTop") == "32px"
         assert link.bounding_box()["y"] < screen.get_by_role("heading", name="Now", exact=True).bounding_box()["y"]
     else:  # beside Now, level with it
         now, waiting = (
-            screen.get_by_role("heading", name=n, exact=True).bounding_box()["y"] for n in ("Now", "Waiting to Import")
+            screen.get_by_role("heading", name=n, exact=True).bounding_box()["y"] for n in ("Now", "Ready to Import")
         )
         assert now == waiting
 
@@ -775,7 +775,7 @@ def test_the_details_the_design_draws(downstream, tmp_path, wide):
     row.hover()
     assert row.evaluate("r => getComputedStyle(r).backgroundColor") != "rgba(0, 0, 0, 0)"
     wide.get_by_role("button", name="Import Harbor Lights S01E02").click()
-    note = wide.get_by_role("region", name="Waiting to Import").get_by_text(DOWNLOADING)
+    note = wide.get_by_role("region", name="Ready to Import").get_by_text(DOWNLOADING)
     expect(note).to_be_visible()
     assert note.evaluate("n => getComputedStyle(n).marginTop") == "10px"
     wide.set_viewport_size({"width": 390, "height": 844})
@@ -843,17 +843,17 @@ def test_a_phone_puts_what_needs_the_user_and_its_tools_above_history(downstream
     main = page.get_by_role("main")
     order = [
         main.get_by_role("region", name=ASKING["prompt"]["text"]),
-        main.get_by_role("link", name=re.compile("^Waiting to Import")),
-        main.get_by_role("link", name="Languages, 2 need you"),
+        main.get_by_role("link", name=re.compile("^Ready to Import")),
         main.get_by_role("heading", name="Now", exact=True),
         main.get_by_role("heading", name="Queued", exact=True),
         main.get_by_role("link", name="Catch-Up"),
+        main.get_by_role("link", name="Languages, 2 need you"),  # in the sidebar's order (#196)
         main.get_by_role("link", name="Stats"),
         main.get_by_role("heading", name="History", exact=True),
     ]
     tops = [place.bounding_box()["y"] for place in order]
     assert tops == sorted(tops), tops
-    expect(main.get_by_role("link", name=re.compile("^Languages"))).to_have_count(1)  # once, where it needs the user
+    expect(main.get_by_role("link", name=re.compile("^Languages"))).to_have_count(1)  # once, with its badge
     assert_accessible(page)
 
 
@@ -872,16 +872,16 @@ def test_a_phone_puts_what_needs_the_user_and_its_tools_above_history(downstream
             "Review Import",
             "#/downloads/waiting",
         ),
-        ({"cause": "No space left on device"}, "Review Storage", "#/settings"),
-        ({"cause": "Download failed", "failure_stage": "storage"}, "Review Storage", "#/settings"),
-        ({"cause": "Only 1 GB left; room kept free exceeded"}, "Review Storage", "#/settings"),
+        ({"cause": "No space left on device"}, "Review Storage", "#/settings/downloads"),
+        ({"cause": "Download failed", "failure_stage": "storage"}, "Review Storage", "#/settings/downloads"),
+        ({"cause": "Only 1 GB left; room kept free exceeded"}, "Review Storage", "#/settings/downloads"),
         (
             {
                 "cause": "Only 2.1 GB free in /downloads, less than the 10 GB to keep free",
                 "detail": "Make room in the downloads folder",
             },
             "Review Storage",
-            "#/settings",
+            "#/settings/downloads",
         ),
         ({"cause": "S01E03 on ATVP is another episode, by its title"}, "Review Numbering", "#/series/900001/setup"),
         ({"cause": "Title unmatched"}, "Review Numbering", "#/series/900001/setup"),
@@ -910,7 +910,7 @@ def test_a_failed_run_offers_the_step_that_fixes_it(downstream, tmp_path, page, 
     answer(page, "ui/download", {"outcome": "added"})
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     main = page.get_by_role("main")
-    expect(main.get_by_role("link", name="Diagnostic")).to_be_visible()
+    expect(main.get_by_role("link", name="Download Diagnostic Report")).to_be_visible()
     for other in ("Sign In", "Review Import", "Review Storage", "Review Numbering", "Retry Later", "Enter Code"):
         if other != action:
             expect(main.get_by_text(other, exact=True)).to_have_count(0)

@@ -53,7 +53,7 @@ def test_where_to_watch_fills_in_set_up_and_saves_nothing_by_itself(downstream, 
 
     screen.get_by_role("button", name="Check").click()
     expect(on_screen(screen, re.compile(r"\d+ episodes"))).to_be_visible()  # the probe found it there
-    screen.get_by_role("button", name="Manage Series").click()
+    screen.get_by_role("button", name="Start Managing").click()
     managed = lambda: server.config()["series"].get(900002) or {}
     wait_until(lambda: (managed().get("service"), managed().get("title")) == ("ATVP", ADDRESS))
 

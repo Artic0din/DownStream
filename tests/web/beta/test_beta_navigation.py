@@ -14,15 +14,15 @@ from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, ric
 
 FIVE = ["Series", "Schedule", "Downloads", "Services", "Settings"]
 UNDER = {
-    "Downloads": ["Catch-Up", "Upgrades", "Stats"],
+    "Downloads": ["Catch-Up", "Upgrades", "Languages", "Stats"],
     "Services": ["Devices"],
-}  # the sidebar's only
+}  # the sidebar's; a phone lists the same inside each section (#196)
 # a route, the place the sidebar marks for it and the one the tab bar marks (not Catch-Up: on a phone its selection bar stands in for the tab bar)
 PLACES = [
     ("#/series", "Series", "Series"),
     ("#/series/900001/episodes", "Series", "Series"),
     ("#/schedule", "Schedule", "Schedule"),
-    ("#/downloads/languages", "Downloads", "Downloads"),
+    ("#/downloads/languages", "Languages", "Downloads"),
     ("#/services/devices", "Devices", "Services"),
     ("#/settings/quality/new", "Settings", "Settings"),
     ("#/settings/downloader/yaml", "Settings", "Settings"),
@@ -33,6 +33,8 @@ PLACES = [
     ("#/settings", "Settings", "Settings"),
     ("#/settings/audio", "Settings", "Settings"),
     ("#/settings/backups", "Settings", "Settings"),
+    ("#/settings/connections", "Settings", "Settings"),
+    ("#/settings/account", "Settings", "Settings"),
 ]
 TITLES = [
     "Series",
@@ -49,6 +51,8 @@ TITLES = [
     "Settings",
     "Audio",
     "Backups",
+    "Connections",
+    "Account & Security",
 ]
 
 
@@ -317,7 +321,7 @@ def test_settings_opens_with_no_audio_languages_saved(downstream, tmp_path, scre
     config["settings"]["audio_accept"] = False  # as a restored backup can hold it
     server = downstream(config)
     server.log_in(screen)
-    screen.goto(f"{server.url}/#/settings")
+    screen.goto(f"{server.url}/#/settings/downloads")
     expect(screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Audio\b"))).to_be_visible()
 
 
@@ -345,29 +349,27 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
     ask_audio()
     screen.goto(f"{server.url}/#/downloads")
     rows = screen.get_by_role("navigation", name="More downloads")
-    if wide(screen):  # the sidebar lists them
-        expect(screen.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
+    expect(screen.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
+    if wide(screen):  # the sidebar lists them, Languages with what waits on the user
         expect(rows).to_be_hidden()
-        jump = screen.get_by_role("main").get_by_role(
-            "link", name="Languages, 1 needs you"
-        )  # the one place the sidebar doesn't list
-        expect(jump).to_have_attribute("href", "#/downloads/languages")
-        expect(jump.get_by_text("1", exact=True)).to_be_visible()
+        languages = nav(screen).get_by_role("link", name="Languages, 1 needs you")
+        expect(languages).to_have_attribute("href", "#/downloads/languages")
+        expect(languages.get_by_text("1", exact=True)).to_be_visible()
+        expect(screen.get_by_role("main").get_by_role("link", name=re.compile("^Languages"))).to_have_count(0)
         assert_accessible(screen)
-    else:
-        attn = screen.get_by_role("navigation", name="Needs attention")
-        expect(attn.get_by_role("link", name=re.compile(r"^Languages, 1 needs you"))).to_have_attribute(
-            "href", "#/downloads/languages"
-        )
-        expect(attn.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
-        for name, href in [
-            ("Catch-Up", "catchup"),
-            ("Upgrades", "upgrades"),
-            ("Stats", "stats"),
-        ]:
-            expect(rows.get_by_role("link", name=re.compile(rf"^{name}"))).to_have_attribute(
-                "href", f"#/downloads/{href}"
-            )
+    else:  # the same places in the same order
+        expect(rows.get_by_role("link")).to_have_count(4)
+        for i, (name, href) in enumerate(
+            [
+                ("Catch-Up", "catchup"),
+                ("Upgrades", "upgrades"),
+                ("Languages, 1 needs you", "languages"),
+                ("Stats", "stats"),
+            ]
+        ):
+            expect(rows.get_by_role("link").nth(i)).to_have_accessible_name(name)
+            expect(rows.get_by_role("link").nth(i)).to_have_attribute("href", f"#/downloads/{href}")
+        expect(rows.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
         assert_accessible(screen)
         rows.get_by_role("link", name="Upgrades").click()
         expect(screen.get_by_role("heading", name="Upgrades", level=1)).to_be_visible()
@@ -377,18 +379,29 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
     devices = screen.get_by_role("navigation", name="More services").get_by_role("link", name="Devices")
     expect(devices).to_be_hidden() if wide(screen) else expect(devices).to_have_attribute("href", "#/services/devices")
 
-    place(screen, "Settings").click()
+    place(screen, "Settings").click()  # an index of its places, on a phone as on a wide screen
     main = screen.get_by_role("main")
-    for name, href, shows in [
-        ("Tools and Log", "downloader", ""),
-        ("Quality", "quality", "Off"),
-        ("Audio", "audio", "English, French"),
-        ("Automatic Backups", "backups", "Every 1 Day"),
+    places = main.get_by_role(
+        "link", name=re.compile(r"^(Connections|Downloads|Automation|Maintenance|Account & Security)\b")
+    )
+    expect(places).to_have_count(5)
+    for part, name, href, shows in [
+        ("Connections", "Tools and Log", "downloader", ""),
+        ("Downloads", "Quality", "quality", "Off"),
+        ("Downloads", "Audio", "audio", "English, French"),
+        ("Automation", "Notifications", "notifications", ""),
+        ("Maintenance", "Automatic Backups", "backups", "Every 1 Day"),
     ]:
+        main.get_by_role("link", name=re.compile(rf"^{part}\b")).click()
         row = main.get_by_role("link", name=re.compile(rf"^{name}\b"))
         expect(row).to_have_attribute("href", f"#/settings/{href}")
         expect(row).to_have_text(re.compile(rf"^\s*{name}\s*{shows}\s*$"))
-    assert_accessible(screen)
+        assert_accessible(screen)
+        main.get_by_role("link", name="Settings", exact=True).click()
+    main.get_by_role("link", name=re.compile(r"^Downloads\b")).click()
     main.get_by_role("link", name=re.compile("^Quality")).click()
     expect(screen.get_by_role("heading", name="Quality", level=1)).to_be_visible()  # built (#458)
     expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Settings")
+    main.get_by_role("link", name="Downloads", exact=True).click()  # back to the place it is in
+    expect(screen.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
+    expect(screen).to_have_url(re.compile(r"#/settings/downloads$"))

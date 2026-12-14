@@ -247,7 +247,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
     ${field('bc_days', 'Days (mon, tue...)', { value: bcDaysVal, attrs: 'placeholder="mon, thu"' })}
     ${field('bc_per', 'Episodes per Evening', { value: bc.per_evening ? String(bc.per_evening) : '', type: 'number', attrs: 'min="1" max="9"' })}
     ${field('bc_gap', 'Minutes Between Episodes', { value: bc.gap ? String(bc.gap) : '', type: 'number', attrs: 'min="0" max="600"' })}</div></div>
-    <div class="adv-sec"><h3>Quality & Audio</h3><div class="group">${sel('ladder', 'Quality Ladder', ladders, u.ladder)}
+    <div class="adv-sec"><h3>Quality & Audio</h3><div class="group">${sel('ladder', 'Quality Priority', ladders, u.ladder)}
     ${tog('skip_upgrades', 'Skip Quality Upgrades', !!u.skip_upgrades)}
     ${sel('download_only', 'Download Only', [['', 'Inherit Global'], ['true', 'Download Only'], ['false', 'Import to Sonarr']], dlOnlyVal)}
     ${field('audio_accept', 'Accepted Audio Languages', { value: u.audio_accept || '', attrs: 'placeholder="en, fr"' })}
@@ -383,7 +383,7 @@ function detail(root, s, u, watch) {
     <div data-col="right"><div class="sec"><h2>Service</h2></div><div data-ask></div><div class="group">
     <a class="cell" href="#/series/${s.tvdbId}/setup"><div><div class="t">Service</div><div class="s ell">${esc(String(u.title).replace(/^https?:\/\//, ''))}</div></div>
     <span class="trail">${esc(svc(u.service))}${ic('chev', 'chev')}</span></a><div class="cell"><div data-listing><i class="sk"></i><i class="sk"></i></div>
-    <div class="trail svc-acts"><button class="btn sm" type="button" data-check>Check</button>
+    <div class="trail svc-acts"><button class="btn sm" type="button" data-check>Check Episodes</button>
     <button class="btn sm danger" type="button" data-stop>Stop Managing</button></div></div>
     <button class="cell go" type="button" data-ser-settings><span>Series Settings</span><span class="trail">${ic('chev', 'chev')}</span></button></div>
     <div data-k="missing"></div></div></div>`);
@@ -633,13 +633,13 @@ function setUp(root, s, u) {
       <div><div class="t">${esc(r.title)}</div><div class="s clamp2">${esc([r.label, r.description].filter(Boolean).join(' · '))}</div></div><span></span></label>`)
       .join('')}</fieldset>` : `<p class="quiet">No Results for “${esc(st.query)}”</p>`}`;
     const found = p?.titles.length ? `<div class="t">${listed(p.titles)}</div>` : `<div class="status warn">${glyph('warn', 'alert')}No Episodes Found</div>`;
-    fill(right, !p ? `${results}${checkable() ? '<div class="stack"><button class="btn primary block lg" type="button" data-check>Check</button></div>' : ''}`
+    fill(right, !p ? `${results}${checkable() ? '<div class="stack"><button class="btn primary block lg" type="button" data-check>Check Episodes</button></div>' : ''}`
       : `<div class="sec"><h2>On ${on()}</h2></div><div class="group"><div class="cell"><div>${found}
       <div class="s">${esc(p.series || '')}</div></div>${p.titles.length ? `<div class="trail">${glyph('ok', 'check')}<span class="sr">Found</span></div>` : ''}</div></div>
       ${pairs.length ? `<div class="sec"><h2>Numbering</h2></div><div class="group"><div class="cell"><div>${pairs.map(([a, b]) =>
         `Sonarr season ${esc(a)} is season ${esc(b)} on ${on()}`).join('<br>')}</div><div class="trail">${st.accept ? `<span class="status ok">${glyph('ok', 'check')}Accepted</span>`
         : '<button class="btn sm" type="button" data-accept>Accept</button>'}</div></div></div>` : ''}
-      <div class="stack"><button class="btn primary block lg" type="button" data-save>${u ? 'Save' : 'Manage Series'}</button></div>`);
+      <div class="stack"><button class="btn primary block lg" type="button" data-save>${u ? 'Save' : 'Start Managing'}</button></div>`);
   };
   const changed = () => { st.probe = null; draw(); };  // a check is of the service and page it asked about
   draw();

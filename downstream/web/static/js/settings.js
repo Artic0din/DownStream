@@ -17,7 +17,13 @@ const row = (act, label, trail = '') => `<button class="cell go" type="button" d
 const MODES = { remote: ['downloader_url', 'downloader_api_key', 'downloader_downloads'], local: ['downloader_command'] };
 const passed = a => `<span class="status ok">${glyph('ok', 'check')}${esc(connected(a))}</span>`;
 
+// The index's five places (#196): each draws its own sections only when opened
+const PARTS = [['connections', 'Connections'], ['downloads', 'Downloads'], ['automation', 'Automation'], ['maintenance', 'Maintenance'],
+  ['account', 'Account & Security']];
+const drafts = {};  // a place's unsaved edits while the user is elsewhere: the index marks it, and opening it again puts them back
+
 function modes(form) {
+  if (!form.downloader_mode) return;
   for (const [mode, names] of Object.entries(MODES)) names.forEach(name => { form[name].closest('.fcell').hidden = form.downloader_mode.value !== mode; });
 }
 
@@ -59,11 +65,14 @@ function needs(d, ready = () => true) {
   return check;
 }
 
-export function render(root) {
-  let config, session, services = [], serviceNames = {}, alive = true;
-  const svcLabel = tag => serviceNames[tag] || tag;
-  root.innerHTML = `${title}<div class="two"><div>${sec('', 'Sonarr')}${skeleton(3)}${sec('', 'Downloader')}${skeleton(3)}</div>
-    <div>${sec('', 'Account')}${skeleton(2)}</div></div><span class="sr" role="status">Loading settings</span>`;
+export function render(root, { part }) {
+  let config, session, services = [], serviceNames = {}, alive = true, pending = drafts[part];
+  delete drafts[part];
+  const svcLabel = tag => serviceNames[tag] || tag, name = PARTS.find(([p]) => p === part)?.[1] || 'Settings';
+  const back = part ? `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>` : '';
+  const head = part ? `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">${esc(name)}</h1></div>` : title;
+  root.innerHTML = `${head}${part ? `<div class="two"><div>${skeleton(4)}</div><div>${skeleton(2)}</div></div>` : skeleton(PARTS.length)}
+    <span class="sr" role="status">Loading settings</span>`;
   // A failure under the heading, in the server's words: an alert, so it is heard
   const oops = error => { root.querySelector('[data-err]').innerHTML = `${ic('alert')}${esc(error.message)}`; };
 
@@ -86,7 +95,18 @@ export function render(root) {
     if (on) (group.querySelector(`[data-act="${on}"]`) || root.querySelector('h1')).focus();
   }
 
+  const quality = C => C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off';
+  const audio = C => String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', ');
+  const backups = C => C.backup_every_days ? `Every ${C.backup_every_days} ${C.backup_every_days === 1 ? 'Day' : 'Days'}` : 'Off';
+  // What differs from the saved config, to keep while the user is elsewhere; null when nothing does
+  function draft(form) {
+    const fields = edits(form, config.settings), routes = workerRoutes(form, config);
+    return Object.keys(fields).length || Object.keys(routes).length ? { fields, routes: Object.fromEntries([...form.querySelectorAll('[data-svc-worker]')]
+      .filter(el => el.dataset.svcWorker in routes).map(el => [el.dataset.svcWorker, el.value])) } : null;
+  }
+
   function draw(health) {
+    if (!part) return index(health);
     const C = config.settings;
     const put = (name, label, { of = '', attrs = '', ...o } = {}) => field(name, label,
       { value: C[name] ?? '', attrs: `autocomplete="off" spellcheck="false" ${of ? `aria-label="${of} ${label}"` : ''} ${attrs}`, ...o });
@@ -110,9 +130,9 @@ export function render(root) {
     const svcWorkers = hasWorkers && services.length ? services.map((t, i) => `<div class="fcell">
       <label for="wk-svc-${i}">${esc(svcLabel(t))}</label><select class="field" id="wk-svc-${i}"
       data-svc-worker="${esc(t)}">${workerOpts(config.service_defaults?.[t]?.worker || '')}</select></div>`).join('') : '';
-    paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>
-      <section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
-        ${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
+    const parts = {
+      connections: [`<section aria-labelledby="set-sonarr">${sec('set-sonarr', 'Sonarr', ok('sonarr'))}<div class="group">
+        ${put('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}${key('sonarr_api_key', 'Sonarr')}${put('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
         ${put('sonarr_name', 'Instance Name', { of: 'Sonarr' })}${put('sonarr_public_url', 'Browser Address', { type: 'url', of: 'Sonarr' })}
         ${test('sonarr', 'Sonarr')}<button class="cell go" type="button" data-connect-sonarr><span>Set Up Instant Updates</span>
         <span class="trail">${ic('chev', 'chev')}</span></button>${extraSonarrs}<button class="cell go" type="button" data-sonarr-edit="-1"><span>Add Sonarr Instance</span>
@@ -124,48 +144,74 @@ export function render(root) {
         ${put('downloader_downloads', 'Downloads Folder', { of: 'Downloader', attrs: `placeholder="${esc(C.downloads)}"` })}
         ${put('downloader_command', 'Command', { attrs: 'placeholder="downloader"' })}
         ${put('cookies_dir', 'Cookies Folder')}${put('cache_dir', 'Cache Folder')}${put('downloader_config_dir', 'Config Folder')}
-        ${test('downloader', 'Downloader')}${goRow('#/settings/downloader', 'Tools and Log')}</div></section>
-      <section aria-labelledby="set-workers">${sec('set-workers', 'Workers')}<div class="group">${workers}
+        ${test('downloader', 'Downloader')}${goRow('#/settings/downloader', 'Tools and Log')}</div></section>`,
+      `<section aria-labelledby="set-workers">${sec('set-workers', 'Workers')}<div class="group">${workers}
         <button class="cell go" type="button" data-worker-edit="-1"><span>Add Worker</span><span class="trail">${ic('plus')}</span></button>
         </div></section>
       ${svcWorkers ? `<section aria-labelledby="set-wk-svc">${sec('set-wk-svc', 'Service Routing')}
-        <div class="group">${svcWorkers}</div></section>` : ''}
-      <section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}
+        <div class="group">${svcWorkers}</div></section>` : ''}`],
+      downloads: [`<section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}
+        ${put('min_free_gb', 'Minimum Free Disk (GB)', { type: 'number', attrs: 'min="0" max="100000"' })}
         ${key('tmdb_api_key', '', 'TMDB API Key')}${put('country', 'Country', { attrs: 'maxlength="2" placeholder="AU"' })}
-        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}${goRow('#/settings/notifications', 'Notifications')}</div></section>
-      <section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
-        ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off')}</span>`)}
-        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', '))}</span>`)}
-        ${goRow('#/settings/options', 'Download Options', Object.keys(config.defaults || {}).length ? `${Object.keys(config.defaults).length} flags` : '')}</div></section>
-    </div><div>
-      <section aria-labelledby="set-auto">${sec('set-auto', 'Automation')}<div class="group">
+        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}</div></section>`,
+      `<section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
+        ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(quality(C))}</span>`)}
+        ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(audio(C))}</span>`)}
+        ${goRow('#/settings/options', 'Download Options', Object.keys(config.defaults || {}).length ? `${Object.keys(config.defaults).length} flags` : '')}</div></section>`],
+      automation: [`<section aria-labelledby="set-auto">${sec('set-auto', 'Syncing')}<div class="group">
         ${put('sync_every_hours', 'Sync Every (hours)', { type: 'number', attrs: 'min="1" max="24"' })}
         ${put('auto_days', 'Auto-Download Window (days)', { type: 'number', attrs: 'min="1" max="90"' })}
-        ${put('burst_every_seconds', 'Burst Check (seconds)', { type: 'number', attrs: 'min="10" max="600"' })}
-        ${put('burst_minutes', 'Burst Duration (minutes)', { type: 'number', attrs: 'min="1" max="120"' })}
+        ${put('burst_every_seconds', 'Frequent Release Checks (seconds)', { type: 'number', attrs: 'min="10" max="600"' })}
+        ${put('burst_minutes', 'Frequent Release Checks For (minutes)', { type: 'number', attrs: 'min="1" max="120"' })}
         ${put('late_warning_hours', 'Late Warning (hours)', { type: 'number', attrs: 'min="0" max="720"' })}
         ${put('downloads_at_once', 'Downloads at Once', { type: 'number', attrs: 'min="0" max="10"' })}
-        ${put('min_free_gb', 'Minimum Free Disk (GB)', { type: 'number', attrs: 'min="0" max="100000"' })}
-        ${put('leftovers_days', 'Keep Leftovers (days)', { type: 'number', attrs: 'min="0" max="365"' })}
-        ${tog('release_learn', 'Learn Release Times')}
+        ${tog('release_learn', 'Learn Release Times')}</div></section>`,
+      `<section aria-labelledby="set-win">${sec('set-win', 'Download Window')}<div class="group">
         ${put('download_from', 'Download Window Start', { attrs: 'placeholder="01:00"' })}
         ${put('download_to', 'Download Window End', { attrs: 'placeholder="06:00"' })}
-        ${tog('download_window_bursts', 'Run Bursts Inside Window Only')}
+        ${tog('download_window_bursts', 'Frequent Release Checks Inside Window Only')}</div></section>
+      <section aria-labelledby="set-after">${sec('set-after', 'After Downloading')}<div class="group">
         ${tog('download_only', 'Download Only (Skip Sonarr Import)')}
-        ${put('after_download_url', 'After-Download Webhook', { type: 'url', attrs: 'placeholder="https://"' })}</div></section>
-      <section aria-labelledby="set-hist">${sec('set-hist', 'History & Proxy Auth')}<div class="group">
+        ${put('leftovers_days', 'Keep Unimported Downloads (days)', { type: 'number', attrs: 'min="0" max="365"' })}
+        ${put('after_download_url', 'After-Download Webhook', { type: 'url', attrs: 'placeholder="https://"' })}
+        ${goRow('#/settings/notifications', 'Notifications')}</div></section>`],
+      maintenance: [`<section aria-labelledby="set-hist">${sec('set-hist', 'History')}<div class="group">
         ${put('history_days', 'History Days', { type: 'number', attrs: 'min="1" max="3650"' })}
         ${put('history_keep', 'History Keep', { type: 'number', attrs: 'min="10" max="5000"' })}
-        ${tog('debug', 'Debug Mode')}
+        ${tog('debug', 'Debug Mode')}</div></section>`,
+      `<section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}
+        ${goRow('#/settings/backups', 'Automatic Backups', backups(C))}</div></section>
+      <section aria-labelledby="set-about">${sec('set-about', 'About')}<div class="group">${row('news', 'What’s New')}</div></section>`],
+      account: [`<section aria-labelledby="set-acct">${sec('set-acct', 'Account')}<div class="group" data-account>${account()}</div></section>`,
+      `<section aria-labelledby="set-proxy">${sec('set-proxy', 'Reverse Proxy')}<div class="group">
         ${put('proxy_auth_header', 'Reverse-Proxy Auth Header', { attrs: 'placeholder="Remote-User"' })}
-        ${put('proxy_auth_from', 'Trusted Proxy CIDRs', { attrs: 'placeholder="127.0.0.1/32"' })}</div></section>
-      <section aria-labelledby="set-acct">${sec('set-acct', 'Account')}<div class="group" data-account>${account()}</div></section>
-      <section aria-labelledby="set-bk">${sec('set-bk', 'Backup')}<div class="group">${row('backup', 'Download Backup')}${row('restore', 'Restore From Backup')}
-        ${goRow('#/settings/backups', 'Automatic Backups', C.backup_every_days ? `Every ${C.backup_every_days} ${C.backup_every_days === 1 ? 'Day' : 'Days'}` : 'Off')}</div></section>
-      <section aria-labelledby="set-about">${sec('set-about', 'About')}<div class="group">${row('news', 'What’s New')}</div></section>
-      <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div>
-    </div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
-    modes(root.querySelector('form'));
+        ${put('proxy_auth_from', 'Trusted Proxy CIDRs', { attrs: 'placeholder="127.0.0.1/32"' })}</div></section>`],
+    };
+    paint(root, `${head}<p class="fnote bad" data-err role="alert"></p><form class="settings" novalidate><div class="two"><div>${parts[part][0]}</div>
+      <div>${parts[part][1]}</div></div><div class="savebar"><button class="btn primary lg" disabled>Save</button></div></form>`);
+    const form = root.querySelector('form');
+    modes(form);
+    if (pending) {  // what was typed here before leaving, back in its fields
+      for (const [k, x] of Object.entries(pending.fields)) if (form.elements[k]) form.elements[k][BOOLS.includes(k) ? 'checked' : 'value'] = x;
+      for (const el of form.querySelectorAll('[data-svc-worker]')) if (el.dataset.svcWorker in pending.routes) el.value = pending.routes[el.dataset.svcWorker];
+      pending = null;
+      modes(form);
+      form.querySelector('.savebar .btn').disabled = !hasChanges(form, config);
+    }
+  }
+
+  // The index: each place with what it holds now, and Unsaved where edits wait (#196)
+  function index(health) {
+    const C = config.settings, key = session.api_key, link = what => health[what].ok ? 'Connected' : health[what].ok === false ? 'Not Connected' : 'Not Checked';
+    const n = C.sync_every_hours, down = health.sonarr.ok === false || health.downloader.ok === false;
+    const said = { connections: `Sonarr ${link('sonarr')} · Downloader ${link('downloader')}`, downloads: `Quality ${quality(C)}${audio(C) ? ` · ${audio(C)}` : ''}`,
+      automation: n ? `Sync Every ${n} ${n === 1 ? 'Hour' : 'Hours'}` : '', maintenance: `Automatic Backups ${backups(C)}`,
+      account: [session.password_changed && `Password Changed ${day(session.password_changed)}`, key.set ? `API Key Created ${day(key.created)}` : 'No API Key']
+        .filter(Boolean).join(' · ') };
+    paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><div class="settings"><div class="group">${PARTS.map(([p, label]) =>
+      `<a class="cell go" href="#/settings/${p}"><div><div class="t">${esc(label)}</div><div class="s ell ${p === 'connections' && down ? 'bad' : ''}">${esc(said[p])}</div></div>
+      <span class="trail">${drafts[p] ? '<span class="status warn">Unsaved</span>' : ''}${ic('chev', 'chev')}</span></a>`).join('')}</div>
+      <div class="group out"><button type="button" class="cell destructive" data-signout>Sign Out</button></div></div>`);
   }
 
   // The saved config, not /api/state: that one asks Sonarr, and Settings is where a wrong Sonarr address is put right
@@ -179,7 +225,7 @@ export function render(root) {
       services = [...new Set(known)].sort((a, b) => svcLabel(a).localeCompare(svcLabel(b)));
       if (alive) draw(health);
     } catch (e) {
-      if (alive) paint(root, failed('Settings', 'Can’t Load Settings', e.message));
+      if (alive) paint(root, back + failed(name, `Can’t Load ${name}`, e.message));
     }
   }
 
@@ -220,7 +266,7 @@ export function render(root) {
       const t = el.dataset.svcWorker;
       if (el.value === askedRoutes[t]) el.value = config.service_defaults?.[t]?.worker || '';
     }
-    form.downloader_downloads.placeholder = C.downloads ?? '';
+    if (form.downloader_downloads) form.downloader_downloads.placeholder = C.downloads ?? '';
     modes(form);
   }
 
@@ -301,7 +347,7 @@ export function render(root) {
       ${field('url', 'URL', { value: cur.url || '', type: 'url', attrs: 'placeholder="http://sonarr:8989"' })}
       ${field('api_key', 'API Key', { type: 'password', attrs: cur.api_key_set ? `placeholder="${MASK}"` : '' })}
       ${field('downloads', 'Downloads Folder', { value: cur.downloads || '' })}
-      <div class="fcell"><label for="sn-lad">Quality Ladder</label><select class="field" id="sn-lad" name="quality_ladder">${ladders.map(([v, l]) =>
+      <div class="fcell"><label for="sn-lad">Quality Priority</label><select class="field" id="sn-lad" name="quality_ladder">${ladders.map(([v, l]) =>
         `<option value="${esc(v)}" ${v === (cur.quality_ladder || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>
       ${field('library_sonarr_root', 'Library Folder (Sonarr)', { value: cur.library_sonarr_root || '' })}
       ${field('library_local_root', 'Library Folder (DownStream)', { value: cur.library_local_root || '' })}</div>
@@ -511,5 +557,9 @@ export function render(root) {
     }).then(() => { button.disabled = !hasChanges(form, config); });
   });
   load();
-  return () => { alive = false; };
+  return () => {  // what is typed and not saved stays for the next visit
+    alive = false;
+    const form = root.querySelector('form.settings'), kept = form && config ? draft(form) : pending;
+    if (kept) drafts[part] = kept;
+  };
 }

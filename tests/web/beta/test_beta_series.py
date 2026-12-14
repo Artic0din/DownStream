@@ -202,8 +202,8 @@ def picked(page: Page, service: str) -> None:
 def test_the_library_searches_and_jumps_to_the_series_not_managed(downstream, tmp_path, screen):
     opened(downstream, tmp_path, screen)
     expect(heading(screen, "Managed")).to_be_visible()
-    screen.get_by_role("link", name=re.compile("^Not Managed")).click()
-    expect(heading(screen, "Not Managed")).to_be_focused()
+    screen.get_by_role("link", name=re.compile("^Available to Manage")).click()
+    expect(heading(screen, "Available to Manage")).to_be_focused()
     if not screen.get_by_role("search").first.is_visible():  # a phone opens its search
         screen.get_by_role("button", name="Search").click()
     box = screen.get_by_role("searchbox").locator("visible=true")
@@ -400,7 +400,7 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
     changed(page, "state", only_there)
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
-    page.get_by_role("button", name="Check", exact=True).click()  # its ladder offers Check for Upgrades too
+    page.get_by_role("button", name="Check Episodes", exact=True).click()  # its ladder offers Check for Upgrades too
     expect(on_screen(page, re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
     page.get_by_role("button", name="Download Harbor Lights S01E04").click()
     wait_until(
@@ -1068,7 +1068,7 @@ def test_set_up_checks_without_saving_and_the_series_is_checked_once_managed(dow
     assert "900002" not in (
         json.loads(server.web.SERVICE_LISTS.read_text()) if server.web.SERVICE_LISTS.exists() else {}
     )  # a preview
-    page.get_by_role("button", name="Manage Series").click()
+    page.get_by_role("button", name="Start Managing").click()
     expect(heading(page, "Missing")).to_be_visible()
     expect(page.locator("[data-listing]")).to_contain_text(
         re.compile(r"· 4 episodes")
@@ -1249,7 +1249,7 @@ def test_the_library_is_as_it_was_left_when_back_from_a_series(downstream, tmp_p
     expect(screen.locator(".tile .count").first).to_have_text(
         re.compile(r"^\d+ missing$")
     )  # a count says what it counts
-    screen.get_by_label("Show").select_option(label="Not Managed")
+    screen.get_by_label("Show").select_option(label="Available to Manage")
     expect(heading(screen, "Managed")).to_have_count(0)
     screen.get_by_role("button", name="List").click()
     expect(screen.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")

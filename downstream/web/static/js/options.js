@@ -1,7 +1,7 @@
 // Download Options (#/settings/options): global defaults and per-service options & service_options.
 import { LATE, S, api, busy, esc, failed, field, glyph, ic, paint, save, say, skeleton, state, svc } from 'app';
 
-const back = `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>`;
+const back = `<div class="navrow"><a class="back" href="#/settings/downloads">${ic('back')}Downloads</a></div>`;
 const head = (dirty = false) => `${back}<div class="titlebar pg"><h1 class="large" id="view-h" tabindex="-1">Download Options</h1>
   <button class="btn primary" form="f-opts" ${dirty ? '' : 'disabled'}>Save</button></div>`;
 const CLEAR_META = {

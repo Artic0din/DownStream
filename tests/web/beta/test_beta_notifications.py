@@ -133,7 +133,7 @@ def test_destinations_are_edited_and_tested_while_the_page_sees_them_masked(down
     monkeypatch.setattr(server.web.sonarr_sync, "send_to", lambda url, *a, **kw: sent.append(url) or "")
     saved = lambda: server.config()["notifications"]
     server.log_in(screen)
-    screen.goto(f"{server.url}/#/settings")
+    screen.goto(f"{server.url}/#/settings/automation")
     screen.get_by_role("link", name="Notifications").click()
     expect(screen.get_by_role("heading", name="Notifications", level=1)).to_be_visible()
     destinations = screen.get_by_role("region", name="Destinations")
@@ -206,7 +206,7 @@ def test_this_device_turns_push_on_and_off_and_sees_it_revoked(downstream, tmp_p
         expect(switch).to_be_enabled()
         r = screen.request.post(f"{server.url}{revoke}", data=body, headers={"X-DownStream": "1"})
         assert r.ok, r.text()
-        screen.evaluate("location.hash = '#/settings'")
+        screen.evaluate("location.hash = '#/settings/automation'")
         screen.get_by_role("link", name="Notifications").click()
         expect(
             switch

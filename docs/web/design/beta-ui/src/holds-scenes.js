@@ -73,13 +73,13 @@ function remoteAsk(s, { value = '', sending = false, err = '', gone = false } = 
 function setupAsking(o = {}) {
   const s = byTvdb(367506), page = setupSeries(s);
   const right = `<div class="sec"><h2>On ${svcName('AMZN')}</h2></div>${remoteAsk(s, o)}`;
-  return page.replace(/<div class="stack"><button class="btn primary block lg">Check<\/button><\/div>/, `<div class="stack"><button class="btn primary block lg" aria-disabled="true">
+  return page.replace(/<div class="stack"><button class="btn primary block lg">Check Episodes<\/button><\/div>/, `<div class="stack"><button class="btn primary block lg" aria-disabled="true">
     <span class="spin" aria-hidden="true"></span>Checking</button></div></div><div>${right}`).replace(/<\/div><div><\/div><\/div><\/div>(?=[^]*$)/, '</div></div></div>');
 }
 function detailAsking(o = {}) {
   const s = byTvdb(371980), page = detail(s);
   return page.replace('<div><div class="sec"><h2>Service</h2></div>', `<div><div class="sec"><h2>Service</h2></div>${remoteAsk(s, o)}`)
-    .replace('<button class="btn sm" data-probe>Check</button>', '<span class="status"><span class="spin" aria-hidden="true"></span>Checking</span>');
+    .replace('<button class="btn sm" data-probe>Check Episodes</button>', '<span class="status"><span class="spin" aria-hidden="true"></span>Checking</span>');
 }
 
 // Sample states: Slow Horses numbered for the aired order, Sonarr now on its DVD order; Ted Lasso no longer monitored
