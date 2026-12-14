@@ -1656,26 +1656,38 @@ def utc_iso(at: datetime) -> str:
 
 def broadcast_next(config: dict, now: datetime, coordinator: JobCoordinator | None = None) -> dict[int, str | None]:
     """Each series with its own schedule (main Sonarr): its next monitored episode's airing by that schedule, as Sonarr's
-    nextAiring reads; one aired whose release time is still to come (aired 07:00, out 09:30) is still next. The episodes
-    before its first one keep Sonarr's dates, as the sync takes them."""
+    nextAiring reads, that is not out yet by its release time: one aired but out later (aired 07:00, out 09:30) is still
+    next, one to air but already out (out 09:00, airs 20:00) is not. The episodes before its first one keep Sonarr's
+    dates, as the sync takes them. A plan typed into config.yaml by hand that nobody can read: Sonarr's date."""
     out: dict[int, str | None] = {}
     with sonarr_sync.on_coordinator(coordinator):  # its zone and its config's Sonarr
-        for serie, episodes, dates in sonarr_sync.broadcast_plans(config):
-            show = config["series"][serie["tvdbId"]]
-            later = [
-                at
-                for e in episodes
-                if e.get("monitored", True)
-                and (at := dates.get(e["id"]) or (e.get("airDateUtc") and sonarr_sync.parse_time(e["airDateUtc"])))
-                and (
-                    at > now
-                    # release_day 1 at most: out within days of airing, so older ones need no release slot worked out
-                    or now - at < timedelta(days=3)
-                    and (slot := sonarr_sync.release_slot(show, {**e, "airDateUtc": utc_iso(at)}))
-                    and slot > now
-                )
-            ]
-            out[serie["tvdbId"]] = utc_iso(min(later)) if later else None
+        for tvdb, show in (config.get("series") or {}).items():
+            try:  # one series at a time: one unreadable plan never stops the others
+                for serie, episodes, dates in sonarr_sync.broadcast_plans({"series": {tvdb: show}}):
+                    aired = sorted(
+                        (
+                            (at, e)
+                            for e in episodes
+                            if e.get("monitored", True)
+                            and (
+                                at := dates.get(e["id"])
+                                or (e.get("airDateUtc") and sonarr_sync.parse_time(e["airDateUtc"]))
+                            )
+                            # release_day 1 at most: out within days of airing, so older ones need no release slot
+                            and now - at < timedelta(days=3)
+                        ),
+                        key=lambda pair: pair[0],
+                    )
+                    out[serie["tvdbId"]] = next(
+                        (
+                            utc_iso(at)
+                            for at, e in aired
+                            if (sonarr_sync.release_slot(show, {**e, "airDateUtc": utc_iso(at)}) or at) > now
+                        ),
+                        None,
+                    )
+            except ValueError:
+                continue
     return out
 
 
@@ -8182,7 +8194,10 @@ async def episodes(request):
         if show := next(
             (scheduled[t] for t, s in library.items() if t in scheduled and str(s["id"]) == series_id), None
         ):
-            dates = await asyncio.to_thread(on_coordinator, coord, sonarr_sync.broadcast_dates, show, eps)  # its zone
+            try:  # its zone
+                dates = await asyncio.to_thread(on_coordinator, coord, sonarr_sync.broadcast_dates, show, eps)
+            except ValueError:
+                dates = {}  # a plan typed into config.yaml by hand that nobody can read: Sonarr's dates
     if tvdb := request.query.get("tvdb"):
         if not re.fullmatch(r"[0-9]{1,10}", tvdb):
             raise web.HTTPBadRequest(text="Invalid TVDB ID")
