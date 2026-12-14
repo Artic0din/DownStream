@@ -224,7 +224,7 @@ class EmbeddedCatalogue:
                 else:
                     launched = await asyncio.to_thread(
                         handlers.launch_served,
-                        handlers.LIST,
+                        handlers.LIST_TITLES,
                         data,
                         normalized_service,
                         title_id,
@@ -373,7 +373,7 @@ class EmbeddedCatalogue:
                             sorted_titles = sorted(matching_titles, key=lambda t: (t.season, t.number, t.part or 0))
                             for title in sorted_titles:
                                 try:
-                                    tracks = await call(handlers.probed_tracks, service_instance, title)
+                                    tracks = await call(handlers.followed_tracks, service_instance, title)
                                     episodes_data.append(
                                         {
                                             "title": handlers.serialize_title(title, service_instance),
@@ -407,7 +407,7 @@ class EmbeddedCatalogue:
                 else:
                     first_title = titles
 
-                tracks = await call(handlers.probed_tracks, service_instance, first_title)
+                tracks = await call(handlers.followed_tracks, service_instance, first_title)
                 response = {
                     "title": handlers.serialize_title(first_title, service_instance),
                     **handlers.serialize_tracks(tracks, first_title),

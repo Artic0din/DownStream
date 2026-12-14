@@ -169,6 +169,7 @@ def test_session_transport_keys_are_the_create_body():
         "range_fallback",
         "dl_params",
         "plugins",
+        "cdm_clients",
     }
 
 

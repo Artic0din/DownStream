@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, NamedTuple
 
 import click
@@ -24,8 +24,14 @@ from downstream.downloader.core.api.service_options import (
     LIST_HANDLER_TRANSPORT_KEYS,
     SESSION_TRANSPORT_KEYS,
 )
-from downstream.downloader.core.cdm.choice import choose_cdm, drm_system
-from downstream.downloader.core.cdm.detect import cdm_system, cdm_type_stub
+from downstream.downloader.core.cdm.choice import (
+    choose_cdm,
+    drm_system,
+    is_quality_key,
+    reported_client,
+    service_clients,
+)
+from downstream.downloader.core.cdm.detect import cdm_label, cdm_system, cdm_type_stub
 from downstream.downloader.core.cdm.loader import default_device, device_system
 from downstream.downloader.core.config import SERVICE_LOCALE_KEYS, config
 from downstream.downloader.core.drm import custom_drm
@@ -41,11 +47,13 @@ from downstream.downloader.core.remote_protocol import (
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.tracks import Tracks
 from downstream.downloader.core.utils.click_types import ContextData
+from downstream.downloader.core.utils.hdr10plus import probed_tracks
 from downstream.downloader.core.utils.service_params import cast_service_options
 
 log = logging.getLogger("api")
 
 LIST: Final = "list"
+LIST_TITLES: Final = "list-titles"
 SEARCH: Final = "search"
 
 # A client's service config carries a device identity (an ESN, a few keys), never a bulk payload.
@@ -67,14 +75,23 @@ def resolve_server_cdm(service: str, profile: str | None, cdm_type: str | None, 
     return None
 
 
-def load_full_cdm(service: str, profile: str | None, cdm_type: str | None = None, app_config: Any = None) -> Any | None:
-    """Load a real CDM object for the given service, falling back to the lightweight stub on missing/error."""
+def load_full_cdm(
+    service: str,
+    profile: str | None,
+    cdm_type: str | None = None,
+    app_config: Any = None,
+    cdm_client: str | None = None,
+) -> Any | None:
+    """Load a real CDM object for the given service, falling back to the lightweight stub on missing/error.
+
+    ``cdm_client`` is the service's ``cdm_client``: it keys a ``cdm`` entry with no DRM system keys.
+    """
     from downstream.downloader.core.cdm import load_cdm
 
     app_config = app_config or config
     if not isinstance(cdm_type, str):
         cdm_type = None
-    cdm_name = choose_cdm(app_config.cdm, service, profile, cdm_type).name
+    cdm_name = choose_cdm(app_config.cdm, service, profile, cdm_type, client=cdm_client).name
     wanted = drm_system(cdm_type)
     found = device_system(cdm_name, app_config) if cdm_name else None
     if (not cdm_name or found not in (None, wanted)) and (default := default_device(wanted)):
@@ -235,6 +252,37 @@ def client_plugins(listed: Any) -> dict[str, ClientPlugin] | None:
     return listed
 
 
+MAX_CLIENT_KINDS = 32
+
+
+def client_kinds(listed: Any) -> tuple[str, ...] | None:
+    """The client kinds of its own ``cdm`` entry that a remote client sent when it created the remote session; None for none."""
+    if listed is None:
+        return None
+    if not (
+        isinstance(listed, list)
+        and len(listed) <= MAX_CLIENT_KINDS
+        and all(isinstance(kind, str) and 0 < len(kind) <= 64 for kind in listed)
+    ):
+        raise APIError(
+            APIErrorCode.INVALID_INPUT, f"cdm_clients must be a list of at most {MAX_CLIENT_KINDS} client kinds"
+        )
+    return tuple(kind for kind in map(str.lower, listed) if kind != "default" and not is_quality_key(kind))
+
+
+def follow_served_client(service: Any) -> None:
+    """Make the device of a served service follow the client kind that it reports, when its launch loaded a server device."""
+    if follow := getattr(getattr(getattr(service, "ctx", None), "obj", None), "follow_client", None):
+        follow(service)
+
+
+def followed_tracks(service: Any, title: Any) -> Any:
+    """The tracks of ``title``, after which the device follows the client kind that the service reports."""
+    tracks = probed_tracks(service, title)
+    follow_served_client(service)
+    return tracks
+
+
 def refuse_missing_plugins(session: Any, tracks: Tracks) -> None:
     """Refuse a title with a plugin DRM track that the remote client cannot decrypt, before its track list goes out."""
     listed = session.client_plugins
@@ -286,6 +334,7 @@ class SessionLaunch:
     client_plugins: dict[str, ClientPlugin] | None = None
     auth_only: bool = False
     local_server_auth: bool = False
+    cdm_clients: tuple[str, ...] | None = None
 
 
 class Launched(NamedTuple):
@@ -298,7 +347,7 @@ class Launched(NamedTuple):
 
 
 def launch_served(
-    purpose: Literal["list", "search"] | SessionLaunch,
+    purpose: Literal["list", "list-titles", "search"] | SessionLaunch,
     data: dict[str, Any],
     service: str,
     title: str,
@@ -306,7 +355,11 @@ def launch_served(
     request: KeyPolicy | web.Request | None = None,
     request_cache: RequestCache | None = None,
 ) -> Launched:
-    """Build the service that ``data`` asks for, for a list, a search or a remote session."""
+    """Build the service that ``data`` asks for, for a list, a search or a remote session.
+
+    A list or search service comes back authenticated, unless its ``ANONYMOUS_SEARCH`` or ``ANONYMOUS_LIST_TITLES``
+    flag skips the login for that purpose; a remote session authenticates later.
+    """
     session = purpose if isinstance(purpose, SessionLaunch) else None
     api_key = auth_policy.caller_key(request)
     policy = session.policy if session else auth_policy.request_policy(request)
@@ -330,6 +383,7 @@ def launch_served(
     licensing = session.licensing if session else None
     client_identity = False
     cdm: Any
+    follow_client = None
     if session and session.licensing.client_device:
         client_config = getattr(service_module, "CLIENT_CONFIG", ())
         if client_config:
@@ -356,14 +410,37 @@ def launch_served(
             )
         else:
             follows_client = True
-        cdm = load_full_cdm(service, profile, data.get("cdm_type") if follows_client else None, key_config)
+        cdm_type = data.get("cdm_type") if follows_client else None
+        cdm = load_full_cdm(service, profile, cdm_type, key_config)
+        if drm_system(cdm_type) in (None, "widevine", "playready"):
+            followed_name = choose_cdm(key_config.cdm, service, profile, cdm_type).name
+
+            def follow_client(served: Any) -> None:
+                """Load the server's device for the client kind that ``served`` reports, when it names another device."""
+                nonlocal followed_name
+                kind = reported_client(served)
+                name = choose_cdm(key_config.cdm, service, profile, cdm_type, client=kind).name
+                if name == followed_name:
+                    return
+                parent_ctx.obj.cdm = load_full_cdm(service, profile, cdm_type, key_config, cdm_client=kind)
+                followed_name = name
+                log.info(f"Loaded {cdm_label(parent_ctx.obj.cdm)} CDM {name} for {service} client {kind}")
 
     server_licenses = session.licensing.server_cdm if session else policy.allows("server_cdm", service)
+    service_instance: Any = None
 
     def server_cdm_for(system: str, quality: int | None = None) -> Any:
-        return load_full_cdm(service, profile, system, key_config)
+        """The server's device of ``system``; when the device of the session's height is of another system, the whole
+        entry gives it, as in ``dl.cdm_for``."""
+        view = key_config
+        cdm_client = reported_client(service_instance)
+        name = choose_cdm(view.cdm, service, profile, system, client=cdm_client).name
+        if not name or device_system(name, view) not in (None, drm_system(system)):
+            view = replace(policy, quality=None).cdm_config()
+        return load_full_cdm(service, profile, system, view, cdm_client=cdm_client)
 
     listed_plugins = (session.client_plugins if session else None) or {}
+    own_kinds = session.cdm_clients if session and session.licensing.client_device else None
 
     def client_cdm_for(system: str, quality: int | None = None) -> Any:
         if not plugins.get(system):
@@ -371,7 +448,9 @@ def launch_served(
         device = listed_plugins.get(system, {}).get("device")
         return None if device is None else cdm_type_stub(system, facts=device)
 
-    anonymous = purpose == SEARCH and getattr(service_module, "ANONYMOUS_SEARCH", False)
+    anonymous = (purpose == SEARCH and getattr(service_module, "ANONYMOUS_SEARCH", False)) or (
+        purpose == LIST_TITLES and getattr(service_module, "ANONYMOUS_LIST_TITLES", False)
+    )
     cookies, credential = (
         (None, None)
         if anonymous
@@ -393,6 +472,10 @@ def launch_served(
             proxy_providers=proxy_providers,
             profile=profile,
             cdm_for=server_cdm_for if server_licenses else client_cdm_for if session else None,
+            cdm_clients=service_clients(key_config.cdm, service, config.credentials)
+            if own_kinds is None
+            else own_kinds,
+            follow_client=follow_client,
         ),
         data,
         keys,
@@ -414,6 +497,7 @@ def launch_served(
     else:
         transport_keys = SESSION_TRANSPORT_KEYS if session else LIST_HANDLER_TRANSPORT_KEYS
         service_instance = service_options.instantiate_service(parent_ctx, service_module, title, data, transport_keys)
+    follow_served_client(service_instance)
 
     if session:
         stand_in = getattr(getattr(getattr(service_instance, "ctx", None), "obj", None), "cdm", None)
@@ -442,6 +526,7 @@ def launch_served(
     service_instance._input_bridge = session.input_bridge if session else NoUserBridge()
     if not session and not anonymous:
         service_instance.authenticate(cookies, credential)
+        follow_served_client(service_instance)
     return Launched(service_instance, cookies, credential, licensing)
 
 

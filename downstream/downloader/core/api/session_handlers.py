@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from contextlib import suppress
+from dataclasses import replace
 from typing import Any
 
 from aiohttp import web
@@ -17,6 +18,7 @@ from downstream.downloader.core import login
 from downstream.downloader.core.api import (
     auth_policy,
     http,
+    licence_cap,
     relay_pool,
     request_cache,
     server_keys,
@@ -66,7 +68,7 @@ from downstream.downloader.core.service import AUTH_ONLY_TITLE
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.session import RnetSession
 from downstream.downloader.core.tunnel import HEARTBEAT, MAX_MESSAGE, MAX_TUNNELS, TUNNELS, Tunnel, tunnel_proxy
-from downstream.downloader.core.utils.hdr10plus import probed_tracks
+from downstream.downloader.core.cdm.choice import reported_client
 from downstream.downloader.core.utils.redact import redact_secrets
 from downstream.downloader.core.wire import (
     cookie_values,
@@ -139,7 +141,11 @@ async def get_validated_session(
 
 
 def session_policy(session: Any, request: web.Request | None) -> KeyPolicy:
-    """The API key policy a remote session was created with, so a reload cannot change it for that session."""
+    """The API key policy a remote session was created with, so a reload cannot change it for that session.
+
+    An API key with no ``cdm`` entry of its own for the service still follows the server's ``cdm`` after a reload,
+    at the height pinned in it.
+    """
     pinned = getattr(session, "policy", None)
     return pinned if isinstance(pinned, KeyPolicy) else auth_policy.request_policy(request)
 
@@ -194,6 +200,8 @@ async def create_session_payload(
     normalized_service = pending.service_tag
     auth_only = data.get("auth_only", False)
     policy = auth_policy.request_policy(request)
+    if (height := licence_cap.requested_height(data.get("quality"))) is not None:
+        policy = replace(policy, quality=height)
     server_account = auth_policy.server_account_for(policy, normalized_service)
     local_server_auth = (
         auth_only
@@ -222,6 +230,7 @@ async def create_session_payload(
 
     licensing = service_launch.session_licensing(policy, normalized_service, data)
     listed_plugins = service_launch.client_plugins(data.get("plugins"))
+    listed_kinds = service_launch.client_kinds(data.get("cdm_clients"))
     bridge = InputBridge()
     log_buffer = None if server_login else SessionLogBuffer()
     service_class_name = getattr(Services.load(normalized_service), "__name__", normalized_service)
@@ -236,6 +245,7 @@ async def create_session_payload(
         listed_plugins,
         auth_only,
         local_server_auth,
+        cdm_clients=listed_kinds,
     )
 
     def build_service() -> service_launch.Launched:
@@ -299,6 +309,7 @@ async def create_session_payload(
     def _authenticate_and_cleanup() -> None:
         try:
             service_instance.authenticate(cookies, credential)
+            service_launch.follow_served_client(service_instance)
         finally:
             if session.retired:
                 session.close_service()
@@ -507,7 +518,7 @@ async def session_tracks_handler(
         async with session.work():
             session.mark_title_active(str(title_id), title)
             try:
-                tracks = await asyncio.to_thread(probed_tracks, service_instance, title)
+                tracks = await asyncio.to_thread(service_launch.followed_tracks, service_instance, title)
             finally:
                 session.touch()
 
@@ -526,6 +537,7 @@ async def session_tracks_handler(
             session_headers, session_cookies = client_session_auth(session)
 
         policy = session_policy(session, request)
+        kind = reported_client(service_instance)
         candidates = await asyncio.to_thread(
             server_keys.server_drm_candidates,
             session.service_tag,
@@ -533,6 +545,7 @@ async def session_tracks_handler(
             "",
             [*tracks.videos, *tracks.audio],
             server_keys.loaded_cdm_system(session),
+            kind,
         )
         server_cdm_type = candidates[0] if candidates else "playready"
 
@@ -547,6 +560,8 @@ async def session_tracks_handler(
             fairplay_bridge=service_instance.fairplay_bridge() is not None,
             license_first=service_instance.LICENSE_FIRST,
         )
+        if kind:
+            session_fields["cdm_client"] = kind
 
         reply = await asyncio.to_thread(
             serialize_tracks_reply,

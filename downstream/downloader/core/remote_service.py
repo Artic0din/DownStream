@@ -966,6 +966,14 @@ class RemoteService(TitleSource):
     """This client's own server CDM choice; None leaves it to the server."""
     _fairplay_bridge = False
     """The last tracks reply said the service on the server has the FairPlay bridge hook."""
+    cdm_client: str | None = None
+    """The ``cdm_client`` of the service on the server, from the last tracks reply."""
+
+    @property
+    def cdm_clients(self) -> tuple[str, ...]:
+        """The client kinds of this run's own ``cdm`` entry, which bound the kind that a tracks reply names."""
+        return tuple(getattr(getattr(self.ctx, "obj", None), "cdm_clients", ()))
+
     _input_bridge: Any = None
     """The bridge a serve relaying for a REST client sets, as it does for a Service."""
     auth_observation: AuthenticationObservation | None = None
@@ -1249,6 +1257,9 @@ class RemoteService(TitleSource):
             if expected is False:
                 create_data["server_cdm"] = False
             create_data["cdm_type"] = cdm_system(cdm) or "widevine"
+            # only a run with client kinds sends them, so an older server sees the create it always did
+            if cdm_clients := list(getattr(self.ctx.obj, "cdm_clients", ())):
+                create_data["cdm_clients"] = cdm_clients
             if isinstance(level := getattr(cdm, "security_level", None), int):
                 create_data["cdm_security_level"] = level
             if isinstance(system_id := getattr(cdm, "system_id", None), int):
@@ -1554,6 +1565,7 @@ class RemoteService(TitleSource):
         self._sample_decrypt_tracks.update(session_fields.get("sample_decrypt_tracks") or [])
         self._fairplay_bridge = bool(session_fields.get("fairplay_bridge"))
         self.LICENSE_FIRST = bool(session_fields.get("license_first"))
+        self.cdm_client = kind if isinstance(kind := session_fields.get("cdm_client"), str) else None
 
         for track in [*tracks.videos, *tracks.audio, *tracks.subtitles]:
             if track.descriptor == Track.Descriptor.HLS:

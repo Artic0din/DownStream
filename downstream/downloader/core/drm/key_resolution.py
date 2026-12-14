@@ -57,10 +57,9 @@ if TYPE_CHECKING:
 
 
 def needs_no_cdm_system(tracks: list[AnyTrack]) -> bool:
-    """True when ``tracks`` are some, each with DRM, all of it a whole-file cipher or a plugin DRM: no CDM licenses them."""
-    return bool(tracks) and all(
-        track.drm and all(isinstance(drm, (ClearKeyCTR, CustomDRM)) for drm in track.drm) for track in tracks
-    )
+    """True when some of ``tracks`` have DRM and all of it is a whole-file cipher or a plugin DRM: no CDM licenses them."""
+    drms = [drm for track in tracks for drm in track.drm or []]
+    return bool(drms) and all(isinstance(drm, (ClearKeyCTR, CustomDRM)) for drm in drms)
 
 
 def licence_key_refusal(drm: Any, kid: UUID, track: str | None = None) -> click.ClickException:
@@ -86,9 +85,13 @@ def truncate_pssh_for_display(pssh_string: str, drm_type: str) -> str:
 
 
 class CdmChooser(Protocol):
-    """The CDM a run licenses with, which resolution can switch, and a chooser for one DRM system."""
+    """The CDM a run licenses with, which resolution can switch, the client kind that picked it, and a chooser for one
+    DRM system."""
 
     cdm: Any
+
+    @property
+    def cdm_client(self) -> str | None: ...
 
     def cdm_for(self, system: str, quality: int | None = None) -> object | None: ...
 
@@ -1050,7 +1053,7 @@ class ContentKeyResolver:
             log_event(
                 "drm_content_keys",
                 level="INFO",
-                message=f"Server CDM resolved {len(drm.content_keys)} {drm_name} content key(s)",
+                message=f"Got {len(drm.content_keys)} {drm_name} content key(s) from the {remote.key_arrival.value}",
                 service=self.tag,
                 drm_type=drm_name,
                 key_count=len(drm.content_keys),
@@ -1129,7 +1132,8 @@ class ContentKeyResolver:
                     self.cdms.cdm = system_cdm
                     track_cdm = system_cdm
                 elif track_cdm is None:
-                    raise click.ClickException(f"No CDM configured for {self.tag} and no default CDM")
+                    kind = f" client {client}" if (client := getattr(self.cdms, "cdm_client", None)) else ""
+                    raise click.ClickException(f"No CDM configured for {self.tag}{kind} and no default CDM")
                 else:
                     raise ValueError(f"Title needs a {name} CDM but {self.tag} is configured with {other}.")
 

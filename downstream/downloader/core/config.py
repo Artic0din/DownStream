@@ -51,7 +51,8 @@ EXISTING_FILE_POLICIES = ("replace", "skip", "keep_both")
 
 
 def restore_bool_languages(data: Any) -> Any:
-    """Put back the language tags ``no`` and ``yes``, and the ``sdh_mode`` value ``off``, which YAML reads as booleans."""
+    """Put back what YAML misreads: the language tags ``no`` and ``yes`` and the ``sdh_mode`` value ``off`` (booleans),
+    and the number keys of a ``cdm`` map."""
     if isinstance(data, list):
         return [restore_bool_languages(item) for item in data]
     if not isinstance(data, dict):
@@ -62,6 +63,8 @@ def restore_bool_languages(data: Any) -> Any:
         if key in OPAQUE_KEYS:
             fixed[key] = value
             continue
+        if key == "cdm":
+            value = text_keys(value)
         if key in LANGUAGE_KEYS:
             if isinstance(value, bool):
                 value = BOOL_LANGUAGE_TAGS[value]
@@ -72,6 +75,11 @@ def restore_bool_languages(data: Any) -> Any:
         fixed[key] = restore_bool_languages(value)
 
     return fixed
+
+
+def text_keys(value: Any) -> Any:
+    """``value`` with each mapping key as text, nested ones too: YAML reads a bare ``1080:`` key as a number."""
+    return {str(key): text_keys(item) for key, item in value.items()} if isinstance(value, dict) else value
 
 
 def check_filename_replacements(value: Any) -> dict[str, str]:
