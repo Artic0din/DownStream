@@ -358,11 +358,7 @@ function paintSync() {
   for (const b of app.querySelectorAll('[data-sync]')) {
     syncing ? b.setAttribute('aria-disabled', 'true') : b.removeAttribute('aria-disabled');
     const icons = b.querySelector('.swap:not(.lbl)')?.children;
-    if (icons?.length === 3) {
-      icons[0].classList.toggle('on', st === 'idle');
-      icons[1].classList.toggle('on', st === 'busy');
-      icons[2].classList.toggle('on', st === 'done');
-    }
+    if (icons?.length === 3) ['idle', 'busy', 'done'].forEach((s, i) => icons[i].classList.toggle('on', s === st));
     for (const el of b.querySelectorAll('.lbl [data-st]')) el.classList.toggle('on', el.dataset.st === st);
   }
   syncListeners.forEach(fn => fn({ syncing, synced, err: syncErr }));
@@ -514,18 +510,22 @@ async function signOut(button) {
   const mine = turn;
   await busy(button, 'Signing out', async () => {
     const sub = await navigator.serviceWorker?.getRegistration()?.then(r => r?.pushManager?.getSubscription()).catch(() => null);
+    let note;
     try {
       await api('/api/logout', sub ? { endpoint: sub.endpoint } : {});
     } catch (e) {
-      if (mine !== turn) return LATE;
-      leave?.();
-      leave = () => {};
-      const main = app.querySelector('main');
-      main.innerHTML = failed('Settings', 'Can’t Sign Out', e.message);
-      return focusOn(main.querySelector('h1'));
+      if (e.status !== 503) {
+        if (mine !== turn) return LATE;
+        leave?.();
+        leave = () => {};
+        const main = app.querySelector('main');
+        main.innerHTML = failed('Settings', 'Can’t Sign Out', e.message);
+        return focusOn(main.querySelector('h1'));
+      }
+      note = e.message;  // signed out here only: Sign In says so
     }
     await sub?.unsubscribe().catch(() => {});
-    signIn();
+    signIn('', '', note);
   });
 }
 
@@ -553,7 +553,7 @@ addEventListener('hashchange', async () => {
 });
 
 /* ---------- Sign-in ---------- */
-function signIn(err = '', password = '') {
+function signIn(err = '', password = '', note) {
   shown = 'signin';
   place = '';
   turn++;
@@ -565,11 +565,9 @@ function signIn(err = '', password = '') {
   stream?.close();
   stream = runs = busyNow = asking = null;
   clearInterval(syncPollTimer);
-  clearTimeout(syncTimer);
-  syncing = synced = syncPosting = false, syncErr = '';
   watchers.clear();
   auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',
-    { type: 'password', value: password, err, attrs: 'autocomplete="current-password"' })}${primary('Sign In')}`, {
+    { type: 'password', value: password, err, note, attrs: 'autocomplete="current-password"' })}${primary('Sign In')}`, {
     submit: (form, button) => busy(button, 'Signing in', async () => {
       const typed = values(form).password;
       try {
