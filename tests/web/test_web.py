@@ -5466,6 +5466,51 @@ def test_a_session_cookie_copied_before_logging_out_is_refused_after(tmp_path, m
     assert asyncio.run(go()) is False
 
 
+def logout_with(web, cookie):
+    """(status, body, the Set-Cookie Max-Age for the session cookie) of one POST /api/logout."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            resp = await client.post("/api/logout", headers={"X-DownStream": "1"}, cookies={web.SESSION_COOKIE: cookie})
+            return resp.status, await resp.text(), resp.cookies[web.SESSION_COOKIE]["max-age"]
+
+    return asyncio.run(go())
+
+
+def test_logout_saves_the_revocation_and_clears_the_cookie(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("pw"), "secret": "s"}})
+    cookie = web.session_value(web.read_auth())
+
+    status, body, max_age = logout_with(web, cookie)
+
+    assert (status, json.loads(body), max_age) == (200, {"logged_in": False}, "0")
+    assert cookie.rpartition(".")[2] in json.loads(web.LOGGED_OUT_FILE.read_text())
+
+
+def test_logout_says_so_when_the_revocation_cannot_be_saved(tmp_path, monkeypatch, capsys):
+    # Only this browser's cookie goes: a copy of it still works until it expires, so the answer is not a plain success
+    web = reloaded_web(tmp_path, monkeypatch)
+    web.write_config({**web.read_config(), "auth": {"password": web.hash_password("pw"), "secret": "s"}})
+    cookie = web.session_value(web.read_auth())
+    real_write = web.write_atomic
+
+    def disk_full(path, *args, **kwargs):
+        if path == web.LOGGED_OUT_FILE:
+            raise OSError(28, "No space left on device")
+        return real_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(web, "write_atomic", disk_full)
+
+    status, body, max_age = logout_with(web, cookie)
+
+    assert (status, body, max_age) == (503, web.LOGOUT_NOT_SAVED, "0")
+    assert "this browser" in body and "until it expires" in body and "Sign Out Other Devices" in body
+    assert not web.LOGGED_OUT_FILE.exists()
+    assert "Logout: could not save the sign-out: [Errno 28] No space left on device" in capsys.readouterr().out
+
+
 def test_a_session_cookie_with_a_non_ascii_digit_is_refused_not_a_500(tmp_path, monkeypatch):
     import asyncio
     from aiohttp.test_utils import TestClient, TestServer
