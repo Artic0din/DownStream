@@ -466,6 +466,29 @@ def test_promotion_refuses_a_clone_whose_head_moved_after_staging(upstream):
     assert service_repo.head(dest) == newer  # never rolled back to the older staged revision
 
 
+def test_failed_upstream_ref_update_puts_the_clone_head_back(upstream):
+    """The reset already moved HEAD when update-ref fails, and the caller never gets this clone's undo."""
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    old_upstream = service_repo.head_of(dest, "refs/remotes/origin/main")
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    lock = dest / ".git" / "refs" / "remotes" / "origin" / "main.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text("")  # another git process holds the upstream ref
+
+    with pytest.raises(service_repo.PromotionError, match=dest.name):
+        staging.promote()
+    assert service_repo.head(dest) == old
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = 1\n"
+    assert service_repo.head_of(dest, "refs/remotes/origin/main") == old_upstream
+    lock.unlink()
+    staging.cleanup()
+    assert service_repo.head(dest) == old
+    assert service_repo.is_dirty(dest) is False
+
+
 def test_failed_or_uncommitted_promotion_puts_every_clone_back(upstream, tmp_path):
     dest = live_clone(upstream)
     old = service_repo.head(dest)

@@ -301,17 +301,30 @@ def promote_staged_repo(staged: StagedServiceRepo) -> Callable[[], None]:
         check=True,
         capture_output=True,
     )  # nosec B603
-    mode = "--hard" if staged.force else "--keep"
-    subprocess.run([git, "-C", str(dest), "reset", "-q", mode, staged.sha], check=True, capture_output=True)  # nosec B603
-    if tracked:
-        subprocess.run([git, "-C", str(dest), "update-ref", tracked, staged.sha], check=True, capture_output=True)  # nosec B603
 
-    def undo() -> None:
+    def restore_head() -> None:
         subprocess.run(
             [git, "-C", str(dest), "reset", "-q", "--keep", str(staged.live_head)], check=True, capture_output=True
         )  # nosec B603
+
+    def undo() -> None:
+        restore_head()
         if tracked and old_upstream:
             subprocess.run([git, "-C", str(dest), "update-ref", tracked, old_upstream], check=True, capture_output=True)  # nosec B603
+
+    mode = "--hard" if staged.force else "--keep"
+    subprocess.run([git, "-C", str(dest), "reset", "-q", mode, staged.sha], check=True, capture_output=True)  # nosec B603
+    if tracked:
+        try:
+            subprocess.run([git, "-C", str(dest), "update-ref", tracked, staged.sha], check=True, capture_output=True)  # nosec B603
+        except subprocess.CalledProcessError:
+            # the caller never gets this clone's undo, so put its HEAD back here (the ref did not move)
+            try:
+                restore_head()
+            except (OSError, subprocess.CalledProcessError) as e:
+                detail = stderr_text(e) if isinstance(e, subprocess.CalledProcessError) else str(e)
+                log.error("could not restore service repo %s after a failed promotion: %s", dest, detail)
+            raise
 
     return undo
 

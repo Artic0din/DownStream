@@ -876,9 +876,14 @@ def apply_standalone_config_reload(
     resolve_candidate_services: bool = False,
     candidate_services: services_module.CandidateServiceMetadata | None = None,
     strict_devices: bool = True,
+    before_apply: Callable[[], None] | None = None,
     logger: logging.Logger | None = None,
 ) -> ConfigReloadOutcome:
-    """Validate and atomically apply a candidate ``Config`` when no aiohttp ``ServerRuntime`` is attached."""
+    """Validate and atomically apply a candidate ``Config`` when no aiohttp ``ServerRuntime`` is attached.
+
+    ``before_apply`` runs once the candidate is accepted and before any live state changes; an
+    exception from it propagates and leaves the running config in place.
+    """
     active_log = logger or log
     raw_serve = candidate_config.serve
     if raw_serve is not None and not isinstance(raw_serve, dict):
@@ -900,6 +905,8 @@ def apply_standalone_config_reload(
         )
     except ValueError as exc:
         return ConfigReloadOutcome(applied=False, error=str(exc))
+    if before_apply is not None:
+        before_apply()
 
     old_cache_root = Path(core_config_module.config.directories.cache)
     old_users = _configured_user_keys(core_config_module.config.serve)
@@ -1276,9 +1283,14 @@ class ServerRuntime:
         config_path: Path | None = None,
         resolve_candidate_services: bool = False,
         candidate_services: services_module.CandidateServiceMetadata | None = None,
+        before_apply: Callable[[], None] | None = None,
         logger: logging.Logger | None = None,
     ) -> ConfigReloadOutcome:
-        """Validate ``candidate_config``, verify topology, swap live state atomically, and evict revoked keys."""
+        """Validate ``candidate_config``, verify topology, swap live state atomically, and evict revoked keys.
+
+        ``before_apply`` runs once the candidate is accepted and before any live state changes; an
+        exception from it propagates and leaves the running config in place.
+        """
         active_log = logger or self._logger
         raw_serve = candidate_config.serve
         if raw_serve is not None and not isinstance(raw_serve, dict):
@@ -1337,6 +1349,8 @@ class ServerRuntime:
         if reasons:
             active_log.warning("Config reload skipped, restart to apply: %s", ", ".join(reasons))
             return ConfigReloadOutcome(applied=False, restart_required=tuple(reasons))
+        if before_apply is not None:
+            before_apply()
 
         old_cache_root = Path(core_config_module.config.directories.cache)
         old_devices = _device_stems(core_config_module.config.serve)

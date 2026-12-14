@@ -1855,3 +1855,82 @@ async def test_reload_fails_and_keeps_the_running_config_when_a_staged_repo_cann
     finally:
         core_config_mod.config.__dict__.clear()
         core_config_mod.config.__dict__.update(orig_cfg)
+
+
+@pytest.mark.asyncio
+async def test_rejected_forced_reload_keeps_local_edits_in_a_stale_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """With services_repo_force, a reload whose config is rejected never reaches the hard reset, so the
+    stale live clone keeps its uncommitted edit and its HEAD."""
+    from downstream.downloader.core import binaries, service_repo
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core import services as services_mod
+    from downstream.downloader.core.api.download_manager import get_download_manager
+    from downstream.downloader.core.api.session_store import get_session_store
+    from downstream.downloader.core.engine import EmbeddedEngine
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+
+    if not binaries.Git:
+        pytest.skip("git not found")
+    upstream = tmp_path / "forced-svcs.git"
+    init = upstream / "FORCEDSVC" / "__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text("class FORCEDSVC:\n    ALIASES = ('fresh',)\n")
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            [str(binaries.Git), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+            cwd=upstream,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    spec = f"file://{upstream}"
+    local_dir = tmp_path / "local_services"
+    local_dir.mkdir()
+    repos = local_dir / "_repos"
+    dest = repos / service_repo.parse_spec(spec)[2]
+    service_repo.shallow_clone(spec, None, dest)  # live and stale: it has no fetch stamp
+    old = service_repo.head(dest)
+    local_edit = "class FORCEDSVC:\n    ALIASES = ('fresh',)\n    MINE = True\n"
+    (dest / "FORCEDSVC" / "__init__.py").write_text(local_edit)
+    init.write_text("class FORCEDSVC:\n    ALIASES = ('fresh',)\n    X = 2\n")
+    git("commit", "-qam", "newer")
+    cfg_file = tmp_path / "downstream.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "directories": {"services": [str(local_dir), spec], "cache": str(tmp_path / "cache")},
+                "credentials": {"DIRTYSVC": {"p1": "u:p"}},
+                "services_repo_force": True,
+                "serve": {"server_accounts": {"fresh": {"ghost": "us"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for name in ("SERVICES", "SHADOWED", "LOAD_ERRORS", "DIRTY_REPOS"):
+        monkeypatch.setattr(services_mod, name, list(getattr(services_mod, name)))
+    for name in ("MODULES", "ALIASES", "LOADED_COMMITS"):
+        monkeypatch.setattr(services_mod, name, dict(getattr(services_mod, name)))
+    monkeypatch.setattr(core_config_mod, "get_config_path", lambda: cfg_file)
+    monkeypatch.setattr(get_download_manager(), "list_jobs", lambda: [])
+    monkeypatch.setattr(get_session_store(), "list", lambda: [])
+    orig_cfg = dict(core_config_mod.config.__dict__)
+    eng = EmbeddedEngine()
+    try:
+        with pytest.raises(EngineError) as rejected:
+            await eng.system.reload()
+        assert rejected.value.code == APIErrorCode.INVALID_INPUT
+        assert "ghost" in rejected.value.message
+        assert service_repo.head(dest) == old
+        assert (dest / "FORCEDSVC" / "__init__.py").read_text() == local_edit
+        assert not service_repo.stamp_for(dest).exists()
+        assert list(repos.glob(".staging-*")) == []
+    finally:
+        core_config_mod.config.__dict__.clear()
+        core_config_mod.config.__dict__.update(orig_cfg)

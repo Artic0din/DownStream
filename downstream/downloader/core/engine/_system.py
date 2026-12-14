@@ -234,7 +234,7 @@ class EmbeddedSystem:
                 manager = get_download_manager()
                 staging = service_repo.StagedServiceRepos()
 
-                def _promote_off_loop() -> None:
+                def _promote() -> None:
                     with services_module.RELOAD_LOCK:  # no lazy service import reads a clone mid-reset
                         staging.promote()
 
@@ -287,28 +287,32 @@ class EmbeddedSystem:
                             explicit_serve,
                             staged=staging.overrides,
                         )
-                        # the validated revisions go live before the config that names them, so a clone
-                        # that cannot take its revision fails the reload with the previous config active
+                        # promote only once the config is accepted (a forced reset must not discard local
+                        # edits for a rejected reload) and before it applies, so a failed promotion keeps
+                        # the previous config.
+                        # shortcut: promotion's local git calls block the loop, move them off it if a
+                        # reload ever runs while requests are served
                         try:
-                            await _finish_off_loop(_promote_off_loop)
+                            if server_runtime is not None:
+                                outcome = server_runtime.apply_config_reload(
+                                    reloaded,
+                                    config_path=cfg_path,
+                                    resolve_candidate_services=True,
+                                    candidate_services=candidate_services,
+                                    before_apply=_promote,
+                                )
+                            else:
+                                outcome = apply_standalone_config_reload(
+                                    reloaded,
+                                    config_path=cfg_path,
+                                    resolve_candidate_services=True,
+                                    candidate_services=candidate_services,
+                                    before_apply=_promote,
+                                )
                         except service_repo.PromotionError as exc:
                             raise EngineError(
                                 APIErrorCode.CONFLICT, f"Could not reload downstream.yaml: {redact_secrets(str(exc))}"
                             ) from None
-                        if server_runtime is not None:
-                            outcome = server_runtime.apply_config_reload(
-                                reloaded,
-                                config_path=cfg_path,
-                                resolve_candidate_services=True,
-                                candidate_services=candidate_services,
-                            )
-                        else:
-                            outcome = apply_standalone_config_reload(
-                                reloaded,
-                                config_path=cfg_path,
-                                resolve_candidate_services=True,
-                                candidate_services=candidate_services,
-                            )
                         if not outcome.applied:
                             if outcome.restart_required:
                                 raise EngineError(
