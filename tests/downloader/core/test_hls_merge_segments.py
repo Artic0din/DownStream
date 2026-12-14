@@ -17,6 +17,7 @@ import pytest
 from downstream.downloader.core import binaries
 from downstream.downloader.core.drm.verify import children, walk
 from downstream.downloader.core.manifests.hls import HLS
+from downstream.downloader.core.manifests.ism_init import build_dvcc
 
 FFMPEG_ERROR = "[out#0/mp4 @ 0x0] Cannot map stream #0:0 - unsupported type."
 
@@ -592,7 +593,7 @@ def test_inputs_of_one_timescale_and_hevc_configuration_concat_in_one_ffmpeg_run
 
     HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
 
-    assert len(runs) == 1 and "concat" in runs[0]
+    assert len(runs) == 1 and "concat" in runs[0] and "-strict" not in runs[0]
     assert b"hvc1" in save_path.read_bytes()
     assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
 
@@ -750,6 +751,120 @@ def test_mixed_avc_and_hevc_spans_scope_in_band_remux_to_hevc_stream(tmp_path: P
     assert frames(save_path, "v:0") == ("", [(k / 10, 160, 90) for k in range(20)])
     assert frames(save_path, "v:1") == ("", [(k / 10, *((160, 90) if k < 10 else (320, 180))) for k in range(20)])
     assert list(tmp_path.iterdir()) == [save_path]
+
+
+DVVC = build_dvcc(160, 90, 10.0, (9, 16, 9))
+
+
+def dolby_vision(path: Path, fourcc: bytes) -> Path:
+    """`path` with its hvc1 sample entry renamed `fourcc` and holding the dvvC of Dolby Vision profile 8.1."""
+    data = path.read_bytes()
+
+    def rebuilt(start: int, end: int) -> bytes:
+        out = b""
+        for kind, body, box_end in children(data, start, end):
+            if kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+                out += box(kind, rebuilt(body, box_end))
+            elif kind == b"stsd":
+                ((_, entry, entry_end),) = children(data, body + 8, box_end)
+                out += box(kind, data[body : body + 8] + box(fourcc, data[entry:entry_end] + DVVC))
+            else:
+                out += data[body - 8 : box_end]
+        return out
+
+    path.write_bytes(rebuilt(0, len(data)))
+    return path
+
+
+def dolby_vision_signalling(path: Path) -> tuple[str, int | None]:
+    """The video sample-entry FourCC FFprobe reads in `path`, and the profile of its dvcC or dvvC box."""
+    probe = subprocess.run(
+        [
+            *(str(binaries.FFProbe), "-v", "error", "-select_streams", "v:0"),
+            *("-show_entries", "stream=codec_tag_string:stream_side_data=dv_profile", "-of", "json", str(path)),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    (stream,) = json.loads(probe)["streams"]
+    profiles = [data["dv_profile"] for data in stream.get("side_data_list", ()) if "dv_profile" in data]
+    return stream["codec_tag_string"], next(iter(profiles), None)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("fourcc", [b"dvh1", b"dvhe"])
+def test_dolby_vision_inputs_with_different_parameter_sets_merge_as_dvhe_with_their_dvvc(
+    tmp_path: Path, fourcc: bytes
+) -> None:
+    """FFmpeg refuses the dvhe tag, so spans remuxed to carry parameter sets in-band left as hev1 without a dvvC (#97)."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        dolby_vision(encoded(store / f"{i}.mp4", "libx265", size, 90_000), fourcc)
+        for i, size in enumerate(("160x90", "320x180"))
+    ]
+    save_path = tmp_path / "Video.mp4"
+
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert dolby_vision_signalling(save_path) == ("dvhe", 8)
+    assert frames(save_path) == ("", [(k / 10, *((160, 90) if k < 10 else (320, 180))) for k in range(20)])
+    assert list(tmp_path.iterdir()) == [save_path]
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("fourcc", [b"dvh1", b"dvhe"])
+def test_identical_dolby_vision_inputs_concat_in_one_ffmpeg_run_and_keep_their_signalling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fourcc: bytes
+) -> None:
+    """The concat dropped the dvvC of every Dolby Vision merge, and wrote a dvhe stream as hev1 (#97)."""
+    store = tmp_path / "Video_segments"
+    spans = [dolby_vision(encoded(store / f"{i}.mp4", "libx265", "160x90", 90_000), fourcc) for i in range(2)]
+    runs = counted_ffmpeg_runs(monkeypatch)
+    save_path = tmp_path / "Video.mp4"
+
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert len(runs) == 1 and "concat" in runs[0]
+    assert dolby_vision_signalling(save_path) == (fourcc.decode(), 8)
+    assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
+
+
+@needs_ffmpeg
+def test_hvc1_inputs_with_a_dvvc_keep_it_and_stay_hev1(tmp_path: Path) -> None:
+    """hvc1 with a dvvC is the backward-compatible signalling a plain HEVC player reads, so it never becomes dvhe."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        dolby_vision(encoded(store / f"{i}.mp4", "libx265", size, 90_000), b"hvc1")
+        for i, size in enumerate(("160x90", "320x180"))
+    ]
+    save_path = tmp_path / "Video.mp4"
+
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert dolby_vision_signalling(save_path) == ("hev1", 8)
+    assert frames(save_path) == ("", [(k / 10, *((160, 90) if k < 10 else (320, 180))) for k in range(20)])
+
+
+@needs_ffmpeg
+def test_dolby_vision_that_loses_its_dvvc_in_the_concat_stays_hev1_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The concat describes the output by its first input, so a plain HEVC first span leaves no dvvC for dvhe."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        encoded(store / "0.mp4", "libx265", "160x90", 90_000),
+        dolby_vision(encoded(store / "1.mp4", "libx265", "320x180", 90_000), b"dvh1"),
+    ]
+    save_path = tmp_path / "Video.mp4"
+
+    with caplog.at_level("WARNING", logger="HLS"):
+        HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert dolby_vision_signalling(save_path) == ("hev1", None)
+    assert [record.getMessage() for record in caplog.records] == [
+        "Video.mp4: video stream 0 lost its Dolby Vision configuration in the merge and plays as plain HEVC (hev1)"
+    ]
 
 
 def test_concat_remux_uses_moov_trak_order_not_sorted_track_ids(tmp_path: Path) -> None:

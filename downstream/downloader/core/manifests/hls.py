@@ -68,7 +68,7 @@ from downstream.downloader.core.manifests.segment_pipeline import (
 from downstream.downloader.core.session import RnetResponse, RnetSession, unrecorded, utf8_text
 from downstream.downloader.core.tracks import Audio, DownloadContext, Subtitle, Tracks, Video
 from downstream.downloader.core.tracks.segment_store import DownloadMode, SegmentStore
-from downstream.downloader.core.tracks.track import DRM_PREFERENCE_TYPES, Track
+from downstream.downloader.core.tracks.track import DRM_PREFERENCE_TYPES, Track, iter_top_level_boxes
 from downstream.downloader.core.utilities import get_extension, is_close_match, log_event, try_ensure_utf8
 from downstream.downloader.core.utils import run_proxy
 from downstream.downloader.core.utils.redact import safe_display_url
@@ -1263,6 +1263,8 @@ class HLS:
         }
     )
     _HEVC_SAMPLE_ENTRIES = frozenset({b"hvc1", b"hev1", b"dvh1", b"dvhe"})
+    _DOLBY_VISION_ENTRIES = frozenset({b"dvh1", b"dvhe"})
+    _DOLBY_VISION_CONFIGS = frozenset({b"dvcC", b"dvvC", b"dvwC"})
 
     @classmethod
     def _normalize_stsd(cls, stsd: bytes) -> bytes:
@@ -1383,6 +1385,45 @@ class HLS:
         return tuple(moov[stsd[0] + 12 : stsd[0] + 16] if stsd else b"" for stsd in cls._video_stsds(moov))
 
     @classmethod
+    def _dolby_vision_configured(cls, data: bytes, stsd: int, stsd_end: int) -> bool:
+        """Whether the first sample entry of the visual stsd body at ``data[stsd:stsd_end]`` holds a dvcC, dvvC or
+        dvwC box."""
+        entry = next(children(data, stsd + 8, stsd_end), None)
+        return entry is not None and any(
+            kind in cls._DOLBY_VISION_CONFIGS for kind, _, _ in children(data, entry[1] + 78, entry[2])
+        )
+
+    @classmethod
+    def _restore_dvhe(cls, path: Path, streams: set[int]) -> None:
+        """Rename to dvhe, in place, the hev1 sample entry of each ``v:N`` stream in `streams` that kept its Dolby
+        Vision box, and warn for each one that lost it.
+
+        FFmpeg's MP4 muxer refuses the dvhe tag, so it writes a dvhe stream, or a dvh1 stream remuxed to carry its
+        parameter sets in-band, as hev1. dvhe is hev1 that a dvcC or dvvC marks as Dolby Vision, and both FourCCs
+        are four bytes, so the rename moves no other byte. A stream without the box stays as FFmpeg wrote it, as
+        dvhe alone does not say which Dolby Vision profile the stream holds.
+        """
+        moov_box = next(((offset, size) for kind, offset, size in iter_top_level_boxes(path) if kind == b"moov"), None)
+        if moov_box is None:
+            return
+        offset, size = moov_box
+        with path.open("r+b") as f:
+            f.seek(offset)
+            moov = f.read(size)
+            for i, stsd in enumerate(cls._video_stsds(moov)):
+                if i not in streams or stsd is None:
+                    continue
+                fourcc = moov[stsd[0] + 12 : stsd[0] + 16]
+                if not cls._dolby_vision_configured(moov, *stsd):
+                    logging.getLogger("HLS").warning(
+                        f"{path.name}: video stream {i} lost its Dolby Vision configuration in the merge"
+                        f" and plays as plain HEVC ({fourcc.decode('latin-1')})"
+                    )
+                elif fourcc == b"hev1":
+                    f.seek(offset + stsd[0] + 12)
+                    f.write(b"dvhe")
+
+    @classmethod
     def concat_remux(
         cls,
         configs: list[tuple[tuple[int | None, int | None, bytes, bytes | None], ...] | None],
@@ -1394,7 +1435,8 @@ class HLS:
         The concat demuxer times every packet in the first input's time base and keeps its out-of-band HEVC
         parameter sets. So inputs whose timescales differ get one video timescale, and HEVC streams whose sample
         entries differ carry their parameter sets in-band as hev1 (scoped to each HEVC ``v:N`` stream in ``moov``
-        ``trak`` order). FFmpeg puts a new H.264 SPS and PPS in-band itself.
+        ``trak`` order). FFmpeg puts a new H.264 SPS and PPS in-band itself. A dvh1 or dvhe stream remuxed so
+        also leaves as hev1, which `merge_segments` renames dvhe after the concat (see `_restore_dvhe`).
         """
         known = [config for config in configs if config]
         hevc = {tuple(stsd for _, _, stsd, _ in config if stsd[12:16] in cls._HEVC_SAMPLE_ENTRIES) for config in known}
@@ -1460,6 +1502,10 @@ class HLS:
         Inputs that differ in a timescale or in HEVC parameter sets are first remuxed in a temporary directory,
         as `concat_remux` sets out.
 
+        FFmpeg's MP4 muxer writes a dvcC or dvvC only under ``-strict unofficial``, so every FFmpeg run of a merge
+        whose video carries one passes it. A dvh1 or dvhe input stream then leaves FFmpeg as dvh1, or as hev1 when
+        it carries its parameter sets in-band, and `_restore_dvhe` renames that hev1 to dvhe.
+
         Returns the file size of the merged file.
         """
         segment_dirs = set()
@@ -1512,10 +1558,27 @@ class HLS:
                         errors="replace",
                     )
 
+                video_codecs = [HLS._video_codecs(segment) for segment in segments]
+                dvhe_streams = {
+                    i
+                    for codecs in video_codecs
+                    for i, fourcc in enumerate(codecs)
+                    if fourcc in HLS._DOLBY_VISION_ENTRIES
+                }
+                keep_dolby_vision = (
+                    ["-strict", "unofficial"]
+                    if any(
+                        stsd[12:16] in HLS._VISUAL_SAMPLE_ENTRIES and HLS._dolby_vision_configured(stsd, 0, len(stsd))
+                        for span_config in configs
+                        if span_config
+                        for _, _, stsd, _ in span_config
+                    )
+                    else []
+                )
                 remux_runs: list[list[Any]] = []
                 skipped: list[int] = []
                 inputs: list[Path] = []
-                if remux := HLS.concat_remux(configs, [HLS._video_codecs(segment) for segment in segments]):
+                if remux := HLS.concat_remux(configs, video_codecs):
                     remux_dir = Path(tempfile.mkdtemp(prefix=f"{save_path.stem}_remux_", dir=save_path.parent))
                     for i, (segment, args) in enumerate(zip(segments, remux, strict=True)):
                         if args is None:
@@ -1525,7 +1588,10 @@ class HLS:
                             remuxed = remux_dir / f"{i}.mp4"
                             inputs.append(remuxed)
                             remux_runs.append(
-                                ["-i", segment, "-map", "0", "-c", "copy", "-copyinkf", *args, "-f", "mp4", remuxed]
+                                [
+                                    *("-i", segment, "-map", "0", "-c", "copy", "-copyinkf", *args),
+                                    *(*keep_dolby_vision, "-f", "mp4", remuxed),
+                                ]
                             )
                 else:
                     inputs = segments
@@ -1555,6 +1621,7 @@ class HLS:
                                     "copy",
                                     "-copyinkf",
                                     *fallback_args,
+                                    *keep_dolby_vision,
                                     "-f",
                                     "mp4",
                                     remuxed,
@@ -1578,7 +1645,14 @@ class HLS:
                     encoding="utf-8",
                     newline="",
                 )
-                run_ffmpeg(["-f", "concat", "-safe", "0", "-i", demuxer_file, "-map", "0", "-c", "copy", save_path])
+                run_ffmpeg(
+                    [
+                        *("-f", "concat", "-safe", "0", "-i", demuxer_file, "-map", "0", "-c", "copy"),
+                        *(*keep_dolby_vision, save_path),
+                    ]
+                )
+                if dvhe_streams:
+                    HLS._restore_dvhe(save_path, dvhe_streams)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
                 stderr = getattr(e, "stderr", None) or ""
                 if isinstance(stderr, bytes):
