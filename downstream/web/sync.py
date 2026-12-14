@@ -78,7 +78,7 @@ import threading
 import unicodedata
 import uuid
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterator, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -8219,7 +8219,7 @@ def _delivered(coord: JobCoordinator, child: jobs.JobChild) -> None:
         _unpublished_marker(coord, child).unlink(missing_ok=True)
 
 
-def _keep_both_stem(dst: Path, tails: list[str], claimed: set[Path]) -> str:
+def _keep_both_stem(dst: Path, tails: list[str], claimed: Container[Path]) -> str:
     """First ``<stem> (n)`` free for ``dst`` and for each companion ``<stem> (n)<tail>``, cut to fit the longest name."""
     ends = [dst.suffix, *tails]
     longest = max(ends, key=lambda end: len(end.encode()))
@@ -8445,7 +8445,8 @@ def _publish_staged_direct_outputs(
         run.verify_ownership()
         target_dir = jobs.direct_output_path(str(out), downloads_root)
         planned: list[tuple[Path, Path, Path]] = []
-        claimed_dsts: set[Path] = set()
+        # Destination -> the staged file that will be written there.
+        claimed_dsts: dict[Path, Path] = {}
         skipped_count = 0
         # A sidecar or standalone track named after a video (movie.en.srt) goes with the number keep_both gives it.
         videos = [rel for rel, _, is_video in staged_entries if is_video]
@@ -8471,7 +8472,7 @@ def _publish_staged_direct_outputs(
                 raise JobFailed(f"Destination path is a directory: {dst.name}")
             # Under keep_both a video and its companions are numbered together when any of their names is taken.
             group = [dst, *(dst.with_name(dst.stem + t) for t in tails)] if effective_policy == "keep_both" else [dst]
-            if any(p.exists() or p.is_symlink() or p in claimed_dsts for p in group):
+            if any(p.exists() or p.is_symlink() or claimed_dsts.get(p, rel_path) != rel_path for p in group):
                 if effective_policy == "skip":
                     skipped_count += 1
                     skipped_list = run.card.get("skipped_files")
@@ -8486,7 +8487,12 @@ def _publish_staged_direct_outputs(
                     dst = dst.with_name(numbered_stems[rel_path] + dst.suffix)
                 elif effective_policy != "replace":
                     raise JobFailed(f"Destination file already exists: {dst.name}")
-            claimed_dsts.add(dst)
+            claimed_dsts[dst] = rel_path
+            if effective_policy == "keep_both":
+                # Hold the companions' names now so a later video group cannot take them first.
+                for rel, video in owner_of.items():
+                    if video == rel_path:
+                        claimed_dsts[dst.with_name(dst.stem + rel.name[len(rel_path.stem) :])] = rel
             planned.append((rel_path, src, dst))
 
         if not planned and skipped_count:

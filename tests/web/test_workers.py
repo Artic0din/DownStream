@@ -1545,6 +1545,40 @@ def test_keep_both_numbers_companions_with_their_video(tmp_path, monkeypatch):
     assert (out / "movie (2).mkv").read_bytes() == b"new-video"
 
 
+def test_keep_both_reserves_each_video_group_whole(tmp_path, monkeypatch):
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    out = downloads / "keep-both-groups"
+    out.mkdir(parents=True)
+    (out / "movie.mkv").write_bytes(b"old-video")
+    run = sync.EpisodeRun(_episode(), {"service": "RTLP"}, "direct")
+    staging = downloads / ".downstream-staging" / "kb-groups"
+    staging.mkdir(parents=True)
+    files = {
+        "movie.mkv": b"a-video",
+        "movie.en.srt": b"a-subs",
+        "movie (1).mp4": b"b-video",
+        "movie (1).en.srt": b"b-subs",
+    }
+    for name, data in files.items():
+        (staging / name).write_bytes(data)
+
+    # The first video's numbered subtitle name is held for it, so the second video moves on with its own.
+    _, published = sync._publish_staged_direct_outputs(
+        run, staging, out, ["movie.mkv", "movie (1).mp4"], str(staging), require_video=True, policy="keep_both"
+    )
+    assert sorted(Path(p).name for p in published) == [
+        "movie (1) (1).en.srt",
+        "movie (1) (1).mp4",
+        "movie (1).en.srt",
+        "movie (1).mkv",
+    ]
+    assert (out / "movie.mkv").read_bytes() == b"old-video"
+    assert (out / "movie (1).mkv").read_bytes() == b"a-video"
+    assert (out / "movie (1).en.srt").read_bytes() == b"a-subs"
+    assert (out / "movie (1) (1).mp4").read_bytes() == b"b-video"
+    assert (out / "movie (1) (1).en.srt").read_bytes() == b"b-subs"
+
+
 def test_keep_both_group_shares_one_stem_at_the_name_limit(tmp_path, monkeypatch):
     sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
     out = downloads / "keep-both-long"
