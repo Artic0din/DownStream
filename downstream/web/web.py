@@ -6705,7 +6705,7 @@ def forget_runs(keep, *, coordinator: JobCoordinator | None = None) -> int:
             continue
         if not isinstance(c, dict):
             continue
-        if card.stem in active_runs or keep(c):
+        if keep(c) or card.stem in active_runs:  # keep sees a running card too
             continue
         for path in runs_dir.glob(f"{card.stem}.*"):
             path.unlink(missing_ok=True)
@@ -6717,9 +6717,11 @@ def forget_runs_and_retries(keep, coord: JobCoordinator | None = None) -> int:
     """forget_runs, and the Retry Later of each episode left with no card: a retry with nothing to show it is not run."""
     gone: set[tuple[str, object]] = set()
     kept: set[tuple[str, object]] = set()
+    running = _coord_active_runs(coord)
 
     def noting(card: dict) -> bool:
-        (kept if (stays := keep(card)) else gone).add((card.get("instance") or "", card.get("episodeId")))
+        stays = keep(card)
+        (kept if stays or card.get("id") in running else gone).add((card.get("instance") or "", card.get("episodeId")))
         return stays
 
     deleted = forget_runs(noting) if _is_default_coord(coord) else forget_runs(noting, coordinator=coord)
@@ -6828,7 +6830,7 @@ async def delete_run(request):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
     if run_id in _coord_active_runs(coord):
         raise web.HTTPConflict(text="This download is running: stop it first")
-    deleted = await asyncio.to_thread(forget_runs_and_retries, lambda c: c["id"] != run_id, coord)
+    deleted = await forget_runs_and_retries_async(lambda c: c["id"] != run_id, coord)
     if not deleted:
         raise web.HTTPNotFound(
             text="This download is no longer in the history. Reload the page to see the current history."
@@ -6853,7 +6855,7 @@ async def delete_job(request):
         or any(c.get("batch") == batch and c["outcome"] == "running" for c in cards)
     ):
         raise web.HTTPConflict(text="This job is still going on: stop it first")
-    deleted = await asyncio.to_thread(forget_runs_and_retries, lambda c: c.get("batch") != batch, coord)
+    deleted = await forget_runs_and_retries_async(lambda c: c.get("batch") != batch, coord)
     if not deleted:
         raise web.HTTPNotFound(text="This job is no longer in the history. Reload the page to see the current history.")
     if record and record.request.effective_options.get("kind") == "audio_add":
@@ -6894,7 +6896,7 @@ async def clear_runs(request):
     if what not in ("failed", "all"):
         raise web.HTTPBadRequest(text="Clear either the failed downloads or all of them")
     keep = (lambda c: c.get("outcome") != "failed") if what == "failed" else (lambda c: False)
-    deleted = await asyncio.to_thread(forget_runs_and_retries, keep, coord)
+    deleted = await forget_runs_and_retries_async(keep, coord)
     return web.json_response({"deleted": deleted})
 
 
@@ -10860,6 +10862,18 @@ def file_changed(found_for: dict[int, int]) -> str:
 # Retry Later's cooling-off: an episode a service did not have yet is often there within the hour
 RETRY_LATER_SECONDS = 3600
 _DEFERRED_LOCK = threading.Lock()
+_RETRY_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _retry_lock() -> asyncio.Lock:
+    """Held while a due Retry Later is admitted and while Delete or Clear drops retries, so a dropped one is never
+    admitted. One per event loop: an asyncio.Lock binds to the loop it first waits on."""
+    return _RETRY_LOCKS.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+
+async def forget_runs_and_retries_async(keep, coord: JobCoordinator | None = None) -> int:
+    async with _retry_lock():
+        return await asyncio.to_thread(forget_runs_and_retries, keep, coord)
 
 
 def _deferred_file(coord: JobCoordinator | None = None) -> Path:
@@ -10910,23 +10924,26 @@ async def run_due_retries(coord: JobCoordinator | None = None, now: float | None
     for entry in await asyncio.to_thread(deferred_retries, coord):
         if not (isinstance(entry.get("at"), (int, float)) and entry["at"] <= now):
             continue
-        if entry not in await asyncio.to_thread(deferred_retries, coord):
-            continue  # put off again, retried by hand or deleted since the list was read
         body = {
             "episodeIds": [entry.get("episode")],
             "retry": True,
             **({"batch": entry["batch"]} if entry.get("batch") else {}),
             **({"sonarr": entry["sonarr"]} if entry.get("sonarr") else {}),
         }
-        try:
-            await _submit_download(coord or _coordinator(), body)
-        except (web.HTTPTooManyRequests, web.HTTPServerError):
-            continue
-        except Exception as error:
-            print(
-                f"Could not retry episode {entry.get('episode')} later: {no_credentials(getattr(error, 'text', None) or str(error))}",
-                flush=True,
-            )
+        async with _retry_lock():  # Delete or Clear cannot drop it between this look and its admission
+            if entry not in await asyncio.to_thread(deferred_retries, coord):
+                continue  # put off again, retried by hand or deleted since the list was read
+            try:
+                await _submit_download(coord or _coordinator(), body)
+            except Exception as error:
+                if isinstance(error, (web.HTTPTooManyRequests, web.HTTPServerError)) or (
+                    isinstance(error, OSError) and not isinstance(error.__cause__, ValueError)
+                ):
+                    continue  # no room, or a service or the job store down for now: tried again at the next look
+                print(
+                    f"Could not retry episode {entry.get('episode')} later: {no_credentials(getattr(error, 'text', None) or str(error))}",
+                    flush=True,
+                )
         await asyncio.to_thread(_keep_deferred, coord, lambda e: e != entry)  # this entry only: a newer one stays
 
 

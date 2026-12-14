@@ -19065,6 +19065,76 @@ def test_deleting_an_episodes_last_card_cancels_its_retry_later(tmp_path, monkey
     assert web.deferred_retries() == [eight, other]  # 8 keeps a card to show it; no card of the main Sonarr's 9 went
 
 
+def test_due_put_off_episodes_outlive_a_job_store_down(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    down = {"episode": 7, "sonarr": "", "batch": "", "at": 100.0}
+    stale = {"episode": 8, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [down, stale])
+
+    async def submit(coord, body):
+        if body["episodeIds"] == [7]:
+            raise web.jobs.JobStoreError("The job store could not be read")  # down for now
+        raise web.jobs.JobStoreError("No longer failed") from ValueError("state")  # refused for good
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+    asyncio.run(web.run_due_retries(now=200.0))
+    assert web.deferred_retries() == [down]
+
+
+def test_clearing_a_failed_card_keeps_the_retry_later_of_an_episode_still_running(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    runs = web.sonarr_sync.RUNS_DIR
+    runs.mkdir(parents=True, exist_ok=True)
+    for card in [{"id": "a", "episodeId": 7, "outcome": "failed"}, {"id": "b", "episodeId": 7, "outcome": "running"}]:
+        (runs / f"{card['id']}.json").write_text(json.dumps(card))
+    monkeypatch.setattr(web.sonarr_sync.EpisodeRun, "active", {"b"})
+    seven = {"episode": 7, "sonarr": "", "batch": "", "at": 100.0}
+    web._keep_deferred(None, lambda e: True, [seven])
+    assert web.forget_runs_and_retries(lambda c: c.get("outcome") != "failed") == 1
+    assert web.forget_runs_and_retries(lambda c: False) == 0  # Clear all spares the running card
+    assert web.deferred_retries() == [seven]  # 7 still has its running card to show it
+
+
+def test_clearing_an_episodes_last_card_stops_its_due_retry_from_being_admitted(tmp_path, monkeypatch):
+    import threading
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    runs = web.sonarr_sync.RUNS_DIR
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "a.json").write_text(json.dumps({"id": "a", "episodeId": 7, "outcome": "failed"}))
+    web._keep_deferred(None, lambda e: True, [{"episode": 7, "sonarr": "", "batch": "", "at": 100.0}])
+    asked = []
+
+    async def submit(coord, body):
+        asked.append(body["episodeIds"])
+        return web.web.json_response({"running": True})
+
+    monkeypatch.setattr(web, "_submit_download", submit)
+    cards_gone, go_on = threading.Event(), threading.Event()
+    real_forget_runs = web.forget_runs
+
+    def forget_runs_then_wait(keep, **kw):
+        deleted = real_forget_runs(keep, **kw)
+        cards_gone.set()  # the card is gone, its retry not yet
+        go_on.wait(5)
+        return deleted
+
+    monkeypatch.setattr(web, "forget_runs", forget_runs_then_wait)
+
+    async def clear_while_due():
+        clear = asyncio.create_task(web.forget_runs_and_retries_async(lambda c: False))
+        await asyncio.to_thread(cards_gone.wait, 5)
+        due = asyncio.create_task(web.run_due_retries(now=200.0))
+        await asyncio.sleep(0.1)  # the due retry gets as far as it can while Clear is halfway
+        go_on.set()
+        assert await clear == 1
+        await due
+
+    asyncio.run(clear_while_due())
+    assert asked == []
+    assert web.deferred_retries() == []
+
+
 @pytest.mark.parametrize(
     "route",
     ["stop_job", "job_options", "pause_job", "delete_job", "requeue", "download"],
