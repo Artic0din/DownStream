@@ -8,7 +8,7 @@ import click
 from click.shell_completion import CompletionItem
 
 from downstream.downloader.core.config import service_country, service_language
-from downstream.downloader.core.constants import DEFAULT_SAMPLE
+from downstream.downloader.core.constants import DEFAULT_SAMPLE, WANTED_INTERVAL
 from downstream.downloader.core.tracks.audio import Audio
 from downstream.downloader.core.tracks.priority import (
     parse_acodec_priority,
@@ -187,10 +187,10 @@ class SeasonRange(click.ParamType):
     name = "ep_range"
 
     MIN_EPISODE = 0
-    MAX_EPISODE = 999
     MIN_PART = 1
     MAX_PART = 99
     MAX_DATE_SPAN = 1000
+    MAX_EXPANDED_KEYS = 10_000  # Keep small selections compatible with consumers of individual keys.
 
     DATE_TOKEN = re.compile(r"^(?P<left>\d{4}-\d{2}-\d{2})(:(?P<right>\d{4}-\d{2}-\d{2}))?$")
     TOKEN = re.compile(
@@ -236,11 +236,12 @@ class SeasonRange(click.ParamType):
         """
         Parse multiple tokens or ranged tokens as '{s}x{e}' strings.
 
+        A season with no upper episode bound gives one open entry '{s}x{e}+', which is
+        episode e and every later episode of season s.
+
         You address an episode split into separately playable parts as '{s}x{e}.{p}'.
         A part range must stay inside one episode, because how many parts an episode has
-        is not knowable here. downstream cannot remove a part-qualified exclusion from the
-        computed keys, because those are base keys. The exclusion becomes a '!' entry that
-        downstream applies later, when it matches an episode to the wanted keys.
+        is not knowable here.
 
         You address an episode by its ISO air date. A date range uses ':' only, because
         a date's own '-' separators are not a range separator.
@@ -249,7 +250,8 @@ class SeasonRange(click.ParamType):
         as the episode. You address a track as '{d}x{t}', or by its number alone, which
         is a track on disc 1.
 
-        Supports exclusioning by putting a `-` before the token.
+        A `-` before a token excludes it: each of its entries gets a '!' and wins when
+        downstream matches a title. An entry that is already parsed passes through as it is.
 
         Example:
             >>> sr = SeasonRange()
@@ -258,49 +260,52 @@ class SeasonRange(click.ParamType):
             >>> sr.parse_tokens("S02E01", "S02E03-S02E05")
             ["2x1", "2x3", "2x4", "2x5"]
             >>> sr.parse_tokens("S01-S05", "-S03", "-S02E01")
-            ["1x0", "1x1", ..., "2x0", (...), "2x2", (...), "4x0", ..., "5x0", ...]
+            ["1x0+", "2x0+", "3x0+", "4x0+", "5x0+", "!3x0+", "!2x1"]
+            >>> sr.parse_tokens("S28E893-S30E2")
+            ["28x893+", "29x0+", "30x0", "30x1", "30x2"]
             >>> sr.parse_tokens("S01E01.1-S01E01.3")
             ["1x1.1", "1x1.2", "1x1.3"]
             >>> sr.parse_tokens("S01E01", "-S01E01.2")
             ["1x1", "!1x1.2"]
-            >>> sr.parse_tokens("2026-08-11")
-            ["2026-08-11"]
-            >>> sr.parse_tokens("2026-08-01:2026-08-03", "-2026-08-02")
-            ["2026-08-01", "2026-08-03"]
+            >>> sr.parse_tokens("2026-08-01:2026-08-02", "-2026-08-02")
+            ["2026-08-01", "2026-08-02", "!2026-08-02"]
             >>> sr.parse_tokens("3")
             ["1x3"]
             >>> sr.parse_tokens("1-3", "2x1")
             ["1x1", "1x2", "1x3", "2x1"]
         """
-        if len(tokens) == 0:
-            return []
-        computed: list = []
-        exclusions: list = []
+        computed: list[str] = []
         for token in tokens:
-            exclude = token.startswith("-")
-            if exclude:
+            if re.search(r"[0-9]{100,}", token):
+                self.fail("Episode selection number is too long")
+            if self.PARSED_KEY.fullmatch(token) or WANTED_INTERVAL.fullmatch(token):
+                computed.append(token)
+                continue
+            mark = (
+                "!" if token.startswith("-") or (token.startswith("!") and self.DATE_TOKEN.fullmatch(token[1:])) else ""
+            )
+            if mark:
                 token = token[1:]
             # dates carry their own '-' separators, so they must be read before the range split
             date_match = self.DATE_TOKEN.match(token)
             if date_match:
-                (computed if not exclude else exclusions).extend(self.parse_date_token(token, date_match))
+                computed.extend(mark + d for d in self.parse_date_token(token, date_match))
                 continue
             parsed = [self.TOKEN.match(x) for x in re.split(r"[:-]", token)]
             if len(parsed) > 2:
                 self.fail(f"Invalid token, only a left and right range is acceptable: {token}")
             if len(parsed) == 1:
                 # the same match object is read with different per-side defaults, so a bare
-                # S01 spans from MIN_EPISODE to MAX_EPISODE
+                # S01 spans from MIN_EPISODE with no upper bound
                 parsed.append(parsed[0])
             if any(x is None for x in parsed):
                 self.fail(f"Invalid token, syntax error occurred: {token}")
             from_season, from_episode_raw, from_part = self.token_sides(parsed[0])  # type: ignore[arg-type]
             from_episode = from_episode_raw if from_episode_raw is not None else self.MIN_EPISODE
-            to_season, to_episode_raw, to_part = self.token_sides(parsed[1])  # type: ignore[arg-type]
-            to_episode = to_episode_raw if to_episode_raw is not None else self.MAX_EPISODE
+            to_season, to_episode, to_part = self.token_sides(parsed[1])  # type: ignore[arg-type]
             if from_season > to_season:
                 self.fail(f"Invalid range, left side season cannot be bigger than right side season: {token}")
-            if from_season == to_season and from_episode > to_episode:
+            if from_season == to_season and to_episode is not None and from_episode > to_episode:
                 self.fail(f"Invalid range, left side episode cannot be bigger than right side episode: {token}")
             if (from_part is None) != (to_part is None):
                 self.fail(f"Invalid range, a part must be given on both sides or on neither: {token}")
@@ -311,24 +316,23 @@ class SeasonRange(click.ParamType):
                     self.fail(f"Invalid part, must be between {self.MIN_PART} and {self.MAX_PART}: {token}")
                 if from_part > to_part:
                     self.fail(f"Invalid range, left side part cannot be bigger than right side part: {token}")
-                for p in range(from_part, to_part + 1):
-                    (computed if not exclude else exclusions).append(f"{from_season}x{from_episode}.{p}")
+                computed.extend(f"{mark}{from_season}x{from_episode}.{p}" for p in range(from_part, to_part + 1))
+                continue
+            last_start = from_episode if from_season == to_season else self.MIN_EPISODE
+            count = to_season - from_season + (1 if to_episode is None else to_episode - last_start + 1)
+            if count > 1 and len(computed) + count > self.MAX_EXPANDED_KEYS:
+                end = "" if to_episode is None else str(to_episode)
+                computed.append(f"{mark}{from_season}x{from_episode}..{to_season}x{end}")
                 continue
             for s in range(from_season, to_season + 1):
-                for e in range(
-                    from_episode if s == from_season else 0, (self.MAX_EPISODE if s < to_season else to_episode) + 1
-                ):
-                    (computed if not exclude else exclusions).append(f"{s}x{e}")
-        for exclusion in exclusions:
-            if "." in exclusion:
-                computed.append(f"!{exclusion}")  # base key stays; resolved at match time
-            else:
-                # a base exclusion must drop that episode's part keys too, or they still match
-                prefix = f"{exclusion}."
-                computed = [k for k in computed if k != exclusion and not k.startswith(prefix)]
-        return list(set(computed))
+                first = from_episode if s == from_season else self.MIN_EPISODE
+                if s < to_season or to_episode is None:
+                    computed.append(f"{mark}{s}x{first}+")
+                else:
+                    computed.extend(f"{mark}{s}x{e}" for e in range(first, to_episode + 1))
+        return list(dict.fromkeys(computed))
 
-    PARSED_KEY = re.compile(r"^!?(0|[1-9]\d*)x(0|[1-9]\d*)(\.[1-9]\d?)?$")
+    PARSED_KEY = re.compile(r"^!?(0|[1-9]\d*)x(0|[1-9]\d*)(\.[1-9]\d?|\+)?$")
 
     def convert(
         self, value: str | list, param: click.Parameter | None = None, ctx: click.Context | None = None
@@ -337,8 +341,6 @@ class SeasonRange(click.ParamType):
         tokens = re.split(r"\s*[,;]\s*", value) if isinstance(value, str) else value
         if not isinstance(tokens, list) or not all(isinstance(t, str) for t in tokens):
             self.fail("expected a string or a list of strings", param, ctx)
-        if all(self.PARSED_KEY.match(t) for t in tokens):
-            return list(tokens)
         return self.parse_tokens(*tokens)
 
 

@@ -1,3 +1,4 @@
+import re
 from threading import Event
 from typing import TYPE_CHECKING, TypeVar, Union
 
@@ -8,6 +9,8 @@ DOWNLOAD_CANCELLED = Event()
 DOWNLOAD_LICENCE_ONLY = Event()
 DOWNLOAD_LICENSE_FIRST = Event()
 
+# Inclusive season/episode bounds. An empty final episode means the rest of the last season.
+WANTED_INTERVAL = re.compile(r"(!?)([0-9]+)x([0-9]+)\.\.([0-9]+)x([0-9]*)")
 DEFAULT_SAMPLE = (120, 180)
 HTTP_LOGGERS = ("urllib3", "urllib3.connectionpool", "requests", "rnet", "httpx", "httpcore", "hpack", "h2")
 DOWNLOAD_ALL_DRM = Event()

@@ -163,6 +163,14 @@ def test_discrete_no_match_error_reports_the_part_qualified_key(monkeypatch, spl
     assert result["details"]["wanted"] == "1x1.9"
 
 
+@pytest.mark.parametrize(
+    "fields", [{"episode": "5+"}, {"episode": "x+"}, {"season": "1+"}, {"part": ".5x"}, {"part": "x+"}]
+)
+def test_discrete_fields_refuse_a_non_number(monkeypatch, split_titles, fields) -> None:
+    result = run_list_tracks(monkeypatch, split_titles, **({"season": 1, "episode": 0} | fields))
+    assert result["status"] == 400
+
+
 def test_discrete_partless_error_key_unchanged(monkeypatch, split_titles) -> None:
     result = run_list_tracks(monkeypatch, split_titles, season=9, episode=9)
     assert result["details"]["wanted"] == "9x9"
@@ -189,6 +197,8 @@ def test_tokens_parse_from_a_list_or_a_separated_string(wanted: Any) -> None:
         ("S01", "-S01E01"),
         ("S01E01.1-S01E01.3",),
         ("S01E02",),
+        ("S01", "-S01E02"),
+        ("S01-S02", "-S01"),
     ],
 )
 def test_rest_filter_agrees_with_cli_filter(monkeypatch, split_titles, wanted_tokens) -> None:
@@ -205,3 +215,9 @@ def test_rest_filter_agrees_with_cli_filter(monkeypatch, split_titles, wanted_to
     rest_selected = [] if result.get("status") == 404 else selected(result)
 
     assert sorted(rest_selected) == sorted(cli_selected)
+
+
+def test_open_season_through_rest(monkeypatch):
+    episodes = [ep(2024, n) for n in (999, 1000, 9999, 10000)] + [ep(2025, 2)]
+    result = run_list_tracks(monkeypatch, episodes, wanted="S2024,-S2024E9999")
+    assert selected(result) == ["2024x999", "2024x1000", "2024x10000"]

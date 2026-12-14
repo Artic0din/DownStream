@@ -13,7 +13,7 @@ import click
 
 from downstream.downloader.core import config as core_config_module
 from downstream.downloader.core import services as services_module
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import handlers, service_options
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.engine.runtime import EngineRuntime
@@ -345,7 +345,7 @@ class EmbeddedCatalogue:
                                 details={"wanted": wanted_param, "service": normalized_service},
                             ) from e
                     elif season is not None and episode is not None:
-                        parsed_wanted = [f"{season}x{episode}{handlers.part_key_suffix(part)}"]
+                        parsed_wanted = [service_options.discrete_episode_key(season, episode, part)]
 
                     if parsed_wanted:
                         matching_titles: list[Any] = []

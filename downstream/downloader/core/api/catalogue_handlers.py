@@ -318,7 +318,7 @@ async def list_tracks_handler(data: dict[str, Any], request: web.Request | None 
                         details={"wanted": wanted_param, "service": normalized_service},
                     ) from e
             elif season is not None and episode is not None:
-                wanted = [f"{season}x{episode}{service_options.part_key_suffix(part)}"]
+                wanted = [service_options.discrete_episode_key(season, episode, part)]
 
             if wanted:
                 matching_titles: list[Any] = []

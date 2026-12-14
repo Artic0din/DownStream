@@ -1989,3 +1989,13 @@ def test_convert_legacy_queue_preserves_retry_extra_options() -> None:
     extra = {"options": {"--quality": "720"}, "service_options": {"-B": True}}
     [job] = jobs.convert_legacy_queue({BATCH: {"episodes": [70], "kind": "retry", "extra": extra}})
     assert job.request.runtime_options()["extra"] == extra
+
+
+@pytest.mark.parametrize("episode", [999, 1000, 9999, 10000])
+def test_long_season_selectors(episode):
+    from downstream.web import jobs, web
+
+    code = f"S2024E{episode}"
+    assert jobs.direct_selector(code.lower()) == code
+    assert web.check_programme_map({code: "programme"}, "show") == {code: "programme"}
+    assert web.sonarr_sync.service_episode({}, 2024, episode) == code

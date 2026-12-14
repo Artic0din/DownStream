@@ -2194,7 +2194,7 @@ def check_programme_map(given, key: str) -> dict:
     out = {}
     for code, url in (given or {}).items() if isinstance(given, dict) else ():
         m, url = (
-            re.fullmatch(r"S(\d{1,4})E(\d{1,4})", str(code).strip(), re.IGNORECASE),
+            re.fullmatch(r"S(\d{1,4})E(\d{1,10})", str(code).strip(), re.IGNORECASE),
             str(url or "").strip(),
         )
         if not m:

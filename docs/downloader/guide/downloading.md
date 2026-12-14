@@ -1108,4 +1108,4 @@ from a single season. A season the service does not list in your region is not c
 Season 0 and episode 0 keep their numbers, and a season that already starts past the
 season before it is not changed. The renumbering runs before `--wanted`, so select episodes
 by their new numbers, for example `-w S02E05`. A whole-season selection such as `-w S05`
-matches episodes up to E999 only.
+includes every listed episode, including E1000 and above. To skip a specific episode, use `-w S05,-S05E1000`.
