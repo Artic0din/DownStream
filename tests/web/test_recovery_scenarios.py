@@ -157,12 +157,12 @@ def build_world(seed: int, root: Path) -> World:
 def sync_library(world: World, library: Library) -> None:
     rescan(world, library)
     wanted = sorted(set(library.files) - library.has_file)
+    pending = {
+        child.request.sonarr_episode_id
+        for job, child in world.children(active_jobs=True)
+        if job.request.sonarr == library.name and child.state in jobs.ACTIVE_CHILD_STATES
+    }
     if world.rng.random() < 0.6:  # the scheduler's own filter; otherwise admission alone must refuse duplicates
-        pending = {
-            child.request.sonarr_episode_id
-            for job, child in world.children(active_jobs=True)
-            if job.request.sonarr == library.name and child.state in jobs.ACTIVE_CHILD_STATES
-        }
         wanted = [episode for episode in wanted if episode not in pending]
     if not wanted:
         return
@@ -173,6 +173,7 @@ def sync_library(world: World, library: Library) -> None:
     world.counter += 1
     world.trace.append(f"sync {library.name} {wanted} -> {type(result).__name__}")
     assert isinstance(result, jobs.Added | jobs.AlreadyQueued | jobs.Refused), result
+    assert not (pending & set(wanted) and isinstance(result, jobs.Added)), "admission queued active work again"
     if isinstance(result, jobs.Refused):
         assert result.code in ("partial_overlap", "active_failed_child"), result
 
