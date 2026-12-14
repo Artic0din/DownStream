@@ -350,12 +350,14 @@ async function seriesSettingsSheet(s, u, onSaved) {
     },
   });
   d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
+  let applies = 0;
   d.querySelector('form').addEventListener('click', async e => {
     const b = e.target.closest('button');
     if (b?.matches('[data-apply-rel]')) {  // learnt on the saved zone's clock: on one typed since, asked again on that one
-      const zone = d.querySelector('[name="release_zone"]').value.trim(), ask = `/api/series/${s.tvdbId}/release?zone=${encodeURIComponent(zone)}`;
+      const field = d.querySelector('[name="release_zone"]'), zone = field.value.trim(), n = ++applies;
+      const ask = `/api/series/${s.tvdbId}/release?zone=${encodeURIComponent(zone)}`;
       const got = zone === (u.release_zone || '') ? rel.suggestion : (await api(ask).catch(err => say(err.message)))?.suggestion;
-      if (!got) return;
+      if (!got || n !== applies || zone !== field.value.trim()) return;  // a later Apply, or a zone typed since, wins
       d.querySelector('[name="release_time"]').value = got.time;
       d.querySelector('[name="release_day"]').value = String(got.day ?? 0);
       say('Applied learned release time');

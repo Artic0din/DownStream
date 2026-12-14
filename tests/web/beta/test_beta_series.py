@@ -1117,6 +1117,30 @@ def test_a_learned_release_time_applied_after_typing_a_zone_is_on_that_zone_cloc
     assert len(asked) == 2 and asked[1].endswith("?zone=Europe%2FParis")
 
 
+def test_a_learned_release_time_answered_after_its_zone_changed_is_not_applied(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    held: list[Route] = []
+    learned = lambda time: {"suggestion": {"time": time, "day": 1, "episodes": 3, "between": [None, None]}, "seen": 3}
+    page.route(  # the saved zone's answered now, one typed held
+        re.compile(r"/api/series/900001/release(\?.*)?$"),
+        lambda r: held.append(r) if "zone=" in r.request.url else r.fulfill(json=learned("14:00")),
+    )
+    page.get_by_role("button", name="Series Settings").click()
+    apply, zone = page.get_by_role("button", name="Apply", exact=True), page.get_by_label("Release Time Zone")
+    at = page.get_by_label("Release Time", exact=True)
+    zone.fill("Europe/Paris")
+    apply.click()
+    zone.fill("America/New_York")
+    apply.click()
+    wait_until(lambda: page.evaluate("1") and len(held) == 2)
+    held[1].fulfill(json=learned("15:00"))
+    expect(at).to_have_value("15:00")
+    with page.expect_response(lambda r: "Paris" in r.url):
+        held[0].fulfill(json=learned("06:00"))  # Paris's answer, late: New York's field and time stay
+    page.wait_for_timeout(300)
+    expect(at).to_have_value("15:00")
+
+
 @MELBOURNE
 def test_tomorrow_is_tomorrow_across_the_new_year(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)

@@ -4550,9 +4550,12 @@ def release_time(show: dict) -> str:
 
 @functools.cache
 def release_zones() -> frozenset[str]:
-    """The zone names a release time can be on: this Python's IANA ones but Factory, which browsers disagree on (one
-    reads it as UTC, another not at all) while the page shows the release on that clock too."""
-    return frozenset(available_timezones() - {"Factory"})
+    """The zone names a release time can be on: UTC and this Python's Area/Location IANA ones, which every browser
+    reads as the page shows the release on that clock too; not Factory (one reads it as UTC, another not at all), a
+    host's own `localtime`, `posixrules` or legacy aliases, nor the `posix/` and `right/` copies some hosts list."""
+    return frozenset(
+        z for z in available_timezones() if z == "UTC" or ("/" in z and not z.startswith(("posix/", "right/")))
+    )
 
 
 def release_zone(show: dict) -> ZoneInfo:
@@ -4588,7 +4591,7 @@ def release_slot(show: dict, ep: dict) -> datetime | None:
     slot = datetime.combine(aired, datetime.min.time(), zone).replace(hour=hour, minute=minute)
     gap = int(show.get("release_gap") or (show.get("broadcast") or {}).get("gap") or 0)  # its own, else its broadcast's
     if gap:  # minutes that pass, also across a clock change: counted in UTC
-        rank = scheduled[1] if scheduled else evening_rank(show, ep, zone)
+        rank = evening_rank(show, ep, zone)
         slot = slot.astimezone(timezone.utc) + timedelta(minutes=gap * rank)
     return slot.astimezone(local_tz)
 
@@ -4596,18 +4599,20 @@ def release_slot(show: dict, ep: dict) -> datetime | None:
 def evening_rank(show: dict, ep: dict, zone: ZoneInfo | None = None) -> int:
     """How many episodes of its series air the same evening before it (by the series' own schedule, else Sonarr's
     dates, on `zone`'s calendar, else the local one): with `release_gap`, a service that puts each one out after its
-    airing gets them that far apart."""
+    airing gets them that far apart. A schedule's evening is local: abroad, its episodes are dated on that calendar too."""
     if not ep.get("seriesId"):
         return 0
     episodes = series_episodes(ep["seriesId"])
     planned = broadcast_slots(show, episodes)
-    if ep.get("id") in planned:
+    local_tz = _coord_local()
+    abroad = zone is not None and zone is not local_tz
+    if ep.get("id") in planned and not abroad:
         return planned[ep["id"]][1]
-    local_tz = zone or _coord_local()
+    on = zone or local_tz
     evening = lambda e: (
-        planned[e["id"]][0]
+        (planned[e["id"]][2].astimezone(on).date() if abroad else planned[e["id"]][0])
         if e["id"] in planned
-        else (e.get("airDateUtc") and parse_time(e["airDateUtc"]).astimezone(local_tz).date())
+        else (e.get("airDateUtc") and parse_time(e["airDateUtc"]).astimezone(on).date())
     )
     mine, number = evening(ep), (ep.get("seasonNumber", 0), ep.get("episodeNumber", 0))
     return sum(

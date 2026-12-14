@@ -173,3 +173,29 @@ def test_a_zone_no_browser_reads_is_the_local_one(monkeypatch, name) -> None:
     monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
     assert sync.release_zone({"release_zone": name}) is MELBOURNE
     assert name not in sync.release_zones() and "Europe/Paris" in sync.release_zones()
+
+
+def test_a_host_only_zone_name_is_not_a_release_zone(monkeypatch) -> None:
+    listed = {"UTC", "Europe/Paris", "localtime", "Factory", "posixrules", "EST", "posix/Europe/Paris", "right/UTC"}
+    monkeypatch.setattr(sync, "available_timezones", lambda: listed)
+    sync.release_zones.cache_clear()
+    try:
+        assert sync.release_zones() == {"UTC", "Europe/Paris"}
+    finally:
+        sync.release_zones.cache_clear()
+
+
+def test_a_broadcast_gap_abroad_ranks_episodes_on_the_release_zone_calendar(monkeypatch) -> None:
+    monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
+    eps = [
+        {"id": n, "seriesId": 9, "seasonNumber": 1, "episodeNumber": n, "airDateUtc": "2026-01-12T22:30:00Z"}
+        for n in (1, 2)
+    ]
+    monkeypatch.setattr(sync, "series_episodes", lambda *_: eps)
+    # both one Melbourne evening, 09:30 and 10:30; in Paris 23:30 on the 12th and 00:30 on the 13th: each first that day
+    broadcast = {"start": "2026-01-13", "time": "09:30", "every": "daily", "per_evening": 2, "gap": 60}
+    show = {"release_time": "06:00", "release_day": 1, "release_zone": "Europe/Paris", "broadcast": broadcast}
+    assert [sync.release_slot(show, e) for e in eps] == [
+        datetime(2026, 1, 13, 6, 0, tzinfo=PARIS),
+        datetime(2026, 1, 14, 6, 0, tzinfo=PARIS),
+    ]
