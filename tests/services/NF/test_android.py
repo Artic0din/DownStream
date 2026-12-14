@@ -14,6 +14,7 @@ import logging
 import time
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import patch
 from uuid import UUID
@@ -287,7 +288,7 @@ def make_android_service(*msl_results: object) -> NF:
     service.title = "80057281"
     service.session = FakeHttpSession()
     service.config = android_config()
-    service.cdm = FakeAndroidCdm()
+    service.ctx = SimpleNamespace(obj=SimpleNamespace(cdm=FakeAndroidCdm()))
     service.log = logging.getLogger("NF")
     service.cache = type("Cache", (), {"service_tag": "NF"})()
     service._fallback_credential = None

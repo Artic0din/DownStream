@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from functools import partial
 from http.cookiejar import CookieJar
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import click
@@ -25,7 +27,7 @@ from downstream.downloader.core.constants import AnyTrack
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.drm import PlayReady, Widevine
 from downstream.downloader.core.search_result import SearchResult
-from downstream.downloader.core.service import Service
+from downstream.downloader.core.service import AUTH_ONLY_TITLE, Service
 from downstream.downloader.core.title_cacher import get_account_hash
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
@@ -249,7 +251,10 @@ class NF(Service):
     Accepts a Netflix title ID or URL. Browser cookies use the web-player path.
     Account credentials use the Android Widevine path, which requests the UHD
     HEVC ladder when a Widevine L1 CDM is selected.
+    A ``cdm`` entry keyed ``android`` / ``web`` picks the device of each path.
     """
+
+    _pending_connect: Callable[[], None] | None = None
 
     ALIASES = ("Netflix",)
     AUTH_METHODS = ("cookies", "credentials")
@@ -273,9 +278,13 @@ class NF(Service):
             # Serve's search flow passes the raw query text through the constructor.
             self.title = title
         super().__init__(ctx)
-        self.cdm = ctx.obj.cdm
         self._playback: PlaybackClient | None = None
         self._fallback_credential: Credential | None = None
+
+    @property
+    def cdm(self) -> Any:
+        """The run's CDM, read live: core loads the device of ``cdm_client`` into ``ctx.obj.cdm``."""
+        return self.ctx.obj.cdm
 
     def get_titles_cached(self, title_id: str | None = None) -> Titles_T:
         no_cache = bool(self.ctx and self.ctx.parent and self.ctx.parent.params.get("no_cache", False))
@@ -343,6 +352,29 @@ class NF(Service):
         cookie_values = self.session.cookies.get_dict()
         netflix_id = cookie_values.get("NetflixId")
         secure_netflix_id = cookie_values.get("SecureNetflixId")
+        has_cookies = bool(netflix_id and secure_netflix_id)
+        # Cookies win, unless the cdm entry names an android device and no web device.
+        android = bool(credential) and (
+            not has_cookies or ("android" in self.cdm_clients and "web" not in self.cdm_clients)
+        )
+        self.cdm_client = "android" if android else "web"
+        self._pending_connect = None
+        connect = partial(self._connect, android, netflix_id, secure_netflix_id, credential)
+        if self.cdm_client in self.cdm_clients and (android or has_cookies) and self.title != AUTH_ONLY_TITLE:
+            # Core loads this client's device after authenticate() returns, so the client connects on first use.
+            # A sign-in-only session never gets that far, so it signs in now on the device it has.
+            self._playback = None
+            self._pending_connect = connect
+            return
+        connect()
+
+    def _connect(
+        self,
+        android: bool,
+        netflix_id: str | None,
+        secure_netflix_id: str | None,
+        credential: Credential | None,
+    ) -> None:
         if self.cdm is None:
             # #398: the core search command loads no CDM. Search needs only the
             # browser cookies; get_tracks still refuses to run without a CDM.
@@ -356,7 +388,7 @@ class NF(Service):
         if not (is_widevine_cdm(self.cdm) or is_playready_cdm(self.cdm)):
             raise ValueError("Netflix currently requires a Widevine or PlayReady CDM")
         self._fallback_credential = None
-        if not (netflix_id and secure_netflix_id) and credential:
+        if android and credential:
             restored = self._authenticate_android(credential)
             if restored:
                 self._fallback_credential = credential
@@ -731,6 +763,9 @@ class NF(Service):
             return self._playback_client().request_manifest(title)
 
     def _playback_client(self) -> PlaybackClient:
+        if self._playback is None and (connect := self._pending_connect):
+            self._pending_connect = None
+            connect()
         if self._playback is None:
             raise RuntimeError("Netflix playback client is not authenticated")
         return self._playback
