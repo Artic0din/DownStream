@@ -1735,6 +1735,7 @@ def test_isolated_inbox_webhook_terminal_and_null_card_resilience(tmp_path: Path
             counts_b = await (await client_b.get("/api/counts", cookies=cookies_b)).json()
             assert counts_a["audio_questions"] == 1
             assert counts_b["audio_questions"] == 0
+            assert (counts_a["unread"], counts_b["unread"]) == (1, 0)  # the navigation's Inbox badge, per coordinator
 
             v1_notif_a = await (await client_a.get("/api/v1/notifications", headers={"X-Api-Key": "iso-a"})).json()
             v1_notif_b = await (await client_b.get("/api/v1/notifications", headers={"X-Api-Key": "iso-b"})).json()

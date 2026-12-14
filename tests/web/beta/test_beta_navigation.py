@@ -82,7 +82,8 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(f"{server.url}/#/series")
-    under = [name for names in UNDER.values() for name in names] if wide(screen) else []
+    # Inbox: the sidebar's last place; a phone's is a button beside Sync Now, outside the tab bar's five
+    under = [name for names in UNDER.values() for name in names] + ["Inbox"] if wide(screen) else []
     expect(nav(screen).get_by_role("link")).to_have_count(len(FIVE) + len(under))
     for name in FIVE + under:
         expect(place(screen, name)).to_be_visible()
