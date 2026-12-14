@@ -7751,24 +7751,28 @@ NUMBERING = (
     "parts",
     "episode_name",
 )
-# The part of it that moves every episode of the series on its service, not one episode nor its file names
-SERIES_NUMBERING = ("season_map", "season_offset", "season_offset_from", "episode_offset", "parts")
 
 
-def numbering_overrides(show: dict, saved: dict, numbering: dict | None, ep: dict) -> bool:
-    """Whether a download's own numbering, not the series' saved one, says how the service numbers this episode
-    (show: the series as this episode downloads; saved: as config.yaml keeps it): the numbering cleared ({}),
-    changed for the whole series, or this episode's own entry set or taken away. Another episode's entry alone
-    leaves this one checked by its title (#126)."""
+def numbering_overrides(saved: dict, numbering: dict | None, ep: dict) -> bool:
+    """Whether a download's own numbering, not the series' saved one (as config.yaml keeps it), says how the service
+    numbers this episode: the numbering cleared ({}), or what it sets numbering this episode otherwise (its season's
+    entry, an offset reaching it, its parts, its own entry set or taken away). What it leaves out, or sets for other
+    episodes only, leaves this one checked by its title (#126)."""
     if numbering is None:
         return False
     if not numbering:  # cleared for this download: the plain numbers, as asked
         return True
-    saved = season_page(saved, ep["seasonNumber"])  # as show is: a season's own page numbers it alone
-    sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
-    return any((show.get(k) or None) != (saved.get(k) or None) for k in SERIES_NUMBERING) or (
-        show.get("episode_map") or {}
-    ).get(sxxeyy) != (saved.get("episode_map") or {}).get(sxxeyy)
+    season, number = ep["seasonNumber"], ep["episodeNumber"]
+    asked = {**saved, **numbering}
+    if "season_offset" in numbering:  # an offset asked starts where it says: the first season unless set
+        asked["season_offset_from"] = numbering.get("season_offset_from")
+
+    def numbered(show: dict) -> tuple:
+        show = season_page(show, season)  # a season's own page numbers it alone
+        season_entry = (show.get("season_map") or {}).get(season)
+        return season_entry, service_episode(show, season, number), show.get("parts") or None
+
+    return numbered(asked) != numbered(saved)
 
 
 def sync(
@@ -9438,7 +9442,7 @@ def _run_episodes_in_context(
                         # numbered apart): its title says so before anything is downloaded
                         skip_primary = False
                         if (
-                            not numbering_overrides(show, saved_series.get(ep["series"]["tvdbId"]) or {}, numbering, ep)
+                            not numbering_overrides(saved_series.get(ep["series"]["tvdbId"]) or {}, numbering, ep)
                             and len(group) == 1
                             and not show.get("programmes")
                             and int(show.get("parts") or 0) <= 1

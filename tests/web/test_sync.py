@@ -5772,6 +5772,28 @@ def test_a_download_mapping_one_episode_still_checks_its_siblings_by_title(tmp_p
     assert outcome == "failed" and "is another episode, by its title" in cause
 
 
+def test_a_replacement_mapping_one_episode_of_an_offset_series_still_checks_its_siblings(tmp_path, monkeypatch):
+    # #126: a map-only replacement leaves the series' saved season_offset out: that omission is no numbering of its own
+    sync = load(tmp_path, monkeypatch)
+    config = sync.read_file()
+    config["series"][111]["season_offset"] = 2
+    asked = asked_by_title(
+        sync, monkeypatch, {"available": {}, "listed": {"S02E06", "S03E01"}, "titled": {"S02E06"}}
+    )  # another episode's title gives S02E06
+    sync.sync(
+        config,
+        {},
+        [episode(111, 2, 5), episode(111, 2, 6)],
+        manual=True,
+        replace=True,
+        kind="manual",
+        numbering={"episode_map": {"S02E05": "S03E01"}},
+    )
+    assert asked == ["S03E01"]  # the sibling is checked by its title, not asked over its file
+    outcome, cause = outcomes(tmp_path)["S02E06"]
+    assert outcome == "failed" and "is another episode, by its title" in cause
+
+
 def test_a_retry_of_a_number_found_by_title_still_checks_its_siblings(tmp_path, monkeypatch):
     # #126: a run card's numbering is the series' own plus the number found: replayed, it protects the others too
     sync = load(tmp_path, monkeypatch)
@@ -5837,20 +5859,26 @@ def test_a_download_numbering_overrides_an_episode_only_where_it_differs_from_th
     fifth, sixth, seventh = episode(111, 2, 5), episode(111, 2, 6), episode(111, 2, 7)
     saved = {"season_map": {2: 3}, "parts": 2, "episode_map": {"S02E07": "S03E09"}, "file_name": "Show"}
     same = {"season_map": {2: 3}, "parts": 2, "episode_map": {"S02E05": "S03E01", "S02E07": "S03E09"}}
-    assert not sync.numbering_overrides(same, saved, None, sixth)  # no numbering of its own
-    assert not sync.numbering_overrides(same, saved, same, sixth)  # another episode's entry, file names aside
-    assert sync.numbering_overrides(same, saved, same, fifth)  # its own entry
-    assert sync.numbering_overrides({}, saved, {}, sixth)  # cleared
-    for key, value in (("season_map", {2: 4}), ("parts", 3), ("season_offset", 1), ("episode_offset", -1)):
-        assert sync.numbering_overrides({**same, key: value}, saved, same, sixth), key
+    assert not sync.numbering_overrides(saved, None, sixth)  # no numbering of its own
+    assert not sync.numbering_overrides(saved, same, sixth)  # another episode's entry, file names aside
+    assert sync.numbering_overrides(saved, same, fifth)  # its own entry
+    assert sync.numbering_overrides(saved, {}, sixth)  # cleared
+    for key, value in (("season_map", {2: 4}), ("parts", 3), ("episode_offset", -1)):
+        assert sync.numbering_overrides(saved, {**same, key: value}, sixth), key
+    assert sync.numbering_overrides({}, {"season_offset": 1}, sixth)  # an offset reaching its season
+    assert sync.numbering_overrides({}, {"season_map": {2: 2}}, sixth)  # its season mapped, even as itself
     dropped = {"season_map": {2: 3}, "parts": 2, "episode_map": {"S02E05": "S03E01"}}
-    assert sync.numbering_overrides(dropped, saved, dropped, seventh)  # its saved entry taken away
-    assert not sync.numbering_overrides(
-        {"season_map": {2: 3}, "season_offset": 0}, {"season_map": {2: 3}}, {"season_offset": 0}, sixth
-    )  # an offset of 0 is none
+    assert sync.numbering_overrides(saved, dropped, seventh)  # its saved entry taken away
+    for series, numbering in (
+        (saved, {**same, "season_map": {2: 3, 5: 6}}),  # another season's entry
+        (saved, {**same, "season_offset": 1}),  # an offset its season's entry stands before
+        ({}, {"season_offset": 1, "season_offset_from": 3}),  # an offset from a later season
+        ({"season_offset": 2}, {"episode_map": {"S02E05": "S03E01"}}),  # the series' offset it leaves out
+    ):
+        assert not sync.numbering_overrides(series, numbering, sixth), numbering
+    assert not sync.numbering_overrides({"season_map": {2: 3}}, {"season_offset": 0}, sixth)  # an offset of 0 is none
     paged = {"season_pages": {2: {"url": "https://rtl/show-2"}}, "season_offset": 1}
-    as_downloaded = sync.season_page({**paged, "season_offset": 2}, 2)
-    assert not sync.numbering_overrides(as_downloaded, paged, {"season_offset": 2}, sixth)  # its page numbers it
+    assert not sync.numbering_overrides(paged, {"season_offset": 2}, sixth)  # its page numbers it
 
 
 def test_an_episode_its_very_title_finds_under_another_number_is_asked_there(tmp_path, monkeypatch):
