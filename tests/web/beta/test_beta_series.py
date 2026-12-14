@@ -1698,3 +1698,25 @@ def test_a_failing_series_is_featured(downstream, tmp_path, page):
     expect(feature).to_contain_text("Licence refused")
     expect(feature.get_by_role("link", name="Open Series")).to_have_attribute("href", "#/series/900001")
     assert_accessible(page)
+
+
+@MELBOURNE
+def test_a_broadcast_schedule_dates_the_tile_and_the_series_page(downstream, tmp_path, page):
+    """#250: a series with its own schedule shows the evening the server releases it on, not Sonarr's date."""
+    config = configured(tmp_path)
+    config["settings"]["timezone"] = "Australia/Melbourne"
+    evening = NOW.astimezone(MEL).date() + timedelta(days=2)  # Sonarr has S01E05 a week from now
+    config["series"][900001]["broadcast"] = {
+        "start": evening.isoformat(),
+        "time": "20:30",
+        "every": "daily",
+        "from": "S01E05",
+    }
+    server = opened(downstream, tmp_path, page, config=config)
+    tile = page.get_by_role("link", name=re.compile("^Harbor Lights"))
+    expect(tile).to_contain_text(f"{evening:%a} 20:30")
+    page.goto(f"{server.url}/#/series/900001")
+    following = heading(page, "Next").locator("xpath=../following-sibling::div[1]")
+    expect(following).to_contain_text(re.compile(rf"{evening.day} {evening:%b}.* 20:30"))
+    sonarrs = (NOW + timedelta(days=7)).astimezone(MEL)
+    expect(following).not_to_contain_text(f"{sonarrs.day} {sonarrs:%b}")

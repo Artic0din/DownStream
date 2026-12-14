@@ -11676,6 +11676,69 @@ def test_an_episode_brings_its_runtime_and_still(tmp_path, monkeypatch):
     ]
 
 
+def test_a_broadcast_schedule_dates_the_series_tile_and_its_episodes(tmp_path, monkeypatch):
+    """#250: a series with its own schedule is dated by it on its tile (nextAiring) and its page (airDateUtc), as the
+    sync releases it, not by Sonarr's dates; a series without one keeps Sonarr's."""
+    from datetime import datetime, timezone
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    monkeypatch.setattr(web.sonarr_sync, "LOCAL", web.sonarr_sync.ZoneInfo("Australia/Melbourne"))
+    # Sunday evenings at 20:30 Melbourne from 20 December, where Sonarr has Fridays
+    plan = {"start": "2026-12-20", "time": "20:30", "every": "weekly", "days": [6]}
+    config = {
+        "series": {
+            2: {"service": "NINE", "broadcast": plan},
+            4: {"service": "NINE"},
+        }
+    }
+    web.write_config({**web.read_config(), **config, "auth": {"password": web.hash_password("pw"), "secret": "x" * 64}})
+    library = [{"id": 3, "tvdbId": 2, "title": "Scheduled"}, {"id": 5, "tvdbId": 4, "title": "Plain"}]
+    episodes = {
+        "3": [
+            {"id": 30, "seriesId": 3, "seasonNumber": 0, "episodeNumber": 1, "airDateUtc": "2026-12-16T09:00:00Z"},
+            {"id": 31, "seriesId": 3, "seasonNumber": 1, "episodeNumber": 1, "airDateUtc": "2026-12-18T09:30:00Z"},
+            {"id": 32, "seriesId": 3, "seasonNumber": 1, "episodeNumber": 2, "airDateUtc": "2026-12-25T09:30:00Z"},
+        ],
+        "5": [{"id": 50, "seriesId": 5, "seasonNumber": 1, "episodeNumber": 1, "airDateUtc": "2026-12-18T09:30:00Z"}],
+    }
+
+    def sonarr_get(path, **params):
+        return library if path == "series" else episodes[str(params["seriesId"])]
+
+    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", sonarr_get)
+
+    # the tile: the special keeps Sonarr's date, the schedule's evenings the rest; once that passed, the next evening
+    assert web.broadcast_next(web.read_config(), datetime(2026, 12, 15, tzinfo=timezone.utc)) == {
+        2: "2026-12-16T09:00:00Z"
+    }
+    assert web.broadcast_next(web.read_config(), datetime(2026, 12, 17, tzinfo=timezone.utc)) == {
+        2: "2026-12-20T09:30:00Z"
+    }  # Sonarr's nextAiring would say Friday 18th
+    assert web.broadcast_next(web.read_config(), datetime(2026, 12, 28, tzinfo=timezone.utc)) == {2: None}
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as browser:
+            await browser.post("/api/login", json={"password": "pw"}, headers={"X-DownStream": "1"})
+            return [
+                await (await browser.get(f"/api/series/{i}/episodes")).json() for i in (3, 5)
+            ]  # the page asks without ?tvdb= unless the series has an episode map
+
+    scheduled, plain = asyncio.run(go())
+    assert [e["airDateUtc"] for e in scheduled] == [
+        "2026-12-16T09:00:00Z",  # before its first scheduled episode: Sonarr's
+        "2026-12-20T09:30:00Z",
+        "2026-12-27T09:30:00Z",
+    ]
+    assert [e["airDateUtc"] for e in plain] == ["2026-12-18T09:30:00Z"]
+
+
 def test_season_titles_and_finales_reach_the_page():
     from datetime import datetime, timezone
     from downstream.web import web

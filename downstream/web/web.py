@@ -1649,6 +1649,27 @@ def series_entry(s: dict) -> dict:
     }
 
 
+def utc_iso(at: datetime) -> str:
+    """An instant as Sonarr writes one: UTC, with Z."""
+    return at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def broadcast_next(config: dict, now: datetime) -> dict[int, str | None]:
+    """Each series with its own schedule (main Sonarr): its next monitored episode's airing by that schedule, as Sonarr's
+    nextAiring reads. The episodes before its first one keep Sonarr's dates, as the sync takes them."""
+    out: dict[int, str | None] = {}
+    for serie, episodes, dates in sonarr_sync.broadcast_plans(config):
+        later = [
+            at
+            for e in episodes
+            if e.get("monitored", True)
+            and (at := dates.get(e["id"]) or (e.get("airDateUtc") and sonarr_sync.parse_time(e["airDateUtc"])))
+            and at > now
+        ]
+        out[serie["tvdbId"]] = utc_iso(min(later)) if later else None
+    return out
+
+
 page_cache: tuple[tuple, dict[str, str], str] = ((), {}, "")
 
 
@@ -1788,6 +1809,11 @@ async def state(request):
         raise web.HTTPBadGateway(text=sonarr_failure(e))
     cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
     authentication_entries = await _run_ui_sync(authentication_services, service_entries)
+    try:  # a series with its own schedule: its next airing by it, the day the sync releases from
+        scheduled = await asyncio.to_thread(broadcast_next, read_config(), datetime.now(timezone.utc))
+    except requests.RequestException:
+        scheduled = {}  # Sonarr's dates, as before
+    series = [{**s, "nextAiring": scheduled[s["tvdbId"]]} if s["tvdbId"] in scheduled else s for s in series]
     others, only_there = await asyncio.to_thread(sonarrs_of_series, {s["tvdbId"] for s in series})
     series = sorted(series + only_there, key=lambda s: s["title"].lower())
     return web.json_response(
@@ -8124,10 +8150,22 @@ async def episodes(request):
     except requests.RequestException as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else ""))
     combined = {}
+    config = await asyncio.to_thread(read_config, _coordinator(request))
+    # a series with its own schedule: its episodes dated by it, as the Schedule and the sync date them
+    scheduled = {t: s for t, s in (config.get("series") or {}).items() if s.get("service") and s.get("broadcast")}
+    dates: dict[int, datetime] = {}
+    if scheduled:
+        try:
+            library = await asyncio.to_thread(on_sonarr, inst, sonarr_sync.sonarr_series, set(scheduled))
+        except requests.RequestException:
+            library = {}  # Sonarr's dates, as before
+        if show := next(
+            (scheduled[t] for t, s in library.items() if t in scheduled and str(s["id"]) == series_id), None
+        ):
+            dates = await asyncio.to_thread(sonarr_sync.broadcast_dates, show, eps)
     if tvdb := request.query.get("tvdb"):
         if not re.fullmatch(r"[0-9]{1,10}", tvdb):
             raise web.HTTPBadRequest(text="Invalid TVDB ID")
-        config = await asyncio.to_thread(read_config, _coordinator(request))
         show = (config.get("series") or {}).get(int(tvdb)) or {}
         for e in eps:
             season = e["seasonNumber"]
@@ -8154,6 +8192,7 @@ async def episodes(request):
                         "runtime",
                     )
                 },
+                **({"airDateUtc": utc_iso(dates[e["id"]])} if e["id"] in dates else {}),
                 **({"combined": combined[e["id"]]} if e["id"] in combined else {}),
                 "still": next(
                     (i.get("remoteUrl") for i in e.get("images") or [] if i.get("coverType") == "screenshot"),
