@@ -479,18 +479,28 @@ def test_episodes_download_refusal_stays_outside_selection_bar(downstream, tmp_p
     )
     screen.goto(f"{server.url}/#/series/900001/episodes")
     screen.get_by_role("checkbox").last.check()
+    screen.locator(".scroll").evaluate("el => el.scrollTop = 200")
     bar = screen.get_by_role("toolbar", name="Selection")
     bar.get_by_role("button", name="Download").click()
-    err = on_screen(screen, "Sonarr is unreachable")
-    expect(err).to_be_visible()
-    expect(screen.locator(".eptop + .fnote.bad")).to_have_text("Sonarr is unreachable")
+    err = screen.locator(".eptop > .fnote.bad")
+    expect(err).to_have_text("Sonarr is unreachable")
     expect(bar.get_by_text("Sonarr is unreachable")).to_have_count(0)
+    assert 0 <= err.bounding_box()["y"] < screen.viewport_size["height"]
     if screen.viewport_size["width"] >= 800:
         box, title = (
             bar.get_by_role("button", name="Download").bounding_box(),
             screen.get_by_role("heading", name="Episodes", level=1).bounding_box(),
         )
         assert title["y"] <= box["y"] + box["height"] / 2 <= title["y"] + title["height"]
+
+        screen.set_viewport_size({"width": 800, "height": 844})
+        screen.evaluate("document.documentElement.style.fontSize = '24px'")
+        z_box, z_title = (
+            bar.bounding_box(),
+            screen.get_by_role("heading", name="Episodes", level=1).bounding_box(),
+        )
+        assert z_box["y"] >= z_title["y"] + z_title["height"] or z_box["x"] >= z_title["x"] + z_title["width"]
+        assert screen.locator(".scroll").evaluate("el => el.scrollWidth <= el.clientWidth")
 
 
 def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(downstream, tmp_path, screen: Page):

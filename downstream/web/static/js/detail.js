@@ -87,7 +87,7 @@ function follow(watch, s, sent, fn) {
 }
 // asks: [ids, options] in turn (Episodes: the missing, then the upgrades replacing their files); a refusal stops the rest
 const download = (asks, button, sent, done) => busy(button, 'Downloading', async () => {
-  const root = button.closest('main'), at = button.closest('.acts, .titlebar, .ep') || (button.closest('.selbar') && root.querySelector('.eptop')) || button, queued = [];
+  const root = button.closest('main'), at = button.closest('.acts, .titlebar, .ep') || (button.closest('.selbar') && root.querySelector('.eptop .titlebar')) || button, queued = [];
   let refusal = '';
   unoops(at);
   for (const [ids, options] of asks.filter(([ids]) => ids.length)) {
