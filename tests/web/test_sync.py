@@ -9648,6 +9648,21 @@ def test_a_ladder_that_trusts_its_steps_tries_a_codec_the_listing_lacks(tmp_path
     assert len(downloads) == 1  # without it: nothing outside what the service lists
 
 
+def test_missing_video_codec_matches_single_and_comma_separated_filters(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+
+    def failed(message, code="DOWNLOAD_ERROR"):
+        return sync.missing_video_codec(sync.JobFailed(message, error_code=code))
+
+    assert failed("Download failed: Show: There's no HEVC Video Track...")
+    assert failed("Download failed: Show: There's no DV, HDR10 Video Track...")
+    assert failed("Download failed: Show: There's no H.265, AV1 Video Track...")
+    assert failed("anything", code="TRACK_NOT_FOUND")
+    assert not failed("Download failed: Show: There's no DV, HDR10 Video Track...", code="AUTH_FAILED")
+    assert not failed("Download failed: Show: Every Video Track was excluded by -DV...")
+    assert not failed("Download failed: Show: No Video Track in 1000-2000kbps range...")
+
+
 def test_after_download_posts_the_episode_and_its_file_for_a_script(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     from types import SimpleNamespace

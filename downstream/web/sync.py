@@ -6661,7 +6661,7 @@ def missing_video_codec(error: JobFailed | EngineError) -> bool:
     """A single title with a missing codec ends as a download error in the embedded worker."""
     code = getattr(error, "error_code", "")
     return code == "TRACK_NOT_FOUND" or (
-        code == "DOWNLOAD_ERROR" and bool(re.search(r"There's no [A-Za-z0-9_.-]+ Video Track[.]{3}", str(error)))
+        code == "DOWNLOAD_ERROR" and bool(re.search(r"There's no [A-Za-z0-9_., -]+ Video Track[.]{3}", str(error)))
     )
 
 
