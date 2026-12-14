@@ -9370,16 +9370,17 @@ def title_matches(show: dict, ep: dict) -> dict:
 sonarr_sync.find_by_title = title_matches
 
 
-def release_learned(tvdb: int, at: str, day: int) -> bool:
-    """A release time the sync learnt (release_learn): in the series' settings, as if typed on its page. Whether it wrote it."""
+def release_learned(tvdb: int, at: str, day: int, zone: str = "") -> bool:
+    """A release time the sync learnt (release_learn) on the clock of `zone`, the series' zone when it read it: in the
+    series' settings, as if typed on its page. Whether it wrote it."""
     coord = sonarr_sync.current_coordinator()
     is_default = _is_default_coord(coord)
     lock = CONFIG_LOCK if is_default else coord.config_store.lock
     with lock:
         config = read_config() if is_default else read_config(coord)
         show = config["series"].get(tvdb)
-        if not show or show.get("release_time"):
-            return False  # gone, or set meanwhile: never over one set by hand
+        if not show or show.get("release_time") or str(show.get("release_zone") or "") != zone:
+            return False  # gone, set meanwhile (never over one by hand), or another zone now: learnt on its clock
         show["release_time"] = at
         if day:
             show["release_day"] = day

@@ -4689,6 +4689,21 @@ def test_a_learned_release_time_is_asked_for_on_a_zone_typed_but_not_saved(tmp_p
     assert suggested({"zone": ""}) == "14:00"  # cleared in the sheet: local again
 
 
+def test_a_release_time_learnt_on_a_zone_changed_since_is_not_written(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    show = {"service": "iV", "title": "https://example.com/show", "release_zone": "Europe/Paris"}
+    web.write_config({**web.read_config(), "series": {7: dict(show)}})
+    assert not web.release_learned(7, "14:00", 1, "")  # learnt on the local clock: Paris was set meanwhile
+    assert "release_time" not in web.read_config()["series"][7]
+    assert web.release_learned(7, "06:00", 1, "Europe/Paris")
+    assert web.read_config()["series"][7]["release_time"] == "06:00"
+
+
 def test_a_release_burst_in_a_local_hour_repeated_lasts_its_minutes(tmp_path, monkeypatch):
     """Melbourne's clocks go back an hour at 03:00 on 5 April 2026. A 01:30 Tokyo release is 02:30 there the second
     time round (16:30Z); its burst ended 02:40 by the wall clock, the first 02:40 (15:40Z): before it began."""

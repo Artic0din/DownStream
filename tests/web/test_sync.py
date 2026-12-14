@@ -6618,7 +6618,7 @@ def test_a_release_time_is_learnt_once_clear_and_never_over_one_set(tmp_path, mo
     monkeypatch.setattr(
         sync,
         "on_release_learned",
-        lambda tvdb, at, day: learnt.append((tvdb, at, day)) or True,
+        lambda tvdb, at, day, zone: learnt.append((tvdb, at, day, zone)) or True,
     )
     monkeypatch.setattr(sync, "notify", lambda settings, level, title, *a, **k: told.append(title))
     ep = episode(111, 2, 4)
@@ -6628,12 +6628,12 @@ def test_a_release_time_is_learnt_once_clear_and_never_over_one_set(tmp_path, mo
     sync.learn_release(ep, {"service": "RTLP", "release_time": "20:00"}, {})
     assert learnt == []  # one set by hand stays
     sync.learn_release(ep, {"service": "RTLP"}, {})
-    assert learnt == [(111, sync.suggest_release(list(seen.values()))["time"], 0)] and told == [
+    assert learnt == [(111, sync.suggest_release(list(seen.values()))["time"], 0, "")] and told == [
         "Release time set: Show"
     ]
     learnt.clear()
     sync.learn_release(ep, {"service": "RTLP", "release_zone": "America/New_York"}, {})
-    assert learnt[0][1:] == ("17:00", 0)  # 23:00 in Paris: stored on the series' own clock
+    assert learnt[0][1:] == ("17:00", 0, "America/New_York")  # 23:00 in Paris: stored on the series' own clock
 
 
 def test_a_learnt_release_time_is_told_once_for_the_whole_run(tmp_path, monkeypatch):
@@ -6650,7 +6650,7 @@ def test_a_learnt_release_time_is_told_once_for_the_whole_run(tmp_path, monkeypa
     sync.write_atomic(sync.SEEN_FILE, json.dumps(seen))
     stored, told = {}, []
 
-    def learned(tvdb, at, day):  # like web.release_learned: only the first write counts
+    def learned(tvdb, at, day, zone):  # like web.release_learned: only the first write counts
         if tvdb in stored:
             return False
         stored[tvdb] = at
@@ -6678,7 +6678,7 @@ def test_a_release_time_set_by_hand_during_the_run_is_not_told(tmp_path, monkeyp
     }
     sync.write_atomic(sync.SEEN_FILE, json.dumps(seen))
     told = []
-    monkeypatch.setattr(sync, "on_release_learned", lambda tvdb, at, day: False)
+    monkeypatch.setattr(sync, "on_release_learned", lambda tvdb, at, day, zone: False)
     monkeypatch.setattr(sync, "notify", lambda settings, level, title, *a, **k: told.append(title))
     sync.SETTINGS["release_learn"] = True
     sync.learn_release(episode(111, 2, 4), {"service": "RTLP"}, {})

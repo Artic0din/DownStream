@@ -7226,8 +7226,8 @@ def learn_release(ep: dict, show: dict, settings: dict) -> None:
     if not found or found["episodes"] < LEARN_AFTER:
         return
     if not on_release_learned(
-        tvdb, found["time"], found["day"]
-    ):  # `show` was read when the run started: a time may be stored since
+        tvdb, found["time"], found["day"], str(show.get("release_zone") or "")
+    ):  # `show` was read when the run started: a time (or another zone) may be stored since
         return
     when = {0: "the day it airs", 1: "the day after"}.get(found["day"], f"{-found['day']} days before")
     notify_series(
