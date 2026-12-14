@@ -45,7 +45,7 @@ function more(root) {
 }
 const still = (e, s) => e.still ? `<div class="thumb">${img(e.still)}</div>` : s.fanart ? `<div class="thumb alt">${img(s.fanart)}</div>`
   : `<div class="thumb none" aria-hidden="true">${ic('series')}</div>`;
-const epMeta = e => `${code(e)}${e.airDateUtc ? ` · ${day(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
+const epMeta = e => `${esc(e.combined || code(e))}${e.airDateUtc ? ` · ${day(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
 function fullFile(f) {
   if (!f) return 'On disk';
   const hdr = f.track?.range && f.track.range !== 'SDR' ? f.track.range : '';
