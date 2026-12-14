@@ -7463,13 +7463,15 @@ def process_sonarr_events(coord: JobCoordinator) -> bool:
             return had_failure
         try:
             instance_error = False
+            ran = False
             with sonarr_sync.on_coordinator(coord):
                 inst = sonarr_named(name, coordinator=coord)
-                with sonarr_sync._sonarr_series_lock:
-                    clear_sonarr_series_cache()
-                    coord.series_by_tvdb.pop(name, None)
                 with sonarr_sync.on_instance(inst):
                     if sonarr_sync.in_download_window():
+                        ran = True
+                        with sonarr_sync._sonarr_series_lock:
+                            clear_sonarr_series_cache()
+                            coord.series_by_tvdb.pop(name, None)
                         config = sonarr_sync.read_file(coord)
                         settings = config.get("notifications") or {}
                         if inst:
@@ -7486,7 +7488,7 @@ def process_sonarr_events(coord: JobCoordinator) -> bool:
                             )
             if instance_error:
                 had_failure = True
-            else:
+            elif ran:
                 queue.complete(name, generation)
         except Exception as e:
             had_failure = True
@@ -7498,12 +7500,34 @@ def process_sonarr_events(coord: JobCoordinator) -> bool:
     return had_failure
 
 
+async def _run_in_daemon_thread(fn, *args):
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def run():
+        try:
+            res = fn(*args)
+        except BaseException as exc:
+            try:
+                loop.call_soon_threadsafe(lambda err=exc: None if future.done() else future.set_exception(err))
+            except RuntimeError:
+                pass
+        else:
+            try:
+                loop.call_soon_threadsafe(lambda val=res: None if future.done() else future.set_result(val))
+            except RuntimeError:
+                pass
+
+    threading.Thread(target=run, name="sonarr-events", daemon=True).start()
+    return await future
+
+
 async def watch_sonarr_events(coordinator: JobCoordinator):
     backoff = 0.0
     while True:
         await asyncio.sleep(backoff or 1)
         try:
-            had_failure = await asyncio.to_thread(process_sonarr_events, coordinator)
+            had_failure = await _run_in_daemon_thread(process_sonarr_events, coordinator)
         except Exception as e:
             had_failure = True
             msg = sonarr_sync.no_credentials(f"{type(e).__name__}: {e}")

@@ -43,6 +43,7 @@ class EventQueue:
         with _INSTALL:
             key = (self.path, name, address)
             with _LOCK:
+                self._save(self._load())
                 _TESTS[key] = digest(token)
             try:
                 yield
@@ -56,8 +57,13 @@ class EventQueue:
             state = self._load()
             entry = state.get(name, {})
             seq = int(entry.get("seq") or 0)
+            was_pending = "pending" in entry
             if entry.get("address") != digest(address):
                 entry = {"seq": seq} if seq else {}
+                if was_pending:
+                    seq += 1
+                    entry["seq"] = seq
+                    entry["pending"] = seq
             entry.update(address=digest(address), key=digest(token))
             state[name] = entry
             self._save(state)

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -314,3 +315,126 @@ def test_ack_and_coalesced_authoritative_refresh_within_five_seconds(tmp_path, m
                 await asyncio.gather(worker, return_exceptions=True)
 
     asyncio.run(go())
+
+
+def test_events_stay_pending_outside_download_window_until_window_opens(tmp_path, monkeypatch):
+    from downstream.web import web
+
+    sync = web.sonarr_sync
+    coord = sync.JobCoordinator(data_dir=tmp_path)
+    queue = events.EventQueue(tmp_path)
+    queue.configure("", "url", "primary")
+    assert queue.accept("", "url", "primary", {**TEST_EVENT, "eventType": "Download"})
+    allowed = [False]
+    synced = []
+    monkeypatch.setattr(web, "event_queue", lambda c: queue)
+    monkeypatch.setattr(web, "sonarr_event_target", lambda name, c: ("url", {}))
+    monkeypatch.setattr(sync, "in_download_window", lambda: allowed[0])
+    monkeypatch.setattr(sync, "read_file", lambda *a: {"series": {}})
+    monkeypatch.setattr(sync, "automatic_episodes", lambda _config: [{"id": 888}])
+    monkeypatch.setattr(sync, "sync", lambda config, settings, eps, **kw: synced.append(eps) or 0)
+
+    assert web.process_sonarr_events(coord) is False
+    assert synced == [] and "" in queue.pending()
+
+    allowed[0] = True
+    assert web.process_sonarr_events(coord) is False
+    assert synced == [[{"id": 888}]]
+    assert not queue.pending()
+
+
+def test_watch_sonarr_events_runs_on_daemon_thread_and_cancels_cleanly_when_blocked(monkeypatch):
+    from downstream.web import web
+
+    entered = threading.Event()
+    unblock = threading.Event()
+    observed_daemon = []
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_delay):
+        await real_sleep(0)
+
+    def blocked_process(_coord):
+        observed_daemon.append(threading.current_thread().daemon)
+        entered.set()
+        unblock.wait(timeout=5)
+        return False
+
+    monkeypatch.setattr(web.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(web, "process_sonarr_events", blocked_process)
+
+    async def go():
+        worker = asyncio.create_task(web.watch_sonarr_events(web.COORDINATOR))
+        try:
+            await asyncio.to_thread(entered.wait, 2)
+            worker.cancel()
+            results = await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=1)
+            assert isinstance(results[0], asyncio.CancelledError)
+        finally:
+            unblock.set()
+
+    asyncio.run(go())
+    assert observed_daemon == [True]
+
+
+def test_configure_preserves_pending_work_when_address_changes(tmp_path):
+    queue = events.EventQueue(tmp_path)
+    queue.configure("4K", "https://old.invalid", "primary")
+    assert queue.accept("4K", "https://old.invalid", "primary", {**TEST_EVENT, "eventType": "Download"})
+    before = queue.pending()["4K"]
+    queue.configure("4K", "https://new.invalid", "secondary")
+    after = queue.pending()["4K"]
+    assert after[0] == events.digest("https://new.invalid")
+    assert after[1] > before[1]
+    assert not queue.accept("4K", "https://new.invalid", "primary", TEST_EVENT)
+    assert queue.accept("4K", "https://new.invalid", "secondary", TEST_EVENT)
+
+
+def test_install_checks_storage_before_calling_sonarr(tmp_path, monkeypatch):
+    queue = events.EventQueue(tmp_path)
+    monkeypatch.setattr(queue, "_save", lambda _state: (_ for _ in ()).throw(OSError("read-only")))
+    called = False
+    with pytest.raises(OSError), queue.install("", "https://sonarr.invalid", "tok"):
+        called = True
+    assert not called
+    assert not events._TESTS
+
+
+def test_reconciliation_failure_logs_redact_webhook_and_api_secrets(tmp_path, monkeypatch, capsys):
+    from downstream.web import web
+
+    sync = web.sonarr_sync
+    coord = sync.JobCoordinator(data_dir=tmp_path)
+    queue = events.EventQueue(tmp_path)
+    queue.configure("", "url", "primary")
+    assert queue.accept("", "url", "primary", {**TEST_EVENT, "eventType": "Download"})
+    secret_msg = (
+        "boom X-DownStream-Sonarr: super-webhook-token X-Api-Key: super-sonarr-key "
+        "https://user:pass@sonarr.internal/api?apikey=abc"
+    )
+    monkeypatch.setattr(web, "event_queue", lambda c: queue)
+    monkeypatch.setattr(web, "sonarr_event_target", lambda name, c: ("url", {}))
+    monkeypatch.setattr(sync, "in_download_window", lambda: True)
+    monkeypatch.setattr(sync, "read_file", lambda *a: {"series": {}})
+    monkeypatch.setattr(sync, "automatic_episodes", lambda _c: (_ for _ in ()).throw(RuntimeError(secret_msg)))
+
+    assert web.process_sonarr_events(coord) is True
+
+    sleeps = []
+
+    async def stop_after_one(delay):
+        sleeps.append(delay)
+        if len(sleeps) >= 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(web.asyncio, "sleep", stop_after_one)
+    monkeypatch.setattr(web, "process_sonarr_events", lambda _c: (_ for _ in ()).throw(RuntimeError(secret_msg)))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(web.watch_sonarr_events(coord))
+
+    out = capsys.readouterr().out
+    assert "Sonarr event reconciliation failed" in out
+    assert "Could not process Sonarr events" in out
+    for secret in ("super-webhook-token", "super-sonarr-key", "user:pass", "apikey=abc"):
+        assert secret not in out
+    assert "super-webhook-token" not in sync.no_credentials('{"X-DownStream-Sonarr": "super-webhook-token"}')
