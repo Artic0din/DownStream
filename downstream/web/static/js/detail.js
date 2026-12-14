@@ -87,7 +87,7 @@ function follow(watch, s, sent, fn) {
 }
 // asks: [ids, options] in turn (Episodes: the missing, then the upgrades replacing their files); a refusal stops the rest
 const download = (asks, button, sent, done) => busy(button, 'Downloading', async () => {
-  const at = button.closest('.acts, .titlebar, .ep') || button, root = button.closest('main'), queued = [];
+  const root = button.closest('main'), at = button.closest('.acts, .titlebar, .ep') || (button.closest('.selbar') && root.querySelector('.eptop .titlebar')) || button, queued = [];
   let refusal = '';
   unoops(at);
   for (const [ids, options] of asks.filter(([ids]) => ids.length)) {
@@ -654,13 +654,13 @@ function setUp(root, s, u) {
       if (answer instanceof Error) {  // refused: why, under the field; typing takes it back
         form.innerHTML = left(answer.message);
         form.querySelector('input').focus();
-      } else st.results = answer.results, changed(), say(plural(st.results.length, 'result', 'results'));
+      } else st.results = answer.results, changed(), right.scrollIntoView({ block: 'nearest' }), say(plural(st.results.length, 'result', 'results'));
       return LATE;
     });
   });
   root.addEventListener('input', e => {
     if (e.target.closest('[data-ask]')) return;  // an answer to a remote's question: the check it holds goes on
-    if (e.target.name === 'pick') form.querySelector('input').value = e.target.value;
+    if (e.target.name === 'pick') form.querySelector('input').value = e.target.value, right.querySelector('[data-check]').scrollIntoView({ block: 'nearest' });
     unmark(form.querySelector('input'));
     drop();
     const could = checkable();
@@ -699,7 +699,7 @@ function setUp(root, s, u) {
         .finally(stop);
       if (p === LATE) return LATE;
       if (p instanceof Error) oops(t.parentElement, p.message);
-      else st.probe = p, st.accept = false, draw(), say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
+      else st.probe = p, st.accept = false, draw(), right.scrollIntoView({ block: 'nearest' }), say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
       return LATE;
     });
     if (t?.matches('[data-save]')) {
@@ -716,9 +716,10 @@ function setUp(root, s, u) {
 }
 
 /* ---------- Episodes: pick the missing ones and the upgrades, and download them ---------- */
-const epTop = (tvdb, title = 'Series') => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${tvdb}">${ic('back')}${esc(title)}</a></div>
-  <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1><div class="selbar material" role="toolbar" aria-label="Selection">
-  <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div></div></div>`;
+// The selection bar follows the list, so Tab reaches it from the last episode; it is drawn beside the heading or at the foot
+const epPage = (tvdb, title = 'Series', list) => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${esc(tvdb)}">${ic('back')}${esc(title)}</a></div>
+  <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1></div></div>${list}<div class="selbar material" role="toolbar" aria-label="Selection">
+  <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div>`;
 function episodes(root, s, u, watch) {
   const sent = new Set(), where = home(s);
   let eps = null, cards = [], asked = 0, U = null, probeData = null;
@@ -750,18 +751,18 @@ function episodes(root, s, u, watch) {
   const load = () => {
     const mine = ++asked;
     return episodesOf(s).then(answer => mine === asked && show(answer), e => mine === asked && root.isConnected && !eps
-      && paint(root, `${epTop(s.tvdbId, s.title)}${empty('alert', 'Can’t Load Episodes', e.message,
-        '<button class="btn primary" type="button" data-reload>Try Again</button>', true)}`));
+      && paint(root, epPage(s.tvdbId, s.title, empty('alert', 'Can’t Load Episodes', e.message,
+        '<button class="btn primary" type="button" data-reload>Try Again</button>', true))));
   };
   function show(answer) {
     const seasons = [...new Set(answer.map(e => e.seasonNumber))].sort((a, b) => b - a), again = eps;
     eps = answer;
     if (!root.isConnected) return;
-    if (!again) paint(root, `${epTop(s.tvdbId, s.title)}${!eps.length ? empty('series', 'No Episodes in Sonarr', 'Sonarr hasn’t listed any episodes for this series yet.')
+    if (!again) paint(root, epPage(s.tvdbId, s.title, !eps.length ? empty('series', 'No Episodes in Sonarr', 'Sonarr hasn’t listed any episodes for this series yet.')
       : `<div class="eplist">${seasons.map(n => `<section aria-labelledby="sn-${n}"><div class="sec"><h2 id="sn-${n}">${n ? `Season ${n}` : 'Specials'}
       <span data-sq="${n}">${seasonQual(probeData, n)}</span></h2><span class="sec-acts">${['miss', 'up'].map(k => `<button class="btn sm" type="button"
       data-season="${n ? `Season ${n}` : 'Specials'}" data-kind="${k}" hidden></button>`).join('')}</span></div><div class="eps">${eps.filter(e => e.seasonNumber === n)
-        .map(e => `<div data-ep="${e.id}"></div>`).join('')}</div></section>`).join('')}</div>`}`);
+        .map(e => `<div data-ep="${e.id}"></div>`).join('')}</div></section>`).join('')}</div>`));
     refresh();
   }
   const upgrades = upgradesOf(root, s, answer => { U = answer; if (eps) refresh(); });
@@ -788,7 +789,7 @@ function episodes(root, s, u, watch) {
 
 export function render(root, { tvdb, view }) {
   const stops = [], watch = fn => stops.push(liveRuns(fn)), seen = S?.series.find(s => s.tvdbId === +tvdb), mine = turn;
-  root.innerHTML = view === 'episodes' ? `${epTop(tvdb, seen?.title)}<div class="eplist">${skHead}${skEps(6, '<span></span>')}</div>`
+  root.innerHTML = view === 'episodes' ? epPage(tvdb, seen?.title, `<div class="eplist">${skHead}${skEps(6, '<span></span>')}</div>`)
     : `${seen ? hero(seen, '') : '<h1 class="sr" id="view-h">Series</h1><div class="sk feature-sk" aria-hidden="true"></div>'}${skHead}${skeleton(3)}`;
   state().then(() => {
     const s = S.series.find(s => s.tvdbId === +tvdb), u = s && S.config.series[tvdb];

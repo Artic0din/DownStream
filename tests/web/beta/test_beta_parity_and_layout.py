@@ -414,6 +414,97 @@ def test_episodes_redownload_on_disk_and_show_full_and_probed_quality(downstream
     assert_accessible(page)
 
 
+# Pressable where it is drawn: the point at its center hits it, not a floating bar over it
+HIT = """el => { const r = el.getBoundingClientRect();
+  return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }"""
+# Past the screen's edges, or a tab running into the next: text and controls only (art is drawn larger and clipped)
+SPILLS = """() => [...document.querySelectorAll('.app *')].filter(el => {
+  const own = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()), r = el.getBoundingClientRect();
+  return (own || el.matches('a, button, input, select')) && el.checkVisibility() && !el.closest('.sr')
+    && (r.left < -0.5 || r.right > innerWidth + 0.5 || el.matches('.tabbar a') && (r.height < 44 || el.scrollWidth > el.clientWidth
+      || r.right > el.nextElementSibling?.getBoundingClientRect().left + 0.5));
+}).map(el => `${el.tagName} ${el.textContent.trim().slice(0, 24)}`)"""
+
+
+def pressable(page: Page, locator) -> None:
+    wait_until(lambda: locator.evaluate(HIT))  # a view transition or a scroll may still be under way
+
+
+def test_floating_bars_leave_what_they_reveal_clear_at_375px(downstream, tmp_path, page: Page):
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.set_viewport_size({"width": 375, "height": 812})
+    page.goto(f"{server.url}/#/series/900002")
+    page.get_by_role("button", name=re.compile("^Service")).click()
+    page.get_by_role("dialog").get_by_text("Apple TV+", exact=True).click()
+    page.get_by_label("Series", exact=True).fill("h")
+    page.get_by_role("button", name="Search").click()
+    last = page.get_by_role("radio").last
+    last.evaluate("el => el.scrollIntoView({ block: 'end' })")  # just above the tab bar: Check is below it
+    last.click()
+    pressable(page, page.get_by_role("button", name="Check"))
+    page.get_by_role("button", name="Check").click()
+    pressable(page, page.get_by_role("button", name="Manage Series"))
+
+    page.goto(f"{server.url}/#/settings")
+    page.get_by_role("region", name="Sonarr").get_by_label("Downloads Folder").fill("/elsewhere")
+    expect(page.get_by_role("navigation", name="DownStream")).to_be_hidden()  # Save holds the bottom edge
+    page.locator(".scroll").evaluate("el => el.scrollTo(0, 0)")
+    add = page.get_by_role("button", name="Add Sonarr Instance")
+    add.focus()  # scrolled to, as a Tab to it is
+    pressable(page, add)
+    assert add.bounding_box()["y"] + add.bounding_box()["height"] <= page.locator(".savebar .btn").bounding_box()["y"]
+
+
+def test_text_at_150_percent_fits_375px_on_every_tab(downstream, tmp_path, page: Page):
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.set_viewport_size({"width": 375, "height": 812})
+    page.goto(f"{server.url}/#/series")
+    page.add_style_tag(content="html { font-size: 150%; }")  # the text size setting, not zoom: the screen stays 375px
+    for name in ["Series", "Schedule", "Downloads", "Services", "Settings"]:
+        page.get_by_role("navigation", name="DownStream").get_by_role("link", name=re.compile(rf"^{name}\b")).click()
+        expect(page.get_by_role("heading", name=name, level=1)).to_be_visible()
+        expect(page.locator("main .sk")).to_have_count(0)
+        assert page.evaluate(SPILLS) == [], name
+        assert page.locator(".scroll").evaluate("el => el.scrollWidth <= el.clientWidth"), name
+
+
+def test_episodes_download_refusal_stays_outside_selection_bar(downstream, tmp_path, screen: Page):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.route(
+        re.compile(r"/api/ui/download$"),
+        lambda route: route.fulfill(status=502, content_type="text/plain", body="Sonarr is unreachable"),
+    )
+    screen.goto(f"{server.url}/#/series/900001/episodes")
+    screen.get_by_role("checkbox").last.check()
+    screen.locator(".scroll").evaluate("el => el.scrollTop = 200")
+    bar = screen.get_by_role("toolbar", name="Selection")
+    bar.get_by_role("button", name="Download").click()
+    err = screen.locator(".eptop > .fnote.bad")
+    expect(err).to_have_text("Sonarr is unreachable")
+    expect(bar.get_by_text("Sonarr is unreachable")).to_have_count(0)
+    assert 0 <= err.bounding_box()["y"] < screen.viewport_size["height"]
+    if screen.viewport_size["width"] >= 800:
+        box, title = (
+            bar.get_by_role("button", name="Download").bounding_box(),
+            screen.get_by_role("heading", name="Episodes", level=1).bounding_box(),
+        )
+        assert title["y"] <= box["y"] + box["height"] / 2 <= title["y"] + title["height"]
+
+        screen.set_viewport_size({"width": 800, "height": 844})
+        screen.evaluate("document.documentElement.style.fontSize = '24px'")
+        screen.locator(".scroll").evaluate("el => el.scrollTop = 200")
+        z_box, z_title = (
+            bar.bounding_box(),
+            screen.get_by_role("heading", name="Episodes", level=1).bounding_box(),
+        )
+        assert z_box["y"] >= z_title["y"] + z_title["height"] or z_box["x"] >= z_title["x"] + z_title["width"]
+        assert 0 <= z_box["y"] and z_box["y"] + z_box["height"] <= 844
+        assert screen.locator(".scroll").evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
 def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(downstream, tmp_path, screen: Page):
     page = screen
     server = downstream(configured(tmp_path))

@@ -266,6 +266,9 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- **On a phone, floating bars no longer cover what you need to press, and larger text fits.** Picking a search result
+  scrolls Check into view, Settings' Save takes the tab bar's place, and at 150% text the tab bar's labels wrap instead
+  of running together or past the screen. On Episodes, Tab moves from the last episode straight to Download. (#192)
 - Improved the contrast of Stop Job and other red buttons when hovered in light mode. (#175)
 - Fixed episode matching on dedicated season pages, mixed-language listings and crossover episodes. (#163)
 - **Episode matching no longer downloads by number when a service page lists a different programme.** If a service page has enough titled episodes in the same language as Sonarr and almost none of the titles agree, DownStream stops trusting its episode numbers and refuses number-based downloads instead of saving the wrong show; real title matches and hand-set episode mappings still work. (#324)
