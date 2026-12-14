@@ -76,8 +76,8 @@ async def remove_cache_dirs(cache_tags: Sequence[str | None]) -> None:
         await asyncio.to_thread(_cleanup_all, cache_tags)
 
 
-def write_client_cache(cache_data: Any, cache_tag: str) -> None:
-    """Write a client-sent ``cache`` map into the cache directory ``cache_tag``."""
+def write_client_cache(cache_data: Any, cache_tag: str, *, cache_root: Path | None = None) -> None:
+    """Write a client-sent ``cache`` map into the cache directory ``cache_tag`` under ``cache_root``."""
     if not isinstance(cache_data, dict) or len(cache_data) > MAX_SESSION_CACHE_KEYS:
         raise APIError(APIErrorCode.INVALID_INPUT, f"cache must hold at most {MAX_SESSION_CACHE_KEYS} entries")
     files: dict[str, str] = {}
@@ -105,7 +105,7 @@ def write_client_cache(cache_data: Any, cache_tag: str) -> None:
             log.warning(f"Rejecting session cache file {sanitize_log(key)}: it holds a type a peer may not send")
             continue
         files[safe_name] = decompressed
-    cache_dir = config.directories.cache / cache_tag
+    cache_dir = (Path(cache_root) if cache_root is not None else config.directories.cache) / cache_tag
     cache_dir.mkdir(parents=True, exist_ok=True)
     for safe_name, decompressed in files.items():
         target = cache_dir / f"{safe_name}.json"
@@ -115,11 +115,18 @@ def write_client_cache(cache_data: Any, cache_tag: str) -> None:
             log.warning(f"Skipping session cache key {sanitize_log(safe_name)}: {e}")
 
 
-def collect_cache_files(cache_tag: str) -> dict[str, str]:
-    """Read the cache directory ``cache_tag`` back as a ``cache`` map for the client."""
+def collect_cache_files(cache_tag: str, *, cache_root: Path | None = None) -> dict[str, str]:
+    """Read the cache directory ``cache_tag`` back as a ``cache`` map for the client.
+
+    ``cache_root`` is the root the session was made under. When a config reload has moved ``directories.cache``
+    since, the files the service's Cacher wrote under the live root are newer, so they win.
+    """
     cache_data: dict[str, str] = {}
-    cache_dir = config.directories.cache / cache_tag
-    if cache_dir.is_dir():
+    live_root = Path(config.directories.cache)
+    for root in dict.fromkeys((Path(cache_root) if cache_root is not None else live_root, live_root)):
+        cache_dir = root / cache_tag
+        if not cache_dir.is_dir():
+            continue
         for f in sorted(cache_dir.rglob("*.json")):
             key = f.relative_to(cache_dir).as_posix()[: -len(".json")]
             if f.stem.startswith("titles_") or not safe_cache_key(key):

@@ -213,7 +213,9 @@ class EmbeddedAuth:
             session.end()
             cache_tag = session.cache_tag
             cache_data = (
-                handlers.collect_cache_files(cache_tag) if cache_tag and handlers.client_owns_login(session) else {}
+                handlers.collect_cache_files(cache_tag, cache_root=session.cache_root)
+                if cache_tag and handlers.client_owns_login(session)
+                else {}
             )
             await store.delete(session_id)
             return dict(cache_data)
