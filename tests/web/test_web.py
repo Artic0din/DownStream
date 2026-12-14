@@ -3634,6 +3634,7 @@ def test_counts_leaves_a_finished_sign_in_to_the_screen_that_follows_it(tmp_path
         "queued": 1,
         "approvals": [{"run": "a", "service": "DSNP", "message": "Approve CODE"}],
         "audio_questions": 1,
+        "unread": 1,  # the audio question, in the inbox: the navigation's Inbox badge
     }
     assert asked == []
 
@@ -6843,7 +6844,7 @@ def test_the_import_map_sends_every_script_to_its_current_version(tmp_path, monk
     assert imports["/css/catchup.css"] == f"/css/catchup.css?v={version['/css/catchup.css']}"
 
 
-def test_the_retired_service_worker_is_served_before_login(tmp_path, monkeypatch):
+def test_the_service_worker_is_served_before_login(tmp_path, monkeypatch):
     from aiohttp.test_utils import TestClient, TestServer
 
     monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))

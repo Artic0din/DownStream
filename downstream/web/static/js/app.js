@@ -7,6 +7,7 @@ export const LATE = Symbol('late');
 const SECTIONS = [['#/series', 'Series', 'series'], ['#/schedule', 'Schedule', 'cal'], ['#/downloads', 'Downloads', 'down',
   [['#/downloads/catchup', 'Catch-Up', 'catchup'], ['#/downloads/upgrades', 'Upgrades', 'up'], ['#/downloads/stats', 'Stats', 'stats']]],
   ['#/services', 'Services', 'key', [['#/services/devices', 'Devices', 'chip']]], ['#/settings', 'Settings', 'gear']];
+const INBOX = ['#/inbox', 'Inbox', 'tray'];  // the sidebar's last place; on a phone, a button by Sync Now (the tab bar holds five)
 const ROUTES = [
   [/^#\/series$/, 'Series', 'series.js', 'series.css'],
   [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js', 'detail.css'],
@@ -24,6 +25,8 @@ const ROUTES = [
   [/^#\/settings\/options$/, 'Options', 'options.js', 'options.css'],
   [/^#\/settings\/downloader(?:\/(?<view>yaml))?$/, 'Downloader', 'downloader.js', 'downloader.css'],
   [/^#\/settings\/backups$/, 'Backups', 'backups.js', 'backups.css'],
+  [/^#\/settings\/notifications$/, 'Notifications', 'notifications.js', 'notifications.css'],
+  [/^#\/inbox$/, 'Inbox', 'inbox.js', 'inbox.css'],
 ];
 
 /* ---------- Markup ---------- */
@@ -317,13 +320,13 @@ function counts() {
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
     ...Object.values(c.season_pages || {}).map(p => p.service)]));
   const need = { '#/downloads': waits + (b?.audio_questions ?? 0),
-    '#/services': Object.entries(S?.authentication || {}).filter(([t, a]) => a.needs_user_action && used.has(t)).length };
+    '#/services': Object.entries(S?.authentication || {}).filter(([t, a]) => a.needs_user_action && used.has(t)).length, '#/inbox': b?.unread };
   const plain = { '#/series': S?.series?.length, '#/downloads': b && b.running + b.queued };
-  for (const link of app.querySelectorAll(':is(.side, .tabbar) a')) {
+  for (const link of app.querySelectorAll(':is(.side, .tabbar, .mbar) a')) {
     link.querySelector('.dot, .n')?.remove();
     const href = link.getAttribute('href'), name = link.textContent.trim(), w = need[href];
     const n = !w && link.closest('.side') && plain[href];
-    if (w || n) link.setAttribute('aria-label', w ? needing(name, w) : `${name}, ${n}`);
+    if (w || n) link.setAttribute('aria-label', w ? href === INBOX[0] ? `${name}, ${w} unread` : needing(name, w) : `${name}, ${n}`);
     else link.removeAttribute('aria-label');
     link.insertAdjacentHTML('beforeend', w ? badge(w) : n ? `<span class="n num" aria-hidden="true"> ${n}</span>` : '');
   }
@@ -401,14 +404,15 @@ export let turn = 0;
 let leave = () => {};
 
 function shell(hash) {
-  const within = ([h]) => hash === h || hash.startsWith(`${h}/`), tab = SECTIONS.find(within), here = tab?.[3]?.find(within) || tab;
+  const within = ([h]) => hash === h || hash.startsWith(`${h}/`), tab = [...SECTIONS, INBOX].find(within), here = tab?.[3]?.find(within) || tab;
   const link = (place, at) => `<a href="${place[0]}" ${place === at ? 'aria-current="page"' : ''}>${ic(place[2])}<span>${place[1]}</span></a>`;
-  const side = SECTIONS.map(s => link(s, here) + (s[3] ? `<div class="kids" role="group" aria-label="${s[1]}">${
+  const side = [...SECTIONS, INBOX].map(s => link(s, here) + (s[3] ? `<div class="kids" role="group" aria-label="${s[1]}">${
     s[3].map(k => link(k, here)).join('')}</div>` : '')).join('');
   const tabs = SECTIONS.map(s => link(s, tab)).join('');
   return `<nav class="side material" aria-label="DownStream"><div class="brand" aria-hidden="true">${LOGO}</div>${side}
-    <div class="side-foot">${syncMarkup('block')}</div></nav><div class="scroll"><div class="mbar narrow-only"><span class="mbrand" aria-hidden="true">${LOGO}</span>
-    ${syncMarkup('sm')}</div><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${tabs}</nav>`;
+    <div class="side-foot">${syncMarkup('block')}</div></nav><div class="scroll"><header class="mbar narrow-only"><span class="mbrand" aria-hidden="true">${LOGO}</span>
+    <span class="acts"><a class="icon-btn" href="${INBOX[0]}" ${tab === INBOX ? 'aria-current="page"' : ''}>${ic(INBOX[2])}<span class="sr">Inbox</span></a>
+    ${syncMarkup('sm')}</span></header><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${tabs}</nav>`;
 }
 
 export function paint(root, html) {
@@ -485,6 +489,8 @@ async function route() {
 
 function enter() {
   shown = 'app';
+  // Signed in only: the worker shows push notifications; updateViaCache 'none' so a retired one is always replaced
+  navigator.serviceWorker?.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
   if (!stream) watch();
   clearInterval(syncPollTimer);
   syncPollTimer = setInterval(() => shown === 'app' && syncing && checkSync(), 3000);
@@ -494,8 +500,9 @@ function enter() {
 async function signOut(button) {
   const mine = turn;
   await busy(button, 'Signing out', async () => {
+    const sub = await navigator.serviceWorker?.getRegistration()?.then(r => r?.pushManager?.getSubscription()).catch(() => null);
     try {
-      await api('/api/logout', {});
+      await api('/api/logout', sub ? { endpoint: sub.endpoint } : {});
     } catch (e) {
       if (mine !== turn) return LATE;
       leave();
@@ -504,6 +511,7 @@ async function signOut(button) {
       main.innerHTML = failed('Settings', 'Can’t Sign Out', e.message);
       return focusOn(main.querySelector('h1'));
     }
+    await sub?.unsubscribe().catch(() => {});
     signIn();
   });
 }

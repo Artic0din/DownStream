@@ -1,0 +1,5 @@
+/* Inbox: read rows quieter than unread ones; a message keeps its line breaks, three lines at most */
+.inbox .cell:not(.unread) .t { font-weight: 500; }
+.inbox .cell .s { white-space: pre-line; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.inbox .cell { align-items: start; padding-block: var(--s3); } .inbox .glyph { margin-top: 2px; }
+.inbox time, .inbox .cell .s { font-size: var(--t-foot); font-weight: 400; }

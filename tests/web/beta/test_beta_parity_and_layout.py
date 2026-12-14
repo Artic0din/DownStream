@@ -56,21 +56,13 @@ ALLOWED_DROP_CATEGORIES = frozenset(
 
 DROPPED_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/language"): "i18n",
-    ("POST", "/api/notifications/test"): "notifications_push_inbox",
     ("GET", "/api/notifications/sent"): "notifications_push_inbox",
-    ("GET", "/api/push/key"): "notifications_push_inbox",
-    ("POST", "/api/push/subscribe"): "notifications_push_inbox",
-    ("POST", "/api/push/unsubscribe"): "notifications_push_inbox",
-    ("POST", "/api/push/test"): "notifications_push_inbox",
-    ("POST", "/api/inbox/read"): "notifications_push_inbox",
-    ("POST", "/api/inbox/clear"): "notifications_push_inbox",
 }
 
 DROPPED_SETTINGS: dict[str, str] = {
     "settings.language": "i18n",
     "settings.spoiler_free": "spoiler_blur",
     "settings.downloader_temp_dir": "server_dropped",
-    "notifications": "notifications_push_inbox",
     "series.spoiler_free": "spoiler_blur",
     "series.notify": "notifications_push_inbox",
 }

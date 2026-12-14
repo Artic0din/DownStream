@@ -45,6 +45,10 @@ Every change worth knowing, newest first. The format follows
   - When CCExtractor exits with an internal error, the download goes on without closed captions.
   - Each segment racer keeps its partial download at one `.!dev` name.
   - Choosing a CDM skips clear tracks, and the key message says whether the keys came from an export or the server.
+- **DownStream installs as an app again, with its inbox and push notifications.** Add it to a phone's Home Screen or
+  install it from the browser. The Inbox shows questions waiting for you first, then every notification, with Mark All
+  Read and Clear. Settings › Notifications edits where notifications go, which ones go and quiet hours, and turns this
+  device's push notifications on or off. A new password or Sign Out Other Devices turns push off on every device. (#168)
 - **Downloads** gained one-off options for retrying one episode or the failed episodes of a job.
   Error references open matching log entries. Stalled transfers retry after ten minutes without progress
   once the old worker has stopped. (#166)
