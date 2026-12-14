@@ -810,3 +810,58 @@ def test_a_second_rename_saved_while_the_first_rehooks_follows_the_key_the_first
     assert "Could not" not in capsys.readouterr().out
     assert web.hook_target(hooks[7]) == ("https://home.invalid", "Cinema")
     assert queue.accept("Cinema", four_k["url"], web.hook_token(hooks[7]), TEST_EVENT)
+
+
+def test_three_renames_saved_while_the_first_rehooks_reach_the_last_name(tmp_path, monkeypatch, capsys):
+    import responses
+
+    four_k = {"name": "4K", "url": "https://4k.invalid", "api_key": "k"}
+    uhd, cinema, imax = ({**four_k, "name": n} for n in ("UHD", "Cinema", "IMAX"))
+    web, queue = connected(tmp_path, monkeypatch, "4K", four_k["url"])
+    saved = {"name": "UHD"}
+
+    def target(name, coord):
+        if name != saved["name"]:  # superseded by a later Save
+            raise web.web.HTTPBadRequest(text="Save the Sonarr connection first")
+        return four_k["url"], {"X-Api-Key": "k"}
+
+    monkeypatch.setattr(web, "sonarr_event_target", target)
+    # Saves 2 and 3 rebind before Save 1's rehook rotates the hook's key: all three read the old key
+    first = web.follow_sonarr_hooks([four_k], [uhd], web.COORDINATOR)
+    second = web.follow_sonarr_hooks([uhd], [cinema], web.COORDINATOR)
+    third = web.follow_sonarr_hooks([cinema], [imax], web.COORDINATOR)
+    assert [c[2] for c in first + second + third] == [OLD_KEY] * 3
+    api = four_k["url"] + "/api/v5/connection"
+    hooks = {7: hook(7, "4K")}
+
+    def put(request):
+        sent = json.loads(request.body)
+        hooks[sent["id"]] = sent
+        return 200, {}, json.dumps({"id": sent["id"]})
+
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as server:
+        server.get(api + "/schema", json=SCHEMA)
+        server.add_callback("GET", api, callback=lambda request: (200, {}, json.dumps(list(hooks.values()))))
+        server.add_callback("PUT", api + "/7", callback=put)
+        web.rehook_sonarrs(first, web.COORDINATOR)
+        saved["name"] = "IMAX"
+        web.rehook_sonarrs(second, web.COORDINATOR)  # Cinema is gone: fails without losing the rotated key
+        web.rehook_sonarrs(third, web.COORDINATOR)
+    out = capsys.readouterr().out
+    assert "Sonarr Cinema" in out and "Sonarr IMAX" not in out
+    assert web.hook_target(hooks[7]) == ("https://home.invalid", "IMAX")
+    assert queue.accept("IMAX", four_k["url"], web.hook_token(hooks[7]), TEST_EVENT)
+
+
+def test_our_hook_is_found_past_a_notification_without_headers():
+    from downstream.web import web
+
+    other = {"id": 3, "name": "Discord", "implementation": "Discord", "fields": [{"name": "headers", "value": None}]}
+    ours = hook(7, "4K")
+
+    class Listed:
+        def json(self):
+            return [other, {"id": 4, "fields": None}, ours]
+
+    assert web.hook_token(other) == ""
+    assert web.downstream_hook(lambda method: Listed(), OLD_KEY) == ours

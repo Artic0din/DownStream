@@ -7694,8 +7694,10 @@ def hook_token(hook) -> str:
     """The secret a webhook sends in DownStream's header."""
     fields = hook.get("fields") if isinstance(hook, dict) else None
     headers = next((f.get("value") for f in fields or [] if isinstance(f, dict) and f.get("name") == "headers"), None)
+    if not isinstance(headers, list):
+        return ""
     sent = (h.get("value") for h in headers if isinstance(h, dict) and h.get("key") == sonarr_events.HEADER)
-    return next((v for v in sent if isinstance(v, str)), "") if isinstance(headers, list) else ""
+    return next((v for v in sent if isinstance(v, str)), "")
 
 
 def hook_target(hook: dict | None) -> tuple[str, str] | None:
@@ -7800,7 +7802,8 @@ def unhook_sonarr(old: dict, key: str) -> str | None:
 
 
 _REHOOK = threading.Lock()  # two Saves' Sonarr calls never interleave (each resolves the Sonarr as saved last)
-# A key a rehook replaced: the one its hook sends now, for a later Save that read the old one.
+# A key a rehook replaced: the one its hook sends now, for a later Save that read the old one. Kept, never popped: a
+# rehook that fails (its name already superseded) must leave the chain for the Save after it.
 # shortcut: never pruned, one small entry per rehooked Sonarr; prune if renames ever become frequent.
 _ROTATED: dict[str, str] = {}
 
@@ -7811,7 +7814,7 @@ def rehook_sonarrs(changes: list[tuple[dict, dict | None, str]], coord: JobCoord
     with _REHOOK:
         for old, new, key in changes:
             while key in _ROTATED:  # renamed again while the first rename was rehooking: its hook sends a new key
-                key = _ROTATED.pop(key)
+                key = _ROTATED[key]
             base = unhook_sonarr(old, key) if new is None or new["url"] != old["url"] else None
             if new is None:
                 continue
