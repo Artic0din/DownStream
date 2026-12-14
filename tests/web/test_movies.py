@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -480,7 +481,7 @@ def test_a_scan_whose_check_failed_is_checked_again_before_any_new_download(env,
 @responses.activate
 def test_a_scan_left_unchecked_past_the_import_wait_without_a_file_stops_the_movie(env, monkeypatch):
     sync, movies, _, _, told = env
-    movies.change_state(sync.COORDINATOR, 603, pending={"old": None, "at": 1})
+    movies.change_state(sync.COORDINATOR, 603, pending={"old": None, "at": 1, "url": URL})
     radarr_list([{**MATRIX, "hasFile": False}])
     responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
     sent = []
@@ -489,6 +490,41 @@ def test_a_scan_left_unchecked_past_the_import_wait_without_a_file_stops_the_mov
     state = movies.read_state(sync.COORDINATOR)["603"]
     assert sent == [] and "pending" not in state and state["stopped"]["for"] == ["RTLP", "https://rtl/matrix"]
     assert movies.sync_movies() == 0 and sent == []  # stopped: not downloaded again and again
+
+
+@responses.activate
+def test_a_scan_handed_over_mid_sweep_or_cut_short_is_waited_for_never_sent_twice(env, monkeypatch):
+    sync, movies, downloads, _, _ = env
+    set_config(sync, movies={603: {"service": "RTLP", "title": "u1"}, 1091: {"service": "RTLP", "title": "u2"}})
+    monkeypatch.setattr(movies, "matched", lambda *a, **kw: {"title": "x"})
+    sent = []
+
+    def dispatch(request, coord):  # while the sync starts The Thing, The Matrix's follower hands it to Radarr
+        sent.append(request.effective_options["radarr_tmdb"])
+        movies.change_state(coord, 603, pending={"old": None, "at": time.time(), "url": URL})
+
+    monkeypatch.setattr(movies, "dispatch", dispatch)
+    radarr_list([{**THING, "hasFile": False}, {**MATRIX, "hasFile": False}])
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    assert movies.sync_movies() == 0
+    assert sent == [1091]  # The Matrix's scan is waited for, not downloaded again
+
+    # its file still waits, the command's poll cut short: Radarr is not sent a second scan
+    waiting_file(downloads)
+    assert movies.sync_movies() == 0
+    assert all(c.request.method == "GET" for c in responses.calls) and sent == [1091, 1091]
+    assert "pending" in movies.read_state(sync.COORDINATOR)["603"]
+
+
+@responses.activate
+def test_a_scan_left_unchecked_on_a_radarr_since_replaced_is_dropped_untold(env):
+    sync, movies, _, _, told = env
+    movies.change_state(sync.COORDINATOR, 603, pending={"old": None, "at": time.time(), "url": "http://old:7878"})
+    # the Radarr set up now has a file for it, never this scan's
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": True, "movieFile": {"id": 5}})
+    assert movies.import_and_tell(MATRIX, entry_of(sync), Path("/nowhere"), URL, KEY, sync.COORDINATOR) is False
+    state = movies.read_state(sync.COORDINATOR)["603"]
+    assert told == [] and "pending" not in state and "imported" not in state
 
 
 @responses.activate

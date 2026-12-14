@@ -345,6 +345,10 @@ def this_radarrs(url: str, key: str, movie: dict) -> dict:
     return found[0]
 
 
+class ImportEnded(RuntimeError):
+    """Radarr ended the command without importing: its outcome read, nothing left pending."""
+
+
 def wait_for_radarr(url: str, key: str, command: dict) -> dict:
     """Follow Radarr's command to its end: asking is not importing."""
     if not (command_id := command.get("id")):
@@ -364,7 +368,7 @@ def wait_for_radarr(url: str, key: str, command: dict) -> dict:
         time.sleep(sonarr_sync.IMPORT_POLL)
     if command.get("status") != "completed":
         why = said(command.get("exception") or command.get("message") or command.get("status"), key)
-        raise RuntimeError(f"Radarr's import failed: {why}")
+        raise ImportEnded(f"Radarr's import failed: {why}")
     return command
 
 
@@ -395,15 +399,18 @@ def verified(
 def import_movie(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> int | None:
     """Hand what waits for the movie to Radarr and check Radarr has its new file: the file's id. None when Radarr
     already had one (what waits stays, for a look by hand), or when nothing waits and no scan is left unchecked."""
-    tmdb = int(movie["tmdbId"])
+    tmdb, url = int(movie["tmdbId"]), url.rstrip("/")
     root = movie_root(tmdb, downloads)
+    if pending := (read_state(coord).get(str(tmdb)) or {}).get("pending"):
+        if pending.get("url") != url:  # handed to a Radarr since replaced: this one never had the scan to check
+            change_state(coord, tmdb, pending=None)
+        else:
+            # a scan whose outcome went unread (its poll cut short, Radarr out of reach): checked, never sent twice
+            settled = time.time() - float(pending.get("at") or 0) > sonarr_sync.IMPORT_WAIT
+            return verified(movie, entry, downloads, url, key, coord, pending.get("old"), "", settled=settled)
     files = waiting(tmdb, downloads)
     if not files:
-        if not (pending := (read_state(coord).get(str(tmdb)) or {}).get("pending")):
-            return None
-        # a scan whose outcome went unread (Radarr out of reach just then): checked now, before any new download
-        settled = time.time() - float(pending.get("at") or 0) > sonarr_sync.IMPORT_WAIT
-        return verified(movie, entry, downloads, url, key, coord, pending.get("old"), "", settled=settled)
+        return None
     before = this_radarrs(url, key, movie)
     if before.get("hasFile"):
         print(f"Radarr already has {describe(movie)}: its download waits in {root.name}", flush=True)
@@ -411,12 +418,17 @@ def import_movie(movie: dict, entry: dict, downloads: Path, url: str, key: str, 
     old = (before.get("movieFile") or {}).get("id")
     top = root / files[0].relative_to(root).parts[0]
     folder = top if top.is_dir() else root
-    change_state(coord, tmdb, pending={"old": old, "at": time.time()})  # kept until Radarr is seen to have the file
-    command = wait_for_radarr(
-        url,
-        key,
-        radarr.downloaded_movies_scan(url, key, sonarr_sync.seen_by("radarr_downloads", folder)),
-    )
+    # kept until Radarr is seen to have the file, on the Radarr sent the scan
+    change_state(coord, tmdb, pending={"old": old, "at": time.time(), "url": url})
+    try:
+        command = wait_for_radarr(
+            url,
+            key,
+            radarr.downloaded_movies_scan(url, key, sonarr_sync.seen_by("radarr_downloads", folder)),
+        )
+    except ImportEnded:
+        change_state(coord, tmdb, pending=None)  # the next sync scans what still waits again
+        raise
     here = {**movie, "id": before["id"]}  # the movie's id on this Radarr
     return verified(here, entry, downloads, url, key, coord, old, said(command.get("message"), key))
 
@@ -510,11 +522,12 @@ def sync_missing(missing: list[dict], entries: dict[int, dict], config: dict, ur
         entry = entries.get(tmdb) if isinstance(tmdb, int) else None
         if not entry or not wanted(entry) or tmdb in busy or not movie.get("id"):
             continue
+        own = read_state(coord).get(str(tmdb)) or {}  # read now: the download's follower writes it mid-sweep
         # downloaded already, or handed to Radarr unchecked: Radarr is asked again, nothing downloaded twice
-        if waiting(tmdb, downloads) or (state.get(str(tmdb)) or {}).get("pending"):
+        if waiting(tmdb, downloads) or own.get("pending"):
             failed |= import_and_tell(movie, entry, downloads, url, key, coord)
             continue
-        if ((state.get(str(tmdb)) or {}).get("stopped") or {}).get("for") == setup_key(entry):
+        if (own.get("stopped") or {}).get("for") == setup_key(entry):
             continue  # an import Radarr ended without its file: not downloaded again until its setup changes
         try:
             _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
