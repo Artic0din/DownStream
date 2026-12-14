@@ -7673,12 +7673,29 @@ def sonarr_connections(address: str, headers: dict):
     return call
 
 
-def downstream_hook(call) -> dict | None:
-    """The webhook named DownStream in that Sonarr: one per Sonarr."""
+def downstream_hook(call, key: str = "") -> dict | None:
+    """Our webhook in that Sonarr: the one sending the secret its event entry keeps (key), whatever name it calls back
+    and whoever else hooked that Sonarr; no key, the one named DownStream."""
     return next(
-        (x for x in call("GET").json() if x.get("name") == "DownStream" and x.get("implementation") == "Webhook"),
+        (
+            x
+            for x in call("GET").json()
+            if (
+                sonarr_events.EventQueue.sent_by(key, hook_token(x))
+                if key
+                else x.get("name") == "DownStream" and x.get("implementation") == "Webhook"
+            )
+        ),
         None,
     )
+
+
+def hook_token(hook) -> str:
+    """The secret a webhook sends in DownStream's header."""
+    fields = hook.get("fields") if isinstance(hook, dict) else None
+    headers = next((f.get("value") for f in fields or [] if isinstance(f, dict) and f.get("name") == "headers"), None)
+    sent = (h.get("value") for h in headers if isinstance(h, dict) and h.get("key") == sonarr_events.HEADER)
+    return next((v for v in sent if isinstance(v, str)), "") if isinstance(headers, list) else ""
 
 
 def hook_target(hook: dict | None) -> tuple[str, str] | None:
@@ -7690,8 +7707,9 @@ def hook_target(hook: dict | None) -> tuple[str, str] | None:
     return f"{parsed.scheme}://{parsed.netloc}", parse_qs(parsed.query).get("sonarr", [""])[0]
 
 
-def connect_sonarr(name: str, base: str | None, coord: JobCoordinator) -> None:
-    """Install a v5 connection. Sonarr tests the callback during the save. base None: the address its hook calls now."""
+def connect_sonarr(name: str, base: str | None, coord: JobCoordinator, key: str = "") -> None:
+    """Install a v5 connection. Sonarr tests the callback during the save. base None: the address its hook calls now;
+    key: the one its hook sends now, so only that hook is replaced."""
     if base is not None:
         check_hook_base(base)
     address, headers = sonarr_event_target(name, coord)
@@ -7702,7 +7720,7 @@ def connect_sonarr(name: str, base: str | None, coord: JobCoordinator) -> None:
         schema = next((x for x in call("GET", "/schema").json() if x["implementation"] == "Webhook"), None)
         if not schema or not {"url", "headers", "method"} <= {f["name"] for f in schema["fields"]}:
             raise web.HTTPBadGateway(text="This Sonarr has no compatible webhook")
-        prior = downstream_hook(call)
+        prior = downstream_hook(call, key)
         if base is None:
             base = check_hook_base((hook_target(prior) or ("",))[0])
         token = secrets.token_hex(32)
@@ -7761,30 +7779,23 @@ def follow_sonarr_hooks(before: list, after: list, coord: JobCoordinator) -> lis
     return [(old, new, keys[old["name"]]) for old, new in changes if old["name"] in keys]
 
 
-def hook_token(hook: dict) -> str:
-    """The secret a webhook of ours sends in its header."""
-    headers = next((f.get("value") for f in hook.get("fields") or [] if f.get("name") == "headers"), None)
-    return next((h.get("value") or "" for h in headers or [] if h.get("key") == sonarr_events.HEADER), "")
-
-
 def unhook_sonarr(old: dict, key: str) -> str | None:
-    """Remove the webhook this DownStream left in a Sonarr (it sends the key its entry had), and give the DownStream
-    address it called."""
+    """Remove the webhook this DownStream left in a Sonarr (the one sending its entry's key, whichever name it calls: a
+    later Save's change may run first), and give the DownStream address it called."""
     with sonarr_sync.on_instance(old):
         call = sonarr_connections(old["url"], sonarr_sync.sonarr_headers())
     try:
-        hook = downstream_hook(call)
-        target, ours = hook_target(hook), bool(hook) and sonarr_events.EventQueue.sent_by(key, hook_token(hook))
+        hook = downstream_hook(call, key) if key else None
     except (web.HTTPException, requests.RequestException, OSError, ValueError, AttributeError, TypeError):
         return None  # unreachable at its old address: nothing it can still send
-    if not target or target[1] != old["name"] or not ours:
-        return None  # another Sonarr's, or another DownStream's: never removed
+    if hook is None:
+        return None  # none of ours: another DownStream's sends another key, never removed
     try:
         call("DELETE", f"/{int(hook['id'])}")
     except (web.HTTPException, requests.RequestException, OSError, ValueError, KeyError, TypeError) as e:
         msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
         print(f"Could not remove DownStream's webhook from Sonarr {old['name']} ({msg}).", flush=True)
-    return target[0]
+    return (hook_target(hook) or (None,))[0]
 
 
 _REHOOK = threading.Lock()  # two Saves' Sonarr calls never interleave (each resolves the Sonarr as saved last)
@@ -7799,7 +7810,7 @@ def rehook_sonarrs(changes: list[tuple[dict, dict | None, str]], coord: JobCoord
             if new is None:
                 continue
             try:
-                connect_sonarr(new["name"], base, coord)
+                connect_sonarr(new["name"], base, coord, key)
             except (web.HTTPException, OSError, ValueError, KeyError, TypeError) as e:
                 msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
                 print(f"Could not move instant updates to Sonarr {new['name']} ({msg}). Set them up again.", flush=True)

@@ -564,8 +564,14 @@ def test_rehook_after_url_change_reaches_the_moved_sonarr_when_its_old_address_i
 
 @pytest.mark.parametrize(
     "found",
-    [hook(3, "other"), hook(3, "4K", "http://other-downstream:8080", token="theirs"), {**hook(3, "4K"), "fields": []}],
-    ids=["another-sonarr", "another-downstream", "unreadable"],
+    [
+        hook(3, "4K", "http://other-downstream:8080", token="theirs"),
+        hook(3, "other", token="theirs"),
+        {**hook(3, "4K"), "fields": []},
+        {**hook(3, "4K"), "fields": [{"name": "headers", "value": [{"key": events.HEADER, "value": 7}]}]},
+        "junk",
+    ],
+    ids=["another-downstream", "another-sonarr", "no-header", "odd-header", "junk"],
 )
 def test_rehook_never_removes_a_hook_this_downstream_did_not_install(tmp_path, monkeypatch, capsys, found):
     import responses
@@ -578,6 +584,37 @@ def test_rehook_never_removes_a_hook_this_downstream_did_not_install(tmp_path, m
         assert [c.request.method for c in server.calls] == ["GET"]
         assert server.calls[0].request.headers["X-Api-Key"] == "k4"
     assert "Could not" not in capsys.readouterr().out
+
+
+def test_a_removal_rehooked_before_the_rename_saved_first_still_removes_the_hook(tmp_path, monkeypatch, capsys):
+    import responses
+
+    renamed = {"name": "UHD", "url": "https://4k.invalid", "api_key": "k4"}
+    web, queue = connected(tmp_path, monkeypatch, "4K", renamed["url"])
+    queue.rebind({"4K": ("UHD", renamed["url"])})  # Save 1 renames 4K to UHD; Save 2 then removes UHD
+    with responses.RequestsMock() as server:  # Save 2's calls run first: the hook still calls 4K back
+        server.get(renamed["url"] + "/api/v5/connection", json=[hook(3, "4K", token="theirs"), hook(7, "4K")])
+        server.delete(renamed["url"] + "/api/v5/connection/7")
+        web.rehook_sonarrs([(renamed, None, OLD_KEY)], web.COORDINATOR)
+        web.rehook_sonarrs([({**renamed, "name": "4K"}, renamed, OLD_KEY)], web.COORDINATOR)
+        assert [c.request.method for c in server.calls] == ["GET", "DELETE"]
+    assert "Could not move instant updates to Sonarr UHD" in capsys.readouterr().out  # it was removed since
+
+
+def test_a_rename_replaces_only_its_own_hook_when_another_downstream_hooked_that_sonarr(tmp_path, monkeypatch):
+    import responses
+
+    old = {"name": "4K", "url": "https://4k.invalid", "api_key": "k4"}
+    web, queue = connected(tmp_path, monkeypatch, "4K", old["url"])
+    monkeypatch.setattr(web, "sonarr_event_target", lambda name, coord: (old["url"], {"X-Api-Key": "k4"}))
+    api = old["url"] + "/api/v5/connection"
+    with responses.RequestsMock() as server:
+        server.get(api + "/schema", json=SCHEMA)
+        server.get(api, json=[hook(3, "4K", "http://other-downstream:8080", token="theirs"), hook(7, "4K")])
+        server.put(api + "/7", json={"id": 7})
+        web.rehook_sonarrs([(old, {**old, "name": "UHD"}, OLD_KEY)], web.COORDINATOR)
+        assert sent_url(server.calls[-1]) == "https://home.invalid/api/sonarr/webhook?sonarr=UHD"
+        assert queue.accept("UHD", old["url"], sent_token(server.calls[-1]), TEST_EVENT)
 
 
 def test_rehook_failure_is_logged_without_credentials_and_still_reconnects(tmp_path, monkeypatch, capsys):

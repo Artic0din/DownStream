@@ -93,7 +93,7 @@ class EventQueue:
     @staticmethod
     def sent_by(key: str, token: str) -> bool:
         """The hook sending token is the one this DownStream installed (its entry keeps key)."""
-        return bool(key and token) and hmac.compare_digest(key, digest(token))
+        return bool(key and isinstance(token, str) and token) and hmac.compare_digest(key, digest(token))
 
     def accept(self, name: str, address: str, token: str, body: dict) -> bool:
         with _LOCK:
