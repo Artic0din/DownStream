@@ -398,6 +398,20 @@ def test_a_movie_download_inherits_downstream_yamls_dl_defaults_under_its_own(en
     assert "--skip-existing" not in dl
 
 
+def test_a_movie_download_sends_no_proxy_whose_login_the_engines_config_masked(env):
+    sync, movies, downloads, fake, _ = env
+    fake.system.config_data = EngineConfig(dl={"proxy": "http://***@yaml:3128", "quality": [1080]}, cdm={})
+    config = sync.read_file()
+    entry = {"service": "RTLP", "title": "https://rtl/matrix"}
+    request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert "--proxy" not in dl and dl["--quality"] == [1080]
+    # the movie's own proxy still goes
+    entry["options"] = {"--proxy": "http://own:3128"}
+    request = movies.movie_request(entry, MATRIX, {"title": "https://rtl/matrix"}, config, downloads, fake.sync())
+    assert request.runtime_options()["options"]["--proxy"] == "http://own:3128"
+
+
 # ---- Radarr's import, checked ----
 
 
@@ -545,6 +559,22 @@ def test_a_movie_its_follower_imported_after_radarr_listed_it_missing_is_not_dow
     movies.change_state(coord, 603, imported={"file": 77, "at": time.time() - 60})
     assert movies.sync_movies() == 0
     assert [r.effective_options["radarr_tmdb"] for r in sent] == [603]
+
+
+@responses.activate
+def test_a_movie_its_follower_imported_while_it_was_matched_is_not_downloaded_again(env, monkeypatch):
+    sync, movies, _, _, _ = env
+    radarr_list([{**MATRIX, "hasFile": False}])
+    sent = []
+    monkeypatch.setattr(movies, "dispatch", lambda request, coord: sent.append(request))
+
+    def matched(entry, movie, config, coord, engine):  # the follower's import lands while the film is matched
+        movies.change_state(coord, 603, imported={"file": 77, "at": time.time()})
+        return {"title": "https://rtl/matrix"}
+
+    monkeypatch.setattr(movies, "matched", matched)
+    assert movies.sync_movies() == 0
+    assert sent == []
 
 
 @responses.activate

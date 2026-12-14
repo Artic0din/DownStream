@@ -275,6 +275,8 @@ def movie_request(
     dl, own = sonarr_sync.stacked(show, config)
     dl_config = options.from_dl_config(engine.system.config().dl, service)  # downstream.yaml's, as for an episode
     dl_config.pop("skip_existing", None)  # the archive would skip a film Radarr has lost since: nothing to import
+    if sonarr_sync._drop_yaml_proxy(dl_config.get("proxy")):
+        dl_config.pop("proxy")  # its login masked (http://***@host) by the engine's config: no proxy to log in to
     params = {**dl_config, **options.to_params(dl, options.dl_specs())}
     if audio := entry.get("audio"):
         params["a_lang"] = [str(a) for a in ([audio] if isinstance(audio, str) else audio)]
@@ -548,6 +550,9 @@ def sync_missing(
             _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
             match = matched(entry, movie, config, coord, engine)
             request = movie_request(entry, movie, match, config, downloads, engine)
+            own = read_state(coord).get(str(tmdb)) or {}  # read again: its follower may import it while it is matched
+            if own.get("pending") or float((own.get("imported") or {}).get("at") or 0) >= asked:
+                continue
             if thread := dispatch(request, coord):
                 follower = threading.Thread(target=after_download, args=(thread, movie, downloads, coord), daemon=True)
                 follower.start()
