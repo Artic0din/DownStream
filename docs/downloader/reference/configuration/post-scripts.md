@@ -88,7 +88,9 @@ exit code. `--postscript` entries never wait.
 A waited script gets `timeout` seconds, 120 by default. When it runs longer, downstream stops
 it and every process it started: on Linux and macOS it sends `SIGTERM` to the script's
 process group, waits five seconds, then sends `SIGKILL` to whatever is left. On Windows
-it ends the script and the processes it started with `taskkill /T`. downstream then logs a warning, writes a
+the script runs in a job object, and downstream ends the whole job, which also reaches a process
+whose parent already exited. If Windows refuses the job, downstream falls back to `taskkill /T`.
+downstream then logs a warning, writes a
 `post_script_timeout` entry to the structured debug log, and carries on. The download still
 counts as a success.
 
