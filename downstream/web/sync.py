@@ -8324,6 +8324,88 @@ def _move_with_exdev_fallback(src: Path, dst: Path) -> None:
     src.unlink(missing_ok=True)
 
 
+PUBLISH_MTIME_SLACK = 2.0  # seconds: FAT and some NAS shares keep two-second modification times
+
+
+def _publish_journal_path(staging: Path, coord: JobCoordinator) -> Path:
+    # Kept with the server's run records, not in staging, so a worker that writes staging cannot forge one.
+    return _coord_runs_dir(coord) / "publish-journals" / f"{staging.name}.json"
+
+
+def _published_by_journal(entry: dict, dst: Path, backups: list[Path]) -> bool:
+    """True when ``dst`` holds the staged file a journal entry moved, not an original it had yet to back up."""
+    if dst.is_symlink() or not dst.is_file():
+        return False
+    if entry["had_original"] and not any(p.is_file() for p in backups):
+        return False
+    st = dst.stat()
+    return st.st_size == entry["size"] and abs(st.st_mtime - entry["mtime"]) <= PUBLISH_MTIME_SLACK
+
+
+def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] | None:
+    """Finish or undo a publish that a kill left part done, so the destination never keeps a partial set.
+
+    A publish whose every file reached its destination is kept, and its destinations are returned. Any other is
+    moved back into staging, the originals it replaced are restored, and ``[]`` is returned. ``None`` means an
+    entry could not be restored: keep staging and its backups.
+    """
+    staging = staging.resolve()
+    journal = _publish_journal_path(staging, coord)
+    raw = read_json(journal, [], strict=True, invalid_raises=True)
+    if not raw:
+        return []
+    root = _coord_downloads(coord).resolve()
+    entries: list[tuple[dict, Path, Path, list[Path]]] = []
+    try:
+        for item in raw:
+            src, dst = Path(item["src"]), Path(item["dst"])
+            backups = [Path(p) for p in item["backups"]]
+            if not src.is_relative_to(staging) or any(
+                ".." in p.parts or not p.is_relative_to(root) for p in (src, dst, *backups)
+            ):
+                raise ValueError("path outside the downloads folder")
+            if type(item["size"]) is not int or type(item["mtime"]) not in (int, float):
+                raise ValueError("bad file stamp")
+            entries.append((item, src, dst, backups))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise OSError(f"Invalid publish journal {journal.name}") from exc
+    with contextlib.ExitStack() as stack:
+        for lock_dir in sorted({dst.parent.resolve() for _, _, dst, _ in entries}, key=str):
+            stack.enter_context(_publish_lock(lock_dir))
+        if all(not src.exists() and _published_by_journal(item, dst, backups) for item, src, dst, backups in entries):
+            journal.unlink(missing_ok=True)
+            for *_, backups in entries:
+                for backup in backups:
+                    with contextlib.suppress(OSError):
+                        backup.unlink(missing_ok=True)
+            return [str(dst) for _, _, dst, _ in entries]
+        restored = True
+        for item, src, dst, backups in reversed(entries):
+            try:
+                if _published_by_journal(item, dst, backups):
+                    if src.exists():
+                        dst.unlink()
+                    else:
+                        src.parent.mkdir(parents=True, exist_ok=True)
+                        _move_with_exdev_fallback(dst, src)
+                backup = next((p for p in backups if p.is_file() and not p.is_symlink()), None)
+                if backup is not None and not dst.exists() and not dst.is_symlink():
+                    os.replace(backup, dst)
+            except OSError:
+                restored = False
+        if not restored:
+            return None
+        journal.unlink(missing_ok=True)
+        return []
+
+
+def _discard_staging(staging: Path, coord: JobCoordinator) -> None:
+    """Delete a run's staging folder, first settling any interrupted publish; keep it when that fails."""
+    with contextlib.suppress(OSError):
+        if _settle_publish_journal(staging, coord) is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
 def _publish_staged_direct_outputs(
     run: EpisodeRun,
     staging: Path,
@@ -8341,6 +8423,14 @@ def _publish_staged_direct_outputs(
         raise JobFailed("Downloader completed without reported output")
     coord = run.coordinator
     staging_resolved = _validate_staging_dir(staging, coord)
+    try:
+        kept = _settle_publish_journal(staging_resolved, coord)
+    except OSError as exc:
+        raise JobFailed(f"Failed to recover an interrupted publish: {no_credentials(exc)}") from exc
+    if kept is None:
+        raise JobFailed("Failed to recover an interrupted publish")
+    if kept:
+        return "downloaded", kept
     effective_policy = "replace" if overwrite else str(policy or "refuse").strip().lower()
     if effective_policy not in ("replace", "skip", "keep_both", "refuse"):
         effective_policy = "refuse"
@@ -8461,30 +8551,58 @@ def _publish_staged_direct_outputs(
 
         moved: list[tuple[Path, Path]] = []
         backups: list[tuple[Path, Path]] = []
+        journal = _publish_journal_path(staging_resolved, coord)
         try:
-            for rel_path, src, dst in planned:
+            # Recorded before the first move, so a kill part way through is settled by the next publish or cleanup.
+            entries = []
+            for index, (rel_path, src, dst) in enumerate(planned):
+                stamp = src.stat()
+                entries.append(
+                    {
+                        "src": str(src),
+                        "dst": str(dst),
+                        "had_original": effective_policy == "replace" and dst.exists(),
+                        "backups": [
+                            str(backup_root / rel_path),
+                            str(dst.parent / f".downstream-backup-{run.id}-{index}.tmp"),
+                        ],
+                        "size": stamp.st_size,
+                        "mtime": stamp.st_mtime,
+                    }
+                )
+            write_atomic(journal, json.dumps(entries), sync_dir=True)
+            for (rel_path, src, dst), entry in zip(planned, entries, strict=True):
                 run.verify_ownership()
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if effective_policy == "replace" and dst.exists():
-                    backup = backup_root / rel_path
+                    backup = Path(entry["backups"][0])
                     backup.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         os.replace(dst, backup)
                     except OSError as exc:
                         if exc.errno != errno.EXDEV:
                             raise
-                        backup = dst.parent / f".downstream-backup-{run.id}-{len(backups)}.tmp"
+                        backup = Path(entry["backups"][1])
                         os.replace(dst, backup)
                     backups.append((dst, backup))
                 _move_with_exdev_fallback(src, dst)
                 moved.append((src, dst))
+            journal.unlink(missing_ok=True)
         except (OSError, jobs.AttemptConflict) as exc:
+            undone = True
             for src, dst in reversed(moved):
-                with contextlib.suppress(OSError):
+                try:
                     _move_with_exdev_fallback(dst, src)
+                except OSError:
+                    undone = False
             for dst, backup in reversed(backups):
-                with contextlib.suppress(OSError):
+                try:
                     os.replace(backup, dst)
+                except OSError:
+                    undone = False
+            if undone:
+                with contextlib.suppress(OSError):
+                    journal.unlink(missing_ok=True)
             if isinstance(exc, jobs.AttemptConflict):
                 raise
             raise JobFailed(f"Failed to publish download atomically: {no_credentials(exc)}") from exc
@@ -8575,7 +8693,7 @@ def _submit_direct(
             )
     finally:
         if not _has_unconfirmed_attempt(run):
-            shutil.rmtree(staging, ignore_errors=True)
+            _discard_staging(staging, coord)
             run.card.pop("staging_dir", None)
 
 
@@ -8675,7 +8793,7 @@ def run_direct_child(
                         return
                     finally:
                         if staging is not None and not _has_unconfirmed_attempt(run):
-                            shutil.rmtree(staging, ignore_errors=True)
+                            _discard_staging(staging, coord)
                             run.card.pop("staging_dir", None)
             else:
                 out = _prepare_direct_output(run, request)
