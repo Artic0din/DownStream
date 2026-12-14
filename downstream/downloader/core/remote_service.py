@@ -55,6 +55,7 @@ from downstream.downloader.core.proxies.resolve import is_loopback
 from downstream.downloader.core.remote_protocol import (
     BAD_KEY_ROUTE,
     DEVICE_FACT_TYPES,
+    DeviceFacts,
     HEALTH_ROUTE,
     KEYS_ROUTE,
     LICENSE_ROUTE,
@@ -156,6 +157,20 @@ def session_plugins(cdm_for: Callable[..., Any] | None) -> dict[str, ClientPlugi
                 }
         listed[plugin.id] = entry
     return listed
+
+
+def device_facts(cdm: Any) -> DeviceFacts:
+    """What the server's stand-in for ``cdm`` gives the service: the DRM system, level, system ID and device type."""
+    from downstream.downloader.core.cdm.detect import cdm_system
+
+    facts = DeviceFacts(cdm_type=cdm_system(cdm) or "widevine")
+    if isinstance(level := getattr(cdm, "security_level", None), int):
+        facts["cdm_security_level"] = level
+    if isinstance(system_id := getattr(cdm, "system_id", None), int):
+        facts["cdm_system_id"] = system_id
+    if device_type := getattr(getattr(cdm, "device_type", None), "name", None):
+        facts["cdm_device_type"] = device_type
+    return facts
 
 
 def sendable_preferences(preferences: Any) -> dict[str, Any]:
@@ -1252,20 +1267,12 @@ class RemoteService(TitleSource):
             "plugins": session_plugins(getattr(self.ctx.obj, "cdm_for", None) if cdm is not None else None),
         }
         if cdm is not None:
-            from downstream.downloader.core.cdm.detect import cdm_system
-
             if expected is False:
                 create_data["server_cdm"] = False
-            create_data["cdm_type"] = cdm_system(cdm) or "widevine"
+            create_data.update(device_facts(cdm))
             # only a run with client kinds sends them, so an older server sees the create it always did
             if cdm_clients := list(getattr(self.ctx.obj, "cdm_clients", ())):
                 create_data["cdm_clients"] = cdm_clients
-            if isinstance(level := getattr(cdm, "security_level", None), int):
-                create_data["cdm_security_level"] = level
-            if isinstance(system_id := getattr(cdm, "system_id", None), int):
-                create_data["cdm_system_id"] = system_id
-            if device_type := getattr(getattr(cdm, "device_type", None), "name", None):
-                create_data["cdm_device_type"] = device_type
         service_config = dict(self._client_config) if cdm is not None else {}
         if self._client_preferences:
             service_config["preferences"] = self._client_preferences

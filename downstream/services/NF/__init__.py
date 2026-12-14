@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Callable, Generator
-from functools import partial
+from collections.abc import Generator
 from http.cookiejar import CookieJar
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -27,7 +26,7 @@ from downstream.downloader.core.constants import AnyTrack
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.drm import PlayReady, Widevine
 from downstream.downloader.core.search_result import SearchResult
-from downstream.downloader.core.service import AUTH_ONLY_TITLE, Service
+from downstream.downloader.core.service import Service
 from downstream.downloader.core.title_cacher import get_account_hash
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
@@ -254,8 +253,6 @@ class NF(Service):
     A ``cdm`` entry keyed ``android`` / ``web`` picks the device of each path.
     """
 
-    _pending_connect: Callable[[], None] | None = None
-
     ALIASES = ("Netflix",)
     AUTH_METHODS = ("cookies", "credentials")
     ID_RE = re.compile(r"\d+")
@@ -358,23 +355,8 @@ class NF(Service):
             not has_cookies or ("android" in self.cdm_clients and "web" not in self.cdm_clients)
         )
         self.cdm_client = "android" if android else "web"
-        self._pending_connect = None
-        connect = partial(self._connect, android, netflix_id, secure_netflix_id, credential)
-        if self.cdm_client in self.cdm_clients and (android or has_cookies) and self.title != AUTH_ONLY_TITLE:
-            # Core loads this client's device after authenticate() returns, so the client connects on first use.
-            # A sign-in-only session never gets that far, so it signs in now on the device it has.
-            self._playback = None
-            self._pending_connect = connect
-            return
-        connect()
-
-    def _connect(
-        self,
-        android: bool,
-        netflix_id: str | None,
-        secure_netflix_id: str | None,
-        credential: Credential | None,
-    ) -> None:
+        # The sign-in below runs on the device, so core loads this client's device first.
+        self.follow_cdm_client()
         if self.cdm is None:
             # #398: the core search command loads no CDM. Search needs only the
             # browser cookies; get_tracks still refuses to run without a CDM.
@@ -739,6 +721,10 @@ class NF(Service):
             self.observe_authentication(
                 AuthenticationObservation(AuthenticationState.SESSION_REJECTED, method="cookies")
             )
+            if credential is not None and "android" in self.cdm_clients:
+                # The credential login runs on the android client's device, which the cdm entry names.
+                self.cdm_client = "android"
+                self.follow_cdm_client()
             if credential is None or not has_android_cdm(self.cdm):
                 # Without an Android CDM the credential login cannot run: the cookie rejection is the cause to report.
                 raise
@@ -763,9 +749,6 @@ class NF(Service):
             return self._playback_client().request_manifest(title)
 
     def _playback_client(self) -> PlaybackClient:
-        if self._playback is None and (connect := self._pending_connect):
-            self._pending_connect = None
-            connect()
         if self._playback is None:
             raise RuntimeError("Netflix playback client is not authenticated")
         return self._playback

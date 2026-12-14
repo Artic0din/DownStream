@@ -436,10 +436,12 @@ text. A session that ends replaces an unfinished state with its end.
 
 #### CDM calls
 
-A `cdm_call` comes first, in any login state. Its `op` is `challenge`, `keys` (parse a licence and return its keys) or `close`. The
-client answers it with a JSON object in `response`: `{"session": "...", "challenge": "<base64>"}` for
-`challenge`, `{"keys": [{"kid", "type", "key", "permissions"}]}` for `keys`, `{}` for `close`, or
-`{"error": "..."}` when its CDM refuses. A `keys` answer holds only the Widevine `OPERATOR_SESSION` and
+A `cdm_call` comes first, in any login state. Its `op` is `challenge`, `keys` (parse a licence and return its keys), `close` or
+`follow` (load the device of the client kind in `client`, a string or null). The client answers it with a JSON object in
+`response`: `{"session": "...", "challenge": "<base64>"}` for `challenge`, `{"keys": [{"kid", "type", "key", "permissions"}]}`
+for `keys`, `{}` for `close`, the device's `cdm_type`, `cdm_security_level`, `cdm_system_id` and `cdm_device_type` for
+`follow`, or `{"error": "..."}` when its CDM refuses. The server sends `follow` when the service reports a new
+`cdm_client`, and from then on describes the device in the answer; a client that refuses keeps its device. A `keys` answer holds only the Widevine `OPERATOR_SESSION` and
 `SIGNING` keys, never a content key, and the client refuses a PlayReady `keys` call. An answered call
 stops waiting at once, so a client that polls again at once does not get it two times.
 

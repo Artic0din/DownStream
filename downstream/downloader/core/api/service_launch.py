@@ -321,6 +321,27 @@ def client_device_cdm(
     )
 
 
+def relayed_follow(bridge: InputBridge, server_device: Callable[[], Any]) -> Callable[[Any], None]:
+    """The ``follow_client`` of a client-device session: the client loads its own device for the kind the service
+    reports, and the service gets a stand-in for that device. A client that cannot is asked once per kind."""
+    asked: str | None = None
+
+    def follow(served: Any) -> None:
+        nonlocal asked
+        kind = reported_client(served)
+        if kind == asked:
+            return
+        asked = kind
+        try:
+            facts = bridge.request_cdm({"op": "follow", "client": kind})
+        except (RuntimeError, TimeoutError) as e:
+            log.warning(f"The client kept its device for client {kind}: {e}")
+            return
+        served.ctx.obj.cdm = client_device_cdm(facts, bridge, server_device)
+
+    return follow
+
+
 @dataclass(frozen=True)
 class SessionLaunch:
     """What a remote session chose before its service is built: the session purpose of :func:`launch_served`."""
@@ -500,9 +521,13 @@ def launch_served(
     follow_served_client(service_instance)
 
     if session:
-        stand_in = getattr(getattr(getattr(service_instance, "ctx", None), "obj", None), "cdm", None)
+        served = getattr(getattr(service_instance, "ctx", None), "obj", None)
+        stand_in = getattr(served, "cdm", None)
         if getattr(stand_in, "lent", False) is True:
             licensing = session.licensing.lent()
+        elif served is not None and session.licensing.client_device and not plugins.get(data.get("cdm_type")):
+            # set after the launch: the client answers a relayed call only once its session exists
+            served.follow_client = relayed_follow(session.input_bridge, lend_server_device)
 
     if account:
         account_tag = f"_accounts/{service}/{account}"

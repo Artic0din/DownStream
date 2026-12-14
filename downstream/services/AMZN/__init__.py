@@ -429,6 +429,8 @@ class AMZN(Service):
         self._tv_http = None
         self._paired_authentication = False
         self.cdm_client = "web"
+        # A retried playback request reads drm_type, so the web device must be live before it.
+        self.follow_cdm_client()
         self._account_configuration_stale = True
         return True
 
@@ -655,6 +657,7 @@ class AMZN(Service):
             )
         self._paired_authentication = True
         self.cdm_client = "tv"
+        self.follow_cdm_client()
 
     @staticmethod
     def _https_url(value: object, label: str) -> str:
