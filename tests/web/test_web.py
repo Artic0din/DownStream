@@ -22904,6 +22904,84 @@ def test_bulk_retry_preserves_distinct_per_episode_settings(tmp_path, monkeypatc
     }
 
 
+def _last_attempts_on_disk(web, cards: list[dict]) -> None:
+    runs_dir = web.sonarr_sync.RUNS_DIR
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for n, card in enumerate(cards):
+        (runs_dir / f"20261214-01{n:04}-001-111-S01E{n + 1:02}.json").write_text(json.dumps({"instance": "", **card}))
+
+
+def _fake_retry_starts(web, monkeypatch) -> tuple[list, list]:
+    import threading
+
+    starts, threads = [], []
+
+    def fake_run_sync(ids, **kw):
+        threads.append(threading.Thread())
+        starts.append((ids, kw["batch"], kw["numbering"], kw["replace"], kw["audio"], kw.get("after")))
+        return threads[-1]
+
+    monkeypatch.setattr(web, "run_sync", fake_run_sync)
+    monkeypatch.setattr(web, "cdm_refusal", lambda ids: "")
+    monkeypatch.setattr(web, "still_on_serve", lambda ids, name: "")
+    return starts, threads
+
+
+def test_a_series_retry_downloads_each_episode_as_its_own_last_attempt_asked(tmp_path, monkeypatch):
+    # "Retry every missing episode": its episodes come from different jobs, or none (#108)
+    web = reloaded_web(tmp_path, monkeypatch)
+    numbering = {"episode_map": {"S01E01": "S02E01"}}
+    _last_attempts_on_disk(
+        web,
+        [
+            {"episodeId": 70, "batch": "20261214-010000-aaaaaa", "numbering": numbering},
+            {"episodeId": 71, "batch": "20261214-020000-bbbbbb", "replace": True, "audio_override": "fr"},
+        ],
+    )
+    starts, threads = _fake_retry_starts(web, monkeypatch)
+
+    body = {"episodeIds": [70, 71, 72], "retry": True}
+    answer = json.loads(asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=body)))).body)
+
+    assert answer["outcome"] == "added"
+    batch = answer["job_id"]
+    assert starts == [
+        ([70], batch, numbering, False, "", None),
+        ([71], batch, None, True, "fr", threads[0]),
+        ([72], batch, None, False, "", threads[1]),  # never tried: the series' own numbering
+    ]
+    request = web.sonarr_sync.job_store().get_job(batch).request
+    assert [item.id for item in request.items] == ["sonarr:70", "sonarr:71", "sonarr:72"]
+    assert dict(request.options_for_item("sonarr:70")) == {"kind": "retry", "replace": False, "numbering": numbering}
+    assert dict(request.options_for_item("sonarr:71")) == {"kind": "retry", "replace": True, "audio": "fr"}
+    assert dict(request.options_for_item("sonarr:72")) == {"kind": "retry", "replace": False}
+
+
+def test_a_retry_of_more_episodes_than_asked_at_once_takes_one_slot(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    limit = web.ASKED_AT_ONCE
+    ids = list(range(100, 100 + limit + 5))
+    numbering = {"episode_map": {"S01E01": "S03E01"}}
+    _last_attempts_on_disk(web, [{"episodeId": ids[0], "batch": "20261214-010000-aaaaaa", "numbering": numbering}])
+    starts, threads = _fake_retry_starts(web, monkeypatch)
+    coordinator = web.sonarr_sync.COORDINATOR
+    for n in range(limit - 1):  # every slot but one already taken
+        assert coordinator.reserve_start(f"other-{n}", limit)
+
+    body = {"episodeIds": ids, "retry": True}
+    answer = json.loads(asyncio.run(web.download(SimpleNamespace(json=AsyncMock(return_value=body)))).body)
+
+    assert answer["outcome"] == "added"
+    batch = answer["job_id"]
+    assert starts == [
+        ([ids[0]], batch, numbering, False, "", None),
+        (ids[1:], batch, None, False, "", threads[0]),  # alike: one group, not a slot each
+    ]
+    request = web.sonarr_sync.job_store().get_job(batch).request
+    assert [item.id for item in request.items] == [f"sonarr:{i}" for i in ids]
+    assert not coordinator.reserve_start("one-more", limit)  # the whole retry took the last slot
+
+
 def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):
     from aiohttp import web as aio_web
     from aiohttp.test_utils import TestClient, TestServer
