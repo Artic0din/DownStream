@@ -93,7 +93,7 @@ body { background: var(--bg); }
 .btn.primary { background: var(--control); color: var(--on-control); }
 .btn.sm { min-height: 32px; padding: 0 14px; font-size: var(--t-foot); }
 .btn .ic { width: 18px; height: 18px; stroke-width: 2.4; } .btn.sm .ic { width: 16px; height: 16px; }
-.btn.danger { color: var(--bad); }
+.btn.danger { color: light-dark(oklch(0.49 0.19 27), var(--bad)); }
 .btn.sm::after, .icon-btn::after { content: ""; position: absolute; inset: -6px; }
 .btn.block { width: 100%; }
 :is(.btn, .icon-btn)[aria-busy="true"] { cursor: default; }
