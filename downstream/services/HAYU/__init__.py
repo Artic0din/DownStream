@@ -145,6 +145,7 @@ class HAYU(Service):
     AUTH_METHODS = ("pairing", "cookies")
     GEOBLOCK = ("US",)
     ANONYMOUS_SEARCH = True
+    ANONYMOUS_LIST_TITLES = True
     HOSTS = ("hayu.com", "www.hayu.com")
 
     @staticmethod
