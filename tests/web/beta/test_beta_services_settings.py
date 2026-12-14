@@ -14,6 +14,8 @@ from beta_harness import (
     API_KEY,
     HEADERS,
     PASSWORD,
+    RADARR_KEY,
+    RADARR_URL,
     SIGN_IN_PROMPT,
     SONARR_URL,
     assert_accessible,
@@ -676,7 +678,7 @@ def test_series_settings_saved_draws_the_series_again_once_settings_was_visited(
     page.evaluate("location.hash = '#/series/900001'")
     page.get_by_role("button", name="Series Settings").click()
     sheet = page.get_by_role("dialog")
-    sheet.get_by_label("Release Time").fill("23:30")
+    sheet.get_by_label("Release Time", exact=True).fill("23:30")
     page.evaluate(DRAWN_BEFORE)
     sheet.get_by_role("button", name="Save").click()
     expect(sheet).to_have_count(0)
@@ -1641,6 +1643,40 @@ def test_sonarr_instant_updates_connects_saved_instance(downstream, tmp_path, sc
         dialog.get_by_role("button", name="Connect", exact=True).click()
     assert sent.value.post_data_json == {"sonarr": "", "url": "https://downloads.example.test"}
     expect(dialog).to_have_count(0)
+
+
+def test_radarr_is_tested_and_saved_in_settings_without_its_key_coming_back(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings")
+    radarr = page.get_by_role("region", name="Radarr")
+    radarr.get_by_label("URL").fill("http://radarr-down.test:7878")
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    radarr.get_by_role("button", name="Test").click()
+    expect(radarr.get_by_text("Can't reach Radarr")).to_be_visible()  # no answer at that address
+    radarr.get_by_label("URL").fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill("not-the-radarr-key")
+    radarr.get_by_role("button", name="Test").click()
+    expect(radarr.get_by_text("Radarr refused the API key")).to_be_visible()
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    radarr.get_by_role("button", name="Test").click()
+    expect(radarr.get_by_text("Connected · 5.14.0")).to_be_visible()
+    radarr.get_by_label("Downloads Folder").fill("/movies/downloads")
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: server.config()["settings"].get("radarr_api_key") == RADARR_KEY)
+    saved = server.config()["settings"]
+    assert (saved["radarr_url"], saved["radarr_downloads"]) == (RADARR_URL, "/movies/downloads")
+    shown = page.request.get(f"{server.url}/api/ui/config", headers=HEADERS)
+    assert RADARR_KEY not in shown.text() and shown.json()["config"]["settings"]["radarr_api_key_set"] is True
+    page.reload()
+    radarr = page.get_by_role("region", name="Radarr")
+    expect(radarr.get_by_label("URL")).to_have_value(RADARR_URL)
+    expect(radarr.get_by_label("API Key")).to_have_value("")  # saved: the field shows only that a key is set
+    expect(radarr.get_by_label("API Key")).to_have_attribute("placeholder", "••••••••••")
+    radarr.get_by_role("button", name="Test").click()  # the saved key, for the address it was saved with
+    expect(radarr.get_by_text("Connected · 5.14.0")).to_be_visible()
+    radarr.get_by_label("URL").fill("http://radarr-elsewhere.test:7878")
+    radarr.get_by_role("button", name="Test").click()  # never the saved key to another address
+    expect(radarr.get_by_text("Enter the API key to test this Radarr")).to_be_visible()
+    assert_accessible(page)
 
 
 def test_leaving_settings_with_proxy_auth_asks_password_and_error_keeps_anchor(downstream, tmp_path, page: Page):

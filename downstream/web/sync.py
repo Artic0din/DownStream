@@ -23,6 +23,7 @@ command line; a flag set to true is on, false or empty is left out:
         file_name: Koh-Lanta     # show name in file names and MKV titles; defaults to Sonarr's
         since: 2026-09-24T10:00:00+00:00  # set by the web page when the series gets a service
         release_time: "23:30"    # the service publishes then (local time): the web page tries
+        release_zone: Europe/Paris  # read release_time on this zone's clock (a service abroad), else local
         broadcast:               # its own airing dates, in place of Sonarr's (a channel ahead of TVDB):
           from: S01E01           #   the first episode it dates, then every one after it
           start: 2026-09-30      #   that episode's evening,
@@ -66,6 +67,7 @@ it works whatever the service calls the show.
 import bisect
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import queue
@@ -84,6 +86,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo as ZoneInfo
+from zoneinfo import available_timezones
 
 import apprise
 import requests
@@ -4545,6 +4548,23 @@ def release_time(show: dict) -> str:
     return str(show.get("release_time") or (show.get("broadcast") or {}).get("time") or "")
 
 
+@functools.cache
+def release_zones() -> frozenset[str]:
+    """The zone names a release time can be on: UTC and this Python's Area/Location IANA ones, which every browser
+    reads as the page shows the release on that clock too; not Factory (one reads it as UTC, another not at all), a
+    host's own `localtime`, `posixrules` or legacy aliases, nor the `posix/` and `right/` copies some hosts list."""
+    return frozenset(
+        z for z in available_timezones() if z == "UTC" or ("/" in z and not z.startswith(("posix/", "right/")))
+    )
+
+
+def release_zone(show: dict) -> ZoneInfo:
+    """The zone the series' release time is on: its own `release_zone` (a service abroad, whose clocks change on
+    other dates), else the local one (also for one typed into config.yaml by hand that is not a zone: checked on save)."""
+    name = str(show.get("release_zone") or "")
+    return ZoneInfo(name) if name in release_zones() else _coord_local()
+
+
 def release_slot(show: dict, ep: dict) -> datetime | None:
     """When the service publishes this episode: the series' release time on the day it airs, in
     local time (a 00:01 release of a Monday 21:00 episode is Monday 00:01), the day after with
@@ -4560,31 +4580,39 @@ def release_slot(show: dict, ep: dict) -> datetime | None:
         else None
     )
     local_tz = _coord_local()
-    aired = (scheduled[0] if scheduled else parse_time(ep["airDateUtc"]).astimezone(local_tz).date()) + timedelta(
-        days=day
-    )
-    slot = datetime.combine(aired, datetime.min.time(), local_tz).replace(hour=hour, minute=minute)
+    # its own time on its zone's clock, the day it (by its broadcast, if it has one) airs there; without its own time,
+    # a broadcast's time and midnight stay local
+    zone = release_zone(show) if show.get("release_time") else local_tz
+    aired = (
+        scheduled[0]  # its broadcast's evening
+        if scheduled and zone is local_tz
+        else (scheduled[2] if scheduled else parse_time(ep["airDateUtc"])).astimezone(zone).date()
+    ) + timedelta(days=day)
+    slot = datetime.combine(aired, datetime.min.time(), zone).replace(hour=hour, minute=minute)
     gap = int(show.get("release_gap") or (show.get("broadcast") or {}).get("gap") or 0)  # its own, else its broadcast's
-    if not gap:
-        return slot
-    rank = scheduled[1] if scheduled else evening_rank(show, ep)
-    return slot + timedelta(minutes=gap * rank)
+    if gap:  # minutes that pass, also across a clock change: counted in UTC
+        rank = evening_rank(show, ep, zone)
+        slot = slot.astimezone(timezone.utc) + timedelta(minutes=gap * rank)
+    return slot.astimezone(local_tz)
 
 
-def evening_rank(show: dict, ep: dict) -> int:
+def evening_rank(show: dict, ep: dict, zone: ZoneInfo | None = None) -> int:
     """How many episodes of its series air the same evening before it (by the series' own schedule, else Sonarr's
-    dates): with `release_gap`, a service that puts each one out after its airing gets them that far apart."""
+    dates, on `zone`'s calendar, else the local one): with `release_gap`, a service that puts each one out after its
+    airing gets them that far apart. A schedule's evening is local: abroad, its episodes are dated on that calendar too."""
     if not ep.get("seriesId"):
         return 0
     episodes = series_episodes(ep["seriesId"])
     planned = broadcast_slots(show, episodes)
-    if ep.get("id") in planned:
-        return planned[ep["id"]][1]
     local_tz = _coord_local()
+    abroad = zone is not None and zone is not local_tz
+    if ep.get("id") in planned and not abroad:
+        return planned[ep["id"]][1]
+    on = zone or local_tz
     evening = lambda e: (
-        planned[e["id"]][0]
+        (planned[e["id"]][2].astimezone(on).date() if abroad else planned[e["id"]][0])
         if e["id"] in planned
-        else (e.get("airDateUtc") and parse_time(e["airDateUtc"]).astimezone(local_tz).date())
+        else (e.get("airDateUtc") and parse_time(e["airDateUtc"]).astimezone(on).date())
     )
     mine, number = evening(ep), (ep.get("seasonNumber", 0), ep.get("episodeNumber", 0))
     return sum(
@@ -7219,12 +7247,14 @@ def learn_release(ep: dict, show: dict, settings: dict) -> None:
         return
     tvdb = ep["series"]["tvdbId"]
     seen_path = _coord_data_path("availability.json", SEEN_FILE, coord)
-    found = suggest_release([e for e in read_json(seen_path, {}).values() if e.get("tvdbId") == tvdb])
+    found = suggest_release(
+        [e for e in read_json(seen_path, {}).values() if e.get("tvdbId") == tvdb], release_zone(show)
+    )
     if not found or found["episodes"] < LEARN_AFTER:
         return
     if not on_release_learned(
-        tvdb, found["time"], found["day"]
-    ):  # `show` was read when the run started: a time may be stored since
+        tvdb, found["time"], found["day"], str(show.get("release_zone") or "")
+    ):  # `show` was read when the run started: a time (or another zone) may be stored since
         return
     when = {0: "the day it airs", 1: "the day after"}.get(found["day"], f"{-found['day']} days before")
     notify_series(
@@ -7253,14 +7283,14 @@ def note_availability(ep: dict, out: Path, found: bool, when: datetime) -> None:
         write_atomic(seen_path, json.dumps(seen))
 
 
-def suggest_release(entries: list[dict]) -> dict | None:
-    """The release time the observations point to (local time, on 5 min) and its day after
+def suggest_release(entries: list[dict], zone: ZoneInfo | None = None) -> dict | None:
+    """The release time the observations point to (on `zone`'s clock, else local, on 5 min) and its day after
     airing, from the episodes seen out: after the latest "not yet", by the first "out"."""
     found = [e for e in entries if e.get("available")]
     if not found:
         return None
     minutes = lambda t: t.hour * 60 + t.minute
-    local_tz = _coord_local()
+    local_tz = zone or _coord_local()
     local = lambda iso: parse_time(iso).astimezone(local_tz)
     days = [(local(e["available"]).date() - local(e["aired"]).date()).days for e in found]
     day = max(set(days), key=days.count)

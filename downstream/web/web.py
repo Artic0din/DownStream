@@ -51,6 +51,7 @@ from downstream.web import (
     jobs,
     offsite,
     options,
+    radarr,
     servicecheck,
     sonarr_events,
 )
@@ -1038,6 +1039,7 @@ _READ_CONFIG_IMPL = read_config
 
 SECRET_SETTINGS = (
     "sonarr_api_key",
+    "radarr_api_key",
     "tmdb_api_key",
     "backup_remote_secret",
     "backup_passphrase",
@@ -1236,6 +1238,11 @@ def public_config(config: dict) -> dict:
                 if isinstance(show.get("sonarrs"), dict)
                 else {}
             ),
+            **(
+                {"release_zone": ""}  # typed by hand, a zone the server does not read: the page shows local time too
+                if show.get("release_zone") and str(show["release_zone"]) not in sonarr_sync.release_zones()
+                else {}
+            ),
         }
         for key, show in config["series"].items()
     }
@@ -1332,7 +1339,8 @@ def merge_page_changes(body: dict, current: dict) -> None:
                 for key in (
                     "release_time",
                     "release_day",
-                ):  # learnt for the source it had, not the one picked here
+                    "release_zone",
+                ):  # learnt for (or the clock of) the source it had, not the one picked here
                     if key not in own:
                         merged.pop(key, None)
             taken[unit] = merged
@@ -2177,6 +2185,12 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             if not CLOCK_TIME.fullmatch(release_time):
                 raise web.HTTPBadRequest(text=f"The release time of {key} must look like 23:30")
             series[int(key)]["release_time"] = release_time
+        if zone := str(show.get("release_zone") or "").strip():  # the clock its release time is on: a service abroad
+            if zone not in sonarr_sync.release_zones():
+                raise web.HTTPBadRequest(
+                    text=f"The release time zone of {key} must be a time zone name, like Europe/Paris"
+                )
+            series[int(key)]["release_zone"] = zone
         try:  # minutes between two episodes of the same evening
             gap = int(show.get("release_gap") or 0)
         except (TypeError, ValueError):
@@ -2900,23 +2914,29 @@ def check_offsite(body: dict, previous: dict) -> dict:
     return settings
 
 
+def checked_url(url: str, what: str) -> str:
+    """url without its trailing slash, refused unless http(s) with no user name or password in it."""
+    url = url.strip().rstrip("/")
+    if url and not URL.fullmatch(url):
+        raise web.HTTPBadRequest(text=f"The {what} URL must start with http:// or https://")
+    if "@" in urlparse(url).netloc:  # it would show in every error message: a proxy's own login stays in the proxy
+        raise web.HTTPBadRequest(text=f"The {what} URL cannot hold a user name or password")
+    return url
+
+
 def check_settings(body: dict, previous: dict) -> dict:
     """Validated settings; an API key left empty keeps the one already saved."""
     settings = {}
     for name, what in (
         ("sonarr_url", "Sonarr"),
         ("sonarr_public_url", "Sonarr in the browser"),
+        ("radarr_url", "Radarr"),
     ):
-        url = str(body.get(name) or "").strip().rstrip("/")
-        if url and not URL.fullmatch(url):
-            raise web.HTTPBadRequest(text=f"The {what} URL must start with http:// or https://")
-        if "@" in urlparse(url).netloc:  # it would show in every error message: a proxy's own login stays in the proxy
-            raise web.HTTPBadRequest(text=f"The {what} URL cannot hold a user name or password")
-        settings[name] = url
+        settings[name] = checked_url(str(body.get(name) or ""), what)
     for key in SECRET_SETTINGS:
         settings[key] = str(body.get(key) or "").strip() or previous.get(key, "")
     effective = sonarr_sync.load_settings({"settings": previous})  # with the keys and URLs from the environment
-    for name, key, what in (("sonarr_url", "sonarr_api_key", "Sonarr"),):
+    for name, key, what in (("sonarr_url", "sonarr_api_key", "Sonarr"), ("radarr_url", "radarr_api_key", "Radarr")):
         url = settings[name]
         if (
             url
@@ -2932,6 +2952,7 @@ def check_settings(body: dict, previous: dict) -> dict:
         "downloads",
         "downloader_downloads",
         "sonarr_downloads",
+        "radarr_downloads",
         "cookies_dir",
         "cache_dir",
         "downloader_config_dir",
@@ -3501,7 +3522,7 @@ def due_in(now: datetime, inst: dict | None) -> list[int]:
         burst_for = timedelta(minutes=float(sonarr_sync.SETTINGS["burst_minutes"]))
         if (
             slot
-            and slot <= now < slot + burst_for
+            and slot <= now < slot.astimezone(timezone.utc) + burst_for  # in UTC: a repeated local hour cuts no burst
             and not ep["hasFile"]
             and not sonarr_sync.episode_folder(ep).exists()
         ):
@@ -4112,7 +4133,7 @@ async def watch_releases():
 # ---- Health: Downloader and Sonarr, checked in the background for the header's lights ----
 
 HEALTH_EVERY = 120  # seconds
-health: dict = {"downloader": {"ok": None}, "sonarr": {"ok": None}}
+health: dict = {"downloader": {"ok": None}, "sonarr": {"ok": None}, "radarr": {"ok": None}}
 failures_in_a_row = {"downloader": 0, "sonarr": 0}
 
 
@@ -4190,6 +4211,18 @@ def sonarr_get_version() -> str:
     return sonarr_status(sonarr_sync.SONARR, sonarr_sync.HEADERS["X-Api-Key"])
 
 
+def radarr_health() -> dict:
+    """Whether Radarr answers: its version, or why not. ok None: no Radarr is set up."""
+    settings = sonarr_sync.SETTINGS  # one snapshot: a save between two reads would send the new key to the old URL
+    url = str(settings.get("radarr_url") or "")
+    if not url:
+        return {"ok": None}
+    try:
+        return {"ok": True, "version": radarr.radarr_status(url, str(settings.get("radarr_api_key") or ""))}
+    except (requests.RequestException, ValueError) as e:
+        return {"ok": False, "error": radarr.radarr_failure(e), "answered": radarr.radarr_answered(e)}
+
+
 def other_sonarr_health(inst: dict) -> dict:
     """Whether another Sonarr answers: its version, or why not."""
     try:
@@ -4240,6 +4273,8 @@ def check_health() -> None:
             )
         elif was_down and state["ok"]:
             sonarr_sync.notify(settings, "success", f"{label} is back", "Downloads carry on.")
+    # Last, so a slow Radarr never holds up the others. Shown in Settings, not notified: no download waits on it yet (#107)
+    health["radarr"] = {**radarr_health(), "checked": datetime.now(timezone.utc).isoformat()}
 
 
 async def health_check(request):
@@ -4479,7 +4514,7 @@ async def status(request):
         if request.query.get("auth") and not full:
             result["downloader"] = await _run_ui_sync(downloader_health, jobs=True)
     else:
-        result = {"downloader": {"ok": None}, "sonarr": {"ok": None}}
+        result = {"downloader": {"ok": None}, "sonarr": {"ok": None}, "radarr": {"ok": None}}
         if full:
             result["downloader"] = {
                 **await _run_ui_sync(functools.partial(downloader_health, True, coordinator=coord)),
@@ -5268,6 +5303,7 @@ def backup_problem(data) -> str | None:
 BACKUP_SECRET_SETTINGS = frozenset(
     {
         "sonarr_api_key",
+        "radarr_api_key",
         "tmdb_api_key",
         "downloader_api_key",
         "backup_remote_user",
@@ -5374,6 +5410,7 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
     merged["settings"] = new_settings
     url_bound: dict[str, tuple[str, ...]] = {
         "sonarr_url": ("sonarr_api_key",),
+        "radarr_url": ("radarr_api_key",),
         "backup_remote_url": ("backup_remote_user", "backup_remote_secret", "backup_passphrase"),
     }
     bound_keys = {k for keys in url_bound.values() for k in keys}
@@ -9393,16 +9430,17 @@ def title_matches(show: dict, ep: dict) -> dict:
 sonarr_sync.find_by_title = title_matches
 
 
-def release_learned(tvdb: int, at: str, day: int) -> bool:
-    """A release time the sync learnt (release_learn): in the series' settings, as if typed on its page. Whether it wrote it."""
+def release_learned(tvdb: int, at: str, day: int, zone: str = "") -> bool:
+    """A release time the sync learnt (release_learn) on the clock of `zone`, the series' zone when it read it: in the
+    series' settings, as if typed on its page. Whether it wrote it."""
     coord = sonarr_sync.current_coordinator()
     is_default = _is_default_coord(coord)
     lock = CONFIG_LOCK if is_default else coord.config_store.lock
     with lock:
         config = read_config() if is_default else read_config(coord)
         show = config["series"].get(tvdb)
-        if not show or show.get("release_time"):
-            return False  # gone, or set meanwhile: never over one set by hand
+        if not show or show.get("release_time") or str(show.get("release_zone") or "") != zone:
+            return False  # gone, set meanwhile (never over one by hand), or another zone now: learnt on its clock
         show["release_time"] = at
         if day:
             show["release_day"] = day
@@ -9844,8 +9882,13 @@ async def release_seen(request):
     """When this series' episodes were seen coming out on the service, and the time that suggests."""
     tvdb = int(request.match_info["tvdb"])
     seen = await asyncio.to_thread(read_json_cached, sonarr_sync.SEEN_FILE, {})
+    zone = request.query.get("zone")  # one typed in its settings, not saved yet: the time on that clock
+    show = (
+        {"release_zone": zone} if zone is not None else (await asyncio.to_thread(read_config))["series"].get(tvdb) or {}
+    )
     entries = [e for e in seen.values() if e.get("tvdbId") == tvdb]
-    return web.json_response({"suggestion": sonarr_sync.suggest_release(entries), "seen": len(entries)})
+    suggestion = sonarr_sync.suggest_release(entries, sonarr_sync.release_zone(show))
+    return web.json_response({"suggestion": suggestion, "seen": len(entries)})
 
 
 async def list_leftovers(request):
@@ -14172,12 +14215,15 @@ def sonarr_status(url: str, key: str) -> str:
 
 
 def stored_key_for(url: str, what: str = "sonarr") -> str:
-    """The saved (or environment) key of Sonarr, only for the address it belongs to:
+    """The saved (or environment) key of Sonarr or Radarr, only for the address it belongs to:
     a key is never sent to a URL someone typed, or the first request to a test
     could carry it off to any server."""
-    if what != "sonarr":
+    if what not in ("sonarr", "radarr"):
         return ""
     settings = sonarr_sync.load_settings()
+    if what == "radarr":
+        saved_radarr = str(settings["radarr_url"]).strip().rstrip("/")
+        return settings["radarr_api_key"] if saved_radarr and url.strip().rstrip("/") == saved_radarr else ""
     saved = str(settings["sonarr_url"]).strip().rstrip("/")
     if saved and url.strip().rstrip("/") == saved:
         return settings["sonarr_api_key"]
@@ -14214,6 +14260,23 @@ async def test_sonarr(request):
             if sonarr_answered(e)
             else f"Can't reach Sonarr. Check its address and API key, and that Sonarr is running, then try again. ({no_credentials(e)})"
         )
+    return web.json_response({"version": version})
+
+
+async def test_radarr(request):
+    """Whether the Radarr typed in Settings answers: its version, or why not. Signed in only (not part of the setup)."""
+    body = await json_object(request)
+    url = str(body.get("radarr_url") or "").strip()
+    if not URL.fullmatch(url.rstrip("/")):
+        raise web.HTTPBadRequest(text="The address must start with http:// or https://")
+    url = checked_url(url, "Radarr")  # as a save checks it: no login in the address, sent as Basic auth
+    key = str(body.get("radarr_api_key") or "").strip() or stored_key_for(url, "radarr")
+    if not key:
+        raise web.HTTPBadRequest(text="Enter the API key to test this Radarr")
+    try:
+        version = await asyncio.to_thread(radarr.radarr_status, url, key)
+    except (requests.RequestException, ValueError) as e:
+        raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
     return web.json_response({"version": version})
 
 
@@ -14837,6 +14900,7 @@ UI_ROUTES = [
     web.post("/api/setup", setup),
     web.post("/api/setup/found", setup_found),
     web.post("/api/sonarr/test", test_sonarr),
+    web.post("/api/radarr/test", test_radarr),
     web.post("/api/downloader/test", test_downloader),
     web.post("/api/workers/test", test_worker),
     web.get("/api/status", status),
