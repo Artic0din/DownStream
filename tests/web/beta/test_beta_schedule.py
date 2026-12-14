@@ -135,11 +135,17 @@ def test_next_sync_is_beside_the_days_from_1024px(downstream, tmp_path, page):
     page.set_viewport_size({"width": 1024, "height": 800})
     schedule(downstream, tmp_path, page)
     expect(page.get_by_role("heading", name="Next Sync")).to_be_visible()
-    days, sync = (
-        page.locator(".sched > .days").bounding_box(),
-        page.get_by_role("region", name="Next Sync").bounding_box(),
-    )
-    assert sync["x"] >= days["x"] + days["width"]
+    expect(page.get_by_role("region", name="Next Sync")).to_be_visible()
+    # Read both columns in one frame, after the loading placeholder has gone.
+    days_right, sync_left = page.wait_for_function(
+        """() => {
+            const grid = document.querySelector('.sched:not([aria-hidden="true"])');
+            const days = grid?.querySelector(':scope > .days')?.getBoundingClientRect();
+            const sync = grid?.querySelector(':scope > .sync')?.getBoundingClientRect();
+            return days?.width && days.height && sync?.width && sync.height && [days.right, sync.left];
+        }"""
+    ).json_value()
+    assert sync_left >= days_right
 
 
 def test_up_next_alone_this_week(downstream, tmp_path, screen):
