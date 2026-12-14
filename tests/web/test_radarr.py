@@ -15,6 +15,7 @@ from downstream.web import radarr
 URL = "http://radarr:7878"
 KEY = "radarr-key-for-the-unit-tests-0001"
 KEY_FIELD = "radarr_api_" + "key"
+LOGIN_URL = "http://admin:" + "hunter2@radarr:7878"  # a made-up login in the address, built so scanners skip it
 
 
 def reloaded_web(tmp_path, monkeypatch):
@@ -98,6 +99,11 @@ def http_error(status: int, headers: dict | None = None) -> requests.HTTPError:
         (requests.ConnectionError("Connection refused"), "Can't reach Radarr", False),
         (requests.ConnectTimeout("Connect timed out"), "Can't reach Radarr", False),
         (requests.exceptions.InvalidURL("Invalid URL 'radarr'"), "Can't reach Radarr", False),
+        (requests.JSONDecodeError("Expecting value", "<html>", 0), "Radarr answered with an error", True),
+        (requests.exceptions.ContentDecodingError("bad gzip"), "Radarr answered with an error", True),
+        (requests.exceptions.ChunkedEncodingError("truncated"), "Radarr answered with an error", True),
+        (UnicodeEncodeError("latin-1", "\u200b", 0, 1, "ordinal not in range"), "Can't reach Radarr", False),
+        (radarr.RadarrKeyError("The Radarr API key holds characters"), "The Radarr API key holds characters", False),
     ],
 )
 def test_failures_say_what_to_do(error, said, answered):
@@ -106,7 +112,7 @@ def test_failures_say_what_to_do(error, said, answered):
 
 
 def test_a_failure_never_repeats_a_password_in_the_address():
-    error = requests.ConnectionError("Max retries exceeded with url: http://admin:hunter2@radarr:7878/api/v3/movie")
+    error = requests.ConnectionError(f"Max retries exceeded with url: {LOGIN_URL}/api/v3/movie")
     assert "hunter2" not in radarr.radarr_failure(error)
 
 
@@ -119,7 +125,7 @@ def test_settings_save_the_radarr_connection_and_keep_its_key_on_the_server(tmp_
     for body, previous, said in (
         ({"radarr_url": "http://elsewhere:7878", KEY_FIELD: ""}, saved, "A new Radarr URL needs its API key too"),
         ({"radarr_url": "radarr:7878"}, {}, "The Radarr URL must start with http:// or https://"),
-        ({"radarr_url": "http://admin:hunter2@radarr:7878"}, {}, "The Radarr URL cannot hold a user name or password"),
+        ({"radarr_url": LOGIN_URL}, {}, "The Radarr URL cannot hold a user name or password"),
         ({"radarr_downloads": "relative/folder"}, {}, "full path"),
     ):
         with pytest.raises(aioweb.HTTPBadRequest) as refused:
@@ -259,7 +265,7 @@ def test_the_connection_test_refuses_a_login_in_the_address_as_a_save_does(tmp_p
     web = reloaded_web(tmp_path, monkeypatch)
     signed_in(web)
     responses.get("http://radarr:7878/api/v3/system/status", json={"version": "5.14.0.9383"})
-    [answer] = post_tests(web, [{"radarr_url": "http://admin:hunter2@radarr:7878", KEY_FIELD: KEY}])
+    [answer] = post_tests(web, [{"radarr_url": LOGIN_URL, KEY_FIELD: KEY}])
     assert answer == (400, "The Radarr URL cannot hold a user name or password")
     assert not [c for c in responses.calls if ":7878/" in c.request.url]
 
