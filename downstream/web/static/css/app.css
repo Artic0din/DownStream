@@ -396,7 +396,7 @@ dialog[open]::backdrop { background: var(--scrim); }
   .selbar { position: fixed; z-index: 4; left: var(--s4); right: var(--s4); bottom: var(--s3); height: 62px; justify-content: space-between; padding: 0 6px 0 22px; border-radius: 31px; }
   .app:has(.selbar) .tabbar { display: none; }
 }
-@container app (min-width: 800px) {
+@container app (min-width: 800px) and (min-width: 50rem) {
   .selbar.material { background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; } .selbar [data-count] { color: var(--label-2); }
 }
 

@@ -495,11 +495,13 @@ def test_episodes_download_refusal_stays_outside_selection_bar(downstream, tmp_p
 
         screen.set_viewport_size({"width": 800, "height": 844})
         screen.evaluate("document.documentElement.style.fontSize = '24px'")
+        screen.locator(".scroll").evaluate("el => el.scrollTop = 200")
         z_box, z_title = (
             bar.bounding_box(),
             screen.get_by_role("heading", name="Episodes", level=1).bounding_box(),
         )
         assert z_box["y"] >= z_title["y"] + z_title["height"] or z_box["x"] >= z_title["x"] + z_title["width"]
+        assert 0 <= z_box["y"] and z_box["y"] + z_box["height"] <= 844
         assert screen.locator(".scroll").evaluate("el => el.scrollWidth <= el.clientWidth")
 
 

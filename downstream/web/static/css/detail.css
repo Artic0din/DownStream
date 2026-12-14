@@ -53,13 +53,13 @@
 @container app (min-width: 800px) {
   .main:has(> .eptop) { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; }
   .main > .eptop { grid-row: 1; margin-bottom: 0; }  /* a grid keeps margins apart: the list's own top margin is the gap, as when they collapsed */
-  .eptop ~ .selbar { grid-row: 2; padding: 0 0 var(--s3); flex-wrap: wrap; }
+  .eptop ~ .selbar { position: sticky; bottom: var(--s4); z-index: 4; justify-content: space-between; flex-wrap: wrap; min-height: 62px; padding: 6px 8px 6px 22px; border-radius: 31px; }
 }
 @container app (min-width: 800px) and (min-width: 50rem) {
   .main:has(> .eptop) { grid-template-columns: minmax(0, 1fr) auto; } .main:has(> .eptop) > * { grid-column: 1 / -1; }
   .main > .eptop { grid-area: 1 / 1; }
-  .eptop ~ .selbar.material { grid-area: 1 / 2; position: sticky; top: 0; z-index: 3; align-self: stretch; flex-wrap: wrap; align-content: start;
-    padding: calc(var(--s4) + 44px + var(--s1)) 0 var(--s3) var(--s4); background: color-mix(in oklch, var(--bg) 86%, transparent);
+  .eptop ~ .selbar.material { grid-area: 1 / 2; position: sticky; top: 0; bottom: auto; z-index: 3; align-self: stretch; align-content: start; min-height: 0; border-radius: 0;
+    justify-content: flex-start; padding: calc(var(--s4) + 44px + var(--s1)) 0 var(--s3) var(--s4); background: color-mix(in oklch, var(--bg) 86%, transparent);
     -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
 }
 @container main (min-width: 760px) {
