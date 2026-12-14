@@ -518,6 +518,60 @@ def test_authenticate_uses_cookies_after_a_stored_pairing_is_rejected(
     ]
 
 
+@pytest.mark.parametrize(
+    "denial",
+    [
+        PairingDeniedResponse(),
+        StatusResponse({}, status_code=401),
+        StatusResponse({}, status_code=403),
+        StatusResponse({"success": False, "errorCode": "5003_0030_0001"}, status_code=404),
+        {"success": False},
+    ],
+    ids=["400-invalid-secret", "401", "403", "404-evicted-device", "unsuccessful-payload"],
+)
+def test_reauthenticate_with_the_same_cookie_drops_a_cached_paired_token_after_pairing_is_denied(
+    tmp_path: Path,
+    authentication_observations: list[object],
+    denial: object,
+) -> None:
+    session_file = tmp_path / "hayu-session.json"
+    session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
+    session_file.chmod(0o600)
+    pair_authorize_url = "https://api.example/device/auth?platform=androidtv"
+    cookie_authorize_url = "https://api.example/user/authorize?portabilityEcho=true&platform=web"
+    service = make_service({("POST", pair_authorize_url): {"token": "paired-playback-token", "expire": 4_102_444_800}})
+    service.config["session_file"] = str(session_file)
+    service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+    assert service._mpx_token == "paired-playback-token"
+    assert service._mpx_auth_method == "pairing"
+    service.observe_authentication = authentication_observations.append
+    service.session.responses.update(
+        {
+            ("POST", pair_authorize_url): denial,
+            ("POST", "https://idp.example/accounts.getJWT"): {"id_token": jwt(), "statusCode": 200},
+            ("POST", cookie_authorize_url): {"token": "cookie-playback-token", "duration": 3600},
+        }
+    )
+
+    service.authenticate(cookies=glt_cookie_jar("browser-login-token"))
+
+    assert service._mpx_token == "cookie-playback-token"
+    assert service._mpx_auth_method == "cookies"
+    assert service.mpx_token() == "cookie-playback-token"
+    assert ("POST", cookie_authorize_url) in [(method, url) for method, url, _ in service.session.calls]
+    assert [item.to_dict() for item in authentication_observations[-3:]] == [
+        {"state": "session_rejected", "method": "pairing"},
+        {
+            "state": "fallback",
+            "method": "pairing",
+            "next_method": "cookies",
+            "failure": "authentication_rejected",
+        },
+        {"state": "authenticated", "method": "cookies"},
+    ]
+    assert service._auth_lifecycle.pending_recovery_method is None
+
+
 def test_mpx_token_renews_from_a_stored_pairing(tmp_path: Path) -> None:
     session_file = tmp_path / "hayu-session.json"
     session_file.write_text(json.dumps({"did": "paired-device", "key": "pairing-key"}), encoding="utf-8")
