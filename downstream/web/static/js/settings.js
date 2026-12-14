@@ -100,7 +100,7 @@ export function render(root) {
         ${test('downloader', 'Downloader')}${goRow('#/settings/downloader', 'Tools and Log')}</div></section>
       <section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}
         ${key('tmdb_api_key', '', 'TMDB API Key')}${put('country', 'Country', { attrs: 'maxlength="2" placeholder="AU"' })}
-        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}</div></section>
+        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}${goRow('#/settings/notifications', 'Notifications')}</div></section>
       <section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
         ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off')}</span>`)}
         ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', '))}</span>`)}

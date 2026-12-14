@@ -79,6 +79,8 @@ body { background: var(--bg); }
 .side { display: none; }
 .mbar { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s3) var(--pad) 0 var(--pad-l); }
 .mbar .wordmark { width: 120px; margin: 0; }
+.mbar .acts { flex-wrap: nowrap; align-items: center; }
+.mbar .icon-btn .dot { position: absolute; top: -5px; left: 22px; } .mbar .icon-btn[aria-current] { background: var(--control-2-hover); }
 .swap { display: inline-grid; place-items: center; } .swap > * { grid-area: 1 / 1; } .swap.lbl > :not(.on) { visibility: hidden; }
 .sync .swap:not(.lbl) > * { opacity: 0; scale: 0.25; filter: blur(4px); transition: opacity 300ms var(--ease-out), scale 300ms var(--ease-out), filter 300ms var(--ease-out); }
 .sync .swap:not(.lbl) > .on { opacity: 1; scale: 1; filter: none; }

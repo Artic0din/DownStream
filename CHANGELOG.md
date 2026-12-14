@@ -31,6 +31,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **DownStream installs as an app again, with its inbox and push notifications.** Add it to a phone's Home Screen or
+  install it from the browser. The Inbox shows questions waiting for you first, then every notification, with Mark All
+  Read and Clear. Settings › Notifications edits where notifications go, which ones go and quiet hours, and turns this
+  device's push notifications on or off. A new password or Sign Out Other Devices turns push off on every device. (#168)
 - **Instant updates from Sonarr** let each connected Sonarr tell DownStream when its library changes.
   Set them up in Settings under Sonarr. Scheduled syncs still run if an update does not arrive. (#167)
 

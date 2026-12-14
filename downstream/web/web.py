@@ -1629,11 +1629,12 @@ async def index(_):
 
 
 async def static_file(request):
-    # Public files: the icons and the logo (fetched before anyone logs in) and the retired service worker.
+    # Public files: the icons, the logo and the manifest (fetched before anyone logs in, home-screen install too) and the
+    # service worker, revalidated on every check so a browser holding the retired one takes the new one at once.
     return web.FileResponse(
         HERE / "static" / request.path.lstrip("/"),
         headers={
-            "Cache-Control": "max-age=86400",
+            "Cache-Control": "no-cache" if request.path == "/sw.js" else "max-age=86400",
             "Content-Type": STATIC[request.path],
         },
     )
@@ -9483,6 +9484,19 @@ async def push_key(request):
     )
 
 
+async def push_status(request):
+    coord = _coordinator(request)
+    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
+    endpoint = str((await json_object(request)).get("endpoint") or "")
+    subs = push.subscriptions()
+    return web.json_response(
+        {
+            "devices": len(subs),
+            "subscribed": bool(endpoint) and any(s["endpoint"] == endpoint for s in subs),
+        }
+    )
+
+
 async def push_subscribe(request):
     coord = _coordinator(request)
     push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
@@ -12165,12 +12179,19 @@ async def counts(request):
     waiting_map = sonarr_sync.waiting if is_default else coord.waiting
     running_count = len(sonarr_sync.EpisodeRun.active) if is_default else _coordinator_running_count(coord)
     questions = await asyncio.to_thread(audio_questions if is_default else functools.partial(audio_questions, coord))
+
+    def _box():
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return sonarr_sync.read_inbox()
+
+    box = await asyncio.to_thread(_box)
     return web.json_response(
         {
             "running": running_count,
             "queued": len(waiting_map),
             "approvals": sonarr_sync.EpisodeRun.approvals() if is_default else coord.run_approvals(),
             "audio_questions": questions,
+            "unread": sum(1 for i in box["items"] if i["at"] > (box.get("read_at") or "")),
         }
     )
 
@@ -12463,8 +12484,11 @@ STATIC = {
     "/wordmark.svg": "image/svg+xml",  # the logo, drawn on the sign-in screen
     "/icon-32.png": "image/png",
     "/icon-16.png": "image/png",  # the browser tab's favicon, pixel-fitted cuts
-    "/sw.js": "text/javascript",
-}  # the old app's push worker, now one that removes itself from browsers that kept it
+    "/icon-192.png": "image/png",
+    "/icon-512.png": "image/png",  # the installed app's icons, named in the manifest
+    "/manifest.webmanifest": "application/manifest+json",
+    "/sw.js": "text/javascript",  # shows Web Push notifications; caches nothing
+}
 PAGE_FILES = {
     **{f"/css/{f.name}": "text/css" for f in (HERE / "static" / "css").glob("*.css")},
     **{f"/js/{f.name}": "text/javascript" for f in (HERE / "static" / "js").glob("*.js")},
@@ -12625,7 +12649,7 @@ async def password_try(request, password: str) -> bool:
     ip, now = client_ip(request), time.time()
     recent_failures(ip, now)  # 429 when there were too many
     failed_logins.setdefault(ip, []).append(now)  # no await since the check: nothing slips in between
-    stored = read_config()["auth"].get("password")
+    stored = read_auth(_coordinator(request)).get("password")
     async with password_slots:
         ok = bool(stored) and await asyncio.to_thread(password_ok, password, stored)
     if ok:
@@ -13295,11 +13319,28 @@ def restart_sessions() -> None:
 
 
 async def logout(request):
-    if logged_in(request, read_config()["auth"]):
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    auth = read_auth() if is_default else read_auth(coord)
+    if logged_in(request, auth):
         try:
             await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE])
         except OSError:
             pass  # the list can't be written now: the cookie still goes from this browser
+        if getattr(request, "can_read_body", False):
+            raw = await request.read()
+            if raw:
+                try:
+                    body = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    body = None
+                endpoint = body.get("endpoint") if isinstance(body, dict) else None
+                if isinstance(endpoint, str) and endpoint:
+                    push = sonarr_sync.PUSH if is_default else coord.push()
+                    try:
+                        await asyncio.to_thread(push.unsubscribe, endpoint)
+                    except OSError:
+                        pass
     response = web.json_response({"logged_in": False})
     response.del_cookie(SESSION_COOKIE, path="/")
     return response
@@ -13491,19 +13532,27 @@ async def change_password(request):
         raise web.HTTPBadRequest(text="Password must be at least 8 characters")
     hashed = await asyncio.to_thread(hash_password, new)  # scrypt off the event loop and before the lock
 
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    push = sonarr_sync.PUSH if is_default else coord.push()
+    lock = CONFIG_LOCK if is_default else coord.config_store.lock
+
     def _save_password() -> dict:
-        with CONFIG_LOCK:  # a sync's write in between would bring the old password back
-            config = read_config()
+        with lock:  # a sync's write in between would bring the old password back
+            config = read_config() if is_default else read_config(coord)
             # A new secret too: every other open session is logged out. The API key stays.
             config["auth"].update(
                 password=hashed,
                 secret=secrets.token_hex(32),
                 changed=datetime.now(timezone.utc).isoformat(),
             )
-            write_config(config)
+            if is_default:
+                write_config(config)
+            else:
+                coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
             auth = config["auth"]
         # Same worker so request cancellation after commit still unsubscribes push devices.
-        sonarr_sync.PUSH.unsubscribe_all()
+        push.unsubscribe_all()
         return auth
 
     auth = await asyncio.to_thread(_save_password)
@@ -13512,17 +13561,24 @@ async def change_password(request):
 
 async def logout_others(request):
     """A new session secret, the password kept: every device but this one logs in again."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    push = sonarr_sync.PUSH if is_default else coord.push()
+    lock = CONFIG_LOCK if is_default else coord.config_store.lock
 
     def _rotate_secret() -> dict:
-        with CONFIG_LOCK:
-            config = read_config()
+        with lock:
+            config = read_config() if is_default else read_config(coord)
             if request.cookies.get(SESSION_COOKIE) and not logged_in(request, config["auth"]):
                 raise web.HTTPUnauthorized(text="Sign in required")
             config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
-            write_config(config)
+            if is_default:
+                write_config(config)
+            else:
+                coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
             auth = config["auth"]
         # Same worker so request cancellation after commit still unsubscribes push devices.
-        sonarr_sync.PUSH.unsubscribe_all()
+        push.unsubscribe_all()
         return auth
 
     auth = await asyncio.to_thread(_rotate_secret)
@@ -13892,6 +13948,7 @@ UI_ROUTES = [
     web.post("/api/probe", probe),
     web.get(r"/api/probe/{tvdb:\d+}", service_list),
     web.get("/api/push/key", push_key),
+    web.post("/api/push/status", push_status),
     web.post("/api/push/subscribe", push_subscribe),
     web.post("/api/push/unsubscribe", push_unsubscribe),
     web.post("/api/push/test", push_test),
