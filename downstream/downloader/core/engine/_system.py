@@ -315,9 +315,11 @@ class EmbeddedSystem:
                             old_commits = dict(services_module.LOADED_COMMITS)
                             new_paths_list, new_shadowed = services_module.discover_services()
                             new_paths = {p.parent.stem: p for p in new_paths_list}
-                            changed_tags = (old_tags ^ set(new_paths)) | {
-                                t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]
-                            }
+                            changed_tags = (
+                                (old_tags ^ set(new_paths))
+                                | {t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]}
+                                | services_module.restart_reimports(new_paths)
+                            )
                             repo_heads: dict[Path, str | None] = {}
                             for tag, path in new_paths.items():
                                 source = path.parent.parent

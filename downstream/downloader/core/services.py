@@ -472,7 +472,10 @@ def _extract_aliases_from_source(
 
 
 def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] | None:
-    """Return live ``ALIASES[tag]`` (or ``()`` for a failed plugin) when reload will leave ``tag`` untouched."""
+    """Return live ``ALIASES[tag]`` (or ``()`` for a failed plugin) when reload will leave ``tag`` untouched.
+
+    A failed plugin is retried on reload, but an unchanged one fails again, so it still claims no alias.
+    """
     with RELOAD_LOCK:
         is_loaded = tag in MODULES and tag in ALIASES
         is_failed = not is_loaded and tag in failed_tags(LOAD_ERRORS)
@@ -481,7 +484,7 @@ def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] |
         # Match EmbeddedSystem.reload()'s path-equality check (old_paths[t] != new_paths[t]):
         # switching to a symlink path triggers a reimport, so only exact Path equality keeps the live state.
         live_match = next((live_path for live_path in SERVICES if live_path.parent.stem == tag), None)
-        if live_match != path:
+        if live_match != path or _edited_in_place({tag: path}):
             return None
         loaded_commit = LOADED_COMMITS.get(tag)
         live_aliases: tuple[str, ...] = tuple(ALIASES[tag]) if is_loaded else ()
@@ -817,6 +820,26 @@ def refresh_and_reload(busy: set[str] | None = None) -> list[dict[str, Any]]:
 def failed_tags(errors: Iterable[str]) -> set[str]:
     """The tags named by a list of load errors, which are all formatted ``TAG: reason``."""
     return {err.split(":", 1)[0] for err in errors if ":" in err}
+
+
+def _edited_in_place(paths: Mapping[str, Path]) -> set[str]:
+    """Loaded tags of ``paths`` (tag to ``__init__.py``) from a plain ``directories.services`` folder.
+
+    Not a repo spec, whose HEAD tells a change, and not the built-in services: such files may have been edited in place.
+    """
+    raw = config.directories.services
+    entries = raw if isinstance(raw, list) else [raw]
+    builtin = getattr(config.directories, "builtin_services", None)
+    local = {Path(e) for e in entries if not (isinstance(e, str) and is_repo_spec(e))} - {builtin}
+    return {tag for tag, path in paths.items() if tag in MODULES and path.parent.parent in local}
+
+
+def restart_reimports(paths: Mapping[str, Path]) -> set[str]:
+    """Tags a drained restart re-imports though their path and repo HEAD are unchanged.
+
+    A failed import is retried, and a loaded local service is read again in case it was edited in place.
+    """
+    return _edited_in_place(paths) | failed_tags(LOAD_ERRORS)
 
 
 def staged_max_age() -> float:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import time
@@ -129,3 +130,60 @@ def test_service_that_exits_on_import_fails_its_reload_only(service_dir: Path):
     os.utime(service_dir / "FOO" / "__init__.py", (time.time() + 9, time.time() + 9))
     services.reload_services(["FOO"])
     assert services.LOAD_ERRORS and services.LOAD_ERRORS[-1].startswith("FOO: failed to import - SystemExit")
+
+
+def drained_restart(monkeypatch: pytest.MonkeyPatch) -> tuple[str, ...]:
+    """Run Engine.system.reload() with no config file, jobs or sessions; returns the re-imported tags."""
+    from downstream.downloader.core import config as config_module
+    from downstream.downloader.core.api.download_manager import get_download_manager
+    from downstream.downloader.core.api.session_store import get_session_store
+    from downstream.downloader.core.engine import EmbeddedEngine
+
+    monkeypatch.setattr(config_module, "get_config_path", lambda: None)
+    monkeypatch.setattr(config_module, "config_load_error", None)
+    monkeypatch.setattr(get_download_manager(), "list_jobs", lambda: [])
+    monkeypatch.setattr(get_session_store(), "list", lambda: [])
+    return asyncio.run(EmbeddedEngine().system.reload()).changed_services
+
+
+def test_restart_reimports_a_local_service_edited_in_place(service_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    write_service(service_dir, 2)  # same path, no repo HEAD: nothing but the edit itself changed
+    # A reload's config check predicts the aliases the restart will load, not the ones running now.
+    candidates = services.CandidateServiceMetadata([service_dir / "FOO" / "__init__.py"])
+    assert candidates.get_tag("foo2") == "FOO"
+
+    assert drained_restart(monkeypatch) == ("FOO",)
+    assert services.MODULES["FOO"].VERSION == 2
+    assert services.Services.get_tag("foo2") == "FOO"
+
+
+def test_restart_retries_a_service_that_failed_to_import(service_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    services.MODULES.pop("FOO")
+    services.ALIASES.pop("FOO")
+    write_broken_service(service_dir, 2)
+    assert services.ensure_loaded("FOO") is None
+    write_service(service_dir, 3)
+    assert services.ensure_loaded("FOO") is None  # the failure is kept until a reload
+
+    assert drained_restart(monkeypatch) == ("FOO",)
+    assert services.MODULES["FOO"].VERSION == 3
+    assert services.LOAD_ERRORS == []
+
+
+def test_restart_rereads_only_local_folders_and_failed_imports(
+    service_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    builtin = config.directories.builtin_services
+    monkeypatch.setitem(services.MODULES, "BUILTIN", object)
+    monkeypatch.setitem(services.MODULES, "CLONED", object)
+    services.LOAD_ERRORS.append("BROKEN: failed to import - ImportError: boom (__init__.py)")
+    paths = {
+        "FOO": service_dir / "FOO" / "__init__.py",
+        "UNLOADED": service_dir / "UNLOADED" / "__init__.py",  # a lazy import reads the file as it is now
+        "BUILTIN": Path(builtin) / "BUILTIN" / "__init__.py",
+        "CLONED": tmp_path / "repos" / "repo" / "CLONED" / "__init__.py",  # a HEAD change reloads a clone
+    }
+
+    with monkeypatch.context() as m:  # undone before the fixture's teardown reload, which would clone the repo
+        m.setattr(config.directories, "services", [str(service_dir), "https://example.invalid/repo.git", builtin])
+        assert services.restart_reimports(paths) == {"FOO", "BROKEN"}

@@ -375,6 +375,31 @@ def _build_cdm_configs(
     return serve_config, playready_config
 
 
+def _user_policy_error(user_key: str, serve: dict[str, Any], cfg: Any) -> str | None:
+    """Why ``serve.users[user_key]`` cannot be enforced as written, or None when it can.
+
+    :attr:`KeyPolicy.rate_limit` reads a malformed own or tier limit as "no limit", so such an entry must not be served.
+    """
+    entry = users_table(serve).get(user_key)
+    if not isinstance(entry, dict):
+        return f"serve.users.{key_id(user_key)} must be a mapping"
+    policy = KeyPolicy.of(user_key, serve)
+    username = policy.username or user_key[:8] + "..."
+    tier = entry.get("tier")
+    if tier is not None and not isinstance(tier, str):
+        return f"serve.users.{username}.tier must be a string, not {tier!r}"
+    if tier:
+        tiers = serve.get("tiers") or {}
+        if not isinstance(tiers, dict):
+            return "serve.tiers must be a mapping of tier name to settings"
+        if tier in tiers:
+            if not isinstance(tiers[tier], dict):
+                return f"serve.tiers.{tier} must be a mapping of setting to value"
+            if problem := rate_limit_error(f"serve.tiers.{tier}", tiers[tier].get("rate_limit")):
+                return problem
+    return policy.entry_error(f"serve.users.{username}", cfg)
+
+
 def prepare_serve_config(
     serve: dict[str, Any],
     *,
@@ -462,25 +487,17 @@ def prepare_serve_config(
                 except ValueError as e:
                     active_log.warning(f"Remote sessions ignore the quality keys of cdm.{tag}: {e}")
 
-        raw_users = serve.get("users") or {}
         for user_key in api_keys(serve):
-            raw_entry = raw_users.get(user_key)
-            if not isinstance(raw_entry, dict):
-                raise ValueError(f"serve.users.{key_id(user_key)} must be a mapping")
-            entry_dict = raw_entry
+            if problem := _user_policy_error(user_key, serve, cfg):
+                raise ValueError(problem)
             policy = KeyPolicy.of(user_key, serve)
             username = policy.username or user_key[:8] + "..."
-            raw_tier = entry_dict.get("tier")
-            if raw_tier is not None and not isinstance(raw_tier, str):
-                raise ValueError(f"serve.users.{username}.tier must be a string, not {raw_tier!r}")
-            for dev_field in ("devices", "playready_devices"):
-                dev_grants = entry_dict.get(dev_field)
+            for dev_field in ("devices", "playready_devices"):  # unvalidated, a bad grant reads as no devices
+                dev_grants = (policy.entry or {}).get(dev_field)
                 if dev_grants is not None and not isinstance(dev_grants, list):
                     raise ValueError(f"serve.users.{username}.{dev_field} must be a list of device names")
             if log_policies and (user_services := (policy.entry or {}).get("services")):
                 active_log.info("User '%s' restricted to services: %s", username, ", ".join(user_services))
-            if problem := policy.entry_error(f"serve.users.{username}", cfg):
-                raise ValueError(problem)
             if log_policies and (limit := policy.rate_limit):
                 active_log.info("User '%s' rate limited to %s requests/hour", username, limit)
 
@@ -504,6 +521,15 @@ def prepare_serve_config(
         if isinstance(raw_accounts, dict):
             server_accounts = raw_accounts
 
+    # Unvalidated (unified startup fallback, live sync): still never serve a key whose policy reads as unlimited.
+    auth_serve = serve
+    if not validate and not no_key:
+        refused = {k: problem for k in api_keys(serve) if (problem := _user_policy_error(k, serve, cfg))}
+        for problem in refused.values():
+            active_log.error("API key refused until its serve.users entry is fixed: %s", problem)
+        if refused:
+            auth_serve = {**serve, "users": {k: v for k, v in users_table(serve).items() if k not in refused}}
+
     remote_only = remote_only_override or bool(serve.get("remote_only", False))
     eff_widevine = (
         False
@@ -516,7 +542,7 @@ def prepare_serve_config(
         else (bool(prd_devices) if serve_playready is None else (serve_playready and bool(prd_devices)))
     )
     serve_config, playready_config = _build_cdm_configs(
-        serve,
+        auth_serve,
         api_secret=api_secret,
         wvd_devices=wvd_devices,
         prd_devices=prd_devices,
