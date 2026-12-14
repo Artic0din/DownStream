@@ -1112,6 +1112,16 @@ def _requested_destinations(
     return dests
 
 
+def _destinations_overlap(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    try:
+        p_left, p_right = Path(left), Path(right)
+        return p_left.is_relative_to(p_right) or p_right.is_relative_to(p_left)
+    except ValueError:
+        return False
+
+
 def _child_item_keys(child: JobChild) -> set[str]:
     return {child.request.id, *child.request.covered_items, *child.covered_items}
 
@@ -1180,7 +1190,9 @@ def _check_active_jobs(
                 if child.state == "cancelled":
                     continue
                 child_dest = _normalized_destination(child.request.destination_path) or job_dest
-                if child_dest and child_dest in requested_destinations:
+                if child_dest and any(
+                    _destinations_overlap(child_dest, req_dest) for req_dest in requested_destinations
+                ):
                     return Refused(
                         "destination_conflict",
                         f"Destination {child_dest} is already reserved by active job {job.id}.",

@@ -102,6 +102,7 @@ from downstream.downloader.core.engine import (
     get_default_engine,
     get_default_loop_bridge,
 )
+from downstream.downloader.core.placement import numbered_candidate
 from downstream.migration import legacy_web_config_path, resolve_env
 from downstream.web import i18n, jobs, options
 from downstream.web.cdm import NO_CDM
@@ -1336,7 +1337,12 @@ def probe_attempt(
     if not child.attempt_job_id:
         return jobs.AttemptObservation("missing")
     try:
-        active_engine = engine or _engine_for_backend(effective_backend, coordinator, allow_cached=True)
+        coord = current_coordinator(coordinator)
+        active_engine = (
+            engine
+            or coord.attempt_engine(child.attempt_job_id)
+            or _engine_for_backend(effective_backend, coord, allow_cached=True)
+        )
         record = active_engine.jobs.get(child.attempt_job_id)
     except EngineError as error:
         return jobs.AttemptObservation("missing" if _is_not_found(error) else "unreachable")
@@ -2550,6 +2556,8 @@ class EpisodeRun:
             close_question(asked["id"])
         self.set_approval(None)
         self.set_authentication(None)
+        if finished_job_id := str(self.card.get("job_id") or "").strip():
+            self.coordinator.unbind_attempt(finished_job_id)
         if getattr(current, "run", None) is self:
             current.run = None
         stale = outcome == "stale"
@@ -2827,20 +2835,25 @@ def seen_by_worker(
     coordinator: JobCoordinator | None = None,
     *,
     allow_cached: bool = False,
+    job_id: str | None = None,
 ) -> str:
     """Map local ``folder`` to the path seen by ``backend_name`` (or built-in downloader)."""
     coord = current_coordinator(coordinator)
     with on_coordinator(coord):
         if _is_builtin_backend(backend_name, coord):
             return seen_by("downloader_downloads", folder, _coord_settings(coord))
-        cfg = _find_worker_config(backend_name, _worker_configs(coord))
-        if cfg is None:
-            cached_dl = coord.cached_worker_downloads(backend_name) if allow_cached else None
-            if cached_dl is None:
-                raise JobFailed(f"Worker {backend_name} is not configured", error_code="WORKER_UNAVAILABLE")
-            configured = cached_dl
+        bound_dl = coord.attempt_downloads(job_id) if job_id else None
+        if bound_dl is not None:
+            configured = bound_dl
         else:
-            configured = str(cfg.get("downloads") or "").strip()
+            cfg = _find_worker_config(backend_name, _worker_configs(coord))
+            if cfg is None:
+                cached_dl = coord.cached_worker_downloads(backend_name) if allow_cached else None
+                if cached_dl is None:
+                    raise JobFailed(f"Worker {backend_name} is not configured", error_code="WORKER_UNAVAILABLE")
+                configured = cached_dl
+            else:
+                configured = str(cfg.get("downloads") or "").strip()
         root = _coord_downloads(coord).resolve()
         target = folder.resolve()
         if not target.is_relative_to(root):
@@ -2861,6 +2874,8 @@ def _local_path_from_worker(
     backend_name: str,
     reported_path: str,
     coordinator: JobCoordinator | None = None,
+    *,
+    job_id: str | None = None,
 ) -> Path | None:
     """Translate a worker-reported file or folder path back into local DOWNLOADS space."""
     coord = current_coordinator(coordinator)
@@ -2869,12 +2884,15 @@ def _local_path_from_worker(
     if not raw:
         return None
     prefixes: list[str] = []
+    if job_id and (bound_dl := coord.attempt_downloads(job_id)):
+        if clean_bound := bound_dl.strip().replace("\\", "/").rstrip("/"):
+            prefixes.append(clean_bound)
     if backend_name:
         cfg = _find_worker_config(backend_name, _worker_configs(coord))
         raw_worker_dl = (
             str(cfg.get("downloads") or "") if cfg is not None else (coord.cached_worker_downloads(backend_name) or "")
         )
-        if worker_dl := raw_worker_dl.strip().replace("\\", "/").rstrip("/"):
+        if (worker_dl := raw_worker_dl.strip().replace("\\", "/").rstrip("/")) and worker_dl not in prefixes:
             prefixes.append(worker_dl)
     if _is_builtin_backend(backend_name, coord) and (
         dl_root := str(_coord_settings(coord).get("downloader_downloads") or "").strip().replace("\\", "/").rstrip("/")
@@ -3491,6 +3509,7 @@ def _clear_ended_attempt(
         _coord_job_store(coord).clear_child_attempt(batch, child.id, child.attempt_job_id)
     if run.card.get("job_id") == ended_id:
         run.card.pop("job_id", None)
+    coord.unbind_attempt(ended_id)
     if clear_ended:
         run.ended_attempt = None
 
@@ -3554,6 +3573,14 @@ def submit_job(
     if not isinstance(job_id, str) or not job_id.strip():
         raise EngineError(APIErrorCode.SERVICE_ERROR, "Engine did not return a download job ID")
     job_id = job_id.strip()
+    if backend_name and not _is_builtin_backend(backend_name, coord):
+        worker_cfg = _find_worker_config(backend_name, _worker_configs(coord))
+        worker_dl = (
+            str(worker_cfg.get("downloads") or "").strip()
+            if worker_cfg is not None
+            else (coord.cached_worker_downloads(backend_name) or "")
+        )
+        coord.bind_attempt(job_id, backend_name, engine, worker_dl)
     if store and child and run is not None:
         try:
             updated = store.start_child_attempt(batch, child.id, job_id, backend=backend_name)
@@ -7001,6 +7028,10 @@ def import_episode(
             2,
         ):  # once more when Sonarr said it imported but moved nothing (by mj23au, #10)
             for attempt in range(1, IMPORT_ASKS + 1):
+                if verify_ownership is not None:
+                    verify_ownership()
+                elif isinstance(active_run := getattr(current, "run", None), EpisodeRun):
+                    active_run.verify_ownership()
                 try:
                     r = requests.post(
                         f"{sonarr_url()}/{SONARR_API}/command",
@@ -8167,24 +8198,83 @@ def _staging_has_files(staging: Path) -> bool:
         return False
 
 
+def _validate_staging_dir(staging: Path, coord: JobCoordinator) -> Path:
+    """Ensure ``staging`` and its path under ``_staging_root`` contain no symlinks and stay contained."""
+    staging_root = _staging_root(coord).resolve()
+    try:
+        rel_from_root = staging.relative_to(staging_root)
+    except ValueError:
+        try:
+            rel_from_root = staging.relative_to(_coord_downloads(coord) / ".downstream-staging")
+        except ValueError as exc:
+            raise JobFailed("Invalid staging directory") from exc
+    if not rel_from_root.parts or ".." in rel_from_root.parts:
+        raise JobFailed("Invalid staging directory")
+    probe = staging_root
+    if probe.is_symlink():
+        raise JobFailed("Invalid staging directory")
+    for part in rel_from_root.parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise JobFailed("Invalid staging directory")
+    try:
+        staging_resolved = staging.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise JobFailed("Invalid staging directory") from exc
+    if (
+        staging_resolved == staging_root
+        or not staging_resolved.is_relative_to(staging_root)
+        or not staging_resolved.is_dir()
+    ):
+        raise JobFailed("Invalid staging directory")
+    return staging_resolved
+
+
 def _reported_staging_dir(
     reported_output_dir: object,
     backend_name: str,
     coord: JobCoordinator,
+    *,
+    job_id: str | None = None,
 ) -> Path | None:
     if not isinstance(reported_output_dir, str) or not reported_output_dir.strip():
         return None
-    local = _local_path_from_worker(backend_name, reported_output_dir, coord)
+    local = _local_path_from_worker(backend_name, reported_output_dir, coord, job_id=job_id)
     if local is None:
         return None
     try:
-        staging_root = _staging_root(coord).resolve()
-        resolved = local.resolve()
-    except (OSError, RuntimeError):
+        _validate_staging_dir(local, coord)
+    except JobFailed:
         return None
-    if resolved == staging_root or not resolved.is_relative_to(staging_root):
-        return None
-    return local if local.is_dir() else None
+    return local
+
+
+def _resolve_direct_existing_file_policy(
+    dl: Mapping[str, object],
+    engine: SyncEngine | None,
+    backend_name: str,
+    coord: JobCoordinator,
+) -> str:
+    """Resolve effective direct-download existing-file policy (replace, skip, keep_both, or refuse)."""
+    explicit = str(dl.get("--existing-file-policy") or "").strip().lower()
+    if explicit in ("replace", "skip", "keep_both"):
+        return explicit
+    if engine is not None:
+        with contextlib.suppress(EngineError, AttributeError, TypeError):
+            cfg = engine.system.config()
+            if isinstance(cfg.dl, Mapping):
+                dl_pol = str(cfg.dl.get("existing_file_policy") or "").strip().lower()
+                if dl_pol in ("replace", "skip", "keep_both"):
+                    return dl_pol
+    if _is_builtin_backend(backend_name, coord):
+        if folder := str(_coord_settings(coord).get("downloader_config_dir") or ""):
+            with contextlib.suppress(OSError, yaml.YAMLError, ValueError):
+                own = yaml.safe_load((Path(folder) / "downstream.yaml").read_text(encoding="utf8")) or {}
+                if isinstance(own, Mapping):
+                    top_pol = str(own.get("existing_file_policy") or "").strip().lower()
+                    if top_pol in ("replace", "skip", "keep_both"):
+                        return top_pol
+    return "refuse"
 
 
 def _publish_staged_direct_outputs(
@@ -8196,12 +8286,17 @@ def _publish_staged_direct_outputs(
     *,
     require_video: bool,
     no_mux: bool = False,
+    policy: str = "refuse",
     overwrite: bool = False,
-) -> list[str]:
+) -> tuple[Literal["downloaded", "kept"], list[str]]:
     """Validate staged outputs, enforce attempt ownership and destination locks, and publish atomically."""
     if not files:
         raise JobFailed("Downloader completed without reported output")
-    staging_resolved = staging.resolve()
+    coord = run.coordinator
+    staging_resolved = _validate_staging_dir(staging, coord)
+    effective_policy = "replace" if overwrite else str(policy or "refuse").strip().lower()
+    if effective_policy not in ("replace", "skip", "keep_both", "refuse"):
+        effective_policy = "refuse"
     prefix = remote_staging.replace("\\", "/").rstrip("/") + "/"
     local_prefix = str(staging).replace("\\", "/").rstrip("/") + "/"
     resolved_prefix = str(staging_resolved).replace("\\", "/").rstrip("/") + "/"
@@ -8218,10 +8313,10 @@ def _publish_staged_direct_outputs(
         if not rel_text or rel_text.startswith("/") or (len(rel_text) >= 2 and rel_text[1] == ":"):
             raise JobFailed("Downloader reported no expected file in the output directory")
         rel_path = Path(rel_text)
-        if ".." in rel_path.parts or not rel_path.parts:
+        if ".." in rel_path.parts or not rel_path.parts or rel_path.parts[0] == ".backup":
             raise JobFailed("Downloader reported no expected file in the output directory")
-        src = staging / rel_path
-        probe = staging
+        src = staging_resolved / rel_path
+        probe = staging_resolved
         for part in rel_path.parts:
             probe = probe / part
             if probe.is_symlink():
@@ -8237,20 +8332,49 @@ def _publish_staged_direct_outputs(
         seen_rel.add(rel_path)
         found_video |= _is_direct_video_file(src, no_mux=no_mux)
         staged_entries.append((rel_path, src))
+    # Also publish validated auxiliary outputs written into staging (subtitle sidecars, --include-sample).
+    for dirpath, dirnames, filenames in os.walk(staging_resolved, followlinks=False):
+        cur = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if d != ".backup")
+        for dname in list(dirnames):
+            if (cur / dname).is_symlink():
+                raise JobFailed("Downloader reported no expected file in the output directory")
+        for fname in sorted(filenames):
+            src = cur / fname
+            if src.is_symlink():
+                raise JobFailed("Downloader reported no expected file in the output directory")
+            if not src.is_file():
+                continue
+            rel_path = src.relative_to(staging_resolved)
+            if rel_path in seen_rel:
+                continue
+            seen_rel.add(rel_path)
+            found_video |= _is_direct_video_file(src, no_mux=no_mux)
+            staged_entries.append((rel_path, src))
     if require_video and not found_video:
         raise JobFailed("Downloader reported no expected file in the output directory")
 
-    coord = run.coordinator
     downloads_root = _coord_downloads(coord)
     target_dir = jobs.direct_output_path(str(out), downloads_root)
     target_dir.mkdir(parents=True, exist_ok=True)
     target_resolved = target_dir.resolve()
-    backup_root = staging / ".backup"
+    backup_root = staging_resolved / ".backup"
 
-    with _publish_lock(target_dir):
+    lock_dirs = sorted(
+        {
+            target_resolved,
+            *((target_resolved / rel_path.parent) for rel_path, _ in staged_entries),
+        },
+        key=lambda p: str(p),
+    )
+    with contextlib.ExitStack() as stack:
+        for lock_dir in lock_dirs:
+            stack.enter_context(_publish_lock(lock_dir))
         run.verify_ownership()
         target_dir = jobs.direct_output_path(str(out), downloads_root)
         planned: list[tuple[Path, Path, Path]] = []
+        claimed_dsts: set[Path] = set()
+        skipped_count = 0
         for rel_path, src in staged_entries:
             dst = target_dir / rel_path
             parent = target_dir
@@ -8260,31 +8384,50 @@ def _publish_staged_direct_outputs(
                     raise JobFailed(f"Destination path uses a symbolic link: {parent.name}")
             if dst.is_symlink() or (dst.parent.exists() and not dst.parent.resolve().is_relative_to(target_resolved)):
                 raise JobFailed(f"Destination path is invalid: {dst.name}")
-            if (dst.exists() or dst.is_symlink()) and not overwrite:
-                raise JobFailed(f"Destination file already exists: {dst.name}")
+            exists = dst.exists() or dst.is_symlink() or dst in claimed_dsts
+            if exists:
+                if effective_policy == "skip":
+                    skipped_count += 1
+                    continue
+                if effective_policy == "keep_both":
+                    n = 1
+                    candidate = numbered_candidate(dst, n)
+                    while candidate.exists() or candidate.is_symlink() or candidate in claimed_dsts:
+                        n += 1
+                        candidate = numbered_candidate(dst, n)
+                    dst = candidate
+                elif effective_policy != "replace":
+                    raise JobFailed(f"Destination file already exists: {dst.name}")
+            claimed_dsts.add(dst)
             planned.append((rel_path, src, dst))
+
+        if not planned and skipped_count:
+            return "kept", []
 
         moved: list[tuple[Path, Path]] = []
         backups: list[tuple[Path, Path]] = []
         try:
             for rel_path, src, dst in planned:
+                run.verify_ownership()
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                if overwrite and dst.exists():
+                if effective_policy == "replace" and dst.exists():
                     backup = backup_root / rel_path
                     backup.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(dst, backup)
                     backups.append((dst, backup))
                 os.replace(src, dst)
                 moved.append((src, dst))
-        except OSError as exc:
+        except (OSError, jobs.AttemptConflict) as exc:
             for src, dst in reversed(moved):
                 with contextlib.suppress(OSError):
                     os.replace(dst, src)
             for dst, backup in reversed(backups):
                 with contextlib.suppress(OSError):
                     os.replace(backup, dst)
+            if isinstance(exc, jobs.AttemptConflict):
+                raise
             raise JobFailed(f"Failed to publish download atomically: {no_credentials(exc)}") from exc
-    return [str(dst) for _, _, dst in planned]
+    return "downloaded", [str(dst) for _, _, dst in planned]
 
 
 def _submit_direct(
@@ -8310,16 +8453,11 @@ def _submit_direct(
         if cdm_problem:
             run.failure_stage = "cdm"
             raise JobFailed(cdm_problem)
-    existing_policy = str(dl.get("--existing-file-policy") or "").strip().lower()
-    use_staging = existing_policy != "skip"
-    staging: Path | None = None
-    if use_staging:
-        staging = _staging_root(coord) / run.id
-        staging.mkdir(parents=True, exist_ok=True)
-        remote = seen_by_worker(backend_name, staging, coord)
-        run.card["staging_dir"] = str(staging)
-    else:
-        remote = seen_by_worker(backend_name, out, coord)
+    existing_policy = _resolve_direct_existing_file_policy(dl, active_engine, backend_name, coord)
+    staging = _staging_root(coord) / run.id
+    staging.mkdir(parents=True, exist_ok=True)
+    remote = seen_by_worker(backend_name, staging, coord)
+    run.card["staging_dir"] = str(staging)
     payload = {options.name_of(k): v for k, v in dl.items()}
     payload.update(
         service=request.service,
@@ -8337,8 +8475,9 @@ def _submit_direct(
             run_job_retrying(payload, run, backend=backend_name) if is_remote_worker else run_job_retrying(payload, run)
         )
         effective_no_mux = no_mux or bool(run.card.get("effective_no_mux"))
-        if use_staging and staging is not None and files and (_staging_has_files(staging) or is_remote_worker):
-            _publish_staged_direct_outputs(
+        active_job_id = str(run.card.get("job_id") or "")
+        if files and (_staging_has_files(staging) or is_remote_worker):
+            outcome, _ = _publish_staged_direct_outputs(
                 run,
                 staging,
                 out,
@@ -8346,12 +8485,12 @@ def _submit_direct(
                 remote,
                 require_video=require_video,
                 no_mux=effective_no_mux,
-                overwrite=(existing_policy == "overwrite"),
+                policy=existing_policy,
             )
-            return "downloaded", "", ""
+            return outcome, "", ""
         out_remote = (
-            seen_by_worker(backend_name, out, coord, allow_cached=True)
-            if use_staging and (files or (run.card.get("skipped_files") or []))
+            seen_by_worker(backend_name, out, coord, allow_cached=True, job_id=active_job_id)
+            if (files or (run.card.get("skipped_files") or []))
             else remote
         )
         with _publish_lock(out):
@@ -8367,7 +8506,7 @@ def _submit_direct(
                 skipped_titles=run.card.get("skipped_titles") or [],
             )
     finally:
-        if staging is not None and not run.card.get("unconfirmed_job"):
+        if not run.card.get("unconfirmed_job"):
             shutil.rmtree(staging, ignore_errors=True)
             run.card.pop("staging_dir", None)
 
@@ -8387,9 +8526,6 @@ def run_direct_child(
             dl = request.runtime_options()["options"]
             require_video = not (isinstance(dl, dict) and any(dl.get(flag) for flag in NON_VIDEO_FLAGS))
             no_mux = bool(isinstance(dl, dict) and dl.get("--no-mux"))
-            existing_policy = (
-                str((dl.get("--existing-file-policy") if isinstance(dl, dict) else "") or "").strip().lower()
-            )
             existing_backend = child.attempt_backend or (child.submission.backend if child.submission else "")
             run.card["backend"] = existing_backend
             if child.attempt_job_id or child.submission:
@@ -8399,15 +8535,32 @@ def run_direct_child(
                 out = _prepare_direct_output(run, request)
                 if recovered == "downloaded":
                     active_backend = str(run.card.get("backend") or existing_backend)
+                    active_job_id = str(run.card.get("job_id") or child.attempt_job_id or "")
                     output_files = run.card.get("output_files") or []
                     staging: Path | None = None
                     if raw_staging := run.card.get("staging_dir"):
                         candidate = Path(str(raw_staging))
-                        with contextlib.suppress(OSError, RuntimeError):
-                            if candidate.resolve().is_relative_to(_staging_root(coord)) and candidate.is_dir():
-                                staging = candidate
+                        with contextlib.suppress(JobFailed):
+                            _validate_staging_dir(candidate, coord)
+                            staging = candidate
                     if staging is None:
-                        staging = _reported_staging_dir(run.card.get("reported_output_dir"), active_backend, coord)
+                        staging = _reported_staging_dir(
+                            run.card.get("reported_output_dir"),
+                            active_backend,
+                            coord,
+                            job_id=active_job_id,
+                        )
+                    recovery_engine: SyncEngine | None = None
+                    with contextlib.suppress(EngineError, JobFailed):
+                        recovery_engine = coord.attempt_engine(active_job_id) or _engine_for_backend(
+                            active_backend, coord, allow_cached=True
+                        )
+                    existing_policy = _resolve_direct_existing_file_policy(
+                        dl if isinstance(dl, Mapping) else {},
+                        recovery_engine,
+                        active_backend,
+                        coord,
+                    )
                     try:
                         if (
                             staging is not None
@@ -8416,9 +8569,11 @@ def run_direct_child(
                         ):
                             remote_staging = str(
                                 run.card.get("reported_output_dir")
-                                or seen_by_worker(active_backend, staging, coord, allow_cached=True)
+                                or seen_by_worker(
+                                    active_backend, staging, coord, allow_cached=True, job_id=active_job_id
+                                )
                             )
-                            _publish_staged_direct_outputs(
+                            outcome, _ = _publish_staged_direct_outputs(
                                 run,
                                 staging,
                                 out,
@@ -8426,13 +8581,13 @@ def run_direct_child(
                                 remote_staging,
                                 require_video=require_video,
                                 no_mux=no_mux or bool(run.card.get("effective_no_mux")),
-                                overwrite=(existing_policy == "overwrite"),
+                                policy=existing_policy,
                             )
-                            run.finish("downloaded", "", "")
+                            run.finish(outcome, "", "")
                             return
                         skipped_files = run.card.get("skipped_files") or []
                         remote = (
-                            seen_by_worker(active_backend, out, coord, allow_cached=True)
+                            seen_by_worker(active_backend, out, coord, allow_cached=True, job_id=active_job_id)
                             if (output_files or skipped_files)
                             else str(out)
                         )

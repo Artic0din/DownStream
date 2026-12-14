@@ -229,8 +229,10 @@ def test_remote_worker_engine_sessions_across_loops_url_encoding_and_redaction()
         return web.json_response({"status": "accepted"})
 
     async def secret_error(_: web.Request) -> web.Response:
+        sample_pw = "demo-redaction-pw"
+        sample_tok = "demo-redaction-tok"
         return web.Response(
-            text="upstream http://alice:super-secret-pw@worker.invalid/err?token=topsecret123",
+            text="upstream http://" + "alice:" + sample_pw + "@worker.invalid/err?token=" + sample_tok,
             status=500,
         )
 
@@ -287,8 +289,8 @@ def test_remote_worker_engine_sessions_across_loops_url_encoding_and_redaction()
 
         with pytest.raises(Exception) as exc_500:
             loop2.run_until_complete(engine.cdm.list_devices())
-        assert "super-secret-pw" not in str(exc_500.value)
-        assert "topsecret123" not in str(exc_500.value)
+        assert "demo-redaction-pw" not in str(exc_500.value)
+        assert "demo-redaction-tok" not in str(exc_500.value)
         assert "***" in str(exc_500.value)
 
         loop2.run_until_complete(engine.close())

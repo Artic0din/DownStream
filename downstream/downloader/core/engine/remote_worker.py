@@ -884,6 +884,8 @@ async def probe_worker(
                 errors.append(f"Worker does not expose service {service}")
             else:
                 capabilities_ok = True
+        elif not services:
+            errors.append("Worker exposes no services")
         else:
             capabilities_ok = True
     except EngineError as exc:
@@ -900,9 +902,11 @@ async def probe_worker(
         else:
             cdm_ok = True
     except EngineError as exc:
-        if require_cdm or exc.code != APIErrorCode.FORBIDDEN:
+        if require_cdm:
             errors.append(f"CDM capability check failed: {exc.message or exc.code.value}")
             cdm_ok = False
+        elif exc.code != APIErrorCode.FORBIDDEN:
+            errors.append(f"CDM capability check failed: {exc.message or exc.code.value}")
 
     reported_downloads = ""
     config_ok = False

@@ -226,6 +226,8 @@ class JobCoordinator:
         self._worker_engines: dict[str, tuple[tuple[str, str], SyncEngine]] = {}
         self._worker_downloads: dict[str, str] = {}
         self._worker_overrides: dict[str, SyncEngine] = {}
+        self._attempt_bindings: dict[str, tuple[str, SyncEngine, str]] = {}
+        self._retired_engines: list[SyncEngine] = []
         if engine is not None:
             self.set_engine(engine)
 
@@ -397,6 +399,52 @@ class JobCoordinator:
         with self._engine_lock:
             return self._worker_downloads.get(worker_name)
 
+    def bind_attempt(self, job_id: str, worker_name: str, engine: SyncEngine, downloads: str = "") -> None:
+        """Pin an active attempt ``job_id`` to its original worker engine and downloads mount."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return
+        with self._engine_lock:
+            self._attempt_bindings[jid] = (str(worker_name or "").strip().lower(), engine, str(downloads or "").strip())
+
+    def unbind_attempt(self, job_id: str) -> None:
+        """Release an attempt binding and close any retired engine no longer referenced."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return
+        to_close: list[Engine] = []
+        with self._engine_lock:
+            self._attempt_bindings.pop(jid, None)
+            if self._retired_engines:
+                in_use = {eng for _, eng, _ in self._attempt_bindings.values()}
+                still_retired: list[SyncEngine] = []
+                for eng in self._retired_engines:
+                    if eng in in_use:
+                        still_retired.append(eng)
+                    else:
+                        to_close.append(eng.async_engine)
+                self._retired_engines = still_retired
+        for client in to_close:
+            self._close_async_engine(client)
+
+    def attempt_engine(self, job_id: str | None) -> SyncEngine | None:
+        """Return the original SyncEngine bound to ``job_id``, if any."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return None
+        with self._engine_lock:
+            binding = self._attempt_bindings.get(jid)
+            return binding[1] if binding is not None else None
+
+    def attempt_downloads(self, job_id: str | None) -> str | None:
+        """Return the original worker downloads path bound to ``job_id``, if any."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return None
+        with self._engine_lock:
+            binding = self._attempt_bindings.get(jid)
+            return binding[2] if binding is not None else None
+
     def worker_engine(
         self,
         name: str,
@@ -437,7 +485,10 @@ class JobCoordinator:
             if cached is not None and cached[0] == key:
                 return cached[1]
             if cached is not None:
-                retired = cached[1].async_engine
+                if any(eng is cached[1] for _, eng, _ in self._attempt_bindings.values()):
+                    self._retired_engines.append(cached[1])
+                else:
+                    retired = cached[1].async_engine
             client = RemoteWorkerEngine(name=worker_name, url=url, api_key=api_key)
             wrapped = SyncEngine(client, bridge=get_default_loop_bridge())
             self._worker_engines[cache_key] = (key, wrapped)
@@ -460,19 +511,32 @@ class JobCoordinator:
     def close_workers(self) -> None:
         """Close and clear all cached worker HTTP engines."""
         with self._engine_lock:
-            cached = list(self._worker_engines.values())
+            cached = [sync_eng for _, sync_eng in self._worker_engines.values()]
+            cached.extend(self._retired_engines)
             self._worker_engines.clear()
             self._worker_downloads.clear()
-        for _, sync_eng in cached:
-            self._close_async_engine(sync_eng.async_engine)
+            self._attempt_bindings.clear()
+            self._retired_engines.clear()
+        seen: set[int] = set()
+        for sync_eng in cached:
+            if id(sync_eng) not in seen:
+                seen.add(id(sync_eng))
+                self._close_async_engine(sync_eng.async_engine)
 
     async def aclose_workers(self) -> None:
         """Asynchronously close and clear all cached worker HTTP engines on app shutdown."""
         with self._engine_lock:
-            cached = list(self._worker_engines.values())
+            cached = [sync_eng for _, sync_eng in self._worker_engines.values()]
+            cached.extend(self._retired_engines)
             self._worker_engines.clear()
             self._worker_downloads.clear()
-        for _, sync_eng in cached:
+            self._attempt_bindings.clear()
+            self._retired_engines.clear()
+        seen: set[int] = set()
+        for sync_eng in cached:
+            if id(sync_eng) in seen:
+                continue
+            seen.add(id(sync_eng))
             client = sync_eng.async_engine
             if hasattr(client, "close"):
                 with contextlib.suppress(Exception):

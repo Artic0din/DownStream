@@ -144,12 +144,15 @@ def _engine_for_backend_async(
     backend_name: str = "",
     *,
     allow_cached: bool = False,
+    job_id: str | None = None,
 ) -> Engine:
     """Return the active async Engine for optional worker ``backend_name`` (or built-in engine)."""
+    coord = _coordinator(request)
+    if job_id and (bound := coord.attempt_engine(job_id)) is not None:
+        return bound.async_engine
     name = str(backend_name or "").strip()
     if not name:
         return _engine(request)
-    coord = _coordinator(request)
     cfg = sonarr_sync._find_worker_config(name, sonarr_sync._worker_configs(coord))
     lowered = name.lower()
     has_override = name in coord._worker_overrides or any(k.lower() == lowered for k in coord._worker_overrides)
@@ -1990,7 +1993,68 @@ async def saved_config(request):
     )
 
 
+def _worker_has_active_attempt(coord: JobCoordinator, worker_name: str) -> bool:
+    """Return whether ``worker_name`` currently owns an unfinished durable or in-memory attempt."""
+    target = str(worker_name or "").strip().lower()
+    if not target:
+        return False
+    store = _coord_store(coord)
+    for job in store.load():
+        if job.state not in jobs.ACTIVE_JOB_STATES:
+            continue
+        for child in job.children:
+            if child.state in jobs.TERMINAL_CHILD_STATES:
+                continue
+            owner = str(child.attempt_backend or (child.submission.backend if child.submission else "") or "").strip()
+            if owner.lower() == target and (child.attempt_job_id or child.submission):
+                return True
+    runs_dir = _coord_runs_dir(coord)
+    for run_id in list(_coord_active_runs(coord)):
+        try:
+            card = json.loads((runs_dir / f"{run_id}.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(card, dict) and str(card.get("backend") or "").strip().lower() == target and card.get("job_id"):
+            return True
+    return False
+
+
+def _reject_repointed_active_workers(
+    previous_workers: Sequence[Mapping[str, object]],
+    next_workers: Sequence[Mapping[str, object]],
+    coord: JobCoordinator,
+) -> None:
+    """Refuse changing a worker's URL, API key, or downloads mount while it owns active attempts."""
+    old_by_name = {
+        str(w.get("name") or "").strip().lower(): w
+        for w in (previous_workers or ())
+        if isinstance(w, Mapping) and str(w.get("name") or "").strip()
+    }
+    for worker in next_workers or ():
+        if not isinstance(worker, Mapping):
+            continue
+        name = str(worker.get("name") or "").strip()
+        old = old_by_name.get(name.lower())
+        if old is None:
+            continue
+        old_id = (
+            str(old.get("url") or "").strip().rstrip("/"),
+            str(old.get("api_key") or ""),
+            str(old.get("downloads") or "").strip().rstrip("/\\"),
+        )
+        new_id = (
+            str(worker.get("url") or "").strip().rstrip("/"),
+            str(worker.get("api_key") or ""),
+            str(worker.get("downloads") or "").strip().rstrip("/\\"),
+        )
+        if new_id != old_id and _worker_has_active_attempt(coord, name):
+            raise web.HTTPConflict(
+                text=f"Cannot change worker {name}'s address, key, or downloads path while downloads are active on it"
+            )
+
+
 async def save_config(request):
+    coord = _coordinator(request)
     body = await json_object(request)
     if reauthed := "password" in body:  # sent only with a change of signing in through a reverse proxy (below)
         await reauth(request, str(body.pop("password") or ""))
@@ -2003,6 +2067,11 @@ async def save_config(request):
             real_config(body, previous)  # the secrets the browser only saw masked
             sent = {k: (body.get("settings") or {}).get(k) for k in PROXY_AUTH}
             config = checked_config(body, previous, known)
+            _reject_repointed_active_workers(
+                previous.get("settings", {}).get("workers") or (),
+                config.get("settings", {}).get("workers") or (),
+                coord,
+            )
             if all(
                 (sent[k] or "") == (previous["settings"].get(k) or "") for k in PROXY_AUTH
             ):  # not edited: kept as written, never rewritten into
@@ -6055,7 +6124,7 @@ async def stop_run(request):
     await asyncio.to_thread(stop_waiting, [run_id])
     if not job_id or (card.get("live") or {}).get("status") in sonarr_sync.TERMINAL:  # no job, or an ended try's
         return web.json_response({"stopping": True})
-    eng = _engine_for_backend_async(request, str(card.get("backend") or ""), allow_cached=True)
+    eng = _engine_for_backend_async(request, str(card.get("backend") or ""), allow_cached=True, job_id=str(job_id))
     try:
         await eng.jobs.cancel(job_id)
     except EngineError as e:
@@ -6662,9 +6731,9 @@ async def answer_run(request):
             text="This download is no longer waiting for input. Reload the page to see its latest state."
         )
     try:
-        await _engine_for_backend_async(request, str(card.get("backend") or ""), allow_cached=True).jobs.submit_input(
-            card["job_id"], answer
-        )
+        await _engine_for_backend_async(
+            request, str(card.get("backend") or ""), allow_cached=True, job_id=str(card["job_id"])
+        ).jobs.submit_input(card["job_id"], answer)
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
     return web.json_response({"sent": True})
@@ -9968,6 +10037,38 @@ def _grouped_retry_request(
     return jobs.NormalizedJobRequest(None, None, items, effective, sonarr_name or None)
 
 
+def _cdm_check_engine(
+    service: str,
+    config: Mapping[str, object] | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> tuple[bool, object]:
+    """Return ``(routed_to_worker, engine)`` for admission-time CDM validation of ``service``."""
+    coord = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
+    assert coord is not None
+    worker_name = sonarr_sync.configured_worker_for_service(service, config, coordinator=coord)
+    if worker_name:
+        raw_workers = (
+            (config.get("settings") or {}).get("workers")
+            if isinstance(config, Mapping) and isinstance(config.get("settings"), Mapping)
+            else None
+        )
+        worker_map = (
+            {
+                str(w.get("name") or "").strip(): dict(w)
+                for w in raw_workers
+                if isinstance(w, Mapping) and str(w.get("name") or "").strip()
+            }
+            if isinstance(raw_workers, list)
+            else sonarr_sync._worker_configs(coord)
+        )
+        cfg = sonarr_sync._find_worker_config(worker_name, worker_map)
+        if cfg is not None and cfg.get("enabled") is not False:
+            return True, coord.worker_engine(worker_name, worker_cfg=cfg)
+        return True, None
+    return False, _coord_engine(coordinator)
+
+
 def cdm_refusal(ids: list[int], *, coordinator: JobCoordinator | None = None) -> str:
     """Why these episodes can't be downloaded: a service among theirs has no CDM at all. Sonarr is asked
     which series they belong to only when a series' service lacks one."""
@@ -9977,12 +10078,18 @@ def cdm_refusal(ids: list[int], *, coordinator: JobCoordinator | None = None) ->
     services = {s["service"] for s in shows.values()} | {
         p["service"] for s in shows.values() for p in (s.get("season_pages") or {}).values() if p.get("service")
     }
-    eng = _coord_engine(coordinator)
-    lacking = {
-        svc: why
-        for svc in services
-        if (why := (sonarr_sync.no_cdm(svc, config) if is_default else sonarr_sync.no_cdm(svc, config, engine=eng)))
-    }
+    lacking: dict[str, str] = {}
+    for svc in services:
+        routed, target_eng = _cdm_check_engine(svc, config, coordinator=coordinator)
+        if routed and target_eng is None:
+            continue
+        why = (
+            sonarr_sync.no_cdm(svc, config, engine=target_eng)
+            if (routed or not is_default)
+            else sonarr_sync.no_cdm(svc, config)
+        )
+        if why:
+            lacking[svc] = why
     if not lacking:
         return ""
     try:
@@ -10640,13 +10747,16 @@ def check_direct_job(request: jobs.NormalizedJobRequest, *, coordinator: JobCoor
     is_default = _is_default_coord(coordinator)
     dl = request.effective_options["options"]
     if request.service and isinstance(dl, Mapping) and "--cdm" not in dl and dl.get("--remote") is not True:
-        why = (
-            sonarr_sync.no_cdm(request.service)
-            if is_default
-            else sonarr_sync.no_cdm(request.service, engine=_coord_engine(coordinator))
-        )
-        if why:
-            raise web.HTTPBadRequest(text=why)
+        cfg = read_config() if is_default else read_config(coordinator)
+        routed, target_eng = _cdm_check_engine(request.service, cfg, coordinator=coordinator)
+        if not routed or target_eng is not None:
+            why = (
+                sonarr_sync.no_cdm(request.service, engine=target_eng)
+                if (routed or not is_default)
+                else sonarr_sync.no_cdm(request.service)
+            )
+            if why:
+                raise web.HTTPBadRequest(text=why)
     why = (
         still_on_serve([], direct=request)
         if is_default

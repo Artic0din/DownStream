@@ -49,6 +49,7 @@ class MockWorkerHTTP:
         self.status = "ok"
         self.draining = False
         self.cdm_devices: list[dict] = [{"name": "worker_l3", "type": "Widevine", "security_level": 3}]
+        self.cdm_config: dict | None = None
         self.logs: list[dict] = [{"line": "worker: ready"}]
         self.jobs_data: dict[str, dict] = {}
         self.requests: list[tuple[str, str, dict | None]] = []
@@ -85,7 +86,11 @@ class MockWorkerHTTP:
                 {
                     "config": {
                         "dl": {},
-                        "cdm": {"default": self.cdm_devices[0]["name"]} if self.cdm_devices else {},
+                        "cdm": (
+                            self.cdm_config
+                            if self.cdm_config is not None
+                            else ({"default": self.cdm_devices[0]["name"]} if self.cdm_devices else {})
+                        ),
                         "serve": {},
                         "services": self.services,
                         "remote_services": [],
@@ -407,9 +412,20 @@ def test_per_service_worker_routing_direct_sonarr_and_concurrency_cap(tmp_path, 
             target=lambda: (sync.run_direct_child(j3, j3.children[0]), builtin_ran.set()),
             daemon=True,
         )
+        second_waiting = threading.Event()
+        real_waiting = sync.COORDINATOR.waiting_for_slot
+
+        def spy_waiting(job, *args, **kwargs):
+            wait, lim = real_waiting(job, *args, **kwargs)
+            if job == j2.id and wait:
+                second_waiting.set()
+            return wait, lim
+
+        monkeypatch.setattr(sync.COORDINATOR, "waiting_for_slot", spy_waiting)
         t1.start()
         assert worker_in_flight.wait(5)
         t2.start()
+        assert second_waiting.wait(5), "Second worker job should enter slot acquisition before release"
         t3.start()
         assert builtin_ran.wait(5), "Built-in engine download should not be blocked by eu-worker max_concurrent=1"
         assert (out_builtin / "builtin.mkv").is_file()
@@ -652,18 +668,71 @@ def test_atomic_direct_staging_publish_and_rollback(tmp_path, monkeypatch):
         conf_cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json") if p.stat().st_size]
         assert any("Destination file already exists" in c.get("cause", "") for c in conf_cards)
 
-        # With --existing-file-policy overwrite, replacement succeeds atomically.
-        req_overwrite = jobs.DirectDownloadRequest(
+        # With --existing-file-policy replace, replacement succeeds atomically (plus auxiliary outputs!).
+        def write_with_sidecars(body: dict) -> dict:
+            staging = worker.to_local(body["output_dir"])
+            staging.mkdir(parents=True, exist_ok=True)
+            (staging / "keep.mkv").write_bytes(b"new-bytes")
+            (staging / "keep.en.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+            (staging / "SAMPLE").mkdir(exist_ok=True)
+            (staging / "SAMPLE" / "keep.SAMPLE.mkv").write_bytes(b"sample-bytes")
+            return {
+                "job_id": f"33333333-{uuid.uuid4().hex[:4]}-4333-8333-333333333333",
+                "status": "queued",
+                "created_time": datetime.now(timezone.utc).isoformat(),
+            }
+
+        worker.on_start = write_with_sidecars
+        req_replace = jobs.DirectDownloadRequest(
             "RTLP",
-            "m-over",
-            (jobs.DirectItemRequest("o", None, "Overwrite"),),
-            options={"--existing-file-policy": "overwrite"},
+            "m-replace",
+            (jobs.DirectItemRequest("o", None, "Replace"),),
+            options={"--existing-file-policy": "replace"},
             output_dir=str(out_conflict),
         ).to_normalized_request(downloads)
-        b_over = store.admit(req_overwrite).job_id
-        sync.run_direct_child(store.get_job(b_over), store.get_job(b_over).children[0])
-        assert store.get_job(b_over).state == "completed"
+        b_rep = store.admit(req_replace).job_id
+        sync.run_direct_child(store.get_job(b_rep), store.get_job(b_rep).children[0])
+        assert store.get_job(b_rep).state == "completed"
         assert existing_file.read_bytes() == b"new-bytes"
+        assert (out_conflict / "keep.en.srt").is_file()
+        assert (out_conflict / "SAMPLE" / "keep.SAMPLE.mkv").read_bytes() == b"sample-bytes"
+
+        # With --existing-file-policy keep_both, colliding file lands at numbered copy without clobbering.
+        worker.on_start = write_two_and_succeed
+        req_keep = jobs.DirectDownloadRequest(
+            "RTLP",
+            "m-keep-both",
+            (jobs.DirectItemRequest("kb", None, "Keep Both"),),
+            options={"--existing-file-policy": "keep_both"},
+            output_dir=str(out_conflict),
+        ).to_normalized_request(downloads)
+        b_kb = store.admit(req_keep).job_id
+        sync.run_direct_child(store.get_job(b_kb), store.get_job(b_kb).children[0])
+        assert store.get_job(b_kb).state == "completed"
+        assert existing_file.read_bytes() == b"new-bytes"
+        assert (out_conflict / "keep (1).mkv").read_bytes() == b"new-bytes"
+
+        # With --existing-file-policy skip, download still stages (never writes partials to target) and skips cleanly.
+        skip_staging_seen: list[str] = []
+
+        def record_skip_start(body: dict) -> dict:
+            skip_staging_seen.append(str(body["output_dir"]))
+            return write_two_and_succeed(body)
+
+        worker.on_start = record_skip_start
+        existing_file.write_bytes(b"stay-untouched")
+        req_skip = jobs.DirectDownloadRequest(
+            "RTLP",
+            "m-skip",
+            (jobs.DirectItemRequest("sk", None, "Skip"),),
+            options={"--existing-file-policy": "skip"},
+            output_dir=str(out_conflict),
+        ).to_normalized_request(downloads)
+        b_sk = store.admit(req_skip).job_id
+        sync.run_direct_child(store.get_job(b_sk), store.get_job(b_sk).children[0])
+        assert store.get_job(b_sk).state == "completed"
+        assert skip_staging_seen and ".downstream-staging/" in skip_staging_seen[0]
+        assert existing_file.read_bytes() == b"stay-untouched"
 
         # 3. Simulated mid-batch os.replace OSError rolls back already-moved file + backup.
         out_rb = downloads / "out-rollback"
@@ -1207,3 +1276,142 @@ def test_seen_by_worker_empty_downloads_uses_local_folder_over_downloader_downlo
     ]
     target = downloads / "show"
     assert sync.seen_by_worker("eu-worker", target) == str(target)
+
+
+def test_staging_symlink_escape_rejected(tmp_path, monkeypatch):
+    sync, _, downloads = _reload_modules(tmp_path, monkeypatch)
+    outside = tmp_path / "outside-secret"
+    outside.mkdir()
+    secret_file = outside / "config.yaml"
+    secret_file.write_text("top-secret", encoding="utf-8")
+    staging_root = downloads / ".downstream-staging"
+    staging_root.mkdir(parents=True)
+    symlink_stage = staging_root / "run-escape"
+    symlink_stage.symlink_to(outside)
+    out = downloads / "target"
+    req = jobs.DirectDownloadRequest(
+        "RTLP", "escape-movie", (jobs.DirectItemRequest("e1", None, "Escape"),), output_dir=str(out)
+    ).to_normalized_request(downloads)
+    store = sync.job_store()
+    batch = store.admit(req).job_id
+    child = store.get_job(batch).children[0]
+    run = sync.EpisodeRun(
+        {}, {"service": "RTLP"}, "direct", batch=batch, direct_child=child, coordinator=sync.COORDINATOR
+    )
+    try:
+        with pytest.raises(sync.JobFailed, match="Invalid staging directory"):
+            sync._publish_staged_direct_outputs(
+                run,
+                symlink_stage,
+                out,
+                ["config.yaml"],
+                str(symlink_stage),
+                require_video=False,
+            )
+        assert secret_file.exists() and not (out / "config.yaml").exists()
+    finally:
+        run.finish("failed", "rejected")
+
+
+def test_admission_cdm_checks_route_to_selected_worker(tmp_path, monkeypatch):
+    sync, web, downloads = _reload_modules(tmp_path, monkeypatch)
+    worker = MockWorkerHTTP(downloads, services=["RTLP"], api_key="wk-cdm")
+    worker.cdm_config = {"RTLP": "worker_l3"}
+    try:
+        # Built-in engine has a non-empty CDM map without RTLP or default.
+        fake_builtin = FakeEngine(
+            config=EngineConfig(dl={}, cdm={"ATVP": "main_l3"}, serve={}, services=["ATVP", "RTLP"], remote_services=[])
+        )
+        sync.COORDINATOR.set_engine(fake_builtin)
+        sync.ENGINE = sync.COORDINATOR.engine
+        cfg = web.read_config()
+        cfg["settings"]["workers"] = [
+            {
+                "name": "cdm-worker",
+                "url": worker.url,
+                "api_key": "wk-cdm",
+                "downloads": worker.worker_downloads,
+                "enabled": True,
+                "max_concurrent": 0,
+            }
+        ]
+        cfg["service_defaults"] = {"RTLP": {"worker": "cdm-worker"}}
+        cfg["series"] = {101: {"service": "RTLP", "title": "show-1"}}
+        web.write_config(cfg)
+        sync.SETTINGS.update(cfg["settings"])
+
+        # Main alone refuses RTLP, but admission checks route RTLP to cdm-worker and succeed.
+        assert sync.no_cdm("RTLP")
+        req = jobs.DirectDownloadRequest(
+            "RTLP", "movie-1", (jobs.DirectItemRequest("m1", None, "Movie"),), output_dir=str(downloads / "m1")
+        ).to_normalized_request(downloads)
+        web.check_direct_job(req)
+        assert web.cdm_refusal([1]) == ""
+
+        # If worker also lacks RTLP CDM, admission check rejects cleanly.
+        worker.cdm_config = {"ATVP": "other_only"}
+        with pytest.raises(aioweb.HTTPBadRequest):
+            web.check_direct_job(req)
+    finally:
+        sync.COORDINATOR.close_workers()
+        worker.close()
+
+
+def test_worker_repoint_blocked_while_active_and_bound_attempt_stays_pinned(tmp_path, monkeypatch):
+    sync, web, downloads = _reload_modules(tmp_path, monkeypatch)
+    w_old = MockWorkerHTTP(downloads, worker_downloads="/old-dl", services=["RTLP"], api_key="old-key")
+    w_new = MockWorkerHTTP(downloads, worker_downloads="/new-dl", services=["RTLP"], api_key="new-key")
+    try:
+        cfg = web.read_config()
+        cfg["settings"]["workers"] = [
+            {
+                "name": "eu-worker",
+                "url": w_old.url,
+                "api_key": "old-key",
+                "downloads": "/old-dl",
+                "enabled": True,
+                "max_concurrent": 0,
+            }
+        ]
+        cfg["service_defaults"] = {"RTLP": {"worker": "eu-worker"}}
+        web.write_config(cfg)
+        sync.SETTINGS.update(cfg["settings"])
+
+        old_eng = sync.COORDINATOR.worker_engine("eu-worker")
+        jid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        w_old.jobs_data[jid] = {
+            "job_id": jid,
+            "service": "RTLP",
+            "title_id": "m1",
+            "status": "downloading",
+            "progress": 42,
+        }
+        sync.COORDINATOR.bind_attempt(jid, "eu-worker", old_eng, "/old-dl")
+        req = jobs.DirectDownloadRequest(
+            "RTLP", "m1", (jobs.DirectItemRequest("a", None, "A"),), output_dir=str(downloads / "out")
+        ).to_normalized_request(downloads)
+        store = sync.job_store()
+        batch = store.admit(req).job_id
+        store.start_child_attempt(batch, "direct:RTLP:m1:a", jid, backend="eu-worker")
+
+        # API save rejects repointing url/downloads while active attempt exists.
+        with pytest.raises(aioweb.HTTPConflict) as exc_info:
+            web._reject_repointed_active_workers(
+                cfg["settings"]["workers"],
+                [{**cfg["settings"]["workers"][0], "url": w_new.url}],
+                sync.COORDINATOR,
+            )
+        assert "Cannot change worker eu-worker" in (exc_info.value.text or "")
+
+        # Even if config is mutated externally, bound attempt stays pinned to w_old and /old-dl.
+        sync.SETTINGS["workers"] = [{**cfg["settings"]["workers"][0], "url": w_new.url, "downloads": "/new-dl"}]
+        _ = sync.COORDINATOR.worker_engine("eu-worker")
+        child = store.get_job(batch).children[0]
+        obs = sync.probe_attempt(child, "eu-worker")
+        assert obs.status == "downloading"
+        assert sync.seen_by_worker("eu-worker", downloads / "sub", job_id=jid) == "/old-dl/sub"
+        sync.COORDINATOR.unbind_attempt(jid)
+    finally:
+        sync.COORDINATOR.close_workers()
+        w_old.close()
+        w_new.close()

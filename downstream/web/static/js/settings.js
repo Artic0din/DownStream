@@ -489,7 +489,7 @@ export function render(root) {
     const askedRoutes = Object.fromEntries([...form.querySelectorAll('[data-svc-worker]')].map(el => [el.dataset.svcWorker, el.value]));
     const units = { ...(Object.keys(changed).length ? { settings: changed } : {}), ...(Object.keys(routes).length ? { service_defaults: routes } : {}) };
     const finish = async (extra = {}) => {
-      config = await save(config, units, extra);
+      config = await save(config, units, undefined, extra);
       drawn(form, asked, askedRoutes);
       button.disabled = !hasChanges(form, config);
       if (alive) say('Saved');
