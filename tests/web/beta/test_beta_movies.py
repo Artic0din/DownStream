@@ -1,0 +1,135 @@
+"""The Movies screens (#132): Radarr's movies on a shelf, one movie's setup, and its download seen in Downloads.
+
+Against the real server and its fakes: Radarr lists The Long Harbor (its page pasted, no service yet), Night Ferry (on
+disk) and Quiet Coast (not set up); the fake Downloader lists The Long Harbor's page as one film.
+"""
+
+import json
+import re
+
+from playwright.sync_api import Page, expect
+
+from beta_harness import FILM, FILM_URL, assert_accessible, configured, on_screen, wait_until, with_radarr
+
+ON_DISK = {"id": 2, "tmdbId": 700002, "title": "Night Ferry", "year": 2019, "monitored": True, "hasFile": True}
+NOT_SET_UP = {"id": 3, "tmdbId": 700003, "title": "Quiet Coast", "year": 2024, "monitored": True, "hasFile": False}
+
+
+def movies_link(page: Page):
+    return page.get_by_role("navigation").first.get_by_role("link", name=re.compile(r"^Movies\b"))
+
+
+def shelf(downstream, tmp_path, page: Page):
+    server = downstream(with_radarr(tmp_path))
+    server.sonarr.radarr = [FILM, ON_DISK, NOT_SET_UP]
+    server.log_in(page)
+    page.goto(server.url)
+    return server
+
+
+def test_without_radarr_movies_stays_out_of_the_navigation_and_points_to_its_setup(downstream, tmp_path, screen):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.goto(server.url)
+    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(movies_link(screen)).to_be_hidden()
+    screen.goto(f"{server.url}/#/movies")
+    expect(screen.get_by_role("heading", name="Radarr Isn’t Set Up")).to_be_visible()
+    screen.get_by_role("link", name="Set Up Radarr").click()
+    expect(screen).to_have_url(re.compile(r"#/settings/connections$"))
+
+
+def test_the_shelf_lists_radarrs_movies_searched_and_filtered_by_status(downstream, tmp_path, screen):
+    shelf(downstream, tmp_path, screen)
+    movies_link(screen).click()
+    main = screen.get_by_role("main")
+    expect(main.get_by_role("heading", name=re.compile("^Managed"))).to_have_count(0)  # no service yet: none managed
+    expect(main.get_by_role("heading", name=re.compile("^Available to Manage"))).to_be_visible()
+    for name in ("The Long Harbor, 2021, Missing", "Night Ferry, 2019, On Disk", "Quiet Coast, 2024, Missing"):
+        expect(main.get_by_role("link", name=name)).to_be_visible()
+    assert_accessible(screen)
+
+    main.get_by_role("searchbox", name="Search Movies").fill("harbor")
+    expect(main.get_by_role("link", name=re.compile("Night Ferry"))).to_have_count(0)
+    expect(main.get_by_role("link", name=re.compile("The Long Harbor"))).to_be_visible()
+    main.get_by_role("combobox", name="Show").select_option(label="On Disk")
+    expect(main.get_by_role("heading", name="No Results for “harbor”")).to_be_visible()
+    main.get_by_role("searchbox", name="Search Movies").fill("")  # On Disk alone: Night Ferry, and none other
+    expect(main.get_by_role("link", name=re.compile("Night Ferry"))).to_be_visible()
+    expect(main.get_by_role("link", name=re.compile("The Long Harbor|Quiet Coast"))).to_have_count(0)
+    main.get_by_role("searchbox", name="Search Movies").fill("harbor")
+    main.get_by_role("button", name="Clear").click()
+    expect(main.get_by_role("link", name=re.compile("Night Ferry"))).to_be_visible()
+    main.get_by_role("link", name=re.compile("Quiet Coast")).click()
+    expect(screen).to_have_url(re.compile(r"#/movies/700003$"))
+    expect(screen.get_by_role("heading", name="Quiet Coast", level=1)).to_be_visible()
+
+
+def test_a_movies_setup_is_saved_then_its_download_starts_and_shows_in_downloads(downstream, tmp_path, page: Page):
+    server = shelf(downstream, tmp_path, page)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    expect(page.get_by_role("heading", name="The Long Harbor", level=1)).to_be_visible()
+    expect(page.get_by_label("Movie URL")).to_have_value(FILM_URL)
+    expect(page.get_by_role("button", name="Download")).to_have_count(0)  # no service to download from yet
+    assert_accessible(page)
+
+    page.get_by_label("Service", exact=True).select_option("ATVP")
+    page.get_by_label("Audio Languages").fill("en, fr")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#live")).to_have_text("Saved")
+    saved = server.config()["movies"][FILM["tmdbId"]]
+    assert saved == {
+        "service": "ATVP",
+        "title": FILM_URL,
+        "audio": ["en", "fr"],
+        "options": {"--proxy": "http://user:hunter2@proxy:3128"},
+    }
+    assert "hunter2" not in page.content()  # its options never reach the page
+    answer = page.evaluate("() => fetch('/api/movies', { headers: { 'X-DownStream': '1' } }).then(r => r.text())")
+    assert "The Long Harbor" in answer
+    assert not [w for w in ("hunter2", '"options"', '"service_options"') if w in answer]  # nor its API answer
+
+    page.get_by_role("button", name="Download").click()
+    expect(page.locator("#live")).to_have_text("The Long Harbor queued")
+    wait_until(lambda: server.downloader.jobs)
+    expect(page.locator(".hero .meta")).to_contain_text("Downloading")
+    page.get_by_role("link", name="Open Downloads").click()
+    job = page.get_by_role("main").get_by_role(
+        "region", name=re.compile("6-digit code")
+    )  # the fake film's job asks one
+    expect(job).to_contain_text("The Long Harbor (2021) · Apple TV+")  # no SxxEyy, no empty part between dots
+    expect(job).not_to_contain_text(re.compile(r"S\d\dE\d\d|· ·|undefined|null"))
+    expect(job.get_by_role("button", name="Stop The Long Harbor (2021)", exact=True)).to_be_visible()
+
+
+def test_a_download_refused_is_said_where_it_was_asked(downstream, tmp_path, page: Page):
+    server = shelf(downstream, tmp_path, page)
+    config = with_radarr(tmp_path)
+    config["movies"][FILM["tmdbId"]]["service"] = "ATVP"
+    config["movies"][FILM["tmdbId"]]["title"] = "https://tv.apple.com/movie/another-film/umc.cmc.other"  # lists no film
+    server.web.write_config({**server.web.read_config(), "movies": config["movies"]})
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    page.get_by_role("button", name="Download").click()
+    expect(on_screen(page, re.compile("no such title|lists 0 films"))).to_be_visible()
+    expect(page.get_by_role("button", name="Download")).to_be_enabled()
+
+
+def test_a_failed_import_whose_file_waits_offers_a_retry_and_a_language_alone_shows(downstream, tmp_path, page: Page):
+    config = with_radarr(tmp_path)
+    config["movies"][FILM["tmdbId"]].update({"service": "ATVP", "subtitles": "en"})  # a language alone, as YAML may
+    server = downstream(config)
+    server.sonarr.radarr = [FILM]
+    folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
+    folder.mkdir(parents=True)
+    (folder / "film.mkv").write_bytes(b"film")  # what the import failed on, still waiting
+    failed = {"why": "Radarr's import failed: Permission denied", "at": 1}
+    (server.data / "movies.json").write_text(json.dumps({str(FILM["tmdbId"]): {"failed": failed}}))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    expect(page.get_by_label("Subtitle Languages")).to_have_value("en")
+    expect(page.get_by_role("alert")).to_contain_text("Permission denied")
+    expect(page.get_by_role("link", name="Open Downloads")).to_have_count(0)  # nothing downloads: a Retry is offered
+    page.get_by_role("button", name="Retry").click()
+    expect(page.locator("#live")).to_have_text("The Long Harbor queued")  # handed to Radarr again, not downloaded
+    assert not server.downloader.jobs

@@ -427,12 +427,14 @@ def test_episodes_redownload_on_disk_and_show_full_and_probed_quality(downstream
 HIT = """el => { const r = el.getBoundingClientRect();
   return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }"""
 # Past the screen's edges, or a tab running into the next: text and controls only (art is drawn larger and clipped)
-SPILLS = """() => [...document.querySelectorAll('.app *')].filter(el => {
+# a tab's neighbour is the next one shown: Movies is hidden without a Radarr (#132), and has no box
+SPILLS = """() => { const next = n => n && !n.checkVisibility() ? next(n.nextElementSibling) : n;
+  return [...document.querySelectorAll('.app *')].filter(el => {
   const own = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()), r = el.getBoundingClientRect();
   return (own || el.matches('a, button, input, select')) && el.checkVisibility() && !el.closest('.sr')
     && (r.left < -0.5 || r.right > innerWidth + 0.5 || el.matches('.tabbar a') && (r.height < 44 || el.scrollWidth > el.clientWidth
-      || r.right > el.nextElementSibling?.getBoundingClientRect().left + 0.5));
-}).map(el => `${el.tagName} ${el.textContent.trim().slice(0, 24)}`)"""
+      || r.right > next(el.nextElementSibling)?.getBoundingClientRect().left + 0.5));
+}).map(el => `${el.tagName} ${el.textContent.trim().slice(0, 24)}`); }"""
 
 
 def pressable(page: Page, locator) -> None:

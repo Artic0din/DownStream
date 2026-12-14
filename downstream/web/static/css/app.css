@@ -68,8 +68,8 @@ body { background: var(--bg); }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .material { background: var(--elevated); } }
 @media (prefers-reduced-transparency: reduce) { .material { background: var(--elevated); -webkit-backdrop-filter: none; backdrop-filter: none; } }
 .tabbar { position: absolute; z-index: 4; left: var(--s4); right: var(--s4); bottom: var(--s3); min-height: 62px; border-radius: 31px;
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 4px; }
-.tabbar a { position: relative; display: grid; place-items: center; align-content: center; gap: 2px; border-radius: 27px; color: var(--label-2);
+  display: flex; padding: 4px; }
+.tabbar a { flex: 1; position: relative; display: grid; place-items: center; align-content: center; gap: 2px; border-radius: 27px; color: var(--label-2);
   font: 500 var(--t-cap)/1.1 var(--font); text-align: center; overflow-wrap: anywhere; hyphens: auto; }
 .tabbar a .ic { width: 24px; height: 24px; }
 .tabbar a[aria-current] { color: var(--label); background: var(--control-2); font-weight: 600; }

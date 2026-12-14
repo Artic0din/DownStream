@@ -4,14 +4,15 @@ const NO_ANSWER = 'DownStream stopped answering. Check that it is running, then 
 const NOT_LOADED = 'This screen didn’t load. Try again.';
 export const LATE = Symbol('late');
 
-const SECTIONS = [['#/series', 'Series', 'series'], ['#/schedule', 'Schedule', 'cal'], ['#/downloads', 'Downloads', 'down',
+const SECTIONS = [['#/series', 'Series', 'series'], ['#/movies', 'Movies', 'play'], ['#/schedule', 'Schedule', 'cal'], ['#/downloads', 'Downloads', 'down',
   [['#/downloads/catchup', 'Catch-Up', 'catchup'], ['#/downloads/upgrades', 'Upgrades', 'up'], ['#/downloads/languages', 'Languages', 'lang'],
   ['#/downloads/stats', 'Stats', 'stats']]],
   ['#/services', 'Services', 'key', [['#/services/devices', 'Devices', 'chip']]], ['#/settings', 'Settings', 'gear']];
-const INBOX = ['#/inbox', 'Inbox', 'tray'];  // the sidebar's last place; on a phone, a button by Sync Now (the tab bar holds five)
+const INBOX = ['#/inbox', 'Inbox', 'tray'];  // the sidebar's last place; on a phone, a button by Sync Now
 const ROUTES = [
   [/^#\/series$/, 'Series', 'series.js', 'series.css'],
   [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js', 'detail.css'],
+  [/^#\/movies(?:\/(?<tmdb>\d+))?$/, 'Movies', 'movies.js', 'movies.css'],
   [/^#\/schedule$/, 'Schedule', 'schedule.js', 'schedule.css'],
   [/^#\/downloads(?:\/(?<view>waiting)|\/log\/(?<run>[\w-]+))?$/, 'Downloads', 'downloads.js', 'downloads.css'],
   [/^#\/downloads\/catchup$/, 'Catch-Up', 'catchup.js', 'catchup.css'],
@@ -332,6 +333,7 @@ function counts() {
   for (const link of app.querySelectorAll(':is(.side, .tabbar, .mbar) a')) {
     link.querySelector('.dot, .n')?.remove();
     const href = link.getAttribute('href'), name = link.textContent.trim(), w = need[href];
+    link.hidden = href === '#/movies' && !S?.config?.settings?.radarr_url;
     const n = !w && link.closest('.side') && plain[href];
     if (w || n) link.setAttribute('aria-label', w ? href === INBOX[0] ? `${name}, ${w} unread` : needing(name, w) : `${name}, ${n}`);
     else link.removeAttribute('aria-label');

@@ -3075,6 +3075,81 @@ async def hide_series(request):
     return web.json_response(await asyncio.to_thread(_apply_hide))
 
 
+async def movie_list(request):
+    """Radarr's movies, with where each stands and its setup here; radarr false when no Radarr is set up (#132)."""
+    coord = _coordinator(request)
+    url, key = movies.radarr_setup(coord)
+    if not url:
+        return web.json_response({"radarr": False, "movies": []})
+    try:
+        found = await asyncio.to_thread(movies.listing, url, key, coord)
+    except (requests.RequestException, ValueError) as e:
+        raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
+    return web.json_response({"radarr": True, "movies": found})
+
+
+MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|orig|all|best")
+
+
+def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int) -> dict:
+    """A movie's setup from the page, each value checked (400 on the first bad one)."""
+    where = f"movie {tmdb}"
+    service, title = str(body.get("service") or "").strip(), str(body.get("title") or "").strip()
+    if service:
+        check_service(service, known, where)
+    if title.startswith("-"):
+        raise web.HTTPBadRequest(text=f"The URL of {where} cannot start with '-'")
+    setup: dict = {"service": service, "title": title, "ladder": check_ladder_name(body.get("ladder"), ladders, where)}
+    for name in ("audio", "subtitles"):
+        given = body.get(name) or []
+        codes = [c for c in re.split(r"[,\s]+", given) if c] if isinstance(given, str) else given
+        if not isinstance(codes, list) or not all(isinstance(c, str) and MOVIE_LANGUAGE.fullmatch(c) for c in codes):
+            raise web.HTTPBadRequest(text=f"The {name} languages of {where} must be codes like en, fr")
+        setup[name] = list(dict.fromkeys(codes))
+    setup.update({flag: True for flag in ("hold", "skip") if body.get(flag) is True})
+    return movies.setup_of(setup)
+
+
+async def save_movie(request):
+    """A movie's service, page, ladder, languages, hold and skip: saved at once; its options stay as config.yaml has
+    them."""
+    if not (tmdb := int(request.match_info["tmdb"])):
+        raise web.HTTPBadRequest(text="A movie's TMDB id is a number above 0")
+    body, coord = await json_object(request), _coordinator(request)
+    known = await _run_ui_sync(_known_services_for_coord, coord)
+
+    def _apply() -> dict:
+        with _coord_config_lock(coord):  # not between a Save's read and its write
+            config = _coord_read_config(coord)
+            setup = checked_movie(body, known, config.get("quality_ladders") or [], tmdb)
+            films, kept = dict(config.get("movies") or {}), {}  # a key that is no TMDB id stays as it is
+            for same in [k for k in films if str(k) == str(tmdb)]:  # 603 and '603' are one film: merged, none lost
+                if isinstance(old := films.pop(same), dict):
+                    kept.update({k: v for k, v in old.items() if k not in movies.SETUP})
+            if entry := {**kept, **setup}:
+                films[tmdb] = entry
+            config["movies"] = films
+            _coord_write_config(coord, config)
+            return setup
+
+    return web.json_response(await asyncio.to_thread(_apply))
+
+
+async def download_movie(request):
+    """A movie downloaded now, or retried: matched again, a stop or a miss forgotten."""
+    try:
+        await _run_ui_sync(movies.download_now, int(request.match_info["tmdb"]), _coordinator(request))
+    except movies.NotNow as e:
+        raise web.HTTPConflict(text=str(e))
+    except sonarr_sync.Unmatched as e:
+        raise web.HTTPBadRequest(text=str(e))
+    except (requests.RequestException, ValueError) as e:
+        raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
+    except (EngineError, sonarr_sync.JobFailed, jobs.JobStoreError, OSError) as e:
+        raise web.HTTPBadGateway(text=no_credentials(e))
+    return web.json_response({"queued": True})
+
+
 async def test_notification(request):
     """A test message to each address given, one by one: what each one said."""
     saved = [t["url"] for t in sonarr_sync.notification_targets(read_config()["notifications"])]
@@ -14882,6 +14957,9 @@ UI_ROUTES = [
     web.get("/api/ui/config", saved_config),
     web.put("/api/ui/config", save_config),
     web.post("/api/hidden", hide_series),
+    web.get("/api/movies", movie_list),
+    web.put(r"/api/movies/{tmdb:\d{1,9}}", save_movie),
+    web.post(r"/api/movies/{tmdb:\d{1,9}}/download", download_movie),
     web.post("/api/notifications/test", test_notification),
     web.get("/api/notifications/sent", sent_notifications),
     web.post("/api/sync", start_sync),

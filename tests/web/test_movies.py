@@ -636,3 +636,277 @@ def test_without_radarr_nothing_is_asked_and_the_movies_survive_a_save_of_the_pa
     assert config["movies"] == {603: {"service": "RTLP", "title": "https://rtl/matrix"}}
     sync.CONFIG_STORE.write(config)
     assert yaml.safe_load(sync.CONFIG_FILE.read_text())["movies"][603]["title"] == "https://rtl/matrix"
+
+
+# ---- The page (#132): the list, a movie's setup, a download asked for by hand ----
+
+PROXY = "http://user:hunter2@proxy:3128"
+
+
+@responses.activate
+def test_the_page_lists_each_movie_where_it_stands_without_its_options(env, monkeypatch):
+    sync, movies, downloads, _, _ = env
+    set_config(
+        sync,
+        movies={
+            603: {"service": "RTLP", "title": "https://rtl/matrix", "options": {"--proxy": PROXY}, "audio": ["en"]},
+            604: {"service": "RTLP", "hold": True},
+            605: {"service": "RTLP"},
+            606: {"service": "RTLP"},
+        },
+    )
+    poster = {"coverType": "poster", "remoteUrl": "https://image/603.jpg"}
+    radarr_list(
+        [
+            {**MATRIX, "hasFile": True, "images": [poster]},
+            *({"id": i, "tmdbId": i, "title": f"M{i}", "monitored": True, "hasFile": False} for i in (604, 605, 606)),
+            {"id": 607, "tmdbId": 607, "title": "Not set up", "year": 2001, "monitored": False, "hasFile": False},
+        ]
+    )
+    movies.change_state(sync.COORDINATOR, 606, failed={"why": f"Radarr said {KEY}", "at": 1})
+    monkeypatch.setattr(movies, "active_movies", lambda coord: {605})
+    listed = {m["tmdbId"]: m for m in movies.listing(URL, KEY, sync.COORDINATOR)}
+    assert {t: (m["status"], m["why"]) for t, m in listed.items()} == {
+        603: ("imported", ""),
+        604: ("held", ""),
+        605: ("downloading", ""),
+        606: ("missing", "Radarr said •••"),  # Radarr's words, never its key
+        607: ("missing", ""),
+    }
+    assert listed[603]["setup"] == {"service": "RTLP", "title": "https://rtl/matrix", "audio": ["en"]}
+    assert listed[603]["poster"] == "https://image/603.jpg" and listed[607]["setup"] == {}
+    assert PROXY not in json.dumps(listed)
+    assert all({"options", "service_options"}.isdisjoint({**m, **m["setup"]}) for m in listed.values())
+
+
+@responses.activate
+def test_a_language_alone_is_a_list_and_a_failed_import_whose_file_waits_offers_a_retry(env):
+    sync, movies, downloads, _, _ = env
+    coord = sync.COORDINATOR
+    set_config(sync, movies={603: {"service": "RTLP", "audio": "en", "subtitles": "fr"}})  # as YAML may have them
+    radarr_list([{**MATRIX, "hasFile": False}])
+    waiting_file(downloads)
+    assert [(m["status"], m["why"], m["setup"]) for m in movies.listing(URL, KEY, coord)] == [
+        ("downloading", "", {"service": "RTLP", "audio": ["en"], "subtitles": ["fr"]})  # waits for Radarr's import
+    ]
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    responses.post(f"{URL}/api/v3/command", json={"id": 9}, status=201)
+    responses.get(f"{URL}/api/v3/command/9", json={"id": 9, "status": "failed", "message": "Permission denied"})
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, coord) is True
+    assert movies.waiting(603, downloads)
+    why = "Radarr's import failed: Permission denied"
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", why)]  # a Retry
+    movies.importing.add(603)  # the next sync hands it to Radarr again: downloading, not failed, meanwhile
+    try:
+        assert [m["status"] for m in movies.listing(URL, KEY, coord)] == ["downloading"]
+    finally:
+        movies.importing.discard(603)
+
+
+@responses.activate
+def test_a_retry_that_cant_start_keeps_the_last_failure(env, monkeypatch):
+    sync, movies, _, _, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    failed = {"why": "Radarr's import failed: Permission denied", "at": 1}
+    movies.change_state(coord, 603, failed=failed)
+    monkeypatch.setattr(movies, "dispatch", lambda request, c: None)
+    with pytest.raises(movies.NotNow, match="queued already"):
+        movies.download_now(603, coord)
+    assert movies.read_state(coord)["603"]["failed"] == failed
+
+
+def test_a_state_file_that_cant_be_read_now_is_never_written_over(env, monkeypatch):
+    sync, movies, _, _, _ = env
+    coord = sync.COORDINATOR
+    movies.change_state(coord, 603, failed={"why": "Radarr's import failed", "at": 1})
+    path, real = movies.state_path(coord), Path.read_text
+    before = path.read_bytes()
+
+    def unreadable(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(13, "The share is gone for a moment")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with pytest.raises(PermissionError):
+        movies.change_state(coord, 604, miss={"why": "Not found", "at": 1})
+    assert path.read_bytes() == before
+
+
+@responses.activate
+def test_a_movie_asked_for_by_hand_forgets_its_miss_and_starts_or_says_why_not(env, monkeypatch):
+    sync, movies, _, _, _ = env
+    coord = sync.COORDINATOR
+    responses.get(f"{URL}/api/v3/movie", json=[{**MATRIX, "hasFile": False}])
+    movies.change_state(coord, 603, miss={"at": time.time(), "why": "Not found", "for": ["RTLP", "https://rtl/matrix"]})
+    sent = []
+    done = __import__("threading").Thread(target=lambda: None)
+    done.start()
+    monkeypatch.setattr(movies, "dispatch", lambda request, c: sent.append(request) or done)
+    movies.download_now(603, coord)
+    for thread in list(coord.sync_threads):
+        thread.join(10)
+    assert [r.effective_options["radarr_tmdb"] for r in sent] == [603]
+    assert "miss" not in movies.read_state(coord)["603"]
+
+    monkeypatch.setattr(movies, "dispatch", lambda request, c: None)
+    with pytest.raises(movies.NotNow, match="queued already"):
+        movies.download_now(603, coord)
+    monkeypatch.setattr(movies, "active_movies", lambda c: {603})
+    with pytest.raises(movies.NotNow, match="downloading already"):
+        movies.download_now(603, coord)
+    with pytest.raises(movies.NotNow, match="Pick a service"):
+        movies.download_now(604, coord)
+    responses.replace(responses.GET, f"{URL}/api/v3/movie", json=[{**MATRIX, "hasFile": True}])
+    with pytest.raises(movies.NotNow, match="already has The Matrix"):
+        movies.download_now(603, coord)
+
+
+@pytest.fixture
+def page(env, monkeypatch):
+    """web.py over the env, its Radarr set up, with a password to sign in with."""
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    import downstream.web.web as web
+
+    sync, movies, *_ = env
+    web = importlib.reload(web)
+    config = web.read_config()
+    radarr_set = {**config["settings"], "radarr_url": URL, "radarr_api_key": KEY}
+    web.write_config(
+        {**config, "settings": radarr_set, "auth": {"password": web.hash_password("pw-for-tests"), "secret": "s" * 64}}
+    )
+
+    def run(steps):
+        async def go():
+            async with TestClient(TestServer(web.app)) as browser, TestClient(TestServer(web.app)) as script:
+                return await steps(web, browser, script)
+
+        return asyncio.run(go())
+
+    return web, run
+
+
+PAGE = {"X-DownStream": "1"}
+
+
+@responses.activate
+def test_the_movie_routes_need_a_signed_in_page_never_an_api_key(page):
+    web, run = page
+    radarr_list([{**MATRIX, "hasFile": False}])
+
+    async def steps(web, browser, script):
+        calls = (("get", "/api/movies"), ("put", "/api/movies/603"), ("post", "/api/movies/603/download"))
+        anonymous = [(await getattr(script, m)(p, headers=PAGE, json={})).status for m, p in calls]
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        key = (await (await browser.post("/api/api-key/new", headers=PAGE, json={"password": "pw-for-tests"})).json())[
+            "key"
+        ]
+        keyed = [(await getattr(script, m)(p, headers={"X-Api-Key": key}, json={})).status for m, p in calls]
+        listed = await browser.get("/api/movies", headers=PAGE)
+        return anonymous, keyed, listed.status, await listed.text()
+
+    anonymous, keyed, status, text = run(steps)
+    assert anonymous == [401, 401, 401] and keyed == [401, 401, 401]
+    assert status == 200 and "The Matrix" in text and KEY not in text
+
+
+@responses.activate
+def test_a_movies_setup_is_checked_and_saved_at_once_keeping_its_options(page, monkeypatch):
+    web, run = page
+    sync = web.sonarr_sync
+    set_config(sync, movies={603: {"service": "RTLP", "title": "https://rtl/matrix", "options": {"--proxy": PROXY}}})
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        replies = [
+            await browser.put("/api/movies/603", headers=PAGE, json=body)
+            for body in ({"service": "NOPE"}, {"ladder": "nope"}, {"audio": ["e n"]}, {"title": "-x"})
+        ]
+        bad = [(r.status, await r.text()) for r in replies]
+        saved = await browser.put(
+            "/api/movies/603",
+            headers=PAGE,
+            json={"service": "RTLP", "title": " https://rtl/m2 ", "audio": "en, fr", "hold": True, "skip": "yes"},
+        )
+        new = await (await browser.put("/api/movies/700", headers=PAGE, json={"service": "RTLP"})).json()
+        cleared = await (await browser.put("/api/movies/700", headers=PAGE, json={})).json()
+        refused = await browser.post("/api/movies/604/download", headers=PAGE)
+        return bad, saved.status, await saved.json(), new, cleared, refused.status, await refused.text()
+
+    bad, status, saved, new, cleared, refused, why = run(steps)
+    assert [status for status, _ in bad] == [400] * 4
+    words = [text for _, text in bad]
+    assert ["Unknown service" in words[0], "quality ladder nope" in words[1], "languages" in words[2]] == [True] * 3
+    assert "'-'" in words[3]
+    assert status == 200 and saved == {
+        "service": "RTLP",
+        "title": "https://rtl/m2",
+        "audio": ["en", "fr"],
+        "hold": True,
+    }
+    films = yaml.safe_load(sync.CONFIG_FILE.read_text())["movies"]
+    assert films[603] == {**saved, "options": {"--proxy": PROXY}}  # set in config.yaml, kept
+    assert (new, cleared) == ({"service": "RTLP"}, {}) and 700 not in films
+    assert (refused, why) == (409, "Pick a service for this movie first")
+
+
+@responses.activate
+def test_a_movies_setup_keeps_keys_that_are_no_id_and_merges_the_same_id_written_twice(page):
+    web, run = page
+    sync = web.sonarr_sync
+    config = yaml.safe_load(sync.CONFIG_FILE.read_text())
+    config.pop("movies", None)
+    films = f"""movies:
+  the-matrix: {{service: RTLP}}
+  603: {{service: RTLP, options: {{"--proxy": {json.dumps(PROXY)}}}}}
+  '603': {{service_options: {{profile: kids}}}}
+"""  # 603 and '603': one film written twice, by hand
+    sync.CONFIG_FILE.write_text(yaml.safe_dump(config, sort_keys=False) + films, encoding="utf-8")
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        saved = await browser.put("/api/movies/603", headers=PAGE, json={"service": "RTLP", "title": "https://rtl/m2"})
+        return saved.status, await saved.json()
+
+    assert run(steps) == (200, {"service": "RTLP", "title": "https://rtl/m2"})
+    assert yaml.safe_load(sync.CONFIG_FILE.read_text())["movies"] == {
+        "the-matrix": {"service": "RTLP"},
+        603: {
+            "service": "RTLP",
+            "title": "https://rtl/m2",
+            "options": {"--proxy": PROXY},
+            "service_options": {"profile": "kids"},
+        },
+    }
+
+
+def test_a_movies_setup_is_saved_on_the_requests_own_coordinator(page, tmp_path):
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web, _ = page
+    coord = web.JobCoordinator(data_dir=tmp_path / "alt")
+    coord.set_engine(web.sonarr_sync.ENGINE)  # the fake Downloader, which lists RTLP
+    auth = {"password": web.hash_password("another-horse-battery"), "secret": "c" * 64}
+    coord.config_store.write(
+        {"auth": auth, "settings": {}, "movies": {603: {"service": "RTLP"}}},
+        writer=web.write_atomic,
+        serializer=web._dump_config_preserving_comments,
+    )
+    default_movies = web.read_config()["movies"]
+
+    async def go():
+        async with TestClient(TestServer(web.build_app(coordinator=coord, register_loops=False))) as client:
+            cookies = {web.SESSION_COOKIE: web.session_value(coord.config_store.read_auth())}
+            body = {"service": "RTLP", "title": "https://rtl/m2"}
+            saved = await client.put("/api/movies/603", headers=PAGE, cookies=cookies, json=body)
+            return saved.status, await saved.json()
+
+    assert asyncio.run(go()) == (200, {"service": "RTLP", "title": "https://rtl/m2"})
+    assert web.read_config(coord)["movies"] == {603: {"service": "RTLP", "title": "https://rtl/m2"}}
+    assert web.read_config()["movies"] == default_movies  # the process's own config is left as it was

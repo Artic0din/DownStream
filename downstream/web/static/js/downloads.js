@@ -14,7 +14,7 @@ const videoTag = v => v ? [v.quality && `${v.quality}p`, { AVC: 'H.264', HEVC: '
 
 /* ---------- Words and figures ---------- */
 const gb = (bytes, digits = 1) => (bytes / 1e9).toFixed(digits);
-const name = c => `${c.series} ${c.sxxeyy}`;
+const name = c => `${c.series} ${c.sxxeyy}`.trim();  // a movie has no SxxEyy
 const note = key => S.err[key] ? `<p class="fnote bad">${ic('alert')}${esc(S.err[key])}</p>` : '';
 const lazy = src => img(src, '', 'decoding="async" loading="lazy"');
 const art = c => library?.series.find(s => s.tvdbId === c.tvdbId) || {};
@@ -64,7 +64,7 @@ function stage(key, c, icon, who, service, text, rest) {
   return `<section class="stage card ask" aria-labelledby="${key}" data-key="${key}">${backdrop
     ? `<div class="amb" aria-hidden="true" data-key="amb">${lazy(backdrop)}</div>` : ''}${a.fanart ? `<div class="band" data-key="band">${lazy(a.fanart)}</div>` : ''}
     <div class="copy" data-key="copy"><div class="who">${glyph('warn', icon)}${who}</div>
-    <div class="ttl"><b>${esc(c.series)}</b> · ${epLine(c.sxxeyy, c.title)} · ${esc(svc(service))}</div>
+    <div class="ttl"><b>${esc(c.series)}</b> · ${[epLine(c.sxxeyy, c.title), esc(svc(service))].filter(Boolean).join(' · ')}</div>
     <h2 class="q ${[...text].length > 90 ? 'long' : ''}" id="${key}">${esc(text)}</h2>${rest}<div class="acts"><button class="btn" type="button"
     data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}Stop</button></div>${note(`s:${c.id}`)}</div></section>`;
 }
@@ -111,7 +111,7 @@ function queue(waiting) {
   const jobs = batches.map(batch => {
     const cs = held.filter(c => c.batch === batch), all = S.runs.filter(c => c.batch === batch), why = PAUSED_BY[cs[0].pause?.code]?.(cs[0]), rec = recovery(cs[0]);
     return `<div class="job small" data-key="p:${esc(batch)}">${thumb(cs[0])}<div><div class="t">${esc(cs[0].series)}</div>
-      <div class="s">${cs.map(c => esc(c.sxxeyy)).join(', ')} · ${all.filter(c => c.outcome === 'downloaded').length} of ${all.length} done</div>
+      <div class="s">${epLine(cs.map(c => c.sxxeyy).filter(Boolean).join(', '), `${all.filter(c => c.outcome === 'downloaded').length} of ${all.length} done`)}</div>
       ${why ? `<div class="status warn">${glyph('warn', 'pause')}${esc(why)}</div>` : ''}${rec ? `<div class="job-acts">${rec}</div>` : ''}${note(`r:${batch}`)}${note(`js:${batch}`)}</div>
       <div class="tb-acts"><button class="btn sm" type="button" data-resume="${esc(batch)}" aria-label="Resume ${esc(cs[0].series)}">${ic('play', 'fill')}Resume</button>
       <button class="icon-btn" type="button" data-job-stop="${esc(batch)}" aria-label="Stop ${esc(cs[0].series)} job">${ic('stop', 'fill')}</button></div></div>`;
@@ -165,7 +165,7 @@ const historyRows = (history, open) => history.map(h => {
     : `<span class="num">${when(h.ended || h.started)}</span>`;
   return `<div class="cell hrow ${sel ? 'sel' : ''}" data-key="h:${esc(h.id)}">${glyph(`${cls} lg`, icon)}<a class="t"
     href="#/downloads/log/${esc(h.id)}" ${sel ? 'aria-current="true"' : ''}>${esc(h.series)}
-    <span class="s ${cls === 'bad' ? 'bad' : ''} clamp2">${esc(h.sxxeyy)} · ${esc(text(h))}</span></a><div class="trail">${trailBtn}${ic('chev', 'chev')}</div>
+    <span class="s ${cls === 'bad' ? 'bad' : ''} clamp2">${epLine(h.sxxeyy, text(h))}</span></a><div class="trail">${trailBtn}${ic('chev', 'chev')}</div>
     ${note(`h:${h.id}`)}${note(`rq:${h.id}`)}</div>${sel ? `<div class="logp" data-key="l:${esc(h.id)}">${logActs(h)}${logBox(h)}</div>` : ''}`;
 }).join('');
 const label = i => `${i.series || art(i).title || ''} ${i.sxxeyy}`.trim();
@@ -228,7 +228,7 @@ function logScreen(h) {
     ? empty('down', 'No Log', 'This run is no longer in the history.') : skeleton(1)}`;
   const [icon, cls, text] = out(h);
   return `${back}<div class="titlebar"><div><h1 class="large" id="view-h" tabindex="-1">${esc(h.series)}</h1><div class="status ${cls}">
-    ${glyph(cls, icon)}${esc(h.sxxeyy)} · ${esc(h.outcome === 'failed' ? 'Failed' : text(h))} · ${when(h.ended || h.started)}</div></div>
+    ${glyph(cls, icon)}${epLine(h.sxxeyy, h.outcome === 'failed' ? 'Failed' : text(h))} · ${when(h.ended || h.started)}</div></div>
     ${again(h) ? retryButton(h) : ''}</div>${note(`h:${h.id}`)}<div class="group">${logActs(h, false)}${logBox(h)}</div>`;
 }
 const waitingScreen = () => back + waitingRegion(S.leftovers.length ? `<div class="group">${leftoverRows()}</div>`
