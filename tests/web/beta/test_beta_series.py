@@ -1230,3 +1230,13 @@ def test_a_series_name_is_not_drawn_as_the_downstream_wordmark(downstream, tmp_p
     expect(screen.locator(".feature #ft-h")).to_have_css("mask-image", "none")
     screen.goto(f"{server.url}/#/series/900001")
     expect(screen.locator(".hero #view-h")).to_have_css("mask-image", "none")
+
+
+def test_combined_file_preview(downstream, tmp_path, screen):
+    config = configured(tmp_path)
+    config["series"][900001]["episode_map"] = {"S01E04": "S01E03", "S01E02": "S01E01.2"}
+    opened(downstream, tmp_path, screen, "/900001/episodes", config)
+    for episode_id in (1003, 1004):
+        expect(screen.locator(f'[data-ep="{episode_id}"]')).to_contain_text("S01E03-E04")
+    expect(on_screen(screen, "S01E01-E02")).to_have_count(0)
+    assert_accessible(screen)

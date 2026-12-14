@@ -564,6 +564,8 @@ class JobChild:
     submission: Submission | None = None
     attempt_backend: str | None = None
     attempt_history: tuple[str, ...] = ()
+    covered_items: tuple[str, ...] = ()
+    coverage_owner: bool = False
 
     def __post_init__(self) -> None:
         _strip_fields(self, id=self.id, attempt_job_id=self.attempt_job_id)
@@ -586,6 +588,11 @@ class JobChild:
     def to_dict(self) -> dict[str, object]:
         record = asdict(self)
         record["attempt_history"] = list(self.attempt_history)
+        if self.covered_items:
+            record["covered_items"] = list(self.covered_items)
+        else:
+            record.pop("covered_items")
+            record.pop("coverage_owner")
         record.pop("submission")
         if self.attempt_backend is None:
             record.pop("attempt_backend")
@@ -607,6 +614,8 @@ class JobChild:
             Submission.from_dict(submission) if submission is not None else None,
             _optional(child.get("attempt_backend"), str),
             tuple(_expect(v, str) for v in _sequence(child.get("attempt_history", []))),
+            tuple(_expect(v, str) for v in _sequence(child.get("covered_items", []))),
+            _expect(child.get("coverage_owner", False), bool),
         )
 
 
@@ -988,6 +997,29 @@ def _reconcile_child(child: JobChild, result: AttemptStatus | AttemptObservation
     return child
 
 
+def _propagate_combined_outcome(children: Sequence[JobChild], updated: JobChild) -> list[JobChild]:
+    """Propagate a combined-attempt terminal outcome from its owner to waiting sibling items."""
+    if not (updated.coverage_owner and updated.state in TERMINAL_CHILD_STATES):
+        return list(children)
+    return [
+        replace(
+            peer,
+            state=updated.state,
+            failure=updated.failure,
+            covered_items=updated.covered_items,
+            coverage_owner=False,
+        )
+        if peer.request.id in updated.covered_items
+        and (
+            peer.state == "waiting"
+            or (updated.state == "completed" and peer.state == "failed" and peer.covered_items == updated.covered_items)
+        )
+        and not (peer.attempt_job_id or peer.submission)
+        else peer
+        for peer in children
+    ]
+
+
 def _existing_admission(
     active: Sequence[DownstreamJob], request: NormalizedJobRequest
 ) -> AlreadyQueued | Refused | None:
@@ -1012,7 +1044,9 @@ def _check_active_jobs(
         }
     for job in active:
         for child in job.children:
-            if child.request.id in requested and child.state == "failed":
+            if child.state == "failed" and (
+                child.request.id in requested or requested.intersection(child.covered_items)
+            ):
                 return Refused(
                     "active_failed_child",
                     f"{child.request.label} failed in active job {job.id}. Retry that item in Activity.",
@@ -1027,7 +1061,8 @@ def _check_active_jobs(
         labels = [
             child.request.label
             for child in job.children
-            if child.state != "cancelled" and child.request.id in requested
+            if child.state != "cancelled"
+            and (child.request.id in requested or requested.intersection(child.covered_items))
         ]
         if labels:
             return Refused(
@@ -1456,12 +1491,37 @@ class JobStore:
                 "Job item is not active",
             )
             children[children.index(child)] = updated
+            children = _propagate_combined_outcome(children, updated)
             hold = document.holds(job) or bool(paused)
             failure = updated.failure
             state = derive_job_state(children, paused=hold or bool(failure and failure.scope == "shared"))
             return replace(job, children=tuple(children), state=state)
 
         return self._change_job(job_id, update, now)
+
+    def claim_episodes(self, job_id: str, item_id: str, episode_ids: Collection[int]) -> DownstreamJob:
+        """Reserve all IDs for one combined file before starting its first attempt."""
+
+        def claim(child: JobChild, document: StoreDocument) -> JobChild:
+            job = next(j for j in document.jobs if j.id == job_id)
+            keys = tuple(sorted({episode_item(job.request.sonarr, i).id for i in episode_ids}))
+            _require(child.request.id in keys and len(keys) > 1, "Invalid combined episode claim")
+            if child.covered_items and child.covered_items != keys:
+                raise AttemptConflict("The combined episode mapping changed")
+            for other in document.jobs:
+                if other.state not in ACTIVE_JOB_STATES:
+                    continue
+                for peer in other.children:
+                    if peer.id == child.id or peer.state not in ACTIVE_CHILD_STATES:
+                        continue
+                    overlap = not set(keys).isdisjoint(peer.covered_items)
+                    if (overlap and (other.id != job_id or peer.coverage_owner)) or (
+                        peer.request.id in keys and (peer.attempt_job_id or peer.submission)
+                    ):
+                        raise AttemptConflict("Another download owns this combined episode")
+            return replace(child, covered_items=keys, coverage_owner=True)
+
+        return self._change_child(job_id, item_id, claim)
 
     def set_child_submission(self, job_id: str, item_id: str, submission: Submission | None) -> DownstreamJob:
         return self._change_child(job_id, item_id, lambda child, _: replace(child, submission=submission))
@@ -1740,7 +1800,11 @@ class JobStore:
             records = []
             held = dict.fromkeys(document.paused_job_ids)
             for job in document.jobs:
-                children = tuple(apply(job.id, c) for c in job.children)
+                updated_list = [apply(job.id, c) for c in job.children]
+                changed = [child for child, prior in zip(updated_list, job.children) if child != prior]
+                for child in changed:
+                    updated_list = _propagate_combined_outcome(updated_list, child)
+                children = tuple(updated_list)
                 if job.state in ACTIVE_JOB_STATES and children != job.children:
                     shared_failure = any(
                         child.failure_scope == "shared" and child != prior
@@ -1945,7 +2009,7 @@ def _retry_job(
         bool(selected) and (item_ids is None or len({c.id for c in selected}) == len(item_ids)),
         "Job items are not eligible to retry",
     )
-    selected_ids = {child.request.id for child in selected}
+    selected_ids = {key for child in selected for key in (child.request.id, *child.covered_items)}
     active = [other for other in document.jobs if other.id != job.id and other.state in ACTIVE_JOB_STATES]
     conflict = _check_active_jobs(
         active,
@@ -1962,6 +2026,8 @@ def _retry_job(
             attempt_job_id=None,
             failure=None,
             interruption_count=0,
+            covered_items=(),
+            coverage_owner=False,
         )
         if child in selected
         else child
@@ -1971,7 +2037,7 @@ def _retry_job(
     if effective_options is not None and not request.direct:
         options = request.runtime_options()
         overrides = _object(options.get("item_options", {}))
-        for item_id in selected_ids:
+        for item_id in {child.request.id for child in selected}:
             overrides[item_id] = {**effective_options}
         options["item_options"] = overrides
         request = replace(request, effective_options=options)

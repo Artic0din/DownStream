@@ -1999,3 +1999,74 @@ def test_long_season_selectors(episode):
     assert jobs.direct_selector(code.lower()) == code
     assert web.check_programme_map({code: "programme"}, "show") == {code: "programme"}
     assert web.sonarr_sync.service_episode({}, 2024, episode) == code
+
+
+def test_combined_claim_survives_reload_and_completes_siblings_together(store, tmp_path):
+    one, two, three = [jobs.episode_item(None, i) for i in range(1, 4)]
+    request = replace(REQUEST, items=(one, two))
+    assert store.admit(request, job_id=BATCH).outcome == "added"
+    store.claim_episodes(BATCH, one.id, [1, 2, 3])
+    restored = jobs.JobStore(tmp_path / "jobs.json")
+    assert restored.admit(replace(REQUEST, items=(three,))).outcome == "refused"
+    other = replace(REQUEST, items=(jobs.episode_item("other", 3),), sonarr="other")
+    assert restored.admit(other).outcome == "added"
+    job = restored.complete_child(BATCH, one.id)
+    assert [child.state for child in job.children] == ["completed", "completed"]
+    assert restored.admit(replace(REQUEST, items=(three,))).outcome == "added"
+
+
+def test_combined_claim_rejects_another_owner(store):
+    one, two = [jobs.episode_item(None, i) for i in (1, 2)]
+    assert store.admit(replace(REQUEST, items=(one,)), job_id=BATCH).outcome == "added"
+    assert store.admit(replace(REQUEST, items=(two,)), job_id="other").outcome == "added"
+    store.claim_episodes(BATCH, one.id, [1, 2])
+    with pytest.raises(jobs.AttemptConflict):
+        store.claim_episodes("other", two.id, [1, 2])
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_combined_retry_has_only_one_attempt_owner(store, bulk):
+    one, two = [jobs.episode_item(None, i) for i in (1, 2)]
+    request = replace(REQUEST, items=(one, two))
+    store.admit(request, job_id=BATCH)
+    store.claim_episodes(BATCH, one.id, [1, 2])
+    job = store.fail_child(BATCH, one.id, jobs.FailureClassification("child", "title"))
+    assert [child.state for child in job.children] == ["failed", "failed"]
+    if bulk:
+        store.retry_failed(BATCH)
+    else:
+        store.retry_item(BATCH, two.id)
+    store.claim_episodes(BATCH, two.id, [1, 2])
+    with pytest.raises(jobs.AttemptConflict):
+        store.claim_episodes(BATCH, one.id, [1, 2])
+    job = store.complete_child(BATCH, two.id)
+    assert [child.state for child in job.children] == ["completed", "completed"]
+
+
+def test_combined_retry_can_reselect_after_mapping_correction(store):
+    one, two = [jobs.episode_item(None, i) for i in (1, 2)]
+    store.admit(replace(REQUEST, items=(one, two)), job_id=BATCH)
+    store.claim_episodes(BATCH, one.id, [1, 2])
+    store.fail_child(BATCH, one.id, jobs.FailureClassification("child", "title"))
+    job = store.retry_item(BATCH, two.id)
+    assert not job.find_child(two.id).covered_items
+    store.claim_episodes(BATCH, two.id, [2, 3])
+    job = store.complete_child(BATCH, two.id)
+    assert [c.state for c in job.children] == ["failed", "completed"]
+
+
+@pytest.mark.parametrize(("observed_status", "expected_state"), [("failed", "failed"), ("cancelled", "stopped")])
+def test_reconcile_startup_propagates_combined_terminal_outcome_to_siblings(
+    store, tmp_path, observed_status, expected_state
+):
+    one, two = [jobs.episode_item(None, i) for i in (101, 102)]
+    store.admit(replace(REQUEST, items=(one, two)), job_id=BATCH)
+    store.claim_episodes(BATCH, one.id, [101, 102])
+    store.start_child_attempt(BATCH, one.id, "attempt-1")
+    (job,) = store.reconcile_startup(lambda *_: jobs.AttemptObservation(observed_status, attempt_id="attempt-1"))
+    assert [child.state for child in job.children] == [expected_state, expected_state]
+    assert job.children[1].coverage_owner is False
+    assert job.children[1].covered_items == job.children[0].covered_items
+    assert job.state in jobs.TERMINAL_JOB_STATES
+    reloaded = jobs.JobStore(tmp_path / "jobs.json").get_job(BATCH)
+    assert [child.state for child in reloaded.children] == [expected_state, expected_state]

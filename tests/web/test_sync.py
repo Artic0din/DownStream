@@ -260,6 +260,74 @@ def commands():
 
 
 @responses.activate
+def test_two_sonarr_episodes_in_one_service_episode_share_one_file(tmp_path, monkeypatch):
+    """Paw Patrol S13 on Canal+: its S13E01 is Sonarr's S13E01 and S13E02, its S13E02 Sonarr's S13E03 and S13E04."""
+    sync = load(tmp_path, monkeypatch)
+    (tmp_path / "config.yaml").write_text(
+        f"series:\n  272472: {{service: MLT, title: https://canal/paw, since: '{SINCE}', "
+        "episode_map: {S13E02: S13E01, S13E03: S13E02, S13E04: S13E02}}\n"
+    )
+    records = [episode(272472, 13, n, title="Paw Patrol") for n in (1, 2, 3, 4)]
+    responses.get(f"{SONARR}/api/v5/calendar", json=records)
+    responses.get(f"{SONARR}/api/v5/episode", json=records)  # the series' episodes, to find who shares a number
+    responses.post(f"{SONARR}/api/v5/command", json={"id": 1})
+    responses.get(f"{SONARR}/api/v5/command/1", json={"status": "completed"})
+
+    def imported(request):
+        episode_id = int(request.url.rsplit("/", 1)[-1])
+        file_id = next((900 + n for n, cmd in enumerate(commands()) if episode_id in cmd["files"][0]["episodeIds"]), 0)
+        return 200, {}, json.dumps({"hasFile": bool(file_id), "episodeFileId": file_id})
+
+    responses.add_callback(responses.GET, re.compile(re.escape(SONARR) + r"/api/v5/episode/\d+$"), callback=imported)
+    monkeypatch.setattr(sync, "IMPORT_RETRY_WAIT", 0)
+    sonarr_sees_folder()
+
+    def dl(out, wanted):
+        out.mkdir()
+        (out / f"Paw.Patrol.{wanted}.Galinetta.FRENCH-GROUP.mkv").touch()
+
+    calls = []
+    use_tools(monkeypatch, sync, fake_tools(calls, dl, {}))
+    assert sync.main() == 0
+    assert wanted(calls) == ["S13E01", "S13E02"]  # once each, not once per Sonarr episode
+    imports = [(tuple(c["files"][0]["episodeIds"]), Path(c["files"][0]["path"]).name) for c in commands()]
+    assert [ids for ids, _ in imports] == [(1301, 1302), (1303, 1304)]  # one file for both episodes
+    assert [name for _, name in imports] == [
+        "Paw.Patrol.S13E01-E02.Galinetta.FRENCH-GROUP.mkv",
+        "Paw.Patrol.S13E03-E04.Galinetta.FRENCH-GROUP.mkv",
+    ]
+
+
+@responses.activate
+def test_only_episodes_sent_to_the_same_number_go_together(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    responses.get(f"{SONARR}/api/v5/episode", json=[episode(1, 13, n) for n in (1, 2, 3)])
+    show = {"episode_map": {"S13E02": "S13E01", "S34E06": "S29E05.2"}}
+    ids = lambda s, n: [e["id"] for e in sync.same_service_episode(show, episode(1, s, n))]
+    assert ids(13, 1) == ids(13, 2) == [1301, 1302]  # E01 by its own number, E02 by the table
+    assert ids(13, 3) == [1303]
+    assert ids(34, 6) == [3406]  # a part is not the whole episode
+    assert len(responses.calls) == 2  # Sonarr asked only when two share a number
+    responses.replace(responses.GET, f"{SONARR}/api/v5/episode", json=[episode(1, 13, n) for n in (6, 9, 10)])
+    show = {"episode_map": {"S13E09": "S13E06", "S13E10": "S13E06"}}  # a download's own numbering, Paw Patrol on Canal+
+    assert ids(13, 9) == [1309, 1310]  # Sonarr's E06, the service's E06 by its number alone, is not one of them
+
+
+@responses.activate
+def test_an_import_by_hand_of_one_file_for_two_episodes_gives_it_to_both(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "downloader-272472-S13E01"
+    out.mkdir()
+    (out / "Paw.Patrol.S13E01-E02.Galinetta.FRENCH-GROUP.mkv").touch()
+    responses.get(f"{SONARR}/api/v5/series", json=[{"id": 7, "title": "Paw Patrol", "tvdbId": 272472}])
+    responses.get(f"{SONARR}/api/v5/episode", json=[{**episode(272472, 13, n), "series": None} for n in (1, 2, 3)])
+    sonarr_imports()
+    sonarr_sees_folder()
+    sync.import_into_sonarr(out, "", 272472, 13, 1)
+    assert commands()[0]["files"][0]["episodeIds"] == [1301, 1302]
+
+
+@responses.activate
 def test_downloads_mapped_episodes_and_imports_them_by_id(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     records = [
@@ -5780,7 +5848,7 @@ def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypa
     monkeypatch.setattr(
         sync,
         "apply_ladder",
-        lambda show, config, request, engine=None: (
+        lambda show, config, request, engine=None, listed_fallback=None: (
             asked.append(
                 (sync.instance() or {}).get("name"),
             )
@@ -9291,6 +9359,24 @@ def test_a_ladder_that_trusts_its_steps_tries_a_codec_the_listing_lacks(tmp_path
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert [(d["quality"], d["vcodec"], d["range"]) for d in downloads] == [([1080], ["AV1"], ["SDR"])]
+    # an unlisted step above a listed one goes first: H.265, not the H.264 step under it
+    config["quality_ladders"][0]["steps"] = [
+        {"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080},
+        {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080},
+    ]
+    sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    assert downloads[-1]["vcodec"] == ["HEVC"]
+
+    def missing_track(payload, run=None):
+        downloads.append(payload)
+        if payload["vcodec"] == ["HEVC"]:
+            raise sync.JobFailed("Download failed: Show: There's no HEVC Video Track...", error_code="DOWNLOAD_ERROR")
+
+    monkeypatch.setattr(sync, "run_job_retrying", missing_track)
+    sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    assert [d["vcodec"] for d in downloads[-2:]] == [["HEVC"], ["AVC"]]
+    del downloads[1:]
+    config["quality_ladders"][0]["steps"] = [{"codec": "AV1", "range": "SDR", "min": 1080, "max": 1080}]
     del config["quality_ladders"][0]["blind"]
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert len(downloads) == 1  # without it: nothing outside what the service lists
@@ -13166,3 +13252,160 @@ def test_resume_rechecks_the_listing_before_reporting_a_conflict(tmp_path, monke
     else:
         assert sync.wrong_number(show, ep, "S01E01", run) is None
     assert len(calls) == (1 if change == "replaced" else 2)
+
+
+@responses.activate
+@pytest.mark.parametrize("case", ["worse", "changed", "missing", "different", "same", "equal", "both_equal"])
+def test_combined_import_checks_every_file(tmp_path, monkeypatch, case):
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "combined"
+    out.mkdir()
+    (out / "Show.S01E01-E02.mkv").touch()
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    if case == "changed":
+        second["checkedFileId"] = 17
+    sonarr_sees_folder()
+    responses.post(f"{SONARR}/api/v5/command", json={"id": 1})
+    responses.get(f"{SONARR}/api/v5/command/1", json={"status": "completed"})
+    for n, result in ((101, 88), (102, {"missing": 0, "different": 89}.get(case, 88))):
+        old = 16 if case == "both_equal" or n == 102 and case in ("worse", "changed", "equal") else 0
+        for file_id in (old, result):
+            responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": bool(file_id), "episodeFileId": file_id})
+    responses.get(
+        f"{SONARR}/api/v5/episodefile/16",
+        json={"quality": {"quality": {"id": 4 if case == "worse" else 3, "name": "Existing"}}},
+    )
+    responses.get(f"{SONARR}/api/v5/qualityprofile/1", json={"items": [{"quality": {"id": 3}}, {"quality": {"id": 4}}]})
+    monkeypatch.setattr(sync, "IMPORT_RETRY_WAIT", 0)
+
+    def run():
+        sync.import_episode(first, out, replace=case == "changed", covered=[first, second])
+
+    if case in ("worse", "changed", "both_equal"):
+        with pytest.raises(sync.FileChanged if case == "changed" else sync.Kept):
+            run()
+        assert commands() == []
+    else:
+        if case in ("same", "equal"):
+            run()
+        else:
+            with pytest.raises(RuntimeError, match="combined"):
+                run()
+        assert [c["files"][0]["episodeIds"] for c in commands()] == [[101, 102]]
+
+
+def test_combined_episode_lock_reserves_every_member(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    a, b = tmp_path / "a", tmp_path / "b"
+    with sync.episode_lock(a, covered=[b]) as first:
+        assert first
+        with sync.episode_lock(b) as duplicate:
+            assert not duplicate
+    with sync.episode_lock(b) as second:
+        assert second
+        with sync.episode_lock(a, covered=[b]) as conflict:
+            assert not conflict
+        with sync.episode_lock(a) as free:
+            assert free
+
+
+@pytest.mark.parametrize("service", "AMZN ATVP AUBC BINGE DSNP HAYU HMAX NF NINE PMTP SBS SEVEN STAN TEN".split())
+def test_listed_video_remains_default_for_every_service(tmp_path, monkeypatch, service):
+    sync = load(tmp_path, monkeypatch)
+    ladder = {
+        "name": "HD",
+        "steps": [{"codec": codec, "range": "SDR", "min": 1080, "max": 1080} for codec in ("HEVC", "AVC")],
+    }
+    tracks = [{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}]}]
+    request, fallback = {}, {}
+    assert sync.apply_ladder_tracks({"service": service}, request, ladder, tracks, fallback) == 2
+    assert request == {"vcodec": ["AVC"], "quality": [1080], "range": ["SDR"]}
+    assert fallback == {}
+
+
+@responses.activate
+@pytest.mark.parametrize("waiting", [False, True])
+def test_combined_one_off_numbering_checks_sibling_before_downloading(tmp_path, monkeypatch, waiting):
+    sync = load(tmp_path, monkeypatch)
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    calls = []
+    use_tools(monkeypatch, sync, fake_tools(calls, lambda *_: None, {}))
+    if waiting:
+        out = sync.episode_folder(second)
+        out.mkdir()
+        (out / "Show.S01E01-E02.mkv").touch()
+    config = {"series": {111: {"service": "RTLP", "title": "https://rtl/show"}}}
+    sync.sync(config, {}, [first, second], manual=True, kind="manual", numbering={"episode_map": {"S01E02": "S01E01"}})
+    assert wanted(calls) == ([] if waiting else ["S01E01"])
+    assert "episode_map" not in config["series"][111]
+
+
+@responses.activate
+def test_combined_jobs_wait_for_first_owner_before_claiming(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    store = sync.job_store()
+    for batch, item in (("a", 101), ("b", 102)):
+        store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, item),), {}), job_id=batch)
+    store.claim_episodes("a", "sonarr:101", [101, 102])
+
+    @contextmanager
+    def finish_first(out, *, covered, wait_until):
+        assert wait_until()
+        assert covered == (sync.episode_folder(first),)
+        store.complete_child("a", "sonarr:101")
+        sync.imported_at["", 102] = sync.time.monotonic() + 1
+        yield True
+
+    monkeypatch.setattr(sync, "episode_lock", finish_first)
+    monkeypatch.setattr(sync, "run_job_retrying", lambda *_: pytest.fail("second download"))
+    config = {"series": {111: {"service": "RTLP", "title": "https://rtl/show", "episode_map": {"S01E02": "S01E01"}}}}
+    sync.sync(config, {}, [second], manual=True, kind="manual", batch="b")
+    assert store.get_job("b").children[0].state == "completed"
+
+
+@responses.activate
+@pytest.mark.parametrize("scheduled", [True, False])
+def test_combined_sibling_wait_is_silent_only_on_scheduled_pass(tmp_path, monkeypatch, scheduled, capsys):
+    sync = load(tmp_path, monkeypatch)
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    out = sync.episode_folder(second)
+    out.mkdir()
+    (out / "Show.S01E01-E02.mkv").touch()
+    config = {"series": {111: {"service": "RTLP", "title": "https://rtl/show", "episode_map": {"S01E02": "S01E01"}}}}
+    config["series"][111]["since"] = SINCE
+    cards = []
+    monkeypatch.setattr(sync.EpisodeRun, "finish", lambda self, result, *args: cards.append(result))
+    monkeypatch.setattr(sync, "run_job_retrying", lambda *_: pytest.fail("second download"))
+    sync.sync(config, {}, [first, second], manual=not scheduled)
+    assert cards == ([] if scheduled else ["failed"])
+    if scheduled:
+        assert "waiting for Sonarr" in capsys.readouterr().out
+
+
+@responses.activate
+def test_combined_refused_claim_does_not_leave_waiting_siblings(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    eps = [episode(111, 1, n) for n in range(1, 4)]
+    responses.get(f"{SONARR}/api/v5/episode", json=eps)
+    store = sync.job_store()
+    items = tuple(jobs.episode_item(None, e["id"]) for e in eps)
+    store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id="a")
+
+    def refuse(*_):
+        raise jobs.AttemptConflict("The combined episode mapping changed")
+
+    monkeypatch.setattr(jobs.JobStore, "claim_episodes", refuse)
+    monkeypatch.setattr(sync, "run_job_retrying", lambda *_: pytest.fail("unclaimed download"))
+    mapping = {"S01E02": "S01E01", "S01E03": "S01E01"}
+    config = {"series": {111: {"service": "RTLP", "title": "https://rtl/show", "episode_map": mapping}}}
+    sync.sync(config, {}, eps, manual=True, kind="manual", batch="a")
+    assert [c.state for c in store.get_job("a").children] == ["failed"] * 3
