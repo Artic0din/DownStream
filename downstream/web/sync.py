@@ -4676,7 +4676,7 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
         try:
             with on_coordinator(None if coord is COORDINATOR else coord):
                 found = find_by_title(show, ep)
-        except Exception as e:  # a listing that fails changes nothing: the episode is asked for by its number
+        except Exception as e:  # a listing that fails keeps the one before; with none, the number is asked as is
             run.say(f"Could not list {show['service']}'s episodes: {e}")
             found = None
         # Fetch outside the lock. If another probe started later and already finished,
@@ -4690,6 +4690,8 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
                 and (current >= started or (found is None and current != when))
             ):
                 return newer
+            if found is None:
+                found = newer  # an expired listing's conflicts still stand when its refresh fails
             cache[tvdb] = (started, found)
     return found
 
