@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 from aiohttp.test_utils import make_mocked_request
 
-from downstream.downloader.core.api import cdm_devices
+from downstream.downloader.core.api import catalogue_handlers, cdm_devices
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.config import config
 
@@ -41,7 +41,7 @@ def device_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.mark.asyncio
 async def test_inventory_lists_only_devices_in_each_kind_scope(device_paths: Path) -> None:
     request = make_mocked_request("GET", "/api/cdm/devices", headers={"X-Secret-Key": "scoped"})
-    response = await cdm_devices.list_cdm_devices(request)
+    response = await catalogue_handlers.list_cdm_devices(request)
     assert {(row["kind"], row["name"]) for row in json.loads(response.body)["devices"]} == {
         ("widevine", "shared"),
         ("playready", "other"),
@@ -57,7 +57,7 @@ async def test_inventory_skips_an_allowed_symlink_out_of_the_device_folder(devic
     allowed.symlink_to(outside)
     request = make_mocked_request("GET", "/api/cdm/devices", headers={"X-Secret-Key": "scoped"})
 
-    response = await cdm_devices.list_cdm_devices(request)
+    response = await catalogue_handlers.list_cdm_devices(request)
 
     assert {(row["kind"], row["name"]) for row in json.loads(response.body)["devices"]} == {("playready", "other")}
 
@@ -73,7 +73,7 @@ async def test_inventory_keeps_its_scope_when_config_reloads(
     monkeypatch.setattr(cdm_devices.asyncio, "to_thread", run_after_reload)
     request = make_mocked_request("GET", "/api/cdm/devices", headers={"X-Secret-Key": "scoped"})
 
-    response = await cdm_devices.list_cdm_devices(request)
+    response = await catalogue_handlers.list_cdm_devices(request)
 
     assert {(row["kind"], row["name"]) for row in json.loads(response.body)["devices"]} == {
         ("widevine", "shared"),
@@ -85,7 +85,7 @@ async def test_inventory_keeps_its_scope_when_config_reloads(
 async def test_inventory_requires_server_cdm_grant(device_paths: Path) -> None:
     request = make_mocked_request("GET", "/api/cdm/devices", headers={"X-Secret-Key": "denied"})
     with pytest.raises(APIError) as error:
-        await cdm_devices.list_cdm_devices(request)
+        await catalogue_handlers.list_cdm_devices(request)
     assert error.value.error_code == APIErrorCode.FORBIDDEN
 
 
@@ -100,7 +100,7 @@ async def test_device_test_accepts_an_allowed_widevine_device(
     monkeypatch.setattr(request, "json", body)
     monkeypatch.setattr(cdm_devices, "test_widevine", lambda path: {"ok": path.name == "shared.wvd"})
 
-    response = await cdm_devices.test_cdm_device(request)
+    response = await catalogue_handlers.test_cdm_device(request)
 
     assert json.loads(response.body)["ok"] is True
 
@@ -120,7 +120,7 @@ async def test_device_test_refuses_devices_outside_the_kind_scope(
     monkeypatch.setattr(cdm_devices, "test_playready", vendor_test)
 
     with pytest.raises(APIError) as error:
-        await cdm_devices.test_cdm_device(request)
+        await catalogue_handlers.test_cdm_device(request)
 
     assert error.value.error_code == APIErrorCode.FORBIDDEN
     vendor_test.assert_not_called()
@@ -138,7 +138,7 @@ async def test_listed_admin_reprovision_requires_playready_scope(
     monkeypatch.setattr(cdm_devices, "reprovision_playready", lambda _: {"ok": True})
 
     with pytest.raises(APIError) as error:
-        await cdm_devices.reprovision_cdm_device(request)
+        await catalogue_handlers.reprovision_cdm_device(request)
     assert error.value.error_code == APIErrorCode.FORBIDDEN
 
 
@@ -163,7 +163,7 @@ async def test_maintenance_reprovision_keeps_a_private_backup(
     monkeypatch.setattr(cdm_devices.Certificate, "new_leaf_cert", lambda **_: object())
     monkeypatch.setattr(cdm_devices, "describe_playready", lambda path: {"name": path.stem})
 
-    response = await cdm_devices.reprovision_cdm_device(request)
+    response = await catalogue_handlers.reprovision_cdm_device(request)
 
     restored = device_paths / json.loads(response.body)["backup"]
     current = device_paths / "shared.prd"
@@ -203,7 +203,7 @@ async def test_wvds_prd_fallback_is_listed_tested_and_reprovisioned(
 
     # GET /api/cdm/devices lists WVDs/*.prd and deduplicates dup.prd
     request = make_mocked_request("GET", "/api/cdm/devices")
-    response = await cdm_devices.list_cdm_devices(request)
+    response = await catalogue_handlers.list_cdm_devices(request)
     names = [(row["kind"], row["name"]) for row in json.loads(response.body)["devices"]]
     assert names == [("playready", "dup"), ("playready", "fallback_tv")]
 

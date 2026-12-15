@@ -18,12 +18,21 @@ from click.testing import CliRunner
 
 from tests.downloader.remote.unit.test_session_reopen import make_service
 from downstream.downloader.core import remote_service
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import (
+    auth_policy,
+    request_cache,
+    service_options,
+    session_handlers,
+    session_licensing,
+)
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.api.routes import setup_routes
+from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_channel import ServerMessages, WebSocketChannel
 from downstream.downloader.core.remote_protocol import AuthStatus
 from downstream.downloader.core.remote_service import RemoteClient, RemoteError, RemoteService
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -41,15 +50,15 @@ async def test_a_body_that_is_not_an_object_is_invalid_input(aiohttp_client: Any
 
 
 def test_a_cache_value_that_is_not_compressed_is_invalid_input(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
     with pytest.raises(APIError) as e:
-        handlers.write_client_cache({"token": base64.b64encode(b"plain").decode()}, "tag")
+        request_cache.write_client_cache({"token": base64.b64encode(b"plain").decode()}, "tag")
     assert e.value.error_code == APIErrorCode.INVALID_INPUT
 
 
 def test_a_challenge_that_is_not_base64_is_invalid_input() -> None:
     with pytest.raises(APIError) as e:
-        handlers.handle_proxy_license(None, None, None, "!!notb64", "widevine")
+        session_licensing.handle_proxy_license(None, None, None, "!!notb64", "widevine")
     assert e.value.error_code == APIErrorCode.INVALID_INPUT
 
 
@@ -57,10 +66,10 @@ async def test_segments_refuse_track_ids_that_are_not_strings(monkeypatch: pytes
     async def session(*_: Any) -> Any:
         return SimpleNamespace(tracks={})
 
-    monkeypatch.setattr(handlers, "get_validated_session", session)
-    monkeypatch.setattr(handlers, "require_authenticated", lambda _: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", session)
+    monkeypatch.setattr(session_handlers, "require_authenticated", lambda _: None)
     with pytest.raises(APIError) as e:
-        await handlers.session_segments_handler({"track_ids": [{"a": 1}]}, "sid")
+        await session_handlers.session_segments_handler({"track_ids": [{"a": 1}]}, "sid")
     assert e.value.error_code == APIErrorCode.INVALID_INPUT
 
 
@@ -77,10 +86,11 @@ async def test_a_client_owner_key_does_not_reach_the_job(monkeypatch: pytest.Mon
             made.update(params, owner=owner_key)
             raise RuntimeError("stop")
 
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: tag)
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: object())
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: tag)
+    monkeypatch.setattr(Services, "load", lambda tag: object())
     monkeypatch.setattr(download_manager, "get_download_manager", lambda: Manager())
-    await handlers.download_handler({"service": "EXAMPLE", "title_id": "t", "owner_key": "OTHER"})
+    with pytest.raises(APIError):
+        await EmbeddedEngine().jobs.start("EXAMPLE", "t", options={"owner_key": "OTHER"})
     assert made["owner"] == "anonymous"
     assert "owner_key" not in made
 
@@ -149,20 +159,20 @@ async def test_full_mode_logs_no_rejected_key_and_answers_405(
 @pytest.mark.parametrize("title_id", [5, ["a"]])
 async def test_a_title_id_that_is_not_a_string_is_invalid_input(title_id: Any) -> None:
     with pytest.raises(APIError) as e:
-        await handlers.download_handler({"service": "EXAMPLE", "title_id": title_id})
+        await EmbeddedEngine().jobs.start("EXAMPLE", title_id)
     assert e.value.error_code == APIErrorCode.INVALID_INPUT
 
 
 @pytest.mark.parametrize("wanted", ["zzz", "S01E05-S01E02", [5], {"a": 1}])
 async def test_garbage_wanted_is_invalid_input_at_submit(wanted: Any) -> None:
     with pytest.raises(APIError) as e:
-        await handlers.download_handler({"service": "EXAMPLE", "title_id": "t", "wanted": wanted})
+        await EmbeddedEngine().jobs.start("EXAMPLE", "t", options={"wanted": wanted})
     assert e.value.error_code == APIErrorCode.INVALID_INPUT
 
 
 @pytest.mark.parametrize("wanted", ["S01E01", "s1e1-s1e3, 2x4", ["1x1", "!1x1.2"]])
 def test_good_wanted_passes_at_submit(wanted: Any) -> None:
-    assert handlers.wanted_refusal(wanted) is None
+    assert service_options.wanted_refusal(wanted) is None
 
 
 @pytest.mark.parametrize(
@@ -181,7 +191,7 @@ def test_a_job_error_hides_every_form_of_configured_credential(
 
     from downstream.downloader.core.api.download_manager import DownloadJob, JobStatus
 
-    monkeypatch.setattr(handlers.config, "credentials", {"EXAMPLE": configured})
+    monkeypatch.setattr(config, "credentials", {"EXAMPLE": configured})
     job = DownloadJob("j1", JobStatus.FAILED, datetime(2026, 1, 1), "EXAMPLE", "t", {})
     job.error_message = f"login failed with {secret}"
     assert secret not in job.to_dict(include_full_details=True)["error_message"]

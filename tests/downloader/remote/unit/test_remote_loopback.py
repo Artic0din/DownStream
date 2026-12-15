@@ -24,10 +24,11 @@ from tests.downloader.remote.sessions import stub_service_build
 from tests.downloader.remote.unit.test_tunnel import private_ca, wait_until
 from downstream.downloader.core import console as console_module
 from downstream.downloader.core import remote_channel, remote_service
-from downstream.downloader.core.api import handlers, routes, session_store
-from downstream.downloader.core.api.handlers import api_key_authentication
+from downstream.downloader.core.api import auth_policy, http, session_store
+from downstream.downloader.core.api.auth_policy import api_key_authentication
 from downstream.downloader.core.api.input_bridge import InputBridge
 from downstream.downloader.core.api.routes import cors_middleware, no_5xx_middleware, setup_routes
+from downstream.downloader.core.services import Services
 from downstream.downloader.core.approval import ApprovalNotice
 from downstream.downloader.core.cdm import client_relay
 from downstream.downloader.core.config import config
@@ -168,8 +169,8 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
 
     StubService.logins = 0
     monkeypatch.setattr(StubService, "hooks", {})
-    monkeypatch.setattr(routes, "HEARTBEAT_INTERVAL", 0.02)
-    monkeypatch.setattr(routes.web, "StreamResponse", CountedHeartbeat)
+    monkeypatch.setattr(http, "HEARTBEAT_INTERVAL", 0.02)
+    monkeypatch.setattr(http.web, "StreamResponse", CountedHeartbeat)
     monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0.01)
     monkeypatch.setattr(remote_service, "REOPEN_WAIT", 5.0)
     monkeypatch.setattr(session_store, "session_store", None)
@@ -177,10 +178,10 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setattr(config, "credentials", {})
     monkeypatch.setattr(config.directories, "cache", tmp_path / "cache")
     monkeypatch.setattr(config.directories, "cookies", tmp_path / "cookies")
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: StubService)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args: (None, []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(Services, "load", lambda service: StubService)
     stub_service_build(monkeypatch, lambda: StubService(beats))
 
     app = web.Application(middlewares=[record, gateway, cors_middleware, no_5xx_middleware, api_key_authentication])

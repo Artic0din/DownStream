@@ -5,9 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from downstream.downloader.core.api import handlers, job_admission
+from downstream.downloader.core.api import auth_policy, job_admission, relay_pool
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -15,11 +18,11 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def server(monkeypatch, tmp_path):
     """A server with the EXAMPLE service installed and no serve or service config."""
-    monkeypatch.setattr(handlers.config, "serve", {}, raising=False)
-    monkeypatch.setattr(handlers.config, "services", {}, raising=False)
-    monkeypatch.setattr(handlers.config.directories, "downloads", tmp_path)
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: "EXAMPLE")
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(config, "serve", {}, raising=False)
+    monkeypatch.setattr(config, "services", {}, raising=False)
+    monkeypatch.setattr(config.directories, "downloads", tmp_path)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: "EXAMPLE")
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
     return tmp_path
 
 
@@ -37,7 +40,7 @@ def test_a_retry_admits_the_same_job_as_its_create(server):
 
 def test_a_retry_takes_the_server_defaults_of_today(server, monkeypatch):
     spec = admit({"lang": ["en"]})
-    monkeypatch.setattr(handlers.config, "serve", {"workers": 9})
+    monkeypatch.setattr(config, "serve", {"workers": 9})
     again = admit(job_admission.resubmission(spec.service, spec.title_id, spec.params))
     assert again.params["workers"] == 9
     assert again.params["lang"] == ["en"]
@@ -45,7 +48,7 @@ def test_a_retry_takes_the_server_defaults_of_today(server, monkeypatch):
 
 def test_a_retry_whose_parameters_no_longer_pass_gets_the_refusal_of_a_create(server, monkeypatch, tmp_path_factory):
     spec = admit({"output_dir": "shows"})
-    monkeypatch.setattr(handlers.config.directories, "downloads", tmp_path_factory.mktemp("moved"))
+    monkeypatch.setattr(config.directories, "downloads", tmp_path_factory.mktemp("moved"))
     with pytest.raises(APIError) as retried:
         admit(job_admission.resubmission(spec.service, spec.title_id, spec.params))
     with pytest.raises(APIError) as created:
@@ -71,7 +74,7 @@ def test_a_profile_that_names_a_path_is_invalid_parameters(server):
 
 
 def test_a_serve_default_that_dl_refuses_with_the_request_is_refused_at_create(server, monkeypatch):
-    monkeypatch.setattr(handlers.config, "serve", {"sample": "120-180"})
+    monkeypatch.setattr(config, "serve", {"sample": "120-180"})
     with pytest.raises(APIError) as ei:
         admit({"include_sample": True})
     assert ei.value.error_code is APIErrorCode.INVALID_PARAMETERS
@@ -89,8 +92,8 @@ def test_a_serve_default_that_dl_refuses_with_the_request_is_refused_at_create(s
     ],
 )
 def test_a_bad_config_default_is_refused_at_admission(server, monkeypatch, serve, services, body, prefix):
-    monkeypatch.setattr(handlers.config, "serve", serve)
-    monkeypatch.setattr(handlers.config, "services", services)
+    monkeypatch.setattr(config, "serve", serve)
+    monkeypatch.setattr(config, "services", services)
     with pytest.raises(APIError) as ei:
         admit(body)
     assert ei.value.error_code is APIErrorCode.INVALID_PARAMETERS
@@ -98,39 +101,39 @@ def test_a_bad_config_default_is_refused_at_admission(server, monkeypatch, serve
 
 
 def test_a_bad_config_default_that_a_later_layer_replaces_is_not_read(server, monkeypatch):
-    monkeypatch.setattr(handlers.config, "serve", {"workers": 0, "imdb_id": "nope"})
-    monkeypatch.setattr(handlers.config, "services", {"EXAMPLE": {"dl": {"workers": 4, "tmdb_id": -3}}})
+    monkeypatch.setattr(config, "serve", {"workers": 0, "imdb_id": "nope"})
+    monkeypatch.setattr(config, "services", {"EXAMPLE": {"dl": {"workers": 4, "tmdb_id": -3}}})
     params = admit({"imdb_id": "tt1", "tmdb_id": None}).params
     assert (params["workers"], params["imdb_id"]) == (4, "tt1")
 
 
 def test_a_relayed_job_does_not_read_the_local_service_defaults(server, monkeypatch):
-    async def relay(data, request):
+    async def relay(data, policy):
         return "box", {"tag": "EXAMPLE"}, {**data, "service": "EXAMPLE"}
 
-    monkeypatch.setattr(handlers, "relay_target", relay)
-    monkeypatch.setattr(handlers.config, "services", {"EXAMPLE": {"dl": {"workers": 0}}})
+    monkeypatch.setattr(relay_pool, "relay_target", relay)
+    monkeypatch.setattr(config, "services", {"EXAMPLE": {"dl": {"workers": 0}}})
     assert admit({"remote": "box"}).params["workers"] is None
 
 
 def test_config_defaults_in_their_cli_form_pass_and_are_stored_raw(server, monkeypatch):
     serve = {"lang": "en", "a_lang": "orig,-es", "latest_episodes": "3", "output_dir": "/elsewhere", "profile": "my p"}
-    monkeypatch.setattr(handlers.config, "serve", serve)
-    monkeypatch.setattr(handlers.config, "services", {"EXAMPLE": {"dl": {"quality": "1080p", "no_subs": "yes"}}})
+    monkeypatch.setattr(config, "serve", serve)
+    monkeypatch.setattr(config, "services", {"EXAMPLE": {"dl": {"quality": "1080p", "no_subs": "yes"}}})
     params = admit({}).params
     assert {k: params[k] for k in serve} == serve
     assert (params["quality"], params["no_subs"]) == ("1080p", "yes")
 
 
 def test_a_relayed_retry_resubmits_only_what_the_client_sent(server, monkeypatch):
-    async def relay(data, request):
+    async def relay(data, policy):
         return "box", {"tag": "EXAMPLE"}, {**data, "service": "EXAMPLE"}
 
-    monkeypatch.setattr(handlers, "relay_target", relay)
-    monkeypatch.setattr(handlers.config, "serve", {"lang": "en", "workers": 8})
+    monkeypatch.setattr(relay_pool, "relay_target", relay)
+    monkeypatch.setattr(config, "serve", {"lang": "en", "workers": 8})
     spec = admit({"remote": "box", "quality": [1080]})
     assert spec.params["client_keys"] == ["quality", "remote"]
-    monkeypatch.setattr(handlers.config, "serve", {"lang": "en", "workers": 2})
+    monkeypatch.setattr(config, "serve", {"lang": "en", "workers": 2})
     again = admit(job_admission.resubmission(spec.service, spec.title_id, spec.params))
     assert again.params["workers"] == 2
 
@@ -157,10 +160,10 @@ def test_a_retry_refused_by_admission_queues_no_job(server, monkeypatch):
         ),
     )
     monkeypatch.setattr(dm, "get_download_manager", lambda: manager)
-    monkeypatch.setattr(handlers, "owns_job", lambda job, request: True)
-    monkeypatch.setattr(handlers.config.directories, "downloads", server / "moved")
+    monkeypatch.setattr(auth_policy, "owns_job", lambda job, policy: True)
+    monkeypatch.setattr(config.directories, "downloads", server / "moved")
     with pytest.raises(APIError) as ei:
-        asyncio.run(handlers.retry_download_job_handler("j0"))
+        asyncio.run(EmbeddedEngine().jobs.retry("j0"))
     assert ei.value.error_code is APIErrorCode.INVALID_PARAMETERS
     assert created == []
 
@@ -336,7 +339,7 @@ def test_embedded_engine_jobs_retry_enforces_status_ownership_and_current_defaul
         ),
     )
     monkeypatch.setattr(dm, "get_download_manager", lambda: manager)
-    monkeypatch.setattr(handlers.config, "serve", {"workers": 7})
+    monkeypatch.setattr(config, "serve", {"workers": 7})
 
     engine = EmbeddedEngine()
     serve_users = {"users": {"owner-a": {"server_cdm": True}, "owner-b": {"server_cdm": True}}}

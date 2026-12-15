@@ -7,9 +7,12 @@ import pytest
 import requests
 
 from tests.downloader.remote.sessions import hold_session, session_entry, stub_service_build
-from downstream.downloader.core.api import server_keys
+from downstream.downloader.core.api import auth_policy, server_keys, session_handlers
+from downstream.downloader.core.api.auth_policy import resolve_handler_proxy
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.handlers import client_session_auth, resolve_handler_proxy, scrub_track_data
+from downstream.downloader.core.api.session_handlers import client_session_auth, scrub_track_data
+from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.wire import apply_session_cookies
 
 
@@ -128,11 +131,9 @@ def stub_video():
 
 
 def test_tracks_response_carries_the_cookie_jar():
-    from downstream.downloader.core.api.handlers import session_tracks_handler
-
     cookie = SimpleNamespace(name="sid", value="secret", domain=".example.com", path="/", secure=True)
     body = call_session_handler(
-        session_tracks_handler,
+        session_handlers.session_tracks_handler,
         {"title_id": "t1"},
         StubService(cookies=[cookie]),
         title_map={"t1": "Example Title"},
@@ -145,12 +146,10 @@ def test_tracks_response_carries_the_cookie_jar():
 
 
 def test_tracks_reply_scrubs_track_data_on_a_server_login():
-    from downstream.downloader.core.api.handlers import session_tracks_handler
-
     track = stub_video()
     track.data.update(api_token="secret", keep=1)
     body = call_session_handler(
-        session_tracks_handler,
+        session_handlers.session_tracks_handler,
         {"title_id": "t1"},
         StubService(tracks=[track]),
         title_map={"t1": "Example Title"},
@@ -160,12 +159,14 @@ def test_tracks_reply_scrubs_track_data_on_a_server_login():
 
 
 def test_segments_data_drops_the_parser_keys():
-    from downstream.downloader.core.api.handlers import session_segments_handler
-
     track = stub_video()
     track.data.update(dash={"representation": object()}, hls={"playlist": object()}, service_value={"a": 1})
     body = call_session_handler(
-        session_segments_handler, {"track_ids": ["v1"]}, StubService(), tracks={"v1": track}, client_auth=True
+        session_handlers.session_segments_handler,
+        {"track_ids": ["v1"]},
+        StubService(),
+        tracks={"v1": track},
+        client_auth=True,
     )
     assert body["tracks"]["v1"]["data"] == {"service_value": {"a": 1}}
 
@@ -196,13 +197,13 @@ def test_remote_get_tracks_scopes_server_cookies():
 
 
 def test_server_account_rejects_client_proxy_uri(monkeypatch):
-    monkeypatch.setattr("downstream.downloader.core.api.handlers.server_account_for", lambda request, service: True)
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda policy, service: True)
     with pytest.raises(APIError):
         resolve_handler_proxy({"proxy": "http://attacker:8080"}, "svc", None)
 
 
 def test_profile_rejects_paths():
-    from downstream.downloader.core.api.handlers import client_profile
+    from downstream.downloader.core.api.http import client_profile
 
     assert client_profile({"profile": "main-1.b"}) == "main-1.b"
     assert client_profile({}) is None
@@ -226,7 +227,6 @@ def test_client_pssh_must_match_track(monkeypatch):
 
 def test_output_dir_stays_under_downloads(tmp_path, monkeypatch):
     from tests.downloader.admission import refusal
-    from downstream.downloader.core.api.handlers import config
     from downstream.downloader.core.api.job_admission import check_parameters
 
     monkeypatch.setattr(config.directories, "downloads", tmp_path)
@@ -293,7 +293,6 @@ def test_server_login_strips_nested_and_unlisted_secrets():
 
 def test_download_rejects_path_profile_and_bad_output_dir(tmp_path, monkeypatch):
     from tests.downloader.admission import refusal
-    from downstream.downloader.core.api.handlers import config
 
     monkeypatch.setattr(config.directories, "downloads", tmp_path)
     assert refusal({"profile": "../x"})
@@ -302,17 +301,16 @@ def test_download_rejects_path_profile_and_bad_output_dir(tmp_path, monkeypatch)
 
 
 def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail=False, provider=None):
-    """Run session_create_handler with a service that prompts during login; return the settled remote session."""
+    """Run EmbeddedEngine.auth.create_session with a service that prompts during login; return the settled session."""
     import asyncio
     import base64
     import json
     import uuid
     import zlib
 
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.api.session_store import get_session_store
-    from downstream.downloader.core.config import config
     from downstream.downloader.core.remote_protocol import AuthStatus
+    from downstream.downloader.core.services import Services
 
     class PromptingService:
         _input_bridge = None
@@ -328,22 +326,30 @@ def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail
 
     monkeypatch.setattr(config.directories, "cache", tmp_path)
     monkeypatch.setattr(config.directories, "cookies", tmp_path / "cookies")
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: server_account)
-    monkeypatch.setattr(handlers, "next_server_profile", lambda *args: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: PromptingService)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *args: server_account)
+    monkeypatch.setattr(auth_policy, "next_server_profile", lambda *args: None)
+    monkeypatch.setattr(Services, "load", lambda service: PromptingService)
     stub_service_build(monkeypatch, PromptingService if provider is None else lambda: provider)
+    data = dict(data)
     if data.get("cache") == "tokens":
         data["cache"] = {"tokens_default": base64.b64encode(zlib.compress(b"{}")).decode("ascii")}
 
     async def run():
-        body = {"service": "EXAMPLE", "title_id": "t", "session_id": str(uuid.uuid4()), **data}
-        resp = await handlers.session_create_handler(body)
-        created = json.loads(resp.body)
-        info = json.loads((await handlers.session_info_handler(created["session_id"])).body)
-        assert ("auth_only" in created) == data.get("auth_only", False)
-        assert ("auth_only" in info) == data.get("auth_only", False)
+        auth_only = data.get("auth_only", False)
+        title_id = data.get("title_id", "t")
+        opts = {
+            "session_id": str(uuid.uuid4()),
+            **{k: v for k, v in data.items() if k not in ("service", "title_id", "auth_only")},
+        }
+        created_res = await EmbeddedEngine().auth.create_session(
+            data.get("service", "EXAMPLE"), title_id=title_id, auth_only=auth_only, options=opts
+        )
+        created = created_res.to_dict()
+        info = json.loads((await session_handlers.session_info_handler(created["session_id"])).body)
+        assert ("auth_only" in created) == auth_only
+        assert ("auth_only" in info) == auth_only
         session = get_session_store().peek(created["session_id"])
         for _ in range(200):
             if answer is not None:
@@ -361,23 +367,21 @@ def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail
 def test_prompt_post_rejects_response_the_bridge_refused(monkeypatch):
     import asyncio
 
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.remote_protocol import AuthStatus
 
     bridge = SimpleNamespace(status=AuthStatus.PENDING_INPUT, submit_response=lambda text, ask_id=None: False)
 
-    async def fake_get_session(session_id, request, needs_channel=True):
+    async def fake_get_session(session_id, policy, needs_channel=True):
         return SimpleNamespace(input_bridge=bridge)
 
-    monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
+    monkeypatch.setattr(session_handlers, "get_validated_session", fake_get_session)
     with pytest.raises(APIError):
-        asyncio.run(handlers.session_prompt_post_handler({"response": ""}, "sess"))
+        asyncio.run(EmbeddedEngine().auth.submit_prompt("sess", ""))
 
 
 @pytest.mark.parametrize(
     "data, error",
     [
-        ([], "service"),
         ({"service": 1}, "service"),
         ({"service": " "}, "service"),
         ({"service": "EX", "auth_only": 1}, "boolean"),
@@ -393,10 +397,12 @@ def test_prompt_post_rejects_response_the_bridge_refused(monkeypatch):
     ],
 )
 async def test_title_mode_validation(data, error):
-    from downstream.downloader.core.api import handlers
-
-    with pytest.raises(handlers.APIError, match=error):
-        await handlers.session_create_handler(data)
+    with pytest.raises(APIError, match=error):
+        await EmbeddedEngine().auth.create_session(
+            data.get("service", ""),
+            title_id=data.get("title_id"),
+            auth_only=data.get("auth_only", False),
+        )
 
 
 @pytest.mark.parametrize("mode, client_owned", [("full", False), ("remote_only", True)])
@@ -414,7 +420,7 @@ def test_title_free_login_ownership(monkeypatch, tmp_path, mode, client_owned, t
 def test_auth_only_click_contract():
     import click
 
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import service_options
 
     @click.command()
     @click.argument("title")
@@ -431,42 +437,39 @@ def test_auth_only_click_contract():
 
     ctx = click.Context(click.Command("dl"))
     ctx.params["auth_only"] = True
-    assert handlers.instantiate_service(ctx, SimpleNamespace(cli=titled), "ignored") == ""
-    assert handlers.instantiate_service(ctx, SimpleNamespace(cli=optional_titled), "ignored") == ""
-    assert handlers.instantiate_service(ctx, SimpleNamespace(cli=untitled), "ignored") == "ready"
+    assert service_options.instantiate_service(ctx, SimpleNamespace(cli=titled), "ignored") == ""
+    assert service_options.instantiate_service(ctx, SimpleNamespace(cli=optional_titled), "ignored") == ""
+    assert service_options.instantiate_service(ctx, SimpleNamespace(cli=untitled), "ignored") == "ready"
 
 
 async def test_full_auth_only_requires_local_account_grant(monkeypatch):
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api.key_policy import KeyPolicy
     from downstream.downloader.core.api.stats import stats
 
     monkeypatch.setattr(stats, "mode", "full")
-    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
-    monkeypatch.setattr(handlers, "request_policy", lambda *_: SimpleNamespace(allows=lambda *_: False))
-    monkeypatch.setattr(handlers, "validate_service", lambda *_: "EX")
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *_, **__: (None, []))
-    with pytest.raises(handlers.APIError, match="Server account access is required"):
-        await handlers.session_create_handler({"service": "EX", "auth_only": True})
+    monkeypatch.setattr(auth_policy, "server_account_spec", lambda *_: None)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda *_: "EX")
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *_, **__: (None, []))
+    with pytest.raises(APIError, match="Server account access is required"):
+        await EmbeddedEngine().auth.create_session("EX", auth_only=True, policy=KeyPolicy({"server_accounts": False}))
 
 
 def test_local_account_blocks_client_proxy(monkeypatch):
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.api.stats import stats
 
     monkeypatch.setattr(stats, "mode", "full")
-    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
+    monkeypatch.setattr(auth_policy, "server_account_spec", lambda *_: None)
     data = {"auth_only": True, "proxy": "https://proxy.example"}
-    with pytest.raises(handlers.APIError, match="not a proxy URI"):
-        handlers.resolve_handler_proxy(data, "EX", server_login=True)
-    assert tuple(handlers.resolve_handler_proxy(data, "EX")) == ("https://proxy.example", [])
+    with pytest.raises(APIError, match="not a proxy URI"):
+        auth_policy.resolve_handler_proxy(data, "EX", server_login=True)
+    assert tuple(auth_policy.resolve_handler_proxy(data, "EX")) == ("https://proxy.example", [])
 
 
 def test_configured_account_without_grant_uses_client_cache(monkeypatch, tmp_path):
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.api.stats import stats
 
     monkeypatch.setattr(stats, "mode", "full")
-    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: True)
+    monkeypatch.setattr(auth_policy, "server_account_spec", lambda *_: True)
     session = _run_session(monkeypatch, tmp_path, {"auth_only": True, "title_id": None}, None)
     assert session.client_auth and session.cache_tag.startswith("_sessions/")
 
@@ -484,49 +487,50 @@ def test_configured_account_without_grant_uses_client_cache(monkeypatch, tmp_pat
 )
 async def test_auth_only_login_ownership(monkeypatch, tmp_path, configured, granted, reload):
     import asyncio
-    import json
 
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api.key_policy import KeyPolicy
     from downstream.downloader.core.api.session_store import get_session_store
     from downstream.downloader.core.api.stats import stats
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+    from downstream.downloader.core.services import Services
 
     serve = {"users": {"client": {"server_accounts": granted}}, "server_accounts": {"EX": True} if configured else {}}
-    request = SimpleNamespace(headers={"X-Secret-Key": "client"}, remote=None, app={})
-    data = {"service": "EX", "auth_only": True, "no_proxy": True}
-    monkeypatch.setattr(handlers.config, "serve", serve)
+    monkeypatch.setattr(config, "serve", serve)
+    policy = KeyPolicy.of("client")
     monkeypatch.setattr(stats, "mode", "full")
-    monkeypatch.setattr(handlers, "validate_service", lambda *_: "EX")
+    monkeypatch.setattr(auth_policy, "validate_service", lambda *_: "EX")
     if not configured and not granted:
         monkeypatch.setattr(
-            handlers, "resolve_handler_proxy", lambda *args, **kwargs: pytest.fail("proxy evaluated before grant")
+            auth_policy, "resolve_handler_proxy", lambda *args, **kwargs: pytest.fail("proxy evaluated before grant")
         )
-        with pytest.raises(handlers.APIError, match="Server account access is required") as exc:
-            await handlers.session_create_handler(data, request)
-        assert exc.value.error_code == handlers.APIErrorCode.FORBIDDEN
+        with pytest.raises(APIError, match="Server account access is required") as exc:
+            await EmbeddedEngine().auth.create_session("EX", auth_only=True, options={"no_proxy": True}, policy=policy)
+        assert exc.value.error_code == APIErrorCode.FORBIDDEN
         return
 
-    original = handlers.resolve_handler_proxy
+    original = auth_policy.resolve_handler_proxy
 
     def resolve(*args, **kwargs):
         if reload:
-            handlers.config.serve = {**serve, "server_accounts": {} if configured else {"EX": True}}
+            config.serve = {**serve, "server_accounts": {} if configured else {"EX": True}}
         return original(*args, **kwargs)
 
     received = []
     provider = SimpleNamespace(
         cache=None, log=None, login_cookies=None, authenticate=lambda cookies, credential: received.append(credential)
     )
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", resolve)
-    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
-    monkeypatch.setattr(handlers, "server_region", lambda: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda *_: type(provider))
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", resolve)
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    monkeypatch.setattr(auth_policy, "server_region", lambda: None)
+    monkeypatch.setattr(Services, "load", lambda *_: type(provider))
     stub_service_build(monkeypatch, lambda: provider)
     monkeypatch.setattr(login, "get_cookie_jar", lambda *_: None)
     monkeypatch.setattr(login, "get_credentials", lambda *_: "server fixture")
-    response = await handlers.session_create_handler(data, request)
-    assert response.status == 200, response.text
-    session_id = json.loads(response.body)["session_id"]
+    created = await EmbeddedEngine().auth.create_session(
+        "EX", auth_only=True, options={"no_proxy": True}, policy=policy
+    )
+    session_id = created.session_id
     store = get_session_store()
     try:
         await asyncio.gather(*store._logins)
@@ -544,28 +548,34 @@ async def test_auth_only_login_ownership(monkeypatch, tmp_path, configured, gran
 
 @pytest.mark.parametrize("revoked_mid_create", [False, True])
 async def test_server_account_refuses_client_proxy_across_reload(monkeypatch, revoked_mid_create):
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import service_launch
+    from downstream.downloader.core.api.key_policy import KeyPolicy
     from downstream.downloader.core.api.stats import stats
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+    from downstream.downloader.core.services import Services
 
     serve = {"users": {"client": {"server_accounts": True}}, "server_accounts": {"EX": True}}
-    request = SimpleNamespace(headers={"X-Secret-Key": "client"}, remote=None, app={})
-    data = {"service": "EX", "auth_only": True, "proxy": "http://8.8.8.8:8080"}
-    monkeypatch.setattr(handlers.config, "serve", serve)
+    monkeypatch.setattr(config, "serve", serve)
+    policy = KeyPolicy.of("client")
     monkeypatch.setattr(stats, "mode", "full")
-    monkeypatch.setattr(handlers, "validate_service", lambda *_: "EX")
-    monkeypatch.setattr(handlers.Services, "load", lambda *_: object)
-    monkeypatch.setattr(handlers, "launch_served", lambda *_: pytest.fail("server account launched with client proxy"))
-    original = handlers.resolve_handler_proxy
+    monkeypatch.setattr(auth_policy, "validate_service", lambda *_: "EX")
+    monkeypatch.setattr(Services, "load", lambda *_: object)
+    monkeypatch.setattr(
+        service_launch, "launch_served", lambda *_: pytest.fail("server account launched with client proxy")
+    )
+    original = auth_policy.resolve_handler_proxy
 
     def resolve(*args, **kwargs):
         if revoked_mid_create:  # a config reload lands after the create chose the server account
-            handlers.config.serve = {**serve, "users": {"client": {"server_accounts": False}}}
+            config.serve = {**serve, "users": {"client": {"server_accounts": False}}}
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", resolve)
-    with pytest.raises(handlers.APIError, match="not a proxy URI") as exc:
-        await handlers.session_create_handler(data, request)
-    assert exc.value.error_code == handlers.APIErrorCode.FORBIDDEN
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", resolve)
+    with pytest.raises(APIError, match="not a proxy URI") as exc:
+        await EmbeddedEngine().auth.create_session(
+            "EX", auth_only=True, options={"proxy": "http://8.8.8.8:8080"}, policy=policy
+        )
+    assert exc.value.error_code == APIErrorCode.FORBIDDEN
 
 
 async def test_create_event_includes_auth_only():
@@ -601,7 +611,6 @@ def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, exis
     from http.cookiejar import CookieJar
 
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.api.session_store import get_session_store
     from downstream.downloader.core.api.stats import stats
     from downstream.downloader.core.remote_protocol import AuthStatus
@@ -626,7 +635,7 @@ def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, exis
 
     cookie_root = tmp_path / "cookies"
     monkeypatch.setattr(stats, "mode", mode)
-    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
+    monkeypatch.setattr(auth_policy, "server_account_spec", lambda *_: None)
     direct = cookie_root / "EXAMPLE.txt"
     if existing:
         cookie_root.mkdir()
@@ -664,13 +673,11 @@ def test_auth_only_cookie_persistence(monkeypatch, tmp_path, mode, profile, exis
 def test_a_sign_in_deleted_while_it_runs_saves_no_cookies(monkeypatch, tmp_path):
     """A DELETE confirmed while the sign-in still runs leaves the profile's cookie file alone."""
     import asyncio
-    import json
     import threading
 
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.api.session_store import get_session_store
     from downstream.downloader.core.api.stats import stats
-    from downstream.downloader.core.config import config
+    from downstream.downloader.core.services import Services
 
     signed_in = threading.Event()
 
@@ -693,18 +700,18 @@ def test_a_sign_in_deleted_while_it_runs_saves_no_cookies(monkeypatch, tmp_path)
     monkeypatch.setattr(config.directories, "cache", tmp_path)
     monkeypatch.setattr(config.directories, "cookies", tmp_path / "cookies")
     monkeypatch.setattr(stats, "mode", "full")
-    monkeypatch.setattr(handlers, "server_account_spec", lambda *_: None)
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: CookieService)
+    monkeypatch.setattr(auth_policy, "server_account_spec", lambda *_: None)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(Services, "load", lambda service: CookieService)
     stub_service_build(monkeypatch, CookieService)
 
     async def run():
-        resp = await handlers.session_create_handler({"service": "EXAMPLE", "auth_only": True, "title_id": None})
+        created = await EmbeddedEngine().auth.create_session("EXAMPLE", title_id=None, auth_only=True)
         store = get_session_store()
         logins = set(store._logins)
-        assert await store.delete(json.loads(resp.body)["session_id"])
+        assert await store.delete(created.session_id)
         signed_in.set()
         await asyncio.gather(*logins)
 
@@ -714,10 +721,9 @@ def test_a_sign_in_deleted_while_it_runs_saves_no_cookies(monkeypatch, tmp_path)
 
 def test_rnet_explicit_domain_persistence(monkeypatch, tmp_path):
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.session import RnetSession
 
-    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
     session = RnetSession()
     session.cookies.set("sid", "val", domain=".example.com")
     session.cookies.set("tmp", "val")
@@ -743,9 +749,8 @@ def test_overlapping_cookie_saves(monkeypatch, tmp_path):
     from filelock import Timeout
 
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
 
-    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
     path = tmp_path / "EXAMPLE.txt"
     path.write_text(".example.com\tTRUE\t/\tFALSE\t0\tseed\tseed\n")
     original_load, original_replace = login.load_cookie_file, login.os.replace
@@ -836,9 +841,8 @@ def test_failed_cookie_save_preserves_original(monkeypatch, tmp_path):
     from pathlib import Path
 
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
 
-    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
     path = tmp_path / "EXAMPLE.txt"
     original = b".example.com\tTRUE\t/\tFALSE\t0\tsid\tprevious\n"
     path.write_bytes(original)
@@ -897,14 +901,13 @@ def test_shared_cookie_refresh(shared_cookie_file, backend, monkeypatch):
 @pytest.mark.asyncio
 async def test_overlapping_auth_only_refresh(shared_cookie_file, monkeypatch, backend):
     import asyncio
-    import json
     from threading import Event
 
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.api.session_store import get_session_store
     from downstream.downloader.core.api.stats import stats
     from downstream.downloader.core.remote_protocol import AuthStatus
+    from downstream.downloader.core.services import Services
     from downstream.downloader.core.session import RnetSession
 
     class Provider:
@@ -930,18 +933,18 @@ async def test_overlapping_auth_only_refresh(shared_cookie_file, monkeypatch, ba
     providers = [Provider(name) for name in ("a", "b")]
     instances = iter(providers)
     monkeypatch.setattr(stats, "mode", "full")
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers, "server_account_spec", lambda *args: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: Provider)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(auth_policy, "server_account_spec", lambda *args: None)
+    monkeypatch.setattr(Services, "load", lambda service: Provider)
     stub_service_build(monkeypatch, lambda: next(instances))
     store = get_session_store()
     ids = []
     try:
         for provider in providers:
-            response = await handlers.session_create_handler({"service": "EXAMPLE", "auth_only": True})
-            ids.append(json.loads(response.body)["session_id"])
+            created = await EmbeddedEngine().auth.create_session("EXAMPLE", auth_only=True)
+            ids.append(created.session_id)
             assert await asyncio.to_thread(provider.ready.wait, 5)
         for provider, session_id in zip(providers, ids, strict=True):
             provider.release.set()
@@ -959,9 +962,8 @@ async def test_overlapping_auth_only_refresh(shared_cookie_file, monkeypatch, ba
 
 def test_login_preserves_newer_host_cookie(tmp_path, monkeypatch):
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
 
-    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
     stale = requests.Session()
     stale.cookies.set("sid", "old", domain=".example.com")
     login.save_login_cookies("EXAMPLE", None, stale.cookies)
@@ -1014,9 +1016,8 @@ def test_save_empty_path_preserves_disk_root(shared_cookie_file):
 
 def test_clear_stale_ipv6_cookie_once_per_slot(monkeypatch, tmp_path):
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
 
-    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
     session = requests.Session()
     session.cookies.set("sid", "old", domain="[::1]", path="/")
     login.save_login_cookies("EXAMPLE", None, session.cookies)
@@ -1034,9 +1035,8 @@ def test_clear_stale_ipv6_cookie_once_per_slot(monkeypatch, tmp_path):
 
 def test_login_restores_missing_dotted_ipv6_cookie(tmp_path, monkeypatch):
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers
 
-    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
     session = requests.Session()
     session.cookies.set("sid", "host", domain="::1", path="/")
     login.save_login_cookies("EXAMPLE", None, session.cookies)

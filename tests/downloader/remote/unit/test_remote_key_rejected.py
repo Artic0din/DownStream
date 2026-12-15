@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from downstream.downloader.commands.dl import dl
 from downstream.downloader.core import remote_service
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import relay_pool
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import APIErrorCode
@@ -78,7 +78,7 @@ def test_an_unreachable_server_keeps_the_stub_command(servers: None) -> None:
 
 def test_remote_list_answers_a_rejected_key_as_auth_failed(servers: None) -> None:
     with pytest.raises(APIError) as e:
-        handlers.remote_list("keyed")
+        relay_pool.remote_list("keyed")
 
     assert e.value.error_code == APIErrorCode.AUTH_FAILED and e.value.http_status == 424
     assert "rejected the API key" in e.value.message and "\n" not in e.value.message

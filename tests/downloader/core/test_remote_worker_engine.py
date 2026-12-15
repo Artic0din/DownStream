@@ -440,3 +440,110 @@ def test_remote_worker_engine_sessions_across_loops_url_encoding_and_redaction()
             server_loop.call_soon_threadsafe(server_loop.stop)
         thread.join(2)
         server_loop.close()
+
+
+async def test_job_control_and_history_methods_across_engine_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
+    from downstream.downloader.core.api import download_manager as dm_mod
+    from downstream.downloader.core.api.errors import APIError, APIErrorCode
+    from downstream.downloader.core.api.routes import setup_routes
+    from downstream.downloader.core.config import config as dl_config
+    from downstream.downloader.core.engine import FakeEngine
+    from downstream.downloader.core.engine.sync_adapter import LoopBridge, SyncEngine
+
+    # 1. FakeEngine contract (speed parsing, persistence, terminal-job conflict, history, prioritize).
+    fake = FakeEngine(
+        jobs={
+            "q1": {"job_id": "q1", "service": "EXAMPLE", "status": "queued"},
+            "done1": {"job_id": "done1", "service": "EXAMPLE", "status": "completed"},
+        }
+    )
+    assert await fake.jobs.prioritize("q1") == {"job_id": "q1", "position": "front"}
+    assert await fake.jobs.set_speed_limit({"speed_limit": "5M"}) == {
+        "global_speed_limit": 5_000_000.0,
+        "job_speed_limit": 5_000_000.0,
+    }
+    assert await fake.jobs.get_speed_limits() == {
+        "global_speed_limit": 5_000_000.0,
+        "job_speed_limit": 5_000_000.0,
+    }
+    assert await fake.jobs.set_job_speed_limit("q1", {"speed_limit": "2M"}) == {
+        "job_id": "q1",
+        "speed_limit": 2_000_000.0,
+    }
+    with pytest.raises(APIError) as exc_conflict:
+        await fake.jobs.set_job_speed_limit("done1", {"speed_limit": "2M"})
+    assert exc_conflict.value.error_code == APIErrorCode.CONFLICT
+    assert await fake.jobs.list_history(limit=10) == {"history": [], "count": 0}
+    with pytest.raises(APIError) as exc_missing:
+        await fake.jobs.delete_history("h1")
+    assert exc_missing.value.error_code == APIErrorCode.NOT_FOUND
+
+    # 2. SyncEngine forwards all six methods to the underlying Engine.
+    bridge = LoopBridge()
+    try:
+        sync = SyncEngine(fake, bridge=bridge)
+        assert sync.jobs.prioritize("q1") == {"job_id": "q1", "position": "front"}
+        assert sync.jobs.get_speed_limits()["global_speed_limit"] == 5_000_000.0
+        assert sync.jobs.set_speed_limit({"speed_limit": None}) == {
+            "global_speed_limit": None,
+            "job_speed_limit": None,
+        }
+        assert sync.jobs.set_job_speed_limit("q1", {"speed_limit": None}) == {"job_id": "q1", "speed_limit": None}
+        assert sync.jobs.list_history(limit=5, service="EXAMPLE") == {"history": [], "count": 0}
+        with pytest.raises(APIError) as exc_sync_missing:
+            sync.jobs.delete_history("h1")
+        assert exc_sync_missing.value.error_code == APIErrorCode.NOT_FOUND
+    finally:
+        bridge.close_fallback()
+
+    # 3. RemoteWorkerEngine <-> HTTP routes <-> EmbeddedEngine round-trip.
+    monkeypatch.setattr(dl_config, "serve", {})
+    manager = dm_mod.DownloadQueueManager(max_concurrent_downloads=1)
+    queued_job = manager.create_job("EXAMPLE", "t1", owner_key="anonymous")
+    monkeypatch.setattr(dm_mod, "get_download_manager", lambda: manager)
+
+    history_rows = [{"job_id": "hist-1", "service": "EXAMPLE"}]
+    monkeypatch.setattr(
+        dm_mod,
+        "read_job_history",
+        lambda *, limit=100, service=None, owner=None: list(history_rows),
+    )
+
+    def _delete_history(job_id: str, *, allowed: Any = None, owner: Any = None) -> bool:
+        for idx, row in enumerate(history_rows):
+            if row["job_id"] == job_id:
+                history_rows.pop(idx)
+                return True
+        return False
+
+    monkeypatch.setattr(dm_mod, "delete_job_history", _delete_history)
+
+    app = web.Application()
+    setup_routes(app)
+    async with TestServer(app) as server:
+        remote = RemoteWorkerEngine(str(server.make_url("")).rstrip("/"))
+        try:
+            assert await remote.jobs.prioritize(queued_job.job_id) == {
+                "job_id": queued_job.job_id,
+                "position": "front",
+            }
+            assert await remote.jobs.set_speed_limit({"speed_limit": "5M"}) == {
+                "global_speed_limit": 5_000_000.0,
+                "job_speed_limit": 5_000_000.0,
+            }
+            assert await remote.jobs.get_speed_limits() == {
+                "global_speed_limit": 5_000_000.0,
+                "job_speed_limit": 5_000_000.0,
+            }
+            assert await remote.jobs.set_job_speed_limit(queued_job.job_id, {"speed_limit": "2M"}) == {
+                "job_id": queued_job.job_id,
+                "speed_limit": 2_000_000.0,
+            }
+            assert await remote.jobs.list_history(limit=10, service="EXAMPLE") == {
+                "history": [{"job_id": "hist-1", "service": "EXAMPLE"}],
+                "count": 1,
+            }
+            await remote.jobs.delete_history("hist-1")
+            assert await remote.jobs.list_history(limit=10) == {"history": [], "count": 0}
+        finally:
+            await remote.close()

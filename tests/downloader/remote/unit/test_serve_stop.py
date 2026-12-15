@@ -64,7 +64,7 @@ from tests.downloader.remote.sessions import stub_service_build
 from tests.downloader.remote.unit.test_remote_loopback import StubService
 from downstream.downloader.commands.serve import serve
 from downstream.downloader.core import services
-from downstream.downloader.core.api import events, handlers, routes
+from downstream.downloader.core.api import auth_policy, events, routes
 work = sys.argv[2]
 
 def say(*line):
@@ -112,10 +112,10 @@ routes.close_event_streams = hold
 events.bus.publish = published
 patch = pytest.MonkeyPatch()
 patch.setattr(services, "load_all", lambda: None)
-patch.setattr(handlers, "validate_service", lambda service, request=None: service)
-patch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
-patch.setattr(handlers, "server_account_for", lambda *args: False)
-patch.setattr(handlers.Services, "load", lambda service: Stub)
+patch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+patch.setattr(auth_policy, "resolve_handler_proxy", lambda *args: (None, []))
+patch.setattr(auth_policy, "server_account_for", lambda *args: False)
+patch.setattr(services.Services, "load", lambda service: Stub)
 stub_service_build(patch, lambda: Stub(Semaphore(0)))
 
 class Leave:

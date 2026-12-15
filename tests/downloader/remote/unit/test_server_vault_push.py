@@ -21,7 +21,7 @@ from tests.downloader.core.key_resolver import key_table, resolver
 from tests.downloader.remote.key_source import one_title, remote_keys, remote_session
 from tests.downloader.remote.sessions import hold_session, session_entry
 from downstream.downloader.core import remote_channel
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_handlers, session_licensing
 from downstream.downloader.core.cdm.detect import cdm_type_stub
 from downstream.downloader.core.config import config
 from downstream.downloader.core.drm import CustomDRM, Widevine, key_resolution
@@ -277,10 +277,10 @@ def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
         ensured.append(track.id)
         track.drm = [SimpleNamespace(kids=[LATE])]
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "require_authenticated", lambda session: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_handlers, "require_authenticated", lambda session: None)
     monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults)
-    monkeypatch.setattr(handlers, "ensure_track_drm", ensure)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", ensure)
     monkeypatch.setattr(server_keys, "ensure_track_drm", ensure)
     return SimpleNamespace(local=local, remote=remote, ensured=ensured, entry=entry)
 
@@ -294,7 +294,7 @@ async def test_the_server_stores_only_a_named_kid_no_local_vault_holds(server, c
     caplog.set_level(logging.INFO, logger="api")
     posted = {kid.hex: KEY for kid in (LICENSED, SERVED, HELD, FLAGGED, UNNAMED, LATE)}
 
-    resp = await handlers.session_keys_handler({"track_id": "v2", "keys": {**posted, "nope": "zz"}}, "sess")
+    resp = await session_licensing.session_keys_handler({"track_id": "v2", "keys": {**posted, "nope": "zz"}}, "sess")
 
     await settled()
 
@@ -329,8 +329,8 @@ async def test_the_server_stores_a_served_licence_key_only_of_a_checked_track(
         plugin = CustomDRM("example", kids=[SERVED])
         track.drm = [plugin if drm == "plugin" else SimpleNamespace(kids=[SERVED], bridged=drm == "bridged")]
 
-    monkeypatch.setattr(handlers, "ensure_track_drm", ensure)
-    await handlers.session_keys_handler({"track_id": "v2", "keys": {SERVED.hex: KEY}}, "sess")
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", ensure)
+    await session_licensing.session_keys_handler({"track_id": "v2", "keys": {SERVED.hex: KEY}}, "sess")
     await settled()
 
     for vault in (server.local, server.remote):
@@ -339,7 +339,7 @@ async def test_the_server_stores_a_served_licence_key_only_of_a_checked_track(
 
 async def test_a_client_cannot_replace_a_content_key_a_local_vault_holds(server) -> None:
     server.local.add_key("EXAMPLE", LICENSED, OTHER_KEY)
-    await handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
+    await session_licensing.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
     await settled()
     assert server.local.get_key(LICENSED, "EXAMPLE") == OTHER_KEY
     assert server.remote.get_key(LICENSED, "EXAMPLE") is None
@@ -364,7 +364,7 @@ async def test_keys_snapshots_served_keys_under_work_lock_while_vault_io_runs_un
     monkeypatch.setattr(server_keys, "load_server_vaults", blocking_load)
 
     keys_task = asyncio.create_task(
-        handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
+        session_licensing.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
     )
     try:
         await asyncio.wait_for(store_started.wait(), timeout=5)
@@ -387,7 +387,7 @@ async def test_keys_waits_for_in_flight_work_before_snapshotting_served_keys(ser
     """/keys waits on session.work() before snapshotting served_keys so concurrent /license writes are observed."""
     async with server.entry.work():
         keys_task = asyncio.create_task(
-            handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
+            session_licensing.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
         )
         for _ in range(5):
             await asyncio.sleep(0)

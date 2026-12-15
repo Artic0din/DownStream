@@ -12,7 +12,8 @@ import pytest
 from aiohttp import web
 
 from downstream.downloader.core.api.events import EventBus, bus
-from downstream.downloader.core.api.handlers import api_key_authentication, dashboard_authentication
+from downstream.downloader.core.api import service_catalogue
+from downstream.downloader.core.api.auth_policy import api_key_authentication, dashboard_authentication
 from downstream.downloader.core.api.routes import cors_middleware, setup_routes
 from downstream.downloader.core.api.session_store import SessionStore
 from downstream.downloader.core.api.stats import RATE_LIMIT_WINDOW, RingLogHandler, key_id, stats, stats_middleware
@@ -391,7 +392,7 @@ async def test_refresh_events_never_report_a_failed_reload_as_applied() -> None:
 
 
 def test_health_check_masks_vault_secrets() -> None:
-    from downstream.downloader.core.api.handlers import health_check
+    from downstream.downloader.core.api.dashboard_handlers import health_check
 
     def probe() -> tuple[str, str]:
         raise ConnectionError("could not connect to https://user:hunter2@vault.example/api?token=hunter2")
@@ -402,7 +403,7 @@ def test_health_check_masks_vault_secrets() -> None:
 
 async def test_health_vault_checks_are_told_apart_by_name(aiohttp_server, monkeypatch) -> None:
     """Two vaults of one type used to answer under the same id and the same label."""
-    from downstream.downloader.core.api.handlers import run_health_checks
+    from downstream.downloader.core.api.dashboard_handlers import run_health_checks
 
     async def reject(request: web.Request) -> web.Response:
         return web.json_response({"code": 4, "message": "bad kid"})
@@ -490,7 +491,7 @@ async def test_admin_row_is_distinguishable(aiohttp_client, monkeypatch) -> None
 
 def test_health_check_masks_a_pymysql_password_alias() -> None:
     """pymysql accepts passwd and ssl_key_password as well as password; all three reach the driver."""
-    from downstream.downloader.core.api.handlers import config_secrets, health_check
+    from downstream.downloader.core.api.dashboard_handlers import config_secrets, health_check
 
     def probe() -> tuple[str, str]:
         raise ConnectionError("connect failed for passwd=hunter2 key=keypass1")
@@ -502,7 +503,7 @@ def test_health_check_masks_a_pymysql_password_alias() -> None:
 
 def test_health_check_masks_a_nested_config_secret() -> None:
     """An API vault's headers and a MySQL vault's ssl are driver arguments with no fixed names."""
-    from downstream.downloader.core.api.handlers import config_secrets, health_check
+    from downstream.downloader.core.api.dashboard_handlers import config_secrets, health_check
 
     def probe() -> tuple[str, str]:
         raise ConnectionError("rejected header nested-token-1 and cert nested-pass-2")
@@ -518,7 +519,7 @@ def test_health_check_masks_a_nested_config_secret() -> None:
 
 def test_health_check_detail_is_capped_after_redaction() -> None:
     """A driver can raise with a whole response body; redaction only hides what it recognises."""
-    from downstream.downloader.core.api.handlers import HEALTH_DETAIL_MAX, health_check
+    from downstream.downloader.core.api.dashboard_handlers import HEALTH_DETAIL_MAX, health_check
 
     def probe() -> tuple[str, str]:
         raise ValueError("API returned an invalid response: " + "hunter2 filler " * 200)
@@ -531,7 +532,7 @@ def test_health_check_detail_is_capped_after_redaction() -> None:
 
 def test_health_proxy_probe_masks_provider_credentials(monkeypatch) -> None:
     """The proxy check held only by luck: no provider happens to raise with its own password."""
-    from downstream.downloader.core.api.handlers import config_secrets, run_health_checks
+    from downstream.downloader.core.api.dashboard_handlers import config_secrets, run_health_checks
 
     providers = {
         "basic": {"us": "http://someone:proxypass1@host:8080"},
@@ -554,7 +555,6 @@ async def test_dashboard_services_carry_the_catalogue(aiohttp_client, dashboard_
     import click
 
     from downstream.downloader.core import services as services_module
-    from downstream.downloader.core.api import routes
     from downstream.downloader.core.service import Service
 
     class Mode(enum.Enum):
@@ -578,7 +578,7 @@ async def test_dashboard_services_carry_the_catalogue(aiohttp_client, dashboard_
 
         GEOFENCE = None
 
-    real_details = routes.service_details
+    real_details = service_catalogue.service_details
 
     def details(tag: str) -> dict:
         if tag == "CCC":
@@ -590,8 +590,8 @@ async def test_dashboard_services_carry_the_catalogue(aiohttp_client, dashboard_
     monkeypatch.setattr(services_module, "MODULES", {"AAA": Loaded, "CCC": Loaded, "DDD": NoGeofence})
     monkeypatch.setattr(services_module, "LOAD_ERRORS", ["BBB: failed to import - ImportError: boom"])
     monkeypatch.setattr(services_module, "PENDING", {"DDD"})
-    monkeypatch.setattr(routes, "SERVICE_DETAILS", {})
-    monkeypatch.setattr(routes, "service_details", details)
+    monkeypatch.setattr(service_catalogue, "SERVICE_DETAILS", {})
+    monkeypatch.setattr(service_catalogue, "service_details", details)
     monkeypatch.setitem(config.serve, "server_accounts", {"aaa": {"default": ["us", "gb"]}})
 
     client = await aiohttp_client(make_app())

@@ -24,7 +24,7 @@ from tests.downloader.drm_plugins import FINISHED, ExampleDevice, xor
 from tests.downloader.remote.key_source import one_title, remote_session
 from tests.downloader.remote.sessions import session_entry
 from downstream.downloader.core import plugins
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_licensing
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.cdm.detect import cdm_type_stub
@@ -101,7 +101,7 @@ def client_of(server: Any, posts: list[dict], device: Any = None) -> Any:
     def post(endpoint: str, payload: dict, expect: Any = ()) -> dict:
         posts.append(payload)
         try:
-            return json.loads(handlers.license_response(payload, server, "sess", None).text)
+            return json.loads(session_licensing.license_response(payload, server, "sess", None).text)
         except APIError as e:
             if e.error_code not in expect:
                 raise
@@ -196,7 +196,7 @@ def test_the_licence_cap_refuses_a_plugin_track_above_it(server_track: Video, de
 
     assert batch.keys == {} and batch.capped_tracks["vid"]["max_height"] == 1080
     with pytest.raises(APIError) as e:
-        handlers.license_response(
+        session_licensing.license_response(
             {"mode": "server_cdm", "drm_type": "example", "track_id": "vid"}, server, "sess", None
         )
     assert e.value.error_code is APIErrorCode.SERVER_CDM_CAPPED
@@ -244,7 +244,7 @@ def test_the_server_gives_no_key_outside_a_server_cdm_session(
 
     assert server_keys.resolve_batch(server, ["vid"], "widevine", KeyPolicy()).keys == {}
     with pytest.raises(APIError, match="not enabled"):
-        handlers.license_response(
+        session_licensing.license_response(
             {"mode": "server_cdm", "drm_type": "example", "track_id": "vid"}, server, "sess", None
         )
     assert not server.served_keys and not server_track.drm[0].content_keys

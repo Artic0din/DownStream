@@ -7,7 +7,7 @@ import pytest
 
 from tests.downloader.remote.key_source import remote_keys
 from tests.downloader.remote.sessions import hold_session, session_entry
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import session_handlers, session_licensing
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.remote_protocol import ClientErrorKind
 from downstream.downloader.core.remote_service import RemoteError, RemoteService
@@ -63,17 +63,17 @@ def session(monkeypatch):
     )
     entry.title_map["title-0001"] = TITLE
 
-    async def validated(session_id, request):
+    async def validated(session_id, policy):
         return entry
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "require_authenticated", lambda s: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_handlers, "require_authenticated", lambda s: None)
     return entry, released
 
 
 async def test_the_server_has_its_service_release_the_title(session):
     entry, released = session
-    resp = await handlers.session_release_handler({"title_id": "title-0001", "outcome": "failed"}, "sess")
+    resp = await session_licensing.session_release_handler({"title_id": "title-0001", "outcome": "failed"}, "sess")
     assert json.loads(resp.body) == {"released": True}
     assert released == [("title-0001", "failed")]
 
@@ -85,7 +85,7 @@ async def test_the_server_answers_released_false_when_the_service_raises(session
         raise RuntimeError("lease gone")
 
     entry.service_instance.release_playback = broken
-    resp = await handlers.session_release_handler({"title_id": "title-0001", "outcome": "completed"}, "sess")
+    resp = await session_licensing.session_release_handler({"title_id": "title-0001", "outcome": "completed"}, "sess")
     assert json.loads(resp.body) == {"released": False}
 
 
@@ -95,5 +95,5 @@ async def test_the_server_answers_released_false_when_the_service_raises(session
 async def test_the_server_refuses_an_unknown_outcome_or_title(session, body):
     entry, released = session
     with pytest.raises(APIError):
-        await handlers.session_release_handler(body, "sess")
+        await session_licensing.session_release_handler(body, "sess")
     assert released == []

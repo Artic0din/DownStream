@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import threading
 import time
 import zlib
@@ -15,16 +14,17 @@ from typing import Any
 
 import pytest
 
-from downstream.downloader.core.api import handlers
+from tests.downloader.remote.sessions import stub_service_build
+from downstream.downloader.core.api import auth_policy
 from downstream.downloader.core.api import session_store as session_store_module
 from downstream.downloader.core.api.input_bridge import AUTH_INPUT_TIMEOUT, InputBridge
 from downstream.downloader.core.api.request_cache import write_client_cache
-from downstream.downloader.core.api.session_handlers import session_delete_handler
 from downstream.downloader.core.api.session_store import PendingCreate, SessionEntry, SessionStore
 from downstream.downloader.core.cacher import Cacher
 from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import AuthStatus
-from tests.downloader.remote.sessions import stub_service_build
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -287,9 +287,9 @@ async def test_delete_returns_the_client_cache_from_both_roots_and_removes_them(
     monkeypatch.setattr(config.directories, "cache", new)
     _seed(new, "tokens", '{"v": "new"}')
 
-    response = await session_delete_handler("s")
+    returned_cache = await EmbeddedEngine().auth.close_session("s")
 
-    cache = {k: zlib.decompress(base64.b64decode(v)).decode() for k, v in json.loads(response.body)["cache"].items()}
+    cache = {k: zlib.decompress(base64.b64decode(v)).decode() for k, v in returned_cache.items()}
     assert cache == {"tokens": '{"v": "new"}', "profile": '{"v": "kept"}'}
     _assert_no_session_cache(old, new)
 
@@ -331,22 +331,23 @@ async def test_an_upload_lands_where_authentication_reads_it_when_a_reload_moves
         return Service()
 
     monkeypatch.setattr(session_store_module, "session_store", store)
-    monkeypatch.setattr(handlers, "validate_service", lambda *_: "EXAMPLE")
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *_, **__: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *_: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda *_: Service)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda *_: "EXAMPLE")
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *_, **__: (None, []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *_: None)
+    monkeypatch.setattr(Services, "load", lambda *_: Service)
     stub_service_build(monkeypatch, build)
-    body = {
-        "service": "EXAMPLE",
-        "title_id": "t",
-        "cache": {"profile": base64.b64encode(zlib.compress(upload)).decode()},
-    }
+    engine = EmbeddedEngine()
 
-    session_id = json.loads((await handlers.session_create_handler(body)).body)["session_id"]
+    created = await engine.auth.create_session(
+        "EXAMPLE",
+        title_id="t",
+        options={"cache": {"profile": base64.b64encode(zlib.compress(upload)).decode()}},
+    )
+    session_id = created.session_id
     await asyncio.gather(*store._logins)
     assert store.peek(session_id).cache_root == new
-    response = await session_delete_handler(session_id)
+    returned_cache = await engine.auth.close_session(session_id)
 
     assert read == [{"seen": "client"}]
-    assert "profile" in json.loads(response.body)["cache"]
+    assert "profile" in returned_cache
     _assert_no_session_cache(old, new)

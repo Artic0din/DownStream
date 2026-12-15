@@ -1905,7 +1905,7 @@ def test_search_result_urls_round_trip_parse_title() -> None:
 
 
 def test_artwork_is_populated_across_search_series_and_movie() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     good_edge = gallery_entity("Show", 80057281, "Stranger Things")
     good_edge["node"]["contextualArtwork"] = {

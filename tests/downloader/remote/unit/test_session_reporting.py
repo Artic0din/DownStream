@@ -10,8 +10,8 @@ import pytest
 
 from tests.downloader.remote.sessions import stub_service_build
 from downstream.downloader.core.api import session_store as store_mod
-from downstream.downloader.core.api.handlers import session_tracks_handler
 from downstream.downloader.core.api.server_keys import find_title_for_track
+from downstream.downloader.core.api.session_handlers import session_tracks_handler
 from downstream.downloader.core.api.session_store import SessionEntry
 from downstream.downloader.core.tracks import Tracks
 from downstream.downloader.core.utils.redact import redact_text
@@ -176,11 +176,11 @@ def test_tracks_handler_marks_the_title_live_before_it_fetches(monkeypatch: pyte
 
 def test_the_create_event_carries_the_session_as_created(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     """The dashboard learns a new session with its licensing mode, client and login state, not the defaults."""
-    import json
-
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import auth_policy, service_launch
     from downstream.downloader.core.api.events import bus
     from downstream.downloader.core.config import config
+    from downstream.downloader.core.engine import EmbeddedEngine
+    from downstream.downloader.core.services import Services
 
     class Service:
         _input_bridge = None
@@ -191,18 +191,19 @@ def test_the_create_event_carries_the_session_as_created(monkeypatch: pytest.Mon
             pass
 
     monkeypatch.setattr(config.directories, "cache", tmp_path)
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers, "choose_session_cdm", lambda *args: (True, 1080))
-    monkeypatch.setattr(handlers.Services, "load", lambda service: Service)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args: (None, []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(service_launch, "choose_session_cdm", lambda *args: (True, 1080))
+    monkeypatch.setattr(Services, "load", lambda service: Service)
     stub_service_build(monkeypatch, Service)
 
     async def run() -> list:
         mark = bus.seq
-        body = {"service": "EXAMPLE", "title_id": "t", "session_id": str(uuid.uuid4()), "client": {"version": "1.0"}}
-        resp = await handlers.session_create_handler(body)
-        await store_mod.get_session_store().delete(json.loads(resp.body)["session_id"])
+        result = await EmbeddedEngine().auth.create_session(
+            "EXAMPLE", title_id="t", options={"session_id": str(uuid.uuid4()), "client": {"version": "1.0"}}
+        )
+        await store_mod.get_session_store().delete(result.session_id)
         return [e["data"] for e in bus.since(mark) if e["event"] == "session" and e["data"]["action"] == "create"]
 
     (created,) = asyncio.run(run())

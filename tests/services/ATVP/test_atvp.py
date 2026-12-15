@@ -2872,7 +2872,7 @@ def test_get_titles_fails_closed_when_playables_are_missing_or_empty() -> None:
 
 
 def test_artwork_is_populated_across_search_purchases_series_movie_and_episode() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     base = "https://tv.apple.com/api/uts/v3"
     item = search_item(

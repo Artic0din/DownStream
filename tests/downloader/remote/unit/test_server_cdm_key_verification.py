@@ -19,8 +19,9 @@ import pytest
 from tests.downloader.core.key_resolver import vaults_of
 from tests.downloader.remote.key_source import install_reply, one_title, remote_keys
 from tests.downloader.remote.sessions import hold_session, session_entry
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_handlers, session_licensing
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.config import config
 from downstream.downloader.core.drm import ClearKeyCTR, CustomDRM
 from downstream.downloader.core.drm.cenc import drm_stub
 from downstream.downloader.core.remote_protocol import LicensingMode, Licensor
@@ -78,8 +79,8 @@ def session(monkeypatch):
     async def validated(session_id, request):
         return entry
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "require_authenticated", lambda s: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_handlers, "require_authenticated", lambda s: None)
     vault = _Vault()
     monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults_of(vault, service="SVC"))
     return entry, vault
@@ -88,20 +89,20 @@ def session(monkeypatch):
 async def test_server_flags_a_served_pair_with_its_own_vault_name(session, monkeypatch):
     entry, vault = session
     monkeypatch.setattr(server_keys, "CACHED_PAIRS", {("SimpleNamespace", KID.hex, "v")})
-    resp = await handlers.session_bad_key_handler({"kid": KID.hex, "key": "v"}, "sess")
+    resp = await session_licensing.session_bad_key_handler({"kid": KID.hex, "key": "v"}, "sess")
     assert resp.status == 200
     assert vault.flagged == [("SVC", KID, "v", "sqlite")]
     assert KID.hex not in entry.served_keys
     assert not server_keys.CACHED_PAIRS
 
     with pytest.raises(APIError):
-        await handlers.session_bad_key_handler({"kid": CDM_KID.hex, "key": "nope"}, "sess")
+        await session_licensing.session_bad_key_handler({"kid": CDM_KID.hex, "key": "nope"}, "sess")
     assert len(vault.flagged) == 1
 
 
 async def test_server_does_not_flag_a_pair_its_cdm_licensed(session):
     entry, vault = session
-    resp = await handlers.session_bad_key_handler({"kid": CDM_KID.hex, "key": "c"}, "sess")
+    resp = await session_licensing.session_bad_key_handler({"kid": CDM_KID.hex, "key": "c"}, "sess")
     assert json.loads(resp.body) == {"flagged": False}
     assert vault.flagged == []
 
@@ -147,8 +148,8 @@ async def test_bad_key_preserves_concurrent_license_write_during_vault_flagging(
             sources.update(replacement_sources)
         return {KID.hex: replacement_key}
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "require_authenticated", lambda s: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_handlers, "require_authenticated", lambda s: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "widevine")
@@ -156,14 +157,16 @@ async def test_bad_key_preserves_concurrent_license_write_during_vault_flagging(
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: b"init")
     monkeypatch.setattr(server_keys, "handle_single_server_cdm", fake_single)
     monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults_of(vault, service="SVC"))
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
-    bad_key_task = asyncio.create_task(handlers.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess"))
+    bad_key_task = asyncio.create_task(
+        session_licensing.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess")
+    )
     try:
         await asyncio.wait_for(flag_started.wait(), timeout=5)
 
         license_resp = await asyncio.wait_for(
-            handlers.session_license_handler(
+            session_licensing.session_license_handler(
                 {"mode": "server_cdm", "track_ids": ["vid"], "drm_type": "widevine"}, "sess", None
             ),
             timeout=5,
@@ -203,8 +206,8 @@ async def test_bad_key_waits_for_in_flight_license_before_reading_served_keys(mo
         assert release_license.wait(timeout=5)
         return {KID.hex: "fresh"}
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "require_authenticated", lambda s: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_handlers, "require_authenticated", lambda s: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "widevine")
@@ -212,17 +215,19 @@ async def test_bad_key_waits_for_in_flight_license_before_reading_served_keys(mo
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: b"init")
     monkeypatch.setattr(server_keys, "handle_single_server_cdm", fake_single)
     monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults_of(vault, service="SVC"))
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
     license_task = asyncio.create_task(
-        handlers.session_license_handler(
+        session_licensing.session_license_handler(
             {"mode": "server_cdm", "track_ids": ["vid"], "drm_type": "widevine"}, "sess", None
         )
     )
     bad_key_task: asyncio.Task | None = None
     try:
         await asyncio.wait_for(license_started.wait(), timeout=5)
-        bad_key_task = asyncio.create_task(handlers.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess"))
+        bad_key_task = asyncio.create_task(
+            session_licensing.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess")
+        )
         for _ in range(5):
             await asyncio.sleep(0)
         assert not bad_key_task.done()
@@ -259,11 +264,13 @@ async def test_bad_key_finishes_cleanup_when_session_ends_during_vault_flagging(
     async def validated(sid, req):
         return entry
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "require_authenticated", lambda s: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_handlers, "require_authenticated", lambda s: None)
     monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults_of(vault, service="SVC"))
 
-    bad_key_task = asyncio.create_task(handlers.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess"))
+    bad_key_task = asyncio.create_task(
+        session_licensing.session_bad_key_handler({"kid": KID.hex, "key": "stale"}, "sess")
+    )
     try:
         await asyncio.wait_for(flag_started.wait(), timeout=5)
         entry.end()
@@ -317,8 +324,8 @@ async def test_batch_reports_vault_keys_from_the_init_segment_pssh(monkeypatch):
             return {CDM_KID.hex: "v"}
         return {KID.hex: "c"}
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "widevine")
@@ -328,9 +335,9 @@ async def test_batch_reports_vault_keys_from_the_init_segment_pssh(monkeypatch):
         server_keys, "drm_from_init_segment", lambda track, session=None, init_data=None: [_WV("init", [CDM_KID])]
     )
     monkeypatch.setattr(server_keys, "handle_single_server_cdm", fake_single)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
-    resp = await handlers.session_license_handler(
+    resp = await session_licensing.session_license_handler(
         {"mode": "server_cdm", "track_ids": ["vid"], "drm_type": "widevine"}, "sess", None
     )
 
@@ -365,17 +372,17 @@ async def test_batch_asks_again_when_a_cached_vault_answer_lacks_the_track_kid(m
             return {KID.hex: "v"}
         return {KID.hex: "v", CDM_KID.hex: "c"}
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "widevine")
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: b"init")
     monkeypatch.setattr(server_keys, "handle_single_server_cdm", fake_single)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
-    resp = await handlers.session_license_handler(
+    resp = await session_licensing.session_license_handler(
         {"mode": "server_cdm", "track_ids": list(kids), "drm_type": "widevine"}, "sess", None
     )
 
@@ -577,16 +584,16 @@ async def batch_answer(monkeypatch, track, request=None, licensing=None):
     async def validated(sid, req):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "widevine")
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: None)
     monkeypatch.setattr(server_keys, "handle_single_server_cdm", lambda *a, **k: pytest.fail("licensed a clear track"))
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
-    resp = await handlers.session_license_handler(
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
+    resp = await session_licensing.session_license_handler(
         request or {"mode": "server_cdm", "track_ids": ["aud"], "drm_type": "widevine"}, "sess", None
     )
     return json.loads(resp.body)

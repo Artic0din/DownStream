@@ -23,7 +23,7 @@ from tests.downloader.core.test_hls_service_drm_keys import (
 from tests.downloader.remote.sessions import session_entry
 from tests.downloader.remote.unit.test_relay_per_header_pssh import license_all, pr_kids
 from tests.downloader.remote.unit.test_remote_loopback import StubService, make_client, server  # noqa: F401
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_licensing
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.cdm.detect import cdm_type_stub
 from downstream.downloader.core.drm import PlayReady, cenc
@@ -172,12 +172,12 @@ def test_the_server_builds_stubs_only_for_a_service_with_the_hook(monkeypatch: p
         asked.append(bridge)
 
     monkeypatch.setattr(server_keys, "ensure_track_drm", ensure)
-    monkeypatch.setattr(handlers, "ensure_track_drm", ensure)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", ensure)
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda *a: None)
 
     server_keys.resolve_batch(session, ["vid"], "playready", KeyPolicy())
     with contextlib.suppress(Exception):
-        handlers.license_response(
+        session_licensing.license_response(
             {"track_id": "vid", "challenge": "Qw==", "drm_type": "playready", "pssh": "cHNzaA=="}, session, "s", None
         )
 

@@ -6761,7 +6761,7 @@ def test_repair_pairing_holds_token_lock_across_both_store_publications(
 
 
 def test_artwork_is_populated_across_search_series_and_movie() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     search_svc = service(
         "bump",

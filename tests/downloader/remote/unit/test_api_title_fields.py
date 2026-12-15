@@ -14,7 +14,8 @@ from typing import Any
 import pytest
 from langcodes import Language
 
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import auth_policy, service_launch
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.titles.episode import Episode
 from downstream.downloader.core.titles.movie import Movie
 from downstream.downloader.core.titles.music import Song
@@ -128,12 +129,13 @@ class _FakeService:
 
 @pytest.mark.parametrize("wanted", [None, "S01"], ids=["one-title", "episodes"])
 def test_list_tracks_stamps_the_service_flags(monkeypatch: pytest.MonkeyPatch, wanted: str | None) -> None:
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: "FAKE")
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: "FAKE")
     monkeypatch.setattr(
-        handlers, "launch_served", lambda *a, **kw: handlers.Launched(_FakeService([ep(), ep(number=2)]), None, None)
+        service_launch,
+        "launch_served",
+        lambda *a, **kw: service_launch.Launched(_FakeService([ep(), ep(number=2)]), None, None),
     )
-    response = asyncio.run(handlers.list_tracks_handler({"service": "FAKE", "title_id": "t1", "wanted": wanted}))
-    body = json.loads(response.body)
+    body = asyncio.run(EmbeddedEngine().catalogue.list_tracks("FAKE", "t1", options={"wanted": wanted})).to_dict()
     titles = [e["title"] for e in body["episodes"]] if wanted else [body["title"]]
     assert len(titles) == (2 if wanted else 1)
     assert all((t["anime"], t["daily"]) == (True, True) for t in titles)
@@ -144,12 +146,14 @@ def test_list_tracks_selects_a_playlist_song_by_position(monkeypatch: pytest.Mon
         Song(f"song-{album}", _FakeSvc, "Track", "Artist", album, track, disc, position=position)
         for album, track, disc, position in (("Z", 1, 1, 1), ("B", 6, 2, 2), ("A", 2, 1, 3))
     ]
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: "FAKE")
-    monkeypatch.setattr(handlers, "launch_served", lambda *a, **kw: handlers.Launched(_FakeService(songs), None, None))
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: "FAKE")
+    monkeypatch.setattr(
+        service_launch, "launch_served", lambda *a, **kw: service_launch.Launched(_FakeService(songs), None, None)
+    )
 
-    response = asyncio.run(handlers.list_tracks_handler({"service": "FAKE", "title_id": "t1", "wanted": "2"}))
+    body = asyncio.run(EmbeddedEngine().catalogue.list_tracks("FAKE", "t1", options={"wanted": "2"})).to_dict()
 
-    title = json.loads(response.body)["title"]
+    title = body["title"]
     assert (title["id"], title["position"], title["track"]) == ("song-B", 2, 6)
 
 

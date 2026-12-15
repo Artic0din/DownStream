@@ -2325,7 +2325,7 @@ def test_playback_rejection_after_a_failed_rotation_save_uses_cookies_not_the_st
 
 
 def test_artwork_is_populated_across_search_series_movie_and_direct_episode() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     search_items = [
         {

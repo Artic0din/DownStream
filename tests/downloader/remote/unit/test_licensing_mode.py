@@ -2,7 +2,7 @@
 
 import pytest
 
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import service_launch
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.remote_protocol import LicensingMode, Licensor
 
@@ -83,5 +83,5 @@ def test_an_older_server_reply_with_vault_and_server_cdm_is_a_server_cdm_session
     ids=["server-cdm", "relay-vault", "relay", "capped", "no-device"],
 )
 def test_session_create_decides_one_mode(choice, data, policy, mode, monkeypatch):
-    monkeypatch.setattr(handlers, "choose_session_cdm", lambda *args: choice)
-    assert handlers.session_licensing(KeyPolicy(policy), "EXAMPLE", data) == mode
+    monkeypatch.setattr(service_launch, "choose_session_cdm", lambda *args: choice)
+    assert service_launch.session_licensing(KeyPolicy(policy), "EXAMPLE", data) == mode

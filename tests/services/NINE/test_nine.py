@@ -771,7 +771,7 @@ def test_https_url_rejects_empty_host_userinfo_and_backslash(bad_url: str) -> No
 
 
 def test_artwork_is_populated_across_search_show_and_episode_page() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     good_item = search_series_item("The Block", "the-block", 22)
     good_item["image"] = {

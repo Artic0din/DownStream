@@ -28,10 +28,11 @@ from tests.downloader.remote.unit.test_remote_loopback import (
 from tests.downloader.remote.unit.test_remote_service_helpers import blob
 from tests.downloader.remote.unit.test_session_reopen import SERVER, make_service
 from downstream.downloader.core import process_exit, remote_lifetime, remote_service
-from downstream.downloader.core.api import handlers, routes, session_store
+from downstream.downloader.core.api import session_handlers, session_store
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.session_store import SessionEntry
 from downstream.downloader.core.config import config
+from downstream.downloader.core.engine._auth import EmbeddedAuth
 from downstream.downloader.core.remote_channel import ServerMessages, WebSocketChannel
 from downstream.downloader.core.remote_lifetime import Presses, RemoteSessionLifetime
 from downstream.downloader.core.remote_protocol import (
@@ -187,15 +188,15 @@ class HeldDelete:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.started, self.release = Event(), Event()
-        handler = routes.session_delete_handler
+        handler = EmbeddedAuth.close_session
 
-        async def held(session_id: str, request: Any) -> Any:
+        async def held(auth_self: Any, session_id: str, **kwargs: Any) -> Any:
             self.started.set()
             while not self.release.is_set():
                 await asyncio.sleep(0.01)
-            return await handler(session_id, request)
+            return await handler(auth_self, session_id, **kwargs)
 
-        monkeypatch.setattr(routes, "session_delete_handler", held)
+        monkeypatch.setattr(EmbeddedAuth, "close_session", held)
 
 
 @pytest.fixture
@@ -360,11 +361,11 @@ def test_an_id_that_is_not_a_canonical_uuid4_is_refused(server: SimpleNamespace,
 
 def test_the_server_takes_the_id_that_the_client_names() -> None:
     named = RemoteSessionLifetime(SimpleNamespace(), lambda cache: None).name()  # type: ignore[arg-type]
-    assert handlers.new_session_id({"session_id": named}) == named
-    made = handlers.new_session_id({})  # a sign-in client of the prompt routes names none
+    assert session_handlers.new_session_id({"session_id": named}) == named
+    made = session_handlers.new_session_id({})  # a sign-in client of the prompt routes names none
     assert str(uuid.UUID(made, version=4)) == made
     with pytest.raises(APIError) as e:
-        handlers.new_session_id({"session_id": named, "cdm_relay": True})
+        session_handlers.new_session_id({"session_id": named, "cdm_relay": True})
     assert e.value.error_code == APIErrorCode.CLIENT_OUTDATED
 
 

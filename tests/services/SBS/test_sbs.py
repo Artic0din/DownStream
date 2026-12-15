@@ -1133,7 +1133,7 @@ def test_https_url_rejects_hostless_credentialed_and_backslash_urls(bad_url: str
 
 
 def test_artwork_is_populated_across_search_series_and_direct_stream() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     search_item = search_series_item("Alone", "alone", 11)
     search_item["images"] = [
