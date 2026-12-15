@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from downstream.web import sources
+from downstream.web import eligibility, sources
 
 TITLE_QUALIFIER = re.compile(r"\s*\((?:\d{4}|[A-Z]{2})\)\s*$")
 ACCESSIBLE_EDITION = re.compile(r"(?:^|[/_-])(?:auslan|audio[_-]descri(?:ption|bed))(?=[/._-]|$)")
@@ -451,45 +451,7 @@ def merge_availability_cache_entry(
     }
 
 
-def _display_name(
-    service_info: Mapping[str, Any],
-    service_name_fn: Callable[[Mapping[str, Any]], str] | None = None,
-) -> str:
-    explicit = service_info.get("name")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    if service_name_fn is not None:
-        resolved = service_name_fn(service_info)
-        if isinstance(resolved, str) and resolved.strip():
-            return resolved.strip()
-    return str(service_info.get("tag") or "")
-
-
-def _has_usable_cookie(entries: Sequence[Mapping[str, Any]] | None) -> bool:
-    if not entries:
-        return False
-    for entry in entries:
-        if not isinstance(entry, Mapping):
-            continue
-        if not entry.get("expired") and not entry.get("unreadable"):
-            return True
-    return False
-
-
-def _is_anonymous_service(service_info: Mapping[str, Any], country: str) -> bool:
-    methods = service_info.get("auth_methods")
-    if not isinstance(methods, (list, tuple)) or len(methods) != 0:
-        return False
-    geofence = service_info.get("geofence")
-    if not geofence:
-        return True
-    if not isinstance(geofence, (list, tuple, set, frozenset)):
-        return False
-    allowed = {str(g).strip().upper() for g in geofence if g}
-    if not allowed:
-        return True
-    norm_country = str(country or "").strip().upper()
-    return bool(norm_country) and norm_country in allowed
+_display_name = eligibility.display_name
 
 
 def configured_services(
@@ -498,68 +460,27 @@ def configured_services(
     config: Mapping[str, Any] | None,
     cookie_files: Mapping[str, Sequence[Mapping[str, Any]]] | None,
     auth_status: Mapping[str, Mapping[str, Any]] | None,
-    used_services: Iterable[str] = (),
+    auth_profiles: Mapping[str, Sequence[object]] | Iterable[str] | None = None,
+    used_services: Iterable[str] | None = None,
     country: str = "",
     extra_services: Iterable[str] = (),
     service_name_fn: Callable[[Mapping[str, Any]], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Select installed services eligible for live availability probing, ordered by global priority."""
-    extra_set = {str(t).strip() for t in extra_services if isinstance(t, str) and t.strip()}
-    used_set = {str(t).strip() for t in used_services if isinstance(t, str) and t.strip()}
-    defaults_map = config.get("service_defaults") if isinstance(config, Mapping) else None
-    cookie_map = cookie_files or {}
-    auth_map = auth_status or {}
-
-    selected: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for raw in all_services:
-        if not isinstance(raw, Mapping):
-            continue
-        raw_tag = raw.get("tag")
-        if not isinstance(raw_tag, str) or not raw_tag.strip():
-            continue
-        tag = raw_tag.strip()
-        if tag in seen:
-            continue
-        seen.add(tag)
-
-        is_extra = tag in extra_set
-        if not bool(raw.get("has_search")) and not is_extra:
-            continue
-
-        auth_entry = auth_map.get(tag)
-        auth_mapping = auth_entry if isinstance(auth_entry, Mapping) else {}
-        needs_action = auth_mapping.get("needs_user_action") is True
-
-        eligible = (
-            is_extra
-            or tag in used_set
-            or _has_usable_cookie(cookie_map.get(tag))
-            or auth_mapping.get("state") == "validated"
-            or (isinstance(defaults_map, Mapping) and tag in defaults_map)
-            or _is_anonymous_service(raw, country)
-        )
-        if not eligible:
-            continue
-
-        if needs_action:
-            if not is_extra:
-                continue
-            entry = {**dict(raw), "tag": tag, "_needs_auth": True}
-        else:
-            entry = {**dict(raw), "tag": tag}
-        if not entry.get("name"):
-            entry["name"] = _display_name(raw, service_name_fn)
-        selected.append(entry)
-
-    selected.sort(
-        key=lambda item: (
-            sources.priority_rank(item["tag"], show=None, config=config),
-            _display_name(item, service_name_fn).casefold(),
-            item["tag"],
-        )
+    return eligibility.eligible_services(
+        all_services,
+        config=config,
+        cookie_files=cookie_files,
+        auth_profiles=auth_profiles,
+        auth_status=auth_status,
+        used_services=used_services,
+        country=country,
+        extra_services=extra_services,
+        include_service_defaults=True,
+        require_explicit_search=True,
+        service_name_fn=service_name_fn,
+        order="priority",
     )
-    return selected
 
 
 def _parse_year_value(value: object) -> int | None:
