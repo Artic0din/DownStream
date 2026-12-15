@@ -34,22 +34,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-EXPECTED_SERVICES = (
-    "AMZN",
-    "ATVP",
-    "AUBC",
-    "BINGE",
-    "DSNP",
-    "HAYU",
-    "HMAX",
-    "NF",
-    "NINE",
-    "PMTP",
-    "SBS",
-    "SEVEN",
-    "STAN",
-    "TEN",
-)
+try:
+    from tools.ci.constants import EXPECTED_SERVICES
+except ModuleNotFoundError:
+    from constants import EXPECTED_SERVICES  # type: ignore[import-not-found,no-redef]
 
 PRIVATE_IP_RE = re.compile(r"\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b")
 

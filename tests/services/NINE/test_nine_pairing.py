@@ -500,17 +500,23 @@ def test_anonymous_search_does_not_complete_pending_pairing_recovery(
     assert authentication_observations[-1].method == "pairing"
 
 
-def test_pairing_session_inherits_the_proxy_settings() -> None:
+def test_pairing_session_inherits_the_proxy_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     provider_session = FakeSession()
     provider_session.proxies = {"https": "http://proxy.invalid:8080"}
     provider_session.trust_env = True
-    pairing_session = FakeSession()
     service = service_with(Path("unused"), provider_session)
+    captured: list[requests.Session] = []
 
-    service._device_pairing(pairing_session)
+    def fake_pair_interactively(pairing: DevicePairing) -> PairedSession:
+        captured.append(pairing._session)
+        return PairedSession(access_token="paired-token", refresh_token="refresh-token", expires_in=3600)
 
-    assert pairing_session.proxies == {"https": "http://proxy.invalid:8080"}
-    assert pairing_session.trust_env is True
+    monkeypatch.setattr(service, "_pair_interactively", fake_pair_interactively)
+    service._pair_session(None)
+
+    assert len(captured) == 1
+    assert captured[0].proxies == {"https": "http://proxy.invalid:8080"}
+    assert captured[0].trust_env is True
 
 
 def test_saved_session_is_renewed_once_it_is_within_sixty_seconds_of_expiry(

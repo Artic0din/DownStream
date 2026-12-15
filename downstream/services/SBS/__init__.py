@@ -27,6 +27,10 @@ from downstream.services._common.provider_http import (
     request as provider_request,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
+from downstream.services._common.dai import (
+    DAI_HLS_STREAM_URL as DAI_STREAM_URL,
+    is_dai_ad_segment as _is_dai_ad_segment,
+)
 from downstream.services._common.paired_auth import (
     AuthLifecycle,
     PairedResult,
@@ -66,7 +70,6 @@ CLEAR_STREAM = "AES_HLS"
 LICENCE_HOST_SUFFIX = ".keyos.com"
 DEFAULT_IMAGE_ENDPOINT = "https://image.pr.sbsod.com/{id}"
 IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-DAI_STREAM_URL = "https://dai.google.com/ondemand/v1/hls/content/{content_source}/vid/{video}/stream"
 # ISO-8601 durations as the playback reply writes them: PT50M35S, PT40S, and P0D for zero.
 MEDIA_TIME_RE = re.compile(r"P(?!$)(?:(\d+)D)?(?:T(?=\d)(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?")
 # The core's chapter timestamps stop at 99:59:59.999.
@@ -102,12 +105,6 @@ def _media_time_ms(value: object) -> int | None:
     days, hours, minutes, seconds = (float(group or 0) for group in match.groups())
     milliseconds = (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000
     return round(milliseconds) if milliseconds < CHAPTER_LIMIT_MS else None
-
-
-def _is_dai_ad_segment(segment: object) -> bool:
-    # Google DAI stitches clear ad pods from its own video CDN; content comes from SBS's origin.
-    host = urlsplit(str(getattr(segment, "absolute_uri", ""))).hostname or ""
-    return host == "googlevideo.com" or host.endswith(".googlevideo.com")
 
 
 class SBS(Service):

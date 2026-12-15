@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import nullcontext
 from http.cookiejar import CookieJar
 from typing import cast
@@ -43,6 +43,7 @@ from downstream.services._common.provider_http import (
     request as provider_request,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
+from downstream.services._common.concurrency_lease import weak_token_provider as _weak_token_provider
 from downstream.services._common.paired_auth import (
     AuthLifecycle,
     PairedResult,
@@ -77,23 +78,6 @@ _TOKEN_EXPIRY_MARGIN_SECONDS = 60
 # Seconds the heartbeat's token refresh waits for another run's session-file
 # lock; it must fit, with the refresh request, inside lease cleanup's join.
 _HEARTBEAT_LOCK_WAIT_SECONDS = 1.0
-
-
-def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
-    """Return a token provider that reaches its owner through a weak reference.
-
-    A playback lease outlives normal attribute ownership (its heartbeat thread
-    and atexit hook retain the lease), so a strong reference back to the
-    service would prevent the service's finalizers from ever running. The
-    provider returns None once the owner is gone.
-    """
-    weak_method = weakref.WeakMethod(method)
-
-    def provider() -> str | None:
-        resolved = weak_method()
-        return resolved() if resolved is not None else None
-
-    return provider
 
 
 class BINGE(Service):

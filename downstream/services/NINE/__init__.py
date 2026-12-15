@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 import time
 from collections.abc import Generator
@@ -23,7 +22,9 @@ from downstream.downloader.core.manifests import DASH
 from downstream.downloader.core.search_result import SearchResult
 from downstream.downloader.core.service import Service
 from downstream.downloader.core.titles import Episode, Series, Title_T, Titles_T
-from downstream.downloader.core.tracks import Chapter, Chapters, Subtitle, Tracks
+from downstream.downloader.core.tracks import Chapters, Subtitle, Tracks
+
+from downstream.services._common.brightcove import parse_brightcove_cue_points
 
 from downstream.services._common.payloads import (
     JsonObject,
@@ -195,8 +196,6 @@ class NINE(Service):
         )
 
     def _device_pairing(self, pairing_session: requests.Session) -> DevicePairing:
-        pairing_session.proxies.update(self.session.proxies)
-        pairing_session.trust_env = bool(getattr(self.session, "trust_env", False))
         return DevicePairing(
             pairing_session,
             login_url=self._text(self.config.get("login_url"), "login URL"),
@@ -700,70 +699,8 @@ class NINE(Service):
 
     @staticmethod
     def _playback_chapters(playback: JsonObject) -> Chapters:
-        raw_duration = playback.get("duration")
-        duration_ms = 0.0
-        if isinstance(raw_duration, (int, float)) and not isinstance(raw_duration, bool):
-            try:
-                parsed_duration = float(raw_duration)
-            except OverflowError:
-                pass
-            else:
-                if math.isfinite(parsed_duration) and parsed_duration > 0:
-                    duration_ms = parsed_duration
-        raw_cues = playback.get("cue_points")
-        if not isinstance(raw_cues, list):
-            return Chapters()
-
-        names = {
-            "intro": "Intro",
-            "introstart": "Intro",
-            "recap": "Recap",
-            "recapstart": "Recap",
-            "credits": "Credits",
-            "creditsstart": "Credits",
-            "endcredits": "Credits",
-        }
-        chapters: list[Chapter] = []
-        timestamps: set[int] = set()
-        for raw_cue in raw_cues:
-            if not isinstance(raw_cue, dict) or str(raw_cue.get("type", "")).upper() != "CODE":
-                continue
-            raw_name = raw_cue.get("name")
-            if not isinstance(raw_name, str):
-                continue
-            name = raw_name.strip()
-            marker = re.sub(r"[^a-z]", "", name.casefold())
-            chapter_name = names.get(marker)
-            if chapter_name is None:
-                chapter_match = re.fullmatch(
-                    r"chapter[ \t]+([0-9]+)([ \t]*[:–—-][ \t]*\S[^\r\n]*)?",
-                    name,
-                    re.IGNORECASE,
-                )
-                if chapter_match is None:
-                    continue
-                chapter_name = name if chapter_match.group(2) else f"Chapter {chapter_match.group(1)}"
-            try:
-                chapter_name.encode("utf-8")
-            except UnicodeEncodeError:
-                continue
-
-            raw_time = raw_cue.get("time")
-            if not isinstance(raw_time, (int, float)) or isinstance(raw_time, bool):
-                continue
-            try:
-                seconds = float(raw_time)
-            except OverflowError:
-                continue
-            if not math.isfinite(seconds) or seconds < 0:
-                continue
-            milliseconds = seconds * 1000
-            if not math.isfinite(milliseconds):
-                continue
-            timestamp_ms = round(milliseconds)
-            if (duration_ms and timestamp_ms >= duration_ms) or timestamp_ms in timestamps:
-                continue
-            timestamps.add(timestamp_ms)
-            chapters.append(Chapter(timestamp_ms, chapter_name))
-
-        return Chapters(sorted(chapters, key=lambda chapter: chapter.timestamp))
+        return parse_brightcove_cue_points(
+            playback.get("cue_points"),
+            duration_ms=playback.get("duration"),
+            allow_numbered_chapters=True,
+        )

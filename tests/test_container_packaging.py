@@ -84,10 +84,140 @@ def test_compose_and_env_example_have_no_secrets_or_private_ips() -> None:
 
 
 def test_verify_container_runtime_expected_services_match_wheel_manifest() -> None:
-    from tools.ci.check_wheel_manifest import EXPECTED_SERVICES as WHEEL_SERVICES
+    from tools.ci import check_wheel_manifest, constants, verify_wheel_runtime
 
-    assert set(vcr.EXPECTED_SERVICES) == set(WHEEL_SERVICES)
-    assert len(vcr.EXPECTED_SERVICES) == 14
+    assert vcr.EXPECTED_SERVICES is constants.EXPECTED_SERVICES
+    assert check_wheel_manifest.EXPECTED_SERVICES is constants.EXPECTED_SERVICES
+    assert verify_wheel_runtime.EXPECTED_SERVICES is constants.EXPECTED_SERVICES
+    assert len(constants.EXPECTED_SERVICES) == 14
+
+
+def test_verify_wheel_runtime_terminate_process_tree_posix_and_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal
+
+    from tools.ci import verify_wheel_runtime as vwr
+
+    # POSIX clean-exit path: SIGTERM followed by SIGKILL to the process group so descendants cannot outlive parent.
+    posix_signals: list[tuple[int, int]] = []
+
+    class FakePosixCleanProc:
+        pid = 4321
+        exited = False
+
+        def poll(self) -> int | None:
+            return 0 if self.exited else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.exited = True
+            return 0
+
+    monkeypatch.setattr(vwr.os, "name", "posix")
+    monkeypatch.setattr(vwr.os, "getpgid", lambda pid: pid, raising=False)
+    monkeypatch.setattr(vwr.os, "killpg", lambda pgid, sig: posix_signals.append((pgid, sig)), raising=False)
+    vwr.terminate_process_tree(FakePosixCleanProc())  # type: ignore[arg-type]
+    assert posix_signals == [(4321, signal.SIGTERM), (4321, signal.SIGKILL)]
+
+    # POSIX timeout path: SIGTERM times out -> SIGKILL + final wait.
+    posix_signals.clear()
+    waits: list[float] = []
+
+    class FakePosixTimeoutProc:
+        pid = 4322
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            waits.append(timeout or 0)
+            if len(waits) == 1:
+                raise subprocess.TimeoutExpired(["downstream"], timeout or 0)
+            return 0
+
+    vwr.terminate_process_tree(FakePosixTimeoutProc())  # type: ignore[arg-type]
+    assert posix_signals == [(4322, signal.SIGTERM), (4322, signal.SIGKILL)]
+    assert waits == [10, 5]
+
+    # POSIX already-exited parent: still sends SIGKILL to proc.pid group so surviving descendants die.
+    posix_signals.clear()
+
+    class FakePosixExitedParent:
+        pid = 4323
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(vwr.os, "getpgid", lambda _pid: (_ for _ in ()).throw(ProcessLookupError()), raising=False)
+    vwr.terminate_process_tree(FakePosixExitedParent())  # type: ignore[arg-type]
+    assert posix_signals == [(4323, signal.SIGKILL)]
+
+    # Windows clean-exit path: taskkill /T runs while parent is alive so descendants are terminated too.
+    win_clean_events: list[object] = []
+
+    class FakeWinCleanProc:
+        pid = 9875
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            win_clean_events.append(("wait", timeout))
+            return 0
+
+    monkeypatch.setattr(vwr.os, "name", "nt")
+    monkeypatch.setattr(
+        vwr.subprocess,
+        "run",
+        lambda cmd, **_kw: (win_clean_events.append(cmd), subprocess.CompletedProcess(cmd, 0))[1],
+    )
+    vwr.terminate_process_tree(FakeWinCleanProc())  # type: ignore[arg-type]
+    assert win_clean_events == [["taskkill", "/T", "/PID", "9875"], ("wait", 10)]
+
+    # Windows timeout path: taskkill /T times out -> escalates to taskkill /F /T + kill().
+    win_events: list[object] = []
+
+    class FakeWinTimeoutProc:
+        pid = 9876
+
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            win_events.append("kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            win_events.append(("wait", timeout))
+            if win_events.count(("wait", 10)) == 1 and "kill" not in win_events:
+                raise subprocess.TimeoutExpired(["downstream"], timeout or 0)
+            return 0
+
+    monkeypatch.setattr(
+        vwr.subprocess,
+        "run",
+        lambda cmd, **_kw: (win_events.append(cmd), subprocess.CompletedProcess(cmd, 0))[1],
+    )
+    vwr.terminate_process_tree(FakeWinTimeoutProc())  # type: ignore[arg-type]
+    assert win_events == [
+        ["taskkill", "/T", "/PID", "9876"],
+        ("wait", 10),
+        ["taskkill", "/F", "/T", "/PID", "9876"],
+        "kill",
+        ("wait", 5),
+    ]
+
+
+def test_dev_scripts_reference_current_paths_and_keep_offline_mode_offline() -> None:
+    import scripts.fetch_manifest_corpus as corpus
+
+    assert corpus.OUT == ROOT / "tests" / "downloader" / "fixtures" / "manifests"
+    assert corpus.OUT.is_dir()
+
+    for name in ("bench_suite.sh", "bench_suite.ps1"):
+        text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+        assert "tests/downloader/test_downloader_leaks.py" in text
+        assert "tests/test_downloader_leaks.py" not in text
+        assert "npx --yes fast-cli" not in text
+        assert "skipped in offline mode" in text
+        assert "--offline" in text
 
 
 def test_ci_pr_docker_job_has_read_only_permissions() -> None:

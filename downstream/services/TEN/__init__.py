@@ -24,6 +24,7 @@ from downstream.services._common.provider_http import (
     request as provider_request,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
+from downstream.services._common.dai import DAI_HLS_STREAM_URL, is_dai_ad_segment
 from downstream.services._common.paired_auth import (
     AuthLifecycle,
     PairedResult,
@@ -47,7 +48,6 @@ from downstream.downloader.core.tracks import Chapters, Tracks
 from .pairing import DevicePairing, _positive_int, auth_header
 
 ORIGINAL_LANGUAGE = "en"
-AD_HOST = "redirector.googlevideo.com"
 WEB_API_URL = "https://10.com.au/api/v3/web"
 SEARCH_API_URL = f"{WEB_API_URL}/search"
 SEARCH_CONTENT_TYPES = frozenset({"show", "shows", "movie", "movies"})
@@ -493,7 +493,7 @@ class TEN(Service):
         payload = {"auth-token": dai_auth} if dai_auth else {}
         stream = self._request(
             "POST",
-            f"https://dai.google.com/ondemand/v1/hls/content/{source_id}/vid/{video_id}/stream",
+            DAI_HLS_STREAM_URL.format(content_source=source_id, video=video_id),
             include_credentials=False,
             data=payload,
         )
@@ -511,7 +511,7 @@ class TEN(Service):
         for video in tracks.videos:
             video.data["audio_language"] = ORIGINAL_LANGUAGE
         for track in tracks:
-            track.OnSegmentFilter = self._is_ad_segment
+            track.OnSegmentFilter = is_dai_ad_segment
         return tracks
 
     def get_chapters(self, title: Title_T) -> Chapters:
@@ -920,10 +920,6 @@ class TEN(Service):
             hosts=("10.com.au",),
             message=f"TEN {name} URL must use HTTPS on 10.com.au",
         )
-
-    @staticmethod
-    def _is_ad_segment(segment: Any) -> bool:
-        return AD_HOST in (getattr(segment, "uri", None) or "")
 
     def _request(
         self,
