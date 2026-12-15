@@ -55,8 +55,9 @@ def cli_search(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> click.Context
 
 
 def rest_handlers(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict]:
-    """The handlers module with the service, its config, CDM and proxy stubbed, and the context it builds."""
-    from downstream.downloader.core.api import handlers, key_policy
+    """Stub the service, its config, CDM and proxy, and return the captured context."""
+    from downstream.downloader.core.api import auth_policy, key_policy, service_launch, service_options
+    from downstream.downloader.core.services import Services
 
     seen: dict = {}
 
@@ -65,43 +66,46 @@ def rest_handlers(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict]:
         return SimpleNamespace(authenticate=lambda cookies, credential: None)
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *a: (None, []))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
-    return handlers, seen
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *a: (None, []))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
+    return service_launch, seen
 
 
 def rest_relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> click.Context:
     from downstream.downloader.core import remote_service
+    from downstream.downloader.core.api import relay_pool
 
-    handlers, _ = rest_handlers(monkeypatch)
+    rest_handlers(monkeypatch)
     monkeypatch.setattr(remote_service, "make_remote_service", lambda ctx, *a, **k: ctx)
-    return handlers.relay_service({"service": "EXAMPLE"}, "server", None, "t").parent
+    return relay_pool.relay_service({"service": "EXAMPLE"}, "server", None, "t").parent
 
 
 def rest_list(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> click.Context:
-    handlers, seen = rest_handlers(monkeypatch)
-    handlers.launch_served(handlers.LIST, {}, "EXAMPLE", "t", None)
+    service_launch, seen = rest_handlers(monkeypatch)
+    service_launch.launch_served(service_launch.LIST, {}, "EXAMPLE", "t", None)
     return seen["ctx"]
 
 
 def rest_search(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> click.Context:
-    handlers, seen = rest_handlers(monkeypatch)
+    from downstream.downloader.core.api import service_options
     from downstream.downloader.core.api.errors import APIError
+
+    service_launch, seen = rest_handlers(monkeypatch)
 
     def instantiate(parent_ctx: click.Context, *a: Any) -> Any:
         seen["ctx"] = parent_ctx
         raise Stop
 
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
     with pytest.raises(APIError):
-        handlers.run_service_search({}, "EXAMPLE", "query")
+        service_launch.run_service_search({}, "EXAMPLE", "query")
     return seen["ctx"]
 
 
 def rest_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> click.Context:
-    handlers, seen = rest_handlers(monkeypatch)
+    _, seen = rest_handlers(monkeypatch)
     launch_session("EXAMPLE", "t", {})
     return seen["ctx"]
 
@@ -152,24 +156,27 @@ def test_each_builder_sets_its_launch_keys(
 def served_paths(monkeypatch: pytest.MonkeyPatch) -> dict[str, Callable[[dict], click.Context]]:
     """Each served builder, as a function of the request body to the parent context its service gets."""
     from downstream.downloader.core import remote_service
+    from downstream.downloader.core.api import relay_pool, service_options
 
-    handlers, seen = rest_handlers(monkeypatch)
+    service_launch, seen = rest_handlers(monkeypatch)
     monkeypatch.setattr(remote_service, "make_remote_service", lambda ctx, *a, **k: ctx)
 
     def instantiate(parent_ctx: click.Context, *a: Any) -> Any:
         seen["ctx"] = parent_ctx
         return SimpleNamespace(authenticate=lambda cookies, credential: None, search=lambda: iter(()))
 
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
 
     def captured(call: Callable[[], Any]) -> click.Context:
         call()
         return seen["ctx"]
 
     return {
-        "relay": lambda data: handlers.relay_service(data, "server", None, "t").parent,
-        "list": lambda data: captured(lambda: handlers.launch_served(handlers.LIST, data, "EXAMPLE", "t", None)),
-        "search": lambda data: captured(lambda: handlers.run_service_search(data, "EXAMPLE", "query")),
+        "relay": lambda data: relay_pool.relay_service(data, "server", None, "t").parent,
+        "list": lambda data: captured(
+            lambda: service_launch.launch_served(service_launch.LIST, data, "EXAMPLE", "t", None)
+        ),
+        "search": lambda data: captured(lambda: service_launch.run_service_search(data, "EXAMPLE", "query")),
         "session": lambda data: captured(lambda: launch_session("EXAMPLE", "t", data)),
     }
 
@@ -196,7 +203,7 @@ def test_every_served_path_refuses_an_unknown_range(monkeypatch: pytest.MonkeyPa
 
 
 def test_a_relay_session_is_pooled_per_dl_selection() -> None:
-    from downstream.downloader.core.api.handlers import remote_pool_key
+    from downstream.downloader.core.api.relay_pool import remote_pool_key
 
     data = {"service": "EXAMPLE", "dl_params": {"a_lang": ["en"]}}
     keys = {

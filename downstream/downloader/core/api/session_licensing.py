@@ -15,6 +15,7 @@ from aiohttp import web
 from downstream.downloader.core.api import auth_policy, server_keys, session_handlers
 from downstream.downloader.core.api.errors import APIError, handle_api_exception
 from downstream.downloader.core.api.http import api_handler, categorized, heartbeat, json_body
+from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.progress import track_log_label
 from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.drm import (
@@ -101,10 +102,10 @@ def handle_proxy_license(
 
 
 async def session_samples_handler(
-    session_id: str, track_id: str, entry: str, frame: bytes, request: web.Request | None = None
+    session_id: str, track_id: str, entry: str, frame: bytes, policy: KeyPolicy | None = None
 ) -> web.Response:
     """Run the service's sample decrypter for one `stsd` entry of a track that `decrypts_samples` names."""
-    session = await session_handlers.get_validated_session(session_id, request)
+    session = await session_handlers.get_validated_session(session_id, policy)
     session_handlers.require_authenticated(session)
 
     index = int(entry) if entry.isascii() and entry.isdigit() else 0
@@ -118,7 +119,8 @@ async def session_samples_handler(
             details={"track_id": track_id, "session_id": session_id},
         )
     service = session.service_instance
-    if not auth_policy.request_policy(request).allows("server_cdm", session.service_tag):
+    eff_policy = policy if policy is not None else KeyPolicy.of(None)
+    if not eff_policy.allows("server_cdm", session.service_tag):
         raise APIError(
             APIErrorCode.FORBIDDEN, f"This API key may not decrypt {session.service_tag} samples on the server"
         )
@@ -156,11 +158,11 @@ async def session_samples(request: web.Request) -> web.Response:
         request.query.get("track_id", ""),
         request.query.get("entry", ""),
         frame,
-        request,
+        auth_policy.request_policy(request),
     )
 
 
-def license_response(data: LicenseRequest, session: Any, session_id: str, request: web.Request | None) -> web.Response:
+def license_response(data: LicenseRequest, session: Any, session_id: str, policy: KeyPolicy | None) -> web.Response:
     """The licence response for :func:`session_license_handler`, made on a worker thread."""
     track_id = data.get("track_id")
     track_ids = data.get("track_ids")
@@ -170,10 +172,9 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
 
     licensing = session.licensing
     vault_only = licensing.vault_only
+    eff_policy = policy if policy is not None else KeyPolicy.of(None)
     if mode == "server_cdm" and not (
-        licensing.server_vault
-        if vault_only
-        else auth_policy.request_policy(request).allows("server_cdm", session.service_tag)
+        licensing.server_vault if vault_only else eff_policy.allows("server_cdm", session.service_tag)
     ):
         raise APIError(
             APIErrorCode.FORBIDDEN,
@@ -185,7 +186,7 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
             if tid in session.tracks:
                 session.mark_track_active(tid)
         batch = server_keys.resolve_batch(
-            session, track_ids, drm_type, session_handlers.session_policy(session, request)
+            session, track_ids, drm_type, session_handlers.session_policy(session, policy)
         )
         response = LicenseReply(keys=batch.keys)
         if batch.clear_tracks:
@@ -245,9 +246,11 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
             ensure_track_drm(track, getattr(service, "session", None), bridge=service.fairplay_bridge() is not None)
 
         if mode == "server_cdm":
-            policy = session_handlers.session_policy(session, request)
+            pinned_policy = session_handlers.session_policy(session, policy)
             track_client = server_keys._session_track_cdm_client(session, track)
-            candidates = server_keys.licence_candidates(session, policy, drm_type, track, cdm_client=track_client)
+            candidates = server_keys.licence_candidates(
+                session, pinned_policy, drm_type, track, cdm_client=track_client
+            )
             picked = server_keys.pick_server_pssh(track, candidates)
             if not picked:
                 raise APIError(
@@ -273,7 +276,7 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
                 track,
                 pssh_b64 or server_pssh,
                 server_drm_type,
-                policy,
+                pinned_policy,
                 key_sources,
                 server_keys.live_licence_refusal(session, track),
                 vault_only=vault_only,
@@ -312,7 +315,7 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
         raise APIError(APIErrorCode.SERVICE_ERROR, "Service exited during license request") from None
     except Exception as e:
         log.exception(f"Error proxying license for track {sanitize_log(track_id)}")
-        debug_mode = request.app.get("debug_api", False) if request else False
+        debug_mode = policy.debug_api if policy is not None else False
         return handle_api_exception(
             e,
             context={
@@ -326,14 +329,14 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
 
 
 async def session_license_handler(
-    data: LicenseRequest, session_id: str, request: web.Request | None = None
+    data: LicenseRequest, session_id: str, policy: KeyPolicy | None = None
 ) -> web.Response:
     """Do the DRM licensing in proxy or server_cdm mode."""
-    session = await session_handlers.get_validated_session(session_id, request)
+    session = await session_handlers.get_validated_session(session_id, policy)
     session_handlers.require_authenticated(session)
 
     async with session.work():
-        return await asyncio.to_thread(license_response, data, session, session_id, request)
+        return await asyncio.to_thread(license_response, data, session, session_id, policy)
 
 
 @api_handler
@@ -343,14 +346,12 @@ async def session_license(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/session/{session_id}/license``."""
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    return await session_license_handler(data, session_id, request)
+    return await session_license_handler(data, session_id, auth_policy.request_policy(request))
 
 
-async def session_bad_key_handler(
-    data: BadKeyReport, session_id: str, request: web.Request | None = None
-) -> web.Response:
+async def session_bad_key_handler(data: BadKeyReport, session_id: str, policy: KeyPolicy | None = None) -> web.Response:
     """Flag a server-vault content key the client proved wrong, so the next licence reaches the CDM."""
-    session = await session_handlers.get_validated_session(session_id, request)
+    session = await session_handlers.get_validated_session(session_id, policy)
     session_handlers.require_authenticated(session)
 
     kid = str(data.get("kid") or "").replace("-", "").lower()
@@ -384,14 +385,14 @@ async def session_bad_key(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/session/{session_id}/bad-key``."""
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    return await session_bad_key_handler(data, session_id, request)
+    return await session_bad_key_handler(data, session_id, auth_policy.request_policy(request))
 
 
 async def session_release_handler(
-    data: PlaybackRelease, session_id: str, request: web.Request | None = None
+    data: PlaybackRelease, session_id: str, policy: KeyPolicy | None = None
 ) -> web.Response:
     """Have the service of a remote session release the playback of a title the client ended."""
-    session = await session_handlers.get_validated_session(session_id, request)
+    session = await session_handlers.get_validated_session(session_id, policy)
     session_handlers.require_authenticated(session)
 
     outcome = data.get("outcome")
@@ -420,12 +421,12 @@ async def session_release(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/session/{session_id}/release``."""
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    return await session_release_handler(data, session_id, request)
+    return await session_release_handler(data, session_id, auth_policy.request_policy(request))
 
 
-async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Request | None = None) -> web.Response:
+async def session_keys_handler(data: TrackKeys, session_id: str, policy: KeyPolicy | None = None) -> web.Response:
     """Store the content keys a client proved on a track of this remote session in the server vaults."""
-    session = await session_handlers.get_validated_session(session_id, request)
+    session = await session_handlers.get_validated_session(session_id, policy)
     session_handlers.require_authenticated(session)
 
     track_id, posted = data.get("track_id"), data.get("keys")
@@ -479,4 +480,4 @@ async def session_keys(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/session/{session_id}/keys``."""
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    return await session_keys_handler(data, session_id, request)
+    return await session_keys_handler(data, session_id, auth_policy.request_policy(request))

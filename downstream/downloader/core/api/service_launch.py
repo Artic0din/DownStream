@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, NamedTuple
 
 import click
-from aiohttp import web
 
 from downstream.downloader.core import login, plugins
 from downstream.downloader.core.api import auth_policy, http, licence_cap, service_options
@@ -378,7 +377,7 @@ def launch_served(
     service: str,
     title: str,
     profile: str | None,
-    request: KeyPolicy | web.Request | None = None,
+    policy: KeyPolicy | None = None,
     request_cache: RequestCache | None = None,
 ) -> Launched:
     """Build the service that ``data`` asks for, for a list, a search or a remote session.
@@ -387,25 +386,25 @@ def launch_served(
     flag skips the login for that purpose; a remote session authenticates later.
     """
     session = purpose if isinstance(purpose, SessionLaunch) else None
-    api_key = auth_policy.caller_key(request)
-    policy = session.policy if session else auth_policy.request_policy(request)
-    server_config = service_config = policy.service_yaml(service)
+    api_key = auth_policy.caller_key(policy)
+    eff_policy = session.policy if session else (policy if policy is not None else KeyPolicy.of(None))
+    server_config = service_config = eff_policy.service_yaml(service)
     if session:
         server_config = service_config = merge_preferences(server_config, data.get("service_config"))
     proxy_param, proxy_providers = (
-        session.proxy if session else auth_policy.resolve_handler_proxy(data, service, request)
+        session.proxy if session else auth_policy.resolve_handler_proxy(data, service, policy)
     )
 
     if session:
         account = (profile or "default") if session.server_account else None
     else:
-        account = auth_policy.resolve_server_account(policy, service, data.get("client_region"))
+        account = auth_policy.resolve_server_account(eff_policy, service, data.get("client_region"))
         if account:
             profile = None if account == "default" else account
 
     service_module = Services.load(service)
     locale = service_options.request_locale(data, service_options.service_locale_option_names(service_module, data))
-    key_config = policy.cdm_config()
+    key_config = eff_policy.cdm_config()
     licensing = session.licensing if session else None
     client_identity = False
     cdm: Any
@@ -452,7 +451,7 @@ def launch_served(
                 followed_name = name
                 log.info(f"Loaded {cdm_label(parent_ctx.obj.cdm)} CDM {name} for {service} client {kind}")
 
-    server_licenses = session.licensing.server_cdm if session else policy.allows("server_cdm", service)
+    server_licenses = session.licensing.server_cdm if session else eff_policy.allows("server_cdm", service)
     service_instance: Any = None
 
     def server_cdm_for(system: str, quality: int | None = None) -> Any:
@@ -462,7 +461,7 @@ def launch_served(
         cdm_client = reported_client(service_instance)
         name = choose_cdm(view.cdm, service, profile, system, client=cdm_client).name
         if not name or device_system(name, view) not in (None, drm_system(system)):
-            view = replace(policy, quality=None).cdm_config()
+            view = replace(eff_policy, quality=None).cdm_config()
         return load_full_cdm(service, profile, system, view, cdm_client=cdm_client)
 
     listed_plugins = (session.client_plugins if session else None) or {}
@@ -536,22 +535,24 @@ def launch_served(
 
     if account:
         account_tag = f"_accounts/{service}/{account}"
-        service_instance.cache = request_cache_mod.keyed_cache(account_tag, service_instance, service, api_key, policy)
+        service_instance.cache = request_cache_mod.keyed_cache(
+            account_tag, service_instance, service, api_key, eff_policy
+        )
     elif session and session.local_server_auth:
-        service_instance.cache = request_cache_mod.keyed_cache(service, service_instance, service, api_key, policy)
+        service_instance.cache = request_cache_mod.keyed_cache(service, service_instance, service, api_key, eff_policy)
     elif session and licensing:
         service_instance.cache = request_cache_mod.keyed_cache(
             session.cache_dir,
             service_instance,
             service,
             api_key,
-            policy,
+            eff_policy,
             temporary=True,
             client_identity=licensing.client_identity,
         )
     elif request_cache is not None:
         client_login = cookies is not None or credential is not None
-        request_cache.attach(service_instance, data, service, request, client_login, policy)
+        request_cache.attach(service_instance, data, service, client_login, eff_policy)
 
     service_instance._input_bridge = session.input_bridge if session else NoUserBridge()
     if not session and not anonymous:
@@ -564,12 +565,12 @@ def run_service_search(
     data: dict[str, Any],
     normalized_service: str,
     query: str,
-    request: KeyPolicy | web.Request | None = None,
+    policy: KeyPolicy | None = None,
     request_cache: RequestCache | None = None,
 ) -> list[dict[str, Any]]:
     """Launch the service for a search and run it, in one worker thread, so the event loop stays free."""
     service_instance = launch_served(
-        SEARCH, data, normalized_service, query, http.client_profile(data), request, request_cache
+        SEARCH, data, normalized_service, query, http.client_profile(data), policy, request_cache
     ).service
     results: list[dict[str, Any]] = []
     try:

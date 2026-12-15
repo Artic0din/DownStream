@@ -229,9 +229,9 @@ async def test_the_downloading_event_carries_the_job_share(manager, monkeypatch:
 
 
 def test_dashboard_status_shows_the_limits(manager, monkeypatch: pytest.MonkeyPatch) -> None:
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import dashboard_handlers
 
-    status = handlers.dashboard_status()
+    status = dashboard_handlers.dashboard_status()
     assert status["global_speed_limit"] == 8_000_000.0
     assert status["job_speed_limit"] == 2_000_000.0
 

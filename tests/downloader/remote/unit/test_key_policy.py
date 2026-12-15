@@ -27,7 +27,7 @@ def test_a_key_with_no_entry_holds_every_grant_but_the_server_proxy():
 
 
 def test_a_call_with_no_request_gets_the_policy_of_a_key_with_no_entry():
-    from downstream.downloader.core.api.handlers import request_policy
+    from downstream.downloader.core.api.auth_policy import request_policy
 
     assert request_policy(None) == KeyPolicy.of(None)
     assert request_policy(None).entry is None

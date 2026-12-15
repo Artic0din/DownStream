@@ -14,7 +14,8 @@ import inspect
 import json
 import math
 import re
-from collections.abc import Collection, Mapping
+import time
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, TypeVar, cast
@@ -24,6 +25,9 @@ from urllib.parse import SplitResult, urlsplit
 __all__ = [
     "JsonObject",
     "PayloadValidator",
+    "cookie_dict",
+    "cookie_matches_domain",
+    "cookie_value",
     "decode_jwt_claims",
     "jwt_expiry",
     "make_search_result",
@@ -39,6 +43,7 @@ _T = TypeVar("_T")
 
 _DNS_LABEL_RE = re.compile(r"[a-z0-9-]+")
 _B64URL_SEGMENT_RE = re.compile(r"[A-Za-z0-9_-]+")
+_URL_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def optional_string(value: object) -> str | None:
@@ -104,6 +109,83 @@ def _matches_domain(hostname: str, domain: str) -> bool:
     if not hostname.endswith(suffix):
         return False
     return _has_valid_subdomain_labels(hostname[: -len(suffix)])
+
+
+def cookie_matches_domain(
+    cookie_domain: object,
+    *,
+    domains: Collection[str] | None = None,
+    exact_hosts: Collection[str] | None = None,
+) -> bool:
+    """Return True when ``cookie_domain`` belongs to an allowed host or domain."""
+    if not isinstance(cookie_domain, str):
+        return False
+    hostname = cookie_domain.strip().lstrip(".").lower()
+    if not hostname:
+        return False
+    if exact_hosts is not None and hostname in {host.strip().lstrip(".").lower() for host in exact_hosts}:
+        return True
+    if domains is not None and any(_matches_domain(hostname, domain) for domain in domains):
+        return True
+    return False
+
+
+def _cookie_expired(cookie: object, now: float | None = None) -> bool:
+    is_expired = getattr(cookie, "is_expired", None)
+    if callable(is_expired):
+        return bool(is_expired(now))
+    expires = getattr(cookie, "expires", None)
+    if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+        return expires <= (time.time() if now is None else now)
+    return False
+
+
+def cookie_value(
+    cookies: Iterable[Any] | None,
+    name: str,
+    *,
+    domains: Collection[str] | None = None,
+    exact_hosts: Collection[str] | None = None,
+    now: float | None = None,
+) -> str | None:
+    """Return the first non-expired value of cookie ``name`` scoped to ``domains``/``exact_hosts``."""
+    if cookies is None:
+        return None
+    for cookie in cookies:
+        if getattr(cookie, "name", None) != name:
+            continue
+        if not cookie_matches_domain(getattr(cookie, "domain", None), domains=domains, exact_hosts=exact_hosts):
+            continue
+        if _cookie_expired(cookie, now):
+            continue
+        value = getattr(cookie, "value", None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def cookie_dict(
+    cookies: Iterable[Any] | None,
+    *,
+    domains: Collection[str] | None = None,
+    exact_hosts: Collection[str] | None = None,
+    now: float | None = None,
+) -> dict[str, str]:
+    """Return a name->value mapping of non-expired cookies scoped to ``domains``/``exact_hosts``."""
+    result: dict[str, str] = {}
+    if cookies is None:
+        return result
+    for cookie in cookies:
+        cookie_name = getattr(cookie, "name", None)
+        value = getattr(cookie, "value", None)
+        if not isinstance(cookie_name, str) or not isinstance(value, str):
+            continue
+        if not cookie_matches_domain(getattr(cookie, "domain", None), domains=domains, exact_hosts=exact_hosts):
+            continue
+        if _cookie_expired(cookie, now):
+            continue
+        result[cookie_name] = value
+    return result
 
 
 def parse_secure_url(
@@ -349,3 +431,10 @@ class PayloadValidator:
         if claims is None:
             raise ValueError(message if message is not None else f"{self.service} returned invalid {label}")
         return claims
+
+    def path_segment(self, value: object, label: str, *, message: str | None = None) -> str:
+        """Validate a single URL path/query identifier against traversal and URL injection."""
+        text = self.string(value, label) if message is None else (value if isinstance(value, str) else "")
+        if not text or text in {".", ".."} or ".." in text or _URL_SEGMENT_RE.fullmatch(text) is None:
+            raise ValueError(message if message is not None else f"{self.service} returned invalid {label}")
+        return text

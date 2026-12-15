@@ -17,7 +17,8 @@ import downstream.downloader.core.cdm as cdm_mod
 import downstream.downloader.core.cdm.detect as detect_mod
 import downstream.downloader.core.drm as drm_mod
 from tests.downloader.remote.sessions import session_entry
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_handlers, session_licensing
+from downstream.downloader.core.config import config
 
 pytestmark = pytest.mark.unit
 
@@ -54,13 +55,13 @@ def env(monkeypatch):
     monkeypatch.setattr(drm_mod, "PlayReady", _FakePlayReady)
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: object())
     monkeypatch.setattr(detect_mod, "is_playready_cdm", lambda cdm: True)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
     monkeypatch.setattr(server_keys, "cache_to_vaults", lambda keys, name, **_: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
 
 _FakePlayReady.__name__ = "PlayReady"  # the single-track route matches on class name, not type
@@ -79,9 +80,9 @@ async def test_single_track_path_keeps_siblings(env, monkeypatch):
     async def fake_get_session(sid, req):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
+    monkeypatch.setattr(session_handlers, "get_validated_session", fake_get_session)
 
-    resp = await handlers.session_license_handler(
+    resp = await session_licensing.session_license_handler(
         {"track_id": "vid", "mode": "server_cdm", "drm_type": "playready", "pssh": PSSH},
         "sess",
         None,
@@ -107,12 +108,12 @@ async def test_batch_cache_does_not_starve_second_track(env, monkeypatch):
     async def fake_get_session(sid, req):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
+    monkeypatch.setattr(session_handlers, "get_validated_session", fake_get_session)
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "playready")
     monkeypatch.setattr(server_keys, "drm_preference_name", lambda track: None)
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: None)
 
-    resp = await handlers.session_license_handler(
+    resp = await session_licensing.session_license_handler(
         {"mode": "server_cdm", "track_ids": ["vid", "aud"], "drm_type": "playready"},
         "sess",
         None,
@@ -132,13 +133,13 @@ async def test_no_pssh_tells_the_client_why(env, monkeypatch):
     async def fake_get_session(sid, req):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
+    monkeypatch.setattr(session_handlers, "get_validated_session", fake_get_session)
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "playready")
     monkeypatch.setattr(server_keys, "drm_preference_name", lambda track: None)
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: None)
     monkeypatch.setattr(server_keys, "track_pssh", lambda track, drm: None)
 
-    await handlers.session_license_handler(
+    await session_licensing.session_license_handler(
         {"mode": "server_cdm", "track_ids": ["vid"], "drm_type": "playready"}, "sess", None
     )
     assert buf.since(0), "client gets no reason why the track produced no keys"

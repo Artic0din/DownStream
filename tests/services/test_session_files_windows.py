@@ -470,3 +470,21 @@ def test_session_lock_rejects_a_reparse_point_on_the_opened_handle(
     with pytest.raises(UnsafeSessionFileError, match="Private lock must be a regular owner-only file"):
         with store.lock(timeout=0):
             pass
+
+
+def test_session_store_publish_creates_owner_only_file_and_rejects_unsafe_replace_on_windows(
+    tmp_path: Path, win32: FakeWin32, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    session_path = tmp_path / "stan.json"
+    store = SessionStore.for_path(session_path, provider="STAN")
+
+    assert store.publish({"jwToken": "tok-1"}, allow_replace=lambda: True) is True
+    assert win32.security_of(session_path) == OWNER_ONLY
+    assert store.read(from_disk=True) == {"jwToken": "tok-1"}
+
+    # Replace refuses an existing file whose NTFS DACL became shared.
+    win32.security[session_path.stat().st_ino] = SHARED_FOLDER_INHERITED
+    with pytest.raises(UnsafeSessionFileError, match="regular owner-only file"):
+        store.publish({"jwToken": "tok-2"}, allow_replace=lambda: True)
+    assert '"tok-1"' in session_path.read_text(encoding="utf-8")

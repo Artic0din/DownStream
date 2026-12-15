@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-import types
 from collections.abc import Callable
 from typing import Any
 
@@ -12,22 +10,16 @@ from aiohttp import web
 from downstream.downloader.core.api import (
     catalogue_handlers,
     dashboard_handlers,
-    http,
     job_handlers,
-    relay_pool,
-    service_catalogue as service_catalogue_mod,
     session_handlers,
     session_licensing,
 )
-from downstream.downloader.core.api.cdm_devices import list_cdm_devices, reprovision_cdm_device, test_cdm_device
 from downstream.downloader.core.api.download_manager import shutdown_download_manager
 from downstream.downloader.core.api.events import close_event_streams
 from downstream.downloader.core.api.http import (
     DASHBOARD_EVENTS_ROUTE,
     DASHBOARD_PREFIX,
-    HEARTBEAT_INTERVAL,
     JOB_EVENTS_ROUTE,
-    MAX_LOGIN_BODY_BYTES,
     Handler,
     api_handler,
     categorized,
@@ -40,16 +32,6 @@ from downstream.downloader.core.api.http import (
 )
 from downstream.downloader.core.api.openapi import build_openapi_spec, swagger_docs
 from downstream.downloader.core.api.relay_pool import RelayStop, close_remote_pool, end_remote_pool
-from downstream.downloader.core.api.service_catalogue import (
-    SERVICE_DEFAULTS,
-    SERVICE_DETAILS,
-    UPDATE_CHECK,
-    UPDATE_CHECK_TTL,
-    json_value,
-    latest_release,
-    service_catalogue,
-    service_details,
-)
 from downstream.downloader.core.api.session_channel import close_channels
 from downstream.downloader.core.remote_protocol import (
     BAD_KEY_ROUTE,
@@ -108,12 +90,11 @@ ROUTES: list[tuple[str, str, Handler, bool]] = [
     ("POST", "/api/maintenance/refresh-services", catalogue_handlers.maintenance_refresh_services, False),
     ("GET", "/api/env/check", catalogue_handlers.env_check, False),
     ("POST", "/api/storage/marker", catalogue_handlers.storage_marker, False),
-    # cdm_devices handlers raise APIError; wrap at registration without modifying cdm_devices.py.
-    ("GET", "/api/cdm/devices", api_handler(list_cdm_devices), False),
-    ("POST", "/api/cdm/devices/test", api_handler(test_cdm_device), False),
-    ("POST", "/api/cdm/devices/reprovision", api_handler(reprovision_cdm_device), False),
-    ("GET", "/api/remote/logins", relay_pool.remote_logins, False),
-    ("POST", "/api/remote/logins/{login_id}/input", relay_pool.remote_login_input, False),
+    ("GET", "/api/cdm/devices", api_handler(catalogue_handlers.list_cdm_devices), False),
+    ("POST", "/api/cdm/devices/test", api_handler(catalogue_handlers.test_cdm_device), False),
+    ("POST", "/api/cdm/devices/reprovision", api_handler(catalogue_handlers.reprovision_cdm_device), False),
+    ("GET", "/api/remote/logins", session_handlers.remote_logins, False),
+    ("POST", "/api/remote/logins/{login_id}/input", session_handlers.remote_login_input, False),
     ("POST", SESSION_CREATE_ROUTE, session_handlers.session_create, True),
     ("GET", TUNNEL_ROUTE, session_handlers.tunnel, True),
     ("GET", TUNNEL_CHECK_ROUTE, session_handlers.tunnel_check, True),
@@ -185,45 +166,10 @@ def setup_routes(
     app.on_cleanup.append(close_remote_pool)
 
 
-_ROUTE_COMPAT_OWNERS: dict[str, types.ModuleType] = {
-    "HEARTBEAT_INTERVAL": http,
-    "MAX_LOGIN_BODY_BYTES": http,
-    "SERVICE_DETAILS": service_catalogue_mod,
-    "SERVICE_DEFAULTS": service_catalogue_mod,
-    "UPDATE_CHECK": service_catalogue_mod,
-    "UPDATE_CHECK_TTL": service_catalogue_mod,
-    "service_catalogue": service_catalogue_mod,
-    "service_details": service_catalogue_mod,
-    "latest_release": service_catalogue_mod,
-}
-
-
-class _RoutesModule(types.ModuleType):
-    def __setattr__(self, name: str, value: Any) -> None:
-        super().__setattr__(name, value)
-        owner = _ROUTE_COMPAT_OWNERS.get(name)
-        if owner is not None:
-            setattr(owner, name, value)
-
-    def __delattr__(self, name: str) -> None:
-        super().__delattr__(name)
-        owner = _ROUTE_COMPAT_OWNERS.get(name)
-        if owner is not None and hasattr(owner, name):
-            delattr(owner, name)
-
-
-sys.modules[__name__].__class__ = _RoutesModule
-
 __all__ = (
     "DASHBOARD_ROUTES",
-    "HEARTBEAT_INTERVAL",
-    "MAX_LOGIN_BODY_BYTES",
     "ROUTES",
-    "SERVICE_DEFAULTS",
-    "SERVICE_DETAILS",
     "Services",
-    "UPDATE_CHECK",
-    "UPDATE_CHECK_TTL",
     "Handler",
     "api_handler",
     "build_openapi_spec",
@@ -232,12 +178,8 @@ __all__ = (
     "generic_server_header",
     "heartbeat",
     "json_body",
-    "json_value",
-    "latest_release",
     "no_5xx_middleware",
     "request_engine",
-    "service_catalogue",
-    "service_details",
     "setup_routes",
     "swagger_docs",
     "tunnel",

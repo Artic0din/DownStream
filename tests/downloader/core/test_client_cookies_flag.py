@@ -7,10 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 from tests.downloader.remote.sessions import launch_session
-from downstream.downloader.core.api import handlers, key_policy
+from downstream.downloader.core.api import key_policy, service_launch, service_options
+from downstream.downloader.core.api.auth_policy import load_client_cookies
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.handlers import load_client_cookies
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.services import Services
 
 COOKIE_FILE = "\n".join(
     [
@@ -57,9 +58,9 @@ def built_ctx(monkeypatch):
         return SimpleNamespace()
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda service: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: None)
-    monkeypatch.setattr(handlers, "instantiate_service", fake_instantiate)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: None)
+    monkeypatch.setattr(Services, "load", lambda service: None)
+    monkeypatch.setattr(service_options, "instantiate_service", fake_instantiate)
 
     def build(data):
         cookies = launch_session("EXAMPLE", "title", data).cookies

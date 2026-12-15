@@ -15,7 +15,7 @@ from tests.downloader.admission import refusal
 from tests.downloader.lang_selection import test_kind_only_selection as harness
 from tests.downloader.remote.unit.test_remote_service_helpers import _sent_create_data
 from downstream.downloader.commands.dl import apply_priority_lists, dl
-from downstream.downloader.core.api import download_manager, handlers
+from downstream.downloader.core.api import download_manager, relay_pool, service_launch
 from downstream.downloader.core.config import config
 from downstream.downloader.core.dl_options import cast_dl_params
 from downstream.downloader.core.run_plan import served_plan
@@ -406,7 +406,7 @@ def test_a_remote_session_gives_the_range_fallback_flag_to_the_service(sent: dic
 def test_a_relay_session_is_pooled_per_range_fallback() -> None:
     def key(**extra: Any) -> tuple:
         data = {"service": "EXAMPLE", "service_params": {}, "range_": ["HDR10", "SDR"], **extra}
-        return handlers.remote_pool_key(data, "server", {}, None, "t", None)
+        return relay_pool.remote_pool_key(data, "server", {}, None, "t", None)
 
     assert key(range_fallback=True) != key()
     assert key(range_fallback=1) == key()  # the session reads only a JSON true as the flag
@@ -427,7 +427,7 @@ def test_a_serve_range_counts_as_configured_and_a_sent_one_as_explicit(
 
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
     monkeypatch.setattr(config, "serve", {"range": ["SDR"]}, raising=False)
 
     def sources(params: dict[str, Any]) -> tuple[Any, ...]:
@@ -452,7 +452,7 @@ def test_a_null_range_leaves_the_job_range_auto(tmp_path: Any, monkeypatch: pyte
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: SimpleNamespace()))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
 
     def range_source(body: dict[str, Any]) -> Any:
         spec = job_spec(

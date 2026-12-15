@@ -1133,7 +1133,7 @@ def test_https_url_rejects_hostless_credentialed_and_backslash_urls(bad_url: str
 
 
 def test_artwork_is_populated_across_search_series_and_direct_stream() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     search_item = search_series_item("Alone", "alone", 11)
     search_item["images"] = [
@@ -1174,3 +1174,24 @@ def test_artwork_is_populated_across_search_series_and_direct_stream() -> None:
     assert serialize_title(movie_svc.get_titles()[0], movie_svc)["cover_url"] == (
         "https://image.pr.sbsod.com/49e6b3df-802c-5ecf-afc8-4be1504850aa"
     )
+
+
+@pytest.mark.parametrize(
+    ("content_source", "video_id"),
+    [
+        ("../evil", "2496193091620D"),
+        ("2488267", "2496193091620D?x=1"),
+        ("2488267/extra", "2496193091620D"),
+    ],
+)
+def test_drm_tracks_rejects_unsafe_dai_identifiers(content_source: str, video_id: str) -> None:
+    payload = drm_stream_payload()
+    payload["streamProviders"][0]["contentSourceID"] = content_source  # type: ignore[index]
+    payload["streamProviders"][0]["videoID"] = video_id  # type: ignore[index]
+    service = make_service(payload)
+    service.cdm = cdm_type_stub("playready", 3000)
+
+    with pytest.raises(ValueError, match="DAI"):
+        service.get_tracks(SimpleNamespace(id="2496193091620", language="en"))
+
+    assert len(service.session.calls) == 1

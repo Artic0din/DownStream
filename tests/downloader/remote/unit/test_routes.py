@@ -14,12 +14,13 @@ import click
 import pytest
 from aiohttp import web
 
-from downstream.downloader.core.api import cdm_devices, routes
+from downstream.downloader.core.api import cdm_devices, http, routes, service_catalogue
 from downstream.downloader.core.api.compression import compression_middleware
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.routes import api_handler, cors_middleware, setup_routes
 from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -69,10 +70,10 @@ def test_service_details_reports_pairing_auth_method(monkeypatch: pytest.MonkeyP
         def authenticate(self) -> None:
             pass
 
-    monkeypatch.setattr(routes.Services, "load", lambda tag: PairedService)
-    monkeypatch.setattr(routes, "SERVICE_DETAILS", {})
+    monkeypatch.setattr(Services, "load", lambda tag: PairedService)
+    monkeypatch.setattr(service_catalogue, "SERVICE_DETAILS", {})
 
-    assert routes.service_details("PAIRED")["auth_methods"] == ["pairing"]
+    assert service_catalogue.service_details("PAIRED")["auth_methods"] == ["pairing"]
 
 
 def test_service_details_reports_only_static_option_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,10 +91,10 @@ def test_service_details_reports_only_static_option_defaults(monkeypatch: pytest
             ],
         )
 
-    monkeypatch.setattr(routes.Services, "load", lambda tag: DemoService)
-    monkeypatch.setattr(routes, "SERVICE_DETAILS", {})
+    monkeypatch.setattr(Services, "load", lambda tag: DemoService)
+    monkeypatch.setattr(service_catalogue, "SERVICE_DETAILS", {})
 
-    defaults = {option["name"]: option["default"] for option in routes.service_details("DEMO")["cli_params"]}
+    defaults = {option["name"]: option["default"] for option in service_catalogue.service_details("DEMO")["cli_params"]}
     assert defaults == {"movie": False, "format": None, "dynamic": None, "mode": mode.default}
 
 
@@ -237,11 +238,10 @@ async def test_services_load_errors_go_to_the_admin_key_only(
     make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch, example_service: None
 ) -> None:
     from downstream.downloader.core import services as services_module
-    from downstream.downloader.core.api import routes
     from downstream.downloader.core.config import config
 
     monkeypatch.setattr(services_module, "LOAD_ERRORS", ["BAD: failed to import - ImportError: boom"])
-    monkeypatch.setattr(routes, "service_catalogue", lambda tags: {tag: {"tag": tag} for tag in tags})
+    monkeypatch.setattr(service_catalogue, "service_catalogue", lambda tags: {tag: {"tag": tag} for tag in tags})
     monkeypatch.setattr(config, "serve", {"api_secret": "admin", "users": {"user": {"services": ["EXAMPLE"]}}})
     client = await aiohttp_client(make_app(remote_only=True))
     user = await (await client.get("/api/services", headers={"X-Secret-Key": "user"})).json()
@@ -410,7 +410,7 @@ async def test_a_login_route_reads_a_body_above_the_application_limit(
     client = await aiohttp_client(app)
 
     taken = await client.post(path, json={**body, "cache": {"a": "x" * ABOVE_APP_LIMIT}})
-    refused = await client.post(path, json={**body, "cache": {"a": "x" * routes.MAX_LOGIN_BODY_BYTES}})
+    refused = await client.post(path, json={**body, "cache": {"a": "x" * http.MAX_LOGIN_BODY_BYTES}})
 
     assert taken.status == 200
     assert seen == [ABOVE_APP_LIMIT]
@@ -439,7 +439,7 @@ async def test_title_free_provider_access(aiohttp_client, make_app, tmp_path, mo
     import click
 
     from downstream.downloader.core import login
-    from downstream.downloader.core.api import handlers, key_policy
+    from downstream.downloader.core.api import auth_policy, key_policy, service_launch
     from downstream.downloader.core.api.session_store import get_session_store
     from downstream.downloader.core.api.stats import stats
     from downstream.downloader.core.service import AUTH_ONLY_TITLE, Service
@@ -479,12 +479,12 @@ async def test_title_free_provider_access(aiohttp_client, make_app, tmp_path, mo
         return Provider()
 
     monkeypatch.setattr(stats, "mode", mode)
-    monkeypatch.setattr(handlers.config, "serve", {})
-    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
-    monkeypatch.setattr(handlers, "validate_service", lambda *args: "FAKE")
+    monkeypatch.setattr(config, "serve", {})
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda *args: "FAKE")
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *_: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda *_: SimpleNamespace(cli=cli))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *_: None)
+    monkeypatch.setattr(Services, "load", lambda *_: SimpleNamespace(cli=cli))
     monkeypatch.setattr(login, "get_cookie_jar", lambda *_: "local cookies")
     monkeypatch.setattr(login, "get_credentials", lambda *_: "local credential")
     client = await aiohttp_client(make_app())
@@ -570,7 +570,7 @@ async def test_openapi_docs_match_registered_routes_from_yaml(aiohttp_client) ->
 
 
 def test_core_api_domain_modules_have_zero_import_cycles() -> None:
-    """The split core/api domain modules, routes, handlers, openapi, and job_admission form an acyclic graph."""
+    """The split core/api domain modules, routes, openapi, and job_admission form an acyclic graph."""
     import ast
     from pathlib import Path
 
@@ -600,7 +600,6 @@ def test_core_api_domain_modules_have_zero_import_cycles() -> None:
 
     guarded = {
         "routes",
-        "handlers",
         "openapi",
         "http",
         "auth_policy",
@@ -634,16 +633,17 @@ def test_core_api_domain_modules_have_zero_import_cycles() -> None:
     assert not bad, f"Unexpected core/api import cycle(s): {bad}"
 
 
-async def test_compat_facade_patches_take_effect_across_domain_modules(
+async def test_domain_module_settings_take_effect_at_request_time(
     make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Patched routes/handlers compatibility attributes propagate cleanly to domain modules."""
+    """Direct patches on owning core/api modules take effect at request time without facade proxies."""
     import inspect
+    from types import SimpleNamespace
 
-    from downstream.downloader.core.api import handlers, relay_pool, service_launch
+    from downstream.downloader.core.api import service_launch, service_options
 
-    # 1. Patching routes.MAX_LOGIN_BODY_BYTES updates request-time limit in search and session_create.
-    monkeypatch.setattr(routes, "MAX_LOGIN_BODY_BYTES", 64)
+    # 1. Patching http.MAX_LOGIN_BODY_BYTES updates request-time limit in search and session_create.
+    monkeypatch.setattr(http, "MAX_LOGIN_BODY_BYTES", 64)
     client = await aiohttp_client(make_app())
     for path, payload in (
         ("/api/search", {"service": "EXAMPLE", "query": "x" * 100}),
@@ -653,31 +653,18 @@ async def test_compat_facade_patches_take_effect_across_domain_modules(
         assert resp.status == 400
         assert (await resp.json())["error_code"] == APIErrorCode.INVALID_INPUT.value
 
-    # 2. handlers.service_options stays callable, propagates to server_device_requested, and does not shadow module state.
-    import click
-    from types import SimpleNamespace
-
+    # 2. service_options.service_options propagates to server_device_requested.
     @click.command()
     @click.option("--device", is_flag=True)
     def fake_cli(device: bool) -> bool:
         return device
 
     fake_mod = SimpleNamespace(SERVER_DEVICE_OPTIONS=("device",), cli=fake_cli)
-    assert callable(handlers.service_options)
+    assert callable(service_options.service_options)
     assert service_launch.server_device_requested(fake_mod, {"device": True}) is True
-    monkeypatch.setattr(handlers, "service_options", lambda *args, **kwargs: {})
+    monkeypatch.setattr(service_options, "service_options", lambda *args, **kwargs: {})
     assert service_launch.server_device_requested(fake_mod, {"device": True}) is False
 
-    # 3. handlers._remote_sweeper and _remote_pool proxy live state and survive monkeypatch teardown cleanly.
-    sentinel = object()
-    monkeypatch.setattr(relay_pool, "_remote_sweeper", sentinel)
-    assert handlers._remote_sweeper is sentinel
-    original_pool = relay_pool._remote_pool
-    with monkeypatch.context() as patch:
-        patch.setattr(handlers, "_remote_pool", {"tmp": 1})
-        assert relay_pool._remote_pool == {"tmp": 1}
-    assert relay_pool._remote_pool is original_pool
-
-    # 4. launch_served and run_service_search keep their request_cache keyword parameter.
+    # 3. launch_served and run_service_search keep their request_cache keyword parameter.
     assert "request_cache" in inspect.signature(service_launch.launch_served).parameters
     assert "request_cache" in inspect.signature(service_launch.run_service_search).parameters

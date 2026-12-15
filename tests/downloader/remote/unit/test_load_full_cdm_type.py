@@ -8,7 +8,7 @@ requests a matching playout and stores the matching licence URL.
 
 import pytest
 
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import service_launch
 from downstream.downloader.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 
 
@@ -21,7 +21,7 @@ def widevine_configured(monkeypatch):
         app_config, "cdm", {"SVC": {"<=1080": "wv_l3", ">1080": "wv_l1", "default": "wv_l3"}}, raising=False
     )
     # every resolved device name is a Widevine device
-    monkeypatch.setattr(handlers, "device_system", lambda name, cfg: "widevine")
+    monkeypatch.setattr(service_launch, "device_system", lambda name, cfg: "widevine")
 
     def fail_load(*args, **kwargs):
         raise AssertionError("load_cdm must not run for a mismatched type")
@@ -30,7 +30,7 @@ def widevine_configured(monkeypatch):
 
 
 def test_playready_client_gets_a_playready_stub(widevine_configured):
-    cdm = handlers.load_full_cdm("SVC", None, "playready")
+    cdm = service_launch.load_full_cdm("SVC", None, "playready")
     assert is_playready_cdm(cdm) and not is_widevine_cdm(cdm)
 
 
@@ -39,10 +39,10 @@ def test_widevine_client_loads_the_configured_device(monkeypatch):
     from downstream.downloader.core.config import config as app_config
 
     monkeypatch.setattr(app_config, "cdm", {"SVC": {"default": "wv_l3"}}, raising=False)
-    monkeypatch.setattr(handlers, "device_system", lambda name, cfg: "widevine")
+    monkeypatch.setattr(service_launch, "device_system", lambda name, cfg: "widevine")
     loaded = {}
     monkeypatch.setattr(
         "downstream.downloader.core.cdm.load_cdm", lambda name, service_name=None: loaded.setdefault("n", name)
     )
-    handlers.load_full_cdm("SVC", None, "widevine")
+    service_launch.load_full_cdm("SVC", None, "widevine")
     assert loaded["n"] == "wv_l3"

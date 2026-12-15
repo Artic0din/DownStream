@@ -12,7 +12,7 @@ from click.core import ParameterSource
 from downstream.downloader.commands.dl import apply_default_language, dl
 from downstream.downloader.commands.search import search
 from downstream.downloader.core import config as config_module
-from downstream.downloader.core.api.handlers import served_parent
+from downstream.downloader.core.api.service_options import served_parent
 from downstream.downloader.core.config import Config, restore_bool_languages
 from downstream.downloader.core.dl_options import cast_dl_params
 from downstream.downloader.core.service import Service

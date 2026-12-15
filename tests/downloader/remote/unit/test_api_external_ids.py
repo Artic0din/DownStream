@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from langcodes import Language
 
-from downstream.downloader.core.api import handlers
-from downstream.downloader.core.api.handlers import list_titles_handler, search_handler
+from downstream.downloader.core.api import auth_policy, service_launch
 from downstream.downloader.core.cacher import Cacher
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_service import RemoteService
 from downstream.downloader.core.search_result import SearchResult
 from downstream.downloader.core.titles.episode import Episode
@@ -38,8 +37,8 @@ class _FakeService:
 
 
 def _stub(monkeypatch: pytest.MonkeyPatch, service: Any) -> None:
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: "FAKE")
-    monkeypatch.setattr(handlers, "launch_served", lambda *a, **kw: handlers.Launched(service, None, None))
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: "FAKE")
+    monkeypatch.setattr(service_launch, "launch_served", lambda *a, **kw: service_launch.Launched(service, None, None))
 
 
 def _matrix(data: Any) -> Movie:
@@ -60,7 +59,7 @@ async def test_a_search_result_carries_the_films_ids(monkeypatch: pytest.MonkeyP
         "imdb_id": "tt0133093",
     }
     _stub(monkeypatch, _FakeService(results=[sr, SearchResult(id_="m2", title="Other")]))
-    body = json.loads((await search_handler({"service": "FAKE", "query": "matrix"})).body)
+    body = (await EmbeddedEngine().catalogue.search("FAKE", "matrix")).to_dict()
     assert body["results"][0]["tmdb_id"] == "603" and body["results"][0]["imdb_id"] == "tt0133093"
     assert "tmdb_id" not in body["results"][1] and "imdb_id" not in body["results"][1]
 
@@ -76,7 +75,7 @@ async def test_a_listed_film_carries_the_ids_its_service_put_in_its_data(monkeyp
     serialized = serialize_title(film, None)
     assert (serialized["tmdb_id"], serialized["imdb_id"]) == ("603", "tt0133093")
     _stub(monkeypatch, _FakeService(titles=[film]))
-    body = json.loads((await list_titles_handler({"service": "FAKE", "title_id": "x"})).body)
+    body = (await EmbeddedEngine().catalogue.list_titles("FAKE", "x")).to_dict()
     assert body["titles"][0]["tmdb_id"] == "603" and body["titles"][0]["imdb_id"] == "tt0133093"
     # a relay peer's film, rebuilt and listed again, keeps them
     rebuilt = build_title(serialized, "FAKE", "fallback-id")

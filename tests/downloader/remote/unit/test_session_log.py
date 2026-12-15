@@ -61,7 +61,7 @@ def test_service_params_are_the_only_service_options_when_present() -> None:
     import click
 
     from downstream.downloader.core.api.errors import APIError
-    from downstream.downloader.core.api.handlers import SESSION_TRANSPORT_KEYS, instantiate_service
+    from downstream.downloader.core.api.service_options import SESSION_TRANSPORT_KEYS, instantiate_service
 
     @click.command()
     @click.argument("title")
@@ -85,7 +85,7 @@ def test_service_params_are_the_only_service_options_when_present() -> None:
 def test_service_params_keyed_by_flag_reach_an_option_with_another_name() -> None:
     import click
 
-    from downstream.downloader.core.api.handlers import SESSION_TRANSPORT_KEYS, instantiate_service
+    from downstream.downloader.core.api.service_options import SESSION_TRANSPORT_KEYS, instantiate_service
 
     @click.command()
     @click.argument("title")

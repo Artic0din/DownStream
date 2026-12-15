@@ -7,11 +7,14 @@ from types import SimpleNamespace
 import click
 import pytest
 
+from downstream.downloader.core.api import auth_policy, job_admission, relay_pool
 from downstream.downloader.core.api import download_manager as dm
-from downstream.downloader.core.api import handlers, job_admission
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.config import config
 from downstream.downloader.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -32,20 +35,20 @@ class FakeManager:
 def env(monkeypatch):
     manager = FakeManager()
     gate_input = {}
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: "EXAMPLE1")
-    monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace())
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: "EXAMPLE1")
+    monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace())
     monkeypatch.setattr(dm, "get_download_manager", lambda: manager)
-    monkeypatch.setattr(job_admission, "enforce_download_gates", lambda params, request: gate_input.update(params))
-    monkeypatch.setattr(handlers, "caller_key", lambda request: None)
-    monkeypatch.setattr(handlers.config, "serve", {}, raising=False)
-    monkeypatch.setattr(handlers.config, "services", {}, raising=False)
+    monkeypatch.setattr(job_admission, "enforce_download_gates", lambda params, policy: gate_input.update(params))
+    monkeypatch.setattr(auth_policy, "caller_key", lambda policy: None)
+    monkeypatch.setattr(config, "serve", {}, raising=False)
+    monkeypatch.setattr(config, "services", {}, raising=False)
 
     def run(body=None, dl=None, serve=None):
         if dl is not None:
-            monkeypatch.setattr(handlers.config, "services", {"EXAMPLE1": {"dl": dl}})
+            monkeypatch.setattr(config, "services", {"EXAMPLE1": {"dl": dl}})
         if serve is not None:
-            monkeypatch.setattr(handlers.config, "serve", serve)
-        asyncio.run(handlers.download_handler({"service": "EXAMPLE1", "title_id": "t1", **(body or {})}, None))
+            monkeypatch.setattr(config, "serve", serve)
+        asyncio.run(EmbeddedEngine().jobs.start("EXAMPLE1", "t1", options=body or {}))
         return manager.params
 
     run.gate = gate_input
@@ -79,10 +82,10 @@ def test_client_keys_are_the_body_keys(env):
 
 
 def test_relayed_job_skips_service_dl(env, monkeypatch):
-    async def relay(data, request):
+    async def relay(data, policy):
         return "remote-server", {"tag": "EXAMPLE1"}, data
 
-    monkeypatch.setattr(handlers, "relay_target", relay)
+    monkeypatch.setattr(relay_pool, "relay_target", relay)
     baseline_workers = DEFAULT_DOWNLOAD_PARAMS["workers"]
     params = env(body={"remote": "box"}, dl={"workers": 7})
     assert params["workers"] == baseline_workers
@@ -92,10 +95,10 @@ def test_relayed_job_skips_service_dl(env, monkeypatch):
 
 @pytest.mark.parametrize("body, sent", [({}, False), ({"range": ["HDR10"]}, True)])
 def test_relayed_job_leaves_an_unsent_range_auto(env, monkeypatch, body, sent):
-    async def relay(data, request):
+    async def relay(data, policy):
         return "remote-server", {"tag": "EXAMPLE1"}, data
 
-    monkeypatch.setattr(handlers, "relay_target", relay)
+    monkeypatch.setattr(relay_pool, "relay_target", relay)
     keys = dm.plan_keys(env(body={"remote": "box", **body}))
     assert ("range" in keys) is sent
     assert "workers" in keys
@@ -114,7 +117,7 @@ def test_service_options_travel_nested_without_their_defaults(env, monkeypatch):
     def cli(**kwargs):
         pass
 
-    monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace(cli=cli))
+    monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace(cli=cli))
     params = env(body={"profile": "work", "service_params": {"profile": 2}})
     assert params["profile"] == "work"
     assert params["service_params"] == {"profile": 2}
@@ -124,7 +127,7 @@ def test_service_options_travel_nested_without_their_defaults(env, monkeypatch):
 def use_cli(monkeypatch, *options):
     """Make the loaded service declare ``options`` on its cli."""
     cli = click.Command("svc", params=list(options))
-    monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace(cli=cli))
+    monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace(cli=cli))
 
 
 def test_a_service_option_its_type_refuses_is_a_400(env, monkeypatch):

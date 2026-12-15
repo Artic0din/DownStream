@@ -317,6 +317,76 @@ class _RemoteJobs:
             created_time=str(data.get("created_time") or ""),
         )
 
+    async def prioritize(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]:
+        return await self._client._request_json(
+            "POST",
+            f"/api/download/jobs/{quote(job_id, safe='')}/priority",
+            json_body={},
+        )
+
+    async def get_speed_limits(
+        self,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, float | None]:
+        data = await self._client._request_json("GET", "/api/speed-limit")
+        return {
+            "global_speed_limit": data.get("global_speed_limit"),
+            "job_speed_limit": data.get("job_speed_limit"),
+        }
+
+    async def set_speed_limit(
+        self,
+        data: Mapping[str, Any],
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, float | None]:
+        reply = await self._client._request_json("POST", "/api/speed-limit", json_body=dict(data))
+        return {
+            "global_speed_limit": reply.get("global_speed_limit"),
+            "job_speed_limit": reply.get("job_speed_limit"),
+        }
+
+    async def set_job_speed_limit(
+        self,
+        job_id: str,
+        data: Mapping[str, Any],
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]:
+        return await self._client._request_json(
+            "POST",
+            f"/api/download/jobs/{quote(job_id, safe='')}/speed-limit",
+            json_body=dict(data),
+        )
+
+    async def list_history(
+        self,
+        *,
+        limit: Any = None,
+        service: str | None = None,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {}
+        if limit is not None:
+            params["limit"] = str(limit)
+        if service:
+            params["service"] = service
+        return await self._client._request_json("GET", "/api/history", params=params or None)
+
+    async def delete_history(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> None:
+        await self._client._request_raw("DELETE", f"/api/history/{quote(job_id, safe='')}")
+
 
 class _RemoteAuth:
     def __init__(self, client: RemoteWorkerEngine) -> None:

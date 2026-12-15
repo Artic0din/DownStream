@@ -1,4 +1,4 @@
-"""Unit tests for downstream.downloader.core.api.handlers serializers + validators."""
+"""Unit tests for core/api serializers + validators."""
 
 from __future__ import annotations
 
@@ -7,12 +7,10 @@ from langcodes import Language
 
 from tests.downloader.admission import refusal
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.handlers import (
-    listed_titles,
-    sanitize_log,
-    search_handler,
-)
+from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.api.server_keys import drm_preference_name
+from downstream.downloader.core.api.service_options import listed_titles
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.downloader.core.titles.episode import Episode
 from downstream.downloader.core.tracks import Audio, Subtitle, Video
@@ -241,7 +239,7 @@ async def test_search_missing_service_raises_invalid_input() -> None:
     # MISSING_SERVICE was never an APIErrorCode member, so this raised AttributeError
     # and routes.py surfaced a 500 instead of the intended 400.
     with pytest.raises(APIError) as exc:
-        await search_handler({"query": "dune"}, None)
+        await EmbeddedEngine().catalogue.search("", "dune")
     assert exc.value.error_code == APIErrorCode.INVALID_INPUT
     assert APIError.default_http_status(exc.value.error_code) == 400
 
@@ -250,5 +248,5 @@ async def test_search_unknown_service_raises_invalid_service() -> None:
     # get_tag echoes unknown tags back, so the old `not normalized_service` guard
     # never fired and Services.get_path leaked a KeyError as a 500.
     with pytest.raises(APIError) as exc:
-        await search_handler({"service": "NOPE_THIS_IS_NOT_REAL_", "query": "x"}, None)
+        await EmbeddedEngine().catalogue.search("NOPE_THIS_IS_NOT_REAL_", "x")
     assert exc.value.error_code == APIErrorCode.INVALID_SERVICE

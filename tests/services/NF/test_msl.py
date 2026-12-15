@@ -334,3 +334,94 @@ def test_msl_error_response_is_raised_before_the_header_signature_check() -> Non
 
     with pytest.raises(MslError, match="rejected"):
         client.parse_response_with_header(json.dumps({"errordata": error_data, "signature": "unchecked"}))
+
+
+def test_msl_client_concurrent_requests_have_consistent_unique_message_ids() -> None:
+    import threading
+    import time
+
+    from downstream.services.NF.msl import decode_objects, decrypt_envelope
+
+    seen_pairs: list[tuple[int, int]] = []
+    pair_lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
+    class ConcurrentMslSession(FakeMslSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.handshook = False
+
+        def post(
+            self,
+            url: str,
+            *,
+            data: str,
+            params: dict[str, object] | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> FakeResponse:
+            if not self.handshook:
+                self.handshook = True
+                return super().post(url, data=data, params=params, headers=headers)
+            objects = decode_objects(data)
+            header_env = base64.b64decode(str(objects[0]["headerdata"])).decode()
+            payload_env = base64.b64decode(str(objects[1]["payload"])).decode()
+            header_mid = json.loads(decrypt_envelope(header_env, ENCRYPTION_KEY))["messageid"]
+            payload_mid = json.loads(decrypt_envelope(payload_env, ENCRYPTION_KEY))["messageid"]
+            with pair_lock:
+                seen_pairs.append((header_mid, payload_mid))
+            time.sleep(0.01)
+            resp_header_env = envelope({"messageid": header_mid}, "NFCDIE-03-TEST_7")
+            resp_header = {
+                "headerdata": base64.b64encode(resp_header_env.encode()).decode(),
+                "signature": signature(resp_header_env),
+            }
+            resp_data = base64.b64encode(
+                gzip.compress(json_bytes({"result": {"mid": header_mid}, "common": {"cadToken": f"cad-{header_mid}"}}))
+            ).decode()
+            resp_payload_env = envelope(
+                {
+                    "messageid": header_mid,
+                    "data": resp_data,
+                    "compressionalgo": "GZIP",
+                    "sequencenumber": 1,
+                    "endofmsg": True,
+                },
+                "NFCDIE-03-TEST_7",
+            )
+            resp_payload = {
+                "payload": base64.b64encode(resp_payload_env.encode()).decode(),
+                "signature": signature(resp_payload_env),
+            }
+            return FakeResponse(json.dumps(resp_header) + json.dumps(resp_payload))
+
+    client = MslClient.handshake(ConcurrentMslSession(), "https://netflix.test/manifest", "NFCDIE-03-TEST")
+    results: list[tuple[object, object]] = []
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            common, result = client.request_with_common(
+                "https://netflix.test/manifest",
+                params={"reqAttempt": 1},
+                application_data={"idx": idx},
+                user_auth={"scheme": "NETFLIXID"},
+            )
+            results.append((common, result))
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert len(seen_pairs) == 4
+    assert all(h == p for h, p in seen_pairs)
+    assert len({h for h, _ in seen_pairs}) == 4
+    for common, result in results:
+        assert isinstance(common, dict)
+        assert isinstance(result, dict)
+        assert common["cadToken"] == f"cad-{result['mid']}"

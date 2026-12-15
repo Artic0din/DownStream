@@ -17,7 +17,7 @@ import pytest
 import downstream.downloader.core.cdm as cdm_mod
 from tests.downloader.lang_selection import test_kind_only_selection as harness
 from downstream.downloader.commands.dl import dl
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, service_launch
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.session_log import SessionLogBuffer, SessionLogMirror
 from downstream.downloader.core.cdm.choice import choose_cdm, quality_key, reported_client, service_clients
@@ -107,7 +107,9 @@ CLIENTS = {
 def devices(monkeypatch: pytest.MonkeyPatch) -> None:
     """A device loads as its own name, and its name says its DRM system in place of a device file."""
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda name, **_: name)
-    monkeypatch.setattr(handlers, "device_system", lambda name, _: {"wv": "widevine", "pr": "playready"}.get(name[:2]))
+    monkeypatch.setattr(
+        service_launch, "device_system", lambda name, _: {"wv": "widevine", "pr": "playready"}.get(name[:2])
+    )
     monkeypatch.setattr(
         server_keys, "device_system", lambda name, _: {"wv": "widevine", "pr": "playready"}.get(name[:2])
     )
@@ -141,7 +143,7 @@ def answers(
     ``carried`` and ``reply`` order the systems for a track that carries PlayReady: per client system, and for
     the tracks reply per loaded device system, None being a session the server CDM does not license.
     """
-    monkeypatch.setattr(handlers.config, "cdm", cdm, raising=False)
+    monkeypatch.setattr(dl_config, "cdm", cdm, raising=False)
     user = {**TIER, **({"cdm": key_cdm} if key_cdm else {})}
     policy = KeyPolicy(user)
     candidates = server_keys.server_drm_candidates
@@ -154,8 +156,8 @@ def answers(
     playready_track = SimpleNamespace(drm=[type("PlayReady", (), {})()])
     return {
         "dl": each(LOCAL, lambda s: cmd.get_cdm("EXAMPLE", profile, drm=s)),
-        "load": each(LOCAL, lambda s: handlers.load_full_cdm("EXAMPLE", profile, s, view, cdm_client=client)),
-        "stub": each(LOCAL, lambda s: handlers.resolve_server_cdm("EXAMPLE", profile, s, view)),
+        "load": each(LOCAL, lambda s: service_launch.load_full_cdm("EXAMPLE", profile, s, view, cdm_client=client)),
+        "stub": each(LOCAL, lambda s: service_launch.resolve_server_cdm("EXAMPLE", profile, s, view)),
         "device": each(SERVER, lambda s: server_keys.resolve_device_name(policy, s, "EXAMPLE", client)),
         "settled": attempt(lambda: server_keys.detect_cdm_type_for_service("EXAMPLE", view, client)),
         "both": attempt(lambda: choose_cdm(view.cdm, "EXAMPLE").both),
@@ -589,13 +591,13 @@ def test_dl_and_a_remote_session_read_the_quality_keys_alike(
 ) -> None:
     """Only a malformed height differs: dl stops, a remote session keeps the entry's default."""
     entry, height, device = HEIGHTS[row]
-    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE": entry}, raising=False)
+    monkeypatch.setattr(dl_config, "cdm", {"EXAMPLE": entry}, raising=False)
     cmd = dl.__new__(dl)
     cmd.vaults, cmd.log = None, logging.getLogger("test")
     view = KeyPolicy({}, quality=height).cdm_config()
 
     assert attempt(lambda: cmd.get_cdm("EXAMPLE", quality=height)) == device
-    assert handlers.load_full_cdm("EXAMPLE", None, None, view) == device.replace("ValueError", "wv_default")
+    assert service_launch.load_full_cdm("EXAMPLE", None, None, view) == device.replace("ValueError", "wv_default")
 
 
 class TvService(harness.FakeService):

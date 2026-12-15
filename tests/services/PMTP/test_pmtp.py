@@ -1938,7 +1938,7 @@ def test_the_retry_logs_of_the_session_do_not_show_the_app_token(
 
 
 def test_artwork_is_populated_across_search_movie_series_and_single_video() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     endpoints = {
         "search": "https://www.intl.paramountplus.com/apps-api/v3.1/androidphone/contentsearch/search.json",

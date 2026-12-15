@@ -15,7 +15,8 @@ import requests
 import yaml
 from requests.cookies import RequestsCookieJar
 from downstream.downloader.core.api.errors import APIErrorCode, categorize_exception
-from downstream.downloader.core.api.handlers import instantiate_service, serialize_approval
+from downstream.downloader.core.api.relay_pool import serialize_approval
+from downstream.downloader.core.api.service_options import instantiate_service
 from downstream.downloader.core.api.input_bridge import NO_USER_MESSAGE, InputBridge, NoUserBridge
 from downstream.downloader.core.authentication import AuthenticationObservation
 from downstream.downloader.core.config import config

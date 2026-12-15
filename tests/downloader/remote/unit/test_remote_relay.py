@@ -9,11 +9,12 @@ import pytest
 
 from tests.downloader.remote.sessions import hold_session
 from downstream.downloader.core import remote_service
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import relay_pool
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.approval import ApprovalNotice
 from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
 
 SERVICES = [
@@ -40,18 +41,18 @@ class FakeRemote:
 def pool(monkeypatch):
     logins = []
 
-    def fake_setup(data, server, profile, title_id, request=None):
+    def fake_setup(data, server, profile, title_id, policy=None, skip_locale=frozenset(), relay_stop=None):
         time.sleep(0.05)  # long enough that every request queues on the lease lock
         logins.append(title_id)
         return FakeRemote()
 
-    monkeypatch.setattr(handlers, "setup_remote_service", fake_setup)
-    monkeypatch.setattr(handlers, "_remote_pool", {})
+    monkeypatch.setattr(relay_pool, "setup_remote_service", fake_setup)
+    monkeypatch.setattr(relay_pool, "_remote_pool", {})
     return logins
 
 
-def lease(data, request=None, **extra):
-    return handlers.lease_remote_service({**data, **extra}, "srv", INFO, None, "show", request)
+def lease(data, policy=None, **extra):
+    return relay_pool.lease_remote_service({**data, **extra}, "srv", INFO, None, "show", policy)
 
 
 DATA = {"service": "EXAMPLE", "title_id": "show", "remote": "srv"}
@@ -62,10 +63,10 @@ async def test_a_broken_session_leaves_the_pool_at_once_but_closes_after_its_las
     second = await lease(DATA)
     first.dead = True
 
-    await handlers.release_remote_service(first)
-    assert not handlers._remote_pool and not first.service.closed
+    await relay_pool.release_remote_service(first)
+    assert not relay_pool._remote_pool and not first.service.closed
 
-    await handlers.release_remote_service(second)
+    await relay_pool.release_remote_service(second)
     assert first.service.closed
     assert (await lease(DATA)).service is not first.service
 
@@ -79,7 +80,7 @@ async def test_only_options_that_reach_the_remote_split_the_pool(pool):
 
 
 def keyed(key):
-    return SimpleNamespace(headers={"X-Secret-Key": key})
+    return KeyPolicy.of(key)
 
 
 async def test_each_api_key_gets_its_own_pooled_session(pool):
@@ -95,13 +96,12 @@ async def test_each_api_key_gets_its_own_pooled_session(pool):
 def remote_config(monkeypatch):
     monkeypatch.setattr(config, "remote_services", {"srv": {"url": "https://srv", "api_key": "k"}})
     monkeypatch.setattr(remote_service, "remote_service_list", lambda name: SERVICES)
-    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy())
 
 
 def test_remote_server_resolves_case_and_aliases(remote_config):
-    assert handlers.remote_server({"remote": "srv", "service": "example"}) == ("srv", INFO)
-    assert handlers.remote_server({"remote": "srv", "service": "Sample"}) == ("srv", INFO)
-    assert handlers.remote_server({"service": "EXAMPLE"}) is None
+    assert relay_pool.remote_server({"remote": "srv", "service": "example"}) == ("srv", INFO)
+    assert relay_pool.remote_server({"remote": "srv", "service": "Sample"}) == ("srv", INFO)
+    assert relay_pool.remote_server({"service": "EXAMPLE"}) is None
 
 
 @pytest.mark.parametrize(
@@ -114,7 +114,7 @@ def test_remote_server_resolves_case_and_aliases(remote_config):
 )
 def test_remote_server_rejects(remote_config, data, code):
     with pytest.raises(APIError) as e:
-        handlers.remote_server(data)
+        relay_pool.remote_server(data)
     assert e.value.error_code == code
 
 
@@ -122,20 +122,23 @@ def test_remote_server_rejects(remote_config, data, code):
 def test_a_relayed_request_gets_the_geofence_proxy_only_under_server_proxy(remote_config, monkeypatch, entry, proxy):
     fenced = {**INFO, "geofence": ["ca"]}
     monkeypatch.setattr(remote_service, "remote_service_list", lambda name: [fenced])
-    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy(entry))
     data = {"remote": "srv", "service": "example"}
-    assert asyncio.run(handlers.relay_target(data)) == ("srv", fenced, {**data, "service": "EXAMPLE", **proxy})
+    assert asyncio.run(relay_pool.relay_target(data, KeyPolicy(entry))) == (
+        "srv",
+        fenced,
+        {**data, "service": "EXAMPLE", **proxy},
+    )
 
 
 def test_remote_server_applies_the_allowlist_and_reports_an_unreachable_server(remote_config, monkeypatch):
-    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy({"services": ["OTHER"]}))
+    policy = KeyPolicy({"services": ["OTHER"]})
     with pytest.raises(APIError) as e:
-        handlers.remote_server({"remote": "srv", "service": "EXAMPLE"})
+        relay_pool.remote_server({"remote": "srv", "service": "EXAMPLE"}, policy)
     assert e.value.error_code == APIErrorCode.INVALID_SERVICE
 
     monkeypatch.setattr(remote_service, "remote_service_list", lambda name: None)
     with pytest.raises(APIError) as e:
-        handlers.remote_server({"remote": "srv", "service": "EXAMPLE"})
+        relay_pool.remote_server({"remote": "srv", "service": "EXAMPLE"}, policy)
     assert e.value.error_code == APIErrorCode.SERVICE_UNAVAILABLE
 
 
@@ -534,15 +537,14 @@ async def test_a_cleared_approval_takes_its_qr_out_of_the_remote_logins(monkeypa
     from downstream.downloader.core import remote_channel
 
     remote = approval_remote(object())
-    login = handlers.RemoteLogin("owner", "srv", "EXAMPLE", "show", remote)
+    login = relay_pool.RemoteLogin("owner", "srv", "EXAMPLE", "show", remote)
     remote._input_bridge = login.bridge
-    monkeypatch.setattr(handlers, "_remote_logins", {login.id: login})
-    monkeypatch.setattr(handlers, "request_policy", lambda request: KeyPolicy({}))
-    monkeypatch.setattr(handlers, "caller_key", lambda request: "owner")
+    monkeypatch.setattr(relay_pool, "_remote_logins", {login.id: login})
+    owner_policy = KeyPolicy({}, caller_key="owner")
     messages = remote_channel.ServerMessages(remote)
 
     async def listed() -> dict:
-        return json.loads((await handlers.remote_logins_handler(None)).text)["logins"][0]
+        return (await EmbeddedEngine().auth.list_relay_logins(policy=owner_policy))[0].to_dict()
 
     messages.relay_approval({"message": "Scan to approve", "qr": "https://tv.example/scan"})
     shown = await listed()
@@ -561,14 +563,14 @@ async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):
         auth_notice = None
         auth_qr = None
 
-    login = handlers.RemoteLogin("owner", "srv", "OTHER", "show", Remote())
+    login = relay_pool.RemoteLogin("owner", "srv", "OTHER", "show", Remote())
     login.bridge.set_authentication_observation(
         AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
     )
-    monkeypatch.setattr(handlers, "_remote_logins", {login.id: login})
-    monkeypatch.setattr(handlers, "request_policy", lambda request: KeyPolicy({}))
-    caller = {"key": "owner"}
-    monkeypatch.setattr(handlers, "caller_key", lambda request: caller["key"])
+    monkeypatch.setattr(relay_pool, "_remote_logins", {login.id: login})
+    owner_policy = KeyPolicy({}, caller_key="owner")
+    other_policy = KeyPolicy({}, caller_key="someone-else")
+    engine = EmbeddedEngine()
     got = []
     asker = th.Thread(
         target=lambda: got.append(
@@ -579,21 +581,19 @@ async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):
     while login.bridge.get_pending_ask() is None:
         await asyncio.sleep(0.01)
 
-    listed = json.loads((await handlers.remote_logins_handler(None)).text)["logins"]
+    listed = [entry.to_dict() for entry in await engine.auth.list_relay_logins(policy=owner_policy)]
     assert listed[0]["prompt"] == "Enter the code sent to your email"
     assert listed[0]["qr"] == "https://login.example/scan"
     assert listed[0]["authentication"] == {"state": "waiting", "method": "pairing"}
 
-    caller["key"] = "someone-else"
-    assert json.loads((await handlers.remote_logins_handler(None)).text)["logins"] == []
+    assert await engine.auth.list_relay_logins(policy=other_policy) == []
     with pytest.raises(APIError) as e:
-        await handlers.remote_login_input_handler(login.id, {"response": "123456"}, None)
+        await engine.auth.submit_relay_login_input(login.id, "123456", policy=other_policy)
     assert e.value.error_code == APIErrorCode.NOT_FOUND
 
-    caller["key"] = "owner"
-    await handlers.remote_login_input_handler(login.id, {"response": "123456"}, None)
+    await engine.auth.submit_relay_login_input(login.id, "123456", policy=owner_policy)
     asker.join(2)
     assert got == ["123456"] and login.bridge.get_pending_ask() is None
     with pytest.raises(APIError) as e:
-        await handlers.remote_login_input_handler(login.id, {"response": "again"}, None)
+        await engine.auth.submit_relay_login_input(login.id, "again", policy=owner_policy)
     assert e.value.error_code == APIErrorCode.CONFLICT

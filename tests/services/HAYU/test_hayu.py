@@ -3381,7 +3381,7 @@ def test_jwt_expiration_rejects_non_object_payload_and_non_finite_exp() -> None:
 
 
 def test_artwork_is_populated_across_search_show_and_season_paths() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     sp = search_payload()
     sp["shows"]["items"][0]["images"] = {  # type: ignore[index]
@@ -3439,3 +3439,56 @@ def test_artwork_is_populated_across_search_show_and_season_paths() -> None:
     serialized_season_ep = serialize_title(season_svc.get_titles()[0], season_svc)
     assert serialized_season_ep["cover_url"] == "https://loudic.akamaized.net/BelowDeck_S1E1_still.jpg"
     assert serialized_season_ep["series_cover_url"] == "https://loudic.akamaized.net/Show_BDE_showtitle2x3.jpg"
+
+
+def test_authenticate_filters_glt_and_gmid_by_domain_and_expiry() -> None:
+    foreign = RequestsCookieJar()
+    foreign.set_cookie(create_cookie(name=GLT_COOKIE, value="evil-glt", domain=".evil.example"))
+    foreign.set_cookie(create_cookie(name="gmid", value="gmid-token", domain=".idp.hayu.com"))
+    service = make_service({})
+    with pytest.raises(ValueError):
+        service.authenticate(cookies=foreign)
+    assert service._glt is None
+
+    expired = RequestsCookieJar()
+    expired.set_cookie(create_cookie(name=GLT_COOKIE, value="old-glt", domain=".hayu.com", expires=1))
+    expired.set_cookie(create_cookie(name="gmid", value="old-gmid", domain=".idp.hayu.com", expires=1))
+    service_expired = make_service({})
+    with pytest.raises(ValueError):
+        service_expired.authenticate(cookies=expired)
+    assert service_expired._glt is None
+
+
+@pytest.mark.parametrize("bad_did", ["abc&evil=1", "../other", "did/path", "did?x=1", "did#frag"])
+def test_device_pairing_rejects_unsafe_did_in_start_and_poll(bad_did: str) -> None:
+    session = FakeSession(
+        {
+            ("POST", "https://api.example/device/register"): FakeResponse(
+                {"did": bad_did, "pin": "ABC123", "pinExpiry": PIN_EXPIRY_MS}
+            )
+        }
+    )
+    pairing = DevicePairing(
+        session,
+        "https://api.example/device/register",
+        "https://api.example/device/pairing?platform=androidtv&did={did}",
+    )
+
+    with pytest.raises(ValueError, match="pairing device id"):
+        pairing.start()
+
+    pairing.did = bad_did
+    with pytest.raises(ValueError, match="pairing device id"):
+        pairing.poll()
+
+
+def test_identifier_and_release_pid_reject_traversal_and_query_injection() -> None:
+    from downstream.services.HAYU import identifier
+
+    with pytest.raises(ValueError, match="show id"):
+        identifier("../admin", "show id")
+    with pytest.raises(ValueError, match="release PID"):
+        HAYU.parse_smil(
+            b'<smil><head><meta name="x"/></head><body><video src="https://m.test/a.mpd"/>'
+            b'<param name="trackingData" value="aid=1|pid=bad&amp;extra=1|cid=2"/></body></smil>'
+        )

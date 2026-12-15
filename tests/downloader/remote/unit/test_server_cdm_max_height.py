@@ -17,13 +17,23 @@ from tests.downloader.remote.key_source import CAPPED, PR_DEVICE, MemoryKeySourc
 from tests.downloader.remote.sessions import launch_session, session_entry
 from downstream.downloader.commands.dl import dl
 from downstream.downloader.core import remote_channel, remote_lifetime
-from downstream.downloader.core.api import handlers, job_admission, key_policy, server_keys
+from downstream.downloader.core.api import (
+    auth_policy,
+    job_admission,
+    key_policy,
+    server_keys,
+    service_launch,
+    service_options,
+    session_licensing,
+)
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
-from downstream.downloader.core.config import cdm_entry_names_device
+from downstream.downloader.core.config import cdm_entry_names_device, config
 from downstream.downloader.core.drm import Widevine
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode, LicensingMode, Licensor
 from downstream.downloader.core.remote_service import RemoteClient, RemoteService
+from downstream.downloader.core.services import Services
 from downstream.downloader.core.tracks import Video
 
 pytestmark = pytest.mark.unit
@@ -39,13 +49,12 @@ USERS = {
 
 @pytest.fixture(autouse=True)
 def serve_users(monkeypatch):
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
-    monkeypatch.setattr(handlers.config, "serve", {"users": USERS}, raising=False)
-    monkeypatch.setattr(handlers, "request_secret_key", lambda request: request.headers.get("X-Secret-Key"))
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": USERS}, raising=False)
 
 
-def request(key):
-    return SimpleNamespace(headers={"X-Secret-Key": key} if key else {})
+def policy_for(key):
+    return KeyPolicy.of(key)
 
 
 def video(height, width=None):
@@ -72,38 +81,38 @@ def video(height, width=None):
     ],
 )
 def test_session_mode(key, data, expected, monkeypatch):
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: type("Svc", (), {}))
-    assert handlers.choose_session_cdm(KeyPolicy(USERS[key]), "EXAMPLE1", data) == expected
+    monkeypatch.setattr(Services, "load", lambda tag: type("Svc", (), {}))
+    assert service_launch.choose_session_cdm(KeyPolicy(USERS[key]), "EXAMPLE1", data) == expected
 
 
 def test_a_server_device_option_keeps_the_server_cdm_against_the_clients_choice(monkeypatch):
     svc = type("Svc", (), {"SERVER_DEVICE_OPTIONS": ("server_side",)})
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: svc)
+    monkeypatch.setattr(Services, "load", lambda tag: svc)
     data = {"cdm_type": "widevine", "server_cdm": False, "server_side": True}
-    assert handlers.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", data) == (True, 1080)
-    assert handlers.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", {**data, "quality": [2160]}) == (
+    assert service_launch.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", data) == (True, 1080)
+    assert service_launch.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", {**data, "quality": [2160]}) == (
         False,
         1080,
     )
-    assert handlers.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", {**data, "server_side": False}) == (
+    assert service_launch.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", {**data, "server_side": False}) == (
         False,
         None,
     )
-    assert handlers.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", {**data, "server_side": "yes"}) == (
+    assert service_launch.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", {**data, "server_side": "yes"}) == (
         True,
         1080,
     )
 
     nested = {"cdm_type": "widevine", "server_cdm": False, "service_params": {"server_side": True}}
-    assert handlers.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", nested) == (True, 1080)
+    assert service_launch.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", nested) == (True, 1080)
     # with service_params present a flat key is a dl value, as it is when the service is built
     nested["server_side"], nested["service_params"] = True, {}
-    assert handlers.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", nested) == (False, None)
+    assert service_launch.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", nested) == (False, None)
 
 
 def test_above_the_cap_without_a_device_is_refused_at_create():
     with pytest.raises(APIError) as ei:
-        handlers.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", {"quality": [2160]})
+        service_launch.choose_session_cdm(KeyPolicy(USERS["flat"]), "EXAMPLE1", {"quality": [2160]})
     assert ei.value.error_code is APIErrorCode.SERVER_CDM_CAPPED
     assert ei.value.details == {"reason": "server_cdm_max_height", "max_height": 1080}
 
@@ -129,7 +138,7 @@ def widevine_env(monkeypatch):
 
     monkeypatch.setattr(wv_pssh_mod, "PSSH", lambda b64: b64)
     monkeypatch.setattr(drm_mod, "Widevine", _FakeWidevine)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
 
@@ -169,10 +178,10 @@ def test_a_vault_miss_raises_the_refusal_before_the_device_loads(widevine_env, m
 def test_download_jobs_stay_inside_the_cap(quality, allowed):
     params = {"service": "EXAMPLE1", "quality": quality}
     if allowed:
-        job_admission.enforce_download_gates(params, request("flat"))
+        job_admission.enforce_download_gates(params, policy_for("flat"))
     else:
         with pytest.raises(APIError) as ei:
-            job_admission.enforce_download_gates(params, request("flat"))
+            job_admission.enforce_download_gates(params, policy_for("flat"))
         assert ei.value.error_code is APIErrorCode.SERVER_CDM_CAPPED
 
 
@@ -238,11 +247,11 @@ def test_a_server_vault_miss_without_the_local_drm_system_fails_at_once():
 
 def test_the_download_gate_reads_the_serve_dl_defaults(monkeypatch):
     serve = {"users": USERS, "quality": [1080], "best_available": True}
-    monkeypatch.setattr(handlers.config, "serve", serve, raising=False)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace())
+    monkeypatch.setattr(config, "serve", serve, raising=False)
+    monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace())
 
     def admit(**body):
-        return job_admission.job_spec({"service": "EXAMPLE1", "title_id": "t1", **body}, None, request("flat"))
+        return job_admission.job_spec({"service": "EXAMPLE1", "title_id": "t1", **body}, None, policy_for("flat"))
 
     with pytest.raises(APIError) as ei:
         admit()
@@ -260,10 +269,8 @@ def test_a_service_click_default_stays_out_of_the_download_gate(monkeypatch):
     from downstream.downloader.core.api import download_manager as dm
 
     option = click.Option(["--best-available"], is_flag=True, default=True)
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: "EXAMPLE1")
-    monkeypatch.setattr(
-        handlers.Services, "load", lambda service: SimpleNamespace(cli=SimpleNamespace(params=[option]))
-    )
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: "EXAMPLE1")
+    monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace(cli=SimpleNamespace(params=[option])))
     jobs = []
 
     class Manager:
@@ -275,8 +282,7 @@ def test_a_service_click_default_stays_out_of_the_download_gate(monkeypatch):
             return SimpleNamespace(job_id="j", status=SimpleNamespace(value="queued"), created_time=datetime.now())
 
     monkeypatch.setattr(dm, "get_download_manager", Manager)
-    body = {"service": "EXAMPLE1", "title_id": "t1", "quality": [1080]}
-    asyncio.run(handlers.download_handler(body, request("flat")))
+    asyncio.run(EmbeddedEngine().jobs.start("EXAMPLE1", "t1", options={"quality": [1080]}, policy=policy_for("flat")))
     assert jobs[0]["service_params"] == {}
     assert not jobs[0].get("best_available")
 
@@ -292,7 +298,7 @@ def playready_env(monkeypatch):
             return cls()
 
     monkeypatch.setattr(drm_mod, "PlayReady", _FakePlayReady)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
 
@@ -308,7 +314,7 @@ CAP_DETAILS = {"reason": "server_cdm_max_height", "max_height": 1080}
 
 def test_single_licence_refuses_a_capped_track_with_details(monkeypatch):
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "widevine")
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
@@ -320,7 +326,7 @@ def test_single_licence_refuses_a_capped_track_with_details(monkeypatch):
     )
     data = {"mode": "server_cdm", "track_id": "vid", "drm_type": "widevine"}
     with pytest.raises(APIError) as ei:
-        handlers.license_response(data, session, "sess", None)
+        session_licensing.license_response(data, session, "sess", None)
     assert ei.value.error_code is APIErrorCode.SERVER_CDM_CAPPED
     assert ei.value.details == CAP_DETAILS
 
@@ -332,10 +338,10 @@ def test_a_client_device_session_builds_the_service_on_a_stub_of_that_device(mon
         raise AssertionError("a client-device session must not load the server's device")
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", no_server_device)
-    monkeypatch.setattr(handlers, "served_context", lambda obj, *a: built.update(cdm=obj.cdm))
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: object)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(service_launch, "load_full_cdm", no_server_device)
+    monkeypatch.setattr(service_options, "served_context", lambda obj, *a: built.update(cdm=obj.cdm))
+    monkeypatch.setattr(Services, "load", lambda tag: object)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a, **k: SimpleNamespace())
 
     data = {"cdm_type": "playready", "cdm_security_level": 3000}
     launch_session("EXAMPLE1", "t", data, licensor=Licensor.CLIENT_DEVICE)
@@ -471,7 +477,7 @@ def sent_create(server_cdm, cdm_name=None, local_cdm=WIDEVINE_CDM, cdm_entry=Fal
     def post(path, data):
         raise _SentCreate(data)
 
-    handlers.config.cdm = cdm_map or {}
+    config.cdm = cdm_map or {}
     svc = remote_session(local_cdm, {})
     svc.ctx.obj.cdm_entry = cdm_entry
     svc.licensing = None
@@ -589,7 +595,7 @@ def created(answer, monkeypatch):
     ],
 )
 def test_dl_records_whether_the_services_cdm_entry_named_the_loaded_device(cdm, override, cdm_map, expected):
-    handlers.config.cdm = cdm_map
+    config.cdm = cdm_map
     runner = dl.__new__(dl)
     runner.cdm, runner.cdm_override, runner.service, runner.profile = cdm, override, "EXAMPLE1", None
     assert runner.cdm_from_service_entry() is expected
@@ -613,7 +619,7 @@ def test_a_per_service_server_cdm_overrides_the_server_entry(
     live = {"EXAMPLE1": {**service_entry, "title_map": {"a": "b"}}, "_server_cdm": server_level}
     monkeypatch.setattr(remote_mod, "resolve_server", lambda name: ("http://127.0.0.1:1", "", live))
     monkeypatch.setattr(remote_mod, "remote_service_list", lambda name: [])
-    monkeypatch.setattr(handlers.config, "services", {})
+    monkeypatch.setattr(config, "services", {})
     name = RemoteService.__name__
     try:
         svc = remote_mod.make_remote_service(
@@ -622,7 +628,7 @@ def test_a_per_service_server_cdm_overrides_the_server_entry(
     finally:
         RemoteService.__name__ = name  # the constructor renames the class
     assert svc._server_cdm_request is expected
-    assert handlers.config.services.get("EXAMPLE1") == ({"title_map": {"a": "b"}} if apply_overrides else None)
+    assert config.services.get("EXAMPLE1") == ({"title_map": {"a": "b"}} if apply_overrides else None)
     assert live["EXAMPLE1"] == {**service_entry, "title_map": {"a": "b"}}
 
 
@@ -633,7 +639,7 @@ def test_a_per_service_entry_matches_the_tag_in_any_case(config_key, tag, monkey
     live = {config_key: {"server_cdm": False, "title_map": {"a": "b"}}, "_server_cdm": True}
     monkeypatch.setattr(remote_mod, "resolve_server", lambda name: ("http://127.0.0.1:1", "", live))
     monkeypatch.setattr(remote_mod, "remote_service_list", lambda name: [{"tag": "EXAMPLE1", "anonymous_search": True}])
-    monkeypatch.setattr(handlers.config, "services", {})
+    monkeypatch.setattr(config, "services", {})
     name = RemoteService.__name__
     try:
         svc = remote_mod.make_remote_service(SimpleNamespace(obj=None), None, tag, "t1", {})
@@ -641,7 +647,7 @@ def test_a_per_service_entry_matches_the_tag_in_any_case(config_key, tag, monkey
         RemoteService.__name__ = name  # the constructor renames the class
     assert svc._server_cdm_request is False
     assert svc._anonymous_search is True
-    assert handlers.config.services == {tag: {"title_map": {"a": "b"}}}
+    assert config.services == {tag: {"title_map": {"a": "b"}}}
 
 
 def test_a_capped_track_moves_to_the_clients_device_for_its_drm_system():

@@ -6,17 +6,20 @@ import logging
 import os
 import stat
 import sys
-import tempfile  # noqa: F401 - kept on module for service test monkeypatches of tempfile.mkstemp
+import tempfile
 import threading
 import weakref
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Protocol, cast, overload
 
 from downstream.downloader.core.utils.atomic_io import (
     PRIVATE,
+    _create_temp,
+    _replace_atomic,
     exclusive_file_lock,
+    fsync_directory,
     write_atomic,
 )
 from downstream.services._common import windows_files
@@ -221,6 +224,65 @@ def _read_private_json(session_path: Path) -> JsonObject | None:
     if not isinstance(state, dict) or not all(isinstance(key, str) for key in state):
         raise ValueError(f"Private session must contain a JSON object: {session_path}")
     return cast(JsonObject, state)
+
+
+def _publish_private_json(
+    session_path: Path,
+    state: Mapping[str, object],
+    *,
+    service: str,
+    allow_replace: Callable[[], bool] | None = None,
+    before_publish: Callable[[], bool] | None = None,
+    publish_lock: AbstractContextManager[object] | None = None,
+) -> bool:
+    """Atomically publish a private JSON file with no-clobber link and safe optional replace."""
+    session_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = (json.dumps(state, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    if _WINDOWS:
+        descriptor, temporary_path = _create_temp(session_path, windows_files.create_new)
+    else:
+        descriptor, temporary_path = tempfile.mkstemp(dir=session_path.parent)
+    published = False
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, PRIVATE)
+        handle = os.fdopen(descriptor, "wb")
+        descriptor = -1
+        with handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if not hasattr(os, "fchmod"):
+            os.chmod(temporary_path, PRIVATE)
+        with publish_lock if publish_lock is not None else nullcontext():
+            if before_publish is not None and not before_publish():
+                return False
+            try:
+                os.link(temporary_path, session_path)
+            except OSError:
+                if allow_replace is not None and allow_replace():
+                    _reject_unsafe_existing(session_path)
+                    _replace_atomic(temporary_path, session_path)
+                    published = True
+            else:
+                published = True
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary_path)
+        except FileNotFoundError:
+            pass
+    if published:
+        try:
+            fsync_directory(session_path.parent)
+        except OSError as error:
+            logging.getLogger(service).warning(
+                "%s paired session was stored but its directory could not be synced: %s",
+                service,
+                error,
+            )
+    return published
 
 
 def _write_private_json(session_path: Path, state: Mapping[str, object]) -> None:
@@ -493,3 +555,26 @@ class SessionStore:
             return True
         self._unsaved = (path, copy.deepcopy(dict(state)))
         return False
+
+    def publish(
+        self,
+        state: Mapping[str, object],
+        *,
+        allow_replace: Callable[[], bool] | None = None,
+        before_publish: Callable[[], bool] | None = None,
+        publish_lock: AbstractContextManager[object] | None = None,
+    ) -> bool:
+        """Atomically publish state with no-clobber link, falling back to a safe replace only when allowed."""
+        path = self._resolve_path(require_configured=True)
+        assert path is not None
+        published = _publish_private_json(
+            path,
+            state,
+            service=self._provider,
+            allow_replace=allow_replace,
+            before_publish=before_publish,
+            publish_lock=publish_lock,
+        )
+        if published and self._unsaved is not None and self._unsaved[0] == path:
+            self._unsaved = None
+        return published

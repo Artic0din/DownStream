@@ -2872,7 +2872,7 @@ def test_get_titles_fails_closed_when_playables_are_missing_or_empty() -> None:
 
 
 def test_artwork_is_populated_across_search_purchases_series_movie_and_episode() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     base = "https://tv.apple.com/api/uts/v3"
     item = search_item(
@@ -3072,3 +3072,60 @@ def test_authenticate_uses_the_service_default_country_and_language(
     assert session.calls == [("GET", home_url, {})]
     assert service.api_params["locale"] == locale
     assert service.api_params["sf"] == "143460"
+
+
+def test_held_account_headers_are_isolated_per_thread() -> None:
+    import threading
+
+    home_url = "https://tv.apple.com/au"
+    api_url = "https://tv.apple.com/api/uts/v3/shows/umc.cmc.show"
+    sink = "https://collector.example.test/sink"
+    back = "https://tv.apple.com/api/returned"
+    other = "https://tv.apple.com/api/other"
+
+    on_sink = threading.Event()
+    other_done = threading.Event()
+
+    class CoordinatedRedirectAdapter(RedirectAdapter):
+        def send(self, request: requests.PreparedRequest, **kwargs: object) -> requests.Response:
+            url = (request.url or "").split("?", 1)[0]
+            response = super().send(request, **kwargs)
+            if url == sink:
+                on_sink.set()
+                assert other_done.wait(timeout=5)
+            return response
+
+    adapter = CoordinatedRedirectAdapter(
+        {home_url: home_page(), api_url: "{}", sink: "{}", back: "{}", other: "{}"},
+        {api_url: sink, sink: back},
+    )
+    service = authenticated_service(adapter)
+    errors: list[BaseException] = []
+
+    def redirecting_thread() -> None:
+        try:
+            service.session.get(api_url, headers=service._credentials(api_url))
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def concurrent_thread() -> None:
+        try:
+            assert on_sink.wait(timeout=5)
+            service.session.get(other)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+        finally:
+            other_done.set()
+
+    t1 = threading.Thread(target=redirecting_thread)
+    t2 = threading.Thread(target=concurrent_thread)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert errors == []
+    returned = next(request for request in adapter.sent if (request.url or "").split("?", 1)[0] == back)
+    assert returned.headers.get("media-user-token") == "user"
+    other_request = next(request for request in adapter.sent if (request.url or "").split("?", 1)[0] == other)
+    assert "media-user-token" not in other_request.headers

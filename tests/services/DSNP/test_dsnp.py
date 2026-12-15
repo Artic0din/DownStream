@@ -2398,7 +2398,7 @@ def test_endpoint_rejects_unsafe_configured_urls(unsafe_url: str) -> None:
 
 
 def test_artwork_is_populated_across_search_series_and_movie() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     good_sr = search_result("Andor", "11111111-1111-1111-1111-111111111111")
     good_sr["visuals"]["artwork"] = {

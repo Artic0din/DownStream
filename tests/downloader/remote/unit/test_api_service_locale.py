@@ -13,12 +13,16 @@ import pytest
 from tests.downloader.admission import refusal
 from tests.downloader.remote.sessions import launch_session
 from tests.downloader.remote.unit.test_remote_service_helpers import _sent_create_data
-from downstream.downloader.core.api import handlers, job_admission
+from downstream.downloader.core import login
+from downstream.downloader.core.api import auth_policy, job_admission, relay_pool, service_launch
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.config import config
 from downstream.downloader.core.dl_options import cast_dl_params
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import Licensor
 from downstream.downloader.core.service import Service
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -54,22 +58,22 @@ def built(monkeypatch, tmp_path: Path) -> list[LocaleService]:
         instances.append(LocaleService(ctx))
         return instances[-1]
 
-    monkeypatch.setattr(handlers.config, "services", SERVICES)
-    monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda service: tmp_path))
-    monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace(cli=cli))
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr(handlers.login, "get_cookie_jar", lambda service, profile: None)
-    monkeypatch.setattr(handlers.login, "get_credentials", lambda service, profile: None)
+    monkeypatch.setattr(config, "services", SERVICES)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda service: tmp_path))
+    monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace(cli=cli))
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: None)
+    monkeypatch.setattr(login, "get_cookie_jar", lambda service, profile: None)
+    monkeypatch.setattr(login, "get_credentials", lambda service, profile: None)
     return instances
 
 
 def search(data: dict, service: str) -> None:
-    handlers.run_service_search({"no_proxy": True, **data}, service, "query")
+    service_launch.run_service_search({"no_proxy": True, **data}, service, "query")
 
 
 def list_titles(data: dict, service: str) -> None:
-    handlers.launch_served(handlers.LIST, {"no_proxy": True, **data}, service, "title", None)
+    service_launch.launch_served(service_launch.LIST, {"no_proxy": True, **data}, service, "title", None)
 
 
 @pytest.mark.parametrize("call", [search, list_titles])
@@ -93,14 +97,17 @@ def test_request_values_override_without_changing_config(built, call):
     assert SERVICES == {"ALPHA": {"default_language": "de", "default_country": "DE"}, "BETA": {}}
 
 
-@pytest.mark.parametrize(
-    "handler", [handlers.search_handler, handlers.list_titles_handler, handlers.list_tracks_handler]
-)
+@pytest.mark.parametrize("op", ["search", "list_titles", "list_tracks"])
 @pytest.mark.parametrize(("key", "value"), [("language", "english"), ("country", "AUS"), ("country", 1)])
-def test_handlers_refuse_an_invalid_value(built, handler, key, value):
-    data = {"service": "ALPHA", "query": "q", "title_id": "t", key: value}
+def test_handlers_refuse_an_invalid_value(built, op, key, value):
+    engine = EmbeddedEngine()
     with pytest.raises(APIError) as exc_info:
-        asyncio.run(handler(data))
+        if op == "search":
+            asyncio.run(engine.catalogue.search("ALPHA", "q", options={key: value}))
+        elif op == "list_titles":
+            asyncio.run(engine.catalogue.list_titles("ALPHA", "t", options={key: value}))
+        else:
+            asyncio.run(engine.catalogue.list_tracks("ALPHA", "t", options={key: value}))
     assert exc_info.value.error_code == APIErrorCode.INVALID_PARAMETERS
     assert key in exc_info.value.message
     assert built == []
@@ -133,11 +140,11 @@ def perform(monkeypatch, tmp_path: Path, service: str, params: dict) -> click.Co
 
     monkeypatch.setattr(dl_module, "launch", launch)
     # dl's constructor needs a filename template and reads the cdm map; neither may come from the machine's config
-    monkeypatch.setattr(handlers.config, "output_template", {"movies": "{title}.{year}"})
-    monkeypatch.setattr(handlers.config, "cdm", {})
-    monkeypatch.setattr(handlers.config, "services", SERVICES)
-    monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda s: tmp_path))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(config, "output_template", {"movies": "{title}.{year}"})
+    monkeypatch.setattr(config, "cdm", {})
+    monkeypatch.setattr(config, "services", SERVICES)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
     with pytest.raises(_CapturedCtx) as exc:
         download_manager.perform_download("job-1", service, "t1", dict(params))
     return exc.value.args[0]
@@ -155,11 +162,11 @@ def test_download_job_gets_its_service_defaults_and_request_values(monkeypatch, 
 
 def test_a_lent_device_refills_the_config_the_service_holds(built, monkeypatch):
     services = {"ALPHA": {"default_language": "de", "default_country": "DE", "esn": "SERVER"}}
-    monkeypatch.setattr(handlers.config, "services", services)
+    monkeypatch.setattr(config, "services", services)
     server_device = object()
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: server_device)
-    module = SimpleNamespace(cli=handlers.Services.load("ALPHA").cli, CLIENT_CONFIG=("esn",))
-    monkeypatch.setattr(handlers.Services, "load", lambda service: module)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: server_device)
+    module = SimpleNamespace(cli=Services.load("ALPHA").cli, CLIENT_CONFIG=("esn",))
+    monkeypatch.setattr(Services, "load", lambda service: module)
 
     data = {"cdm_type": "widevine", "cdm_relay": True, "service_config": {"esn": "CLIENT"}, "language": "en-GB"}
     service = launch_session("ALPHA", "t", data, licensor=Licensor.CLIENT_DEVICE).service
@@ -191,13 +198,13 @@ def test_a_service_option_named_language_still_takes_the_flat_value(monkeypatch,
         received.append((language, country, service.default_language))
         return service
 
-    monkeypatch.setattr(handlers.config, "services", SERVICES)
-    monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda service: tmp_path))
-    monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace(cli=cli))
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr(handlers.login, "get_cookie_jar", lambda service, profile: None)
-    monkeypatch.setattr(handlers.login, "get_credentials", lambda service, profile: None)
+    monkeypatch.setattr(config, "services", SERVICES)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda service: tmp_path))
+    monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace(cli=cli))
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: None)
+    monkeypatch.setattr(login, "get_cookie_jar", lambda service, profile: None)
+    monkeypatch.setattr(login, "get_credentials", lambda service, profile: None)
 
     list_titles({"language": "fr", "country": "FR"}, "ALPHA")
     list_titles({"language": "fr", "service_params": {"country": "BE"}}, "ALPHA")
@@ -206,7 +213,7 @@ def test_a_service_option_named_language_still_takes_the_flat_value(monkeypatch,
 
 
 def remote_key(**locale: str) -> tuple:
-    return handlers.remote_pool_key({"service": "ALPHA", **locale}, "server", {}, None, "t", None)
+    return relay_pool.remote_pool_key({"service": "ALPHA", **locale}, "server", {}, None, "t", None)
 
 
 def test_remote_sessions_pool_per_locale():
@@ -265,15 +272,15 @@ def test_relayed_services_carry_the_request_locale(monkeypatch):
     def fake_make(ctx: click.Context, *args: Any, **kwargs: Any) -> None:
         captured.update(ctx.parent.params)
 
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
     monkeypatch.setattr("downstream.downloader.core.remote_service.make_remote_service", fake_make)
-    handlers.relay_service({"service": "ALPHA", "language": "en-gb", "country": "gb"}, "server", None, "t")
+    relay_pool.relay_service({"service": "ALPHA", "language": "en-gb", "country": "gb"}, "server", None, "t")
     assert (captured["language"], captured["country"]) == ("en-GB", "GB")
 
 
 def test_session_create_refuses_an_invalid_locale():
     with pytest.raises(APIError) as exc_info:
-        asyncio.run(handlers.session_create_handler({"service": "ALPHA", "title_id": "t", "country": "ZZ"}))
+        asyncio.run(EmbeddedEngine().auth.create_session("ALPHA", title_id="t", options={"country": "ZZ"}))
     assert exc_info.value.error_code == APIErrorCode.INVALID_PARAMETERS
 
 
@@ -283,14 +290,14 @@ def test_session_service_gets_the_request_locale(built):
 
 
 def enqueued(monkeypatch, data: dict, serve: dict | None = None) -> dict:
-    async def relay_target(data: dict, request: Any) -> tuple:
+    async def relay_target(data: dict, policy: Any) -> tuple:
         return None, None, data
 
-    monkeypatch.setattr(handlers.config, "services", SERVICES)
-    monkeypatch.setattr(handlers.config, "serve", serve or {})
-    monkeypatch.setattr(handlers, "relay_target", relay_target)
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: tag)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace())
+    monkeypatch.setattr(config, "services", SERVICES)
+    monkeypatch.setattr(config, "serve", serve or {})
+    monkeypatch.setattr(relay_pool, "relay_target", relay_target)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: tag)
+    monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace())
     return asyncio.run(job_admission.admit_job({"service": "ALPHA", "title_id": "t1", **data})).params
 
 
@@ -317,16 +324,16 @@ def test_serve_defaults_never_set_the_service_locale(monkeypatch):
     [({"default_language": False}, "default_language"), ({"default_country": "ZZ"}, "default_country")],
 )
 def test_a_keys_service_config_locale_is_checked(monkeypatch, tmp_path, block, message):
-    monkeypatch.setattr(handlers.config, "services", SERVICES)
-    monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda service: tmp_path))
+    monkeypatch.setattr(config, "services", SERVICES)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda service: tmp_path))
     with pytest.raises(APIError) as exc_info:
         KeyPolicy({"service_config": {"ALPHA": block}}).service_yaml("ALPHA")
     assert message in exc_info.value.message
 
 
 def test_a_keys_service_config_locale_is_normalized(monkeypatch, tmp_path):
-    monkeypatch.setattr(handlers.config, "services", SERVICES)
-    monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda service: tmp_path))
+    monkeypatch.setattr(config, "services", SERVICES)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda service: tmp_path))
     user = {"service_config": {"ALPHA": {"default_language": "fr-fr", "default_country": "fr"}}}
     merged = KeyPolicy(user).service_yaml("ALPHA")
     assert (merged["default_language"], merged["default_country"]) == ("fr-FR", "FR")
