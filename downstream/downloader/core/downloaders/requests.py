@@ -2025,18 +2025,18 @@ def requests(
     # drops the service's 429/5xx Retry config and races get_adapter() in other track threads.
     if session is None and any(i * index_stride + index_offset not in skip for i in range(len(urls))):
         owned_session = Session()
-        if headers:
-            filtered_headers = {k: v for k, v in headers.items() if k.lower() != "accept-encoding"}
-            owned_session.headers.update(filtered_headers)
-        if cookies:
-            owned_session.cookies.update(cookies)
-        if proxy:
-            owned_session.proxies.update({"all": proxy})
-            run_proxy.pin(owned_session)
-        adapter = HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers, pool_block=True)
-        owned_session.mount("https://", adapter)
-        owned_session.mount("http://", adapter)
         try:
+            if headers:
+                filtered_headers = {k: v for k, v in headers.items() if k.lower() != "accept-encoding"}
+                owned_session.headers.update(filtered_headers)
+            if cookies:
+                owned_session.cookies.update(cookies)
+            if proxy:
+                owned_session.proxies.update({"all": proxy})
+                run_proxy.pin(owned_session)
+            adapter = HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers, pool_block=True)
+            owned_session.mount("https://", adapter)
+            owned_session.mount("http://", adapter)
             yield from requests(
                 urls=urls,
                 output_dir=output_dir,

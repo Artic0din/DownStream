@@ -1353,6 +1353,8 @@ class RnetSession:
                 if sleep_duration and sleep_duration > 0:
                     time.sleep(sleep_duration)
             else:
+                if response is not None and callable(close_resp := getattr(response, "close", None)):
+                    close_resp()
                 break
 
         attempts = f" after {max_retries + 1} attempts" if max_retries else ""

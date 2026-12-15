@@ -63,7 +63,11 @@ def test_compose_and_env_example_have_no_secrets_or_private_ips() -> None:
     assert svc["user"] == "${PUID:-1000}:${PGID:-1000}"
     assert svc["init"] is True
     assert svc["read_only"] is True
-    assert any(str(entry).startswith("/tmp") for entry in svc.get("tmpfs") or [])
+    tmpfs_entries = [str(entry) for entry in (svc.get("tmpfs") or [])]
+    tmp_mounts = [entry for entry in tmpfs_entries if entry == "/tmp" or entry.startswith("/tmp:")]
+    assert tmp_mounts, "docker-compose.yml must mount /tmp as tmpfs"
+    tmp_opts = set(tmp_mounts[0].split(":", 1)[1].split(",")) if ":" in tmp_mounts[0] else set()
+    assert {"noexec", "nosuid"}.issubset(tmp_opts), f"/tmp tmpfs mount must include noexec,nosuid (got {tmp_mounts[0]})"
     assert svc["cap_drop"] == ["ALL"]
     assert "no-new-privileges:true" in (svc.get("security_opt") or [])
     log_opts = (svc.get("logging") or {}).get("options") or {}

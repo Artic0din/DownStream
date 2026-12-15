@@ -77,6 +77,8 @@ def test_mkvmerge_progress_ignores_non_progress_lines_containing_word_progress(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Warnings or filenames containing 'progress' must not crash mkvmerge progress parsing."""
+    from downstream.downloader.core.tracks.chapter import Chapter
+
     monkeypatch.setattr("downstream.downloader.core.tracks.tracks.binaries.MKVToolNix", Path("/usr/bin/mkvmerge"))
     out_file = tmp_path / "out.mkv"
     fake_proc = _FakePopen(
@@ -87,11 +89,24 @@ def test_mkvmerge_progress_ignores_non_progress_lines_containing_word_progress(
             "#GUI#progress 100%\n",
         ]
     )
-    monkeypatch.setattr("downstream.downloader.core.tracks.tracks.subprocess.Popen", lambda *_a, **_kw: fake_proc)
+    removed_chapters: list[Path] = []
+
+    def fake_popen(cmd: list[Any], *_a: Any, **_kw: Any) -> _FakePopen:
+        # Remove the generated chapters file before mux() reaches its finally cleanup,
+        # proving chapters_path.unlink(missing_ok=True) handles already-missing files.
+        for idx, arg in enumerate(cmd):
+            if str(arg) == "--chapters" and idx + 1 < len(cmd):
+                chap_path = Path(cmd[idx + 1])
+                if chap_path.exists():
+                    chap_path.unlink()
+                    removed_chapters.append(chap_path)
+        return fake_proc
+
+    monkeypatch.setattr("downstream.downloader.core.tracks.tracks.subprocess.Popen", fake_popen)
 
     updates: list[tuple[int, int]] = []
     tracks = Tracks()
-    # Provide output_path directly with a dummy chapter to also verify chapters_path unlink(missing_ok=True).
+    tracks.add(Chapter(timestamp="00:00:00.000", name="Intro"))
     _, rc, errors = tracks.mux(
         "Title",
         delete=False,
@@ -99,6 +114,8 @@ def test_mkvmerge_progress_ignores_non_progress_lines_containing_word_progress(
         output_path=out_file,
     )
     assert rc == 0
+    assert len(removed_chapters) == 1
+    assert not removed_chapters[0].exists()
     assert updates == [(100, 42), (100, 100)]
     assert len(errors) == 1
     assert fake_proc.stdout_closed is True
@@ -309,8 +326,11 @@ async def test_heartbeat_retrieves_exception_after_client_disconnect(monkeypatch
 
     monkeypatch.setattr(api_http.web, "StreamResponse", DisconnectingStreamResponse)
 
+    raised_after_disconnect = asyncio.Event()
+
     async def failing_handler(_request: web.Request) -> web.StreamResponse:
         await release.wait()
+        raised_after_disconnect.set()
         raise RuntimeError("boom after disconnect")
 
     wrapped = api_http.heartbeat(failing_handler)
@@ -322,11 +342,13 @@ async def test_heartbeat_retrieves_exception_after_client_disconnect(monkeypatch
     try:
         await wrapped(req)
         release.set()
+        await asyncio.wait_for(raised_after_disconnect.wait(), timeout=2.0)
         await asyncio.sleep(0.05)
         # Force GC so any unretrieved task exception would be reported to the loop handler.
         import gc
 
         gc.collect()
+        assert raised_after_disconnect.is_set()
         assert unretrieved == [], f"Detached heartbeat task leaked unretrieved exception: {unretrieved}"
     finally:
         loop.set_exception_handler(orig_handler)

@@ -214,6 +214,7 @@ def test_rnet_session_close_releases_client_and_is_thread_safe(monkeypatch: pyte
     assert all(r is created[0] for r in results)
 
     sess.close()
+    created[0].close.assert_called_once()
     assert sess._client is None
     assert sess.headers._client is None
     assert sess.cookies._client is None
@@ -266,8 +267,12 @@ def test_remote_client_close_and_thread_safe_auth_headers() -> None:
     # Passing the same failed_index from two threads must advance only once.
     assert client.next_auth_header(0) is True
     assert client._auth_header_index == 1
+    assert "H1" not in client.session.headers
+    assert client.session.headers.get("H2") == "secret"
     assert client.next_auth_header(0) is True
     assert client._auth_header_index == 1, "concurrent 401 on stale index must not skip H2"
+    assert "H1" not in client.session.headers
+    assert client.session.headers.get("H2") == "secret"
 
     client.close()
     assert closed == [True]
@@ -496,18 +501,37 @@ def test_unit_seen_is_thread_safe_under_concurrent_updates() -> None:
     import downstream.web.web as web_mod
 
     errors: list[BaseException] = []
+    with web_mod.UNIT_SEEN_LOCK:
+        saved = dict(web_mod.UNIT_SEEN)
+        web_mod.UNIT_SEEN.clear()
 
-    def worker(offset: int) -> None:
-        try:
-            for i in range(50):
-                web_mod.unit_versions({"defaults": {"--quality": f"{offset}-{i}"}})
-        except BaseException as exc:
-            errors.append(exc)
+    try:
+        recorded: list[tuple[str, dict[str, str]]] = []
+        recorded_lock = threading.Lock()
 
-    threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+        def worker(offset: int) -> None:
+            try:
+                for i in range(50):
+                    payload = {"--quality": f"{offset}-{i}"}
+                    versions = web_mod.unit_versions({"defaults": payload})
+                    with recorded_lock:
+                        recorded.append((versions["defaults"], payload))
+            except BaseException as exc:
+                errors.append(exc)
 
-    assert errors == []
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        assert len(recorded) == 200
+        with web_mod.UNIT_SEEN_LOCK:
+            assert len(web_mod.UNIT_SEEN) == 200
+            for digest, payload in recorded:
+                assert web_mod.UNIT_SEEN.get(digest) == payload
+    finally:
+        with web_mod.UNIT_SEEN_LOCK:
+            web_mod.UNIT_SEEN.clear()
+            web_mod.UNIT_SEEN.update(saved)

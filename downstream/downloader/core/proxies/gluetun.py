@@ -231,6 +231,7 @@ class Gluetun(Proxy):
         self.active_containers: dict[str, dict[str, Any]] = {}
 
         self._port_lock = threading.Lock()
+        self._container_lock = threading.RLock()
 
         for provider_name, config in self.providers.items():
             self.validate_provider_config(provider_name, config)
@@ -280,125 +281,127 @@ class Gluetun(Proxy):
         query_key = f"{provider_name}:{region}"
         container_name = f"{self.container_prefix}-{provider_name}-{region}"
 
-        # Handle multiple concurrent DownStream sessions: check if container exists in memory or in Docker
-        if query_key in self.active_containers:
-            container = self.active_containers[query_key]
-            if self.is_container_running(container["container_name"]):
-                log_event(
-                    "gluetun_container_reuse",
-                    level="DEBUG",
-                    message=f"Reusing existing container (in-memory): {query_key}",
-                    context={
-                        "query_key": query_key,
-                        "container_name": container["container_name"],
-                        "port": container["port"],
-                    },
-                )
-                if self.verify_ip:
-                    self.verify_container(query_key)
-                return self.build_proxy_uri(container["port"])
-        else:
-            # Not in memory, but might exist in Docker (from another session)
-            existing_info = self.get_existing_container_info(container_name)
-            if existing_info:
-                # Container exists in Docker, reuse it
+        container_lock = getattr(self, "_container_lock", None) or contextlib.nullcontext()
+        with container_lock:
+            # Handle multiple concurrent DownStream sessions: check if container exists in memory or in Docker
+            if query_key in self.active_containers:
+                container = self.active_containers[query_key]
+                if self.is_container_running(container["container_name"]):
+                    log_event(
+                        "gluetun_container_reuse",
+                        level="DEBUG",
+                        message=f"Reusing existing container (in-memory): {query_key}",
+                        context={
+                            "query_key": query_key,
+                            "container_name": container["container_name"],
+                            "port": container["port"],
+                        },
+                    )
+                    if self.verify_ip:
+                        self.verify_container(query_key)
+                    return self.build_proxy_uri(container["port"])
+            else:
+                # Not in memory, but might exist in Docker (from another session)
+                existing_info = self.get_existing_container_info(container_name)
+                if existing_info:
+                    # Container exists in Docker, reuse it
+                    self.active_containers[query_key] = existing_info
+                    with cleanup_lock:
+                        gluetun_instances.add(self)
+                    log_event(
+                        "gluetun_container_reuse_docker",
+                        level="INFO",
+                        message=f"Reusing existing Docker container: {query_key}",
+                        context={
+                            "query_key": query_key,
+                            "container_name": container_name,
+                            "port": existing_info["port"],
+                        },
+                    )
+                    if self.verify_ip:
+                        self.verify_container(query_key)
+                    return self.build_proxy_uri(existing_info["port"])
+
+            provider_config = self.providers[provider_name]
+
+            server_countries = provider_config.get("server_countries", {})
+            server_cities = provider_config.get("server_cities", {})
+            server_hostnames = provider_config.get("server_hostnames", {})
+
+            country = server_countries.get(region)
+            city = server_cities.get(region)
+            hostname = server_hostnames.get(region)
+
+            # Region may specify a server: country code + number (e.g., us1239, uk5678)
+            specific_server_match = re.match(r"^([a-z]{2})(\d+)$", region, re.IGNORECASE)
+
+            if specific_server_match and not country and not city and not hostname:
+                country_code = specific_server_match.group(1).upper()
+                server_num = specific_server_match.group(2)
+
+                hostname = self.build_server_hostname(provider_name, country_code, server_num)
+                country = country_code
+
+            elif not country and not city and not hostname:
+                if re.match(r"^[a-z]{2}$", region):
+                    country = get_country_name(region)
+                    if not country:
+                        raise ValueError(f"Country code '{region}' not recognized")
+                else:
+                    raise ValueError(f"Region '{region}' not recognized for provider '{provider_name}'")
+
+            self.remove_stopped_container(container_name)
+
+            port = self.get_available_port()
+
+            try:
                 with cleanup_lock:
                     gluetun_instances.add(self)
-                self.active_containers[query_key] = existing_info
-                log_event(
-                    "gluetun_container_reuse_docker",
-                    level="INFO",
-                    message=f"Reusing existing Docker container: {query_key}",
-                    context={
-                        "query_key": query_key,
-                        "container_name": container_name,
-                        "port": existing_info["port"],
-                    },
+                self.create_container(
+                    container_name=container_name,
+                    port=port,
+                    provider_name=provider_name,
+                    provider_config=provider_config,
+                    country=country,
+                    city=city,
+                    hostname=hostname,
                 )
+
+                self.active_containers[query_key] = {
+                    "container_name": container_name,
+                    "port": port,
+                    "provider": provider_name,
+                    "region": region,
+                    "country": country,
+                    "city": city,
+                    "hostname": hostname,
+                }
+                with cleanup_lock:
+                    gluetun_instances.add(self)
+
+                if not self.wait_for_container(container_name, timeout=60):
+                    logs = self.get_container_logs(container_name, tail=30)
+                    error_msg = f"Gluetun container '{container_name}' failed to start"
+                    if hasattr(self, "_last_wait_error") and self._last_wait_error:
+                        error_msg += f": {self._last_wait_error}"
+                    if logs:
+                        log_lines = [line for line in logs.strip().split("\n") if line.strip()][-5:]
+                        error_msg += "\nRecent logs:\n" + "\n".join(log_lines)
+                    raise RuntimeError(error_msg)
+
                 if self.verify_ip:
                     self.verify_container(query_key)
-                return self.build_proxy_uri(existing_info["port"])
 
-        provider_config = self.providers[provider_name]
+                return self.build_proxy_uri(port)
 
-        server_countries = provider_config.get("server_countries", {})
-        server_cities = provider_config.get("server_cities", {})
-        server_hostnames = provider_config.get("server_hostnames", {})
-
-        country = server_countries.get(region)
-        city = server_cities.get(region)
-        hostname = server_hostnames.get(region)
-
-        # Region may specify a server: country code + number (e.g., us1239, uk5678)
-        specific_server_match = re.match(r"^([a-z]{2})(\d+)$", region, re.IGNORECASE)
-
-        if specific_server_match and not country and not city and not hostname:
-            country_code = specific_server_match.group(1).upper()
-            server_num = specific_server_match.group(2)
-
-            hostname = self.build_server_hostname(provider_name, country_code, server_num)
-            country = country_code
-
-        elif not country and not city and not hostname:
-            if re.match(r"^[a-z]{2}$", region):
-                country = get_country_name(region)
-                if not country:
-                    raise ValueError(f"Country code '{region}' not recognized")
-            else:
-                raise ValueError(f"Region '{region}' not recognized for provider '{provider_name}'")
-
-        self.remove_stopped_container(container_name)
-
-        port = self.get_available_port()
-
-        try:
-            with cleanup_lock:
-                gluetun_instances.add(self)
-            self.create_container(
-                container_name=container_name,
-                port=port,
-                provider_name=provider_name,
-                provider_config=provider_config,
-                country=country,
-                city=city,
-                hostname=hostname,
-            )
-
-            self.active_containers[query_key] = {
-                "container_name": container_name,
-                "port": port,
-                "provider": provider_name,
-                "region": region,
-                "country": country,
-                "city": city,
-                "hostname": hostname,
-            }
-            with cleanup_lock:
-                gluetun_instances.add(self)
-
-            if not self.wait_for_container(container_name, timeout=60):
-                logs = self.get_container_logs(container_name, tail=30)
-                error_msg = f"Gluetun container '{container_name}' failed to start"
-                if hasattr(self, "_last_wait_error") and self._last_wait_error:
-                    error_msg += f": {self._last_wait_error}"
-                if logs:
-                    log_lines = [line for line in logs.strip().split("\n") if line.strip()][-5:]
-                    error_msg += "\nRecent logs:\n" + "\n".join(log_lines)
-                raise RuntimeError(error_msg)
-
-            if self.verify_ip:
-                self.verify_container(query_key)
-
-            return self.build_proxy_uri(port)
-
-        except Exception as e:
-            self.remove_container(container_name)
-            if query_key in self.active_containers:
-                del self.active_containers[query_key]
-            if not self.active_containers:
-                with cleanup_lock:
-                    gluetun_instances.discard(self)
-            raise coded(RuntimeError(f"Failed to create Gluetun container: {e}"), APIErrorCode.INVALID_PROXY) from e
+            except Exception as e:
+                self.remove_container(container_name)
+                if query_key in self.active_containers:
+                    del self.active_containers[query_key]
+                if not self.active_containers:
+                    with cleanup_lock:
+                        gluetun_instances.discard(self)
+                raise coded(RuntimeError(f"Failed to create Gluetun container: {e}"), APIErrorCode.INVALID_PROXY) from e
 
     def close(self) -> None:
         """Stop, remove managed containers, and unregister this provider."""
@@ -406,46 +409,53 @@ class Gluetun(Proxy):
 
     def cleanup(self) -> None:
         """Stop and remove all managed Gluetun containers and unregister this instance."""
-        with cleanup_lock:
-            gluetun_instances.discard(self)
+        container_lock = getattr(self, "_container_lock", None) or contextlib.nullcontext()
+        with container_lock:
+            container_count = len(self.active_containers)
 
-        container_count = len(self.active_containers)
+            if container_count > 0:
+                log_event(
+                    "gluetun_cleanup_start",
+                    level="DEBUG",
+                    message=f"Cleaning up {container_count} Gluetun container(s)",
+                    context={
+                        "container_count": container_count,
+                        "containers": list(self.active_containers.keys()),
+                    },
+                )
 
-        if container_count > 0:
-            log_event(
-                "gluetun_cleanup_start",
-                level="DEBUG",
-                message=f"Cleaning up {container_count} Gluetun container(s)",
-                context={
-                    "container_count": container_count,
-                    "containers": list(self.active_containers.keys()),
-                },
-            )
+            removed_count = 0
+            try:
+                for query_key, container_info in list(self.active_containers.items()):
+                    container_name = container_info["container_name"]
+                    self.remove_container(container_name)
+                    self.active_containers.pop(query_key, None)
+                    removed_count += 1
 
-        for query_key, container_info in list(self.active_containers.items()):
-            container_name = container_info["container_name"]
-            self.remove_container(container_name)
+                    log_event(
+                        "gluetun_container_removed",
+                        level="DEBUG",
+                        message=f"Removed Gluetun container: {container_name}",
+                        context={
+                            "query_key": query_key,
+                            "container_name": container_name,
+                        },
+                    )
+            finally:
+                with cleanup_lock:
+                    if self.active_containers:
+                        gluetun_instances.add(self)
+                    else:
+                        gluetun_instances.discard(self)
 
-            log_event(
-                "gluetun_container_removed",
-                level="DEBUG",
-                message=f"Removed Gluetun container: {container_name}",
-                context={
-                    "query_key": query_key,
-                    "container_name": container_name,
-                },
-            )
-
-        self.active_containers.clear()
-
-        if container_count > 0:
-            log_event(
-                "gluetun_cleanup_complete",
-                level="INFO",
-                message=f"Cleanup complete: removed {container_count} container(s)",
-                context={"container_count": container_count},
-                success=True,
-            )
+            if removed_count > 0:
+                log_event(
+                    "gluetun_cleanup_complete",
+                    level="INFO",
+                    message=f"Cleanup complete: removed {removed_count} container(s)",
+                    context={"container_count": removed_count},
+                    success=True,
+                )
 
     def get_connection_info(self, query: str) -> dict | None:
         """

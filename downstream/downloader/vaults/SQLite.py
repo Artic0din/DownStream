@@ -377,13 +377,21 @@ class ConnectionFactory:
             current = threading.current_thread()
             tid = threading.get_ident()
             replaced: Connection | None = None
+            aborted: Connection | None = None
             with self._lock:
-                prev = self._connections.get(tid)
-                if prev is not None and prev[1] is not conn:
-                    replaced = prev[1]
-                self._connections[tid] = (weakref.ref(current), conn)
-                self._store.conn = conn
-                self._store.generation = self._generation
+                if self._generation != generation:
+                    aborted = conn
+                else:
+                    prev = self._connections.get(tid)
+                    if prev is not None and prev[1] is not conn:
+                        replaced = prev[1]
+                    self._connections[tid] = (weakref.ref(current), conn)
+                    self._store.conn = conn
+                    self._store.generation = generation
+            if aborted is not None:
+                with contextlib.suppress(sqlite3.Error, OSError):
+                    aborted.close()
+                raise sqlite3.ProgrammingError("SQLite vault connection factory was closed")
             if replaced is not None:
                 with contextlib.suppress(sqlite3.Error, OSError):
                     replaced.close()

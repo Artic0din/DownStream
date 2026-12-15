@@ -107,43 +107,50 @@ class Vaults:
         and the first one with the content key wins. Only service-table answers are kept, so a
         generic one cannot hide a service key that a licence stores later in the run.
         """
-        local = [v for v in self.vaults if v.local]
-        remote = [v for v in self._live() if not v.local]
-        for vault in local:
-            key = self._query_vault(vault, kid, service)
-            if key:
-                return self.supplied(kid, key, vault)
         with self.lock:
-            candidates = list(self.candidates.get(kid, []))
-        for key, source in candidates:
-            if not self.is_flagged(kid, key):
-                return self.supplied(kid, key, source)
-        if not remote:
-            return None, None
-        pool = ThreadPoolExecutor(len(remote), thread_name_prefix="vault-lookup")
-        futures: dict[Future[str | None], Vault] = {}
+            if self._closing or self._closed:
+                return None, None
+            self._inflight += 1
         try:
-            for vault in remote:
-                with self.lock:
-                    self._inflight += 1
-                try:
-                    future = pool.submit(self._query_vault, vault, kid, service)
-                except BaseException:
-                    self._finish_inflight(None)
-                    raise
-                futures[future] = vault
-                if service == self.service:
-                    future.add_done_callback(partial(self.remember_candidate, kid, vault))
-                future.add_done_callback(self._finish_inflight)
-            for future in as_completed(futures):
-                key = future.result()
+            local = [v for v in self.vaults if v.local]
+            remote = [v for v in self._live() if not v.local]
+            for vault in local:
+                key = self._query_vault(vault, kid, service)
                 if key:
-                    return self.supplied(kid, key, futures[future])
-            return None, None
+                    return self.supplied(kid, key, vault)
+            with self.lock:
+                candidates = list(self.candidates.get(kid, []))
+            for key, source in candidates:
+                if not self.is_flagged(kid, key):
+                    return self.supplied(kid, key, source)
+            if not remote:
+                return None, None
+            pool = ThreadPoolExecutor(len(remote), thread_name_prefix="vault-lookup")
+            futures: dict[Future[str | None], Vault] = {}
+            try:
+                for vault in remote:
+                    with self.lock:
+                        self._inflight += 1
+                    try:
+                        future = pool.submit(self._query_vault, vault, kid, service)
+                    except BaseException:
+                        self._finish_inflight(None)
+                        raise
+                    futures[future] = vault
+                    if service == self.service:
+                        future.add_done_callback(partial(self.remember_candidate, kid, vault))
+                    future.add_done_callback(self._finish_inflight)
+                for future in as_completed(futures):
+                    key = future.result()
+                    if key:
+                        return self.supplied(kid, key, futures[future])
+                return None, None
+            finally:
+                # a slow vault must not hold up a content key another vault already returned; the
+                # ones already running still finish and land in candidates through the callback
+                pool.shutdown(wait=False, cancel_futures=True)
         finally:
-            # a slow vault must not hold up a content key another vault already returned; the
-            # ones already running still finish and land in candidates through the callback
-            pool.shutdown(wait=False, cancel_futures=True)
+            self._finish_inflight(None)
 
     def _finish_inflight(self, _future: Future[Any] | None) -> None:
         should_close = False
