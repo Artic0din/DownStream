@@ -946,7 +946,7 @@ def test_review_fixes_range_exclusion_order_cropped_bulk_quality_audio_radio_and
     page.route(re.compile(r"/api/series/1/episodes$"), lambda route: route.fulfill(status=200, json=[]))
     for job_id in list(server.downloader.jobs):
         server.downloader._cancel_job(job_id)
-    expect(page.get_by_text("No Episodes in Sonarr")).to_be_visible()
+    expect(page.get_by_role("main").get_by_text("No Episodes in Sonarr")).to_be_visible()
     expect(page.locator('[data-ep="1003"]')).to_have_count(0)
     expect(page.get_by_role("toolbar", name="Selection").get_by_role("status")).to_have_text("Select Episodes")
     expect(page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Download")).to_be_disabled()
