@@ -4971,12 +4971,13 @@ def test_the_missing_episodes_come_from_the_calendar_and_the_library_is_asked_on
         and asked["includeSubresources"] == "series"
         and asked["end"] > asked["start"]
     )
+    from downstream.web.sonarr import HttpSonarrClient
+
+    clock = [sync.time.monotonic()]
+    sync.set_sonarr(HttpSonarrClient(clock=lambda: clock[0]))
     library = responses.get(f"{SONARR}/api/v5/series", json=[{"id": 7, "tvdbId": 111}])
     assert sync.sonarr_series({111})[111]["id"] == 7 and sync.sonarr_series({111})[111]["id"] == 7
     assert library.call_count == 1  # kept: the whole library is one big answer
-    clock = [sync.time.monotonic()]
-    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
-    sync._series_by_tvdb[""] = (clock[0], {111: {"id": 7}})  # the main Sonarr's entry
     sync.sonarr_series({222})  # a series added since, but asked less than a minute ago: not again yet
     assert library.call_count == 1
     clock[0] += 61
@@ -6016,8 +6017,8 @@ def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypa
         out.mkdir(parents=True)
         (out / "Show.S02E05.mkv").write_bytes(b"x")
 
-    def fake_import(ep, out, replace=False):
-        imported.append((sync.sonarr_url(), sync.seen_by("sonarr_downloads", out), ep["id"]))
+    def fake_import(ep, out, replace=False, inst=None):
+        imported.append((sync.sonarr_target(inst).url, sync.seen_by("sonarr_downloads", out, inst=inst), ep["id"]))
         for f in out.rglob("*.mkv"):
             f.unlink()
 
@@ -6037,11 +6038,8 @@ def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypa
     monkeypatch.setattr(
         sync,
         "apply_ladder",
-        lambda show, config, request, engine=None, listed_fallback=None, listing=None: (
-            asked.append(
-                (sync.instance() or {}).get("name"),
-            )
-            or asked.append(sync.ladder_of(show, config) and sync.ladder_of(show, config)["name"])
+        lambda show, config, request, engine=None, listed_fallback=None, listing=None: asked.append(
+            sync.ladder_of(show, config) and sync.ladder_of(show, config)["name"]
         ),
     )
     assert sync.main() == 0
@@ -6051,8 +6049,6 @@ def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypa
     ]  # each into its own Sonarr
     assert asked == [
         None,
-        None,
-        "sonarr-4k",
         "4K, then 1080p",
     ]  # its ladder over the series' (none here)
     assert listed == [
@@ -6147,10 +6143,10 @@ def test_another_sonarr_takes_the_same_episodes_the_main_one_does(tmp_path, monk
         )
     ]
     monkeypatch.setattr(
-        sync, "missing_episodes", lambda: [ep(1, 111), ep(3, 111), ep(4, 999)]
+        sync, "missing_episodes", lambda inst=None: [ep(1, 111), ep(3, 111), ep(4, 999)]
     )  # 3: dated by its schedule
-    monkeypatch.setattr(sync, "early_episodes", lambda config, at: [ep(2, 111), ep(5, 999)])
-    monkeypatch.setattr(sync, "broadcast_plans", lambda config, fresh=False: plan)
+    monkeypatch.setattr(sync, "early_episodes", lambda config, at, inst=None: [ep(2, 111), ep(5, 999)])
+    monkeypatch.setattr(sync, "broadcast_plans", lambda config, fresh=False, inst=None: plan)
     taken = []
     monkeypatch.setattr(
         sync,
@@ -6162,17 +6158,20 @@ def test_another_sonarr_takes_the_same_episodes_the_main_one_does(tmp_path, monk
 
 
 def test_each_sonarr_keeps_its_own_series_list(tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     sync = load(tmp_path, monkeypatch)
     inst = with_4k(sync)
-    libraries = {"": [{"tvdbId": 1, "id": 10}], "sonarr-4k": [{"tvdbId": 1, "id": 77}]}
-    monkeypatch.setattr(
-        sync,
-        "sonarr_get",
-        lambda path, **_: libraries[(sync.instance() or {}).get("name", "")],
+    sync.set_sonarr(
+        FakeSonarr(
+            series={
+                "": [{"tvdbId": 1, "id": 10}],
+                "sonarr-4k": [{"tvdbId": 1, "id": 77}],
+            }
+        )
     )
     assert sync.sonarr_series({1})[1]["id"] == 10
-    with sync.on_instance(inst):
-        assert sync.sonarr_series({1})[1]["id"] == 77  # not the main Sonarr's id, cached a moment ago
+    assert sync.sonarr_series({1}, inst=inst)[1]["id"] == 77  # not the main Sonarr's id, cached a moment ago
     assert sync.sonarr_series({1})[1]["id"] == 10
 
 
@@ -6183,14 +6182,14 @@ def test_episodes_picked_in_another_sonarr_download_for_it_with_its_ladder(tmp_p
     monkeypatch.setattr(
         sync,
         "chosen_episodes",
-        lambda ids: seen.setdefault("asked_in", (sync.instance() or {}).get("name")) and [],
+        lambda ids, inst=None: seen.setdefault("asked_in", (inst or {}).get("name")) and [],
     )
     monkeypatch.setattr(
         sync,
         "sync",
         lambda config, settings, episodes, **kw: (
             seen.update(
-                ran_in=(sync.instance() or {}).get("name"),
+                ran_in=(kw.get("inst") or {}).get("name"),
                 ladder=config["series"][111].get("ladder"),
                 manual=kw.get("manual"),
             )
@@ -6210,26 +6209,25 @@ def test_episodes_picked_in_another_sonarr_download_for_it_with_its_ladder(tmp_p
 
 
 def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     load(tmp_path, monkeypatch)
     import downstream.web.web
 
     web = importlib.reload(downstream.web.web)
     with_4k(web.sonarr_sync)
+    fake_sonarr = FakeSonarr(episodes={"sonarr-4k": []})
+    web.sonarr_sync.set_sonarr(fake_sonarr)
     asked = []
-    monkeypatch.setattr(
-        web.sonarr_sync,
-        "sonarr_get",
-        lambda path, **_: asked.append((path, (web.sonarr_sync.instance() or {}).get("name"))) or [],
-    )
     monkeypatch.setattr(
         web,
         "missing_of_managed",
-        lambda days: [{"from": (web.sonarr_sync.instance() or {}).get("name")}],
+        lambda days, inst=None: [{"from": (inst or {}).get("name")}],
     )
     monkeypatch.setattr(
         web,
         "cdm_refusal",
-        lambda ids: asked.append(("cdm", (web.sonarr_sync.instance() or {}).get("name"))) or "",
+        lambda ids, inst=None: asked.append(("cdm", (inst or {}).get("name"))) or "",
     )
     started = []
     monkeypatch.setattr(web, "run_sync", lambda ids, **kw: started.append(kw.get("sonarr")))
@@ -6252,7 +6250,7 @@ def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatc
 
     eps, bad, caught, down = asyncio.run(go())
     assert eps == 200 and bad == 400
-    assert ("episode", "sonarr-4k") in asked and (
+    assert ("episodes", "sonarr-4k") in [(op, name) for op, name, _ in fake_sonarr.calls] and (
         "cdm",
         "sonarr-4k",
     ) in asked  # episodes with their files, from that Sonarr
@@ -6261,6 +6259,8 @@ def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatc
 
 
 def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     load(tmp_path, monkeypatch)
     import downstream.web.web
 
@@ -6275,15 +6275,13 @@ def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatc
         }
     )
     with_4k(web.sonarr_sync)  # after: writing the config applies its settings
-    libraries = {
-        "": {1: {"id": 10}, 2: {"id": 20}},
-        "sonarr-4k": {1: {"id": 77, "statistics": {"episodeCount": 6, "episodeFileCount": 1}}},
-    }
-    monkeypatch.setattr(
-        web.sonarr_sync,
-        "sonarr_series",
-        lambda wanted, keep=3600: libraries[(web.sonarr_sync.instance() or {}).get("name", "")],
+    fake_sonarr = FakeSonarr(
+        series={
+            "": [{"id": 10, "tvdbId": 1}, {"id": 20, "tvdbId": 2}],
+            "sonarr-4k": [{"id": 77, "tvdbId": 1, "statistics": {"episodeCount": 6, "episodeFileCount": 1}}],
+        }
     )
+    web.sonarr_sync.set_sonarr(fake_sonarr)
     assert web.instances_of_series() == {
         1: [
             {
@@ -6295,11 +6293,11 @@ def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatc
             }
         ]
     }
-    libraries["sonarr-4k"][3] = {
-        "id": 78,
-        "titleSlug": "tehran",
-    }  # in sonarr-4k, not set up here yet
-    libraries["sonarr-4k"][3].update(tvdbId=3, title="Tehran")
+    fake_sonarr.add_series(
+        {"id": 78, "tvdbId": 3, "title": "Tehran", "titleSlug": "tehran"},
+        instance="sonarr-4k",
+    )  # in sonarr-4k, not set up here yet
+    fake_sonarr.invalidate_series_cache("sonarr-4k")
     url = web.sonarr_sync.SONARRS["sonarr-4k"]["url"]
     others, only = web.sonarrs_of_series({1, 2})
     assert others == {
@@ -6340,10 +6338,10 @@ def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatc
     monkeypatch.setattr(
         web,
         "upgrade_candidates",
-        lambda config, only=None: (
+        lambda config, only=None, inst=None: (
             seen.append(
                 (
-                    (web.sonarr_sync.instance() or {}).get("name"),
+                    (inst or {}).get("name"),
                     config["series"][1].get("ladder"),
                 )
             )
@@ -7401,6 +7399,8 @@ def test_the_import_catch_all_follows_the_series_notification_setting(tmp_path, 
 def test_an_import_sonarr_does_not_answer_is_asked_again(tmp_path, monkeypatch):
     # Sonarr busy moving another big file: the import's answer times out. Asked again, a minute apart (here none);
     # an import it did all the same is not asked twice; one it never answers fails after IMPORT_ASKS
+    from downstream.web.sonarr import FakeSonarr
+
     sync = load(tmp_path, monkeypatch)
     monkeypatch.setattr(sync, "IMPORT_RETRY_WAIT", 0)
     out = tmp_path / "downloader-111-S02E05"
@@ -7412,25 +7412,13 @@ def test_an_import_sonarr_does_not_answer_is_asked_again(tmp_path, monkeypatch):
         "languages": [],
     }
     state = {"hasFile": False, "episodeFileId": 0}
-    monkeypatch.setattr(
-        sync,
-        "sonarr_get",
-        lambda path, **p: [candidate] if path == "manualimport" else dict(state),
-    )
-    monkeypatch.setattr(sync, "wait_for_import", lambda ep, command, old: None)
+    fake_sonarr = FakeSonarr(manual_import_candidates={folder: [candidate]}, auto_complete_imports=False)
+    fake_sonarr.on_call("episode", lambda _target, _ep_id: dict(state))
     posts = []
+    answers: list = []
 
-    class Answer:
-        status_code = 200
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"id": 7}
-
-    def post(url, answers, **kw):
-        posts.append(kw["timeout"])
+    def do_import(_target, _files, *, import_mode="move", timeout=120):
+        posts.append(timeout)
         answer = answers.pop(0)
         if state.pop("on_post", None):  # Sonarr takes it, then answers too late
             state.update(hasFile=True, episodeFileId=9)
@@ -7438,9 +7426,12 @@ def test_an_import_sonarr_does_not_answer_is_asked_again(tmp_path, monkeypatch):
             raise answer
         return answer
 
+    fake_sonarr.on_call("manual_import", do_import)
+    sync.set_sonarr(fake_sonarr)
+    monkeypatch.setattr(sync, "wait_for_import", lambda ep, command, old: None)
+
     ep = {"id": 5, "seriesId": 1}
-    answers = [sync.requests.Timeout("read timed out"), Answer()]
-    monkeypatch.setattr(sync.requests, "post", lambda url, **kw: post(url, answers, **kw))
+    answers[:] = [sync.requests.Timeout("read timed out"), {"id": 7}]
     sync.import_episode(dict(ep), out)
     assert posts == [120, 120]  # asked again once, each time as patiently as its reads
 
@@ -7460,19 +7451,18 @@ def test_an_import_sonarr_does_not_answer_is_asked_again(tmp_path, monkeypatch):
         assert "did not answer the import 3 times" in str(e)
     assert len(posts) == 3
 
-    class Locked(Answer):  # Sonarr's 500 while its database is locked (by mj23au, #10): nothing queued
-        status_code = 500
-
-        def raise_for_status(self):
-            raise sync.requests.HTTPError("500 Server Error: Internal Server Error")
+    locked_err = sync.requests.HTTPError("500 Server Error: Internal Server Error")
+    locked_resp = sync.requests.Response()
+    locked_resp.status_code = 500
+    locked_err.response = locked_resp
 
     posts.clear()
-    answers[:] = [Locked(), Answer()]  # refused once while busy, taken the next time
+    answers[:] = [locked_err, {"id": 7}]  # refused once while busy, taken the next time
     sync.import_episode(dict(ep), out)
     assert len(posts) == 2
 
     posts.clear()
-    answers[:] = [Locked()] * 3  # refused every time: it fails, as before
+    answers[:] = [locked_err] * 3  # refused every time: it fails, as before
     try:
         sync.import_episode(dict(ep), out)
         raise AssertionError("an import Sonarr refused 3 times passed")
@@ -7520,6 +7510,7 @@ def test_subtitles_asked_for_that_the_episode_lacks_do_not_stop_its_download(tmp
 def test_one_import_at_a_time_per_sonarr(tmp_path, monkeypatch):
     # Three downloads ending together: their imports go one after the other, never several big files at once
     import threading, time
+    from downstream.web.sonarr import FakeSonarr
 
     sync = load(tmp_path, monkeypatch)
     out = tmp_path / "downloader-111-S02E05"
@@ -7530,11 +7521,12 @@ def test_one_import_at_a_time_per_sonarr(tmp_path, monkeypatch):
         "quality": {"quality": {"name": "WEBDL-1080p"}},
         "languages": [],
     }
-    monkeypatch.setattr(
-        sync,
-        "sonarr_get",
-        lambda path, **p: [candidate] if path == "manualimport" else {"hasFile": False},
+    fake_sonarr = FakeSonarr(
+        episodes=[{"id": i, "seriesId": 1, "hasFile": False} for i in range(3)],
+        manual_import_candidates={folder: [candidate]},
+        auto_complete_imports=False,
     )
+    sync.set_sonarr(fake_sonarr)
     now, most = [0], [0]
 
     def wait(ep, command, old):
@@ -7543,17 +7535,7 @@ def test_one_import_at_a_time_per_sonarr(tmp_path, monkeypatch):
         time.sleep(0.05)
         now[0] -= 1
 
-    class Answer:
-        status_code = 200
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"id": 7}
-
     monkeypatch.setattr(sync, "wait_for_import", wait)
-    monkeypatch.setattr(sync.requests, "post", lambda url, **kw: Answer())
     threads = [threading.Thread(target=sync.import_episode, args=({"id": i, "seriesId": 1}, out)) for i in range(3)]
     for t in threads:
         t.start()
@@ -8127,8 +8109,7 @@ def test_a_job_takes_in_only_episodes_with_its_own_replace_choice(tmp_path, monk
     assert sync.add_to_job("J", ep, show, replace=True) is True
     assert sync.waiting["waiting-9"]["replace"] is True  # cancelled from here, it is queued again replacing
     sync.waiting.pop("waiting-9", None)
-    with sync.on_instance({"name": "sonarr-4k"}):
-        assert sync.queued_card(ep, show, "manual", "J")["instance"] == "sonarr-4k"
+    assert sync.queued_card(ep, show, "manual", "J", inst={"name": "sonarr-4k"})["instance"] == "sonarr-4k"
 
 
 def test_a_replace_queued_again_in_its_running_job_keeps_the_file_it_was_checked_against(tmp_path, monkeypatch):
@@ -8176,9 +8157,9 @@ def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_anothe
         "K",
         {"episodes": [], "stubs": {}, "closed": False, "sonarr": "sonarr-4k"},
     )
-    with sync.on_instance({"name": "sonarr-4k"}):
-        assert sync.add_to_job("J", ep, {"service": "RTLP"}) is False
-        assert sync.add_to_job("K", ep, {"service": "RTLP"}) is True
+    four_k_inst = {"name": "sonarr-4k"}
+    assert sync.add_to_job("J", ep, {"service": "RTLP"}, inst=four_k_inst) is False
+    assert sync.add_to_job("K", ep, {"service": "RTLP"}, inst=four_k_inst) is True
     assert sync.add_to_job("K", ep, {"service": "RTLP"}) is False
     assert sync.add_to_job("J", ep, {"service": "RTLP"}) is True
     cards = sorted((c["batch"], c.get("instance", ""), c["id"]) for c in sync.waiting.values())
@@ -8194,8 +8175,7 @@ def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_anothe
         "episodeNumber": 3,
         "series": {"title": "Show", "tvdbId": 111},
     }
-    with sync.on_instance({"name": "sonarr-4k"}):
-        assert sync.add_to_job("SHARED", ep2, {"service": "RTLP"}) is True
+    assert sync.add_to_job("SHARED", ep2, {"service": "RTLP"}, inst=four_k_inst) is True
     assert main_worker["episodes"] == [] and [e["id"] for e in other_worker["episodes"]] == [43]
 
 
@@ -8876,6 +8856,8 @@ def test_a_full_library_folder_stops_its_series_downloads(tmp_path, monkeypatch)
 def test_an_import_sonarr_said_it_did_but_moved_nothing_is_asked_once_more(tmp_path, monkeypatch):
     # By mj23au (#10): Sonarr's database locked mid-import: its command ends "completed", the file is still in the
     # folder, the episode keeps its old file. Asked once more; not when the file has gone; never a third time
+    from downstream.web.sonarr import FakeSonarr
+
     sync = load(tmp_path, monkeypatch)
     monkeypatch.setattr(sync, "IMPORT_RETRY_WAIT", 0)
     out = tmp_path / "downloader-111-S00E45"
@@ -8887,25 +8869,19 @@ def test_an_import_sonarr_said_it_did_but_moved_nothing_is_asked_once_more(tmp_p
         "quality": {"quality": {"name": "WEBDL-1080p"}},
         "languages": [],
     }
-    monkeypatch.setattr(
-        sync,
-        "sonarr_get",
-        lambda path, **p: [candidate] if path == "manualimport" else {"hasFile": True, "episodeFileId": 3},
+    fake_sonarr = FakeSonarr(
+        episodes=[{"id": 5, "seriesId": 1, "hasFile": True, "episodeFileId": 3}],
+        manual_import_candidates={folder: [candidate]},
+        auto_complete_imports=False,
     )
     posts, outcomes = [], []
 
-    class Answer:
-        status_code = 200
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"id": 7}
-
-    def post(url, **kw):
+    def do_import(_target, _files, **_kw):
         posts.append(1)
-        return Answer()
+        return {"id": 7}
+
+    fake_sonarr.on_call("manual_import", do_import)
+    sync.set_sonarr(fake_sonarr)
 
     def wait(ep, command, old):
         if outcomes.pop(0):
@@ -8913,7 +8889,6 @@ def test_an_import_sonarr_said_it_did_but_moved_nothing_is_asked_once_more(tmp_p
                 "Sonarr finished the import but the episode has no new file: Manually imported 1 files"
             )
 
-    monkeypatch.setattr(sync.requests, "post", post)
     monkeypatch.setattr(sync, "wait_for_import", wait)
     ep = {"id": 5, "seriesId": 1}
 
@@ -14832,11 +14807,11 @@ def test_combined_import_timeout_settles_partial_updates_and_fails_persistent_pa
     for n in (101, 102):
         responses.add_callback(responses.GET, f"{SONARR}/api/v5/episode/{n}", callback=lambda _r, eid=n: ep_status(eid))
 
-    def timeout_post(*_a, **_kw):
+    def timeout_post(_request):
         posts.append(1)
         raise sync.requests.Timeout("slow")
 
-    monkeypatch.setattr(sync.requests, "post", timeout_post)
+    responses.add_callback(responses.POST, f"{SONARR}/api/v5/command", callback=timeout_post)
     sync.import_episode(first, out, covered=[first, second])
     assert len(posts) == 1
 
