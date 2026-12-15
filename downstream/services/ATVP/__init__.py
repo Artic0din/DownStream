@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import threading
 from collections.abc import Callable, Generator
@@ -73,6 +74,7 @@ class ATVP(Service):
     # A search for this term lists the account's iTunes library instead of searching the index.
     PURCHASES_QUERY = "purchases"
     PURCHASE_PAGE_SIZE = 100
+    MAX_PURCHASE_PAGES = 100
     LOOKUP_BATCH = 50
     APPLE_TV_CHANNEL = "tvs.sbd.4000"
     TITLE_RE = re.compile(r"umc\.cmc\.[a-z0-9-]+", re.IGNORECASE)
@@ -490,7 +492,8 @@ class ATVP(Service):
         rows: list[tuple[JsonObject, str]] = []
         for types, sort, kind in (("movies", "name", "movie"), ("tv-shows", "artistName", "show")):
             offset = 0
-            while True:
+            seen_ids: set[str] = set()
+            for _ in range(self.MAX_PURCHASE_PAGES):
                 response = self.session.get(
                     url,
                     headers=headers,
@@ -507,12 +510,29 @@ class ATVP(Service):
                 response.raise_for_status()
                 data = require_object(response.json(), "purchases response")
                 page = require_list(data.get("data"), "purchases")
-                rows.extend((require_object(row, "purchase"), kind) for row in page)
-                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
-                total = meta.get("total")
-                offset += len(page)
-                if not page or (isinstance(total, int) and offset >= total):
+                if not page:
                     break
+                added = 0
+                for raw_row in page:
+                    row = require_object(raw_row, "purchase")
+                    purchase_id = require_string(row.get("id"), "purchase ID")
+                    if purchase_id in seen_ids:
+                        continue
+                    seen_ids.add(purchase_id)
+                    rows.append((row, kind))
+                    added += 1
+                if added == 0:
+                    break
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                total = optional_int(meta.get("total"), minimum=0)
+                offset += len(page)
+                if total is not None and offset >= total:
+                    break
+            else:
+                if getattr(self, "log", None) is not None:
+                    self.log.warning(
+                        "Apple TV+ purchases listing for %s reached the %d-page limit", types, self.MAX_PURCHASE_PAGES
+                    )
 
         mapped = self._lookup_purchase_ids([require_string(row.get("id"), "purchase ID") for row, _ in rows])
         for row, kind in rows:
@@ -584,9 +604,18 @@ class ATVP(Service):
         release_date = content.get("releaseDate")
         if release_date is None:
             return None
-        if not isinstance(release_date, (int, float)):
+        if isinstance(release_date, bool) or not isinstance(release_date, (int, float)):
             raise ValueError("Apple TV+ returned invalid release date")
-        return datetime.fromtimestamp(release_date / 1000, tz=MELBOURNE).year
+        try:
+            timestamp_s = float(release_date) / 1000
+        except OverflowError:
+            raise ValueError("Apple TV+ returned invalid release date") from None
+        if not math.isfinite(timestamp_s):
+            raise ValueError("Apple TV+ returned invalid release date")
+        try:
+            return datetime.fromtimestamp(timestamp_s, tz=MELBOURNE).year
+        except (OverflowError, OSError, ValueError):
+            raise ValueError("Apple TV+ returned invalid release date") from None
 
     @staticmethod
     def _description(content: JsonObject) -> str | None:
@@ -669,8 +698,8 @@ class ATVP(Service):
                 self._reject_session()
             response.raise_for_status()
             data = require_object(require_object(response.json(), "episodes response").get("data"), "episodes data")
-            returned_total = data.get("totalEpisodeCount")
-            if not isinstance(returned_total, int) or returned_total < 1:
+            returned_total = optional_int(data.get("totalEpisodeCount"), minimum=1)
+            if returned_total is None:
                 raise ValueError("Apple TV+ returned invalid episode count")
             total = returned_total
             page = require_list(data.get("episodes"), "episodes")
@@ -691,7 +720,12 @@ class ATVP(Service):
     def _episode(self, payload: JsonObject, *, series_cover_url: str | None = None) -> Episode:
         season = payload.get("seasonNumber")
         number = payload.get("episodeNumber")
-        if not isinstance(season, int) or not isinstance(number, int):
+        if (
+            isinstance(season, bool)
+            or not isinstance(season, int)
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+        ):
             raise ValueError("Apple TV+ returned invalid episode numbering")
         resolved_series_cover = series_cover_url or self._image_url(payload, ("showPosterArt",))
         return Episode(
@@ -765,7 +799,7 @@ class ATVP(Service):
         offer = next((o for o in offers if o.get("variant") == "HD"), offers[0])
         manifest_url = self.https_url(offer.get("hlsUrl"), "HLS manifest")
         adam_id = media.get("id") or playable.get("externalId")
-        if not isinstance(adam_id, (str, int)):
+        if isinstance(adam_id, bool) or not isinstance(adam_id, (str, int)):
             raise ValueError("Apple TV+ returned no iTunes adam id")
         return manifest_url, {
             "licence_url": self.https_url(
@@ -919,7 +953,12 @@ class ATVP(Service):
         parameters = playback["key_parameters"]
         adam_id = parameters.get("adamId")
         service_id = parameters.get("svcId")
-        if not isinstance(adam_id, (str, int)) or not isinstance(service_id, (str, int)):
+        if (
+            isinstance(adam_id, bool)
+            or not isinstance(adam_id, (str, int))
+            or isinstance(service_id, bool)
+            or not isinstance(service_id, (str, int))
+        ):
             raise ValueError(f"Apple TV+ returned invalid {system} licence parameters")
         challenge_bytes = challenge.encode() if isinstance(challenge, str) else challenge
         response = self.session.post(

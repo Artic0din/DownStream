@@ -337,6 +337,15 @@ def test_clone_session_copies_proxies_trust_env_verify_and_optional_headers(
     assert clone_session(insecure_source).verify is True
 
 
+def test_clone_session_mounts_default_timeout_adapters() -> None:
+    from downstream.downloader.core.session import TimeoutHTTPAdapter
+
+    cloned = clone_session(requests.Session())
+
+    assert isinstance(cloned.get_adapter("https://example.test"), TimeoutHTTPAdapter)
+    assert isinstance(cloned.get_adapter("http://example.test"), TimeoutHTTPAdapter)
+
+
 @pytest.mark.parametrize("status_code", [429, 500, 503])
 def test_request_extracts_status_from_urllib3_retry_error_without_leaking_url(
     status_code: int,

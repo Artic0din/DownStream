@@ -325,7 +325,7 @@ def has_usable_subtitle_tracks(value: object, label: str) -> bool:
 def _viewable_id(title: Title_T) -> tuple[JsonObject, int | str]:
     title_data = _require_object(title.data, "title data")
     viewable_id = title_data.get("episodeId", title_data.get("id", title.id))
-    if not isinstance(viewable_id, (int, str)):
+    if isinstance(viewable_id, bool) or not isinstance(viewable_id, (int, str)):
         raise ValueError("Netflix returned invalid viewable ID")
     return title_data, viewable_id
 

@@ -474,7 +474,7 @@ class NINE(Service):
             self._image_url(series.get("image")) or self._image_url(season.get("image")) or fallback_series_cover_url
         )
         season_number = season.get("seasonNumber")
-        if not isinstance(season_number, int):
+        if isinstance(season_number, bool) or not isinstance(season_number, int):
             raise ValueError("9Now season number is missing or invalid")
         if not isinstance(episode_list, list) or not episode_list:
             raise ValueError("9Now episode list is missing or empty")
@@ -486,9 +486,9 @@ class NINE(Service):
             episode_id = episode.get("id")
             episode_number = episode.get("episodeNumber")
             brightcove_id = video.get("brightcoveId")
-            if not isinstance(episode_id, (int, str)) or not str(episode_id):
+            if isinstance(episode_id, bool) or not isinstance(episode_id, (int, str)) or not str(episode_id):
                 raise ValueError("9Now episode ID is missing or invalid")
-            if not isinstance(episode_number, int):
+            if isinstance(episode_number, bool) or not isinstance(episode_number, int):
                 raise ValueError("9Now episode number is missing or invalid")
             if not isinstance(brightcove_id, str) or not brightcove_id:
                 raise ValueError("9Now Brightcove video ID is missing or invalid")

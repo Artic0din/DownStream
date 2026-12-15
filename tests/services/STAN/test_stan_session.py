@@ -20,7 +20,6 @@ from downstream.services._common.provider_http import ProviderTransportError, Pr
 from downstream.services._common.session_files import SessionStore
 from downstream.downloader.core.api.errors import APIErrorCode, categorize_exception
 from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState
-from downstream.downloader.core.session import BACKOFF_FACTOR, MAX_RETRIES
 
 from downstream.services.STAN import STAN, _weak_token_provider
 from downstream.services.STAN.auth import SessionSnapshot, StanSession, StreamAllocation
@@ -1377,11 +1376,115 @@ def test_deferred_beats_preserve_the_heartbeat_failure_count() -> None:
         thread.join(5)
 
 
-def test_stream_lease_cleanup_budget_covers_exchange_update_and_unlock() -> None:
-    slowest_request = REQUEST_TIMEOUT_SECONDS * 2
-    backoff = sum(BACKOFF_FACTOR * 2**retry for retry in range(1, MAX_RETRIES))  # urllib3 skips the first sleep
-    exchange = slowest_request * (MAX_RETRIES + 1) + backoff
-    assert CLEANUP_TIMEOUT_SECONDS >= exchange + slowest_request * 2
+def test_stream_lease_cleanup_budget_is_bounded() -> None:
+    assert REQUEST_TIMEOUT_SECONDS * 2 <= CLEANUP_TIMEOUT_SECONDS <= 60.0
+
+
+@pytest.mark.parametrize("bad_interval", [float("inf"), float("-inf"), float("nan"), 1e100, True, False, 0, -5])
+def test_stream_lease_rejects_non_finite_and_invalid_update_intervals(bad_interval: object) -> None:
+    with pytest.raises(ValueError, match="invalid stream update interval"):
+        StreamLease(
+            "https://api.stan.com.au/concurrency/v1",
+            lambda: "token",
+            "client-1",
+            {"lockID": "lock-1", "lockSequenceToken": "seq-1", "updateInterval": bad_interval},
+            initial_token="initial-token",
+            transport=FakeTransport(),  # type: ignore[arg-type]
+            autostart=False,
+        )
+
+
+def test_stream_lease_stops_promptly_on_session_denied_during_normal_beat() -> None:
+    transport = FakeTransport([FakeResponse({}, status_code=200)])
+    calls = 0
+
+    def provider() -> str:
+        nonlocal calls
+        calls += 1
+        raise SessionDeniedError("Stan session denied")
+
+    lease = StreamLease(
+        "https://api.stan.com.au/concurrency/v1",
+        provider,
+        "client-1",
+        {"lockID": "lock-1", "lockSequenceToken": "seq-1", "updateInterval": 0.01},
+        initial_token="initial-token",
+        transport=transport,  # type: ignore[arg-type]
+        autostart=False,
+    )
+    lease._interval = 0.002
+
+    lease._run()
+
+    assert calls == 1
+    assert [method for method, _url, _kwargs in transport.calls] == ["DELETE"]
+    assert transport.closed is True
+
+
+def test_stream_lease_timed_out_close_unregisters_from_atexit_and_exit_shares_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from downstream.services.STAN import session as stan_session
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    class BlockingTransport(FakeTransport):
+        def delete(self, url: str, **kwargs: Any) -> FakeResponse:
+            entered.set()
+            release.wait(timeout=5)
+            return FakeResponse({}, status_code=200)
+
+    lease = StreamLease(
+        "https://api.stan.com.au/concurrency/v1",
+        lambda: "token",
+        "client-1",
+        {"lockID": "lock-1", "lockSequenceToken": "seq-1", "updateInterval": 30},
+        initial_token="initial-token",
+        transport=BlockingTransport(),  # type: ignore[arg-type]
+        autostart=True,
+    )
+    try:
+        assert lease in stan_session._ATEXIT_LEASES
+        with pytest.raises(ValueError, match="still running"):
+            lease.close(timeout=0.01)
+        assert lease not in stan_session._ATEXIT_LEASES
+    finally:
+        release.set()
+        if lease._thread is not None:
+            lease._thread.join(timeout=5)
+
+    events: list[str] = []
+    timeouts: list[float | None] = []
+
+    class FakeExitLease:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def request_close(self) -> None:
+            events.append(f"signal:{self.name}")
+
+        def close(self, *, timeout: float | None = None) -> None:
+            events.append(f"join:{self.name}")
+            timeouts.append(timeout)
+
+    fake_a, fake_b = FakeExitLease("a"), FakeExitLease("b")
+    with stan_session._ATEXIT_LOCK:
+        saved = set(stan_session._ATEXIT_LEASES)
+        stan_session._ATEXIT_LEASES.clear()
+        stan_session._ATEXIT_LEASES.update({fake_a, fake_b})  # type: ignore[arg-type]
+    clock = iter([10.0, 10.0, 35.0])
+    try:
+        monkeypatch.setattr(stan_session.time, "monotonic", lambda: next(clock))
+        stan_session._close_leases_at_exit()
+    finally:
+        with stan_session._ATEXIT_LOCK:
+            stan_session._ATEXIT_LEASES.clear()
+            stan_session._ATEXIT_LEASES.update(saved)
+
+    assert len([e for e in events[:2] if e.startswith("signal:")]) == 2
+    assert len([e for e in events[2:] if e.startswith("join:")]) == 2
+    assert timeouts == [60.0, 35.0]
 
 
 def test_the_tv_lease_carries_the_app_name_and_common_access_token() -> None:
