@@ -16,7 +16,7 @@ from typing import Any
 
 import requests
 from downstream.downloader.core.manifests import MissingLanguageError
-from downstream.downloader.core.session import MaxRetriesError, failure_reason
+from downstream.downloader.core.session import MaxRetriesError, TimeoutHTTPAdapter, failure_reason
 
 
 __all__ = [
@@ -203,6 +203,10 @@ def poll_request(
 def clone_session(source: Any, *, headers: Mapping[str, str] | None = None) -> requests.Session:
     """Return a fresh requests.Session inheriting proxy, trust_env, and CA verify settings."""
     cloned = requests.Session()
+    if hasattr(cloned, "mount"):
+        adapter = TimeoutHTTPAdapter()
+        cloned.mount("https://", adapter)
+        cloned.mount("http://", adapter)
     proxies = getattr(source, "proxies", None)
     if isinstance(proxies, Mapping):
         cloned.proxies.update(proxies)

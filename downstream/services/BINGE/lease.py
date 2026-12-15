@@ -10,7 +10,11 @@ from collections.abc import Callable
 import requests
 
 from downstream.downloader.core.session import RnetSession
-from downstream.services._common.concurrency_lease import ConcurrencyLease
+from downstream.services._common.concurrency_lease import (
+    CLEANUP_TIMEOUT_SECONDS,
+    MAX_UPDATE_INTERVAL_SECONDS,
+    ConcurrencyLease,
+)
 from downstream.services._common.payloads import PayloadValidator, optional_int
 from downstream.services._common.provider_http import clone_session
 
@@ -35,8 +39,9 @@ class PlaybackLease(ConcurrencyLease):
     # A beat can hold the thread for a capped token refresh (30s) plus the
     # heartbeat PUT (10s) before the release DELETE (10s); the deadline
     # must cover that worst case or a slow refresh fails the next title.
-    _cleanup_timeout = 60.0
+    _cleanup_timeout = CLEANUP_TIMEOUT_SECONDS
     _cleanup_timeout_message = "Binge playback lease cleanup did not finish"
+    _exit_timeout_label = "Binge playback lease cleanup"
     _heartbeat_failure_message = "Binge playback lease refresh failed"
     _release_failure_message = "Binge playback lease release failed"
     _heartbeat_errors = (requests.RequestException,)
@@ -62,7 +67,7 @@ class PlaybackLease(ConcurrencyLease):
         interval = optional_int(lock.get("UpdateLockIntervalSeconds"), minimum=1)
         if not isinstance(identifier, str) or not identifier or "/" in identifier:
             raise ValueError("Binge returned an invalid playback lock ID")
-        if interval is None:
+        if interval is None or interval > MAX_UPDATE_INTERVAL_SECONDS:
             raise ValueError("Binge returned an invalid playback lock interval")
         if transport is None and source is None:
             raise ValueError("Binge playback lease requires a session or transport")
@@ -111,6 +116,9 @@ class PlaybackLease(ConcurrencyLease):
     @thread.setter
     def thread(self, value: threading.Thread | None) -> None:
         self._thread = value
+
+    def _on_refresh_denied(self, error: Exception) -> None:
+        logging.getLogger("BINGE").warning("Binge token refresh denied; stopping playback lease: %s", error)
 
     def _on_refresh_error(self, error: Exception, *, during_deferral: bool) -> None:
         if during_deferral:

@@ -255,3 +255,286 @@ def test_pairing_times_out_a_stalled_websocket_handshake() -> None:
             await server.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stall_stage", ["hello", "authenticated"])
+def test_pairing_times_out_when_handshake_frame_stalls(stall_stage: str) -> None:
+    async def run() -> None:
+        release = asyncio.Event()
+        server_peer = pairing()
+
+        async def handler(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse(protocols=[DevicePairing.PROTOCOL])
+            await ws.prepare(request)
+            if stall_stage == "authenticated":
+                await ws.send_bytes(
+                    server_peer._encode(
+                        {
+                            "type": "urn:dss:event:edge:sdk:pairingChallenge",
+                            "data": {"verification": "verification-1", "challengeCode": "chal-1"},
+                        }
+                    )
+                )
+                await ws.receive()
+            await release.wait()
+            await ws.close()
+            return ws
+
+        application = web.Application()
+        application.router.add_get("/pair", handler)
+        server = TestServer(application)
+        await server.start_server()
+        client = pairing()
+        client.url = str(server.make_url("/pair")).replace("http://", "ws://", 1)
+
+        try:
+            with patch.object(DevicePairing, "HANDSHAKE_TIMEOUT", 0.05), pytest.raises(TimeoutError):
+                await client._listen()
+        finally:
+            release.set()
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_pairing_ws_full_handshake_ignores_unrelated_events_and_returns_refresh_payload() -> None:
+    async def run() -> None:
+        server_peer = pairing()
+        received_challenges: list[str] = []
+
+        async def handler(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse(protocols=[DevicePairing.PROTOCOL])
+            await ws.prepare(request)
+            assert request.query["id"] == "pairing-1"
+            await ws.send_bytes(
+                server_peer._encode(
+                    {
+                        "type": "urn:dss:event:edge:sdk:pairingChallenge",
+                        "data": {"verification": "verification-1", "challengeCode": "chal-xyz"},
+                    }
+                )
+            )
+            client_frame = await ws.receive_bytes()
+            decoded = server_peer._decode(client_frame)
+            assert decoded["type"] == "urn:dss:event:edge:sdk:pairingClientChallenge"
+            assert decoded["subject"] == "sessionId=session-1"
+            received_challenges.append(decoded["data"]["challengeCode"])
+            await ws.send_bytes(server_peer._encode({"type": "urn:dss:transport:edge:event:authenticated", "data": {}}))
+            await ws.send_bytes(server_peer._encode({"type": "urn:dss:event:edge:heartbeat", "data": {"ok": True}}))
+            await ws.send_bytes(
+                server_peer._encode(
+                    {
+                        "type": "urn:dss:event:offdevicelogin:refresh",
+                        "data": {"refreshToken": "rt-1", "grant": "grant-1"},
+                    }
+                )
+            )
+            await ws.close()
+            return ws
+
+        application = web.Application()
+        application.router.add_get("/pair", handler)
+        server = TestServer(application)
+        await server.start_server()
+        client = pairing()
+        client.url = str(server.make_url("/pair")).replace("http://", "ws://", 1)
+
+        try:
+            await client._listen()
+        finally:
+            await server.close()
+
+        assert received_challenges == ["chal-xyz"]
+        assert client.poll() == {"refreshToken": "rt-1", "grant": "grant-1"}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("verification", "auth_type", "expected_error"),
+    [
+        ("wrong-verification", "urn:dss:transport:edge:event:authenticated", "verification did not match"),
+        ("verification-1", "urn:dss:transport:edge:event:rejected", "did not authenticate"),
+    ],
+)
+def test_pairing_ws_rejects_bad_verification_or_failed_authentication(
+    verification: str, auth_type: str, expected_error: str
+) -> None:
+    async def run() -> None:
+        server_peer = pairing()
+
+        async def handler(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse(protocols=[DevicePairing.PROTOCOL])
+            await ws.prepare(request)
+            await ws.send_bytes(
+                server_peer._encode(
+                    {
+                        "type": "urn:dss:event:edge:sdk:pairingChallenge",
+                        "data": {"verification": verification, "challengeCode": "chal-1"},
+                    }
+                )
+            )
+            if verification == "verification-1":
+                await ws.receive_bytes()
+                await ws.send_bytes(server_peer._encode({"type": auth_type, "data": {}}))
+            await ws.close()
+            return ws
+
+        application = web.Application()
+        application.router.add_get("/pair", handler)
+        server = TestServer(application)
+        await server.start_server()
+        client = pairing()
+        client.url = str(server.make_url("/pair")).replace("http://", "ws://", 1)
+
+        try:
+            with pytest.raises(ValueError, match=expected_error):
+                await client._listen()
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_receive_bytes_handles_binary_text_and_error_frames() -> None:
+    async def run() -> None:
+        binary_ws = SimpleNamespace(
+            receive=lambda: asyncio.sleep(0, result=SimpleNamespace(type=WSMsgType.BINARY, data=b"ok"))
+        )
+        assert await DevicePairing._receive_bytes(binary_ws) == b"ok"  # type: ignore[arg-type]
+
+        text_ws = SimpleNamespace(
+            receive=lambda: asyncio.sleep(0, result=SimpleNamespace(type=WSMsgType.TEXT, data="hi"))
+        )
+        with pytest.raises(RuntimeError, match="closed the device-pairing connection"):
+            await DevicePairing._receive_bytes(text_ws)  # type: ignore[arg-type]
+
+        cause = OSError("boom")
+        error_ws = SimpleNamespace(
+            receive=lambda: asyncio.sleep(0, result=SimpleNamespace(type=WSMsgType.ERROR, data=cause)),
+            exception=lambda: cause,
+        )
+        with pytest.raises(RuntimeError, match="connection failed") as raised:
+            await DevicePairing._receive_bytes(error_ws)  # type: ignore[arg-type]
+        assert raised.value.__cause__ is cause
+
+    asyncio.run(run())
+
+
+def test_socks_connector_validates_proxy_url_and_address_packing() -> None:
+    with pytest.raises(ValueError, match="Unsupported Disney\\+ pairing proxy scheme"):
+        SocksConnector("http://127.0.0.1:8080")
+    with pytest.raises(ValueError, match="requires a host and port"):
+        SocksConnector("socks5h://127.0.0.1")
+
+    async def run() -> None:
+        remote = SocksConnector("socks5h://127.0.0.1:1080")
+        assert await remote._destination_address("example.test", 443) == b"\x03\x0cexample.test"
+        assert await remote._destination_address("127.0.0.1", 443) == b"\x01\x7f\x00\x00\x01"
+        assert await remote._destination_address("::1", 443) == b"\x04" + b"\x00" * 15 + b"\x01"
+        with pytest.raises(ValueError, match="at most 255 bytes"):
+            await remote._destination_address(".".join(["a" * 60] * 5), 443)
+        await remote.close()
+
+        local = SocksConnector("socks5://127.0.0.1:1080")
+
+        async def fake_v6_getaddrinfo(*_args: object, **_kwargs: object) -> list[object]:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", 443, 0, 0))]
+
+        with patch.object(local._loop, "getaddrinfo", fake_v6_getaddrinfo):
+            packed_v6 = await local._destination_address("pairing.test", 443)
+        assert packed_v6 == b"\x04" + b"\x00" * 15 + b"\x01"
+        await local.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("proxy_url", "server_bytes", "expected_error"),
+    [
+        ("socks5h://127.0.0.1:1080", b"\x05\xff", "rejected authentication methods"),
+        ("socks5h://127.0.0.1:1080", b"\x05\x03", "unsupported authentication method"),
+        ("socks5h://127.0.0.1:1080", b"\x05\x02", "credentials that were not configured"),
+        ("socks5h://user:pass@127.0.0.1:1080", b"\x05\x02\x01\x01", "authentication failed"),
+        ("socks5h://127.0.0.1:1080", b"\x05\x00\x05\x05\x00\x01", "connection failed with code 5"),
+        ("socks5h://127.0.0.1:1080", b"\x05\x00\x05\x00\x00\x09", "unsupported address type 9"),
+        ("socks5h://127.0.0.1:1080", b"\x05", "closed the connection"),
+    ],
+)
+def test_socks_connector_negotiation_errors(proxy_url: str, server_bytes: bytes, expected_error: str) -> None:
+    async def run() -> None:
+        async def fake_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await reader.read(64)
+                writer.write(server_bytes[:2])
+                await writer.drain()
+                if len(server_bytes) > 2:
+                    await reader.read(64)
+                    writer.write(server_bytes[2:])
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(fake_proxy, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        connector = SocksConnector(proxy_url.replace(":1080", f":{port}"))
+        try:
+            with pytest.raises(OSError, match="Could not connect to SOCKS5 proxy") as raised:
+                await connector._open_tunnel("pairing.test", 443)
+            assert expected_error in str(raised.value.__cause__)
+        finally:
+            await connector.close()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_socks_connector_rejects_oversized_credentials_and_handles_ipv6_bound_reply() -> None:
+    async def run() -> None:
+        oversized = SocksConnector(f"socks5h://{'u' * 256}:p@127.0.0.1:1080")
+        with pytest.raises(ValueError, match="at most 255 bytes"):
+            await oversized._authenticate(SimpleNamespace())  # type: ignore[arg-type]
+        await oversized.close()
+
+        seen_request: list[bytes] = []
+
+        async def ipv6_bound_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await reader.readexactly(3)
+                writer.write(b"\x05\x00")
+                await writer.drain()
+                req = await reader.readexactly(10)
+                seen_request.append(req)
+                # Reply with IPv6 bound address (atype=4, 16-byte address, 2-byte port)
+                writer.write(b"\x05\x00\x00\x04" + b"\x00" * 15 + b"\x01" + b"\x01\xbb")
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(ipv6_bound_proxy, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        connector = SocksConnector(f"socks5://127.0.0.1:{port}")
+        lookups = iter(
+            [
+                [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))],
+                [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))],
+            ]
+        )
+
+        async def fake_getaddrinfo(*_args: object, **_kwargs: object) -> list[object]:
+            return next(lookups)
+
+        try:
+            with patch.object(connector._loop, "getaddrinfo", fake_getaddrinfo):
+                tunnel = await connector._open_tunnel("pairing.test", 443)
+            tunnel.close()
+            assert seen_request == [b"\x05\x01\x00\x01\x7f\x00\x00\x01\x01\xbb"]
+        finally:
+            await connector.close()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())

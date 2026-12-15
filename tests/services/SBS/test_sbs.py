@@ -1195,3 +1195,47 @@ def test_drm_tracks_rejects_unsafe_dai_identifiers(content_source: str, video_id
         service.get_tracks(SimpleNamespace(id="2496193091620", language="en"))
 
     assert len(service.session.calls) == 1
+
+
+def test_search_enforces_page_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SBS, "MAX_SEARCH_PAGES", 3)
+    pages = [
+        {
+            "meta": {"count": 1, "total": 5, "nextCursor": f"cursor-{index}"},
+            "items": [search_series_item(f"Show {index}", f"show-{index}", 1)],
+        }
+        for index in range(1, 6)
+    ]
+    service = make_service(*pages, title_kind="query", title_id="show")
+
+    results = list(service.search())
+
+    assert len(service.session.calls) == 3
+    assert [result.title for result in results] == ["Show 1", "Show 2", "Show 3"]
+
+
+def test_search_enforces_result_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SBS, "MAX_SEARCH_RESULTS", 3)
+    pages = [
+        {
+            "meta": {"count": 2, "total": 5, "nextCursor": "cursor-1"},
+            "items": [
+                search_series_item("Show 1", "show-1", 1),
+                search_series_item("Show 2", "show-2", 1),
+            ],
+        },
+        {
+            "meta": {"count": 2, "total": 5, "nextCursor": "cursor-2"},
+            "items": [
+                search_series_item("Show 3", "show-3", 1),
+                search_series_item("Show 4", "show-4", 1),
+            ],
+        },
+        search_payload(search_series_item("Show 5", "show-5", 1)),
+    ]
+    service = make_service(*pages, title_kind="query", title_id="show")
+
+    results = list(service.search())
+
+    assert len(service.session.calls) == 2
+    assert [result.title for result in results] == ["Show 1", "Show 2", "Show 3"]

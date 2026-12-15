@@ -770,3 +770,29 @@ def test_playback_lease_deferrals_preserve_heartbeat_failure_budget() -> None:
     lease._run()
 
     assert [method for method, _url, _kwargs in transport.calls] == ["PUT", "PUT", "PUT", "DELETE"]
+
+
+def test_session_denied_on_normal_beat_terminates_lease_promptly() -> None:
+    transport = FakeTransport()
+    release_url = f"{CONCURRENCY_URL}/lock-id"
+    transport.add("DELETE", release_url, FakeResponse(status_code=204))
+    lease = _make_lease(transport)
+    lease.stopped = SimpleNamespace(wait=lambda _interval: False, is_set=lambda: False, set=lambda: None)  # type: ignore[assignment]
+    calls = 0
+
+    def provider() -> str:
+        nonlocal calls
+        calls += 1
+        raise SessionDeniedError("Binge session expired or access was denied")
+
+    lease._token_provider = provider
+    lease._run()
+
+    assert calls == 1
+    assert [(method, url) for method, url, _kwargs in transport.calls] == [("DELETE", release_url)]
+    assert transport.closed is True
+
+
+def test_playback_lease_rejects_oversized_update_interval() -> None:
+    with pytest.raises(ValueError, match="invalid playback lock interval"):
+        _make_lease(FakeTransport(), interval=10**30)

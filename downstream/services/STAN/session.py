@@ -2,23 +2,35 @@
 
 from __future__ import annotations
 
+import logging
+import math
+import time
 from collections.abc import Callable
 
 import requests
 
-from downstream.downloader.core.session import BACKOFF_FACTOR, MAX_RETRIES
-from downstream.services._common.concurrency_lease import ConcurrencyLease
+from downstream.services._common.concurrency_lease import (
+    CLEANUP_TIMEOUT_SECONDS,
+    MAX_UPDATE_INTERVAL_SECONDS,
+    ConcurrencyLease,
+    _ATEXIT_LEASES,
+    _ATEXIT_LOCK,
+    _close_leases_at_exit,
+)
 from downstream.services._common.provider_http import ProviderRequestError, clone_session
 
 from .pairing import REQUEST_TIMEOUT_SECONDS, SessionDeniedError
 
-# A heartbeat during close() can run an exchange, an update, and the unlock
-# sequentially. The exchange goes through the core session, which can try
-# MAX_RETRIES more times with exponential backoff between tries; the update
-# and the unlock use the lease's own transport and run once. Each try can
-# spend the request timeout twice: once connecting and once reading.
-# shortcut: a Retry-After reply can stretch one retry to 60 s, which this does not cover; raise it if Stan sends one.
-CLEANUP_TIMEOUT_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS * (MAX_RETRIES + 3) + BACKOFF_FACTOR * 2**MAX_RETRIES + 5
+__all__ = [
+    "CLEANUP_TIMEOUT_SECONDS",
+    "MAX_UPDATE_INTERVAL_SECONDS",
+    "RenewalDeferred",
+    "StreamLease",
+    "_ATEXIT_LEASES",
+    "_ATEXIT_LOCK",
+    "_close_leases_at_exit",
+    "time",
+]
 
 
 class RenewalDeferred(ValueError):
@@ -39,6 +51,7 @@ class StreamLease(ConcurrencyLease):
     _denied_exception = SessionDeniedError
     _cleanup_timeout = CLEANUP_TIMEOUT_SECONDS
     _cleanup_timeout_message = "Stan stream cleanup is still running"
+    _exit_timeout_label = "Stan stream cleanup"
     _heartbeat_failure_message = "Stan stream heartbeat failed; the stream may expire"
     _release_failure_message = "Stan stream release failed; the provider lock will expire"
     _heartbeat_errors = (requests.RequestException, ProviderRequestError, ValueError)
@@ -65,7 +78,17 @@ class StreamLease(ConcurrencyLease):
             raise ValueError("Stan returned invalid stream lock ID")
         if not isinstance(sequence, (str, int)) or isinstance(sequence, bool) or str(sequence) == "":
             raise ValueError("Stan returned invalid stream sequence")
-        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)):
+            raise ValueError("Stan returned invalid stream update interval")
+        try:
+            interval_seconds = float(interval)
+        except OverflowError:
+            raise ValueError("Stan returned invalid stream update interval") from None
+        if (
+            not math.isfinite(interval_seconds)
+            or interval_seconds <= 0
+            or interval_seconds > MAX_UPDATE_INTERVAL_SECONDS
+        ):
             raise ValueError("Stan returned invalid stream update interval")
         if transport is None and source is None:
             raise ValueError("Stan stream lease requires a session or transport")
@@ -95,7 +118,7 @@ class StreamLease(ConcurrencyLease):
         )
         super().__init__(
             token_provider=token_provider,
-            interval=max(1.0, float(interval)),
+            interval=max(1.0, interval_seconds),
             transport=resolved_transport,
             autostart=autostart,
         )
@@ -105,6 +128,9 @@ class StreamLease(ConcurrencyLease):
 
     def _next_deferral_wait(self, current_wait: float) -> float:
         return min(5.0, self._interval / 2)
+
+    def _on_refresh_denied(self, error: Exception) -> None:
+        logging.getLogger("STAN").warning("Stan stream token renewal was denied; stopping stream lease")
 
     def _apply_token(self, token: str) -> None:
         self._params["jwToken"] = token

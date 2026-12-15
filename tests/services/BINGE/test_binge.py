@@ -2207,3 +2207,20 @@ def test_artwork_is_populated_across_search_series_movie_and_direct_episode() ->
         serialized_direct["series_cover_url"]
         == "https://image.discovery.indazn.com/jp/v2/jp/image?id=event-show-poster&quality=85"
     )
+
+
+def test_title_from_rejects_bool_episode_numbering_and_year() -> None:
+    service = make_service("show-id", FakeSession())
+    bad_season = episode("ep-1", 1)
+    bad_season["Season"] = {"SeasonNumber": True}
+    with pytest.raises(ValueError, match="invalid episode numbering"):
+        service._title_from(bad_season)
+
+    bad_episode = episode("ep-1", 1)
+    bad_episode["Episode"] = {"EpisodeNumber": False}
+    with pytest.raises(ValueError, match="invalid episode numbering"):
+        service._title_from(bad_episode)
+
+    bool_year_movie = {"AssetId": "movie-1", "Type": "Movie", "Title": "Film", "ReleaseYear": True}
+    movie = service._title_from(bool_year_movie)
+    assert movie.year is None

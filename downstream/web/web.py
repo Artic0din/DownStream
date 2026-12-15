@@ -32,10 +32,11 @@ import unicodedata
 import weakref
 import zlib
 import zoneinfo
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 from urllib.parse import urlencode, parse_qs, unquote, urlparse
 
 import apprise
@@ -15736,6 +15737,13 @@ async def runs(request):
     return web.json_response(cards)
 
 
+async def _stream_signed_in(request, coord: JobCoordinator | None, is_default: bool, by_proxy: str) -> bool:
+    """Re-check a streaming request's auth off the event loop."""
+    return await asyncio.to_thread(
+        lambda: signed_in(request, read_auth() if is_default else read_auth(coord), by_proxy)
+    )
+
+
 async def runs_live(request):
     """The downloads going on now, pushed as they change (server-sent events): Activity's bars move in real time."""
     coord = _coordinator(request)
@@ -15760,9 +15768,7 @@ async def runs_live(request):
             if (
                 unchecked >= 5
             ):  # signed out, expired or a new password since it opened: the stream ends with the sign-in
-                if not await asyncio.to_thread(
-                    lambda: signed_in(request, read_auth() if is_default else read_auth(coord), by_proxy)
-                ):  # config and revoked list off the loop
+                if not await _stream_signed_in(request, coord, is_default, by_proxy):
                     break
                 unchecked = 0.0
             live = (
@@ -15806,35 +15812,89 @@ def live_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     return cards
 
 
-async def send_log(ws, run_id: str, *, coordinator: JobCoordinator | None = None) -> None:
-    """One attempt's log down the socket, raw ANSI and all: live while it runs, whole once done."""
+class _LogStep(NamedTuple):
+    data: bytes
+    exists: bool
+    ended: bool
+
+
+def _log_start_pos(log: Path) -> int:
+    try:
+        return max(0, log.stat().st_size - 3_000_000)
+    except FileNotFoundError:
+        return 0
+
+
+def _read_log_step(log: Path, card: Path, pos: int) -> _LogStep:
+    # Read the completion card before statting the log: a writer flushes final bytes before marking ended,
+    # so seeing ended=True guarantees any final bytes are already visible in the stat/read below.
+    try:
+        parsed = json.loads(card.read_text())
+        ended = bool(parsed.get("ended")) if isinstance(parsed, dict) else False
+    except (OSError, ValueError):
+        ended = False
+    try:
+        size = log.stat().st_size
+    except FileNotFoundError:
+        return _LogStep(b"", False, ended)
+    if size > pos:
+        try:
+            with log.open("rb") as f:
+                f.seek(pos)
+                data = f.read(min(size - pos, 1_000_000))
+        except FileNotFoundError:
+            return _LogStep(b"", False, ended)
+        if data:
+            return _LogStep(data, True, False)
+    return _LogStep(b"", True, ended)
+
+
+async def send_log(
+    ws,
+    run_id: str,
+    *,
+    coordinator: JobCoordinator | None = None,
+    session_ok: Callable[[float], Awaitable[bool]] | None = None,
+) -> bool:
+    """One attempt's log down the socket, raw ANSI and all: live while it runs, whole once done.
+    Returns False when session_ok reports the session was revoked, True otherwise."""
     runs_dir = _coord_runs_dir(coordinator)
     active_runs = _coord_active_runs(coordinator)
     log, card = (
         runs_dir / f"{run_id}.log",
         runs_dir / f"{run_id}.json",
     )
-    pos = max(0, log.stat().st_size - 3_000_000) if log.exists() else 0  # a long progress log: its end
+    pos = await asyncio.to_thread(_log_start_pos, log)  # a long progress log: its end
+    slept = 0.0
     while not ws.closed:
-        size = log.stat().st_size if log.exists() else 0
-        if size > pos:
-            with log.open("rb") as f:
-                f.seek(pos)
-                data = f.read(min(size - pos, 1_000_000))
-            pos += len(data)
-            await ws.send_bytes(data)
+        if session_ok is not None and not await session_ok(slept):
+            return False
+        slept = 0.0
+        running = run_id in active_runs
+        step = await asyncio.to_thread(_read_log_step, log, card, pos)
+        if step.data:
+            if session_ok is not None and not await session_ok(0.0):
+                return False
+            pos += len(step.data)
+            await ws.send_bytes(step.data)
             continue
-        try:
-            parsed = json.loads(card.read_text())
-            ended = parsed.get("ended") if isinstance(parsed, dict) else None
-        except (OSError, ValueError):
-            ended = None
-        if ended or not log.exists() or run_id not in active_runs:
-            return  # all of it sent (an attempt cut off by a restart never ends: its log is all there is)
+        if step.ended or not step.exists or not running:
+            return True  # all of it sent (an attempt cut off by a restart never ends: its log is all there is)
         await asyncio.sleep(0.25)
+        slept = 0.25
+    return True
 
 
 BATCH_ID = jobs.BATCH_ID_PATTERN
+
+
+def _terminal_query_param(query, name: str, pattern: re.Pattern[str]) -> str:
+    if name not in query:
+        return ""
+    values = query.getall(name) if hasattr(query, "getall") else [query[name]]
+    if len(values) != 1 or not pattern.fullmatch(values[0]):
+        raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
+    return values[0]
 
 
 async def terminal(request):
@@ -15847,22 +15907,43 @@ async def terminal(request):
         raise web.HTTPForbidden(
             text="Terminal connection refused because the request came from another site. Open DownStream directly and try again."
         )
-    run_id, batch = request.query.get("run", ""), request.query.get("batch", "")
-    if not (RUN_ID.fullmatch(run_id) or BATCH_ID.fullmatch(batch)):
+    run_id = _terminal_query_param(request.query, "run", RUN_ID)
+    batch = _terminal_query_param(request.query, "batch", BATCH_ID)
+    if not run_id and not batch:
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
     running_jobs = sonarr_sync.running_jobs if is_default else coord.running_jobs
     waiting_map = sonarr_sync.waiting if is_default else coord.waiting
+    by_proxy = proxy_user(request)  # whom the proxy vouched for as it let the stream in: "" for none
+    unchecked = 0.0
+    last_checked = time.monotonic()
+
+    async def session_ok(elapsed: float = 0.0) -> bool:
+        nonlocal unchecked, last_checked
+        unchecked += elapsed
+        now = time.monotonic()
+        # Check every 5 s by both sleep ticks (idle loops) and wall clock (continuous un-slept streaming).
+        if unchecked < 5.0 and now - last_checked < 5.0:
+            return True
+        unchecked = 0.0
+        last_checked = now
+        return await _stream_signed_in(request, coord, is_default, by_proxy)
+
     try:
+        authorized = True
         if run_id:
             if is_default:
-                await send_log(ws, run_id)
+                authorized = await send_log(ws, run_id, session_ok=session_ok)
             else:
-                await send_log(ws, run_id, coordinator=coord)
+                authorized = await send_log(ws, run_id, coordinator=coord, session_ok=session_ok)
         sent: set[str] = set()
         over = False  # the job seen ended: one more read, its last card may have come since the one before
-        while batch and not ws.closed:
+        slept = 0.0
+        while authorized and batch and not ws.closed:
+            if not await session_ok(slept):
+                break
+            slept = 0.0
             disk_cards = await asyncio.to_thread(
                 run_cards if is_default else functools.partial(run_cards, coordinator=coord)
             )
@@ -15876,15 +15957,18 @@ async def terminal(request):
             )
             todo = [c for c in cards if c["id"] not in sent]
             if todo:
+                if not await session_ok():
+                    break
                 c = todo[0]
                 await ws.send_bytes(f"\r\n\x1b[1;36m━━━ {c['series']} {c['sxxeyy']} ━━━\x1b[0m\r\n".encode())
                 if is_default:
-                    await send_log(ws, c["id"])
+                    authorized = await send_log(ws, c["id"], session_ok=session_ok)
                 else:
-                    await send_log(ws, c["id"], coordinator=coord)
+                    authorized = await send_log(ws, c["id"], coordinator=coord, session_ok=session_ok)
                 sent.add(c["id"])
             elif batch in running_jobs or any(w.get("batch") == batch for w in list(waiting_map.values())):
                 await asyncio.sleep(0.5)  # the next one has not started yet (out of the queue, its log not yet made)
+                slept = 0.5
             elif not over:
                 over = True
             else:
@@ -16595,8 +16679,9 @@ async def password_required(request, handler):
 
 def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
     """What password_required lets in: a session, the reverse proxy's user, or the API key, once a password is set.
-    runs_live asks again as it streams, so a sign-in that ends ends the stream too; it passes whom the proxy vouched
-    for when it opened (by_proxy), as a header the proxy passed through before proxy sign-in was on was never its word."""
+    runs_live and terminal ask again as they stream, so a sign-in that ends ends the stream too; they pass whom the
+    proxy vouched for when it opened (by_proxy), as a header the proxy passed through before proxy sign-in was on was
+    never its word."""
     proxied = proxy_user(request)
     if by_proxy is not None and proxied != by_proxy:
         proxied = ""

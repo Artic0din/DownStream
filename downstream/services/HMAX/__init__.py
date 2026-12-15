@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import threading
 import time
@@ -1189,13 +1190,30 @@ class HMAX(Service):
             annotation = require_object(value, "playback annotation")
             start = annotation.get("start")
             end = annotation.get("end")
-            if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end <= start:
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, (int, float))
+                or not isinstance(end, (int, float))
+            ):
+                continue
+            try:
+                start_s = float(start)
+                end_s = float(end)
+            except OverflowError:
+                continue
+            if not (math.isfinite(start_s) and math.isfinite(end_s) and 0 <= start_s < end_s):
+                continue
+            try:
+                start_ts = Chapter(start_s).timestamp
+                end_ts = Chapter(end_s).timestamp
+            except (OverflowError, ValueError):
                 continue
             if annotation.get("secondaryType") == "intro":
-                markers[Chapter(float(start)).timestamp] = "Intro"
+                markers[start_ts] = "Intro"
             elif annotation.get("type") == "end-credits":
-                markers[Chapter(float(start)).timestamp] = "Credits"
+                markers[start_ts] = "Credits"
             else:
                 continue
-            markers.setdefault(Chapter(float(end)).timestamp, None)
+            markers.setdefault(end_ts, None)
         return Chapters(Chapter(timestamp, name) for timestamp, name in sorted(markers.items()))
