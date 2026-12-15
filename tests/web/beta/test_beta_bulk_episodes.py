@@ -950,3 +950,19 @@ def test_review_fixes_range_exclusion_order_cropped_bulk_quality_audio_radio_and
     expect(page.locator('[data-ep="1003"]')).to_have_count(0)
     expect(page.get_by_role("toolbar", name="Selection").get_by_role("status")).to_have_text("Select Episodes")
     expect(page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Download")).to_be_disabled()
+
+
+def test_choose_tracks_error_alert_and_try_again_recovers(downstream, tmp_path, page: Page):
+    server = open_episodes(downstream, tmp_path, page)
+    server.downloader.tracks_payload_by_source[("ATVP", ATVP_URL)] = {"error": "Track probe timed out"}
+
+    page.locator('.tick[value="1003"]').check()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Choose Tracks").click()
+    dlg = page.get_by_role("dialog", name="Choose Tracks")
+    expect(dlg.get_by_role("alert")).to_contain_text("Track probe timed out")
+    expect(dlg.get_by_role("button", name="Start Download (1)")).to_be_disabled()
+
+    server.downloader.tracks_payload_by_source[("ATVP", ATVP_URL)] = RICH_TRACKS_S1
+    dlg.get_by_role("button", name="Try Again").click()
+    expect(dlg.get_by_role("tablist", name="Track type")).to_be_visible()
+    expect(dlg.get_by_role("button", name="Start Download (1)")).to_be_enabled()

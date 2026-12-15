@@ -758,9 +758,12 @@ async def test_series_tracks_per_season_error_isolation_and_remote_service(
     )
 
     # Make season 1 fail with a credential-bearing EngineError while season 2 succeeds.
+    dummy_user = "alice"
+    dummy_token = "redacted-test-token"
+
     def _fail_s1(service: str, title_id: str, *, wanted=None, options=None, remote=None, policy=None):
         if wanted == ["S01E01"]:
-            raise EngineError(APIErrorCode.SERVICE_ERROR, "Proxy https://alice:s3cr3t@proxy.test failed")
+            raise EngineError(APIErrorCode.SERVICE_ERROR, f"Proxy https://{dummy_user}:{dummy_token}@proxy.test failed")
         return TrackList(raw={"episodes": _sample_parts()})
 
     fake.on_call("catalogue.list_tracks", _fail_s1)
@@ -783,7 +786,7 @@ async def test_series_tracks_per_season_error_isolation_and_remote_service(
         r_partial = await client.post("/api/series/777/tracks", json={"seasons": [1, 2]}, headers=hdr)
         assert r_partial.status == 200
         body = await r_partial.json()
-        assert "s3cr3t" not in body["seasons"]["1"]["error"]
+        assert dummy_token not in body["seasons"]["1"]["error"]
         assert "proxy.test" in body["seasons"]["1"]["error"]
         assert body["seasons"]["1"]["video"] == []
         assert "error" not in body["seasons"]["2"]
@@ -1580,12 +1583,18 @@ async def test_plain_retry_preserves_manual_track_extra_and_service(tmp_path: Pa
     monkeypatch.setattr(web_mod, "still_on_serve", lambda ids, sonarr_name="", **kw: "")
 
     started: list[dict[str, Any]] = []
+    started_groups: list[list[Any]] = []
 
     def _fake_start(result, ids, **kwargs):
         started.append({"job_id": result.job_id, "ids": list(ids), **kwargs})
         web_mod.sonarr_sync.release_reserved_start(result.job_id)
 
+    def _fake_start_groups(result, groups, **kwargs):
+        started_groups.append(list(groups))
+        web_mod.sonarr_sync.release_reserved_start(result.job_id)
+
     monkeypatch.setattr(web_mod, "start_admitted_download", _fake_start)
+    monkeypatch.setattr(web_mod, "start_admitted_retry_groups", _fake_start_groups)
 
     app = web_mod.build_app(
         engine=fake,
@@ -1665,6 +1674,58 @@ async def test_plain_retry_preserves_manual_track_extra_and_service(tmp_path: Pa
         assert override_call["extra"]["options"] == {"--quality": "720"}
         assert "bypass_ladder" not in override_call["extra"]
 
+        # 5. Multi-group plain retry preserves distinct per-episode service and extra options in separate calls.
+        r_multi = await client.post("/api/ui/download", json={"episodeIds": [201, 202]}, headers=hdr)
+        assert r_multi.status == 200
+        multi_batch = (await r_multi.json())["job_id"]
+        id_201 = web_mod.jobs.episode_item(None, 201).id
+        id_202 = web_mod.jobs.episode_item(None, 202).id
+        store.fail_child(multi_batch, id_201, web_mod.jobs.FailureClassification(scope="child", code="download"))
+        store.fail_child(multi_batch, id_202, web_mod.jobs.FailureClassification(scope="child", code="download"))
+        # Give ep 201 STAN + bypass_ladder and ep 202 ATVP + plain options via individual retries with options.
+        r_set_201 = await client.post(
+            "/api/ui/download",
+            json={
+                "episodeIds": [201],
+                "retry": True,
+                "batch": multi_batch,
+                "service": "STAN",
+                "options": chosen_opts,
+                "bypass_ladder": True,
+            },
+            headers=hdr,
+        )
+        assert r_set_201.status == 200
+        r_set_202 = await client.post(
+            "/api/ui/download",
+            json={
+                "episodeIds": [202],
+                "retry": True,
+                "batch": multi_batch,
+                "service": "ATVP",
+                "options": {"--quality": "720"},
+            },
+            headers=hdr,
+        )
+        assert r_set_202.status == 200
+        store.fail_child(multi_batch, id_201, web_mod.jobs.FailureClassification(scope="child", code="download"))
+        store.fail_child(multi_batch, id_202, web_mod.jobs.FailureClassification(scope="child", code="download"))
+        r_plain_both = await client.post(
+            "/api/ui/download",
+            json={"episodeIds": [201, 202], "retry": True, "batch": multi_batch},
+            headers=hdr,
+        )
+        assert r_plain_both.status == 200
+        assert len(started_groups) == 1
+        by_svc = {grp[5]: grp for grp in started_groups[0]}
+        assert set(by_svc) == {"STAN", "ATVP"}
+        assert by_svc["STAN"][0] == [201]
+        assert by_svc["STAN"][4]["bypass_ladder"] is True
+        assert by_svc["STAN"][4]["options"] == chosen_opts
+        assert by_svc["ATVP"][0] == [202]
+        assert "bypass_ladder" not in by_svc["ATVP"][4]
+        assert by_svc["ATVP"][4]["options"] == {"--quality": "720"}
+
 
 def test_review_fixes_eq_height_hybrid_cap_ladder_miss_and_selection():
     from downstream.downloader.core.titles import Episode
@@ -1683,6 +1744,24 @@ def test_review_fixes_eq_height_hybrid_cap_ladder_miss_and_selection():
     cropped = tracks.build_season_tracks(cropped_parts)
     assert cropped["video"][0]["height"] == 960
     assert cropped["video"][0]["eq_height"] == 1080
+
+    # Duplicate raw track IDs: identical content is deduplicated, distinct content gets a synthesized unique ID.
+    dup_parts = [
+        {
+            "video": [
+                {"id": "dup-v", "height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 8000},
+                {"id": "dup-v", "height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 8000},
+                {"id": "dup-v", "height": 720, "width": 1280, "codec": "AVC", "range": "SDR", "bitrate": 4000},
+            ],
+            "audio": [],
+            "subtitles": [],
+            "chapters": [],
+        }
+    ]
+    dup_res = tracks.build_season_tracks(dup_parts)
+    assert len(dup_res["video"]) == 2
+    assert dup_res["video"][0]["id"] == "dup-v"
+    assert dup_res["video"][1]["id"] == "dup-v-2"
 
     # 2. Capped HYBRID ladder exposes video_max_kbps=15000 and real TrackSelection keeps BOTH DV and HDR10 ingredients.
     capped_ladder = {

@@ -216,18 +216,38 @@ def _video_label(height: int, width: int) -> str:
     return ""
 
 
-def _stable_id(raw: Mapping[str, Any], prefix: str, index: int, seen: set[str]) -> str:
+def _stable_id(
+    raw: Mapping[str, Any],
+    prefix: str,
+    index: int,
+    seen: set[str],
+    seen_content: dict[str, tuple[Any, ...]] | None = None,
+    content_sig: tuple[Any, ...] | None = None,
+) -> str:
     candidate = str(raw.get("id") or "").strip()
     if candidate and candidate not in seen:
         seen.add(candidate)
+        if seen_content is not None and content_sig is not None:
+            seen_content[candidate] = content_sig
         return candidate
     if candidate:
-        return ""
+        if seen_content is not None and content_sig is not None and seen_content.get(candidate) == content_sig:
+            return ""
+        fallback = f"{candidate}-{index}"
+        while fallback in seen:
+            index += 1
+            fallback = f"{candidate}-{index}"
+        seen.add(fallback)
+        if seen_content is not None and content_sig is not None:
+            seen_content[fallback] = content_sig
+        return fallback
     fallback = f"{prefix}-{index}"
     while fallback in seen:
         index += 1
         fallback = f"{prefix}-{index}"
     seen.add(fallback)
+    if seen_content is not None and content_sig is not None:
+        seen_content[fallback] = content_sig
     return fallback
 
 
@@ -840,13 +860,22 @@ def build_season_tracks(
     raw_parts = [p for p in (parts or ()) if isinstance(p, Mapping)]
 
     seen_video: set[str] = set()
+    seen_video_sig: dict[str, tuple[Any, ...]] = {}
     video_pairs: list[tuple[dict[str, Any], int, int]] = []
     v_idx = 0
     for part in raw_parts:
         for raw in part.get("video") or ():
             if not isinstance(raw, Mapping):
                 continue
-            tid = _stable_id(raw, "v", v_idx, seen_video)
+            v_sig = (
+                int(raw.get("height") or 0),
+                int(raw.get("width") or 0),
+                _clean_codec(raw.get("codec")),
+                str(raw.get("range") or "").strip().upper() or "SDR",
+                _bitrate_kbps(raw),
+                str(raw.get("language") or "").strip(),
+            )
+            tid = _stable_id(raw, "v", v_idx, seen_video, seen_video_sig, v_sig)
             v_idx += 1
             if not tid:
                 continue
@@ -858,13 +887,23 @@ def build_season_tracks(
     video = [pair[0] for pair in video_pairs]
 
     seen_audio: set[str] = set()
+    seen_audio_sig: dict[str, tuple[Any, ...]] = {}
     audio: list[dict[str, Any]] = []
     a_idx = 0
     for part in raw_parts:
         for raw in part.get("audio") or ():
             if not isinstance(raw, Mapping):
                 continue
-            tid = _stable_id(raw, "a", a_idx, seen_audio)
+            a_sig = (
+                str(raw.get("language") or "").strip(),
+                _clean_codec(raw.get("codec")),
+                str(raw.get("channels") or "").strip(),
+                bool(raw.get("atmos")),
+                bool(raw.get("descriptive")),
+                _bitrate_kbps(raw),
+                str(raw.get("track_name") or raw.get("name") or "").strip(),
+            )
+            tid = _stable_id(raw, "a", a_idx, seen_audio, seen_audio_sig, a_sig)
             a_idx += 1
             if not tid:
                 continue
@@ -880,13 +919,22 @@ def build_season_tracks(
     )
 
     seen_subs: set[str] = set()
+    seen_subs_sig: dict[str, tuple[Any, ...]] = {}
     subtitles: list[dict[str, Any]] = []
     s_idx = 0
     for part in raw_parts:
         for raw in part.get("subtitles") or ():
             if not isinstance(raw, Mapping):
                 continue
-            tid = _stable_id(raw, "s", s_idx, seen_subs)
+            s_sig = (
+                str(raw.get("language") or "").strip(),
+                _clean_codec(raw.get("codec")),
+                bool(raw.get("forced")),
+                bool(raw.get("sdh")),
+                bool(raw.get("cc")),
+                str(raw.get("track_name") or raw.get("name") or "").strip(),
+            )
+            tid = _stable_id(raw, "s", s_idx, seen_subs, seen_subs_sig, s_sig)
             s_idx += 1
             if not tid:
                 continue
