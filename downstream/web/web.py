@@ -3869,12 +3869,14 @@ async def series_availability(request):
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e)) from None
 
-    try:
-        auth_profiles = await _engine(request).auth.list_profiles()
-    except EngineError:
-        auth_profiles = {}
+    auth_profiles: dict[str, list[str]] = {}
+    if is_default:
+        try:
+            auth_profiles = await _engine(request).auth.list_profiles()
+        except EngineError:
+            auth_profiles = {}
 
-    def _gather_service_context() -> tuple[dict, list[str], dict[str, dict]]:
+    def _gather_service_context() -> tuple[dict, list[str], dict[str, dict], dict[str, list[str]]]:
         with sonarr_sync.on_coordinator(None if is_default else coord):
             if is_default:
                 try:
@@ -3884,15 +3886,17 @@ async def series_availability(request):
                 except (EngineError, cdm.CdmError, OSError):
                     c_files = {}
                     used = services_in_use()
+                profiles = auth_profiles
             else:
                 c_files = eligibility.read_cookie_files(_coord_engine(coord), _coord_settings(coord).get("cookies_dir"))
                 used = eligibility.series_used_services(config)
+                profiles = eligibility.read_auth_profiles(_coord_engine(coord))
             runs_dir = _coord_runs_dir(coord)
             cards = (run_cards() if is_default else run_cards(coordinator=coord)) if runs_dir.exists() else []
             auth = authentication_status(cards, service_entries, service_entries)
-            return c_files, used, auth
+            return c_files, used, auth, profiles
 
-    cookie_files, used_services, auth_status = await _run_ui_sync(_gather_service_context)
+    cookie_files, used_services, auth_status, auth_profiles = await _run_ui_sync(_gather_service_context)
 
     settings = config.get("settings") or {}
     country = str(settings.get("country") or _coord_settings(coord).get("country") or "")

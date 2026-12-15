@@ -155,17 +155,20 @@ def series_used_services(config: Mapping[str, Any] | None) -> list[str]:
                 _add_season_page_tags(tags, src.get("season_pages"))
             for entry in raw_sources:
                 if isinstance(entry, Mapping):
-                    _add_tag(tags, entry.get("service"))
+                    if entry.get("programmes") is True:
+                        _add_tag(tags, entry.get("service"))
                     _add_season_page_tags(tags, entry.get("season_pages"))
             _add_season_page_tags(tags, show.get("season_pages"))
             continue
-        for src in sources.series_sources(show):
+        materialized = sources.series_sources(show)
+        for src in materialized:
             _add_tag(tags, src.get("service"))
             _add_season_page_tags(tags, src.get("season_pages"))
-        for part in (show, show.get("fallback")):
-            if isinstance(part, Mapping):
-                _add_tag(tags, part.get("service"))
-                _add_season_page_tags(tags, part.get("season_pages"))
+        _add_tag(tags, show.get("service"))
+        _add_season_page_tags(tags, show.get("season_pages"))
+        if not materialized and isinstance(fallback := show.get("fallback"), Mapping):
+            _add_tag(tags, fallback.get("service"))
+            _add_season_page_tags(tags, fallback.get("season_pages"))
     return sorted(tags)
 
 
@@ -206,6 +209,7 @@ def eligible_services(
     extra_services: Iterable[str] = (),
     include_service_defaults: bool = False,
     include_worker_routed: bool = False,
+    require_explicit_search: bool = False,
     service_name_fn: Callable[[Mapping[str, Any]], str] | None = None,
     order: Literal["priority", "tag"] = "priority",
 ) -> list[dict[str, Any]]:
@@ -235,7 +239,9 @@ def eligible_services(
 
         is_extra = tag in extra_set
         is_worker = tag in worker_set
-        if raw.get("has_search") is False and not is_extra and not is_worker:
+        has_search = raw.get("has_search")
+        searchable = bool(has_search) if require_explicit_search else (has_search is not False)
+        if not searchable and not is_extra and not is_worker:
             continue
 
         auth_entry = auth_map.get(tag)

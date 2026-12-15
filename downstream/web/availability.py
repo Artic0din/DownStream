@@ -477,6 +477,7 @@ def configured_services(
         country=country,
         extra_services=extra_services,
         include_service_defaults=True,
+        require_explicit_search=True,
         service_name_fn=service_name_fn,
         order="priority",
     )

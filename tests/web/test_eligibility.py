@@ -52,6 +52,7 @@ def test_series_used_services_uses_sources_and_legacy_fallbacks():
                         "season_pages": {1: {"service": "PMTP", "url": "https://pmtp/s1"}},
                     },
                     {"service": "ATVP", "title": "https://tv.apple.com/show"},
+                    {"service": "INVALID_NO_TITLE"},
                 ]
             },
             2: {
@@ -72,7 +73,7 @@ def test_series_used_services_uses_sources_and_legacy_fallbacks():
             5: {
                 "service": "MIXED_PRIMARY_TITLED",
                 "title": "https://prim/5",
-                "fallback": {"service": "MIXED_FALLBACK_UNTITLED"},
+                "fallback": {"service": "UNTITLED_FALLBACK_IGNORED"},
             },
         }
     }
@@ -83,7 +84,6 @@ def test_series_used_services_uses_sources_and_legacy_fallbacks():
         "FALLBACK_NO_TITLE",
         "LEGACY_NO_TITLE",
         "MIXED_FALLBACK_TITLED",
-        "MIXED_FALLBACK_UNTITLED",
         "MIXED_PRIMARY_TITLED",
         "MIXED_PRIMARY_UNTITLED",
         "NF",
@@ -164,3 +164,8 @@ def test_series_and_movie_eligibility_share_rules_with_explicit_parameter_differ
     assert "PLAIN_DEF" in series_tags and "PLAIN_DEF" not in movie_tags
     assert {"NOSEARCH_WORKER", "OFFLINE_WORKER"} <= set(movie_tags)
     assert "OFFLINE_WORKER" not in series_tags
+
+    # require_explicit_search excludes services whose has_search is missing/falsey, while default keeps omitted.
+    unknown_search = [{"tag": "BARE", "auth_methods": []}]
+    assert [s["tag"] for s in eligibility.eligible_services(unknown_search, country="AU")] == ["BARE"]
+    assert eligibility.eligible_services(unknown_search, country="AU", require_explicit_search=True) == []
