@@ -56,6 +56,7 @@ from downstream.web import (
     radarr,
     servicecheck,
     sonarr_events,
+    sources,
 )
 from downstream.web.files import (
     CREDENTIALS,
@@ -1132,6 +1133,37 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
                     (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level),
                     dl=level == "options",
                 )
+    if isinstance(show.get("sources"), list):
+        prev_sources = [s for s in ((before or {}).get("sources") or []) if isinstance(s, dict)]
+        if not prev_sources and isinstance(before, dict):
+            if before.get("service") and before.get("title"):
+                prev_sources.append(before)
+            if (
+                isinstance(before.get("fallback"), dict)
+                and before["fallback"].get("service")
+                and before["fallback"].get("title")
+            ):
+                prev_sources.append(before["fallback"])
+        by_pair = {(str(s.get("service") or "").strip(), str(s.get("title") or "").strip()): s for s in prev_sources}
+        by_service_counts = collections.Counter(str(s.get("service") or "").strip() for s in prev_sources)
+        by_service = {
+            str(s.get("service") or "").strip(): s
+            for s in prev_sources
+            if by_service_counts[str(s.get("service") or "").strip()] == 1
+        }
+        for src in show["sources"]:
+            if not isinstance(src, dict):
+                continue
+            svc = str(src.get("service") or "").strip()
+            ttl = str(src.get("title") or "").strip()
+            prev_src = by_pair.get((svc, ttl)) or by_service.get(svc)
+            for level in OPTION_LEVELS:
+                if level in src and isinstance(src.get(level), dict):
+                    src[level] = real_options(
+                        src.get(level),
+                        (prev_src or {}).get(level),
+                        dl=level == "options",
+                    )
 
 
 def sonarr_was(given, saved: list | None) -> dict:
@@ -1223,6 +1255,21 @@ def public_config(config: dict) -> dict:
                     }
                 }
                 if show.get("fallback")
+                else {}
+            ),
+            **(
+                {
+                    "sources": [
+                        {
+                            **src,
+                            **{level: masked_options(src.get(level)) for level in OPTION_LEVELS if level in src},
+                        }
+                        if isinstance(src, dict)
+                        else src
+                        for src in show["sources"]
+                    ]
+                }
+                if isinstance(show.get("sources"), list)
                 else {}
             ),
             **(
@@ -2209,7 +2256,25 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     )  # first: the orders below are its Sonarrs'
     series = {}
     for key, show in (body.get("series") or {}).items():
+        series_prio: list[str] = []
+        if "service_priority" in show and show["service_priority"] is not None:
+            series_prio = check_service_priority(show["service_priority"], str(key))
+        checked_sources: list[dict] = []
+        if "sources" in show and show["sources"] is not None:
+            checked_sources = check_sources(show["sources"], known, dl_specs, ladders, str(key))
         service, title = show.get("service") or "", str(show.get("title") or "")
+        if checked_sources:
+            ordered = sorted(
+                checked_sources,
+                key=lambda s: sources.priority_rank(
+                    s["service"],
+                    {"service_priority": series_prio},
+                    {"settings": settings},
+                ),
+            )
+            primary = ordered[0]
+            if (service, title) != (primary["service"], primary["title"]):
+                service, title = primary["service"], primary["title"]
         service_specs = check_service(service, known, str(key))
         if title.startswith("-"):
             raise web.HTTPBadRequest(text=f"The URL of {key} cannot start with '-'")
@@ -2220,7 +2285,9 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             "service_options": check_options(show.get("service_options") or {}, service_specs, str(key), free=True),
         }
         series[int(key)].update(check_numbering(show, str(key)))
-        if any(series[int(key)].get(k) for k in sonarr_sync.FALLBACK_NUMBERING):  # the order its numbering was set for
+        if any(series[int(key)].get(k) for k in sonarr_sync.FALLBACK_NUMBERING) or any(
+            s.get(k) for s in checked_sources for k in sources.SOURCE_NUMBERING_KEYS
+        ):  # the order its numbering was set for
             given = str(show.get("sonarr_order") or "")
             series[int(key)]["sonarr_order"] = (
                 given if re.fullmatch(r"[a-z]{1,24}", given) else known_order(int(key), settings)
@@ -2303,6 +2370,14 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             series[int(key)]["programme_map"] = pasted
         if pages := check_season_pages(show.get("season_pages"), str(key), known):
             series[int(key)]["season_pages"] = pages
+        if checked_sources:
+            series[int(key)]["sources"] = checked_sources
+        if series_prio:
+            series[int(key)]["service_priority"] = series_prio
+        if "upgrade_by_service_priority" in show and show["upgrade_by_service_priority"] is not None:
+            if not isinstance(show["upgrade_by_service_priority"], bool):
+                raise web.HTTPBadRequest(text=f"upgrade_by_service_priority of {key} must be true or false")
+            series[int(key)]["upgrade_by_service_priority"] = show["upgrade_by_service_priority"]
     notifications = body.get("notifications") or {}
     targets = check_targets(
         notifications,
@@ -2429,6 +2504,92 @@ def check_fallback(alt: dict, known: dict | None, dl_specs: list[dict], key: str
         **({"service_options": own} if own else {}),
         **numbering,
     }
+
+
+def check_service_priority(given, where: str) -> list[str]:
+    """Validate a global or per-series service_priority list of unique service tags."""
+    if given is None:
+        return []
+    if not isinstance(given, (list, tuple)):
+        raise web.HTTPBadRequest(text=f"The service priority of {where} must be a list of service tags")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in given:
+        if not isinstance(item, str):
+            raise web.HTTPBadRequest(text=f"The service priority of {where}: {item!r} is not a valid service tag")
+        tag = item.strip()
+        if not sources.SERVICE_TAG_RE.fullmatch(tag):
+            raise web.HTTPBadRequest(text=f"The service priority of {where}: {item!r} is not a valid service tag")
+        if tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+    return out
+
+
+def check_sources(
+    given,
+    known: dict | None,
+    dl_specs: list[dict],
+    ladders: list[dict],
+    key: str,
+) -> list[dict]:
+    """Validate a series' multi-service ``sources`` list, deduplicating by (service, title)."""
+    if not isinstance(given, list):
+        raise web.HTTPBadRequest(text=f"The sources of {key} must be a list")
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in given:
+        if not isinstance(entry, dict):
+            raise web.HTTPBadRequest(text=f"Each source of {key} must be a mapping")
+        raw_service = entry.get("service")
+        raw_title = entry.get("title")
+        if not isinstance(raw_service, str):
+            raise web.HTTPBadRequest(text=f"Each source of {key} needs both a service and a series URL")
+        if not isinstance(raw_title, str):
+            if isinstance(raw_title, int) and not isinstance(raw_title, bool):
+                raw_title = str(raw_title)
+            else:
+                raise web.HTTPBadRequest(text=f"Each source of {key} needs both a service and a series URL")
+        svc, ttl = raw_service.strip(), raw_title.strip()
+        if not svc or not ttl:
+            raise web.HTTPBadRequest(text=f"Each source of {key} needs both a service and a series URL")
+        where = f"source {svc} of {key}"
+        specs = check_service(svc, known, where)
+        if ttl.startswith("-"):
+            raise web.HTTPBadRequest(text=f"The URL of {where} cannot start with '-'")
+        raw_opts = entry.get("options")
+        if raw_opts is not None and not isinstance(raw_opts, dict):
+            raise web.HTTPBadRequest(text=f"Options of {where} must be a mapping")
+        raw_svc_opts = entry.get("service_options")
+        if raw_svc_opts is not None and not isinstance(raw_svc_opts, dict):
+            raise web.HTTPBadRequest(text=f"Service options of {where} must be a mapping")
+        opts = check_options(raw_opts or {}, dl_specs, where)
+        svc_opts = check_options(raw_svc_opts or {}, specs, where, free=True)
+        numbering = {k: v for k, v in check_numbering(entry, where).items() if k in sources.SOURCE_NUMBERING_KEYS}
+        pages = check_season_pages(entry.get("season_pages"), where, known)
+        pmap = check_programme_map(entry.get("programme_map"), where)
+        profiles = [p for p in re.split(r"[,\s]+", str(entry.get("fallback_profiles") or "")) if p]
+        if bad := [p for p in profiles if not cookies.NAME.fullmatch(p)]:
+            raise web.HTTPBadRequest(text=f"The fallback profiles of {where}: {bad[0]!r} is not a profile name")
+        src_ladder = check_ladder_name(entry.get("ladder"), ladders, where)
+        pair = (svc, ttl)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        checked_src: dict[str, object] = {
+            "service": svc,
+            "title": ttl,
+            **({"options": opts} if opts else {}),
+            **({"service_options": svc_opts} if svc_opts else {}),
+            **numbering,
+            **({"season_pages": pages} if pages else {}),
+            **({"programmes": True} if entry.get("programmes") is True else {}),
+            **({"programme_map": pmap} if pmap else {}),
+            **({"fallback_profiles": ", ".join(dict.fromkeys(profiles))} if profiles else {}),
+            **({"ladder": src_ladder} if src_ladder else {}),
+        }
+        out.append(checked_src)
+    return out
 
 
 def check_ladders(given, saved=()) -> list[dict]:
@@ -3073,6 +3234,19 @@ def check_settings(body: dict, previous: dict) -> dict:
         raise web.HTTPBadRequest(text="The After download address must start with http:// or https://")
     settings["after_download_url"] = hook
     settings["quality_ladder"] = str(body.get("quality_ladder") or "")  # checked against the ladders by save_config
+    settings["service_priority"] = (
+        check_service_priority(body.get("service_priority"), "the settings")
+        if "service_priority" in body
+        else sources.normalize_priority_list(previous.get("service_priority"))
+    )
+    if "upgrade_by_service_priority" in body and body["upgrade_by_service_priority"] is not None:
+        raw_upgrade_prio = body["upgrade_by_service_priority"]
+        if not isinstance(raw_upgrade_prio, bool):
+            raise web.HTTPBadRequest(text="upgrade_by_service_priority must be true or false")
+        settings["upgrade_by_service_priority"] = raw_upgrade_prio
+    else:
+        prev_upgrade_prio = previous.get("upgrade_by_service_priority")
+        settings["upgrade_by_service_priority"] = prev_upgrade_prio if isinstance(prev_upgrade_prio, bool) else True
     settings["upgrade_other_groups"] = body.get("upgrade_other_groups") is True
     settings["upgrade_check_new"] = body.get("upgrade_check_new") is True
     every, keep = settings["upgrade_check_days"], settings["upgrade_recheck_days"]
@@ -4937,12 +5111,26 @@ def cookies_folder() -> Path:
 
 
 def services_in_use() -> list[str]:
-    """Each service a managed series downloads from: its own, its season pages' and its fallback's."""
+    """Each service a managed series downloads from: its own, its sources', its season pages' and its fallback's."""
     series = read_config()["series"].values()
     return sorted(
         {c["service"] for c in series if c.get("service")}
         | {p["service"] for c in series for p in (c.get("season_pages") or {}).values() if p.get("service")}
         | {f["service"] for c in series if (f := sonarr_sync.fallback_show(c))}
+        | {
+            s["service"]
+            for c in series
+            for s in (c.get("sources") or [])
+            if isinstance(s, dict) and s.get("service") and s.get("title")
+        }
+        | {
+            p["service"]
+            for c in series
+            for s in (c.get("sources") or [])
+            if isinstance(s, dict)
+            for p in (s.get("season_pages") or {}).values()
+            if isinstance(p, dict) and p.get("service")
+        }
     )
 
 
@@ -5637,6 +5825,18 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
             _restore_nested_option_secrets(show, prev_show)
             if isinstance(show.get("fallback"), dict) and isinstance(prev_show.get("fallback"), dict):
                 _restore_nested_option_secrets(show["fallback"], prev_show["fallback"])
+            if isinstance(show.get("sources"), list) and isinstance(prev_show.get("sources"), list):
+                prev_by_pair = {
+                    (str(s.get("service") or "").strip(), str(s.get("title") or "").strip()): s
+                    for s in prev_show["sources"]
+                    if isinstance(s, dict)
+                }
+                for src in show["sources"]:
+                    if not isinstance(src, dict):
+                        continue
+                    pair = (str(src.get("service") or "").strip(), str(src.get("title") or "").strip())
+                    if prev_src := prev_by_pair.get(pair):
+                        _restore_nested_option_secrets(src, prev_src)
             if isinstance(show.get("sonarrs"), dict) and isinstance(prev_show.get("sonarrs"), dict):
                 for sname, s_entry in show["sonarrs"].items():
                     if isinstance(s_entry, dict) and isinstance(prev_show["sonarrs"].get(sname), dict):
