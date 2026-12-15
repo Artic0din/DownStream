@@ -441,6 +441,16 @@ def test_compute_default_selection_audio_and_subtitle_options():
     )
     assert r_stereo["defaults"]["audio"] == ["a-en-20"]
 
+    # Audio: abitrate and abitrate_range narrow default audio before choosing the top track.
+    r_ab_exact = tracks.build_season_tracks(
+        parts, show=show, config=config, request={"a_lang": ["en"], "abitrate": 384}
+    )
+    assert r_ab_exact["defaults"]["audio"] == ["a-en-51"]
+    r_ab_range = tracks.build_season_tracks(
+        parts, show=show, config=config, request={"a_lang": ["en"], "abitrate_range": "0-250"}
+    )
+    assert r_ab_range["defaults"]["audio"] == ["a-en-20"]
+
     # Audio: audio_description includes standard + descriptive; audio_description_only picks descriptive only.
     r_ad = tracks.build_season_tracks(parts, show=show, config=config, request={"audio_description": True})
     assert r_ad["defaults"]["audio"] == ["a-en-atmos", "a-en-51-ad"]

@@ -591,6 +591,21 @@ def _default_audio_ids(
     if request.get("no_atmos"):
         pool = [t for t in pool if not t.get("atmos")]
 
+    req_abitrate = request.get("abitrate")
+    if isinstance(req_abitrate, (int, float)) and not isinstance(req_abitrate, bool) and req_abitrate > 0:
+        target_ab = int(req_abitrate)
+        pool = [t for t in pool if t.get("bitrate") is not None and int(t["bitrate"]) == target_ab]
+    elif isinstance(req_abitrate, str) and req_abitrate.strip().isdigit() and int(req_abitrate.strip()) > 0:
+        target_ab = int(req_abitrate.strip())
+        pool = [t for t in pool if t.get("bitrate") is not None and int(t["bitrate"]) == target_ab]
+
+    raw_abr = request.get("abitrate_range")
+    if isinstance(raw_abr, str) and "-" in raw_abr:
+        lo_s, _, hi_s = raw_abr.partition("-")
+        if lo_s.strip().isdigit() and hi_s.strip().isdigit():
+            lo_ab, hi_ab = int(lo_s.strip()), int(hi_s.strip())
+            pool = [t for t in pool if t.get("bitrate") is not None and lo_ab <= int(t["bitrate"]) <= hi_ab]
+
     if not pool:
         return []
 
