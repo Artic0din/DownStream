@@ -32,7 +32,7 @@ import weakref
 import zlib
 import zoneinfo
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlencode, parse_qs, unquote, urlparse
@@ -77,7 +77,7 @@ from downstream.web import (
     sync as sonarr_sync,
 )  # the schedule shows the very downloads the sync will ask for
 from downstream.web.config_store import ConfigStore, _freeze_value
-from downstream.web.coordinator import DEFAULT_ASKED_AT_ONCE, AudioPass, JobCoordinator
+from downstream.web.coordinator import DEFAULT_ASKED_AT_ONCE, AudioPass, JobCoordinator, StartReservation
 
 HERE = Path(__file__).parent
 SERIES_FILE = sonarr_sync.CONFIG_FILE
@@ -4547,8 +4547,9 @@ def start_audio_pass(
     *,
     batch: str,
     anyway: bool,
+    reserved_slot: StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
-) -> threading.Thread:
+) -> threading.Thread | None:
     """Start or extend a batch's audio pass with jobs_lock held."""
     is_default = _is_default_coord(coordinator)
     active = sonarr_sync.COORDINATOR if is_default else coordinator
@@ -4560,7 +4561,7 @@ def start_audio_pass(
 
     store = _coord_store(active)
 
-    def release(*, handoff: bool = False) -> bool:
+    def release(*, handoff: bool = False) -> StartReservation | None:
         return active.release_audio_pass(batch, audio, handoff=handoff)
 
     def wait_for_pending_episode(episode_id: int) -> bool:
@@ -4586,7 +4587,7 @@ def start_audio_pass(
     def work() -> None:
         failures: dict[int, str] = {}
         fallback_groups: dict[str, list[int]] = {}
-        reserved = False
+        reserved_slot: StartReservation | None = None
         with sonarr_sync.on_coordinator(None if is_default else active):
             try:
                 while True:
@@ -4597,7 +4598,7 @@ def start_audio_pass(
                             fallback.update(audio.whole)
                             for episode_id, language in fallback.items():
                                 fallback_groups.setdefault(language, []).append(episode_id)
-                            reserved = release(handoff=bool(fallback_groups))
+                            reserved_slot = release(handoff=bool(fallback_groups))
                             break
                         episode_id, language, force_add = audio.pending.popleft()
                     if not wait_for_pending_episode(episode_id):
@@ -4648,23 +4649,30 @@ def start_audio_pass(
                 with active.jobs_lock:
                     if passes.get(batch) is audio:
                         release()
-            previous = None
-            for language, ids in fallback_groups.items():
-                if is_default:
-                    previous = launch_audio_fallback(batch, ids, audio=language, reserved=reserved, after=previous)
-                else:
-                    previous = launch_audio_fallback(
-                        batch, ids, audio=language, reserved=reserved, after=previous, coordinator=active
-                    )
-                reserved = False
+            with ExitStack() as fallback_stack:
+                if reserved_slot is not None:
+                    fallback_stack.enter_context(reserved_slot)
+                previous = None
+                for language, ids in fallback_groups.items():
+                    if is_default:
+                        previous = launch_audio_fallback(
+                            batch, ids, audio=language, reserved=reserved_slot, after=previous
+                        )
+                    else:
+                        previous = launch_audio_fallback(
+                            batch, ids, audio=language, reserved=reserved_slot, after=previous, coordinator=active
+                        )
+                    reserved_slot = None
 
     audio = AudioPass(work)
     audio.pending.extend((episode_id, lang, anyway) for episode_id in episode_ids)
-    active.register_audio_pass(batch, audio)
+    if not active.register_audio_pass(batch, audio, reservation=reserved_slot):
+        return None
     try:
         audio.thread.start()
-    except RuntimeError:
-        release()
+    except Exception:
+        if passes.get(batch) is audio:
+            release()
         raise
     return audio.thread
 
@@ -4674,32 +4682,38 @@ def launch_audio_fallback(
     episode_ids: list[int],
     *,
     audio: str,
-    reserved: bool,
+    reserved: StartReservation | bool | None,
     after: threading.Thread | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> threading.Thread | None:
     is_default = _is_default_coord(coordinator)
     active = sonarr_sync.COORDINATOR if is_default else coordinator
     assert active is not None
+    slot = reserved if isinstance(reserved, StartReservation) else None
+    has_reserved = bool(reserved)
     worker = None
-    try:
-        coord_kw = {} if is_default else {"coordinator": active}
-        worker = run_sync(
-            episode_ids,
-            replace=True,
-            kind="upgrade",
-            audio=audio,
-            batch=batch,
-            reserved_start=batch if reserved else None,
-            after=after,
-            **coord_kw,
-        )
-        if isinstance(worker, jobs.Refused):
-            raise admission_refusal(worker)
-        return worker
-    finally:
-        if reserved and not isinstance(worker, threading.Thread):
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
+    with ExitStack() as stack:
+        if slot is not None:
+            stack.enter_context(slot)
+        try:
+            coord_kw = {} if is_default else {"coordinator": active}
+            worker = run_sync(
+                episode_ids,
+                replace=True,
+                kind="upgrade",
+                audio=audio,
+                batch=batch,
+                reserved_start=batch if has_reserved else None,
+                reserved_slot=slot,
+                after=after,
+                **coord_kw,
+            )
+            if isinstance(worker, jobs.Refused):
+                raise admission_refusal(worker)
+            return worker
+        finally:
+            if reserved is True and not isinstance(worker, threading.Thread):
+                (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
 
 
 async def confirm_audio(request):
@@ -4715,87 +4729,102 @@ async def confirm_audio(request):
         store = _coord_store(coord)
         upgrades_path = _coord_upgrades_file(coord)
         passes = coord.audio_passes
-        reserved = False
+        reserved_slot: StartReservation | None = None
         batch = None
         want = ""
         try:
-            with coord.upgrades_lock:
-                with coord.jobs_lock:
-                    waiting = waiting_audio_child(store.load(), episode_id)
-                    watched = read_json(upgrades_path, {})
-                    if waiting is not None:
-                        owner, child = waiting
-                        if not durable_audio_question(owner, child, watched, episode_id):
+            with ExitStack() as stack:
+                with coord.upgrades_lock:
+                    with coord.jobs_lock:
+                        waiting = waiting_audio_child(store.load(), episode_id)
+                        watched = read_json(upgrades_path, {})
+                        if waiting is not None:
+                            owner, child = waiting
+                            if not durable_audio_question(owner, child, watched, episode_id):
+                                with sonarr_sync.on_coordinator(None if is_default else coord):
+                                    sonarr_sync.close_question(f"audio:{episode_id}")
+                                raise web.HTTPNotFound(text="That episode no longer waits for an answer")
+                            options = owner.request.options_for_item(child.request.id)
+                            want = options.get("audio") or owner.request.effective_options.get("audio")
+                            if not isinstance(want, str) or not (want := want.strip()):
+                                raise web.HTTPConflict(text="That episode no longer waits for an answer")
+                            batch = owner.id
+                            if batch not in coord.running_jobs:
+                                reserved_slot = coord.reserve_start_handle(batch, _capacity_limit_for(coord))
+                                if reserved_slot is None:
+                                    raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
+                                stack.enter_context(reserved_slot)
+                            staged = (
+                                store.stage_audio_fallback(batch, [episode_id])
+                                if choice == "whole"
+                                else store.stage_confirmed_audio(batch, episode_id, want)
+                            )
+                            if not staged:
+                                raise web.HTTPConflict(text="That episode no longer waits for an answer")
+                            if is_default:
+                                dismiss_audio_question(watched, episode_id)
+                            else:
+                                dismiss_audio_question(watched, episode_id, coordinator=coord)
+                            if choice == "add":
+                                if is_default:
+                                    started = start_audio_pass(
+                                        [episode_id],
+                                        want,
+                                        batch=batch,
+                                        anyway=True,
+                                        reserved_slot=reserved_slot,
+                                    )
+                                else:
+                                    started = start_audio_pass(
+                                        [episode_id],
+                                        want,
+                                        batch=batch,
+                                        anyway=True,
+                                        reserved_slot=reserved_slot,
+                                        coordinator=coord,
+                                    )
+                                if started is None:
+                                    raise web.HTTPConflict(text="Could not start audio pass for this job")
+                                reserved_slot = None
+                                return
+                            if audio := passes.get(batch):
+                                audio.whole[episode_id] = want
+                                return
+                    if batch is None:
+                        if not audio_confirmation_pending(watched, episode_id):
                             with sonarr_sync.on_coordinator(None if is_default else coord):
                                 sonarr_sync.close_question(f"audio:{episode_id}")
                             raise web.HTTPNotFound(text="That episode no longer waits for an answer")
-                        options = owner.request.options_for_item(child.request.id)
-                        want = options.get("audio") or owner.request.effective_options.get("audio")
-                        if not isinstance(want, str) or not (want := want.strip()):
-                            raise web.HTTPConflict(text="That episode no longer waits for an answer")
-                        batch = owner.id
-                        if batch not in coord.running_jobs:
-                            reserve = sonarr_sync.reserve_start if is_default else coord.reserve_start
-                            if not reserve(batch, _capacity_limit_for(coord)):
-                                raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
-                            reserved = True
-                        staged = (
-                            store.stage_audio_fallback(batch, [episode_id])
-                            if choice == "whole"
-                            else store.stage_confirmed_audio(batch, episode_id, want)
-                        )
-                        if not staged:
-                            raise web.HTTPConflict(text="That episode no longer waits for an answer")
+                        want = watched[str(episode_id)]["want"]
+                        if choice == "whole":
+                            coord_kw = {} if is_default else {"coordinator": coord}
+                            result = run_sync([episode_id], replace=True, kind="upgrade", audio=want, **coord_kw)
+                            if isinstance(result, jobs.Refused):
+                                raise admission_refusal(result)
                         if is_default:
                             dismiss_audio_question(watched, episode_id)
                         else:
                             dismiss_audio_question(watched, episode_id, coordinator=coord)
-                        if choice == "add":
-                            if is_default:
-                                start_audio_pass([episode_id], want, batch=batch, anyway=True)
-                            else:
-                                start_audio_pass([episode_id], want, batch=batch, anyway=True, coordinator=coord)
-                            reserved = False
-                            return
-                        if audio := passes.get(batch):
-                            audio.whole[episode_id] = want
-                            return
-                if batch is None:
-                    if not audio_confirmation_pending(watched, episode_id):
-                        with sonarr_sync.on_coordinator(None if is_default else coord):
-                            sonarr_sync.close_question(f"audio:{episode_id}")
-                        raise web.HTTPNotFound(text="That episode no longer waits for an answer")
-                    want = watched[str(episode_id)]["want"]
-                    if choice == "whole":
-                        coord_kw = {} if is_default else {"coordinator": coord}
-                        result = run_sync([episode_id], replace=True, kind="upgrade", audio=want, **coord_kw)
-                        if isinstance(result, jobs.Refused):
-                            raise admission_refusal(result)
+                if batch is not None:
                     if is_default:
-                        dismiss_audio_question(watched, episode_id)
+                        launch_audio_fallback(batch, [episode_id], audio=want, reserved=reserved_slot)
                     else:
-                        dismiss_audio_question(watched, episode_id, coordinator=coord)
-            if batch is not None:
-                if is_default:
-                    launch_audio_fallback(batch, [episode_id], audio=want, reserved=reserved)
-                else:
-                    launch_audio_fallback(batch, [episode_id], audio=want, reserved=reserved, coordinator=coord)
-                reserved = False
-            elif choice == "add":
-                if is_default:
-                    threading.Thread(target=add_or_download, args=(episode_id, want, True), daemon=True).start()
-                else:
+                        launch_audio_fallback(
+                            batch, [episode_id], audio=want, reserved=reserved_slot, coordinator=coord
+                        )
+                    reserved_slot = None
+                elif choice == "add":
+                    if is_default:
+                        threading.Thread(target=add_or_download, args=(episode_id, want, True), daemon=True).start()
+                    else:
 
-                    def _run_add(ep_id: int, lang: str, anyway: bool) -> None:
-                        with sonarr_sync.on_coordinator(coord):
-                            add_or_download(ep_id, lang, anyway, coordinator=coord)
+                        def _run_add(ep_id: int, lang: str, anyway: bool) -> None:
+                            with sonarr_sync.on_coordinator(coord):
+                                add_or_download(ep_id, lang, anyway, coordinator=coord)
 
-                    threading.Thread(target=_run_add, args=(episode_id, want, True), daemon=True).start()
+                        threading.Thread(target=_run_add, args=(episode_id, want, True), daemon=True).start()
         except jobs.JobStoreError:
             raise admission_refusal(jobs.ADMISSION_PERSISTENCE_FAILURE) from None
-        finally:
-            if reserved and batch is not None:
-                (sonarr_sync.release_reserved_start if is_default else coord.release_reserved_start)(batch)
 
     await _run_ui_sync(answer)
     return web.json_response({"ok": True})
@@ -7326,10 +7355,9 @@ async def pause_job(request):
         if pausing or coord.pause_all_active:
             do_pause(batch, pausing)
             return
-        reserved = False
-        handoff = False
-        try:
+        with ExitStack() as stack:
             current = get_store().get_job(batch)
+            slot: StartReservation | None = None
             if (
                 current is not None
                 and current.state in jobs.ACTIVE_JOB_STATES
@@ -7339,41 +7367,36 @@ async def pause_job(request):
                     or _durable_record_groups(current, None, set(), coordinator=None if is_default else coord)[0]
                 )
             ):
-                with coord.jobs_lock:
-                    if not coord.has_worker_or_reservation(batch):
-                        reserve = sonarr_sync.reserve_start if is_default else coord.reserve_start
-                        if not reserve(batch, _capacity_limit_for(coord)):
-                            raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
-                        reserved = True
+                status, slot = coord.claim_resume_slot(batch, limit=_capacity_limit_for(coord))
+                if status == "capacity":
+                    raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
+                if slot is not None:
+                    stack.enter_context(slot)
             do_pause(batch, False)
             if not coord.pause_all_active:
                 updated = get_store().get_job(batch)
                 if (
                     updated is not None
                     and updated.state in ("waiting", "running")
-                    and not coord.has_worker_or_reservation(batch, allow_reserved=batch if reserved else None)
+                    and not coord.has_worker_or_reservation(batch, allow_reserved=slot)
                     and (
                         updated.request.direct
                         or _durable_record_groups(updated, None, set(), coordinator=None if is_default else coord)[0]
                     )
                 ):
-                    handoff = reserved
                     if is_default:
                         launch_durable_records(
                             (updated,),
                             mark_paused=False,
-                            reserved_batch=batch if reserved else None,
+                            reserved_slot=slot,
                         )
                     else:
                         launch_durable_records(
                             (updated,),
                             mark_paused=False,
-                            reserved_batch=batch if reserved else None,
+                            reserved_slot=slot,
                             coordinator=coord,
                         )
-        finally:
-            if reserved and not handoff:
-                (sonarr_sync.release_reserved_start if is_default else coord.release_reserved_start)(batch)
 
     await _run_ui_sync(apply)
     return web.json_response({"paused": batch in coord.paused_jobs})
@@ -8125,6 +8148,7 @@ def run_sync(
     *,
     after: threading.Thread | None = None,
     reserved_start: str | None = None,
+    reserved_slot: StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> threading.Thread | jobs.Refused | None:
     """A sync in the background: every missing episode, or the ones given. Each episode has
@@ -8220,8 +8244,6 @@ def run_sync(
                         flush=True,
                     )
         finally:
-            if batch:
-                (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
             now_ts = datetime.now(timezone.utc)
             active.last_sync = now_ts
             if is_default:
@@ -8230,14 +8252,15 @@ def run_sync(
                 last_sync = now_ts
                 clear_sonarr_series_cache()
 
-    thread = threading.Thread(target=work, daemon=True)
-    try:
-        thread.start()
-    except RuntimeError:
-        if batch:
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
-        raise
-    active.track_sync_thread(thread, whole_sync=episode_ids is None)
+    thread = active.start_sync_worker(
+        batch,
+        work,
+        whole_sync=episode_ids is None,
+        reservation=reserved_slot,
+        adopt_reservation=after is None,
+    )
+    if thread is None:
+        return None
     if is_default and COORDINATOR is not active:
         COORDINATOR.track_sync_thread(thread, whole_sync=episode_ids is None)
     return thread
@@ -11998,22 +12021,32 @@ def admit_download(
     )
 
 
-def start_admitted_direct_download(result: jobs.Added, *, coordinator: JobCoordinator | None = None) -> None:
+def start_admitted_direct_download(
+    result: jobs.Added,
+    *,
+    reserved_slot: StartReservation | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> bool:
     is_default = _is_default_coord(coordinator)
     active = sonarr_sync.COORDINATOR if is_default else coordinator
     assert active is not None
     try:
+        start_kw = {"reservation": reserved_slot} if reserved_slot is not None else {}
         thread = (
-            sonarr_sync.start_direct_worker(result.job_id)
+            sonarr_sync.start_direct_worker(result.job_id, **start_kw)
             if is_default
-            else sonarr_sync.start_direct_worker(result.job_id, coordinator=active)
+            else sonarr_sync.start_direct_worker(result.job_id, coordinator=active, **start_kw)
         )
         if thread is not None:
             active.track_sync_thread(thread)
             if is_default and COORDINATOR is not active:
                 COORDINATOR.track_sync_thread(thread)
+        return thread is not None
     finally:
-        (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
+        if reserved_slot is not None:
+            reserved_slot.release()
+        else:
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
 
 
 def start_admitted_download(
@@ -16502,7 +16535,7 @@ async def security_headers(request, response):
 def _batch_has_worker_or_reservation(
     batch: str,
     *,
-    allow_reserved: str | None = None,
+    allow_reserved: str | StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> bool:
     active = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
@@ -16554,7 +16587,7 @@ def launch_durable_records(
     records: Sequence[jobs.DownstreamJob],
     *,
     mark_paused: bool = True,
-    reserved_batch: str | None = None,
+    reserved_slot: StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> int:
     is_default = _is_default_coord(coordinator)
@@ -16567,138 +16600,140 @@ def launch_durable_records(
     grouped_jobs = []
     watched = None
     answered_audio: set[int] = set()
-    pending_reservation = reserved_batch
-    try:
-        for record in records:
-            if record.state not in jobs.ACTIVE_JOB_STATES:
-                continue
-            if mark_paused and (record.state == "paused" or active.pause_all_active):
-                active.paused_jobs.add(record.id)
-            if _batch_has_worker_or_reservation(record.id, allow_reserved=reserved_batch, **coord_kw):
-                continue
-            if record.request.direct:
-                start_admitted_direct_download(jobs.Added(record.id), **coord_kw)
-                count += sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
-                continue
-            effective = record.request.runtime_options()
-            if isinstance(override := effective.get("options"), dict):
-                active.job_options[record.id] = override
-            groups, watched = _durable_record_groups(record, watched, answered_audio, **coord_kw)
-            if groups:
-                first_kind = groups[0][0].get("kind")
-                if first_kind != "audio_add":
-                    if is_default:
-                        sonarr_sync.number_job(record.id, first_kind == "retry")
-                    else:
-                        active.number_job(record.id, retry=first_kind == "retry")
-                grouped_jobs.append((record.id, groups))
-        if answered_audio:
-            with active.upgrades_lock:
-                watched = read_json(upgrades_path, {})
-                for episode_id in answered_audio:
-                    (watched.get(str(episode_id)) or {}).pop("asked", None)
-                write_atomic(upgrades_path, json.dumps(watched))
-            with sonarr_sync.on_coordinator(None if is_default else active):
-                for episode_id in answered_audio:
-                    sonarr_sync.close_question(f"audio:{episode_id}")
-        for batch, groups in grouped_jobs:
-            holds_reservation = batch == pending_reservation
-            if holds_reservation:
-                pending_reservation = None
-            previous = None
-            try:
-                if _batch_has_worker_or_reservation(
-                    batch, allow_reserved=batch if holds_reservation else None, **coord_kw
-                ):
-                    continue
-                audio_groups = [(group, ids) for group, ids in groups if group.get("kind") == "audio_add"]
-                if audio_groups:
-                    with active.jobs_lock:
-                        if _batch_has_worker_or_reservation(
-                            batch, allow_reserved=batch if holds_reservation else None, **coord_kw
-                        ):
-                            continue
-                        for group, ids in audio_groups:
-                            previous = start_audio_pass(
-                                ids,
-                                group["audio"],
-                                batch=batch,
-                                anyway=group.get("anyway") is True,
-                                **coord_kw,
-                            )
-                            holds_reservation = False
-                            count += len(ids)
-                        whole_group = {
-                            "sonarr": None,
-                            "kind": "upgrade",
-                            "replace": True,
-                        }
-                        remaining_groups = []
-                        for group, ids in groups:
-                            language = group.get("audio") or ""
-                            if group == whole_group or group == {
-                                **whole_group,
-                                "audio": language,
-                            }:
-                                passes[batch].whole.update(dict.fromkeys(ids, language))
-                                count += len(ids)
-                            else:
-                                remaining_groups.append((group, ids))
-                        groups = remaining_groups
-                for group, ids in groups:
-                    if group.get("kind") == "audio_add":
+    for record in records:
+        if record.state not in jobs.ACTIVE_JOB_STATES:
+            continue
+        if mark_paused and (record.state == "paused" or active.pause_all_active):
+            active.paused_jobs.add(record.id)
+        record_slot = reserved_slot if reserved_slot is not None and reserved_slot.batch == record.id else None
+        if _batch_has_worker_or_reservation(record.id, allow_reserved=record_slot, **coord_kw):
+            continue
+        if record.request.direct:
+            with ExitStack() as direct_stack:
+                direct_slot = record_slot
+                if direct_slot is None:
+                    direct_slot = active.claim_launch_slot(record.id)
+                    if direct_slot is None:
                         continue
-                    if previous is None and not holds_reservation:
-                        if not active.try_claim_launch_reservation(batch):
+                    direct_stack.enter_context(direct_slot)
+                if start_admitted_direct_download(jobs.Added(record.id), reserved_slot=direct_slot, **coord_kw):
+                    count += sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
+            continue
+        effective = record.request.runtime_options()
+        if isinstance(override := effective.get("options"), dict):
+            active.job_options[record.id] = override
+        groups, watched = _durable_record_groups(record, watched, answered_audio, **coord_kw)
+        if groups:
+            first_kind = groups[0][0].get("kind")
+            if first_kind != "audio_add":
+                if is_default:
+                    sonarr_sync.number_job(record.id, first_kind == "retry")
+                else:
+                    active.number_job(record.id, retry=first_kind == "retry")
+            grouped_jobs.append((record.id, groups))
+    if answered_audio:
+        with active.upgrades_lock:
+            watched = read_json(upgrades_path, {})
+            for episode_id in answered_audio:
+                (watched.get(str(episode_id)) or {}).pop("asked", None)
+            write_atomic(upgrades_path, json.dumps(watched))
+        with sonarr_sync.on_coordinator(None if is_default else active):
+            for episode_id in answered_audio:
+                sonarr_sync.close_question(f"audio:{episode_id}")
+    for batch, groups in grouped_jobs:
+        with ExitStack() as batch_stack:
+            slot = reserved_slot if reserved_slot is not None and reserved_slot.batch == batch else None
+            if slot is not None:
+                batch_stack.enter_context(slot)
+            previous = None
+            if _batch_has_worker_or_reservation(batch, allow_reserved=slot, **coord_kw):
+                continue
+            audio_groups = [(group, ids) for group, ids in groups if group.get("kind") == "audio_add"]
+            if audio_groups:
+                with active.jobs_lock:
+                    if _batch_has_worker_or_reservation(batch, allow_reserved=slot, **coord_kw):
+                        continue
+                    for group, ids in audio_groups:
+                        previous = start_audio_pass(
+                            ids,
+                            group["audio"],
+                            batch=batch,
+                            anyway=group.get("anyway") is True,
+                            reserved_slot=slot,
+                            **coord_kw,
+                        )
+                        if previous is None:
                             break
-                        holds_reservation = True
-                    extra_kw = {"extra": extra} if isinstance(extra := group.get("extra"), dict) else {}
-                    service_kw = (
-                        {"service": svc}
-                        if isinstance(raw_svc := group.get("service"), str) and (svc := raw_svc.strip())
-                        else {}
+                        slot = None
+                        count += len(ids)
+                    if previous is None:
+                        continue
+                    whole_group = {
+                        "sonarr": None,
+                        "kind": "upgrade",
+                        "replace": True,
+                    }
+                    remaining_groups = []
+                    for group, ids in groups:
+                        language = group.get("audio") or ""
+                        if group == whole_group or group == {
+                            **whole_group,
+                            "audio": language,
+                        }:
+                            passes[batch].whole.update(dict.fromkeys(ids, language))
+                            count += len(ids)
+                        else:
+                            remaining_groups.append((group, ids))
+                    groups = remaining_groups
+            for group, ids in groups:
+                if group.get("kind") == "audio_add":
+                    continue
+                if previous is None and slot is None:
+                    slot = active.claim_launch_slot(batch)
+                    if slot is None:
+                        break
+                    batch_stack.enter_context(slot)
+                extra_kw = {"extra": extra} if isinstance(extra := group.get("extra"), dict) else {}
+                service_kw = (
+                    {"service": svc}
+                    if isinstance(raw_svc := group.get("service"), str) and (svc := raw_svc.strip())
+                    else {}
+                )
+                if previous is not None:
+                    started = run_sync(
+                        ids,
+                        replace=group.get("replace") is True,
+                        kind=group.get("kind") or "manual",
+                        numbering=group.get("numbering"),
+                        batch=batch,
+                        sonarr=group.get("sonarr") or "",
+                        proxy=group.get("proxy") or "",
+                        video=group.get("video"),
+                        audio=group.get("audio") or "",
+                        after=previous,
+                        **extra_kw,
+                        **service_kw,
+                        **coord_kw,
                     )
-                    if previous is not None:
-                        started = run_sync(
-                            ids,
-                            replace=group.get("replace") is True,
-                            kind=group.get("kind") or "manual",
-                            numbering=group.get("numbering"),
-                            batch=batch,
-                            sonarr=group.get("sonarr") or "",
-                            proxy=group.get("proxy") or "",
-                            video=group.get("video"),
-                            audio=group.get("audio") or "",
-                            after=previous,
-                            **extra_kw,
-                            **service_kw,
-                            **coord_kw,
-                        )
-                    else:
-                        started = run_sync(
-                            ids,
-                            replace=group.get("replace") is True,
-                            kind=group.get("kind") or "manual",
-                            numbering=group.get("numbering"),
-                            batch=batch,
-                            sonarr=group.get("sonarr") or "",
-                            proxy=group.get("proxy") or "",
-                            video=group.get("video"),
-                            audio=group.get("audio") or "",
-                            **extra_kw,
-                            **service_kw,
-                            **coord_kw,
-                        )
-                    if holds_reservation and run_sync is _durable_run_sync and isinstance(started, threading.Thread):
-                        holds_reservation = False
-                    previous = started if isinstance(started, threading.Thread) else None
-                    count += len(ids)
-            finally:
-                if holds_reservation:
-                    (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
-    finally:
-        if pending_reservation:
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(pending_reservation)
+                else:
+                    slot_kw = {"reserved_slot": slot} if slot is not None else {}
+                    started = run_sync(
+                        ids,
+                        replace=group.get("replace") is True,
+                        kind=group.get("kind") or "manual",
+                        numbering=group.get("numbering"),
+                        batch=batch,
+                        sonarr=group.get("sonarr") or "",
+                        proxy=group.get("proxy") or "",
+                        video=group.get("video"),
+                        audio=group.get("audio") or "",
+                        **slot_kw,
+                        **extra_kw,
+                        **service_kw,
+                        **coord_kw,
+                    )
+                previous = started if isinstance(started, threading.Thread) else None
+                count += len(ids)
     return count
 
 

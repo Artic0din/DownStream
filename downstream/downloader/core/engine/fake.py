@@ -205,6 +205,25 @@ class FakeJobs:
         self.inputs: list[tuple[str, str]] = []
         self._seq = 0
 
+    @staticmethod
+    def _effective_owner(policy: KeyPolicy | None) -> str:
+        return policy.owner_key if policy is not None else "anonymous"
+
+    def _owns(self, job: dict[str, Any], policy: KeyPolicy | None) -> bool:
+        owner = job.get("owner_key")
+        return owner is None or owner == self._effective_owner(policy)
+
+    @staticmethod
+    def _public_job(job: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in job.items() if k != "owner_key"}
+
+    def _next_job_id(self) -> str:
+        while True:
+            self._seq += 1
+            candidate = f"fake-job-{self._seq}"
+            if candidate not in self.jobs:
+                return candidate
+
     async def start(
         self,
         service: str,
@@ -219,8 +238,7 @@ class FakeJobs:
         )
         if res is not _UNSET:
             return res
-        self._seq += 1
-        job_id = f"fake-job-{self._seq}"
+        job_id = self._next_job_id()
         created = datetime.now(UTC).isoformat()
         self.jobs[job_id] = {
             "job_id": job_id,
@@ -229,6 +247,7 @@ class FakeJobs:
             "status": "queued",
             "created_time": created,
             "parameters": dict(options or {}),
+            "owner_key": self._effective_owner(policy),
         }
         return JobStarted(job_id=job_id, status="queued", created_time=created)
 
@@ -253,12 +272,12 @@ class FakeJobs:
         )
         if res is not _UNSET:
             return res
-        items = list(self.jobs.values())
+        items = [j for j in self.jobs.values() if self._owns(j, policy)]
         if status:
             items = [j for j in items if j.get("status") == status]
         if service:
             items = [j for j in items if j.get("service") == service]
-        return items
+        return [self._public_job(j) for j in items]
 
     async def get(
         self,
@@ -269,9 +288,9 @@ class FakeJobs:
         res = self._core.record("jobs.get", job_id, policy=policy)
         if res is not _UNSET:
             return res
-        if job_id not in self.jobs:
+        if job_id not in self.jobs or not self._owns(self.jobs[job_id], policy):
             raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
-        return dict(self.jobs[job_id])
+        return self._public_job(self.jobs[job_id])
 
     async def cancel(
         self,
@@ -282,7 +301,7 @@ class FakeJobs:
         res = self._core.record("jobs.cancel", job_id, policy=policy)
         if res is not _UNSET:
             return res
-        if job_id not in self.jobs:
+        if job_id not in self.jobs or not self._owns(self.jobs[job_id], policy):
             raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
         job = self.jobs[job_id]
         if job.get("status") in ("completed", "failed", "cancelled"):
@@ -301,7 +320,7 @@ class FakeJobs:
         res = self._core.record("jobs.submit_input", job_id, response, policy=policy)
         if res is not _UNSET:
             return
-        if job_id not in self.jobs:
+        if job_id not in self.jobs or not self._owns(self.jobs[job_id], policy):
             raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
         if response is None:
             raise EngineError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
@@ -315,10 +334,46 @@ class FakeJobs:
         res = self._core.record("jobs.clear_finished", policy=policy)
         if res is not _UNSET:
             return res
-        finished = [jid for jid, job in self.jobs.items() if job.get("status") in ("completed", "failed", "cancelled")]
+        finished = [
+            jid
+            for jid, job in self.jobs.items()
+            if self._owns(job, policy) and job.get("status") in ("completed", "failed", "cancelled")
+        ]
         for jid in finished:
             del self.jobs[jid]
         return len(finished)
+
+    async def retry(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> JobStarted:
+        res = self._core.record("jobs.retry", job_id, policy=policy)
+        if res is not _UNSET:
+            return res
+        if job_id not in self.jobs or not self._owns(self.jobs[job_id], policy):
+            raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+        job = self.jobs[job_id]
+        effective_owner = self._effective_owner(policy)
+        if job.get("status") not in ("completed", "failed", "cancelled"):
+            raise EngineError(
+                APIErrorCode.CONFLICT,
+                "Only completed, failed, or cancelled jobs can be retried",
+                details={"job_id": job_id, "status": job.get("status")},
+            )
+        new_id = self._next_job_id()
+        created = datetime.now(UTC).isoformat()
+        self.jobs[new_id] = {
+            "job_id": new_id,
+            "service": job["service"],
+            "title_id": job["title_id"],
+            "status": "queued",
+            "created_time": created,
+            "parameters": dict(job.get("parameters") or {}),
+            "owner_key": effective_owner,
+        }
+        return JobStarted(job_id=new_id, status="queued", created_time=created)
 
 
 class FakeAuth:

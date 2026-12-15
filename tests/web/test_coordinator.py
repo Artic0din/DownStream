@@ -2157,3 +2157,214 @@ def test_an_isolated_coordinator_guards_its_config_and_logouts_with_its_own_lock
     closed = real_read(coord.logged_out_file(), {})
     assert {first.rpartition(".")[2], second.rpartition(".")[2]} <= set(closed)
     assert not web.LOGGED_OUT_FILE.exists()
+
+
+def test_coordinator_slot_reservations_and_worker_start_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine(), capacity_limit=1)
+
+    # claim_resume_slot releases on scope exit if not adopted, and reports capacity when full.
+    status, slot = coord.claim_resume_slot("batch-a")
+    assert status == "reserved" and slot is not None
+    assert "batch-a" in coord.reserved_starts
+    assert coord.claim_resume_slot("batch-a") == ("already_active", None)
+    assert coord.claim_resume_slot("batch-b") == ("capacity", None)
+    slot.release()
+    assert "batch-a" not in coord.reserved_starts
+
+    # start_sync_worker adopts the reservation and releases it when the thread fails to start or finishes.
+    status, slot = coord.claim_resume_slot("batch-a")
+    assert status == "reserved" and slot is not None
+    real_thread = threading.Thread
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", FailingThread)
+    with slot, pytest.raises(RuntimeError, match="can't start"):
+        coord.start_sync_worker("batch-a", lambda: None, reservation=slot)
+    assert "batch-a" not in coord.reserved_starts
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", real_thread)
+    launch_slot = coord.claim_launch_slot("batch-b")
+    assert launch_slot is not None
+    entered = threading.Event()
+    release_run = threading.Event()
+
+    def target() -> None:
+        entered.set()
+        assert release_run.wait(5)
+
+    with launch_slot:
+        thread = coord.start_sync_worker("batch-b", target, reservation=launch_slot)
+        assert entered.wait(5)
+        assert "batch-b" in coord.reserved_starts
+    # Leaving launch_slot context after adoption does not clear reserved_starts while worker is starting.
+    assert "batch-b" in coord.reserved_starts
+    release_run.set()
+    thread.join(5)
+    assert "batch-b" not in coord.reserved_starts
+
+    # start_direct_worker rolls back worker/slot state when thread creation fails and deduplicates active workers.
+    req = jobs.DirectDownloadRequest("NF", "title-1", (jobs.DirectItemRequest("item-1", None, "Film"),))
+    batch = coord.job_store().admit(req.to_normalized_request(tmp_path)).job_id
+    worker = {"kind": "direct", "episodes": [], "stubs": {}, "closed": False}
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", FailingThread)
+    with pytest.raises(RuntimeError, match="can't start"):
+        coord.start_direct_worker(batch, worker, lambda: None)
+    assert batch not in coord.running_jobs
+    assert batch not in coord.batch_jobs
+    assert batch not in coord.reserved_starts
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", real_thread)
+    direct_entered = threading.Event()
+    direct_release = threading.Event()
+
+    def direct_target() -> None:
+        direct_entered.set()
+        assert direct_release.wait(5)
+        with coord.jobs_lock:
+            coord.unregister_direct_worker(batch)
+
+    direct_thread = coord.start_direct_worker(batch, worker, direct_target)
+    assert direct_thread is not None
+    assert direct_entered.wait(5)
+    assert coord.start_direct_worker(batch, worker, direct_target) is None
+    direct_release.set()
+    direct_thread.join(5)
+    assert batch not in coord.running_jobs
+    assert batch not in coord.batch_jobs
+    status, slot = coord.claim_resume_slot(batch)
+    assert status == "reserved" and slot is not None
+    slot.release()
+
+
+def test_start_sync_worker_cleanup_does_not_clear_newer_reservation(tmp_path: Path):
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine(), capacity_limit=2)
+    batch = "batch-race"
+    first_slot = coord.claim_launch_slot(batch)
+    assert first_slot is not None
+
+    worker_unregistered = threading.Event()
+    allow_exit = threading.Event()
+
+    def target() -> None:
+        worker = {"kind": "manual", "episodes": [], "stubs": {}, "closed": False}
+        coord.register_batch_worker(batch, worker)
+        coord.unregister_batch_worker(batch, worker)
+        worker_unregistered.set()
+        assert allow_exit.wait(5)
+
+    with first_slot:
+        thread = coord.start_sync_worker(batch, target, reservation=first_slot)
+
+    assert worker_unregistered.wait(5)
+    second_slot = coord.claim_launch_slot(batch)
+    assert second_slot is not None
+    assert batch in coord.reserved_starts
+
+    allow_exit.set()
+    thread.join(5)
+    assert batch in coord.reserved_starts
+    second_slot.release()
+    assert batch not in coord.reserved_starts
+
+
+def test_thread_constructor_failure_and_audio_handoff_handle_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from downstream.web.coordinator import AudioPass
+
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine(), capacity_limit=2)
+
+    class BrokenThreadInit:
+        def __init__(self, *args, **kwargs):
+            raise ValueError("thread init failed")
+
+    # Sync and direct worker launchers roll back when Thread() construction itself raises.
+    status, slot = coord.claim_resume_slot("batch-init")
+    assert status == "reserved" and slot is not None
+    with monkeypatch.context() as patch:
+        patch.setattr("downstream.web.coordinator.threading.Thread", BrokenThreadInit)
+        with slot, pytest.raises(ValueError, match="thread init failed"):
+            coord.start_sync_worker("batch-init", lambda: None, reservation=slot)
+        assert "batch-init" not in coord.reserved_starts
+
+        req = jobs.DirectDownloadRequest("NF", "title-init", (jobs.DirectItemRequest("item-1", None, "Film"),))
+        direct_batch = coord.job_store().admit(req.to_normalized_request(tmp_path)).job_id
+        worker = {"kind": "direct", "episodes": [], "stubs": {}, "closed": False}
+        with pytest.raises(ValueError, match="thread init failed"):
+            coord.start_direct_worker(direct_batch, worker, lambda: None)
+        assert direct_batch not in coord.running_jobs
+        assert direct_batch not in coord.batch_jobs
+        assert direct_batch not in coord.reserved_starts
+
+    # Audio handoff returns a scoped reservation handle whose late release preserves a newer reservation.
+    audio = AudioPass(lambda: None)
+    with coord.jobs_lock:
+        coord.register_audio_pass("batch-audio", audio)
+        handoff_slot = coord.release_audio_pass("batch-audio", audio, handoff=True)
+    assert handoff_slot is not None and "batch-audio" in coord.reserved_starts
+    with handoff_slot:
+        handoff_slot.release()
+        newer_slot = coord.claim_launch_slot("batch-audio")
+        assert newer_slot is not None
+        coord.release_reserved_start("batch-audio")
+    assert "batch-audio" in coord.reserved_starts
+    newer_slot.release()
+    assert "batch-audio" not in coord.reserved_starts
+
+    # Stale reservation handle is rejected before launching sync, direct, or audio workers, preserving slot2.
+    slot1 = coord.claim_launch_slot("batch-stale")
+    assert slot1 is not None
+    slot1.release()
+    slot2 = coord.claim_launch_slot("batch-stale")
+    assert slot2 is not None and "batch-stale" in coord.reserved_starts
+
+    assert coord.has_worker_or_reservation("batch-stale", allow_reserved=slot1) is True
+    assert coord.has_worker_or_reservation("batch-stale", allow_reserved=slot2) is False
+    ran = []
+    assert coord.start_sync_worker("batch-stale", lambda: ran.append(1), reservation=slot1) is None
+    assert ran == []
+    assert (
+        coord.start_direct_worker(
+            "batch-stale",
+            {"kind": "direct", "episodes": [], "stubs": {}, "closed": False},
+            lambda: None,
+            reservation=slot1,
+        )
+        is None
+    )
+    stale_audio = AudioPass(lambda: None)
+    with coord.jobs_lock:
+        assert coord.register_audio_pass("batch-stale", stale_audio, reservation=slot1) is False
+    # Handleless launchers and legacy release_reserved_start also preserve an active handle-owned reservation.
+    assert coord.start_sync_worker("batch-stale", lambda: ran.append(1)) is None
+    assert ran == []
+    assert (
+        coord.start_direct_worker(
+            "batch-stale",
+            {"kind": "direct", "episodes": [], "stubs": {}, "closed": False},
+            lambda: None,
+        )
+        is None
+    )
+    with coord.jobs_lock:
+        assert coord.register_audio_pass("batch-stale", stale_audio) is False
+    coord.release_reserved_start("batch-stale")
+    assert "batch-stale" not in coord.running_jobs
+    assert "batch-stale" not in coord.audio_passes
+    assert "batch-stale" in coord.reserved_starts
+    chained_entered = threading.Event()
+    chained = coord.start_sync_worker("batch-stale", lambda: chained_entered.set(), adopt_reservation=False)
+    assert chained is not None
+    chained.join(5)
+    assert chained_entered.is_set()
+    assert "batch-stale" in coord.reserved_starts
+    slot2.release()
+    assert "batch-stale" not in coord.reserved_starts
+    assert coord.reserve_start("batch-legacy") is True
+    coord.release_reserved_start("batch-legacy")
+    assert "batch-legacy" not in coord.reserved_starts

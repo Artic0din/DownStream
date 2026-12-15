@@ -20466,6 +20466,240 @@ def test_concurrent_resume_and_resume_all_do_not_duplicate_worker(tmp_path, monk
     assert not sync.reserved_starts
 
 
+def test_resume_reclaims_slot_after_thread_start_failure_or_unadopted_worker(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    from downstream.web import jobs
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    store = sync.job_store()
+    monkeypatch.setattr(web, "ASKED_AT_ONCE", 1)
+
+    batch = "20261021-121233-33d6d0"
+    item = jobs.episode_item(None, 5)
+    store.admit(jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"}), job_id=batch)
+    sync.pause_job(batch, True)
+
+    def make_app():
+        application = web.web.Application()
+        application.router.add_post("/api/jobs/{batch}/{action:pause|resume}", web.pause_job)
+        return application
+
+    # 1. A monkeypatched run_sync returning a dummy Thread does not leak a reserved slot.
+    async def drive():
+        async with TestClient(TestServer(make_app())) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(web, "run_sync", lambda ids, **kw: threading.Thread())
+                first = await asyncio.wait_for(client.post(f"/api/jobs/{batch}/resume"), timeout=3)
+            assert first.status == 200
+            assert not sync.reserved_starts
+
+            # 2. A real worker start failure releases the slot so a later resume succeeds.
+            sync.pause_job(batch, True)
+
+            class FailingThread:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def start(self):
+                    raise RuntimeError("thread limit reached")
+
+            with monkeypatch.context() as patch:
+                patch.setattr("downstream.web.coordinator.threading.Thread", FailingThread)
+                failed = await asyncio.wait_for(client.post(f"/api/jobs/{batch}/resume"), timeout=3)
+                assert failed.status == 500
+            assert not sync.reserved_starts
+
+            sync.pause_job(batch, True)
+            with monkeypatch.context() as patch:
+                patch.setattr(web, "run_sync", lambda ids, **kw: store.complete_child(batch, item.id) and None)
+                recovered = await asyncio.wait_for(client.post(f"/api/jobs/{batch}/resume"), timeout=3)
+                assert recovered.status == 200
+            assert not sync.reserved_starts
+            assert store.get_job(batch).state == "completed"
+
+    asyncio.run(drive())
+
+
+def test_launch_audio_fallback_cleanup_preserves_newer_reservation_after_handoff(tmp_path, monkeypatch):
+    from downstream.web import jobs
+    from downstream.web.coordinator import AudioPass
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    coord = web.sonarr_sync.COORDINATOR
+    batch = "20261021-121244-audio1"
+    audio = AudioPass(lambda: None)
+    with coord.jobs_lock:
+        coord.register_audio_pass(batch, audio)
+        handoff_slot = coord.release_audio_pass(batch, audio, handoff=True)
+    assert handoff_slot is not None and batch in coord.reserved_starts
+
+    def fake_run_sync(ids, **kw):
+        # Worker adopted and released handoff_slot, then a newer resume reserved the same batch before returning Refused.
+        handoff_slot.release()
+        newer_slot = coord.claim_launch_slot(batch)
+        assert newer_slot is not None
+        coord.release_reserved_start(batch)
+        return jobs.ADMISSION_CAPACITY_REFUSAL
+
+    monkeypatch.setattr(web, "run_sync", fake_run_sync)
+    with pytest.raises(web.web.HTTPException):
+        web.launch_audio_fallback(batch, [1], audio="en", reserved=handoff_slot, coordinator=coord)
+
+    assert batch in coord.reserved_starts
+    active_res = coord._active_reservations[batch]
+    active_res.release()
+
+    # Without an external replacement, a refused audio fallback releases its own handoff handle cleanly.
+    plain_slot = coord.claim_launch_slot(batch)
+    assert plain_slot is not None
+    monkeypatch.setattr(web, "run_sync", lambda ids, **kw: jobs.ADMISSION_CAPACITY_REFUSAL)
+    with pytest.raises(web.web.HTTPException):
+        web.launch_audio_fallback(batch, [1], audio="en", reserved=plain_slot, coordinator=coord)
+    assert batch not in coord.reserved_starts
+
+
+def test_start_audio_pass_thread_start_failure_does_not_deadlock(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    coord = web.sonarr_sync.COORDINATOR
+    batch = "20261021-121245-audio2"
+
+    class FailingAudioThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", FailingAudioThread)
+    with coord.jobs_lock, pytest.raises(RuntimeError, match="thread start failed"):
+        web.start_audio_pass([1], "en", batch=batch, anyway=True, coordinator=coord)
+    assert batch not in coord.audio_passes
+    assert batch not in coord.running_jobs
+
+
+def test_confirm_audio_raises_conflict_when_start_audio_pass_returns_none(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    coord = web.sonarr_sync.COORDINATOR
+    store = web._coord_store(coord)
+    batch = store.admit(
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 1),), {"kind": "audio_add", "audio": "fr"})
+    ).job_id
+    assert store.stage_audio_question(batch, 1, "fr") is True
+    upgrades = web._coord_upgrades_file(coord)
+    upgrades.write_text(json.dumps({"1": {"want": "fr", "asked": True}}))
+
+    monkeypatch.setattr(web, "start_audio_pass", lambda *a, **kw: None)
+    request = SimpleNamespace(
+        app={"coordinator": coord},
+        match_info={"episode_id": "1"},
+        json=AsyncMock(return_value={"choice": "add"}),
+    )
+    with pytest.raises(web.web.HTTPConflict):
+        asyncio.run(web.confirm_audio(request))
+    assert batch not in coord.reserved_starts
+
+
+def test_launch_durable_records_ignores_stale_reservation_handle(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    coord = sync.COORDINATOR
+    store = sync.job_store()
+
+    direct_req = jobs.DirectDownloadRequest("NF", "title-1", (jobs.DirectItemRequest("item-1", None, "Film"),))
+    direct_batch = store.admit(direct_req.to_normalized_request(tmp_path)).job_id
+    audio_batch = store.admit(
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 5),), {"kind": "audio_add", "audio": "en"})
+    ).job_id
+    sync_batch = store.admit(
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 6),), {"kind": "manual"})
+    ).job_id
+
+    for batch in (direct_batch, audio_batch, sync_batch):
+        stale = coord.claim_launch_slot(batch)
+        assert stale is not None
+        stale.release()
+        fresh = coord.claim_launch_slot(batch)
+        assert fresh is not None
+        record = store.get_job(batch)
+        assert record is not None
+        assert web.launch_durable_records((record,), mark_paused=False, reserved_slot=stale, coordinator=coord) == 0
+        assert batch not in coord.running_jobs
+        assert batch not in coord.audio_passes
+        assert batch in coord.reserved_starts
+        fresh.release()
+        assert batch not in coord.reserved_starts
+
+
+def test_launch_durable_records_mixed_audio_handoff_and_handleless_direct_claim(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    coord = sync.COORDINATOR
+    store = sync.job_store()
+
+    # 1. Mixed audio_add + whole-episode upgrade restore hands off the whole-episode group into AudioPass.whole.
+    mixed_batch = store.admit(
+        jobs.NormalizedJobRequest(
+            None,
+            None,
+            (jobs.episode_item(None, 5), jobs.episode_item(None, 6)),
+            {"kind": "audio_add", "audio": "en"},
+        )
+    ).job_id
+    assert store.stage_audio_fallback(mixed_batch, [6]) == [6]
+    mixed_record = store.get_job(mixed_batch)
+    assert mixed_record is not None
+
+    entered_audio = threading.Event()
+    release_audio = threading.Event()
+    recorded_whole: dict[int, str] = {}
+    sync_calls = []
+    monkeypatch.setattr(web, "run_sync", lambda *a, **kw: sync_calls.append((a, kw)))
+
+    def fake_add_audio(episode_id, want, force_add, coordinator=None):
+        entered_audio.set()
+        assert release_audio.wait(5)
+        with coord.jobs_lock:
+            recorded_whole.update(coord.audio_passes[mixed_batch].whole)
+        return "added"
+
+    monkeypatch.setattr(web, "try_add_audio", fake_add_audio)
+    launched = web.launch_durable_records((mixed_record,), mark_paused=False, coordinator=coord)
+    assert launched == 2
+    assert entered_audio.wait(5)
+    assert sync_calls == []
+    audio_thread = coord.audio_passes[mixed_batch].thread
+    release_audio.set()
+    audio_thread.join(5)
+    assert recorded_whole == {6: "en"}
+    assert len(sync_calls) == 1
+    assert sync_calls[0][0] == ([6],)
+    assert sync_calls[0][1]["kind"] == "upgrade"
+    assert sync_calls[0][1]["reserved_slot"] is not None
+
+    # 2. Handleless direct restore claims its own launch slot and skips if a concurrent claim wins first.
+    direct_req = jobs.DirectDownloadRequest("NF", "title-2", (jobs.DirectItemRequest("item-2", None, "Film 2"),))
+    direct_batch = store.admit(direct_req.to_normalized_request(tmp_path)).job_id
+    direct_record = store.get_job(direct_batch)
+    assert direct_record is not None
+
+    concurrent_slot = coord.claim_launch_slot(direct_batch)
+    assert concurrent_slot is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(web, "_batch_has_worker_or_reservation", lambda *a, **kw: False)
+        assert web.launch_durable_records((direct_record,), mark_paused=False, coordinator=coord) == 0
+    assert direct_batch not in coord.running_jobs
+    assert direct_batch in coord.reserved_starts
+    concurrent_slot.release()
+    assert direct_batch not in coord.reserved_starts
+
+
 def test_audio_add_retained_attempt_pauses_when_library_file_unavailable(tmp_path, monkeypatch):
     from pathlib import Path
     from downstream.web import jobs

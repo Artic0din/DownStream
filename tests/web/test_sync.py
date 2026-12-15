@@ -1390,10 +1390,11 @@ def test_a_download_with_its_own_proxy_uses_it_queued_episodes_too_and_leaves_th
     assert queued == ["nordvpn:fr"]  # the queued card keeps it, for a cancel then queue again
     assert asked[2] == (
         "S02E07",
-        "us",
+        None,
         True,
-    )  # the next download: the series' own options again
+    )  # the next download: the series' own options again (--no-proxy drops --proxy)
     assert config["series"][111]["options"]["--proxy"] == "us"  # the setup is never changed
+    assert config["series"][111]["options"]["--no-proxy"] is True
 
 
 def test_the_next_download_starts_while_the_one_before_is_imported(tmp_path, monkeypatch):
@@ -9540,6 +9541,102 @@ def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, mon
     assert sync.sign_in_params({"service": "MLT", "options": {"--profile": "own"}}, {}) == {"profile": "own"}
 
 
+@pytest.mark.parametrize(
+    "yaml_dl",
+    [{"no_proxy": True}, {"RTLP": {"no_proxy": True}}],
+    ids=["yaml-global-no-proxy", "yaml-service-no-proxy"],
+)
+def test_per_run_proxy_overrides_yaml_no_proxy_for_lookup_and_download(tmp_path, monkeypatch, yaml_dl):
+    sync = load(tmp_path, monkeypatch)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl=yaml_dl, cdm={}))
+    sync.set_engine(fake.sync())
+    asked = []
+
+    def download(payload, run=None):
+        asked.append({k: v for k, v in payload.items() if k in ("proxy", "no_proxy")})
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
+
+    monkeypatch.setattr(sync, "run_job_retrying", download)
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "notify_series", lambda *a, **k: None)
+
+    config = sync.read_file()
+    show = config["series"][111]
+    assert sync.serve_params({**show, "options": {"--proxy": "nordvpn:fr", "--no-proxy": False}}, config) == {
+        "proxy": "nordvpn:fr",
+        "service_params": {"movie": True},
+    }
+    req = sync.download_request(
+        {**show, "options": {"--proxy": "nordvpn:fr", "--no-proxy": False}},
+        config,
+        "S02E05",
+        tmp_path / "ep",
+    )
+    assert req["proxy"] == "nordvpn:fr"
+    assert "no_proxy" not in req
+
+    # Also verify with_options without explicit --no-proxy: False drops an inherited series --no-proxy.
+    overridden = sync.with_options({**show, "options": {"--no-proxy": True}}, {"options": {"--proxy": "nordvpn:fr"}})
+    assert sync.serve_params(overridden, config) == {"proxy": "nordvpn:fr", "service_params": {"movie": True}}
+    overridden_req = sync.download_request(overridden, config, "S02E05", tmp_path / "ep")
+    assert overridden_req["proxy"] == "nordvpn:fr"
+    assert "no_proxy" not in overridden_req
+
+    sync.sync(config, {}, [episode(111, 2, 5), episode(111, 2, 6)], manual=True, kind="manual", proxy="nordvpn:fr")
+    assert asked == [{"proxy": "nordvpn:fr"}, {"proxy": "nordvpn:fr"}]
+
+
+def test_instance_config_and_retry_clear_preserve_series_no_proxy(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    sync.set_engine(fake.sync())
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {
+            111: {
+                "service": "RTLP",
+                "title": "show-1",
+                "options": {"--no-proxy": True},
+                "sonarrs": {"sonarr-4k": {"options": {"--proxy": "http://inst.test:8080"}}},
+            }
+        },
+    }
+    inst_cfg = sync.instance_config({"name": "sonarr-4k"}, config)
+    inst_show = inst_cfg["series"][111]
+    assert sync.serve_params(inst_show, inst_cfg)["proxy"] == "http://inst.test:8080"
+    assert "no_proxy" not in sync.download_request(inst_show, inst_cfg, "S02E05", tmp_path / "ep")
+
+    retried = sync.with_options(inst_show, {"options": {"--proxy": ""}})
+    assert sync.serve_params(retried, inst_cfg) == {"no_proxy": True}
+    req = sync.download_request(retried, inst_cfg, "S02E05", tmp_path / "ep")
+    assert req.get("no_proxy") is True
+    assert "proxy" not in req
+
+
+def test_download_request_preserves_explicit_false_yaml_flags_over_admission_defaults(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from downstream.downloader.core.api import job_admission
+
+    sync = load(tmp_path, monkeypatch)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={"no_proxy": False}, cdm={}))
+    sync.set_engine(fake.sync())
+    assert sync.sign_in_params({"service": "RTLP"}, {}) == {}
+
+    monkeypatch.setattr(job_admission.config, "serve", {"no_subs": True}, raising=False)
+    monkeypatch.setattr(job_admission.config, "services", {"RTLP": {"dl": {"no_subs": True}}}, raising=False)
+    monkeypatch.setattr(job_admission.config.directories, "downloads", tmp_path)
+    monkeypatch.setattr(job_admission.Services, "load", lambda tag: SimpleNamespace())
+
+    for dl_cfg in ({"no_subs": False}, {"no_subs": True, "RTLP": {"no_subs": False}}):
+        fake.system.config_data = EngineConfig(dl=dl_cfg, cdm={})
+        req = sync.download_request({"service": "RTLP", "title": "show-1"}, {}, "S02E05", tmp_path / "ep")
+        assert req["no_subs"] is False
+        spec = job_admission.job_spec(req, None, None)
+        assert spec.params["no_subs"] is False
+
+
 def test_a_retry_goes_before_the_episodes_still_to_come(tmp_path, monkeypatch):
     # In its job, a retried episode is next; on its own, it gets the first slot free, the job running lending its own
     import threading, time
@@ -12947,7 +13044,424 @@ def test_sonarr_multipart_partial_archive_hit_stays_unavailable(tmp_path, monkey
     cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
     assert len(cards) == 1
     assert cards[0]["outcome"] == "unavailable"
-    assert cards[0]["cause"] == ("Not on RTLP yet" if resumed else "Not on RTLP yet (1 of 2 parts)")
+    assert cards[0]["cause"] == "Not on RTLP yet (1 of 2 parts)"
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+@pytest.mark.parametrize("part_count", [1, 2], ids=["one-part", "two-parts"])
+@responses.activate
+def test_sonarr_multipart_requires_all_parts_before_import(tmp_path, monkeypatch, resumed, part_count):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    show = {"service": "RTLP", "title": "show-1", "parts": 2}
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    if resumed:
+        store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def observe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        paths = [out / f"Show.S02E05.Part.{i}.mkv" for i in range(1, part_count + 1)]
+        for path in paths:
+            path.touch()
+        return {"status": "completed", "output_files": [str(path) for path in paths]}
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="attempt-1", status="queued", created_time=""))
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    if part_count < 2:
+        assert commands() == []
+        assert not out.exists()
+        assert store.get_job(batch).state == "failed"
+        assert cards[0]["outcome"] == "unavailable"
+        assert cards[0]["cause"] == "Not on RTLP yet (1 of 2 parts)"
+    else:
+        assert len(commands()) == 1
+        assert store.get_job(batch).state == "completed"
+        assert cards[0]["outcome"] == "downloaded"
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+@responses.activate
+def test_sonarr_explicit_part_selection_imports_one_file(tmp_path, monkeypatch, resumed):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    show = {"service": "RTLP", "title": "show-1", "parts": 2, "episode_map": {"S02E05": "S02E05.1"}}
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    if resumed:
+        store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def observe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / "Show.S02E05.Part.1.mkv"
+        path.touch()
+        return {"status": "completed", "output_files": [str(path)]}
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="attempt-1", status="queued", created_time=""))
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    assert len(commands()) == 1
+    assert store.get_job(batch).state == "completed"
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    assert cards[0]["outcome"] == "downloaded"
+
+
+@responses.activate
+def test_sonarr_resumed_fallback_explicit_part_imports_without_deleting(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    show = {
+        "service": "RTLP",
+        "title": "show-1",
+        "parts": 2,
+        "fallback": {"service": "DSNP", "title": "fallback-1", "episode_map": {"S02E05": "S02E05.1"}},
+    }
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def observe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / "Show.S02E05.Part.1.mkv"
+        path.touch()
+        return {
+            "status": "completed",
+            "service": "DSNP",
+            "parameters": {"wanted": ["S02E05.1"], "output_dir": str(out)},
+            "output_files": [str(path)],
+        }
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    assert len(commands()) == 1
+    assert store.get_job(batch).state == "completed"
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    assert cards[0]["outcome"] == "downloaded"
+
+
+@responses.activate
+def test_sonarr_multipart_failed_partial_download_clears_folder_for_retry(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {111: {"service": "RTLP", "title": "show-1", "parts": 2}},
+    }
+    out = sync.episode_folder(ep)
+    attempts = {"n": 0}
+
+    def run_attempt(payload, run=None):
+        attempts["n"] += 1
+        out.mkdir(parents=True, exist_ok=True)
+        p1 = out / "Show.S02E05.Part.1.mkv"
+        p1.touch()
+        if attempts["n"] == 1:
+            raise sync.JobFailed("Part 2 failed", "failed", "Part 2 failed")
+        p2 = out / "Show.S02E05.Part.2.mkv"
+        p2.touch()
+        return [str(p1), str(p2)]
+
+    monkeypatch.setattr(sync, "run_job_retrying", run_attempt)
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual")
+    assert not out.exists()
+    first_card = json.loads(next(sync.RUNS_DIR.glob("*.json")).read_text())
+    assert first_card["outcome"] == "failed"
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual")
+    assert attempts["n"] == 2
+    assert len(commands()) == 1
+
+
+@responses.activate
+def test_sonarr_resumed_failed_multipart_clears_folder_for_retry(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {111: {"service": "RTLP", "title": "show-1", "parts": 2}},
+    }
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def failed_observe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "Show.S02E05.Part.1.mkv").touch()
+        return {"status": "failed", "service": "RTLP", "error_message": "Part 2 failed"}
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", failed_observe)
+    sync.set_engine(fake.sync())
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+    assert not out.exists()
+    assert store.get_job(batch).state == "failed"
+
+    def retry_two_parts(payload, run=None):
+        out.mkdir(parents=True, exist_ok=True)
+        paths = [out / "Show.S02E05.Part.1.mkv", out / "Show.S02E05.Part.2.mkv"]
+        for path in paths:
+            path.touch()
+        return [str(path) for path in paths]
+
+    monkeypatch.setattr(sync, "run_job_retrying", retry_two_parts)
+    sonarr_sees_folder()
+    sonarr_imports()
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual")
+    assert len(commands()) == 1
+
+
+@responses.activate
+def test_sonarr_resumed_early_failed_fallback_multipart_uses_probe_selector(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    # Primary uses explicit one-part selection, while fallback asks for whole 2-part episode S02E05.
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {
+            111: {
+                "service": "RTLP",
+                "title": "show-1",
+                "parts": 2,
+                "episode_map": {"S02E05": "S02E05.1"},
+                "fallback": {"service": "DSNP", "title": "fallback-1"},
+            }
+        },
+    }
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def early_failed_probe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "Show.S02E05.Part.1.mkv").touch()
+        return {
+            "status": "failed",
+            "service": "DSNP",
+            "parameters": {"wanted": ["S02E05"]},
+            "error_message": "Part 2 failed",
+        }
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", early_failed_probe)
+    sync.set_engine(fake.sync())
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+    assert not out.exists()
+    assert store.get_job(batch).state == "failed"
+    card = json.loads(next(sync.RUNS_DIR.glob("*.json")).read_text())
+    assert card["reported_service"] == "DSNP"
+    assert card["reported_wanted"] == ["S02E05"]
+
+
+def test_inspect_episode_output_rejects_noncontiguous_multipart_numbers(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "noncontiguous"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "Show.S02E05.Part.1.mkv").touch()
+    (out / "Show.S02E05.Part.3.mkv").touch()
+
+    state = sync.inspect_episode_output({"service": "RTLP", "parts": 2}, "S02E05", out, None)
+    assert state.status == "incomplete"
+    assert state.found_parts == 1
+    assert state.expected_parts == 2
+
+
+def test_sonarr_resumed_attempt_clears_stale_probe_metadata_when_omitted(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    ep = episode(111, 2, 5)
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {
+            111: {
+                "service": "RTLP",
+                "title": "show-1",
+                "parts": 2,
+                "fallback": {"service": "DSNP", "title": "fallback-1", "episode_map": {"S02E05": "S02E05.1"}},
+            }
+        },
+    }
+    show = config["series"][111]
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    child = store.start_child_attempt(batch, item.id, "attempt-1").children[0]
+
+    run = sync.EpisodeRun(ep, show, "manual", batch=batch)
+    run.card["reported_service"] = "DSNP"
+    run.card["reported_wanted"] = ["S02E05.1"]
+
+    out = sync.episode_folder(ep)
+
+    def completed_without_metadata(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / "Show.S02E05.Part.1.mkv"
+        path.touch()
+        return {"status": "completed", "output_files": [str(path)]}
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", completed_without_metadata)
+    sync.set_engine(fake.sync())
+
+    outcome = sync.resume_durable_attempt(run, batch, child, "")
+    assert outcome == "downloaded"
+    assert "reported_service" not in run.card
+    assert "reported_wanted" not in run.card
+    assert sync._resumed_output_target(show, "S02E05", run.card) == (show, "S02E05", "RTLP")
+    state = sync.inspect_episode_output(show, "S02E05", out, run.card.get("already_present"))
+    assert state.status == "incomplete"
+    assert state.found_parts == 1
+    assert state.expected_parts == 2
+
+
+def test_follow_job_and_reconcile_conflict_keep_reported_metadata_accurate(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    ep = episode(111, 2, 5)
+    show = {"service": "RTLP", "title": "show-1", "parts": 2}
+    run = sync.EpisodeRun(ep, show, "manual")
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="fresh-1", status="queued", created_time=""))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "service": "DSNP",
+            "parameters": {"wanted": ["S02E05"]},
+            "output_files": [],
+        },
+    )
+    sync.follow_job(fake.sync(), {"service": "DSNP", "title_id": "t1"}, run, 0)
+    assert run.card["reported_service"] == "DSNP"
+    assert run.card["reported_wanted"] == ["S02E05"]
+
+    # Starting a new attempt clears prior reported metadata so a non-terminal exit never retains stale data.
+    error_fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    error_fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="fresh-2", status="queued", created_time=""))
+    error_fake.fail_next("jobs.get", EngineError(APIErrorCode.NOT_FOUND, "gone"))
+    with pytest.raises(EngineError):
+        sync.follow_job(error_fake.sync(), {"service": "RTLP", "title_id": "t1"}, run, 0)
+    assert "reported_service" not in run.card
+    assert "reported_wanted" not in run.card
+
+    # AttemptConflict on a superseded attempt must not overwrite or clear the current run card metadata.
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    child = store.start_child_attempt(batch, item.id, "attempt-1").children[0]
+    conflict_run = sync.EpisodeRun(ep, show, "manual", batch=batch)
+    conflict_run.card["reported_service"] = "RTLP"
+    conflict_run.card["reported_wanted"] = ["S02E05"]
+
+    conflict_fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    conflict_fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "service": "DSNP",
+            "parameters": {"wanted": ["S02E05.1"]},
+            "output_files": [],
+        },
+    )
+    sync.set_engine(conflict_fake.sync())
+    store.clear_child_attempt(batch, item.id, "attempt-1")
+    store.start_child_attempt(batch, item.id, "attempt-2")
+    with pytest.raises(jobs.AttemptConflict):
+        sync.resume_durable_attempt(conflict_run, batch, child, "")
+    assert conflict_run.card["reported_service"] == "RTLP"
+    assert conflict_run.card["reported_wanted"] == ["S02E05"]
 
 
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):

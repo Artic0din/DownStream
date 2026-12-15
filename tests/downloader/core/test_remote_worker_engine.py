@@ -81,6 +81,18 @@ def _make_worker_app(state: dict[str, Any]) -> web.Application:
             return web.Response(status=204)
         return web.json_response({"status": "success", "message": "Job cancelled"})
 
+    async def job_retry(request: web.Request) -> web.Response:
+        if denied := await check_key(request):
+            return denied
+        job_id = request.match_info["job_id"]
+        if job_id == "missing":
+            return web.json_response({"error_code": "JOB_NOT_FOUND", "message": "No such job"}, status=404)
+        state["last_retried"] = job_id
+        return web.json_response(
+            {"job_id": f"{job_id}-retry", "status": "queued", "created_time": "2026-12-14T00:01:00Z"},
+            status=202,
+        )
+
     async def job_input(request: web.Request) -> web.Response:
         if denied := await check_key(request):
             return denied
@@ -113,6 +125,7 @@ def _make_worker_app(state: dict[str, Any]) -> web.Application:
     app.router.add_post("/api/download", download_start)
     app.router.add_get("/api/download/jobs/{job_id}", job_detail)
     app.router.add_delete("/api/download/jobs/{job_id}", job_cancel)
+    app.router.add_post("/api/download/jobs/{job_id}/retry", job_retry)
     app.router.add_post("/api/download/jobs/{job_id}/input", job_input)
     app.router.add_get("/api/cdm/devices", cdm_devices)
 
@@ -159,6 +172,14 @@ async def test_remote_worker_engine_roundtrip_errors_and_no_redirect() -> None:
 
             assert (await engine.jobs.cancel("worker-job-1")).action == "cancelled"
             assert (await engine.jobs.cancel("gone")).action == "removed"
+
+            retried = await engine.jobs.retry("worker-job-1")
+            assert (retried.job_id, retried.status) == ("worker-job-1-retry", "queued")
+            assert state["last_retried"] == "worker-job-1"
+
+            with pytest.raises(Exception) as retry_404:
+                await engine.jobs.retry("missing")
+            assert getattr(retry_404.value, "code", None) == APIErrorCode.JOB_NOT_FOUND
 
             with pytest.raises(Exception) as exc_404:
                 await engine.jobs.get("missing")
