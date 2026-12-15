@@ -2240,3 +2240,34 @@ def test_coordinator_slot_reservations_and_worker_start_ownership(tmp_path: Path
     assert batch not in coord.batch_jobs
     assert coord.claim_resume_slot(batch)[0] == "reserved"
     coord.release_reserved_start(batch)
+
+
+def test_start_sync_worker_cleanup_does_not_clear_newer_reservation(tmp_path: Path):
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine(), capacity_limit=2)
+    batch = "batch-race"
+    first_slot = coord.claim_launch_slot(batch)
+    assert first_slot is not None
+
+    worker_unregistered = threading.Event()
+    allow_exit = threading.Event()
+
+    def target() -> None:
+        worker = {"kind": "manual", "episodes": [], "stubs": {}, "closed": False}
+        coord.register_batch_worker(batch, worker)
+        coord.unregister_batch_worker(batch, worker)
+        worker_unregistered.set()
+        assert allow_exit.wait(5)
+
+    with first_slot:
+        thread = coord.start_sync_worker(batch, target)
+
+    assert worker_unregistered.wait(5)
+    second_slot = coord.claim_launch_slot(batch)
+    assert second_slot is not None
+    assert batch in coord.reserved_starts
+
+    allow_exit.set()
+    thread.join(5)
+    assert batch in coord.reserved_starts
+    second_slot.release()
+    assert batch not in coord.reserved_starts

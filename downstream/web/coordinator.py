@@ -830,23 +830,27 @@ class JobCoordinator:
         whole_sync: bool = False,
     ) -> threading.Thread:
         """Launch a sync worker thread, adopting any start reservation and releasing it on failure or exit."""
+        worker_reservation: StartReservation | None = None
+        if batch:
+            with self.capacity_lock:
+                self._adopt_reservation_locked(batch)
+                if batch in self.reserved_starts:
+                    worker_reservation = StartReservation(self, batch)
+                    self._active_reservations[batch] = worker_reservation
 
         def run() -> None:
             try:
                 target()
             finally:
-                if batch:
-                    self.release_reserved_start(batch)
+                if worker_reservation is not None:
+                    worker_reservation.release()
 
         thread = threading.Thread(target=run, daemon=True)
-        if batch:
-            with self.capacity_lock:
-                self._adopt_reservation_locked(batch)
         try:
             thread.start()
         except RuntimeError:
-            if batch:
-                self.release_reserved_start(batch)
+            if worker_reservation is not None:
+                worker_reservation.release()
             raise
         self.track_sync_thread(thread, whole_sync=whole_sync)
         return thread
