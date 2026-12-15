@@ -81,6 +81,7 @@
 [data-where] .group > .inline-err + .cell::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px; background: var(--sep); }
 /* A series' upgrades (#497): beside Missing on Detail, and on an episode whose file can be bettered */
 .sec [data-k="up"] { display: contents; }
+.sec-h { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .sec-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .ep .up { display: flex; align-items: flex-start; gap: 4px; margin-top: 4px; font: 600 var(--t-foot)/1.3 var(--font); color: var(--label); }
 .ep .up .ic { flex: none; width: 14px; height: 14px; margin-top: 1px; stroke-width: 2.4; }

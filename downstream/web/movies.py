@@ -30,6 +30,7 @@ downloads until its service or title changes here, so a file Radarr puts elsewhe
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 import shutil
@@ -662,8 +663,27 @@ def where(
     return "missing", why
 
 
-def _quality_fresh(quality: dict | None, key: list[str]) -> bool:
+_TRACK_DL_FLAGS = ("--profile", "--remote", "--cdm-type", "--server")
+
+
+def _quality_key(entry: dict, config: dict) -> str:
+    """Digest of movie setup and effective track-affecting options (no raw option values or secrets stored)."""
+    if not entry.get("service"):
+        return ""
+    show = {**entry, "service": str(entry["service"])}
+    dl, own = sonarr_sync.stacked(show, config)
+    relevant = {
+        "for": setup_key(entry),
+        "dl": {flag: dl.get(flag) for flag in _TRACK_DL_FLAGS if flag in dl},
+        "own": own,
+    }
+    return hashlib.sha256(json.dumps(relevant, sort_keys=True, default=str).encode("utf8")).hexdigest()
+
+
+def _quality_fresh(quality: dict | None, key: list[str], qkey: str = "") -> bool:
     if not isinstance(quality, dict) or quality.get("for") != key or not quality.get("checked"):
+        return False
+    if qkey and "qkey" in quality and quality.get("qkey") != qkey:
         return False
     try:
         checked = datetime.fromisoformat(str(quality["checked"]))
@@ -672,13 +692,33 @@ def _quality_fresh(quality: dict | None, key: list[str]) -> bool:
     return datetime.now(timezone.utc) - checked < timedelta(days=7)
 
 
-def _public_quality(quality: dict | None, entry: dict) -> dict | None:
-    if not isinstance(quality, dict) or quality.get("for") != setup_key(entry) or quality.get("remote"):
+def _public_quality(quality: dict | None, entry: dict, config: dict) -> dict | None:
+    if not entry.get("service"):
+        return None
+    if not _quality_fresh(quality, setup_key(entry), _quality_key(entry, config)) or quality.get("remote"):
         return None
     video, audio = str(quality.get("video") or ""), str(quality.get("audio") or "")
     if not video and not audio:
         return None
     return {"video": video, "audio": audio, "checked": str(quality.get("checked") or "")}
+
+
+def _save_quality_if_current(coord, tmdb: int, skey: list[str], qkey: str, started: int, stored: dict) -> None:
+    """Persist quality only if the movie's setup hasn't changed and no newer probe won while this one ran."""
+    with coord.jobs_lock:
+        current_config = sonarr_sync.read_file(coord)
+        current_entry = movie_entries(current_config).get(tmdb) or {}
+        if setup_key(current_entry) != skey or _quality_key(current_entry, current_config) != qkey:
+            return
+        state = read_state(coord, strict=True)
+        own = dict(state.get(str(tmdb)) or {})
+        prev_q = own.get("quality") if isinstance(own.get("quality"), dict) else {}
+        prev_started = int(prev_q.get("started") or 0) if isinstance(prev_q.get("started"), int) else 0
+        if prev_started and started < prev_started <= time.time_ns():
+            return
+        own["quality"] = stored
+        state[str(tmdb)] = own
+        write_atomic(state_path(coord), json.dumps(state))
 
 
 def _movie_track_request(entry: dict, match: dict, config: dict, engine: SyncEngine) -> dict:
@@ -704,9 +744,9 @@ def probe_quality(tmdb: int, coord, *, refresh: bool = False) -> dict:
         entry = movie_entries(config).get(tmdb) or {}
         if not entry.get("service"):
             raise NotNow("Pick a service for this movie first")
-        skey = setup_key(entry)
+        skey, qkey = setup_key(entry), _quality_key(entry, config)
         own = read_state(coord).get(str(tmdb)) or {}
-        if not refresh and _quality_fresh(own.get("quality"), skey):
+        if not refresh and _quality_fresh(own.get("quality"), skey, qkey):
             q = own["quality"]
             return {
                 "video": str(q.get("video") or ""),
@@ -714,6 +754,7 @@ def probe_quality(tmdb: int, coord, *, refresh: bool = False) -> dict:
                 "checked": str(q.get("checked") or ""),
                 **({"remote": True} if q.get("remote") else {}),
             }
+        started = time.time_ns()
         found = [m for m in radarr.radarr_movies(url, key, tmdb_id=tmdb) if m.get("tmdbId") == tmdb]
         if len(found) != 1:
             raise NotNow(f"Radarr has no movie with TMDB id {tmdb}")
@@ -724,20 +765,36 @@ def probe_quality(tmdb: int, coord, *, refresh: bool = False) -> dict:
         asked = _movie_track_request(entry, match, config, engine)
         now = datetime.now(timezone.utc).isoformat()
         if asked.get("remote"):
-            stored = {"video": "", "audio": "", "remote": True, "checked": now, "for": skey}
-            change_state(coord, tmdb, quality=stored)
+            stored = {
+                "video": "",
+                "audio": "",
+                "remote": True,
+                "checked": now,
+                "for": skey,
+                "qkey": qkey,
+                "started": started,
+            }
+            _save_quality_if_current(coord, tmdb, skey, qkey, started, stored)
             return {"video": "", "audio": "", "remote": True, "checked": now}
         tracks = sonarr_sync.list_tracks(show, config, asked, sonarr_sync.EVERY_TRACK, engine)
         summary = sonarr_sync.summarize_tracks(tracks) or {"video": "", "audio": ""}
-        stored = {"video": summary["video"], "audio": summary["audio"], "checked": now, "for": skey}
-        change_state(coord, tmdb, quality=stored)
+        stored = {
+            "video": summary["video"],
+            "audio": summary["audio"],
+            "checked": now,
+            "for": skey,
+            "qkey": qkey,
+            "started": started,
+        }
+        _save_quality_if_current(coord, tmdb, skey, qkey, started, stored)
         return {"video": summary["video"], "audio": summary["audio"], "checked": now}
 
 
 def listing(url: str, key: str, coord) -> list[dict]:
     """Every movie Radarr has, with its art, its setup here and where it stands, by title."""
     with sonarr_sync.on_coordinator(coord) as coord:
-        entries = movie_entries(sonarr_sync.read_file(coord))
+        config = sonarr_sync.read_file(coord)
+        entries = movie_entries(config)
         state, busy, downloads = read_state(coord), active_movies(coord), sonarr_sync._coord_downloads(coord)
         job_failures = failed_downloads(coord)
         out = []
@@ -748,7 +805,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
             entry = entries.get(m["tmdbId"]) or {}
             own = state.get(str(m["tmdbId"])) or {}
             status, why = where(m, entry, own, busy, downloads, job_failures.get(m["tmdbId"]))
-            quality = _public_quality(own.get("quality"), entry)
+            quality = _public_quality(own.get("quality"), entry, config)
             out.append(
                 {
                     "tmdbId": m["tmdbId"],

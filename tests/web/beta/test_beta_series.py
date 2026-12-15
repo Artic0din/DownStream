@@ -1867,3 +1867,41 @@ def test_opening_series_with_unprobed_season_autofills_quality_once(downstream, 
     expect(page.get_by_role("button", name=re.compile(r"^Season 1"))).to_contain_text("1080p AVC SDR")
     page.wait_for_timeout(300)
     assert len(asked) == 1
+
+
+def test_episodes_screen_preserves_selection_when_quality_arrives_and_skips_failed_season_page(
+    downstream, tmp_path, page
+):
+    config = configured(tmp_path)
+    config["series"][900001]["season_pages"] = {"2": {"service": "ATVP", "url": "https://tv.apple.com/s2"}}
+    server = signed_in(downstream, tmp_path, page, config)
+    s2_ep = {
+        "id": 1021,
+        "seriesId": 1,
+        "seasonNumber": 2,
+        "episodeNumber": 1,
+        "title": "Season Two Opener",
+        "airDateUtc": (NOW - timedelta(days=5)).isoformat(),
+        "monitored": True,
+        "hasFile": False,
+    }
+    changed(page, "series/1/episodes", lambda eps: [*eps, s2_ep])
+    q_routes = held(page, "probe/qualities")
+    # Unprobed series on All Episodes auto-probes and preserves checkboxes ticked while waiting.
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    until(page, lambda: bool(q_routes))
+    box = page.locator('.tick[data-kind="disk"][value="1001"]')
+    box.check()
+    expect(box).to_be_checked()
+    q_routes.pop(0).fulfill(
+        json={
+            "qualities": {"1": {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}},
+            "qualities_checked": NOW.isoformat(),
+            "available": {str(1000 + n): {"service": f"S01E0{n}"} for n in range(1, 5)},
+            "pages": {},  # season 2's page failed (no count entry) -> never labelled "Not on Apple TV+"
+        }
+    )
+    expect(page.locator('[data-sq="1"]')).to_contain_text("2160p HEVC DV · EC3 5.1 Atmos")
+    expect(box).to_be_checked()
+    expect(page.locator('[data-sq="2"]')).not_to_contain_text("Not on Apple TV+")
+    expect(page.locator('[data-ep="1021"]')).not_to_contain_text("Not on Apple TV+")

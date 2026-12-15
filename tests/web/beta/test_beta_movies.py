@@ -285,3 +285,37 @@ def test_movie_page_shows_available_quality_before_download_probed_and_cached(do
     expect(page.locator("[data-mq]")).to_be_empty()
     expect(page.get_by_role("alert")).to_have_count(0)
     expect(page.locator("#live")).to_have_text("")
+
+
+def test_stale_movie_quality_response_does_not_overwrite_saved_setup(downstream, tmp_path, page: Page):
+    config = with_radarr(tmp_path)
+    config["movies"][FILM["tmdbId"]]["service"] = "ATVP"
+    server = downstream(config)
+    server.sonarr.radarr = [FILM]
+    server.log_in(page)
+
+    held_q = []
+    page.route(re.compile(rf"/api/movies/{FILM['tmdbId']}/quality$"), lambda r: held_q.append(r))
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    for _ in range(100):
+        if len(held_q) >= 1:
+            break
+        page.wait_for_timeout(50)
+    assert len(held_q) == 1
+
+    # Save a new URL while the first quality probe is still in flight.
+    page.get_by_label("Movie URL").fill("https://tv.apple.com/movie/updated/umc.cmc.new")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#live")).to_have_text("Saved")
+    for _ in range(100):
+        if len(held_q) >= 2:
+            break
+        page.wait_for_timeout(50)
+    assert len(held_q) == 2
+
+    # Finish the newer probe first, then deliver the stale probe response: the newer badge stays.
+    held_q[1].fulfill(json={"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos", "checked": "2026-12-15T00:00:00+00:00"})
+    expect(page.locator("[data-mq]")).to_contain_text("Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos")
+    held_q[0].fulfill(json={"video": "720p AVC SDR", "audio": "AAC 2.0", "checked": "2026-12-15T00:00:00+00:00"})
+    page.wait_for_timeout(200)
+    expect(page.locator("[data-mq]")).to_contain_text("Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos")

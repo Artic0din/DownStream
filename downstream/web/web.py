@@ -3240,7 +3240,7 @@ async def movie_quality(request):
         raise web.HTTPBadRequest(text=str(e))
     except (requests.RequestException, ValueError) as e:
         raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
-    except (EngineError, OSError) as e:
+    except (EngineError, sonarr_sync.JobFailed, OSError) as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
     return web.json_response(result)
 
@@ -9573,6 +9573,7 @@ def keep_service_list(
     qualities: dict | None = None,
     elsewhere: dict | None = None,
     expected_checked: str | None = None,
+    qualities_patch: dict | None = None,
 ) -> str | None:
     """The listing, each season's best quality there (season_qualities) and the seasons found on other services
     (seasons_elsewhere): a listing without them keeps the last ones for the same service and URL."""
@@ -9605,6 +9606,14 @@ def keep_service_list(
         )
         if qualities is not None:
             kept.update(qualities=qualities, qualities_checked=now)
+        elif qualities_patch is not None:
+            merged_q = dict(kept.get("qualities") or {})
+            for k, v in qualities_patch.items():
+                if v is None:
+                    merged_q.pop(k, None)
+                else:
+                    merged_q[k] = v
+            kept.update(qualities=merged_q, qualities_checked=now)
         if elsewhere is not None:
             kept.update(elsewhere=elsewhere, elsewhere_checked=now)
         lists[str(tvdb)] = {
@@ -9727,6 +9736,7 @@ def season_qualities(
     *,
     seasons: set[int] | None = None,
     pause: float | None = None,
+    outcomes: dict[str, str] | None = None,
 ) -> dict | None:
     """Each season's best video and audio on the service, {season: {"video", "audio"}}: the tracks of its latest
     episode the listing found, one list-tracks a season (a login each), as a service has a season in one quality.
@@ -9761,6 +9771,8 @@ def season_qualities(
                 sonarr_sync.episode_folder({**e, "series": serie}),
             )
             if request.get("remote"):
+                if outcomes is not None:
+                    outcomes[str(season)] = "remote"
                 continue  # a --remote download lists no tracks
             asked += 1
             parts = sonarr_sync.list_tracks(page, config, request, EVERY_TRACK)
@@ -9772,12 +9784,16 @@ def season_qualities(
                 flush=True,
             )
             failed += 1
+            if outcomes is not None:
+                outcomes[str(season)] = "failed"
             if str(season) in (before or {}):
                 out[str(season)] = before[str(season)]
             continue
         finally:
             if wait > 0:
                 time.sleep(wait)
+        if outcomes is not None:
+            outcomes[str(season)] = "ok"
         out[str(season)] = sonarr_sync.summarize_tracks(parts) or {"video": "", "audio": ""}
     return None if asked and failed == asked else out
 
@@ -10014,7 +10030,7 @@ async def probe(request):
                 str(body.get("title") or ""),
                 True,
             )
-        if body.get("tvdbId"):
+        if body.get("tvdbId") and not inst:
             if is_default:
                 checked = await asyncio.to_thread(keep_service_list, int(body["tvdbId"]), show, found)
             else:
@@ -10069,7 +10085,7 @@ async def probe(request):
                         expected_checked=checked,
                     )
         saved_qualities = {}
-        if body.get("tvdbId"):
+        if body.get("tvdbId") and not inst:
             saved_hit = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
             if same_listing(saved_hit, show):
                 saved_qualities = {k: saved_hit[k] for k in ("qualities", "qualities_checked") if k in saved_hit}
@@ -10088,11 +10104,13 @@ async def probe_qualities(request):
     body = await json_object(request)
 
     def _int_field(val, name: str, *, min_value: int = 1) -> int:
-        if isinstance(val, bool):
+        if isinstance(val, bool) or isinstance(val, float):
             raise web.HTTPBadRequest(text=f"{name} must be an integer >= {min_value}")
-        try:
-            num = int(val)
-        except (TypeError, ValueError):
+        if isinstance(val, int):
+            num = val
+        elif isinstance(val, str) and re.fullmatch(r"\d+", val.strip()):
+            num = int(val.strip())
+        else:
             raise web.HTTPBadRequest(text=f"{name} must be an integer >= {min_value}")
         if num < min_value:
             raise web.HTTPBadRequest(text=f"{name} must be an integer >= {min_value}")
@@ -10189,29 +10207,47 @@ async def probe_qualities(request):
         merged = dict(before)
         qualities_checked = prev_checked
         if to_probe:
+            outcomes: dict[str, str] = {}
             probed = season_qualities(
                 show,
                 {"id": series_id, "tvdbId": tvdb or 0, "title": title},
                 found,
-                before=before,
+                before=None,
                 seasons=to_probe,
                 pause=0.0,
+                outcomes=outcomes,
             )
-            if probed is not None and any(str(n) in probed for n in to_probe):
-                merged = {**before, **probed}
+            patch: dict[str, dict | None] = {}
+            for season_key, state in outcomes.items():
+                if state == "ok" and probed is not None and season_key in probed:
+                    patch[season_key] = probed[season_key]
+                elif state == "remote":
+                    patch[season_key] = None
+            if patch:
+                for k, v in patch.items():
+                    if v is None:
+                        merged.pop(k, None)
+                    else:
+                        merged[k] = v
                 qualities_checked = datetime.now(timezone.utc).isoformat()
                 if persistable and tvdb and not inst:
-                    keep_service_list(
+                    written = keep_service_list(
                         tvdb,
                         show,
                         found,
-                        qualities=merged,
+                        qualities_patch=patch,
                         expected_checked=expected_checked,
                     )
+                    if written is not None:
+                        latest_hit = read_json(lists_path, {}).get(str(tvdb)) or {}
+                        if same_listing(latest_hit, show):
+                            merged = dict(latest_hit.get("qualities") or {})
+                            qualities_checked = latest_hit.get("qualities_checked") or qualities_checked
         return {
             "qualities": merged,
             "qualities_checked": qualities_checked,
             "available": found.get("available") or {},
+            **({"pages": found["pages"]} if "pages" in found else {}),
         }
 
     def _run_scoped() -> dict:

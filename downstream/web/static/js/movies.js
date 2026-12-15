@@ -72,6 +72,8 @@ function movie(root, m, u = m.setup, probed = new Map()) {  // u: the setup show
   const qKey = `${m.tmdbId}|${m.setup.service || ''}|${m.setup.title || ''}`, knownQ = m.quality || probed.get(qKey);
   const needProbe = Boolean(m.setup.service && !knownQ && m.status !== 'imported' && !probed.has(qKey));
   root.dataset.was = m.status + m.why;
+  root.dataset.qkey = qKey;
+  const myQ = ++qSeq;
   const svcs = [['', 'None'], ...[...new Set([...(S?.services || []), u.service].filter(Boolean))].sort().map(t => [t, svc(t)])];
   const ladders = [['', 'Same as Service'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const sel = (name, label, choices) => `<div class="fcell"><label for="mv-${name}">${label}</label><select class="field" id="mv-${name}" name="${name}">${
@@ -95,12 +97,12 @@ function movie(root, m, u = m.setup, probed = new Map()) {  // u: the setup show
   if (needProbe) {
     probed.set(qKey, null);
     api(`/api/movies/${m.tmdbId}/quality`, {}).then(q => {
+      if (at !== turn || myQ !== qSeq || root.dataset.qkey !== qKey || !root.isConnected) return;
       probed.set(qKey, q);
-      if (at !== turn || !root.isConnected) return;
       const slot = root.querySelector('[data-mq]');
       if (slot) slot.innerHTML = qualPill(m, q);
     }, () => {
-      if (at !== turn || !root.isConnected) return;
+      if (at !== turn || myQ !== qSeq || root.dataset.qkey !== qKey || !root.isConnected) return;
       const slot = root.querySelector('[data-mq]');
       if (slot) slot.innerHTML = '';
     });
@@ -118,6 +120,7 @@ function movie(root, m, u = m.setup, probed = new Map()) {  // u: the setup show
         m.setup = await api(`/api/movies/${m.tmdbId}`, { ...v, hold: form.hold.checked, skip: form.skip.checked }, 'PUT');
       } catch (error) { return refuse(button.parentElement, error.message); }
       say('Saved');
+      probed.clear();
       open(root, m.tmdbId, false, at, probed);
     });
   });
@@ -127,7 +130,7 @@ function movie(root, m, u = m.setup, probed = new Map()) {  // u: the setup show
     open(root, m.tmdbId, false, at, probed);
   }));
 }
-let asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
+let asked = 0, seen = null, last = 0, qSeq = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
 function open(root, tmdb, again, mine = turn, probed = new Map()) {  // mine: the screen's turn, not the one its Save or Download ends in
   const now = mine === turn ? ++asked : -1;
   return Promise.all([api('/api/movies'), state().catch(() => {})]).then(([a]) => {

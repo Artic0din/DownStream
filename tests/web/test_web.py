@@ -23846,3 +23846,86 @@ def test_post_probe_qualities_probes_missing_refreshes_persists_and_isolates_coo
     assert alt_wanted == [["S01E01"]]
     assert "9" not in json.loads(web.SERVICE_LISTS.read_text())
     assert json.loads((alt_coord.data_dir() / "service_lists.json").read_text())["9"]["qualities"] == alt_b["qualities"]
+
+
+def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    show = {"service": "ATVP", "title": "https://tv.apple.com/show/x"}
+    web.write_config(
+        {**web.read_config(), "auth": {"password": web.hash_password("pw"), "secret": "s"}, "series": {7: show}}
+    )
+    eps = [
+        {"id": 101, "seasonNumber": 1, "episodeNumber": 1, "title": "E1"},
+        {"id": 201, "seasonNumber": 2, "episodeNumber": 1, "title": "E2"},
+    ]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: eps if path == "episode" else {})
+    monkeypatch.setattr(sync, "sonarr_series", lambda ids=None: {7: {"id": 8, "tvdbId": 7, "title": "Show"}})
+    web.keep_service_list(
+        7,
+        show,
+        {
+            "available": {"101": {"service": "S01E01"}, "201": {"service": "S02E01"}},
+            "titles": [{"key": "S01E01"}, {"key": "S02E01"}],
+        },
+        qualities={"1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"}},
+    )
+    old_checked = json.loads(web.SERVICE_LISTS.read_text())["7"]["qualities_checked"]
+    monkeypatch.setattr(
+        sync,
+        "download_request",
+        lambda page, cfg, wanted, folder: {
+            "service": page["service"],
+            "title_id": page["title"],
+            "wanted": [wanted],
+            **({"remote": True} if wanted == "S01E01" else {}),
+        },
+    )
+
+    def _list_tracks(page, cfg, req, ladder=None):
+        if req["wanted"] == ["S02E01"] and fail_s2[0]:
+            raise _engine_error("transient")
+        return [{"video": [{"height": 2160, "codec": "HEVC", "range": "DV"}], "audio": []}]
+
+    fail_s2 = [True]
+    monkeypatch.setattr(sync, "list_tracks", _list_tracks)
+
+    async def go():
+        h = {"X-DownStream": "1"}
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "pw"}, headers=h)
+            bad_float = await client.post("/api/probe/qualities", json={"tvdbId": 7.9}, headers=h)
+            bad_season = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [1.5]}, headers=h)
+            bad_str = await client.post("/api/probe/qualities", json={"tvdbId": "inf"}, headers=h)
+            # Failed probe on season 2 does not advance qualities_checked.
+            r_fail = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [2]}, headers=h)
+            b_fail = await r_fail.json()
+            # Season 1 switched to --remote clears its stale local quality.
+            r_remote = await client.post(
+                "/api/probe/qualities", json={"tvdbId": 7, "seasons": [1], "refresh": True}, headers=h
+            )
+            b_remote = await r_remote.json()
+            # Concurrent/patch merge adds season 2 without clobbering another season already saved under the lock.
+            fail_s2[0] = False
+            web.keep_service_list(
+                7,
+                show,
+                {
+                    "available": {"101": {"service": "S01E01"}, "201": {"service": "S02E01"}},
+                    "titles": [{"key": "S01E01"}, {"key": "S02E01"}],
+                },
+                qualities_patch={"3": {"video": "720p AVC SDR", "audio": ""}},
+            )
+            r_s2 = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [2]}, headers=h)
+            return bad_float.status, bad_season.status, bad_str.status, b_fail, b_remote, await r_s2.json()
+
+    st_f, st_s, st_i, b_fail, b_remote, b_s2 = asyncio.run(go())
+    assert (st_f, st_s, st_i) == (400, 400, 400)
+    assert b_fail["qualities_checked"] == old_checked
+    assert "1" not in b_remote["qualities"]
+    assert b_s2["qualities"] == {
+        "2": {"video": "2160p HEVC DV", "audio": ""},
+        "3": {"video": "720p AVC SDR", "audio": ""},
+    }

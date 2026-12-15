@@ -1400,3 +1400,51 @@ def test_movie_quality_endpoint_probes_caches_refreshes_and_never_leaks_options(
     assert alt_st == 200 and alt_body["video"] == "720p AVC SDR" and alt_body["audio"] == "AAC 2.0"
     assert movies_mod.read_state(alt_coord)["603"]["quality"]["video"] == "720p AVC SDR"
     assert movies_mod.read_state(sync.COORDINATOR) == default_state_before
+
+
+@responses.activate
+def test_movie_quality_expiry_settings_invalidation_and_worker_failure_status(page, env, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from downstream.downloader.core.engine import TrackList
+
+    web, run = page
+    sync, movies_mod, _, fake, _ = env
+    radarr_list([{**MATRIX, "hasFile": False}])
+    fake.catalogue.titles[("RTLP", "https://rtl/matrix")] = [
+        {"type": "movie", "name": "The Matrix", "id": "m1", "year": 1999}
+    ]
+    fake.on_call(
+        "catalogue.list_tracks",
+        lambda *a, **kw: TrackList(raw={"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}], "audio": []}),
+    )
+    q = movies_mod.probe_quality(603, sync.COORDINATOR)
+    assert q["video"] == "1080p AVC SDR"
+    assert movies_mod.listing(URL, KEY, sync.COORDINATOR)[0]["quality"]["video"] == "1080p AVC SDR"
+
+    # Expired quality (>7 days) is hidden from listing().
+    own = movies_mod.read_state(sync.COORDINATOR)["603"]["quality"]
+    old = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+    movies_mod.change_state(sync.COORDINATOR, 603, quality={**own, "checked": old})
+    assert "quality" not in movies_mod.listing(URL, KEY, sync.COORDINATOR)[0]
+
+    # Changing effective track option (--profile) invalidates cached quality even when service & URL match.
+    movies_mod.change_state(sync.COORDINATOR, 603, quality=own)
+    assert "quality" in movies_mod.listing(URL, KEY, sync.COORDINATOR)[0]
+    set_config(sync, movies={603: {"service": "RTLP", "title": "https://rtl/matrix", "options": {"--profile": "alt"}}})
+    assert "quality" not in movies_mod.listing(URL, KEY, sync.COORDINATOR)[0]
+
+    # Worker JobFailed maps to 502 (not 500) with credentials redacted.
+    monkeypatch.setattr(
+        sync,
+        "resolve_worker",
+        lambda *a, **k: (_ for _ in ()).throw(sync.JobFailed("worker http://u:secretpw@box down")),
+    )
+
+    async def steps(_web, browser, _script):
+        await browser.post("/api/login", json={"password": "pw-for-tests"}, headers=PAGE)
+        r = await browser.post("/api/movies/603/quality", headers=PAGE, json={})
+        return r.status, await r.text()
+
+    st, txt = run(steps)
+    assert st == 502 and "secretpw" not in txt
