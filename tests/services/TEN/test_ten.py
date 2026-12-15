@@ -1359,6 +1359,87 @@ def test_show_catalogue_continues_pagination_past_non_video_page_without_total_p
     assert [e.id for e in service.get_titles()] == ["tpv001", "tpv002"]
 
 
+def test_show_catalogue_pagination_stops_on_mismatched_page_number_and_duplicate_signature() -> None:
+    mismatch_session = FakeSession()
+    serve_v3_show(
+        mismatch_session,
+        "sh100000exa",
+        (
+            "ss100000s1",
+            "Season 1",
+            [
+                v3_season_page([v3_episode_item("tpv001", "Ep.1")], page=1, total_pages=3, has_more=True),
+                v3_season_page([v3_episode_item("tpv002", "Ep.2")], page=1, total_pages=3, has_more=True),
+            ],
+        ),
+    )
+    mismatch_service = make_service(title="https://10.com.au/show/example-show/sh100000exa", session=mismatch_session)
+    assert [e.id for e in mismatch_service.get_titles()] == ["tpv001", "tpv002"]
+    assert len([c for c in mismatch_session.calls if "/season/" in c[1]]) == 2
+
+    sig_session = FakeSession()
+    serve_v3_show(
+        sig_session,
+        "sh100000exa",
+        (
+            "ss100000s1",
+            "Season 1",
+            [
+                FakeResponse({"items": [v3_episode_item("tpv001", "Ep.1")], "pagination": {"hasMore": True}}),
+                FakeResponse({"items": [v3_episode_item("tpv002", "Ep.2")], "pagination": {"hasMore": True}}),
+                FakeResponse({"items": [v3_episode_item("tpv002", "Ep.2")], "pagination": {"hasMore": True}}),
+            ],
+        ),
+    )
+    sig_service = make_service(title="https://10.com.au/show/example-show/sh100000exa", session=sig_session)
+    assert [e.id for e in sig_service.get_titles()] == ["tpv001", "tpv002"]
+    assert len([c for c in sig_session.calls if "/season/" in c[1]]) == 3
+
+
+def test_show_catalogue_matches_episodes_nav_by_title_and_rejects_missing_nav() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
+    seasons_url = f"{SHOWS_URL}/sh100000exa/seasons/episodes"
+    season_ep_url = f"{SHOWS_URL}/sh100000exa/season/ss100000s1/episodes"
+
+    title_fallback_session = FakeSession()
+    title_fallback_session.add(
+        "GET",
+        f"{SHOWS_URL}/sh100000exa",
+        FakeResponse(
+            {
+                "urlCode": "sh100000exa",
+                "title": "Example Show",
+                "subNavs": [
+                    {"title": "Extras", "apiEndpoint": f"{SHOWS_URL}/sh100000exa/seasons/extras"},
+                    {"title": "Episodes", "apiEndpoint": seasons_url},
+                ],
+            }
+        ),
+    )
+    title_fallback_session.add(
+        "GET",
+        seasons_url,
+        FakeResponse([{"urlCode": "ss100000s1", "title": "Season 1", "apiEndpoint": season_ep_url}]),
+    )
+    title_fallback_session.add("GET", season_ep_url, v3_season_page([v3_episode_item("tpv001", "Ep.1")]))
+    assert [e.id for e in make_service(title=title_url, session=title_fallback_session).get_titles()] == ["tpv001"]
+
+    missing_nav_session = FakeSession()
+    missing_nav_session.add(
+        "GET",
+        f"{SHOWS_URL}/sh100000exa",
+        FakeResponse(
+            {
+                "urlCode": "sh100000exa",
+                "title": "Example Show",
+                "subNavs": [{"title": "About", "type": "About", "apiEndpoint": f"{SHOWS_URL}/sh100000exa/about"}],
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="TEN show did not include an episodes endpoint"):
+        make_service(title=title_url, session=missing_nav_session).get_titles()
+
+
 def test_show_catalogue_promo_does_not_suppress_later_numbered_episode_with_same_id() -> None:
     title_url = "https://10.com.au/show/example-show/sh100000exa"
     session = FakeSession()
