@@ -351,3 +351,21 @@ def test_embedded_engine_jobs_retry_enforces_status_ownership_and_current_defaul
     with pytest.raises(APIError) as non_terminal:
         asyncio.run(engine.jobs.retry("j1", policy=owner_policy))
     assert non_terminal.value.error_code is APIErrorCode.CONFLICT
+
+
+def test_fake_jobs_start_and_retry_skip_preexisting_fake_job_ids():
+    from downstream.downloader.core.engine import FakeEngine
+
+    existing = {
+        "job_id": "fake-job-1",
+        "service": "INJECTED",
+        "title_id": "film",
+        "status": "failed",
+        "parameters": {"profile": "keep-me"},
+    }
+    fake = FakeEngine(services=[{"tag": "INJECTED", "name": "Injected"}], jobs={"fake-job-1": dict(existing)})
+
+    retried = asyncio.run(fake.jobs.retry("fake-job-1"))
+    assert retried.job_id == "fake-job-2"
+    assert fake._jobs.jobs["fake-job-1"] == existing
+    assert fake._jobs.jobs["fake-job-2"]["parameters"] == {"profile": "keep-me"}

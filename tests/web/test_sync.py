@@ -9614,6 +9614,29 @@ def test_instance_config_and_retry_clear_preserve_series_no_proxy(tmp_path, monk
     assert "proxy" not in req
 
 
+def test_download_request_preserves_explicit_false_yaml_flags_over_admission_defaults(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from downstream.downloader.core.api import job_admission
+
+    sync = load(tmp_path, monkeypatch)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={"no_proxy": False}, cdm={}))
+    sync.set_engine(fake.sync())
+    assert sync.sign_in_params({"service": "RTLP"}, {}) == {}
+
+    monkeypatch.setattr(job_admission.config, "serve", {"no_subs": True}, raising=False)
+    monkeypatch.setattr(job_admission.config, "services", {"RTLP": {"dl": {"no_subs": True}}}, raising=False)
+    monkeypatch.setattr(job_admission.config.directories, "downloads", tmp_path)
+    monkeypatch.setattr(job_admission.Services, "load", lambda tag: SimpleNamespace())
+
+    for dl_cfg in ({"no_subs": False}, {"no_subs": True, "RTLP": {"no_subs": False}}):
+        fake.system.config_data = EngineConfig(dl=dl_cfg, cdm={})
+        req = sync.download_request({"service": "RTLP", "title": "show-1"}, {}, "S02E05", tmp_path / "ep")
+        assert req["no_subs"] is False
+        spec = job_admission.job_spec(req, None, None)
+        assert spec.params["no_subs"] is False
+
+
 def test_a_retry_goes_before_the_episodes_still_to_come(tmp_path, monkeypatch):
     # In its job, a retried episode is next; on its own, it gets the first slot free, the job running lending its own
     import threading, time
@@ -13316,6 +13339,69 @@ def test_sonarr_resumed_early_failed_fallback_multipart_uses_probe_selector(tmp_
     card = json.loads(next(sync.RUNS_DIR.glob("*.json")).read_text())
     assert card["reported_service"] == "DSNP"
     assert card["reported_wanted"] == ["S02E05"]
+
+
+def test_inspect_episode_output_rejects_noncontiguous_multipart_numbers(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "noncontiguous"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "Show.S02E05.Part.1.mkv").touch()
+    (out / "Show.S02E05.Part.3.mkv").touch()
+
+    state = sync.inspect_episode_output({"service": "RTLP", "parts": 2}, "S02E05", out, None)
+    assert state.status == "incomplete"
+    assert state.found_parts == 1
+    assert state.expected_parts == 2
+
+
+def test_sonarr_resumed_attempt_clears_stale_probe_metadata_when_omitted(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    ep = episode(111, 2, 5)
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {
+            111: {
+                "service": "RTLP",
+                "title": "show-1",
+                "parts": 2,
+                "fallback": {"service": "DSNP", "title": "fallback-1", "episode_map": {"S02E05": "S02E05.1"}},
+            }
+        },
+    }
+    show = config["series"][111]
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    child = store.start_child_attempt(batch, item.id, "attempt-1").children[0]
+
+    run = sync.EpisodeRun(ep, show, "manual", batch=batch)
+    run.card["reported_service"] = "DSNP"
+    run.card["reported_wanted"] = ["S02E05.1"]
+
+    out = sync.episode_folder(ep)
+
+    def completed_without_metadata(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / "Show.S02E05.Part.1.mkv"
+        path.touch()
+        return {"status": "completed", "output_files": [str(path)]}
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", completed_without_metadata)
+    sync.set_engine(fake.sync())
+
+    outcome = sync.resume_durable_attempt(run, batch, child, "")
+    assert outcome == "downloaded"
+    assert "reported_service" not in run.card
+    assert "reported_wanted" not in run.card
+    assert sync._resumed_output_target(show, "S02E05", run.card) == (show, "S02E05", "RTLP")
+    state = sync.inspect_episode_output(show, "S02E05", out, run.card.get("already_present"))
+    assert state.status == "incomplete"
+    assert state.found_parts == 1
+    assert state.expected_parts == 2
 
 
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):

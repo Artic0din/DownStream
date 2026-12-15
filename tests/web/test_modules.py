@@ -1007,6 +1007,16 @@ def test_options_resolve_dl_params_and_merge_flag_layers():
         == {}
     )
 
+    # Explicit False YAML flags remain in outgoing params so job_spec overrides admission defaults unless disabled.
+    assert options.resolve_dl_params({"no_subs": False}, "RTLP", []) == {"no_subs": False}
+    assert options.resolve_dl_params({"no_subs": True, "RTLP": {"no_subs": False}}, "RTLP", []) == {"no_subs": False}
+    assert options.resolve_dl_params({"no_subs": True, "RTLP": {"no_subs": None}}, "RTLP", []) == {}
+    assert options.resolve_dl_params({"no_proxy": False}, "RTLP", [], preserve_false_yaml_flags=False) == {}
+    assert options.resolve_dl_params({"proxy": "http://global:8080", "RTLP": {"no_proxy": False}}, "RTLP", []) == {
+        "proxy": "http://global:8080",
+        "no_proxy": False,
+    }
+
 
 def test_relay_services_cache_and_invalidation(monkeypatch):
     import asyncio

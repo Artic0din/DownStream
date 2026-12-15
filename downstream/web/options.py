@@ -176,6 +176,7 @@ def resolve_dl_params(
     yaml_allowed: Collection[str] | None = None,
     drop_yaml_keys: Collection[str] = (),
     specs: list[dict] | None = None,
+    preserve_false_yaml_flags: bool = True,
 ) -> dict[str, object]:
     """Resolve YAML ``dl:`` defaults and ordered web flag layers into typed Engine parameters."""
     active_specs = dl_specs() if specs is None else specs
@@ -212,7 +213,7 @@ def resolve_dl_params(
                     k in kinds
                     and (yaml_keys is None or k in yaml_keys)
                     and k not in drop_yaml
-                    and (k not in converted or converted[k] is False)
+                    and (k not in converted or (kinds[k] != "flag" and converted[k] is False))
                     and v in (None, False, "")
                 ):
                     params.pop(k, None)
@@ -226,7 +227,7 @@ def resolve_dl_params(
                     if layer_off[k]:
                         continue
                     layer_val[k] = True
-                elif kinds.get(k) == "flag" and not v:
+                elif kinds.get(k) == "flag" and not v and not preserve_false_yaml_flags:
                     params.pop(k, None)
                     continue
                 params[k] = v

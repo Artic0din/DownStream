@@ -5073,6 +5073,7 @@ def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -
         (config.get("defaults"), service_opts, *_show_option_layers(show)),
         allowed=("profile", "proxy", "no_proxy", "remote", "server"),
         yaml_allowed=("profile", "proxy", "no_proxy"),
+        preserve_false_yaml_flags=False,
     )
 
 
@@ -5394,9 +5395,13 @@ def multi_sxxeyy(group: list[dict]) -> str:
     return f"S{group[0]['seasonNumber']:02}" + "-".join(f"E{m['episodeNumber']:02}" for m in group)
 
 
+def _part_numbers_in(out: Path) -> set[int]:
+    return {int(m.group(1)) for f in videos_in(out) if (m := PART.search(f.name))}
+
+
 def parts_in(out: Path) -> int:
     """How many parts of the episode landed: its Part.N files, or 1 for a whole file."""
-    return len({int(m.group(1)) for f in videos_in(out) if (m := PART.search(f.name))}) or 1
+    return len(_part_numbers_in(out)) or 1
 
 
 _AVC_HIGH_PROFILES = frozenset({100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135})
@@ -8099,8 +8104,12 @@ def resume_durable_attempt(
         return "finished"
     if observed.wanted:
         run.card["reported_wanted"] = list(observed.wanted)
+    else:
+        run.card.pop("reported_wanted", None)
     if observed.service:
         run.card["reported_service"] = observed.service
+    else:
+        run.card.pop("reported_service", None)
     store = _coord_job_store(coord)
     updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
     current_child = next(item for item in updated.children if item.id == child.id)
@@ -8258,8 +8267,17 @@ def inspect_episode_output(
     """Classify downloaded files or completion-archive hits against the series' expected part count."""
     expected = _expected_parts(show, service_sxxeyy)
     if videos_in(out):
-        if expected and (found := parts_in(out)) < expected:
-            return EpisodeOutputState("incomplete", found_parts=found, expected_parts=expected)
+        if expected:
+            found_numbers = _part_numbers_in(out)
+            required = set(range(1, expected + 1))
+            if not found_numbers:
+                return EpisodeOutputState("incomplete", found_parts=1, expected_parts=expected)
+            if not required.issubset(found_numbers):
+                return EpisodeOutputState(
+                    "incomplete",
+                    found_parts=len(found_numbers & required),
+                    expected_parts=expected,
+                )
         return EpisodeOutputState("complete")
     if archived := _valid_already_present(already_present):
         if expected and len(archived) < expected:

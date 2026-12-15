@@ -4221,7 +4221,7 @@ async def confirm_audio(request):
                                 dismiss_audio_question(watched, episode_id, coordinator=coord)
                             if choice == "add":
                                 if is_default:
-                                    start_audio_pass(
+                                    started = start_audio_pass(
                                         [episode_id],
                                         want,
                                         batch=batch,
@@ -4229,7 +4229,7 @@ async def confirm_audio(request):
                                         reserved_slot=reserved_slot,
                                     )
                                 else:
-                                    start_audio_pass(
+                                    started = start_audio_pass(
                                         [episode_id],
                                         want,
                                         batch=batch,
@@ -4237,6 +4237,8 @@ async def confirm_audio(request):
                                         reserved_slot=reserved_slot,
                                         coordinator=coord,
                                     )
+                                if started is None:
+                                    raise web.HTTPConflict(text="Could not start audio pass for this job")
                                 reserved_slot = None
                                 return
                             if audio := passes.get(batch):
@@ -7679,6 +7681,7 @@ def run_sync(
         work,
         whole_sync=episode_ids is None,
         reservation=reserved_slot,
+        adopt_reservation=after is None,
     )
     if thread is None:
         return None

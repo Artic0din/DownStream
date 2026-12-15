@@ -20534,8 +20534,10 @@ def test_launch_audio_fallback_cleanup_preserves_newer_reservation_after_handoff
 
     def fake_run_sync(ids, **kw):
         # Worker adopted and released handoff_slot, then a newer resume reserved the same batch before returning Refused.
+        handoff_slot.release()
+        newer_slot = coord.claim_launch_slot(batch)
+        assert newer_slot is not None
         coord.release_reserved_start(batch)
-        assert coord.claim_launch_slot(batch) is not None
         return jobs.ADMISSION_CAPACITY_REFUSAL
 
     monkeypatch.setattr(web, "run_sync", fake_run_sync)
@@ -20543,7 +20545,8 @@ def test_launch_audio_fallback_cleanup_preserves_newer_reservation_after_handoff
         web.launch_audio_fallback(batch, [1], audio="en", reserved=handoff_slot, coordinator=coord)
 
     assert batch in coord.reserved_starts
-    coord.release_reserved_start(batch)
+    active_res = coord._active_reservations[batch]
+    active_res.release()
 
     # Without an external replacement, a refused audio fallback releases its own handoff handle cleanly.
     plain_slot = coord.claim_launch_slot(batch)
@@ -20571,6 +20574,30 @@ def test_start_audio_pass_thread_start_failure_does_not_deadlock(tmp_path, monke
         web.start_audio_pass([1], "en", batch=batch, anyway=True, coordinator=coord)
     assert batch not in coord.audio_passes
     assert batch not in coord.running_jobs
+
+
+def test_confirm_audio_raises_conflict_when_start_audio_pass_returns_none(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    coord = web.sonarr_sync.COORDINATOR
+    store = web._coord_store(coord)
+    batch = store.admit(
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 1),), {"kind": "audio_add", "audio": "fr"})
+    ).job_id
+    assert store.stage_audio_question(batch, 1, "fr") is True
+    upgrades = web._coord_upgrades_file(coord)
+    upgrades.write_text(json.dumps({"1": {"want": "fr", "asked": True}}))
+
+    monkeypatch.setattr(web, "start_audio_pass", lambda *a, **kw: None)
+    request = SimpleNamespace(
+        app={"coordinator": coord},
+        match_info={"episode_id": "1"},
+        json=AsyncMock(return_value={"choice": "add"}),
+    )
+    with pytest.raises(web.web.HTTPConflict):
+        asyncio.run(web.confirm_audio(request))
+    assert batch not in coord.reserved_starts
 
 
 def test_launch_durable_records_ignores_stale_reservation_handle(tmp_path, monkeypatch):

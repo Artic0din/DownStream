@@ -217,6 +217,13 @@ class FakeJobs:
     def _public_job(job: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in job.items() if k != "owner_key"}
 
+    def _next_job_id(self) -> str:
+        while True:
+            self._seq += 1
+            candidate = f"fake-job-{self._seq}"
+            if candidate not in self.jobs:
+                return candidate
+
     async def start(
         self,
         service: str,
@@ -231,8 +238,7 @@ class FakeJobs:
         )
         if res is not _UNSET:
             return res
-        self._seq += 1
-        job_id = f"fake-job-{self._seq}"
+        job_id = self._next_job_id()
         created = datetime.now(UTC).isoformat()
         self.jobs[job_id] = {
             "job_id": job_id,
@@ -356,8 +362,7 @@ class FakeJobs:
                 "Only completed, failed, or cancelled jobs can be retried",
                 details={"job_id": job_id, "status": job.get("status")},
             )
-        self._seq += 1
-        new_id = f"fake-job-{self._seq}"
+        new_id = self._next_job_id()
         created = datetime.now(UTC).isoformat()
         self.jobs[new_id] = {
             "job_id": new_id,
