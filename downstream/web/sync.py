@@ -81,6 +81,7 @@ import unicodedata
 import uuid
 import time
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -5389,7 +5390,7 @@ def multi_sxxeyy(group: list[dict]) -> str:
 
 def parts_in(out: Path) -> int:
     """How many parts of the episode landed: its Part.N files, or 1 for a whole file."""
-    return len({int(m.group(1)) for f in out.rglob("*.mkv") if (m := PART.search(f.name))}) or 1
+    return len({int(m.group(1)) for f in videos_in(out) if (m := PART.search(f.name))}) or 1
 
 
 _AVC_HIGH_PROFILES = frozenset({100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135})
@@ -8219,12 +8220,51 @@ def _archive_titles(entries: list[dict]) -> str:
     return ", ".join(label for entry in entries if (label := _archive_entry_label(entry)))
 
 
+@dataclass(frozen=True)
+class EpisodeOutputState:
+    """Completeness state of a downloaded or archive-skipped episode before Sonarr import."""
+
+    status: Literal["complete", "archived", "incomplete", "empty"]
+    found_parts: int = 0
+    expected_parts: int = 0
+    archived: tuple[dict, ...] = ()
+
+    @property
+    def missing_suffix(self) -> str:
+        if self.status == "incomplete" and self.expected_parts > 1:
+            return f" ({self.found_parts} of {self.expected_parts} parts)"
+        return ""
+
+
+def _expected_parts(show: dict, service_sxxeyy: str) -> int:
+    expected = int(show.get("parts") or 0)
+    return expected if expected > 1 and "." not in service_sxxeyy else 0
+
+
+def inspect_episode_output(
+    show: dict,
+    service_sxxeyy: str,
+    out: Path,
+    already_present: object,
+) -> EpisodeOutputState:
+    """Classify downloaded files or completion-archive hits against the series' expected part count."""
+    expected = _expected_parts(show, service_sxxeyy)
+    if videos_in(out):
+        if expected and (found := parts_in(out)) < expected:
+            return EpisodeOutputState("incomplete", found_parts=found, expected_parts=expected)
+        return EpisodeOutputState("complete")
+    if archived := _valid_already_present(already_present):
+        if expected and len(archived) < expected:
+            return EpisodeOutputState("incomplete", found_parts=len(archived), expected_parts=expected)
+        return EpisodeOutputState("archived", archived=tuple(archived))
+    return EpisodeOutputState("empty")
+
+
 def _sonarr_archive_hit(show: dict, service_sxxeyy: str, entries: object) -> list[dict]:
     archived = _valid_already_present(entries)
     if not archived:
         return []
-    expected = int(show.get("parts") or 0)
-    if expected > 1 and "." not in service_sxxeyy and len(archived) < expected:
+    if (expected := _expected_parts(show, service_sxxeyy)) and len(archived) < expected:
         return []
     return archived
 
@@ -9648,14 +9688,28 @@ def _run_episodes_in_context(
                     )
                     outcome = resume_durable_attempt(run, batch, durable, existing_backend)
                     if outcome == "downloaded":
-                        if videos_in(out):
+                        output_state = inspect_episode_output(
+                            show, service_sxxeyy, out, run.card.get("already_present")
+                        )
+                        if output_state.status == "complete":
                             finish(run, ep, show, out, label, sxxeyy)
-                        elif archived := _sonarr_archive_hit(show, service_sxxeyy, run.card.get("already_present")):
+                        elif output_state.status == "archived":
                             shutil.rmtree(out, ignore_errors=True)
                             run.say(f"{label}: skipped (already in completion archive)")
-                            run.finish("kept", "Skipped: already in completion archive", _archive_titles(archived))
+                            run.finish(
+                                "kept",
+                                "Skipped: already in completion archive",
+                                _archive_titles(list(output_state.archived)),
+                            )
                         else:
-                            run.finish("unavailable", f"Not on {show['service']} yet")
+                            if output_state.status == "incomplete":
+                                run.say(
+                                    f"{label}: {output_state.found_parts} of {output_state.expected_parts} "
+                                    f"parts on {show['service']}, waiting for the rest"
+                                )
+                            shutil.rmtree(out, ignore_errors=True)
+                            run.say(f"{label}: not on {show['service']} yet{output_state.missing_suffix}")
+                            run.finish("unavailable", f"Not on {show['service']} yet{output_state.missing_suffix}")
                     if outcome != "submit":
                         continue
                     if out.exists() and not videos_in(out):
@@ -10062,24 +10116,6 @@ def _run_episodes_in_context(
                     run.finish("stopped")
                     continue
 
-                # A series whose episodes come in parts: one part out of two is not the episode.
-                # Nothing is imported, and it is tried again like an episode not out yet.
-                missing = ""
-                expected = int(show.get("parts") or 0)
-                if expected > 1 and "." not in service_sxxeyy:
-                    if videos_in(out):
-                        if (found := parts_in(out)) < expected:
-                            missing = f" ({found} of {expected} parts)"
-                            run.say(f"{label}: {found} of {expected} parts on {show['service']}, waiting for the rest")
-                            shutil.rmtree(out, ignore_errors=True)
-                    elif (archived_parts := _valid_already_present(run.card.get("already_present"))) and (
-                        len(archived_parts) < expected
-                    ):
-                        missing = f" ({len(archived_parts)} of {expected} parts)"
-                        run.say(
-                            f"{label}: {len(archived_parts)} of {expected} parts on {show['service']}, waiting for the rest"
-                        )
-
                 if error and any(PART.search(f.name) for f in videos_in(out)):
                     # some parts came, the rest failed: never imported as the whole episode, kept aside
                     with counted:
@@ -10110,7 +10146,16 @@ def _run_episodes_in_context(
                         auth_failed=authentication_failed,
                     )
                     continue
-                if not videos_in(out):
+
+                # A series whose episodes come in parts: one part out of two is not the episode.
+                # Nothing is imported, and it is tried again like an episode not out yet.
+                output_state = inspect_episode_output(show, service_sxxeyy, out, run.card.get("already_present"))
+                if output_state.status != "complete":
+                    if output_state.status == "incomplete" and not error:
+                        run.say(
+                            f"{label}: {output_state.found_parts} of {output_state.expected_parts} "
+                            f"parts on {show['service']}, waiting for the rest"
+                        )
                     shutil.rmtree(out, ignore_errors=True)
                     if error:
                         with counted:
@@ -10162,12 +10207,15 @@ def _run_episodes_in_context(
                                 ),
                             )
                             run.finish("failed", cause, auth_failed=authentication_failed)
-                    elif not missing and (
-                        archived := _sonarr_archive_hit(show, service_sxxeyy, run.card.get("already_present"))
-                    ):
+                    elif output_state.status == "archived":
                         run.say(f"{label}: skipped (already in completion archive)")
-                        run.finish("kept", "Skipped: already in completion archive", _archive_titles(archived))
+                        run.finish(
+                            "kept",
+                            "Skipped: already in completion archive",
+                            _archive_titles(list(output_state.archived)),
+                        )
                     else:
+                        missing = output_state.missing_suffix
                         run.say(f"{label}: not on {show['service']} yet{missing}")
                         run.finish("unavailable", f"Not on {show['service']} yet{missing}")
                         if not instance():

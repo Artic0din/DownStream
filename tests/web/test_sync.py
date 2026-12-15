@@ -12947,7 +12947,104 @@ def test_sonarr_multipart_partial_archive_hit_stays_unavailable(tmp_path, monkey
     cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
     assert len(cards) == 1
     assert cards[0]["outcome"] == "unavailable"
-    assert cards[0]["cause"] == ("Not on RTLP yet" if resumed else "Not on RTLP yet (1 of 2 parts)")
+    assert cards[0]["cause"] == "Not on RTLP yet (1 of 2 parts)"
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+@pytest.mark.parametrize("part_count", [1, 2], ids=["one-part", "two-parts"])
+@responses.activate
+def test_sonarr_multipart_requires_all_parts_before_import(tmp_path, monkeypatch, resumed, part_count):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    show = {"service": "RTLP", "title": "show-1", "parts": 2}
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    if resumed:
+        store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def observe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        paths = [out / f"Show.S02E05.Part.{i}.mkv" for i in range(1, part_count + 1)]
+        for path in paths:
+            path.touch()
+        return {"status": "completed", "output_files": [str(path) for path in paths]}
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="attempt-1", status="queued", created_time=""))
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    if part_count < 2:
+        assert commands() == []
+        assert not out.exists()
+        assert store.get_job(batch).state == "failed"
+        assert cards[0]["outcome"] == "unavailable"
+        assert cards[0]["cause"] == "Not on RTLP yet (1 of 2 parts)"
+    else:
+        assert len(commands()) == 1
+        assert store.get_job(batch).state == "completed"
+        assert cards[0]["outcome"] == "downloaded"
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+@responses.activate
+def test_sonarr_explicit_part_selection_imports_one_file(tmp_path, monkeypatch, resumed):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    show = {"service": "RTLP", "title": "show-1", "parts": 2, "episode_map": {"S02E05": "S02E05.1"}}
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    if resumed:
+        store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def observe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / "Show.S02E05.Part.1.mkv"
+        path.touch()
+        return {"status": "completed", "output_files": [str(path)]}
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="attempt-1", status="queued", created_time=""))
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    assert len(commands()) == 1
+    assert store.get_job(batch).state == "completed"
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    assert cards[0]["outcome"] == "downloaded"
 
 
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
