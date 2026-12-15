@@ -16016,6 +16016,8 @@ def setup_code_try(request, body: dict) -> bool:
     if setup_code_ok(body):
         failed.pop(ip, None)
         return True
+    if ip not in failed and len(failed) >= FAILED_LOGIN_MAX_IPS:
+        failed.pop(next(iter(failed)), None)
     failed.setdefault(ip, []).append(now)
     return False
 
@@ -16063,6 +16065,7 @@ def with_session(request, response, auth: dict):
 
 
 LOGIN_TRIES = 5  # per address, in 5 minutes
+FAILED_LOGIN_MAX_IPS = 4096
 
 
 def _coord_failed_logins(coord: JobCoordinator | None = None) -> dict[str, list[float]]:
@@ -16097,6 +16100,8 @@ async def password_try(request, password: str) -> bool:
     coord = _coordinator(request)
     failed = _coord_failed_logins(coord)
     recent_failures(ip, now, coord)  # 429 when there were too many
+    if ip not in failed and len(failed) >= FAILED_LOGIN_MAX_IPS:
+        failed.pop(next(iter(failed)), None)
     failed.setdefault(ip, []).append(now)  # no await since the check: nothing slips in between
     stored = read_auth(coord).get("password")
     async with password_slots:

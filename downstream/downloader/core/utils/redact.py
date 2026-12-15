@@ -109,8 +109,9 @@ PRIVATE_PARAM_NAME_RE = re.compile(
     r"session[_-]?id|^(?:key|sig|jwt|session|auth(?:orization)?|device[_-]?(?:code|id|secret))$)"
 )
 _PRIVATE_EMBEDDED_KV_RE = re.compile(
-    r"(?i)((?:^|[~;,])(?:[\w-]*(?:password|passwd|pwd|token|api[_-]?key|access[_-]?key|auth[_-]?key|secret|"
-    r"signature|hmac|credential|session[_-]?id)[\w-]*|key|sig|jwt|session|auth(?:orization)?)(?:=|%3[Dd]))[^~;,&#\s\"]+"
+    r"(?i)((?:^|[~;,?&]|%3[Ff]|%26)(?:[\w-]*(?:password|passwd|pwd|token|api[_-]?key|access[_-]?key|auth[_-]?key|"
+    r"secret|signature|hmac|credential|session[_-]?id)[\w-]*|key|sig|jwt|session|auth(?:orization)?)"
+    r"(?:=|%3[Dd]))(?:(?!%26|%3[Ff]|%3[Bb]|%23)[^~;,&#\s\"])+"
 )
 
 

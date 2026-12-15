@@ -8487,26 +8487,38 @@ def waits_for_hand(tvdb: int, config: dict, inst: str = "") -> bool:
     return bool(show) and download_only(show, config)
 
 
+def _has_malformed_sonarrs(config: Mapping) -> bool:
+    raw_settings = config.get("settings")
+    if not isinstance(raw_settings, Mapping):
+        return False
+    raw_sonarrs = raw_settings.get("sonarrs")
+    if raw_sonarrs is None:
+        return False
+    if not isinstance(raw_sonarrs, list):
+        return True
+    return any(
+        not isinstance(entry, Mapping) or not isinstance(entry.get("name"), str) or not entry["name"].strip()
+        for entry in raw_sonarrs
+    )
+
+
+def _leftovers_retention_days(coord: JobCoordinator) -> float | None:
+    try:
+        return float(_coord_settings(coord).get("leftovers_days") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
 def clean_leftovers(now: float | None = None) -> list[str]:
     """Delete what has waited longer than leftovers_days: a kept file nobody came back for. A download only
     series' episodes wait for an import by hand: kept."""
     coord = current_coordinator()
     now, config = now or time.time(), read_file(coord)
     store = CONFIG_STORE if coord is COORDINATOR else coord.config_store
-    if store.load_error:
+    if store.load_error or _has_malformed_sonarrs(config):
         return []
-    raw_settings = config.get("settings")
-    if isinstance(raw_settings, Mapping):
-        raw_sonarrs = raw_settings.get("sonarrs")
-        if raw_sonarrs is not None and (
-            not isinstance(raw_sonarrs, list) or any(not isinstance(entry, Mapping) for entry in raw_sonarrs)
-        ):
-            return []
-    try:
-        days = float(_coord_settings(coord).get("leftovers_days") or 0)
-    except (TypeError, ValueError):
-        return []
-    if days <= 0:
+    days = _leftovers_retention_days(coord)
+    if days is None or days <= 0:
         return []
     downloads = _coord_downloads(coord)
     candidates = [
@@ -8519,15 +8531,18 @@ def clean_leftovers(now: float | None = None) -> list[str]:
         folder = item["folder"]
         path = downloads / folder
         with episode_lock(path) as mine:
-            if not mine or _coord_downloads(coord) != downloads or store.load_error:
+            if not mine or _coord_downloads(coord) != downloads:
+                continue
+            fresh_config = read_file(coord)
+            fresh_days = _leftovers_retention_days(coord)
+            if store.load_error or _has_malformed_sonarrs(fresh_config) or fresh_days is None or fresh_days <= 0:
                 continue
             if not path.is_dir() or path.is_symlink() or (path / AUDIO_ADD).exists():
                 continue
             files = videos_in(path)
-            if not files or now - max(f.stat().st_mtime for f in files) <= days * 86400:
+            if not files or now - max(f.stat().st_mtime for f in files) <= fresh_days * 86400:
                 continue
-            fresh_config = read_file(coord)
-            if store.load_error or waits_for_hand(item["tvdbId"], fresh_config, item["instance"]):
+            if waits_for_hand(item["tvdbId"], fresh_config, item["instance"]):
                 continue
             shutil.rmtree(path, ignore_errors=True)
             if not path.exists():

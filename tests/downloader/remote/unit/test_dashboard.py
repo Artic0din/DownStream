@@ -631,8 +631,9 @@ async def test_dashboard_auth_rate_limits_invalid_keys_and_respects_trusted_prox
     assert limited.status == 429
     assert "Retry-After" in limited.headers
 
-    # 2. Unified make_dashboard_auth_middleware scopes throttling per X-Real-IP behind configured trusted_proxies.
-    serve_cfg = {"dashboard": {"key": "dash-secret"}, "trusted_proxies": ["127.0.0.1/32"]}
+    # 2. Unified make_dashboard_auth_middleware scopes throttling per X-Real-IP behind configured trusted_proxies
+    # (and ignores malformed CIDR entries without discarding valid ones).
+    serve_cfg = {"dashboard": {"key": "dash-secret"}, "trusted_proxies": ["not-a-cidr", "127.0.0.1/32"]}
     unified_app = web.Application(middlewares=[make_dashboard_auth_middleware(serve_cfg, prefix_only=True)])
     unified_app["config"] = {"users": {}}
     setup_routes(unified_app, remote_only=True, dashboard=True)

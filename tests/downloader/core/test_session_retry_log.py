@@ -55,12 +55,26 @@ def test_debug_requests_log_redacts_sensitive_query_params(monkeypatch, caplog):
         s.get(
             "https://api.example/v1/items?token=supersecret&api_key=k999&hmac=hm1&Signature=sg2"
             "&sig=s3&key=k4&jwt=j5&session=ss6&X-Amz-Signature=amz7&access_key=ak8&session_id=sid9"
-            "&hdnts=exp=1~acl=/*~hmac=akamaisekret&page=2",
+            "&hdnts=exp=1~acl=/*~hmac=akamaisekret&next=https%3A%2F%2Fx.test%2Fcb%3Ftoken%3Dnestedsec%26ok%3D1&page=2",
             max_retries=0,
             record_request=False,
         )
 
-    for leaked in ("supersecret", "k999", "hm1", "sg2", "s3", "k4", "j5", "ss6", "amz7", "ak8", "sid9", "akamaisekret"):
+    for leaked in (
+        "supersecret",
+        "k999",
+        "hm1",
+        "sg2",
+        "s3",
+        "k4",
+        "j5",
+        "ss6",
+        "amz7",
+        "ak8",
+        "sid9",
+        "akamaisekret",
+        "nestedsec",
+    ):
         assert leaked not in caplog.text
     assert "token=***" in caplog.text
     assert "hmac=***" in caplog.text

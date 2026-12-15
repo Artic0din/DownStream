@@ -437,6 +437,8 @@ INTERNAL_HOST_SUFFIXES = (
     ".intranet",
     ".private",
     ".svc",
+    ".test",
+    ".invalid",
 )
 
 

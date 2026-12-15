@@ -76,6 +76,7 @@ def debug_api_of(request: KeyPolicy | web.Request | None) -> bool:
 DASHBOARD_AUTH_FAIL_LIMIT = 5
 DASHBOARD_AUTH_EMPTY_LIMIT = 30
 DASHBOARD_AUTH_FAIL_WINDOW = 300.0
+DASHBOARD_AUTH_MAX_IPS = 4096
 
 
 @dataclass
@@ -115,7 +116,7 @@ def _trusted_proxy_networks(serve: dict[str, Any] | None = None) -> list[ipaddre
             networks.append(ipaddress.ip_network(entry, strict=False))
         except ValueError:
             log.warning("Ignoring invalid serve.trusted_proxies entry: %r", entry)
-            return []
+            continue
     return networks
 
 
@@ -174,6 +175,8 @@ async def authenticate_dashboard_request(
 
     provided = http.request_secret_key(request)
     if not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
+        if ip not in failures and len(failures) >= DASHBOARD_AUTH_MAX_IPS:
+            failures.pop(next(iter(failures)), None)
         target = failures.setdefault(ip, _AuthFailureBucket())
         (target.wrong if provided else target.empty).append(now)
         return web.json_response({"status": 401, "message": "Dashboard key is invalid."}, status=401)
