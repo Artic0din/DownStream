@@ -2286,3 +2286,186 @@ def test_attempt_source_preserved_when_no_submission_present(store):
     )
     assert reconciled.children[0].attempt_service == "STAN"
     assert reconciled.children[0].attempt_title == "stan-title"
+
+
+def test_terminal_jobs_are_pruned_to_bounded_retention_limit(tmp_path: Path) -> None:
+    store = jobs.JobStore(tmp_path / "jobs.json", max_terminal_jobs=3)
+    base = datetime(2026, 10, 1, 0, 0, 0, tzinfo=timezone.utc)
+    seeded = []
+    for index in range(6):
+        ts = base + timedelta(minutes=index)
+        item = jobs.episode_item(None, index + 1)
+        req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
+        child = jobs.JobChild(f"done-{index}:{item.id}", item, state="completed")
+        seeded.append(jobs.DownstreamJob(1, f"done-{index}", req, (child,), "completed", ts, ts))
+    active_item = jobs.episode_item(None, 99)
+    active_req = jobs.NormalizedJobRequest(None, None, (active_item,), {"kind": "manual"})
+    active_job = jobs.DownstreamJob(
+        1,
+        "active-keep",
+        active_req,
+        (jobs.JobChild(f"active-keep:{active_item.id}", active_item, state="waiting"),),
+        "waiting",
+        base,
+        base,
+    )
+    store.save([*seeded, active_job])
+
+    new_item = jobs.episode_item(None, 100)
+    new_req = jobs.NormalizedJobRequest(None, None, (new_item,), {"kind": "manual"})
+    assert store.admit(new_req, job_id="new-active", now=base + timedelta(hours=1)).outcome == "added"
+
+    records = store.load()
+    active_ids = [j.id for j in records if j.state in jobs.ACTIVE_JOB_STATES]
+    terminal_ids = [j.id for j in records if j.state in jobs.TERMINAL_JOB_STATES]
+    assert active_ids == ["active-keep", "new-active"]
+    assert terminal_ids == ["done-3", "done-4", "done-5"]
+
+    # Completing an active job also enforces the retention cap while preserving the just-completed job.
+    finished = store.complete_child("active-keep", active_item.id, now=base + timedelta(hours=2))
+    assert finished.state == "completed"
+    terminal_after = [j.id for j in store.load() if j.state in jobs.TERMINAL_JOB_STATES]
+    assert terminal_after == ["done-4", "done-5", "active-keep"]
+
+
+def test_prune_terminal_jobs_supports_explicit_count_and_age(tmp_path: Path) -> None:
+    store = jobs.JobStore(tmp_path / "jobs.json")
+    now = datetime(2026, 12, 15, 0, 0, 0, tzinfo=timezone.utc)
+    records = []
+    for idx, age_days in enumerate((90, 45, 10, 2)):
+        ts = now - timedelta(days=age_days)
+        item = jobs.episode_item(None, idx + 1)
+        req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
+        child = jobs.JobChild(f"term-{idx}:{item.id}", item, state="completed")
+        records.append(jobs.DownstreamJob(1, f"term-{idx}", req, (child,), "completed", ts, ts))
+    old_active_item = jobs.episode_item(None, 50)
+    old_active_req = jobs.NormalizedJobRequest(None, None, (old_active_item,), {"kind": "manual"})
+    old_ts = now - timedelta(days=120)
+    records.append(
+        jobs.DownstreamJob(
+            1,
+            "old-active",
+            old_active_req,
+            (jobs.JobChild(f"old-active:{old_active_item.id}", old_active_item, state="waiting"),),
+            "waiting",
+            old_ts,
+            old_ts,
+        )
+    )
+    store.save(records)
+
+    removed = store.prune_terminal_jobs(max_terminal_jobs=2, max_age=timedelta(days=30), now=now)
+    assert removed == 2
+    assert [j.id for j in store.load()] == ["term-2", "term-3", "old-active"]
+
+
+def test_migrate_legacy_queue_skips_file_lock_once_migrated_or_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = jobs.JobStore(tmp_path / "jobs.json")
+    legacy = tmp_path / "queue.json"
+
+    locks = 0
+    orig_lock = jobs._acquire_lock
+
+    def counting_lock(target: Path):
+        nonlocal locks
+        locks += 1
+        return orig_lock(target)
+
+    monkeypatch.setattr(jobs, "_acquire_lock", counting_lock)
+
+    # Fresh install (neither jobs.json nor queue.json): no file lock needed.
+    assert store.migrate_legacy_queue(legacy) == ()
+    assert locks == 0
+
+    # Once migrated, subsequent migrate_legacy_queue calls hit snapshot lock-free without re-parsing.
+    legacy.write_bytes(OLD_QUEUE)
+    records = store.migrate_legacy_queue(legacy, converted_at=CONVERTED)
+    assert len(records) == 2
+    locks = 0
+    parses = 0
+    orig_parse = jobs._parse_store_document
+
+    def counting_parse(raw: bytes):
+        nonlocal parses
+        parses += 1
+        return orig_parse(raw)
+
+    monkeypatch.setattr(jobs, "_parse_store_document", counting_parse)
+    assert store.migrate_legacy_queue(legacy) == records
+    assert store.migrate_legacy_queue(legacy) == records
+    assert locks == 0
+    assert parses == 0
+
+
+def test_rollback_activity_retry_protects_restored_job_from_pruning(tmp_path: Path) -> None:
+    store = jobs.JobStore(tmp_path / "jobs.json", max_terminal_jobs=2)
+    base = datetime(2026, 10, 1, 0, 0, 0, tzinfo=timezone.utc)
+    records = []
+    for idx in range(3):
+        ts = base + timedelta(minutes=idx)
+        item = jobs.episode_item(None, idx + 1)
+        req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
+        child = jobs.JobChild(
+            f"job-{idx}:{item.id}",
+            item,
+            state="failed" if idx == 0 else "completed",
+        )
+        records.append(
+            jobs.DownstreamJob(
+                1,
+                f"job-{idx}",
+                req,
+                (child,),
+                "failed" if idx == 0 else "completed",
+                ts,
+                ts,
+            )
+        )
+    store.save(records)
+
+    staged_result = store.stage_activity_retry("job-0", records[0].request, reserve=lambda: None)
+    assert isinstance(staged_result, tuple)
+    before, staged = staged_result
+    restored = store.rollback_activity_retry(before, staged, [records[0].children[0].request.id])
+    assert restored is not None
+    assert restored.id == "job-0"
+    assert restored.state == "failed"
+    assert store.get_job("job-0") is not None
+
+
+def test_job_store_snapshot_never_stays_stale_after_mid_read_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = jobs.JobStore(tmp_path / "jobs.json")
+    item1 = jobs.episode_item(None, 1)
+    req1 = jobs.NormalizedJobRequest(None, None, (item1,), {"kind": "manual"})
+    assert store.admit(req1, job_id="job-old").outcome == "added"
+    store._snapshot = None
+
+    writer_store = jobs.JobStore(tmp_path / "jobs.json")
+    item2 = jobs.episode_item(None, 2)
+    req2 = jobs.NormalizedJobRequest(None, None, (item2,), {"kind": "manual"})
+
+    orig_read_bytes = jobs._read_bytes
+    replaced = False
+
+    def racing_read_bytes(path: Path) -> bytes | None:
+        nonlocal replaced
+        data = orig_read_bytes(path)
+        if not replaced and path == store.path.resolve():
+            replaced = True
+            assert writer_store.admit(req2, job_id="job-new").outcome == "added"
+        return data
+
+    monkeypatch.setattr(jobs, "_read_bytes", racing_read_bytes)
+    first_ids = [j.id for j in store.load()]
+    assert first_ids == ["job-old"]
+
+    # Advance the clock past the 2s coarse-mtime grace window WITHOUT altering the file's mtime:
+    # if the reader had cached old bytes under the replacement file's stat key, load() would stay stale.
+    future_ns = jobs.time_ns() + 10_000_000_000
+    monkeypatch.setattr(jobs, "time_ns", lambda: future_ns)
+    monkeypatch.setattr(jobs, "_read_bytes", orig_read_bytes)
+    assert [j.id for j in store.load()] == ["job-old", "job-new"]
