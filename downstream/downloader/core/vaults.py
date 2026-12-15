@@ -580,23 +580,27 @@ def load_config_vaults(
     """
     vaults = Vaults(service)
     failed: dict[str, BaseException] = {}
-    for vault_config in config.key_vaults if configs is None else configs:
-        cfg = dict(vault_config)
-        type_ = str(cfg.pop("type", ""))
-        name = str(cfg.get("name") or type_)
-        if type_.lower() == "api" and "decrypt_labs" in name.lower() and not cfg.get("token"):
-            if config.decrypt_labs_api_key:
-                cfg["token"] = config.decrypt_labs_api_key
+    try:
+        for vault_config in config.key_vaults if configs is None else configs:
+            cfg = dict(vault_config)
+            type_ = str(cfg.pop("type", ""))
+            name = str(cfg.get("name") or type_)
+            if type_.lower() == "api" and "decrypt_labs" in name.lower() and not cfg.get("token"):
+                if config.decrypt_labs_api_key:
+                    cfg["token"] = config.decrypt_labs_api_key
+                else:
+                    log.warning(f"No token for DecryptLabs vault '{name}' and no global decrypt_labs_api_key")
+            try:
+                vaults.load(type_, **cfg)
+            except (Exception, SystemExit) as e:
+                if type_.lower() in critical:
+                    log.error(f"vault failure: {name} ({type_}) - {e}")
+                    raise
+                failed[name] = e
+                log.debug(f"Failed to load vault: {name} ({type_}): {e!r}")
             else:
-                log.warning(f"No token for DecryptLabs vault '{name}' and no global decrypt_labs_api_key")
-        try:
-            vaults.load(type_, **cfg)
-        except (Exception, SystemExit) as e:
-            if type_.lower() in critical:
-                log.error(f"vault failure: {name} ({type_}) - {e}")
-                raise
-            failed[name] = e
-            log.debug(f"Failed to load vault: {name} ({type_}): {e!r}")
-        else:
-            log.debug(f"Successfully loaded vault: {name} ({type_})")
+                log.debug(f"Successfully loaded vault: {name} ({type_})")
+    except BaseException:
+        vaults.close()
+        raise
     return vaults, failed
