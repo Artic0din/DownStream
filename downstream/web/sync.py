@@ -6716,17 +6716,20 @@ def missing_video_codec(error: JobFailed | EngineError) -> bool:
     )
 
 
+def blind_step(ladder: dict, episodes: list[dict], found: tuple[int, dict] | None) -> tuple[int, dict] | None:
+    """The step a "blind" ladder tries though its codec is not listed: the first such one above `found`, climb's."""
+    if not ladder.get("blind"):
+        return None
+    higher = ladder["steps"][: found[0] - 1] if found else ladder["steps"]
+    listed = {t.get("codec") for ep in episodes for t in ep.get("video") or []}
+    return next(((i, st) for i, st in enumerate(higher, 1) if st.get("codec") and st["codec"] not in listed), None)
+
+
 def apply_ladder_tracks(
     show: dict, request: dict, ladder: dict, episodes: list, listed_fallback: dict | None = None
 ) -> int:
-    found, blind = climb(ladder, episodes, bool(request.get("generate_dv"))), None
-    if ladder.get("blind"):
-        higher = ladder["steps"][: found[0] - 1] if found else ladder["steps"]
-        listed = {t.get("codec") for ep in episodes for t in ep.get("video") or []}
-        blind = next(
-            ((i, st) for i, st in enumerate(higher, 1) if st.get("codec") and st["codec"] not in listed),
-            None,
-        )
+    found = climb(ladder, episodes, bool(request.get("generate_dv")))
+    blind = blind_step(ladder, episodes, found)
     if blind and found and listed_fallback is not None:
         listed_fallback.update(request)
         apply_ladder_tracks(show, listed_fallback, {**ladder, "blind": False}, episodes)
