@@ -789,7 +789,7 @@ function setUp(root, s, u) {
   const dropMap = x => Object.fromEntries(Object.entries(x).filter(([k]) => k !== 'season_map'));
   // Another page or service: the old one's season map is not its, in a check as in a save (a check suggests the new one's)
   const moved = () => (st.service !== u?.service || st.title.trim() !== u?.title) && { season_map: {} };
-  const idle = () => !root.querySelector('[data-match] [aria-busy="true"]');  // one at a time: a check and a search would answer over each other
+  const idle = () => !root.querySelector('[aria-busy="true"]:not([data-refresh-svc])');  // one at a time: a check and a search would answer over each other
   // The sign-in its service waits on, or '': this server's own downloader's (a bare tag), which searches and checks; a worker's signs in on its machine
   const signIn = () => S.authentication?.[st.service]?.needs_user_action ? st.service : '';
   const on = () => esc(svc(st.service)), sec = (id, h) => `<div class="sec"><h2 id="${id}">${h}</h2></div>`;

@@ -929,6 +929,7 @@ def probe_service_availability(
     probe_show: dict[str, Any] = {}
     reused_cached_url = False
 
+    cached_url_error: Exception | None = None
     if not configured and not force_tracks and isinstance(cached_row, Mapping) and cached_row.get("status") == "found":
         cached_url = str(cached_row.get("url") or "").strip()
         if cached_url:
@@ -959,6 +960,7 @@ def probe_service_availability(
                         "seasons": {},
                         "candidates": cached_candidates,
                     }
+                cached_url_error = err
                 cached_listed = None
             if cached_listed is not None:
                 cached_eps = _group_episodes_by_season(cached_listed)
@@ -1002,6 +1004,25 @@ def probe_service_availability(
                         if retry_candidates:
                             candidates = retry_candidates
                 if matched is None:
+                    if cached_url_error is not None:
+                        return {
+                            "service": tag,
+                            "name": name,
+                            "status": "error",
+                            "configured": False,
+                            "url": str(cached_row.get("url") or "") if isinstance(cached_row, Mapping) else "",
+                            "source_url": configured_url,
+                            "probed_at": probed_at_iso,
+                            "title": str(cached_row.get("title") or "") if isinstance(cached_row, Mapping) else "",
+                            "entitlement": (
+                                str(cached_row.get("entitlement") or "") if isinstance(cached_row, Mapping) else ""
+                            ),
+                            "label": str(cached_row.get("label") or "") if isinstance(cached_row, Mapping) else "",
+                            "channel": str(cached_row.get("channel") or "") if isinstance(cached_row, Mapping) else "",
+                            "error": _sanitize_error(cached_url_error, sanitize_error_fn),
+                            "seasons": {},
+                            "candidates": candidates,
+                        }
                     return {
                         "service": tag,
                         "name": name,
@@ -1115,6 +1136,7 @@ def probe_service_availability(
             continue
 
         quality: dict[str, Any] | None = None
+        quality_ts = probed_at_iso
         if not auth_error:
             try:
                 parts = list_tracks_fn(probe_show, rep_key)
@@ -1130,14 +1152,26 @@ def probe_service_availability(
             except Exception as err:
                 if _is_auth_error(err):
                     auth_error = _sanitize_error(err, sanitize_error_fn)
-                quality = None
+                    quality = None
+                else:
+                    prev_s = prev_seasons.get(season_key) if prev_seasons is not None else None
+                    if isinstance(prev_s, Mapping) and isinstance(prev_s.get("quality"), Mapping):
+                        quality = dict(prev_s["quality"])
+                        prev_q_ts = _effective_timestamp(
+                            prev_s.get("quality_probed_at"),
+                            cached_probed_at,
+                            cached_checked,
+                        )
+                        quality_ts = prev_q_ts.isoformat() if prev_q_ts is not None else ""
+                    else:
+                        quality = None
         season_entry: dict[str, Any] = {
             "episodes": len(eps),
             "sample_episode": rep_key,
             "quality": quality,
         }
-        if quality is not None:
-            season_entry["quality_probed_at"] = probed_at_iso
+        if quality is not None and quality_ts:
+            season_entry["quality_probed_at"] = quality_ts
         seasons_out[season_key] = season_entry
 
     return {

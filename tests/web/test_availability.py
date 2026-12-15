@@ -1484,6 +1484,47 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     assert row_auth_fail["status"] == "needs_auth"
     assert fallback_searches == []
 
+    # 6. Cached URL raising non-auth error + fallback search finding no match returns status="error" (not "not_found").
+    row_transient_no_match = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=lambda tag, q: [],
+        list_titles_fn=lambda ps: (_ for _ in ()).throw(RuntimeError("Upstream 503")),
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=cached_row,
+        cached_checked=t0.isoformat(),
+        force_tracks=False,
+        now=t_3d,
+    )
+    assert row_transient_no_match["status"] == "error"
+    assert "Upstream 503" in row_transient_no_match["error"]
+
+    # 7. Non-auth list_tracks error during delta refresh preserves previous season quality and its older timestamp.
+    row_track_err = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=search_fn,
+        list_titles_fn=lambda ps: _episode_list({1: 5}),
+        list_tracks_fn=lambda ps, ep: (_ for _ in ()).throw(RuntimeError("Manifest timeout")),
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=row,
+        cached_checked=t_3d.isoformat(),
+        force_tracks=False,
+        now=t_8d,
+    )
+    assert row_track_err["status"] == "found"
+    assert row_track_err["seasons"]["1"]["quality"]["video"] == "2160p HEVC DV"
+    assert row_track_err["seasons"]["1"]["quality_probed_at"] == t0.isoformat()
+
 
 def test_merge_availability_cache_entry_concurrent_disjoint_and_stale_rejection():
     t1 = 1_000_000
@@ -2098,6 +2139,24 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         )
         assert older_merge["configured_services"] == ["ATVP"]
         assert all(row["service"] != "STAN" for row in older_merge["services"])
+
+        # 6. Malformed availability_cache.json is left intact instead of overwriting other series with an empty dict.
+        corrupt_cache = tmp_path / "corrupt_avail_cache.json"
+        corrupt_text = '{"999": {"checked": "2026-06-01T00:00:00Z"'
+        corrupt_cache.write_text(corrupt_text, encoding="utf-8")
+        web_mod._merge_availability_cache(
+            corrupt_cache,
+            "349422",
+            probed_rows=[{"service": "STAN", "status": "found", "probed_at": datetime.now(timezone.utc).isoformat()}],
+            kept_rows={},
+            current_tags=["STAN"],
+            service_signatures={"STAN": "sigS"},
+            full_probe_signature="full-s",
+            probe_started=5_000_000,
+            checked=datetime.now(timezone.utc).isoformat(),
+            membership_started=5_000_000,
+        )
+        assert corrupt_cache.read_text(encoding="utf-8") == corrupt_text
 
         # Stale legacy cache (>24h, <7d) delta-probes list_titles while reusing cached season quality (0 list_tracks!).
         legacy_entry["checked"] = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()

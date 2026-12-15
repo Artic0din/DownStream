@@ -3739,7 +3739,7 @@ def _merge_availability_cache(
     with AVAILABILITY_CACHE_LOCK:
         observed = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, tvdb_key))
         try:
-            current = read_json(path, {}, strict=True)
+            current = read_json(path, {}, strict=True, invalid_raises=True)
         except OSError as error:
             print(
                 f"Could not read {path.name} for cache update: {type(error).__name__}",
@@ -3957,7 +3957,7 @@ async def series_availability(request):
 
     if plan.to_probe:
         is_cache_hit = False
-        probe_started = time.time_ns()
+        probe_started = snapshot_started
 
         def _search_service(tag: str, query: str) -> list[dict]:
             _, eng = sonarr_sync.resolve_worker(tag, config, coordinator=coord, require_service=False)
@@ -4018,10 +4018,15 @@ async def series_availability(request):
             membership_started=snapshot_started,
             legacy_probe_signature=legacy_probe_signature,
         )
+        raw_merged_started = hit.get("service_probe_started")
+        merged_started_map = raw_merged_started if isinstance(raw_merged_started, Mapping) else {}
         transient_errors = {
             str(row.get("service") or ""): str(row.get("error") or "Check failed")
             for row in probed["services"]
-            if isinstance(row, Mapping) and row.get("status") == "error" and row.get("service")
+            if isinstance(row, Mapping)
+            and row.get("status") == "error"
+            and row.get("service")
+            and probe_started >= int(merged_started_map.get(str(row.get("service") or "")) or 0)
         }
         if transient_errors:
             hit = {
