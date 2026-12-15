@@ -15,7 +15,7 @@ __version__ = "7.1.0"
 
 PKG = Path(__file__).parent.parent
 # Framework code only. Services are user-swappable, so they are not part of the identity.
-CODE_DIRS = ("core", "commands", "utils", "vaults")
+CODE_DIRS = ("core", "commands", "vaults")
 
 
 def _raise(error: OSError) -> None:

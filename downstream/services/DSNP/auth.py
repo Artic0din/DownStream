@@ -132,7 +132,6 @@ class DsnpAuth:
         self.sessions = sessions
         self._wait_for_approval = wait_for_approval
         self._request_input = request_input
-        self._observe = observe_authentication
         self._lifecycle = AuthLifecycle(observe_authentication, self.AUTH_METHODS)  # type: ignore[arg-type]
         self._input_bridge = input_bridge
         self._authorization = authorization
@@ -153,10 +152,6 @@ class DsnpAuth:
     @property
     def device_authorization(self) -> str:
         return self._device_authorization
-
-    def _observe_authentication(self, observation: AuthenticationObservation) -> None:
-        if self._observe is not None:
-            self._observe(observation)
 
     def authenticate(self, *, credential: Credential | None = None) -> None:
         account_label = credential.username if credential else None
