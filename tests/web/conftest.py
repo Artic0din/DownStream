@@ -1,6 +1,7 @@
 import atexit
 import os
 import socket
+import sys
 import tempfile
 import threading
 
@@ -72,3 +73,12 @@ def no_engine_bridge_on_the_default_executor(monkeypatch):
     monkeypatch.setattr(LoopBridge, "run", guarded)
     yield
     assert not blocked, "SyncEngine called on a default-executor thread: run the caller with web._run_ui_sync"
+
+
+@pytest.fixture(autouse=True)
+def reset_default_sonarr_client():
+    """Restore a fresh default HttpSonarrClient after tests that inject a FakeSonarr via sync.set_sonarr()."""
+    yield
+    sync = sys.modules.get("downstream.web.sync")
+    if sync is not None and hasattr(sync, "set_sonarr") and hasattr(sync, "HttpSonarrClient"):
+        sync.set_sonarr(sync.HttpSonarrClient(on_response=sync._trace_sonarr_response))

@@ -42,6 +42,7 @@ from downstream.web import jobs
 from downstream.web.config_store import ConfigStore, SettingsSnapshot
 from downstream.web.files import no_credentials
 from downstream.web.push import Push
+from downstream.web.sonarr import HttpSonarrClient, SonarrClient, SonarrTarget
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
 DEFAULT_ASKED_AT_ONCE = 20
@@ -213,7 +214,7 @@ class JobCoordinator:
         engine: Engine | SyncEngine | None = None,
         clock: Callable[[], datetime] | None = None,
         timezone_provider: Callable[[], ZoneInfo] | None = None,
-        sonarr: Any = None,
+        sonarr: SonarrClient | None = None,
         tmdb: Any = None,
         runs_dir: Path | Callable[[], Path] | None = None,
         jobs_file: Path | Callable[[], Path] | None = None,
@@ -232,7 +233,8 @@ class JobCoordinator:
         self._pause_all_hook = pause_all_hook
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._timezone_provider = timezone_provider
-        self.sonarr = sonarr
+        self._sonarr_lock = threading.Lock()
+        self._sonarr: SonarrClient = sonarr if sonarr is not None else HttpSonarrClient()
         self.tmdb = tmdb
         self.capacity_limit = capacity_limit
 
@@ -288,8 +290,6 @@ class JobCoordinator:
         self.title_matches: dict[tuple[Any, ...], tuple[float, float | None, dict[str, Any] | None]] = {}
         self.root_folders_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.broadcast_episodes_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
-        self.series_by_tvdb: dict[str, tuple[float, dict[int, dict[str, Any]]]] = {}
-        self.series_connection: dict[str, tuple[Any, ...]] = {}
         self.held_state: dict[str, Any] = {"pushed": None, "failures": 0, "tried": None}
         self.auth_cleanup_state: dict[str, Any] = {"retry_at": 0.0, "retry_index": 0, "retry_owners": ()}
         self.busy_episodes: set[str] = set()
@@ -360,6 +360,41 @@ class JobCoordinator:
             if self._push is None:
                 self._push = Push(self.data_dir())
             return self._push
+
+    @property
+    def sonarr(self) -> SonarrClient:
+        with self._sonarr_lock:
+            return self._sonarr
+
+    def set_sonarr(self, client: SonarrClient) -> SonarrClient:
+        """Bind the active SonarrClient adapter (HttpSonarrClient or test FakeSonarr)."""
+        with self._sonarr_lock:
+            previous = self._sonarr
+            self._sonarr = client
+        return previous
+
+    def sonarr_target(
+        self,
+        name: str = "",
+        *,
+        instance: Mapping[str, Any] | SonarrTarget | None = None,
+    ) -> SonarrTarget:
+        """Resolve an explicit SonarrTarget for the main or a named secondary Sonarr."""
+        if isinstance(instance, SonarrTarget):
+            return instance
+        if isinstance(instance, Mapping):
+            return SonarrTarget.from_instance(instance)
+        snap = self.settings_snapshot()
+        if name:
+            inst = snap.sonarrs.get(name)
+            if inst is None:
+                raise KeyError(f"No Sonarr named {name}")
+            return SonarrTarget.from_instance(inst)
+        return SonarrTarget(
+            url=snap.sonarr_url,
+            api_key=str(snap.sonarr_headers.get("X-Api-Key", "")),
+            name="",
+        )
 
     @property
     def engine(self) -> SyncEngine:

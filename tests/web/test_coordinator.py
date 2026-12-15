@@ -887,6 +887,7 @@ def _make_isolated_app_env(
     tvdb_id: int,
     title_id: str,
     engine: FakeEngine,
+    sonarr=None,
     password: str = "password1234",
 ):
     import hashlib
@@ -896,7 +897,7 @@ def _make_isolated_app_env(
         "secret": f"secret-{api_key}",
         "api_key": hashlib.sha256(api_key.encode()).hexdigest(),
     }
-    coord = JobCoordinator(data_dir=root, engine=engine)
+    coord = JobCoordinator(data_dir=root, engine=engine, sonarr=sonarr)
     coord.config_store.write(
         {
             "auth": auth,
@@ -994,61 +995,81 @@ def test_two_isolated_apps_admit_execute_pause_resume_stop_and_delete_independen
         eng.on_call("jobs.cancel", cancel_job)
         return eng
 
+    from downstream.web.sonarr import FakeSonarr
+
     engine_a = make_engine("ATVP", on_start=gate_a_started, release=gate_a_release)
     engine_b = make_engine("NF", on_start=gate_b_started, on_cancel=gate_b_cancelled)
 
+    sonarr_a = FakeSonarr(
+        episodes=[
+            {
+                "id": 101,
+                "seriesId": 1,
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "title": "A1",
+                "series": {"tvdbId": 1001, "title": "Alpha Show"},
+            },
+            {
+                "id": 102,
+                "seriesId": 1,
+                "seasonNumber": 1,
+                "episodeNumber": 2,
+                "title": "A2",
+                "series": {"tvdbId": 1001, "title": "Alpha Show"},
+            },
+            {
+                "id": 103,
+                "seriesId": 1,
+                "seasonNumber": 1,
+                "episodeNumber": 3,
+                "title": "A3",
+                "series": {"tvdbId": 1001, "title": "Alpha Show"},
+            },
+        ]
+    )
+    sonarr_b = FakeSonarr(
+        episodes=[
+            {
+                "id": 201,
+                "seriesId": 2,
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "title": "B1",
+                "series": {"tvdbId": 2002, "title": "Beta Show"},
+            },
+            {
+                "id": 202,
+                "seriesId": 2,
+                "seasonNumber": 1,
+                "episodeNumber": 2,
+                "title": "B2",
+                "series": {"tvdbId": 2002, "title": "Beta Show"},
+            },
+        ]
+    )
+
     coord_a, app_a, cookies_a = _make_isolated_app_env(
-        web, tmp_path / "coord_a", api_key="key-a", service_tag="ATVP", tvdb_id=1001, title_id="show-a", engine=engine_a
+        web,
+        tmp_path / "coord_a",
+        api_key="key-a",
+        service_tag="ATVP",
+        tvdb_id=1001,
+        title_id="show-a",
+        engine=engine_a,
+        sonarr=sonarr_a,
     )
     coord_b, app_b, cookies_b = _make_isolated_app_env(
-        web, tmp_path / "coord_b", api_key="key-b", service_tag="NF", tvdb_id=2002, title_id="show-b", engine=engine_b
+        web,
+        tmp_path / "coord_b",
+        api_key="key-b",
+        service_tag="NF",
+        tvdb_id=2002,
+        title_id="show-b",
+        engine=engine_b,
+        sonarr=sonarr_b,
     )
 
-    episode_catalog = {
-        101: {
-            "id": 101,
-            "seriesId": 1,
-            "seasonNumber": 1,
-            "episodeNumber": 1,
-            "title": "A1",
-            "series": {"tvdbId": 1001, "title": "Alpha Show"},
-        },
-        102: {
-            "id": 102,
-            "seriesId": 1,
-            "seasonNumber": 1,
-            "episodeNumber": 2,
-            "title": "A2",
-            "series": {"tvdbId": 1001, "title": "Alpha Show"},
-        },
-        103: {
-            "id": 103,
-            "seriesId": 1,
-            "seasonNumber": 1,
-            "episodeNumber": 3,
-            "title": "A3",
-            "series": {"tvdbId": 1001, "title": "Alpha Show"},
-        },
-        201: {
-            "id": 201,
-            "seriesId": 2,
-            "seasonNumber": 1,
-            "episodeNumber": 1,
-            "title": "B1",
-            "series": {"tvdbId": 2002, "title": "Beta Show"},
-        },
-        202: {
-            "id": 202,
-            "seriesId": 2,
-            "seasonNumber": 1,
-            "episodeNumber": 2,
-            "title": "B2",
-            "series": {"tvdbId": 2002, "title": "Beta Show"},
-        },
-    }
-
-    monkeypatch.setattr(sync, "chosen_episodes", lambda ids: [dict(episode_catalog[i]) for i in ids])
-    monkeypatch.setattr(sync, "root_folders", lambda: [])
     monkeypatch.setattr(sync, "wrong_number", lambda *_a, **_kw: None)
     monkeypatch.setattr(sync, "by_title", lambda *_a, **_kw: None)
     monkeypatch.setattr(sync, "finalize", lambda *_a, **_kw: None)
@@ -1187,6 +1208,18 @@ def test_two_isolated_apps_v1_downloads_grouped_audio_and_start_sync(tmp_path: P
         title_id="show-v1-a",
         engine=FakeEngine(services=[{"tag": "ATVP"}]),
     )
+    from downstream.web.sonarr import FakeSonarr
+
+    sonarr_b = FakeSonarr(
+        episodes=[
+            {"id": 501, "hasFile": False},
+            {
+                "id": 502,
+                "hasFile": True,
+                "episodeFile": {"mediaInfo": {"audioStreams": [{"language": "fr"}]}},
+            },
+        ]
+    )
     coord_b, app_b, cookies_b = _make_isolated_app_env(
         web,
         tmp_path / "v1_b",
@@ -1195,6 +1228,7 @@ def test_two_isolated_apps_v1_downloads_grouped_audio_and_start_sync(tmp_path: P
         tvdb_id=3002,
         title_id="show-v1-b",
         engine=FakeEngine(services=[{"tag": "NF"}]),
+        sonarr=sonarr_b,
     )
 
     sync_a_entered = threading.Event()
@@ -1215,24 +1249,7 @@ def test_two_isolated_apps_v1_downloads_grouped_audio_and_start_sync(tmp_path: P
                 assert sync_b_release.wait(5)
         return 0
 
-    def fake_sonarr_get(path: str, **params):
-        assert path == "episode"
-        eps = []
-        for ep_id in params.get("episodeIds") or []:
-            if ep_id == 501:
-                eps.append({"id": 501, "hasFile": False})
-            else:
-                eps.append(
-                    {
-                        "id": ep_id,
-                        "hasFile": True,
-                        "episodeFile": {"mediaInfo": {"audioStreams": [{"language": "fr"}]}},
-                    }
-                )
-        return eps
-
     monkeypatch.setattr(sync, "main", fake_main)
-    monkeypatch.setattr(sync, "sonarr_get", fake_sonarr_get)
     monkeypatch.setattr(sync, "no_cdm", lambda *_a, **_kw: "")
 
     async def exercise() -> None:
@@ -1520,12 +1537,9 @@ def test_isolated_audio_add_adopts_retained_attempt_without_resubmitting(
 
     engine_a.on_call("jobs.get", get_job_a)
 
-    def fake_sonarr_get(path: str, **params):
-        if path == "episodefile/9001":
-            return ep_file
-        if path == "episode":
-            return [ep]
-        raise AssertionError(f"Unexpected sonarr_get({path!r}, {params!r})")
+    from downstream.web.sonarr import FakeSonarr
+
+    coord_a.set_sonarr(FakeSonarr(episodes=[ep], episode_files=[ep_file]))
 
     def fake_mkv_run(cmd, *_a, **_kw):
         out_idx = cmd.index("-o") + 1
@@ -1533,8 +1547,6 @@ def test_isolated_audio_add_adopts_retained_attempt_without_resubmitting(
         return SimpleNamespace(returncode=0, stdout="")
 
     imported: list[tuple[int, Path, bool]] = []
-    monkeypatch.setattr(sync, "sonarr_get", fake_sonarr_get)
-    monkeypatch.setattr(sync, "chosen_episodes", lambda ids: [ep] if ids == [801] else [])
     monkeypatch.setattr(sync, "duration_of", lambda _p: 1200.0)
     monkeypatch.setattr(sync, "mkv_tracks", lambda _p: [])
     monkeypatch.setattr(sync, "default_flags", lambda _m, _t, _w: ([], []))
@@ -1606,8 +1618,16 @@ def test_isolated_inbox_webhook_terminal_and_null_card_resilience(tmp_path: Path
         hook_done.set()
         return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
 
+    from downstream.web.sonarr import FakeSonarr
+
+    coord_a.set_sonarr(
+        FakeSonarr(
+            series=[{"id": 11, "tvdbId": 7777}],
+            episode_files=[{"id": 1, "path": "/tv/Show/S01E01.mkv"}],
+        )
+    )
+    coord_b.set_sonarr(FakeSonarr(series=[{"id": 22, "tvdbId": 7777}]))
     monkeypatch.setattr(sync.requests, "post", fake_post)
-    monkeypatch.setattr(sync, "sonarr_get", lambda *_a, **_kw: {"path": "/tv/Show/S01E01.mkv"})
 
     ep_a = {
         "id": 601,
@@ -1693,20 +1713,12 @@ def test_isolated_inbox_webhook_terminal_and_null_card_resilience(tmp_path: Path
     assert str(slot_a.tzinfo) == "Australia/Melbourne"
     assert (slot_a.hour, slot_a.minute) == (22, 0)
 
-    def fake_series_get(path: str, *, connection=None, **_kw):
-        assert path == "series"
-        url = connection[0] if connection else ""
-        if "coord-a" in url:
-            return [{"id": 11, "tvdbId": 7777}]
-        return [{"id": 22, "tvdbId": 7777}]
-
     cfg_a_url = coord_a.config_store.read_copy()
     cfg_a_url["settings"]["sonarr_url"] = "http://coord-a.sonarr"
     coord_a.config_store.write(cfg_a_url)
     cfg_b_url = coord_b.config_store.read_copy()
     cfg_b_url["settings"]["sonarr_url"] = "http://coord-b.sonarr"
     coord_b.config_store.write(cfg_b_url)
-    monkeypatch.setattr(sync, "sonarr_get", fake_series_get)
     with sync.on_coordinator(coord_a):
         series_a = sync.sonarr_series({7777})
     with sync.on_coordinator(coord_b):

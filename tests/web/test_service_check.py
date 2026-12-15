@@ -1117,15 +1117,12 @@ def test_a_full_run_makes_only_the_documented_engine_calls(tmp_path, monkeypatch
             assert (kwargs.get("options") or {}).get("profile") == "yaml"
 
 
-def _programmes(check, tmp_path, monkeypatch, config: str, kept: dict, episodes=None) -> None:
+def _programmes(check, tmp_path, monkeypatch, config: str, kept: dict, episodes=None):
     """A config with programmes series, Sonarr's episodes of each (series id = TVDB id) and the kept programmes."""
+    from downstream.web.sonarr import FakeSonarr
+
     (tmp_path / "config.yaml").write_text(config + "notifications: {urls: []}\n")
     write_atomic(check.sync.PROGRAMMES_FILE, json.dumps(kept))
-    monkeypatch.setattr(
-        check.sync,
-        "sonarr_series",
-        lambda wanted, keep=3600: {tvdb: {"id": tvdb, "title": "Docs"} for tvdb in wanted},
-    )
     every = episodes or {
         222: [
             {"id": 7, "seasonNumber": 1, "episodeNumber": 1},
@@ -1133,12 +1130,11 @@ def _programmes(check, tmp_path, monkeypatch, config: str, kept: dict, episodes=
             {"id": 8, "seasonNumber": 1, "episodeNumber": 2},
         ]
     }
-
-    def sonarr_get(path, **params):
-        assert path == "episode"
-        return every.get(params["seriesId"], [])
-
-    monkeypatch.setattr(check.sync, "sonarr_get", sonarr_get)
+    series_list = [{"id": tvdb, "tvdbId": tvdb, "title": "Docs"} for tvdb in every]
+    ep_list = [{**ep, "seriesId": sid} for sid, eps in every.items() for ep in eps]
+    fake = FakeSonarr(series=series_list, episodes=ep_list)
+    check.sync.set_sonarr(fake)
+    return fake
 
 
 PROGRAMMES_ONLY = "series:\n  111: {service: RTLP, title: show-1}\n  222: {service: IP, programmes: true}\n"
@@ -1181,12 +1177,8 @@ def test_a_programmes_only_service_with_no_usable_kept_programme_stays_skipped(c
 
 
 def test_a_programmes_only_service_stays_skipped_when_sonarr_does_not_answer(check, tmp_path, monkeypatch):
-    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, {":IP:9": {"title": "brand-9"}})
-
-    def down(path, **params):
-        raise check.sync.requests.ConnectionError("refused")
-
-    monkeypatch.setattr(check.sync, "sonarr_get", down)
+    fake = _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, {":IP:9": {"title": "brand-9"}})
+    fake.set_error("episodes", check.sync.requests.ConnectionError("refused"))
 
     assert check.run_check(NOW)["services"]["IP"]["skipped"] == "programmes"
 
@@ -1252,22 +1244,29 @@ def _listed(check, service: str = "IP") -> list:
 
 
 def test_a_programme_kept_by_another_sonarr_is_tried_through_that_sonarr(check, tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     kept = {"4K:IP:55": {"title": "uhd-55", "code": "S01E05", "name": "Five", "how": "title"}}
     _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
     monkeypatch.setattr(check.sync, "SONARRS", {"4K": {"name": "4K", "url": "http://4k", "api_key": "k"}})
-    ids = {"": 222, "4K": 50}  # each Sonarr its own series and episode ids
-    monkeypatch.setattr(
-        check.sync,
-        "sonarr_series",
-        lambda wanted, keep=3600: {t: {"id": ids[(check.sync.instance() or {}).get("name", "")]} for t in wanted},
+    asked: list[str] = []
+    fake = FakeSonarr(
+        series={
+            "": [{"id": 222, "tvdbId": 222, "title": "Docs"}],
+            "4K": [{"id": 50, "tvdbId": 222, "title": "Docs"}],
+        },
+        episodes={
+            "": [],
+            "4K": [{"id": 55, "seriesId": 50, "seasonNumber": 1, "episodeNumber": 5}],
+        },
     )
-    asked = []
 
-    def sonarr_get(path, connection=None, **params):
-        asked.append(connection[0])
-        return [{"id": 55, "seasonNumber": 1, "episodeNumber": 5}] if params["seriesId"] == 50 else []
+    def record_episodes(target, *, series_id=None, **_kw):
+        asked.append(target.url)
+        return [{"id": 55, "seriesId": 50, "seasonNumber": 1, "episodeNumber": 5}] if series_id == 50 else []
 
-    monkeypatch.setattr(check.sync, "sonarr_get", sonarr_get)
+    fake.on_call("episodes", record_episodes)
+    check.sync.set_sonarr(fake)
 
     result = check.run_check(NOW)["services"]["IP"]
 
@@ -1318,12 +1317,12 @@ def test_odd_episode_numbers_and_early_matches_do_not_crowd_out_a_playable_progr
 
 
 def test_a_sonarr_whose_connection_changes_mid_check_gives_no_kept_programme(check, tmp_path, monkeypatch):
-    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, {":IP:9": {"title": "brand-9"}})
+    fake = _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, {":IP:9": {"title": "brand-9"}})
 
-    def moved(wanted, keep=3600):
+    def moved(_target):
         monkeypatch.setattr(check.sync, "SONARR", "http://elsewhere")
-        return {t: {"id": t} for t in wanted}
+        return [{"id": 222, "tvdbId": 222, "title": "Docs"}]
 
-    monkeypatch.setattr(check.sync, "sonarr_series", moved)
+    fake.on_call("series_list", moved)
 
     assert check.run_check(NOW)["services"]["IP"]["skipped"] == "programmes"

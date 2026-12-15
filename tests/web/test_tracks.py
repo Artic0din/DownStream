@@ -847,21 +847,35 @@ async def test_series_tracks_secondary_sonarr_instance_and_season_pages(
     }
     web_mod.write_config(cfg)
 
-    seen_instances: list[str] = []
+    from downstream.web.sonarr import FakeSonarr
+
     now = datetime.now(timezone.utc)
     past = (now - timedelta(days=3)).isoformat().replace("+00:00", "Z")
     eps = [
-        {"id": 501, "seasonNumber": 1, "episodeNumber": 1, "title": "S1E1", "airDateUtc": past, "runtime": 42},
-        {"id": 502, "seasonNumber": 2, "episodeNumber": 1, "title": "S2E1", "airDateUtc": past, "runtime": 42},
+        {
+            "id": 501,
+            "seriesId": 55,
+            "seasonNumber": 1,
+            "episodeNumber": 1,
+            "title": "S1E1",
+            "airDateUtc": past,
+            "runtime": 42,
+        },
+        {
+            "id": 502,
+            "seriesId": 55,
+            "seasonNumber": 2,
+            "episodeNumber": 1,
+            "title": "S2E1",
+            "airDateUtc": past,
+            "runtime": 42,
+        },
     ]
-
-    def _fake_sonarr_series(wanted, keep=3600):
-        inst = web_mod.sonarr_sync.instance()
-        seen_instances.append(inst["name"] if inst else "")
-        return {55555: {"id": 55, "tvdbId": 55555, "title": "Paged Show", "runtime": 42}}
-
-    monkeypatch.setattr(web_mod.sonarr_sync, "sonarr_series", _fake_sonarr_series)
-    monkeypatch.setattr(web_mod.sonarr_sync, "sonarr_get", lambda path, **kw: eps if path == "episode" else [])
+    fake_sonarr = FakeSonarr(
+        series={"sonarr-1080": [{"id": 55, "tvdbId": 55555, "title": "Paged Show", "runtime": 42}]},
+        episodes={"sonarr-1080": eps},
+    )
+    web_mod.sonarr_sync.set_sonarr(fake_sonarr)
 
     app = web_mod.build_app(
         engine=fake,
@@ -888,7 +902,7 @@ async def test_series_tracks_secondary_sonarr_instance_and_season_pages(
         )
         assert resp.status == 200
         body = await resp.json()
-        assert seen_instances == ["sonarr-1080"]
+        assert [inst for op, inst, _ in fake_sonarr.calls if op == "series_list"] == ["sonarr-1080"]
         assert [s["tag"] for s in body["services"]] == ["ATVP", "STAN"]
         assert body["seasons"]["1"]["service"] == "ATVP"
         assert body["seasons"]["1"]["defaults"]["video"] == "v-1080-avc"

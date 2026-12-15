@@ -69,6 +69,7 @@ import contextlib
 import errno
 import functools
 import hashlib
+import inspect
 import json
 import queue
 import os
@@ -80,7 +81,7 @@ import threading
 import unicodedata
 import uuid
 import time
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -123,6 +124,23 @@ from downstream.web.coordinator import RETRY_FIRST as RETRY_FIRST
 from downstream.web.coordinator import JobCoordinator, StartReservation
 from downstream.web.files import fsync_directory, no_credentials, read_json, write_atomic
 from downstream.web.push import Push
+from downstream.web.sonarr import (
+    IDS_PER_REQUEST as SONARR_IDS_PER_REQUEST,
+)
+from downstream.web.sonarr import (
+    READ_TIMEOUT as SONARR_READ_TIMEOUT,
+)
+from downstream.web.sonarr import (
+    SONARR_API as SONARR_API,
+)
+from downstream.web.sonarr import (
+    SONARR_ERRORS as SONARR_ERRORS,
+)
+from downstream.web.sonarr import (
+    HttpSonarrClient,
+    SonarrClient,
+    SonarrTarget,
+)
 
 TERMINAL = {"completed", "failed", "cancelled"}
 TERMINAL_AUTHENTICATION_STATES = {state.value for state in _TERMINAL_AUTH_ENUMS}
@@ -231,7 +249,16 @@ def job_store() -> jobs.JobStore:
     return _default_job_store()
 
 
+def _trace_sonarr_response(method: str, path: str, params: Mapping | None, response: requests.Response) -> None:
+    if method.upper() == "GET":
+        trace(
+            f"Sonarr GET {path} {dict(params) if params else ''} → {response.status_code}, {len(response.content)} bytes",
+            debug=True,
+        )
+
+
 ENGINE: SyncEngine = SyncEngine(get_default_engine(), bridge=get_default_loop_bridge())
+SONARR_CLIENT: SonarrClient = HttpSonarrClient(on_response=_trace_sonarr_response)
 PUSH = Push(DATA)  # the web app's own notifications, on the devices that allowed them
 
 CONFIG_STORE = ConfigStore(
@@ -245,6 +272,7 @@ COORDINATOR = JobCoordinator(
     data_dir=lambda: DATA,
     config_store=CONFIG_STORE,
     engine=ENGINE,
+    sonarr=SONARR_CLIENT,
     timezone_provider=lambda: LOCAL,
     runs_dir=lambda: RUNS_DIR,
     jobs_file=lambda: JOBS_FILE,
@@ -292,6 +320,18 @@ def _coord_runs_dir(coordinator: JobCoordinator | None = None) -> Path:
 def _coord_engine(coordinator: JobCoordinator | None = None) -> SyncEngine:
     active = current_coordinator(coordinator)
     return ENGINE if active is COORDINATOR else active.engine
+
+
+def _coord_sonarr(coordinator: JobCoordinator | None = None) -> SonarrClient:
+    return current_coordinator(coordinator).sonarr
+
+
+def set_sonarr(client: SonarrClient) -> SonarrClient:
+    """Bind the active SonarrClient (live HttpSonarrClient or test FakeSonarr) for scheduler and web callers."""
+    global SONARR_CLIENT
+    previous = COORDINATOR.set_sonarr(client)
+    SONARR_CLIENT = COORDINATOR.sonarr
+    return previous
 
 
 def _coord_settings(coordinator: JobCoordinator | None = None) -> Mapping:
@@ -476,39 +516,39 @@ def apply_settings(settings: dict) -> None:
 
 
 # Other Sonarr instances (a 4K one beside the 1080p one), by name: the series set up here are downloaded for each of
-# them too, when it has them, with its own quality ladder and import. While a download is for one, `on_instance`
-# says so to everything that talks to Sonarr or names a folder.
+# them too, when it has them, with its own quality ladder and import. Every Sonarr call targets an explicit instance.
 SONARRS: dict[str, dict] = {}
-_instance = threading.local()
 
 
-def instance() -> dict | None:
-    """The other Sonarr this thread downloads for; None: the main one."""
-    return getattr(_instance, "on", None)
+def _inst_name(inst: Mapping | SonarrTarget | str | None) -> str:
+    if inst is None:
+        return ""
+    if isinstance(inst, SonarrTarget):
+        return inst.name
+    if isinstance(inst, str):
+        return inst
+    return str(inst.get("name") or "")
 
 
-@contextlib.contextmanager
-def on_instance(inst: dict | None):
-    before = instance()
-    _instance.on = inst
-    try:
-        yield
-    finally:
-        _instance.on = before
-
-
-def sonarr_url() -> str:
-    if inst := instance():
-        return inst["url"]
-    active = current_coordinator()
-    return SONARR if active is COORDINATOR else active.settings_snapshot().sonarr_url
-
-
-def sonarr_headers() -> dict:
-    if inst := instance():
-        return {"X-Api-Key": inst["api_key"]}
-    active = current_coordinator()
-    return HEADERS if active is COORDINATOR else dict(active.settings_snapshot().sonarr_headers)
+def sonarr_target(
+    inst: Mapping | SonarrTarget | str | None = None,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> SonarrTarget:
+    """Resolve an explicit SonarrTarget for the main or a named/explicit secondary Sonarr instance."""
+    if isinstance(inst, SonarrTarget):
+        return inst
+    if isinstance(inst, Mapping):
+        return SonarrTarget.from_instance(inst)
+    active = current_coordinator(coordinator)
+    if isinstance(inst, str) and inst:
+        sonarrs_map = _coord_sonarrs(active)
+        if inst not in sonarrs_map:
+            raise KeyError(f"No Sonarr named {inst}")
+        return SonarrTarget.from_instance(sonarrs_map[inst])
+    if active is COORDINATOR:
+        return SonarrTarget(url=SONARR, api_key=str(HEADERS.get("X-Api-Key", "")), name="")
+    return active.sonarr_target()
 
 
 SERVICE_BRANDS = {
@@ -571,14 +611,18 @@ def all_services() -> list[dict]:
 apply_settings(load_settings())
 
 
-def seen_by(setting: str, folder: Path, settings: Mapping | None = None) -> str:
+def seen_by(
+    setting: str,
+    folder: Path,
+    settings: Mapping | None = None,
+    *,
+    inst: Mapping | None = None,
+) -> str:
     """A folder of the downloads folder, as Downloader (its settings: another serve's) or Sonarr sees it."""
     active_settings = _coord_settings()
-    if (
-        setting == "sonarr_downloads" and settings is None and (inst := instance())
-    ):  # another Sonarr: as it sees the folder
+    if setting == "sonarr_downloads" and settings is None and inst:  # another Sonarr: as it sees the folder
         settings = {
-            "sonarr_downloads": inst["downloads"] or active_settings.get("sonarr_downloads")
+            "sonarr_downloads": inst.get("downloads") or active_settings.get("sonarr_downloads")
         }  # empty: as the main one
     configured = str((active_settings if settings is None else settings).get(setting) or "")
     if not configured:
@@ -903,26 +947,34 @@ def notify_series(
     return notify(settings, level, title, message, *args, **kwargs)
 
 
-def after_download(ep: dict, show: dict, run, files: list[str], imported: bool) -> None:  # run: an EpisodeRun
+def after_download(
+    ep: dict,
+    show: dict,
+    run,
+    files: list[str],
+    imported: bool,
+    *,
+    inst: Mapping | None = None,
+) -> None:  # run: an EpisodeRun
     """Settings, Notifications, After download: the episode just downloaded, posted as JSON for a script of yours (it
     moves, uploads or files it). Its file as Sonarr sees it: in the library once imported, else in the downloads."""
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    active_inst = inst if inst is not None else (run.inst if isinstance(run, EpisodeRun) else None)
     url = str(_coord_settings(coord).get("after_download_url") or "")
     if not url:
         return
     if imported:  # where Sonarr put it
         try:
-            with on_coordinator(None if coord is COORDINATOR else coord):
-                got = sonarr_get(f"episode/{ep['id']}")
-                files = (
-                    [sonarr_get(f"episodefile/{got['episodeFileId']}")["path"]] if got.get("episodeFileId") else files
-                )
+            client = _sonarr_client(coord)
+            target = sonarr_target(active_inst, coordinator=coord)
+            got = client.episode(target, ep["id"])
+            files = [client.episode_file(target, got["episodeFileId"])["path"]] if got.get("episodeFileId") else files
         except (requests.RequestException, KeyError, ValueError) as e:
             trace(f"After download: Sonarr's file not read ({type(e).__name__})")
     payload = {
         "event": "downloaded",
         "imported": imported,
-        "sonarr": (instance() or {}).get("name", ""),
+        "sonarr": _inst_name(active_inst),
         "series": {
             "tvdbId": ep["series"].get("tvdbId"),
             "title": ep["series"].get("title"),
@@ -1090,16 +1142,23 @@ def send_held(settings: dict) -> bool:
     return delivered
 
 
-def missing_episodes(now: datetime | None = None) -> list[dict]:
+def missing_episodes(
+    now: datetime | None = None,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
     """Monitored episodes without a file that aired within the automatic sync's reach (AUTO_DAYS): Sonarr's
     calendar for those days, not its whole wanted list, which runs to the library's every gap."""
+    coord = current_coordinator(coordinator)
     now = now or datetime.now(timezone.utc)
-    episodes = sonarr_get(
-        "calendar",
-        start=(now - timedelta(days=_coord_auto_days() + 1)).isoformat(),
-        end=now.isoformat(),
-        includeSubresources="series",
-        includeUnmonitored="false",
+    target = sonarr_target(inst, coordinator=coord)
+    episodes = _sonarr_client(coord).calendar(
+        target,
+        start=now - timedelta(days=_coord_auto_days(coord) + 1),
+        end=now,
+        include_unmonitored=False,
+        include_subresources="series",
     )
     return [
         ep
@@ -1108,21 +1167,21 @@ def missing_episodes(now: datetime | None = None) -> list[dict]:
     ]
 
 
-SONARR_IDS_PER_REQUEST = 200  # every id sits in the URL: a few hundred would make one a web server refuses
-
-
-def chosen_episodes(ids: list[int]):
+def chosen_episodes(
+    ids: list[int],
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+):
     """Episodes picked by hand in the web page, shaped like /wanted/missing records."""
+    coord = current_coordinator(coordinator)
     ids = list(dict.fromkeys(ids))  # one id twice, in two groups, would come back twice
-    episodes = [
-        ep
-        for start in range(0, len(ids), SONARR_IDS_PER_REQUEST)
-        for ep in sonarr_get(
-            "episode",
-            episodeIds=ids[start : start + SONARR_IDS_PER_REQUEST],
-            includeSubresources="series",
-        )
-    ]
+    target = sonarr_target(inst, coordinator=coord)
+    episodes = _sonarr_client(coord).episodes(
+        target,
+        episode_ids=ids,
+        include_subresources="series",
+    )
     return sorted(episodes, key=lambda e: (e["seriesId"], e["seasonNumber"], e["episodeNumber"]))
 
 
@@ -1524,13 +1583,20 @@ def queued_cards() -> list[dict]:
     return COORDINATOR.queued_cards()
 
 
-def job_episodes(episodes: list, batch: str | None, *, coordinator: JobCoordinator | None = None):
+def job_episodes(
+    episodes: list,
+    batch: str | None,
+    *,
+    inst: Mapping | None = None,
+    coordinator: JobCoordinator | None = None,
+):
     """The episodes one after the other, ones added meanwhile included; closed under the lock at the end,
     so an episode queued again after that starts on its own instead of being lost."""
+    inst_name = _inst_name(inst) or None
     yield from current_coordinator(coordinator).iter_job_episodes(
         episodes,
         batch,
-        sonarr_name=lambda: (instance() or {}).get("name"),
+        sonarr_name=lambda: inst_name,
         sleep=lambda seconds: time.sleep(seconds),
     )
 
@@ -1551,14 +1617,17 @@ def queued_card(
     video: dict | None = None,
     audio: str = "",
     service: str = "",
+    *,
+    inst: Mapping | None = None,
 ) -> dict:
     """An episode waiting its turn, as Activity shows it until its download starts."""
     page = season_page(show, ep["seasonNumber"])
     card_service = (
         service or page.get("service") or (sources.series_sources(show)[0]["service"] if is_multi_source(show) else "")
     )
+    inst_name = _inst_name(inst)
     return {
-        "id": queued_id((instance() or {}).get("name"), ep["id"]),
+        "id": queued_id(inst_name or None, ep["id"]),
         "series": ep["series"]["title"],
         "tvdbId": ep["series"]["tvdbId"],
         "sxxeyy": f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}",
@@ -1574,7 +1643,7 @@ def queued_card(
         "tracks": [],
         "waiting": True,
         **({"batch": batch} if batch else {}),
-        **({"instance": instance()["name"]} if instance() else {}),
+        **({"instance": inst_name} if inst_name else {}),
         **({"replace": True} if replace else {}),  # cancelled then queued again, it keeps Replace anyway
         **({"proxy_override": proxy} if proxy else {}),  # and the proxy asked for this download
         **({"video_override": video} if video else {}),  # and its codec and height
@@ -1595,12 +1664,14 @@ def add_to_job(
     replace: bool = False,
     first: bool = False,
     *,
+    inst: Mapping | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> bool:
     """An episode into a running job's queue (queued again, retried): in its place if it was cancelled
     before its turn, else at the end, one download at a time; first: next, before the episodes still to come (a retry). False when the job took its last episode, or
     replaces files and this one doesn't (or the other way round): then it starts on its own."""
-    sonarr = (instance() or {}).get("name", "")
+    sonarr = _inst_name(inst)
+    card_factory = queued_card if inst is None else functools.partial(queued_card, inst=inst)
     return current_coordinator(coordinator).add_to_running_job(
         batch,
         ep,
@@ -1608,7 +1679,7 @@ def add_to_job(
         sonarr=sonarr,
         replace=replace,
         first=first,
-        card_factory=queued_card,
+        card_factory=card_factory,
         checked_file_id_fn=checked_file_id,
     )
 
@@ -2475,9 +2546,12 @@ class EpisodeRun:
         batch: str | None = None,
         *,
         direct_child: jobs.JobChild | None = None,
+        inst: Mapping | None = None,
         coordinator: JobCoordinator | None = None,
     ):
         self.coordinator = current_coordinator(coordinator)
+        self.inst: dict | None = dict(inst) if inst is not None else None
+        inst_name = _inst_name(self.inst)
         runs_dir = _coord_runs_dir(self.coordinator)
         active_runs = _coord_active_runs(self.coordinator)
         runs_dir.mkdir(parents=True, exist_ok=True)
@@ -2493,7 +2567,7 @@ class EpisodeRun:
         self.id = f"{now:%Y%m%d-%H%M%S-%f}-{suffix}"
         self.card = {
             "id": self.id,
-            "series": series + (f" · {instance()['name']}" if instance() else ""),
+            "series": series + (f" · {inst_name}" if inst_name else ""),
             "tvdbId": tvdb,
             "sxxeyy": sxxeyy,
             "title": ep.get("title"),  # Sonarr's episode title; none for a direct download
@@ -2514,7 +2588,7 @@ class EpisodeRun:
             "cause": "",
             "detail": "",
             **({"batch": batch} if batch else {}),  # picked with others: one job in Activity
-            **({"instance": instance()["name"]} if instance() else {}),  # for another Sonarr: its name
+            **({"instance": inst_name} if inst_name else {}),  # for another Sonarr: its name
         }
         if kind == "retry" or batch:  # in a job: one card per episode, whatever its tries
             self.take_over_failures(batch)
@@ -4586,13 +4660,25 @@ def parse_time(value: str) -> datetime:
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)  # a date written by hand, without a zone: UTC
 
 
-def wanted_automatically(show: dict, ep: dict, now: datetime) -> bool:
+def wanted_automatically(
+    show: dict,
+    ep: dict,
+    now: datetime,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> bool:
     """New episodes only: aired since the series got its service, not too long ago, and
     past the series' release time when it has one (the service publishes it then, not at airing)."""
     since, aired = show.get("since"), ep.get("airDateUtc")
     if not since or not aired:
         return False  # no start date: nothing is safe to take without being asked
-    slot = release_slot(show, ep)
+    slot_kw: dict = {}
+    if inst is not None:
+        slot_kw["inst"] = inst
+    if coordinator is not None:
+        slot_kw["coordinator"] = coordinator
+    slot = release_slot(show, ep, **slot_kw)
     if slot and now < slot:
         return False
     aired = parse_time(aired)
@@ -4656,70 +4742,69 @@ _broadcast_episodes: dict[tuple, tuple[float, list]] = (
 BROADCAST_KEEP = 300  # seconds: the release watch asks every 30 s, the Schedule per chunk
 
 
-def broadcast_plans(config: dict, fresh: bool = False) -> list[tuple[dict, list[dict], dict[int, datetime]]]:
+def broadcast_plans(
+    config: dict,
+    fresh: bool = False,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> list[tuple[dict, list[dict], dict[int, datetime]]]:
     """Each series with its own schedule: Sonarr's series, its episodes, and the dates the schedule gives them.
     The episodes are kept 5 minutes; fresh (the sync, which goes by their files) asks Sonarr again."""
     shows = {tvdb: s for tvdb, s in (config.get("series") or {}).items() if s.get("service") and s.get("broadcast")}
     if not shows:
         return []
+    coord = current_coordinator(coordinator)
     plans = []
-    for tvdb, serie in sonarr_series(set(shows)).items():
+    target = sonarr_target(inst, coordinator=coord)
+    resolver = (lambda: sonarr_target(coordinator=coord)) if inst is None else None
+    se_kw: dict = {}
+    if inst is not None:
+        se_kw["inst"] = inst
+    if coord is not COORDINATOR:
+        se_kw["coordinator"] = coord
+    for tvdb, serie in _sonarr_client(coord).series_by_tvdb(target, set(shows), target_resolver=resolver).items():
         if tvdb in shows:
-            episodes = series_episodes(serie["id"], fresh)
+            episodes = series_episodes(serie["id"], fresh, **se_kw)
             plans.append((serie, episodes, broadcast_dates(shows[tvdb], episodes)))
     return plans
 
 
-def series_episodes(series_id: int, fresh: bool = False) -> list[dict]:
+def series_episodes(
+    series_id: int,
+    fresh: bool = False,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
     """A Sonarr series' episodes, kept 5 minutes (fresh: asked again)."""
-    coord = current_coordinator()
+    coord = current_coordinator(coordinator)
     cache = _broadcast_episodes if coord is COORDINATOR else coord.broadcast_episodes_cache
-    key = ((instance() or {}).get("name", ""), series_id)
+    key = (_inst_name(inst), series_id)
     fetched, episodes = cache.get(key, (0.0, []))
     if fresh or not fetched or time.monotonic() - fetched > BROADCAST_KEEP:
-        episodes = sonarr_get("episode", seriesId=series_id)
+        target = sonarr_target(inst, coordinator=coord)
+        episodes = _sonarr_client(coord).episodes(target, series_id=series_id)
         cache[key] = (time.monotonic(), episodes)
     return episodes
 
 
-_sonarr_series_lock = threading.RLock()
-_sonarr_series_generation = 0
-_series_by_tvdb: dict[str, tuple[float, dict]] = (
-    COORDINATOR.series_by_tvdb
-)  # by Sonarr ("" the main one): (fetched, series by TVDB id)
-_series_connection: dict[str, tuple] = (
-    COORDINATOR.series_connection
-)  # the address and key each other Sonarr's library came from
-
-
-def sonarr_series(wanted: set, keep: float = 3600) -> dict[int, dict]:
+def sonarr_series(
+    wanted: set,
+    keep: float = 3600,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> dict[int, dict]:
     """Sonarr's series by TVDB id, kept an hour (or `keep` seconds): the whole library is one big answer, asked again
     sooner only for a series it did not have (added since), at most once a minute."""
-    coord = current_coordinator()
-    is_default = coord is COORDINATOR
-    by_tvdb = _series_by_tvdb if is_default else coord.series_by_tvdb
-    by_conn = _series_connection if is_default else coord.series_connection
-    key = (instance() or {}).get("name", "")  # each Sonarr its own library: ids differ between them
-    while True:
-        with _sonarr_series_lock:
-            generation = _sonarr_series_generation
-            connection = (sonarr_url(), sonarr_headers())
-            fetched, known = by_tvdb.get(key, (0.0, {}))
-            if (key or not is_default) and by_conn.get(
-                key
-            ) != connection:  # another Sonarr edited since: its old ids are not these
-                fetched = 0.0
-        age = time.monotonic() - fetched
-        if fetched and age <= keep and (age <= 60 or wanted <= set(known)):
-            return known
-        known = {s["tvdbId"]: s for s in sonarr_get("series", connection=connection) if s.get("tvdbId")}
-        with _sonarr_series_lock:
-            if (sonarr_url(), sonarr_headers()) != connection:
-                continue  # the connection changed while asking: the new Sonarr's ids, never the old one's
-            if generation == _sonarr_series_generation:
-                by_tvdb[key] = (time.monotonic(), known)
-                by_conn[key] = connection
-        return known
+    coord = current_coordinator(coordinator)
+    target = sonarr_target(inst, coordinator=coord)
+    resolver = (lambda: sonarr_target(coordinator=coord)) if inst is None else None
+    return _sonarr_client(coord).series_by_tvdb(target, wanted, max_age=keep, target_resolver=resolver)
+
+
+_DEFAULT_SONARR_SERIES = sonarr_series
 
 
 def broadcast_dated(plans: list) -> set[int]:
@@ -4728,11 +4813,23 @@ def broadcast_dated(plans: list) -> set[int]:
     return {episode_id for _, _, dates in plans for episode_id in dates}
 
 
-def broadcast_episodes(config: dict, start: datetime, end: datetime, plans: list | None = None) -> list[dict]:
+def broadcast_episodes(
+    config: dict,
+    start: datetime,
+    end: datetime,
+    plans: list | None = None,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
     """The episodes a series' own schedule has air between start and end (whatever Sonarr's dates), with
     that date, shaped like Sonarr's calendar records: what the calendar and the sync ask Sonarr for otherwise."""
     out = []
-    for serie, episodes, dates in broadcast_plans(config) if plans is None else plans:
+    if plans is None:
+        inst_kw = {"inst": inst} if inst is not None else {}
+        coord_kw = {"coordinator": coordinator} if coordinator is not None else {}
+        plans = broadcast_plans(config, **inst_kw, **coord_kw)
+    for serie, episodes, dates in plans:
         for ep in episodes:
             at = dates.get(ep["id"])
             if at and start <= at < end:
@@ -4777,7 +4874,13 @@ def release_zone(show: dict) -> ZoneInfo:
     return ZoneInfo(name) if name in release_zones() else _coord_local()
 
 
-def release_slot(show: dict, ep: dict) -> datetime | None:
+def release_slot(
+    show: dict,
+    ep: dict,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> datetime | None:
     """When the service publishes this episode: the series' release time on the day it airs, in
     local time (a 00:01 release of a Monday 21:00 episode is Monday 00:01), the day after with
     `release_day` 1, or N days before with -N (a platform ahead of the channel Sonarr follows).
@@ -4786,12 +4889,17 @@ def release_slot(show: dict, ep: dict) -> datetime | None:
     if not ep.get("airDateUtc") or not (release_time(show) or day < 0):
         return None
     hour, minute = map(int, (release_time(show) or "00:00").split(":"))
+    target_kw: dict = {}
+    if inst is not None:
+        target_kw["inst"] = inst
+    if coordinator is not None:
+        target_kw["coordinator"] = coordinator
     scheduled = (
-        broadcast_slots(show, series_episodes(ep["seriesId"])).get(ep.get("id"))
+        broadcast_slots(show, series_episodes(ep["seriesId"], **target_kw)).get(ep.get("id"))
         if show.get("broadcast") and ep.get("seriesId")
         else None
     )
-    local_tz = _coord_local()
+    local_tz = _coord_local(coordinator)
     # its own time on its zone's clock, the day it (by its broadcast, if it has one) airs there; without its own time,
     # a broadcast's time and midnight stay local
     zone = release_zone(show) if show.get("release_time") else local_tz
@@ -4803,20 +4911,32 @@ def release_slot(show: dict, ep: dict) -> datetime | None:
     slot = datetime.combine(aired, datetime.min.time(), zone).replace(hour=hour, minute=minute)
     gap = int(show.get("release_gap") or (show.get("broadcast") or {}).get("gap") or 0)  # its own, else its broadcast's
     if gap:  # minutes that pass, also across a clock change: counted in UTC
-        rank = evening_rank(show, ep, zone)
+        rank = evening_rank(show, ep, zone, **target_kw)
         slot = slot.astimezone(timezone.utc) + timedelta(minutes=gap * rank)
     return slot.astimezone(local_tz)
 
 
-def evening_rank(show: dict, ep: dict, zone: ZoneInfo | None = None) -> int:
+def evening_rank(
+    show: dict,
+    ep: dict,
+    zone: ZoneInfo | None = None,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> int:
     """How many episodes of its series air the same evening before it (by the series' own schedule, else Sonarr's
     dates, on `zone`'s calendar, else the local one): with `release_gap`, a service that puts each one out after its
     airing gets them that far apart. A schedule's evening is local: abroad, its episodes are dated on that calendar too."""
     if not ep.get("seriesId"):
         return 0
-    episodes = series_episodes(ep["seriesId"])
+    se_kw: dict = {}
+    if inst is not None:
+        se_kw["inst"] = inst
+    if coordinator is not None:
+        se_kw["coordinator"] = coordinator
+    episodes = series_episodes(ep["seriesId"], **se_kw)
     planned = broadcast_slots(show, episodes)
-    local_tz = _coord_local()
+    local_tz = _coord_local(coordinator)
     abroad = zone is not None and zone is not local_tz
     if ep.get("id") in planned and not abroad:
         return planned[ep["id"]][1]
@@ -4834,7 +4954,13 @@ def evening_rank(show: dict, ep: dict, zone: ZoneInfo | None = None) -> int:
     )
 
 
-def early_episodes(config: dict, now: datetime) -> list[dict]:
+def early_episodes(
+    config: dict,
+    now: datetime,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
     """Episodes a service puts out before they air (release_day -N), once their release time has
     come: Sonarr's wanted list only holds aired ones. Shaped like its records."""
     ahead = max(
@@ -4843,16 +4969,23 @@ def early_episodes(config: dict, now: datetime) -> list[dict]:
     )
     if ahead <= 0:
         return []
-    episodes = sonarr_get(
-        "calendar",
-        start=(now - timedelta(days=1)).isoformat(),
-        end=(now + timedelta(days=ahead + 1)).isoformat(),
-        includeSubresources="series",
+    coord = current_coordinator(coordinator)
+    target = sonarr_target(inst, coordinator=coord)
+    episodes = _sonarr_client(coord).calendar(
+        target,
+        start=now - timedelta(days=1),
+        end=now + timedelta(days=ahead + 1),
+        include_subresources="series",
     )
     early = []
+    slot_kw: dict = {}
+    if inst is not None:
+        slot_kw["inst"] = inst
+    if coord is not COORDINATOR:
+        slot_kw["coordinator"] = coord
     for ep in episodes:
         show = (config.get("series") or {}).get(ep["series"]["tvdbId"]) or {}
-        slot = show.get("service") and release_day(show) < 0 and release_slot(show, ep)
+        slot = show.get("service") and release_day(show) < 0 and release_slot(show, ep, **slot_kw)
         if slot and slot <= now < parse_time(ep["airDateUtc"]) and not ep.get("hasFile") and ep.get("monitored", True):
             early.append(ep)
     return early
@@ -4965,13 +5098,14 @@ title_matches: dict[tuple, tuple[float, float | None, dict | None]] = COORDINATO
 title_matches_lock = threading.Lock()
 
 
-def service_listing(show: dict, ep: dict, run) -> dict | None:
+def service_listing(show: dict, ep: dict, run, *, inst: Mapping | None = None) -> dict | None:
     """The series' listing on its service, kept TITLE_KEEP; None when it can't be had (no hook, an error)."""
     # kept for the series as it is set up now: a numbering, a URL or a service changed since is listed afresh
     coord = run.coordinator if isinstance(run, EpisodeRun) else current_coordinator()
+    active_inst = inst if inst is not None else (run.inst if isinstance(run, EpisodeRun) else None)
     cache = title_matches if coord is COORDINATOR else coord.title_matches
     tvdb = (
-        (instance() or {}).get("name", ""),
+        _inst_name(active_inst),
         ep["series"]["tvdbId"],
         show.get("service"),
         str(show.get("title")),  # per Sonarr: its own ids
@@ -4985,7 +5119,10 @@ def service_listing(show: dict, ep: dict, run) -> dict | None:
             return None
         try:
             with on_coordinator(None if coord is COORDINATOR else coord):
-                found = find_by_title(show, ep)
+                if active_inst is not None and "inst" in inspect.signature(find_by_title).parameters:
+                    found = find_by_title(show, ep, inst=active_inst)
+                else:
+                    found = find_by_title(show, ep)
         except Exception as e:  # a listing that fails keeps the one before; with none, the number is asked as is
             if run is not None:
                 run.say(f"Could not list {show['service']}'s episodes: {e}")
@@ -5308,7 +5445,14 @@ def serve_params(show: dict, config: dict, engine: SyncEngine | None = None) -> 
 PROGRAMME_RETRY = 86400  # seconds before the automatic sync looks again for an episode no programme matched
 
 
-def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> dict:
+def programme_for(
+    show: dict,
+    ep: dict,
+    config: dict,
+    manual: bool = False,
+    *,
+    inst: Mapping | None = None,
+) -> dict:
     """The programme on the series' service that is this episode: {"title": its id or URL, "code": what to ask for,
     "name", "how"}. Its URL pasted on the series (programme_map) first; else a search by the episode's title,
     taken only when one result has that very title, or one has it before a subtitle ("My Mom Jayne: A Film by...")
@@ -5316,7 +5460,7 @@ def programme_for(show: dict, ep: dict, config: dict, manual: bool = False) -> d
     coord = current_coordinator()
     programmes_path = _coord_data_path("programmes.json", PROGRAMMES_FILE, coord)
     sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
-    key = f"{(instance() or {}).get('name', '')}:{show['service']}:{ep['id']}"
+    key = f"{_inst_name(inst)}:{show['service']}:{ep['id']}"
     pasted = (show.get("programme_map") or {}).get(sxxeyy)
     known = read_json(programmes_path, {})
     if not pasted and (kept := known.get(key)):
@@ -5532,13 +5676,13 @@ def setup_of(request: dict, engine: SyncEngine | None = None, *, backend: str = 
     return {"via": via, "proxy": proxy, "command": options.command_line(request)}
 
 
-def episode_folder(ep: dict) -> Path:
+def episode_folder(ep: dict, *, inst: Mapping | None = None) -> Path:
     """Where the episode downloads; its presence means it waits for Sonarr's import. For another Sonarr, its name
     is in it: the same episode for two of them is two downloads."""
-    inst = instance()
+    inst_name = _inst_name(inst)
     return (
         _coord_downloads()
-        / f"downloader-{inst['name'] + '-' if inst else ''}{ep['series']['tvdbId']}-S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
+        / f"downloader-{inst_name + '-' if inst_name else ''}{ep['series']['tvdbId']}-S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     )
 
 
@@ -5610,12 +5754,20 @@ def combined_numbers(show: dict, season: int, number: int) -> list[int]:
     return sorted(numbers) if number in numbers else [number]
 
 
-def same_service_episode(show: dict, ep: dict) -> list[dict]:
+def same_service_episode(
+    show: dict,
+    ep: dict,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
     season = ep["seasonNumber"]
     numbers = combined_numbers(show, season, ep["episodeNumber"])
     if len(numbers) == 1:
         return [ep]
-    every = sonarr_get("episode", seriesId=ep["seriesId"])
+    coord = current_coordinator(coordinator)
+    target = sonarr_target(inst, coordinator=coord)
+    every = _sonarr_client(coord).episodes(target, series_id=ep["seriesId"])
     members = {e["episodeNumber"]: e for e in every if e["seasonNumber"] == season and e["seriesId"] == ep["seriesId"]}
     if not members.keys() >= set(numbers) or members[ep["episodeNumber"]]["id"] != ep["id"]:
         raise ValueError("Sonarr's combined episode mapping has changed. Check the episode numbers.")
@@ -5964,30 +6116,45 @@ _root_folders: dict[str, tuple[float, list]] = (
 )  # by Sonarr ("" the main one): (fetched, its root folders)
 
 
-def root_folders() -> list[dict]:
+def root_folders(
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
     """Sonarr's root folders with their free space, kept 10 minutes; none when Sonarr can't be asked."""
-    coord = current_coordinator()
+    coord = current_coordinator(coordinator)
     cache = _root_folders if coord is COORDINATOR else coord.root_folders_cache
-    key = (instance() or {}).get("name", "")
+    key = _inst_name(inst)
     fetched, roots = cache.get(key, (0.0, []))
     if not fetched or time.monotonic() - fetched > 600:
         try:
-            found = sonarr_get("rootfolder")
-        except (requests.RequestException, ValueError):
+            target = sonarr_target(inst, coordinator=coord)
+            found = _sonarr_client(coord).root_folders(target)
+        except (*SONARR_ERRORS, ValueError):
             return roots
         roots = [r for r in found if isinstance(r, dict) and r.get("path")] if isinstance(found, list) else []
         cache[key] = (time.monotonic(), roots)
     return roots
 
 
-def library_space_problem(serie: dict) -> str:
+def library_space_problem(
+    serie: dict,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> str:
     """Why nothing may be downloaded for this series now: the library folder Sonarr moves it into has less room than
     the settings keep free (Sonarr's own free space for it). Empty when there is room, or it is not checked."""
-    keep = float(_coord_settings().get("min_free_gb") or 0)
+    keep = float(_coord_settings(coordinator).get("min_free_gb") or 0)
     path = str(serie.get("path") or "").replace("\\", "/")
+    rf_kw = {}
+    if inst is not None:
+        rf_kw["inst"] = inst
+    if coordinator is not None:
+        rf_kw["coordinator"] = coordinator
     under = [
         r
-        for r in root_folders()
+        for r in root_folders(**rf_kw)
         if r.get("freeSpace") is not None and path.startswith(str(r["path"]).replace("\\", "/").rstrip("/") + "/")
     ]
     if not keep or not under:
@@ -6112,14 +6279,21 @@ def lacks_preferred(out: Path, show: dict, config: dict) -> str:
 upgrades_lock = COORDINATOR.upgrades_lock
 
 
-def library_file(sonarr_path: str, roots: tuple[str, str] | None = None) -> Path:
+def library_file(
+    sonarr_path: str,
+    roots: tuple[str, str] | None = None,
+    *,
+    inst: Mapping | None = None,
+) -> Path:
     """A library file, as Sonarr names it, where DownStream reads it (the two roots of Settings, or those given)."""
-    inst = instance() or {}
-    own = inst.get("library_sonarr_root") and inst.get("library_local_root")  # another Sonarr's library, when set
+    active_inst = inst or {}
+    own = active_inst.get("library_sonarr_root") and active_inst.get(
+        "library_local_root"
+    )  # another Sonarr's library, when set
     active_settings = _coord_settings()
     root, local = roots or (
-        (inst if own else active_settings).get("library_sonarr_root"),
-        (inst if own else active_settings).get("library_local_root"),
+        (active_inst if own else active_settings).get("library_sonarr_root"),
+        (active_inst if own else active_settings).get("library_local_root"),
     )
     root, local = str(root or "").rstrip("/\\"), str(local or "").rstrip("/\\")
     if (
@@ -6356,7 +6530,7 @@ def add_track_outcome(episode_id: int, want: str, anyway: bool = False) -> Audio
             flush=True,
         )
         return "fallback"
-    file = sonarr_get(f"episodefile/{ep['episodeFileId']}")
+    file = _sonarr_client(coord).episode_file(sonarr_target(coordinator=coord), ep["episodeFileId"])
     if (
         not observing
         and not anyway
@@ -7005,7 +7179,12 @@ def _probe_and_rank_episode_sources(
         wrong_checked = False
         if page.get("programmes"):
             try:
-                prog_match = programme_for(page, ep, config, manual)
+                prog_inst = run.inst if isinstance(run, EpisodeRun) else None
+                prog_match = (
+                    programme_for(page, ep, config, manual, inst=prog_inst)
+                    if prog_inst is not None
+                    else programme_for(page, ep, config, manual)
+                )
             except Unmatched:
                 absent_services.append(page["service"])
                 continue
@@ -7347,12 +7526,13 @@ def note_download_answer(
     target: list | None = None,
     targets: list | None = None,
     season: int | None = None,
+    inst: Mapping | None = None,
 ) -> None:
     """The service's best, just read for this download, kept as the episode's Upgrades answer: the file it brings is
     not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au).
     generate_dv: its request's, the one apply_ladder judged it with."""
     coord = current_coordinator()
-    name = (instance() or {}).get("name", "")
+    name = _inst_name(inst)
     filename = f"upgrades_seen-{name}.json" if name else "upgrades_seen.json"
     path = _coord_data_path(filename, DATA / filename, coord)
     ours = release_groups_stamp(show, config, season) if _coord_settings(coord).get("upgrade_other_groups") else ""
@@ -7373,10 +7553,10 @@ def note_download_answer(
         write_atomic(path, json.dumps(seen))
 
 
-def forget_download_answer(episode_id: int) -> None:
+def forget_download_answer(episode_id: int, *, inst: Mapping | None = None) -> None:
     """A download's answer still waiting for its file, dropped: Sonarr's next file is not the one it brings (#570)."""
     coord = current_coordinator()
-    name = (instance() or {}).get("name", "")
+    name = _inst_name(inst)
     filename = f"upgrades_seen-{name}.json" if name else "upgrades_seen.json"
     path = _coord_data_path(filename, DATA / filename, coord)
     with coord.upgrades_lock:
@@ -7459,27 +7639,214 @@ class FileChanged(Kept):
     """Sonarr keeps the file it has: it is not the one the Replace was checked against (#570)."""
 
 
-# A Sonarr busy importing or moving big files answers its reads late: 43 s for the series list during a batch import.
-SONARR_READ_TIMEOUT = 120
+def sonarr_get(
+    path: str,
+    *,
+    connection: tuple[str, dict[str, str]] | None = None,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+    **params,
+):
+    coord = current_coordinator(coordinator)
+    if connection is not None:
+        url, headers = connection
+        target = SonarrTarget(url=url, api_key=str(headers.get("X-Api-Key", "")), name=_inst_name(inst))
+    else:
+        target = sonarr_target(inst, coordinator=coord)
+    return _coord_sonarr(coord).get(target, path, **params)
 
 
-SONARR_API = "api/v5"  # every call: DownStream needs Sonarr 5
+_DEFAULT_SONARR_GET = sonarr_get
 
 
-def sonarr_get(path: str, *, connection: tuple[str, dict[str, str]] | None = None, **params):
-    url, headers = connection if connection is not None else (sonarr_url(), sonarr_headers())
-    r = requests.get(
-        f"{url}/{SONARR_API}/{path}",
-        headers=headers,
-        params=params,
-        timeout=SONARR_READ_TIMEOUT,
-    )
-    trace(
-        f"Sonarr GET {path} {params or ''} → {r.status_code}, {len(r.content)} bytes",
-        debug=True,
-    )
-    r.raise_for_status()
-    return r.json()
+class _LegacySonarrBridge:
+    """Routes default-coordinator reads through monkeypatched sync.sonarr_get/sonarr_series in unmigrated tests."""
+
+    def __init__(self, inner: HttpSonarrClient, *, get_patched: bool, series_patched: bool) -> None:
+        self._inner = inner
+        self._get_patched = get_patched
+        self._series_patched = series_patched
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    def _call_legacy_series(self, wanted: Collection[int], max_age: float) -> dict[int, dict]:
+        wanted_set = set(wanted)
+        if max_age != 3600:
+            try:
+                sig = inspect.signature(sonarr_series)
+                if "keep" in sig.parameters or len(sig.parameters) >= 2:
+                    return sonarr_series(wanted_set, max_age)
+            except (TypeError, ValueError):
+                pass
+        return sonarr_series(wanted_set)
+
+    def series_by_tvdb(
+        self,
+        target: SonarrTarget,
+        wanted: Collection[int] = (),
+        *,
+        max_age: float = 3600.0,
+        miss_retry: float = 60.0,
+        target_resolver=None,
+    ) -> dict[int, dict]:
+        if self._series_patched:
+            return self._call_legacy_series(wanted, max_age)
+        if self._get_patched:
+            return self._inner._cache.series_by_tvdb(
+                target,
+                lambda _t: sonarr_get("series"),
+                wanted=wanted,
+                max_age=max_age,
+                miss_retry=miss_retry,
+                target_resolver=target_resolver,
+            )
+        return self._inner.series_by_tvdb(
+            target, wanted, max_age=max_age, miss_retry=miss_retry, target_resolver=target_resolver
+        )
+
+    def series_list(self, target: SonarrTarget, *, max_age: float = 30.0) -> list[dict]:
+        if self._get_patched:
+            return self._inner._cache.series_list(target, lambda _t: sonarr_get("series"), max_age=max_age)
+        return self._inner.series_list(target, max_age=max_age)
+
+    def series(self, target: SonarrTarget, series_id: int) -> dict:
+        if self._get_patched:
+            return sonarr_get(f"series/{int(series_id)}")
+        return self._inner.series(target, series_id)
+
+    def series_lookup(self, target: SonarrTarget, *, tvdb_id: int) -> list[dict]:
+        if self._get_patched:
+            return sonarr_get("series", tvdbId=int(tvdb_id))
+        return self._inner.series_lookup(target, tvdb_id=tvdb_id)
+
+    def episodes(
+        self,
+        target: SonarrTarget,
+        *,
+        series_id=None,
+        episode_ids=None,
+        include_subresources=None,
+    ) -> list[dict]:
+        if not self._get_patched:
+            return self._inner.episodes(
+                target,
+                series_id=series_id,
+                episode_ids=episode_ids,
+                include_subresources=include_subresources,
+            )
+        base: dict = {}
+        if series_id is not None:
+            base["seriesId"] = series_id
+        if include_subresources is not None:
+            base["includeSubresources"] = include_subresources
+        if episode_ids is not None:
+            ids = list(episode_ids)
+            if not ids:
+                return []
+            if len(ids) > SONARR_IDS_PER_REQUEST:
+                return [
+                    ep
+                    for start in range(0, len(ids), SONARR_IDS_PER_REQUEST)
+                    for ep in sonarr_get("episode", episodeIds=ids[start : start + SONARR_IDS_PER_REQUEST], **base)
+                ]
+            base["episodeIds"] = ids
+        return sonarr_get("episode", **base)
+
+    def episode(self, target: SonarrTarget, episode_id: int) -> dict:
+        if self._get_patched:
+            return sonarr_get(f"episode/{int(episode_id)}")
+        return self._inner.episode(target, episode_id)
+
+    def episode_files(self, target: SonarrTarget, series_id: int) -> list[dict]:
+        if self._get_patched:
+            return sonarr_get("episodefile", seriesId=int(series_id))
+        return self._inner.episode_files(target, series_id)
+
+    def episode_file(self, target: SonarrTarget, file_id: int) -> dict:
+        if self._get_patched:
+            return sonarr_get(f"episodefile/{int(file_id)}")
+        return self._inner.episode_file(target, file_id)
+
+    def calendar(
+        self,
+        target: SonarrTarget,
+        start,
+        end,
+        *,
+        include_unmonitored=None,
+        include_subresources: str = "series",
+        timeout: float = SONARR_READ_TIMEOUT,
+    ) -> list[dict]:
+        if not self._get_patched:
+            return self._inner.calendar(
+                target,
+                start,
+                end,
+                include_unmonitored=include_unmonitored,
+                include_subresources=include_subresources,
+                timeout=timeout,
+            )
+        params: dict = {
+            "start": start.isoformat() if isinstance(start, datetime) else start,
+            "end": end.isoformat() if isinstance(end, datetime) else end,
+            "includeSubresources": include_subresources,
+        }
+        if include_unmonitored is not None:
+            params["includeUnmonitored"] = "true" if include_unmonitored else "false"
+        return sonarr_get("calendar", **params)
+
+    def root_folders(self, target: SonarrTarget) -> list[dict]:
+        if self._get_patched:
+            return sonarr_get("rootfolder")
+        return self._inner.root_folders(target)
+
+    def quality_profile(self, target: SonarrTarget, profile_id: int) -> dict:
+        if self._get_patched:
+            return sonarr_get(f"qualityprofile/{int(profile_id)}")
+        return self._inner.quality_profile(target, profile_id)
+
+    def languages(self, target: SonarrTarget) -> list[dict]:
+        if self._get_patched:
+            return sonarr_get("language")
+        return self._inner.languages(target)
+
+    def filesystem(self, target: SonarrTarget, path: str) -> dict:
+        if self._get_patched:
+            from urllib.parse import urlencode
+
+            return sonarr_get(
+                f"filesystem?{urlencode({'path': path})}",
+                includeFiles="false",
+                allowFoldersWithoutTrailingSlashes="true",
+            )
+        return self._inner.filesystem(target, path)
+
+    def manual_import_candidates(self, target: SonarrTarget, folder: str) -> list[dict]:
+        if self._get_patched:
+            return sonarr_get("manualimport", folder=folder, filterExistingFiles="false")
+        return self._inner.manual_import_candidates(target, folder)
+
+    def command(self, target: SonarrTarget, command_id: int) -> dict:
+        if self._get_patched:
+            return sonarr_get(f"command/{int(command_id)}")
+        return self._inner.command(target, command_id)
+
+    def get(self, target: SonarrTarget, path: str, *, timeout: float = SONARR_READ_TIMEOUT, **params):
+        if self._get_patched:
+            return sonarr_get(path, **params)
+        return self._inner.get(target, path, timeout=timeout, **params)
+
+
+def _sonarr_client(coordinator: JobCoordinator | None = None) -> SonarrClient:
+    coord = current_coordinator(coordinator)
+    client = coord.sonarr
+    if coord is COORDINATOR and isinstance(client, HttpSonarrClient):
+        get_patched = sonarr_get is not _DEFAULT_SONARR_GET
+        series_patched = sonarr_series is not _DEFAULT_SONARR_SERIES
+        if get_patched or series_patched:
+            return _LegacySonarrBridge(client, get_patched=get_patched, series_patched=series_patched)
+    return client
 
 
 def quality_ranks(profile: dict) -> dict[int, int]:
@@ -7492,10 +7859,20 @@ def quality_ranks(profile: dict) -> dict[int, int]:
     return ranks
 
 
-def better_than_library(ep: dict, candidate: dict, *, fills_gap: bool = False) -> tuple[bool, str]:
+def better_than_library(
+    ep: dict,
+    candidate: dict,
+    *,
+    fills_gap: bool = False,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> tuple[bool, str]:
     """Whether the download beats the episode's file, as the series' quality profile ranks them."""
-    existing = sonarr_get(f"episodefile/{ep['episodeFileId']}")
-    ranks = quality_ranks(sonarr_get(f"qualityprofile/{ep['series']['qualityProfileId']}"))
+    coord = current_coordinator(coordinator)
+    client = _sonarr_client(coord)
+    target = sonarr_target(inst, coordinator=coord)
+    existing = client.episode_file(target, ep["episodeFileId"])
+    ranks = quality_ranks(client.quality_profile(target, ep["series"]["qualityProfileId"]))
     new_q, old_q = candidate["quality"]["quality"], existing["quality"]["quality"]
     new_key = (ranks.get(new_q["id"], -1), candidate.get("customFormatScore") or 0)
     old_key = (ranks.get(old_q["id"], -1), existing.get("customFormatScore") or 0)
@@ -7513,19 +7890,23 @@ def import_episode(
     covered: list[dict] | None = None,
     replace_all: bool = False,
     verify_ownership: Callable[[], None] | None = None,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> None:
     """Import by series and episode id: Sonarr need not recognise the file name.
 
     An episode that already has a file is only replaced by a better one, unless
     `replace` says so. Sonarr's manual import would replace it whatever its quality.
     """
-    folder = seen_by("sonarr_downloads", out)
+    coord = current_coordinator(coordinator)
+    client = _sonarr_client(coord)
+    target = sonarr_target(inst, coordinator=coord)
+    inst_dict = inst if isinstance(inst, Mapping) else None
+    folder = seen_by("sonarr_downloads", out, inst=inst_dict)
     # No seriesId here: with one, Sonarr lists the series' library folder instead of this one.
     inside = folder.replace("\\", "/") + "/"
     candidates = [
-        c
-        for c in sonarr_get("manualimport", folder=folder, filterExistingFiles="false")
-        if c["path"].replace("\\", "/").startswith(inside)
+        c for c in client.manual_import_candidates(target, folder) if c["path"].replace("\\", "/").startswith(inside)
     ]
     if not candidates:
         raise RuntimeError(f"Sonarr sees no video file in {folder}")
@@ -7558,7 +7939,7 @@ def import_episode(
     ]
     # One import at a time per Sonarr: several big files moved at once make it answer too late (by mj23au, #10);
     # the downloads still run side by side
-    with IMPORT_LOCKS.setdefault(sonarr_url(), threading.Lock()):
+    with IMPORT_LOCKS.setdefault(target.url, threading.Lock()):
         if verify_ownership is not None:
             verify_ownership()
         elif isinstance(active_run := getattr(current, "run", None), EpisodeRun):
@@ -7566,7 +7947,7 @@ def import_episode(
         # The library may have changed while another import held this instance's lock.
         before = {}
         for member in group:
-            now = sonarr_get(f"episode/{member['id']}")
+            now = client.episode(target, member["id"])
             old = now.get("episodeFileId") if now.get("hasFile") else None
             before[member["id"]] = old
             member.update(hasFile=now.get("hasFile"), episodeFileId=now.get("episodeFileId"))
@@ -7577,7 +7958,9 @@ def import_episode(
             if before[member["id"]] and (
                 not replace or (not replace_all and member["id"] != ep["id"] and not member.get("checkedFileId"))
             ):
-                better, why = better_than_library(member, candidates[0], fills_gap=fills_gap)
+                better, why = better_than_library(
+                    member, candidates[0], fills_gap=fills_gap, inst=target, coordinator=coord
+                )
                 trace(f"{'better' if better else 'not better'}: {why}")
                 if not better:
                     raise Kept(why)
@@ -7586,26 +7969,23 @@ def import_episode(
             1,
             2,
         ):  # once more when Sonarr said it imported but moved nothing (by mj23au, #10)
+            command_body: dict | None = None
             for attempt in range(1, IMPORT_ASKS + 1):
                 if verify_ownership is not None:
                     verify_ownership()
                 elif isinstance(active_run := getattr(current, "run", None), EpisodeRun):
                     active_run.verify_ownership()
                 try:
-                    r = requests.post(
-                        f"{sonarr_url()}/{SONARR_API}/command",
-                        headers=sonarr_headers(),
-                        json={
-                            "name": "ManualImport",
-                            "files": files,
-                            "importMode": "move",
-                        },
+                    command_body = client.manual_import(
+                        target,
+                        files,
+                        import_mode="move",
                         timeout=SONARR_READ_TIMEOUT,  # as long as its reads
                     )
                 except (requests.Timeout, requests.ConnectionError) as e:
                     # It may have taken it and imported all the same: the episode's file says, before asking again
                     time.sleep(IMPORT_RETRY_WAIT)
-                    if imported_file(before, settle_polls=IMPORT_SETTLE_POLLS):
+                    if imported_file(before, settle_polls=IMPORT_SETTLE_POLLS, inst=target, coordinator=coord):
                         trace(
                             f"Sonarr did not answer the import ({type(e).__name__}), but the episode has its new file: imported"
                         )
@@ -7618,28 +7998,39 @@ def import_episode(
                         f"Sonarr did not answer the import ({type(e).__name__}): asked again ({attempt + 1} of {IMPORT_ASKS})"
                     )
                     continue
-                # Sonarr refused it (500: "database is locked" while it is busy; by mj23au, #10): StartCommand queued
-                # nothing, so asking again cannot import twice
-                if r.status_code >= 500 and attempt < IMPORT_ASKS:
-                    trace(f"Sonarr refused the import ({r.status_code}): asked again ({attempt + 1} of {IMPORT_ASKS})")
-                    time.sleep(IMPORT_RETRY_WAIT)
-                    continue
+                except requests.HTTPError as e:
+                    status_code = getattr(e.response, "status_code", None)
+                    # Sonarr refused it (500: "database is locked" while it is busy; by mj23au, #10): StartCommand queued
+                    # nothing, so asking again cannot import twice
+                    if status_code is not None and status_code >= 500 and attempt < IMPORT_ASKS:
+                        trace(
+                            f"Sonarr refused the import ({status_code}): asked again ({attempt + 1} of {IMPORT_ASKS})"
+                        )
+                        time.sleep(IMPORT_RETRY_WAIT)
+                        continue
+                    raise
                 break
-            r.raise_for_status()
+            command_id = (command_body or {}).get("id")
             trace(
-                f"Sonarr's import asked (command {r.json().get('id')}), moving {len(files)} file{'s' if len(files) != 1 else ''}{', replacing its file' if replace else ''}"
+                f"Sonarr's import asked (command {command_id}), moving {len(files)} file{'s' if len(files) != 1 else ''}{', replacing its file' if replace else ''}"
             )
+            wait_kw: dict = {}
+            if inst is not None:
+                wait_kw["inst"] = target
+            if coord is not COORDINATOR:
+                wait_kw["coordinator"] = coord
             try:
                 if len(group) > 1:
                     wait_for_import(
                         ep,
-                        r.json().get("id"),
+                        command_id,
                         old_file,
                         before=before,
                         settle_polls=IMPORT_SETTLE_POLLS,
+                        **wait_kw,
                     )
                 else:
-                    wait_for_import(ep, r.json().get("id"), old_file)
+                    wait_for_import(ep, command_id, old_file, **wait_kw)
                 return
             except NoNewFile:
                 # Its database locked mid-import: the command ends "completed", the file is still here and the
@@ -7665,12 +8056,21 @@ class NoNewFile(RuntimeError):
     """Sonarr's import command ended "completed", yet the episode has no new file."""
 
 
-def imported_file(before: dict[int, int | None], *, settle_polls: int = 0) -> int | None:
+def imported_file(
+    before: dict[int, int | None],
+    *,
+    settle_polls: int = 0,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> int | None:
     """Only a single new library file shared by all covered episodes confirms an import."""
+    coord = current_coordinator(coordinator)
+    client = _sonarr_client(coord)
+    target = sonarr_target(inst, coordinator=coord)
     for poll in range(settle_polls + 1):
         new = []
         for episode_id, old in before.items():
-            now = sonarr_get(f"episode/{episode_id}")
+            now = client.episode(target, episode_id)
             file_id = now.get("episodeFileId")
             if now.get("hasFile") and file_id and file_id != old:
                 new.append(file_id)
@@ -7694,14 +8094,19 @@ def wait_for_import(
     *,
     before: dict | None = None,
     settle_polls: int = 0,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
 ) -> None:
     """Follow Sonarr's import to its end and check the episode got the new file: asking is not
     importing (a full disk, a permission, a path Sonarr cannot reach all fail quietly)."""
     if not command_id:
         raise RuntimeError("Sonarr gave no command to follow: the import is unconfirmed")
+    coord = current_coordinator(coordinator)
+    client = _sonarr_client(coord)
+    target = sonarr_target(inst, coordinator=coord)
     deadline = time.monotonic() + IMPORT_WAIT
     while True:
-        command = sonarr_get(f"command/{command_id}")
+        command = client.command(target, command_id)
         if command.get("status") in (
             "completed",
             "failed",
@@ -7718,7 +8123,7 @@ def wait_for_import(
     if command.get("status") != "completed":
         why = command.get("exception") or command.get("message") or command.get("status")
         raise RuntimeError(f"Sonarr's import failed: {why}")
-    file_id = imported_file(before or {ep["id"]: old_file}, settle_polls=settle_polls)
+    file_id = imported_file(before or {ep["id"]: old_file}, settle_polls=settle_polls, inst=target, coordinator=coord)
     trace(f"Sonarr's import done: {command.get('message') or 'completed'}; episode file {file_id}")
     if not file_id:
         raise NoNewFile(
@@ -7932,11 +8337,13 @@ def retained_audio_folders() -> tuple[set[str], bool]:
             continue
         inst = SONARRS.get(sonarr_name) if sonarr_name else None
         try:
-            with on_instance(inst):
-                episodes = chosen_episodes(episode_ids)
-                found = {ep["id"]: episode_folder(ep).name for ep in episodes}
+            episodes = chosen_episodes(episode_ids, inst=inst) if inst is not None else chosen_episodes(episode_ids)
+            found = {
+                ep["id"]: (episode_folder(ep, inst=inst) if inst is not None else episode_folder(ep)).name
+                for ep in episodes
+            }
         except (
-            requests.RequestException,
+            *SONARR_ERRORS,
             RuntimeError,
             ValueError,
             OSError,
@@ -8001,15 +8408,27 @@ def import_leftover(folder: str) -> None:
     sonarrs_map = _coord_sonarrs()
     if m.group(1) and m.group(1) not in sonarrs_map:
         raise RuntimeError(f"The Sonarr named {m.group(1)} is no longer set up")
-    with on_instance(sonarrs_map.get(m.group(1) or "")):
-        import_into_sonarr(out, m.group(1) or "", int(m.group(2)), int(m.group(3)), int(m.group(4)))
+    inst_dict = sonarrs_map.get(m.group(1) or "")
+    import_into_sonarr(out, m.group(1) or "", int(m.group(2)), int(m.group(3)), int(m.group(4)), inst_config=inst_dict)
 
 
-def import_into_sonarr(out: Path, inst: str, tvdb: int, season: int, number: int) -> None:
-    series = sonarr_get("series", tvdbId=tvdb)
+def import_into_sonarr(
+    out: Path,
+    inst: str,
+    tvdb: int,
+    season: int,
+    number: int,
+    *,
+    inst_config: Mapping | None = None,
+) -> None:
+    coord = current_coordinator()
+    active_inst = inst_config if inst_config is not None else (_coord_sonarrs(coord).get(inst) if inst else None)
+    client = _sonarr_client(coord)
+    target = sonarr_target(active_inst, coordinator=coord)
+    series = client.series_lookup(target, tvdb_id=tvdb)
     if not series:
         raise RuntimeError(f"Sonarr has no series with TVDB id {tvdb}")
-    every = sonarr_get("episode", seriesId=series[0]["id"])
+    every = client.episodes(target, series_id=series[0]["id"])
     members = {e["episodeNumber"]: {**e, "series": series[0]} for e in every if e["seasonNumber"] == season}
     if number not in members:
         raise RuntimeError(f"Sonarr has no S{season:02}E{number:02} for this series")
@@ -8020,13 +8439,14 @@ def import_into_sonarr(out: Path, inst: str, tvdb: int, season: int, number: int
         if len(files) == 1
         else None
     )
+    inst_kw = {"inst": active_inst} if active_inst is not None else {}
     if combined:
         numbers = [int(n) for n in combined[2].upper().split("-E")]
         if int(combined[1]) != season or number not in numbers or not members.keys() >= set(numbers):
             raise ValueError("The combined filename does not match this Sonarr season")
-        import_episode(ep, out, replace=True, covered=[members[n] for n in numbers], replace_all=True)
+        import_episode(ep, out, replace=True, covered=[members[n] for n in numbers], replace_all=True, **inst_kw)
     else:
-        import_episode(ep, out, replace=True)
+        import_episode(ep, out, replace=True, **inst_kw)
     for card in sorted(_coord_runs_dir().glob(f"*-{tvdb}-S{season:02}E{number:02}.json"), reverse=True):
         try:
             c = json.loads(card.read_text())
@@ -8086,17 +8506,25 @@ def clean_leftovers(now: float | None = None) -> list[str]:
 sweep_lock = COORDINATOR.sweep_lock
 
 
-def automatic_episodes(config: dict) -> list[dict]:
-    """What the automatic sync of the current Sonarr looks at: its missing episodes, the ones a service puts out
+def automatic_episodes(
+    config: dict,
+    *,
+    inst: Mapping | SonarrTarget | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
+    """What the automatic sync of the target Sonarr looks at: its missing episodes, the ones a service puts out
     before they air, and the ones a series' own schedule has air; Sonarr's own dates are set aside for the last."""
-    active = current_coordinator()
+    active = current_coordinator(coordinator)
     auto_days = AUTO_DAYS if active is COORDINATOR else active.settings_snapshot().auto_days
-    now, plans = datetime.now(timezone.utc), broadcast_plans(config, fresh=True)
+    inst_kw = {"inst": inst} if inst is not None else {}
+    coord_kw = {} if active is COORDINATOR else {"coordinator": active}
+    now = datetime.now(timezone.utc)
+    plans = broadcast_plans(config, fresh=True, **inst_kw, **coord_kw)
     dated = broadcast_dated(plans)
     own = lambda ep: ep["id"] in dated  # its own schedule dates it
-    wanted = [ep for ep in missing_episodes() if not own(ep)]
+    wanted = [ep for ep in missing_episodes(**inst_kw, **coord_kw) if not own(ep)]
     seen = {ep["id"] for ep in wanted}
-    wanted += [ep for ep in early_episodes(config, now) if ep["id"] not in seen and not own(ep)]
+    wanted += [ep for ep in early_episodes(config, now, **inst_kw, **coord_kw) if ep["id"] not in seen and not own(ep)]
     wanted += [
         ep
         for ep in broadcast_episodes(
@@ -8139,40 +8567,41 @@ def main(
                     raise RuntimeError(f"The Sonarr named {sonarr} is no longer set up")
                 if unset_ladder(inst):
                     raise RuntimeError(f"Choose a quality ladder for Sonarr {sonarr} first")
-                with on_instance(inst):
-                    episodes = chosen_episodes(episode_ids)
-                    store = _coord_job_store(coord)
-                    if batch and (record := store.get_job(batch)):
-                        for ep in episodes:
-                            ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
-                        by_id = {ep["id"]: ep for ep in episodes}
-                        episodes = [by_id[episode_id] for episode_id in episode_ids if episode_id in by_id]
-                        for episode_id in dict.fromkeys(episode_ids):
-                            if episode_id not in by_id and (
-                                child := _coord_durable_child(batch, episode_id, sonarr, coordinator=coord)
-                            ):
-                                store.fail_child(
-                                    batch,
-                                    child.id,
-                                    jobs.FailureClassification("child", "title"),
-                                )
-                    coord_kw = {} if is_default else {"coordinator": coord}
-                    return sync(
-                        instance_config(inst, config) if inst else config,
-                        settings,
-                        episodes,
-                        manual=True,
-                        replace=replace,
-                        kind=kind,
-                        numbering=numbering,
-                        batch=batch,
-                        proxy=proxy,
-                        video=video,
-                        audio=audio,
-                        extra=extra,
-                        **({"service": service} if service else {}),
-                        **coord_kw,
-                    )
+                inst_kw = {"inst": inst} if inst is not None else {}
+                coord_kw = {} if is_default else {"coordinator": coord}
+                episodes = chosen_episodes(episode_ids, **inst_kw)
+                store = _coord_job_store(coord)
+                if batch and (record := store.get_job(batch)):
+                    for ep in episodes:
+                        ep["checkedFileId"] = checked_file_id(record, sonarr, ep["id"])
+                    by_id = {ep["id"]: ep for ep in episodes}
+                    episodes = [by_id[episode_id] for episode_id in episode_ids if episode_id in by_id]
+                    for episode_id in dict.fromkeys(episode_ids):
+                        if episode_id not in by_id and (
+                            child := _coord_durable_child(batch, episode_id, sonarr, coordinator=coord)
+                        ):
+                            store.fail_child(
+                                batch,
+                                child.id,
+                                jobs.FailureClassification("child", "title"),
+                            )
+                return sync(
+                    instance_config(inst, config) if inst else config,
+                    settings,
+                    episodes,
+                    manual=True,
+                    replace=replace,
+                    kind=kind,
+                    numbering=numbering,
+                    batch=batch,
+                    proxy=proxy,
+                    video=video,
+                    audio=audio,
+                    extra=extra,
+                    **({"service": service} if service else {}),
+                    **inst_kw,
+                    **coord_kw,
+                )
             active_sweep_lock = sweep_lock if is_default else coord.sweep_lock
             if not active_sweep_lock.acquire(blocking=False):  # one automatic sweep at a time
                 print("A sync is already running, nothing to do.")
@@ -8307,20 +8736,21 @@ def sync_instance(
                     "Nothing is downloaded for it until you choose one: a ladder, Off, or Same as each series.",
                 )
             return 0
-        with on_instance(inst):
-            try:
-                series = {k: v for k, v in (config.get("series") or {}).items() if not off_in(inst, v)}
-                wanted = [ep for ep in automatic_episodes(config) if ep["series"].get("tvdbId") in series]
-                coord_kw = {} if is_default else {"coordinator": coord}
-                failed = sync(instance_config(inst, config), settings, wanted, kind="auto", **coord_kw)
-                failed_map.pop(inst["name"], None)
-                return failed
-            except Exception as e:
-                why = no_credentials(f"{type(e).__name__}: {e}")
-                if failed_map.get(inst["name"]) != why:  # the same cause at the next sync: told already
-                    notify(settings, "error", f"Sonarr {inst['name']}: sync stopped", why)
-                failed_map[inst["name"]] = why
-                return 1
+        try:
+            series = {k: v for k, v in (config.get("series") or {}).items() if not off_in(inst, v)}
+            coord_kw = {} if is_default else {"coordinator": coord}
+            wanted = [
+                ep for ep in automatic_episodes(config, inst=inst, **coord_kw) if ep["series"].get("tvdbId") in series
+            ]
+            failed = sync(instance_config(inst, config), settings, wanted, kind="auto", inst=inst, **coord_kw)
+            failed_map.pop(inst["name"], None)
+            return failed
+        except Exception as e:
+            why = no_credentials(f"{type(e).__name__}: {e}")
+            if failed_map.get(inst["name"]) != why:  # the same cause at the next sync: told already
+                notify(settings, "error", f"Sonarr {inst['name']}: sync stopped", why)
+            failed_map[inst["name"]] = why
+            return 1
 
 
 # A series' numbering and file names: what a download's own numbering replaces, whole
@@ -8445,6 +8875,7 @@ def sync(
     extra: dict | None = None,
     service: str = "",
     *,
+    inst: Mapping | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> int:
     with on_coordinator(coordinator) as coord:
@@ -8535,7 +8966,7 @@ def sync(
             "auto",
             "burst",
         ):  # switched off for this Sonarr: none of its new episodes
-            episodes = [ep for ep in episodes if not off_in(instance(), series.get(ep["series"]["tvdbId"]) or {})]
+            episodes = [ep for ep in episodes if not off_in(inst, series.get(ep["series"]["tvdbId"]) or {})]
         # Episodes picked together are one job in Activity: their cards, and one output for them all
         # (a job's episode queued again once the job was over goes on in that same job)
         batch = batch or (
@@ -8543,6 +8974,7 @@ def sync(
             if kind != "auto" and len(episodes) > 1
             else None
         )
+        inst_name = _inst_name(inst)
         job = {
             "episodes": episodes,
             "stubs": {},
@@ -8550,7 +8982,7 @@ def sync(
             "closed": False,
             "replace": replace,  # the rest: to pick it up after a restart
             "kind": kind,
-            "sonarr": (instance() or {}).get("name", ""),
+            "sonarr": inst_name,
             "proxy": proxy,
             "video": video,
             "audio": audio,
@@ -8558,6 +8990,7 @@ def sync(
             "extra": extra,
             **({"service": service} if service else {}),
         }
+        inst_kw = {"inst": inst} if inst is not None else {}
         if kind != "auto":  # picked by hand: the ones after the first show as queued in Activity
             for ep in episodes:
                 show = series.get(ep["series"]["tvdbId"]) or {}
@@ -8565,7 +8998,7 @@ def sync(
                     key := queued_id(job["sonarr"], ep["id"])
                 ) not in coord.waiting:
                     card = {
-                        **queued_card(ep, show, kind, batch, replace, proxy, video, audio, service=service),
+                        **queued_card(ep, show, kind, batch, replace, proxy, video, audio, service=service, **inst_kw),
                         **({"paused": True} if batch in coord.paused_jobs else {}),
                     }  # picked up paused
                     coord.enqueue_waiting(key, card, worker=job)
@@ -8585,6 +9018,7 @@ def sync(
                 extra=extra,
                 saved_series=saved_series,
                 **({"target_service": service} if service else {}),
+                **inst_kw,
                 **coord_kw,
             )
         finally:
@@ -9842,6 +10276,7 @@ def run_episodes(
     numbering: dict | None = None,
     extra: dict | None = None,
     *,
+    inst: Mapping | None = None,
     coordinator: JobCoordinator | None = None,
     saved_series: dict | None = None,
     target_service: str = "",
@@ -9859,6 +10294,7 @@ def run_episodes(
             numbering,
             extra,
             saved_series,
+            inst=inst,
             target_service=target_service,
         )
 
@@ -9876,9 +10312,12 @@ def _run_episodes_in_context(
     extra: dict | None = None,
     saved_series: dict | None = None,
     *,
+    inst: Mapping | None = None,
     target_service: str = "",
 ) -> int:
     is_default = coord is COORDINATOR
+    inst_name = _inst_name(inst)
+    inst_kw = {"inst": inst} if inst is not None else {}
     imported_map = imported_at if is_default else coord.imported_at
     series = config.get("series") or {}
     saved_series = series if saved_series is None else saved_series  # the series before this download's numbering
@@ -9893,7 +10332,7 @@ def _run_episodes_in_context(
             run.finish("stale", no_credentials(conflict))
             return
         if kind in ("auto", "burst"):  # a click says nothing of when it came out
-            if not instance():  # the release time is learnt once, from the main Sonarr's tries
+            if not inst:  # the release time is learnt once, from the main Sonarr's tries
                 note_availability(ep, out, True, parse_time(run.card["started"]))
                 learn_release(ep, show, settings)
         try:
@@ -9920,7 +10359,7 @@ def _run_episodes_in_context(
             lacking = lacks_preferred(out, show, config)  # read now: Sonarr moves the file away
             run.card["size"] = sum(f.stat().st_size for f in videos_in(out))  # for the job's sum
             if download_only(show, config):
-                where = seen_by("sonarr_downloads", out)
+                where = seen_by("sonarr_downloads", out, **inst_kw)
                 run.say(f"{label}: downloaded but not imported (download only). It waits in {where}")
                 run.step("done")
                 run.finish(
@@ -9934,6 +10373,7 @@ def _run_episodes_in_context(
                     run,
                     [f"{where}/{f.relative_to(out).as_posix()}" for f in videos_in(out)],
                     False,
+                    **inst_kw,
                 )
                 notify_series(
                     show,
@@ -9947,9 +10387,9 @@ def _run_episodes_in_context(
                 return
             run.step("importing")
             if group := ep.get("_covered"):
-                import_episode(ep, out, replace, covered=group)
+                import_episode(ep, out, replace, covered=group, **inst_kw)
             else:
-                import_episode(ep, out, replace)
+                import_episode(ep, out, replace, **inst_kw)
         except jobs.AttemptConflict as conflict:
             run.finish("stale", no_credentials(conflict))
             return
@@ -9960,11 +10400,11 @@ def _run_episodes_in_context(
             if changed:  # Upgrades would take this download's answer for the file Sonarr imported meanwhile
                 for member in ep.get("_covered") or [ep]:
                     if member.get("id"):
-                        forget_download_answer(member["id"])
+                        forget_download_answer(member["id"], **inst_kw)
             run.finish(
                 "kept",
                 f"Not replaced: {e}" if changed else f"Not better: {e}",
-                f"The download waits in {seen_by('sonarr_downloads', out)}",
+                f"The download waits in {seen_by('sonarr_downloads', out, **inst_kw)}",
             )
             notify_series(
                 show,
@@ -9972,21 +10412,21 @@ def _run_episodes_in_context(
                 "warning",
                 f"Kept the existing file: {label}",
                 (f"Not replaced: {e}." if changed else f"Not better: {e}.")
-                + f"\nThe new download is in {seen_by('sonarr_downloads', out)}; delete it or import it by hand.",
+                + f"\nThe new download is in {seen_by('sonarr_downloads', out, **inst_kw)}; delete it or import it by hand.",
                 batch=batch,
             )
             return
         except (
             RuntimeError,
             subprocess.CalledProcessError,
-            requests.RequestException,
+            *SONARR_ERRORS,
         ) as e:
             # The files stay in the downloads folder: nothing is imported, nothing is downloaded again.
             if (
                 run.card.get("step") == "importing"
             ):  # downloaded whole, only Sonarr's import failed: an import is what's left
                 run.say(f"{label}: {e}")  # to do, not a download (by mj23au, #10)
-                where = seen_by("sonarr_downloads", out)
+                where = seen_by("sonarr_downloads", out, **inst_kw)
                 run.finish(
                     "import",
                     str(e),
@@ -10004,19 +10444,19 @@ def _run_episodes_in_context(
             with counted:
                 failures += 1
             run.say(f"{label}: {e}")
-            run.finish("failed", str(e), f"The files are in {seen_by('sonarr_downloads', out)}")
+            run.finish("failed", str(e), f"The files are in {seen_by('sonarr_downloads', out, **inst_kw)}")
             notify_series(
                 show,
                 settings,
                 "error",
                 f"Not imported: {label}",
-                f"{e}\nThe files are in {seen_by('sonarr_downloads', out)}.",
+                f"{e}\nThe files are in {seen_by('sonarr_downloads', out, **inst_kw)}.",
                 batch=batch,
             )
             return
         if not videos_in(out):
             shutil.rmtree(out, ignore_errors=True)  # Sonarr moved the file: nothing left to keep
-        if not instance():  # the daily check asks the main Sonarr: another one's episodes are not its
+        if not inst:  # the daily check asks the main Sonarr: another one's episodes are not its
             service_ep = run.card.get("serviceEpisode") or sxxeyy
             for member in ep.get("_covered") or [ep]:
                 note_upgrade(member, show, service_ep, lacking)
@@ -10027,9 +10467,9 @@ def _run_episodes_in_context(
         run.say(f"{label}: downloaded and imported by Sonarr")
         run.step("done")
         for member in ep.get("_covered") or [ep]:
-            imported_map[(instance() or {}).get("name", ""), member["id"]] = time.monotonic()
+            imported_map[(inst_name, member["id"])] = time.monotonic()
         run.finish("downloaded", "", "Imported by Sonarr")
-        after_download(ep, show, run, [], True)
+        after_download(ep, show, run, [], True, **inst_kw)
         finale = FINALES.get(str(ep.get("finaleType") or ""), "")  # the end of a season or of the series: said
         notify_series(
             show,
@@ -10041,12 +10481,9 @@ def _run_episodes_in_context(
             details=episode_details(ep, show, run),
         )
 
-    for_instance = instance()  # the finishing thread imports into the same Sonarr
-
     def finishing_loop() -> None:
         """One episode at a time, in the order they were downloaded, while the next ones download."""
         nonlocal failures
-        _instance.on = for_instance
         with on_coordinator(coord):
             while (job := finishing.get()) is not None:
                 run, lock = job[0], job[-1]
@@ -10064,7 +10501,7 @@ def _run_episodes_in_context(
                             settings,
                             "error",
                             f"Not imported: {job[4]}",
-                            f"{type(e).__name__}: {e}\nThe files are in {seen_by('sonarr_downloads', job[3])}.",
+                            f"{type(e).__name__}: {e}\nThe files are in {seen_by('sonarr_downloads', job[3], **inst_kw)}.",
                             batch=batch,
                         )
                 finally:
@@ -10082,9 +10519,13 @@ def _run_episodes_in_context(
         grouped = worker.setdefault("grouped", set()) if worker is not None else set()
 
     try:
-        ep_iter = job_episodes(episodes, batch) if is_default else job_episodes(episodes, batch, coordinator=coord)
+        ep_iter = (
+            job_episodes(episodes, batch, **inst_kw)
+            if is_default
+            else job_episodes(episodes, batch, **inst_kw, coordinator=coord)
+        )
         for ep in ep_iter:
-            key = queued_id((instance() or {}).get("name"), ep["id"])
+            key = queued_id(inst_name or None, ep["id"])
             with coord.jobs_lock:  # its turn; add_to_job must not slip in between
                 if (coord.waiting.get(key) or {}).get("batch") == batch:  # its own stub, never another job's
                     coord.waiting.pop(key, None)
@@ -10093,7 +10534,7 @@ def _run_episodes_in_context(
                 already_grouped = ep["id"] in grouped
             if taken_out or already_grouped:
                 continue  # removed or already handled by a combined file
-            durable = _coord_durable_child(batch, ep["id"], (instance() or {}).get("name"), coordinator=coord)
+            durable = _coord_durable_child(batch, ep["id"], inst_name or None, coordinator=coord)
             if durable and durable.state in jobs.TERMINAL_CHILD_STATES:
                 continue
             raw_show = series.get(ep["series"]["tvdbId"])
@@ -10107,7 +10548,12 @@ def _run_episodes_in_context(
                     _coord_job_store(coord).fail_child(batch, durable.id, jobs.FailureClassification("child", "title"))
                 continue  # separate programmes need no series URL: each episode finds its own
             show = raw_show
-            if not manual and not wanted_automatically(show, ep, datetime.now(timezone.utc)):
+            wanted_kw: dict = {}
+            if inst is not None:
+                wanted_kw["inst"] = inst
+            if coord is not COORDINATOR:
+                wanted_kw["coordinator"] = coord
+            if not manual and not wanted_automatically(show, ep, datetime.now(timezone.utc), **wanted_kw):
                 continue
             # its numbering may now name other episodes: held unless picked by hand (a release burst is automatic)
             if (not manual or kind == "burst") and (why := order_changed(show, ep["series"])):
@@ -10116,7 +10562,7 @@ def _run_episodes_in_context(
                     with held_lock:  # syncs of other Sonarrs note theirs at the same time
                         for stale in [k for k, at in held_bursts.items() if now_s - at > 86400]:  # a day on: long over
                             del held_bursts[stale]
-                        held_bursts[((instance() or {}).get("name", ""), ep["id"])] = now_s
+                        held_bursts[(inst_name, ep["id"])] = now_s
                 if first_warning(f"order:{ep['series']['tvdbId']}:{ep['series'].get('seasonType')}"):
                     notify_series(
                         show,
@@ -10128,7 +10574,7 @@ def _run_episodes_in_context(
                 continue
             multi_show: dict = raw_show
             sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
-            label = f"{ep['series']['title']} {sxxeyy}" + (f" ({instance()['name']})" if instance() else "")
+            label = f"{ep['series']['title']} {sxxeyy}" + (f" ({inst_name})" if inst_name else "")
             if multi:
                 multi_show = (
                     with_options(raw_show, extra)
@@ -10215,7 +10661,7 @@ def _run_episodes_in_context(
                 if (
                     manual and kind not in AUTOMATIC
                 ):  # picked by hand: a card says why, where Catch-Up learns it is over (#509), not a silent skip
-                    EpisodeRun(ep, show, kind, sxxeyy, batch, coordinator=coord).finish(
+                    EpisodeRun(ep, show, kind, sxxeyy, batch, **inst_kw, coordinator=coord).finish(
                         "failed",
                         f"The series' episode offset puts {sxxeyy} before the first episode on {show['service']}",
                         "Check the series' numbering",
@@ -10226,12 +10672,12 @@ def _run_episodes_in_context(
                 group = [base_ep]
                 if durable and durable.covered_items and (durable.attempt_job_id or durable.submission):
                     try:
-                        sonarr_name = (instance() or {}).get("name")
+                        sonarr_name = inst_name or None
                         expected_keys = tuple(sorted(durable.covered_items))
                         matched_group: list[dict] | None = None
                         search_pages = [show, *(p for p in initial_pages if p is not show)]
                         for cand_page in search_pages:
-                            cand_group = same_service_episode(cand_page, base_ep)
+                            cand_group = same_service_episode(cand_page, base_ep, **inst_kw)
                             cand_keys = tuple(sorted({jobs.episode_item(sonarr_name, m["id"]).id for m in cand_group}))
                             if len(cand_group) > 1 and cand_keys == expected_keys:
                                 matched_group = cand_group
@@ -10247,18 +10693,18 @@ def _run_episodes_in_context(
                         group = matched_group
                     except (requests.RequestException, ValueError, jobs.AttemptConflict) as error:
                         failures += 1
-                        EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord).finish(
+                        EpisodeRun(ep, show, kind, service_sxxeyy, batch, **inst_kw, coordinator=coord).finish(
                             "failed", no_credentials(error)
                         )
                         continue
             else:
                 try:
-                    group = same_service_episode(show, ep)
+                    group = same_service_episode(show, ep, **inst_kw)
                     if durable and durable.covered_items and len(group) == 1:
                         raise jobs.AttemptConflict("The combined episode mapping changed")
                 except (requests.RequestException, ValueError, jobs.AttemptConflict) as error:
                     failures += 1
-                    EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord).finish(
+                    EpisodeRun(ep, show, kind, service_sxxeyy, batch, **inst_kw, coordinator=coord).finish(
                         "failed", no_credentials(error)
                     )
                     continue
@@ -10267,8 +10713,8 @@ def _run_episodes_in_context(
                 group = [selected.get(m["id"], m) for m in group]
                 sxxeyy = multi_sxxeyy(group)
                 ep = {**base_ep, "_covered": group}
-                label = f"{base_ep['series']['title']} {sxxeyy}" + (f" ({instance()['name']})" if instance() else "")
-            out = episode_folder(ep)
+                label = f"{base_ep['series']['title']} {sxxeyy}" + (f" ({inst_name})" if inst_name else "")
+            out = episode_folder(ep, **inst_kw)
             if (
                 out.is_symlink()
             ):  # a link named like ours (another writer of the shared folder): never downloaded through,
@@ -10283,8 +10729,8 @@ def _run_episodes_in_context(
                 print(f"{label}: already in the downloads folder ({out.name}), waiting for Sonarr to import it")
                 with episode_lock(out) as mine:
                     if manual and mine:  # asked for by hand: say why nothing happens, not a silent skip
-                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
-                        run.say(f"{label}: a download already waits in {seen_by('sonarr_downloads', out)}")
+                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, **inst_kw, coordinator=coord)
+                        run.say(f"{label}: a download already waits in {seen_by('sonarr_downloads', out, **inst_kw)}")
                         run.finish(
                             "failed",
                             "A download of this episode already waits in the downloads folder",
@@ -10292,15 +10738,11 @@ def _run_episodes_in_context(
                         )
                 continue
 
-            siblings = tuple(episode_folder(m) for m in group if m["id"] != ep["id"])
+            siblings = tuple(episode_folder(m, **inst_kw) for m in group if m["id"] != ep["id"])
             lock = episode_lock(
                 out,
                 covered=siblings,
-                wait_until=(
-                    lambda: _coord_durable_work_pending(
-                        batch, ep["id"], (instance() or {}).get("name"), coordinator=coord
-                    )
-                )
+                wait_until=(lambda: _coord_durable_work_pending(batch, ep["id"], inst_name or None, coordinator=coord))
                 if durable
                 else None,
             )
@@ -10316,7 +10758,7 @@ def _run_episodes_in_context(
                         _coord_job_store(coord).claim_episodes(batch, durable.id, [m["id"] for m in group])
                     except jobs.AttemptConflict as error:
                         failures += 1
-                        EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord).finish(
+                        EpisodeRun(ep, show, kind, service_sxxeyy, batch, **inst_kw, coordinator=coord).finish(
                             "failed", no_credentials(error)
                         )
                         continue
@@ -10324,7 +10766,7 @@ def _run_episodes_in_context(
                     with coord.jobs_lock:
                         grouped.update(m["id"] for m in group)
                 if (
-                    imported_map.get(((instance() or {}).get("name", ""), ep["id"]), 0) > started and not replace
+                    imported_map.get((inst_name, ep["id"]), 0) > started and not replace
                 ):  # a release burst got it since the list was made
                     print(f"{label}: imported meanwhile, nothing to download")
                     if batch and durable:
@@ -10355,8 +10797,8 @@ def _run_episodes_in_context(
                             f"{label}: already in the downloads folder ({waiting.name}), waiting for Sonarr to import it"
                         )
                         continue
-                    run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
-                    run.say(f"{label}: a download already waits in {seen_by('sonarr_downloads', waiting)}")
+                    run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, **inst_kw, coordinator=coord)
+                    run.say(f"{label}: a download already waits in {seen_by('sonarr_downloads', waiting, **inst_kw)}")
                     run.finish(
                         "failed",
                         "A download of this episode already waits in the downloads folder",
@@ -10366,18 +10808,18 @@ def _run_episodes_in_context(
                 if not observing and (full := free_space_problem()):
                     print(f"{label}: {full}", flush=True)
                     if manual:
-                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
+                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, **inst_kw, coordinator=coord)
                         run.failure_stage = "storage"
                         run.finish("failed", full, "Make room in the downloads folder")
                     continue
-                if not observing and (full := library_space_problem(ep["series"])):
+                if not observing and (full := library_space_problem(ep["series"], **inst_kw)):
                     print(f"{label}: {full}", flush=True)
                     if manual:
-                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
+                        run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, **inst_kw, coordinator=coord)
                         run.failure_stage = "storage"
                         run.finish("failed", full, "Make room in the library")
                     continue
-                run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, coordinator=coord)
+                run = EpisodeRun(ep, show, kind, service_sxxeyy, batch, **inst_kw, coordinator=coord)
                 if numbering is not None and (
                     not _is_scoped_numbering(numbering, default_service=target_service)
                     or _numbering_applies_to_source(numbering, show, default_service=target_service)
@@ -10454,7 +10896,7 @@ def _run_episodes_in_context(
                     run.card["backend"] = ""
                     run.save()
                     try:
-                        match = programme_for(show, ep, config, manual)
+                        match = programme_for(show, ep, config, manual, **inst_kw)
                     except Unmatched as e:
                         run.say(f"{label}: {e}, not downloaded")
                         run.card["notOn"] = show["service"]  # aired, just not found there: not "not out yet"
@@ -10588,6 +11030,7 @@ def _run_episodes_in_context(
                                         ),
                                         targets=note_targets if multi else None,
                                         season=member.get("seasonNumber"),
+                                        **inst_kw,
                                     )  # its best now: Upgrades needn't ask again soon
                                     noted_ids.append(member["id"])
                         asked = {
@@ -10646,18 +11089,18 @@ def _run_episodes_in_context(
                                 run_job_retrying(listed_fallback, run)
                     except Missing:
                         for mid in noted_ids:
-                            forget_download_answer(mid)
+                            forget_download_answer(mid, **inst_kw)
                         run.observe_authentication(use["service"], backend_name, "validated")
                         raise
                     except (JobFailed, EngineError, ValueError) as error:
                         for mid in noted_ids:
-                            forget_download_answer(mid)
+                            forget_download_answer(mid, **inst_kw)
                         if getattr(error, "error_code", "") == "AUTH_FAILED":
                             run.observe_authentication(use["service"], backend_name, "needs_user_action")
                         raise
                     if not videos_in(out):
                         for mid in noted_ids:
-                            forget_download_answer(mid)
+                            forget_download_answer(mid, **inst_kw)
                     run.observe_authentication(use["service"], backend_name, "validated")
 
                 def _release_sibling_lock() -> None:
@@ -10689,19 +11132,19 @@ def _run_episodes_in_context(
                     """Resolve combined episodes for ``cand_show``; return an error reason if unavailable."""
                     nonlocal ep, group, sxxeyy, label, sibling_lock, handled_meanwhile, lost_lock
                     _reset_multi_attempt()
-                    cand_group = same_service_episode(cand_show, base_ep)
+                    cand_group = same_service_episode(cand_show, base_ep, **inst_kw)
                     if len(cand_group) <= 1:
                         return None
                     selected = {item["id"]: item for item in episodes}
                     cand_group = [selected.get(m["id"], m) for m in cand_group]
-                    cand_siblings = tuple(episode_folder(m) for m in cand_group if m["id"] != base_ep["id"])
+                    cand_siblings = tuple(episode_folder(m, **inst_kw) for m in cand_group if m["id"] != base_ep["id"])
                     if cand_siblings:
                         if hasattr(lock, "expand"):
                             acquired = lock.expand(
                                 cand_siblings,
                                 wait_until=(
                                     lambda: _coord_durable_work_pending(
-                                        batch, base_ep["id"], (instance() or {}).get("name"), coordinator=coord
+                                        batch, base_ep["id"], inst_name or None, coordinator=coord
                                     )
                                 )
                                 if durable
@@ -10721,8 +11164,7 @@ def _run_episodes_in_context(
                         with coord.jobs_lock:
                             already_grouped_now = base_ep["id"] in grouped
                         if already_grouped_now or (
-                            imported_map.get(((instance() or {}).get("name", ""), base_ep["id"]), 0) > started
-                            and not replace
+                            imported_map.get((inst_name, base_ep["id"]), 0) > started and not replace
                         ):
                             _release_sibling_lock()
                             handled_meanwhile = True
@@ -10744,13 +11186,11 @@ def _run_episodes_in_context(
                         )
                         if waiting_sib is not None:
                             _release_sibling_lock()
-                            return f"a combined download already waits in {seen_by('sonarr_downloads', waiting_sib)}"
+                            return f"a combined download already waits in {seen_by('sonarr_downloads', waiting_sib, **inst_kw)}"
                     group = cand_group
                     sxxeyy = multi_sxxeyy(cand_group)
                     ep = {**base_ep, "_covered": cand_group}
-                    label = f"{base_ep['series']['title']} {sxxeyy}" + (
-                        f" ({instance()['name']})" if instance() else ""
-                    )
+                    label = f"{base_ep['series']['title']} {sxxeyy}" + (f" ({inst_name})" if inst_name else "")
                     return None
 
                 def _persist_multi_attempt(cand_show: dict) -> None:
@@ -11451,7 +11891,7 @@ def _run_episodes_in_context(
                     # some parts came, the rest failed: never imported as the whole episode, kept aside
                     with counted:
                         failures += 1
-                    where = seen_by("sonarr_downloads", out)
+                    where = seen_by("sonarr_downloads", out, **inst_kw)
                     run.say(
                         f"\r\n\x1b[31m{label}: Downloader FAILED after {parts_in(out)} part(s)\x1b[0m\n{error}".replace(
                             "\n", "\r\n"
@@ -11556,7 +11996,7 @@ def _run_episodes_in_context(
                         )
                         run.say(f"{label}: not on {target_names} yet{missing}")
                         run.finish("unavailable", f"Not on {target_names} yet{missing}")
-                        if not instance():
+                        if not inst:
                             note_availability(ep, out, False, datetime.now(timezone.utc))
                         aired = ep.get("airDateUtc")
                         late_after = LATE_AFTER if is_default else coord.settings_snapshot().late_after
