@@ -175,10 +175,10 @@ def test_a_movie_found_nowhere_says_so_with_the_services_that_failed(downstream,
     server = shelf(downstream, tmp_path, screen)
     real = server.web.movies.search_service
 
-    def search_service(service, *a):
+    def search_service(service, *a, **kw):
         if service == "DSNP":
             raise RuntimeError("Login refused at https://me:hunter2@disneyplus.com/login")
-        return real(service, *a)
+        return real(service, *a, **kw)
 
     monkeypatch.setattr(server.web.movies, "search_service", search_service)
     movie_page(server, screen, NOWHERE)
@@ -230,7 +230,8 @@ def test_a_failed_import_whose_file_waits_offers_a_retry_and_a_language_alone_sh
     config = with_radarr(tmp_path)
     config["movies"][FILM["tmdbId"]].update({"subtitles": "en"})  # a language alone, as YAML may
     server = downstream(config)
-    server.sonarr.radarr = [FILM]
+    server.sonarr.radarr = [{**FILM}]
+    server.sonarr.radarr_import_error = "Permission denied"
     folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
     folder.mkdir(parents=True)
     (folder / "film.mkv").write_bytes(b"film")  # what the import failed on, still waiting
@@ -254,10 +255,16 @@ def test_a_failed_import_whose_file_waits_offers_a_retry_and_a_language_alone_sh
     expect(page.get_by_role("link", name="Open Downloads")).to_have_count(0)  # nothing downloads: a Retry is offered
     expect(page.locator(".hero").get_by_role("button", name=re.compile("Search|Download"))).to_have_count(0)
     expect(page.get_by_role("button", name="Download from Apple TV+")).to_be_disabled()  # its file is here
+    # Refused retry surfaces the error instead of announcing success
     with page.expect_request("**/download") as asked:
         page.get_by_role("button", name="Retry Import").click()
     assert asked.value.post_data_json == {}  # hands the waiting file to Radarr, never re-validating a cached service
+    expect(page.locator("[data-err]")).to_contain_text("Radarr answered with an error")
+    # Accepted retry hands the file to Radarr and moves the movie to On Disk
+    server.sonarr.radarr_import_error = ""
+    page.get_by_role("button", name="Retry Import").click()
     expect(page.locator("#live")).to_have_text("The Long Harbor handed to Radarr")
+    expect(page.locator(".hero .meta")).to_contain_text("On Disk")
     assert not server.downloader.jobs
 
 

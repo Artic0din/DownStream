@@ -96,34 +96,34 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     ${field('audio', 'Audio Languages', { value: langs('audio'), attrs: 'placeholder="en, fr"' })}
     ${field('subtitles', 'Subtitle Languages', { value: langs('subtitles'), attrs: 'placeholder="en"' })}</div>
     <div class="stack"><button class="btn primary block lg">Save</button></div></form>`);
-  const form = root.querySelector('form'), refuse = (after, message) => {
+  const form = root.querySelector('form'), refuse = (where, message) => {
     root.querySelector('[data-err]')?.remove();
-    after.insertAdjacentHTML('afterend', `<p class="fnote bad" data-err role="alert">${ic('alert')}${esc(message)}</p>`);
+    (root.querySelector(where) || root.querySelector('.hero'))?.insertAdjacentHTML('afterend', `<p class="fnote bad" data-err role="alert">${ic('alert')}${esc(message)}</p>`);
     return LATE;
   };
-  // asks the server, then draws the movie as it stands now; refused, says why after `after`
-  const ask = (button, doing, after, url, body, done, method, keep = true) => busy(button, doing, async () => {
+  // asks the server, then draws the movie as it stands now; refused, says why after `where`
+  const ask = (button, doing, where, url, body, done, method, keep = true) => busy(button, doing, async () => {
     let answer;
-    try { answer = await api(url, body, method); } catch (error) { return refuse(after, error.message); }
+    try { answer = await api(url, body, method); } catch (error) { return refuse(where, error.message); }
     say(done(answer));
     open(root, m.tmdbId, false, at, keep);
   });
-  const get = (button, after, hit) => ask(button, retry ? 'Importing' : 'Downloading', after, `/api/movies/${m.tmdbId}/download`,
+  const get = (button, where, hit) => ask(button, retry ? 'Importing' : 'Downloading', where, `/api/movies/${m.tmdbId}/download`,
     hit ? { service: hit.service, title: hit.title } : {}, () => retry ? `${m.title} handed to Radarr` : `${m.title} queued`);
   form.addEventListener('submit', e => {
     e.preventDefault();
     const button = form.querySelector('.primary');
-    ask(button, 'Saving', button.parentElement, `/api/movies/${m.tmdbId}`, values(form), () => 'Saved', 'PUT', false);
+    ask(button, 'Saving', '[data-setup] .stack', `/api/movies/${m.tmdbId}`, values(form), () => 'Saved', 'PUT', false);
   });
   root.querySelector('.hero').addEventListener('click', e => {
     const button = e.target.closest('button');
-    if (button?.matches('[data-dl]')) get(button, e.currentTarget, retry ? null : top);
-    if (button?.matches('[data-search]')) ask(button, 'Searching', e.currentTarget, `/api/movies/${m.tmdbId}/search`, {}, ({ matches: { length } }) =>
+    if (button?.matches('[data-dl]')) get(button, '.hero', retry ? null : top);
+    if (button?.matches('[data-search]')) ask(button, 'Searching', '.hero', `/api/movies/${m.tmdbId}/search`, {}, ({ matches: { length } }) =>
       length ? `Found on ${length} service${length === 1 ? '' : 's'}` : 'Not found');
   });
   root.querySelector('[data-found]')?.addEventListener('click', e => {
     const button = e.target.closest('[data-get]');
-    if (button) get(button, button.closest('.group'), m.search.matches[button.dataset.get]);
+    if (button) get(button, '[data-found] .group', m.search.matches[button.dataset.get]);
   });
 }
 let asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them

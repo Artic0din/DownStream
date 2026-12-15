@@ -214,6 +214,7 @@ class FakeSonarr:
         self.added: list[dict] = []  # episodes a test adds to the series' own, as airing_this_week does
         self.changed: dict[int, dict] = {}  # series id -> fields a test sets on it (seasonType, monitored: Sonarr 5's)
         self.radarr: list[dict] = []  # Radarr's movies (#132), as /api/v3/movie lists them
+        self.radarr_import_error: str = ""  # when set, Radarr refuses DownloadedMoviesScan with this message
 
     def episodes(self, sid: int) -> list[dict]:
         return [
@@ -274,6 +275,19 @@ class FakeSonarr:
             if url == f"{RADARR_URL}/api/v3/movie":
                 tmdb = (params or {}).get("tmdbId")
                 return response(url, [m for m in self.radarr if not tmdb or m["tmdbId"] == int(tmdb)])
+            if m := re.fullmatch(rf"{re.escape(RADARR_URL)}/api/v3/movie/(\d+)", url):
+                found = next((x for x in self.radarr if x.get("id") == int(m[1])), None)
+                return response(url, found, 200) if found else response(url, {"message": "NotFound"}, 404)
+            if url == f"{RADARR_URL}/api/v3/command" and method.upper() == "POST":
+                if self.radarr_import_error:
+                    return response(url, {"message": self.radarr_import_error}, 400)
+                for movie in self.radarr:
+                    if not movie.get("hasFile") and f"radarr-{movie['tmdbId']}" in str((json or {}).get("path") or ""):
+                        movie["hasFile"] = True
+                        movie["movieFile"] = {"id": 900 + int(movie["id"])}
+                return response(url, {"id": 77, "status": "completed"})
+            if url == f"{RADARR_URL}/api/v3/command/77":
+                return response(url, {"id": 77, "status": "completed"})
             return response(url, {"message": "NotFound"}, 404)
         if not url.startswith(f"{SONARR_URL}/api/v5/"):
             raise requests.ConnectionError(f"offline: no {url} in the beta tests")

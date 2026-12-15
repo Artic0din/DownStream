@@ -1624,3 +1624,111 @@ def test_a_movies_setup_is_saved_on_the_requests_own_coordinator(page, tmp_path)
     assert asyncio.run(go()) == (200, {"audio": ["fr"]})
     assert web.read_config(coord)["movies"] == {603: {"audio": ["fr"]}}
     assert web.read_config()["movies"] == default_movies  # the process's own config is left as it was
+
+
+def test_list_tracks_options_survive_real_served_plan_without_service_params(env):
+    from downstream.downloader.core.run_plan import served_plan
+
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"AA": [video(2160, "DV", 24000)]})
+    movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    asked = fake.recorded("catalogue.list_tracks")[0][1]["options"]
+    assert asked["service_params"] == {} and asked["range_fallback"] is True
+    plan = served_plan(asked, flat=frozenset())
+    assert {r.name for r in plan.params["range_"]} >= {"DV", "HDR10", "SDR"}
+    assert plan.params["range_fallback"] is True
+
+
+def test_empty_malformed_and_tracking_only_cookie_files_do_not_count_as_connected(env, tmp_path):
+    sync, movies, _, fake, _ = env
+    cookie_dir = tmp_path / "cookies"
+    cookie_dir.mkdir()
+    (cookie_dir / "EMPTY.txt").write_text("", encoding="utf-8")
+    (cookie_dir / "BAD.txt").write_text("not a netscape cookie file\n", encoding="utf-8")
+    (cookie_dir / "NOISE.txt").write_text(
+        "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t2500000000\t_ga\tGA1.2.1\n",
+        encoding="utf-8",
+    )
+    (cookie_dir / "GOOD.txt").write_text(
+        "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t2500000000\tsession_id\tabc\n",
+        encoding="utf-8",
+    )
+    fake.catalogue.services = [{"tag": t, "has_search": True} for t in ("EMPTY", "BAD", "NOISE", "GOOD")]
+    sync.SETTINGS["cookies_dir"] = str(cookie_dir)
+    assert movies.configured_services(sync.read_file(), sync.COORDINATOR) == ["GOOD"]
+
+
+def test_search_prioritizes_matching_ids_before_title_filter_and_drops_credential_locators(env):
+    sync, movies, _, fake, _ = env
+    fake.catalogue.search_results[("RTLP", "The Matrix")] = [
+        {"title": "The Matrix", "id": "https://user:secret@rtl/matrix"},
+        {"title": "Matrix (Director's Cut)", "id": "localized-hit", "tmdb_id": "603"},
+    ]
+    fake.catalogue.titles[("RTLP", "localized-hit")] = [
+        {"type": "movie", "name": "Matrix (Director's Cut)", "year": 1999, "tmdb_id": "603"}
+    ]
+    found = find(movies, sync, fake, {"service": "RTLP"}, MATRIX)
+    assert found == {"title": "localized-hit", "name": "Matrix (Director's Cut)", "year": 1999, "how": "id"}
+
+
+def test_uncached_picked_title_rejects_different_film_from_the_same_year(env):
+    sync, movies, _, fake, _ = env
+    fake.catalogue.titles[("RTLP", "wrong-film")] = [{"type": "movie", "name": "Fight Club", "year": 1999}]
+    with pytest.raises(sync.Unmatched, match="Fight Club"):
+        find(movies, sync, fake, {"service": "RTLP", "title": "wrong-film"}, MATRIX)
+
+
+def test_movie_generate_dv_false_override_beats_downloader_yaml_default(env):
+    sync, movies, _, fake, _ = env
+    fake.system.engine_config = EngineConfig(dl={"generate_dv": True}, cdm={"default": "local_wvd"})
+    hybrid = {"name": "Hybrid", "steps": [{"codec": "", "range": "HYBRID", "min": 2160, "max": 0}]}
+    set_config(
+        sync,
+        quality_ladders=[hybrid],
+        settings={"quality_ladder": "Hybrid"},
+        movies={603: {"options": {"--generate-dv": False}}},
+    )
+    on_services(fake, {"AA": [video(2160, "HDR10P", 20000)]})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.matches[0].ladder_fit is False
+    assert report.matches[0].track_error == "Outside quality ladder Hybrid"
+
+
+def test_editing_ladder_steps_under_same_name_invalidates_cached_search(env):
+    sync, movies, _, fake, _ = env
+    set_config(sync, quality_ladders=[LADDER], settings={"quality_ladder": "4K first"})
+    on_services(fake, {"AA": [video(1080, "SDR", 8000)]})
+    movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    own = movies.read_state(sync.COORDINATOR)["603"]
+    assert movies.last_search(own, {}, sync.read_file()) is not None
+    edited = {"name": "4K first", "steps": [{"codec": "", "range": "DV", "min": 2160, "max": 0}]}
+    set_config(sync, quality_ladders=[edited], settings={"quality_ladder": "4K first"})
+    assert movies.last_search(own, {}, sync.read_file()) is None
+
+
+@responses.activate
+def test_retry_import_raises_when_radarr_refuses_scan(env):
+    sync, movies, downloads, _, _ = env
+    folder = downloads / "radarr-603" / "The Matrix (1999)"
+    folder.mkdir(parents=True)
+    (folder / "matrix.mkv").write_bytes(b"film")
+    radarr_list([{**MATRIX, "hasFile": False}])
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    responses.post(f"{URL}/api/v3/command", status=400, json={"message": "Permission denied"})
+    with pytest.raises(movies.NotNow, match="Radarr answered with an error"):
+        movies.download_now(603, sync.COORDINATOR)
+
+
+@responses.activate
+def test_search_route_rejects_signed_in_post_without_csrf_header_before_searching(page, monkeypatch):
+    web, run = page
+    called = []
+    monkeypatch.setattr(web.movies, "search_movie", lambda *a, **kw: called.append(a))
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        reply = await browser.post("/api/movies/603/search", json={})
+        return reply.status
+
+    assert run(steps) == 403
+    assert called == []

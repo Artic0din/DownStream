@@ -3221,9 +3221,15 @@ async def download_movie(request):
     tmdb, coord = int(request.match_info["tmdb"]), _coordinator(request)
     service, title = (str(body.get(k) or "").strip() for k in ("service", "title"))
     if service:
-        check_service(service, await _run_ui_sync(_known_services_for_coord, coord), f"movie {tmdb}")
-    if title.startswith("-"):
-        raise web.HTTPBadRequest(text=f"The title of movie {tmdb} cannot start with '-'")
+        known = await _run_ui_sync(_known_services_for_coord, coord)
+        if known is not None and service not in known:
+            with sonarr_sync.on_coordinator(coord):
+                cfg = _coord_read_config(coord)
+                if sonarr_sync.configured_worker_for_service(service, cfg, coordinator=coord):
+                    known = None
+        check_service(service, known, f"movie {tmdb}")
+    if title and not movies.safe_locator(title):
+        raise web.HTTPBadRequest(text=f"The title of movie {tmdb} is not valid")
     if title and not service:
         raise web.HTTPBadRequest(text="Pick the service this title is on")
     await _movie_call(movies.download_now, tmdb, coord, service=service or None, title=title or None)
