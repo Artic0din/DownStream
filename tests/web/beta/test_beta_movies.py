@@ -423,3 +423,6 @@ def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, t
     expect(page.locator(".hero .meta")).to_contain_text("On Disk")
     expect(page.get_by_role("button", name="Redownload Best")).to_be_enabled()
     assert on_disk["movieFile"]["id"] == 6
+    assert [i["path"] for i in server.sonarr.radarr_manual_imports] == [
+        f"/radarr-dl/radarr-{FILM['tmdbId']}/The Long Harbor (2021)/film.mkv"
+    ]

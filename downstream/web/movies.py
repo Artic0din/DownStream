@@ -40,7 +40,7 @@ from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import cookies, jobs, options, radarr
 from downstream.web import sync as sonarr_sync
-from downstream.web.files import no_credentials, read_json, write_atomic
+from downstream.web.files import file_stamp, no_credentials, read_json, write_atomic
 
 STATE_FILE = "movies.json"  # per TMDB id: its last search, a scan left unchecked, an import done or gone wrong
 YEAR_SLACK = (
@@ -878,9 +878,8 @@ def _active_pending(own: dict, movie: dict, url: str = "") -> dict | None:
 
 
 def _file_stamp(root: Path, path: Path) -> dict[str, object]:
-    """Stable identity of a waiting replacement file: its relative path, size, and mtime."""
-    stat = path.stat()
-    return {"path": path.relative_to(root).as_posix(), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+    """Stable identity of a waiting replacement file: its relative path plus inode-aware file_stamp."""
+    return {"path": path.relative_to(root).as_posix(), "stamp": list(file_stamp(path))}
 
 
 def _retire_replace_if_empty(coord, tmdb: int, downloads: Path, own: dict) -> None:
@@ -1136,6 +1135,9 @@ def finish_imports(missing: list[dict], url: str, key: str, coord, *, snapshot: 
         tmdb = movie.get("tmdbId")
         if not isinstance(tmdb, int) or tmdb in busy or not movie.get("id"):
             continue
+        # Recheck active jobs right before importing: a replacement may have been admitted mid-sweep.
+        if tmdb in active_movies(coord):
+            continue
         # read now: a download's follower writes it mid-sweep
         if waiting(tmdb, downloads) or (read_state(coord).get(str(tmdb)) or {}).get("pending"):
             failed |= import_and_tell(movie, downloads, url, key, coord)
@@ -1375,8 +1377,19 @@ def download_now(
             latest = read_state(coord).get(str(tmdb)) or {}
             if waiting(tmdb, downloads) or _active_pending(latest, latest_movie, norm_url) is not None:
                 raise NotNow(f"{describe(movie)} is already waiting to import into Radarr")
-            thread = dispatch(request, coord)
+            prior_replace = latest.get("replace")
+            if replace and had_file:
+                # Persist replacement intent before starting the worker so an interrupted process can still import it.
+                change_state(coord, tmdb, replace={"old": old_file, "at": started_at, "url": norm_url})
+            try:
+                thread = dispatch(request, coord)
+            except BaseException:
+                if replace and had_file:
+                    change_state(coord, tmdb, replace=prior_replace)
+                raise
             if thread is None:
+                if replace and had_file:
+                    change_state(coord, tmdb, replace=prior_replace)
                 raise NotNow(f"{describe(movie)} can't start now: it is queued already, or no download has room")
             change_state(
                 coord,
