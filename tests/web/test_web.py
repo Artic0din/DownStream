@@ -23537,3 +23537,508 @@ def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):
         assert cached_session is not None and cached_session.closed
 
     asyncio.run(go())
+
+
+def test_summarize_tracks_picks_best_video_and_audio_and_returns_none_when_empty():
+    import downstream.web.sync as sync
+
+    assert sync.summarize_tracks([]) is None
+    assert sync.summarize_tracks([{"video": [], "audio": []}]) is None
+    assert sync.summarize_tracks([{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}], "audio": []}]) == {
+        "video": "1080p AVC SDR",
+        "audio": "",
+    }
+    assert sync.summarize_tracks(
+        [{"video": [], "audio": [{"codec_display": "EC3", "channels": "5.1", "atmos": True, "bitrate": 768000}]}]
+    ) == {"video": "", "audio": "EC3 5.1 Atmos"}
+    got = sync.summarize_tracks(
+        [
+            {
+                "video": [
+                    {"height": 1080, "codec": "AVC", "range": "SDR", "bitrate": 8_000_000},
+                    {"height": 2160, "codec": "HEVC", "range": "SDR", "bitrate": 12_000_000},
+                    {"height": 2160, "codec": "HEVC", "range": "DV", "bitrate": 15_000_000},
+                ],
+                "audio": [
+                    {"codec_display": "AAC", "channels": 2.0, "bitrate": 256_000},
+                    {"codec_display": "EC3", "channels": "5.1", "atmos": False, "bitrate": 640_000},
+                    {"codec_display": "EC3", "channels": "5.1.4", "atmos": True, "bitrate": 768_000},
+                ],
+            }
+        ]
+    )
+    assert got == {"video": "2160p HEVC DV", "audio": "EC3 5.1.4 Atmos"}
+
+
+def test_season_qualities_supports_seasons_filter_and_zero_pause(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    show = {"service": "ATVP", "title": "show-1"}
+    eps = [
+        {"id": 2, "seasonNumber": 1, "episodeNumber": 1},
+        {"id": 3, "seasonNumber": 2, "episodeNumber": 1},
+    ]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: eps if path == "episode" else {})
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(
+        sync,
+        "download_request",
+        lambda page, cfg, svc_ep, folder: {"service": page["service"], "title_id": page["title"], "wanted": [svc_ep]},
+    )
+    asked, sleeps = [], []
+    failing: set[str] = set()
+
+    def list_tracks(page, cfg, req, ladder=None):
+        asked.append(req["wanted"])
+        if req["wanted"][0] in failing:
+            raise _engine_error("boom")
+        return [
+            {
+                "video": [{"height": 2160, "codec": "HEVC", "range": "HDR10", "bitrate": 14_000_000}],
+                "audio": [{"codec_display": "EC3", "channels": "5.1", "atmos": True, "bitrate": 768_000}],
+            }
+        ]
+
+    monkeypatch.setattr(sync, "list_tracks", list_tracks)
+    monkeypatch.setattr(web.time, "sleep", lambda s: sleeps.append(s))
+    found = {"available": {2: {"service": "S01E01"}, 3: {"service": "S02E01"}}}
+    before = {"1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"}}
+
+    got = web.season_qualities(show, {"id": 8, "tvdbId": 7, "title": "Show"}, found, before, seasons={2}, pause=0.0)
+    assert asked == [["S02E01"]]
+    assert sleeps == []
+    assert got == {
+        "1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"},
+        "2": {"video": "2160p HEVC HDR10", "audio": "EC3 5.1 Atmos"},
+    }
+
+    failing.add("S02E01")
+    assert (
+        web.season_qualities(show, {"id": 8, "tvdbId": 7, "title": "Show"}, found, before, seasons={2}, pause=0.0)
+        is None
+    )
+
+    failing.clear()
+    web.season_qualities(show, {"id": 8, "tvdbId": 7, "title": "Show"}, found, before, seasons={2})
+    assert sleeps == [web.SERVICE_LIST_PAUSE]
+
+
+def test_post_probe_preserves_cached_qualities_and_qualities_checked(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    show = {"service": "ATVP", "title": "show-1"}
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("pw"), "secret": "s1"},
+            "series": {7: show},
+        }
+    )
+    fake = FakeEngine(
+        services=[{"tag": "ATVP", "cli_params": []}],
+        titles={("ATVP", "show-1"): [{"type": "episode", "season": 1, "number": 1, "name": "Pilot"}]},
+    )
+    web.sonarr_sync.set_engine(fake)
+    monkeypatch.setattr(
+        web.sonarr_sync,
+        "sonarr_get",
+        lambda path, **q: (
+            [{"id": 101, "seasonNumber": 1, "episodeNumber": 1, "title": "Pilot"}] if path == "episode" else {}
+        ),
+    )
+    monkeypatch.setattr(web, "seasons_elsewhere", lambda *a: {})
+    cached_q = {"1": {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}}
+    web.keep_service_list(7, show, {"available": {"101": {"service": "S01E01"}}, "titles": []}, qualities=cached_q)
+    prev_checked = json.loads(web.SERVICE_LISTS.read_text())["7"]["qualities_checked"]
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            h = {"X-DownStream": "1"}
+            await client.post("/api/login", json={"password": "pw"}, headers=h)
+            same_r = await client.post(
+                "/api/probe",
+                json={"show": show, "seriesId": 8, "tvdbId": 7, "title": "Show"},
+                headers=h,
+            )
+            fake.catalogue.titles[("ATVP", "show-2")] = [{"type": "episode", "season": 1, "number": 1, "name": "Pilot"}]
+            moved_r = await client.post(
+                "/api/probe",
+                json={"show": {"service": "ATVP", "title": "show-2"}, "seriesId": 8, "tvdbId": 7, "title": "Show"},
+                headers=h,
+            )
+            return same_r.status, await same_r.json(), moved_r.status, await moved_r.json()
+
+    st1, body1, st2, body2 = asyncio.run(go())
+    assert st1 == 200
+    assert body1["qualities"] == cached_q
+    assert body1["qualities_checked"] == prev_checked
+    assert st2 == 200
+    assert "qualities" not in body2
+
+
+def test_post_probe_qualities_probes_missing_refreshes_persists_and_isolates_coordinators(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    from downstream.downloader.core.engine import TrackList
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    show = {"service": "ATVP", "title": "show-1"}
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("pw"), "secret": "s1"},
+            "series": {7: show},
+        }
+    )
+    eps = [
+        {"id": 101, "seasonNumber": 1, "episodeNumber": 1, "title": "Ep 1"},
+        {"id": 201, "seasonNumber": 2, "episodeNumber": 1, "title": "Ep 1"},
+    ]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: eps if path == "episode" else {})
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+
+    probed_wanted: list[object] = []
+    mode = {"quality": "1080p", "error": None}
+
+    def list_tracks_handler(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        probed_wanted.append(wanted)
+        if mode["error"] == "engine":
+            raise _engine_error("http://u:secretpass@host failed")
+        if mode["error"] == "retry":
+            err = _engine_error("http://u:secretpass@host limited")
+            err.retry_after = 60
+            raise err
+        h = 2160 if mode["quality"] == "4k" else 1080
+        r = "DV" if mode["quality"] == "4k" else "SDR"
+        return TrackList(
+            raw={
+                "episodes": [
+                    {
+                        "video": [{"height": h, "codec": "HEVC", "range": r, "bitrate": 12_000_000}],
+                        "audio": [{"codec_display": "EC3", "channels": "5.1", "bitrate": 640_000}],
+                    }
+                ]
+            }
+        )
+
+    fake = FakeEngine(services=[{"tag": "ATVP", "cli_params": []}])
+    fake.on_call("catalogue.list_tracks", list_tracks_handler)
+    sync.set_engine(fake)
+    monkeypatch.setattr(sync, "sonarr_series", lambda ids: {7: {"id": 8, "tvdbId": 7, "title": "Show"}})
+    found = {
+        "available": {"101": {"service": "S01E01"}, "201": {"service": "S02E01"}},
+        "titles": [{"key": "S01E01"}, {"key": "S02E01"}],
+    }
+    web.keep_service_list(
+        7,
+        show,
+        found,
+        qualities={"1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"}},
+        elsewhere={"3": {"service": "DSNP", "url": "u", "count": 4}},
+    )
+
+    alt_coord = web.JobCoordinator(data_dir=tmp_path / "alt-coord")
+    alt_wanted: list[object] = []
+    alt_fake = FakeEngine(services=[{"tag": "ATVP", "cli_params": []}])
+    alt_fake.on_call(
+        "catalogue.list_tracks",
+        lambda service, title_id, *, wanted=None, **kw: (
+            alt_wanted.append(wanted)
+            or TrackList(
+                raw={
+                    "episodes": [
+                        {
+                            "video": [{"height": 720, "codec": "AVC", "range": "SDR", "bitrate": 4_000_000}],
+                            "audio": [{"codec_display": "AAC", "channels": "2.0", "bitrate": 192_000}],
+                        }
+                    ]
+                }
+            )
+        ),
+    )
+    alt_coord.set_engine(alt_fake.sync())
+    alt_auth = {"password": web.hash_password("alt-pw"), "secret": "s2"}
+    alt_coord.config_store.write(
+        {"auth": alt_auth, "settings": {}, "series": {9: {"service": "ATVP", "title": "alt-show"}}},
+        writer=web.write_atomic,
+        serializer=web._dump_config_preserving_comments,
+    )
+    with sync.on_coordinator(alt_coord):
+        web.keep_service_list(
+            9, {"service": "ATVP", "title": "alt-show"}, {"available": {"101": {"service": "S01E01"}}, "titles": []}
+        )
+
+    async def go():
+        h = {"X-DownStream": "1"}
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "pw"}, headers=h)
+            bad = await client.post("/api/probe/qualities", json={"show": {}}, headers=h)
+            r1 = await client.post("/api/probe/qualities", json={"tvdbId": 7}, headers=h)
+            mode["quality"] = "4k"
+            r2 = await client.post(
+                "/api/probe/qualities",
+                json={"tvdbId": 7, "seriesId": 8, "title": "Show", "refresh": True},
+                headers=h,
+            )
+            mode["error"] = "engine"
+            r_err = await client.post(
+                "/api/probe/qualities",
+                json={"tvdbId": 7, "seriesId": 8, "title": "Show", "refresh": True},
+                headers=h,
+            )
+            mode["error"] = "retry"
+            r_502 = await client.post(
+                "/api/probe/qualities",
+                json={"tvdbId": 7, "seriesId": 8, "title": "Show", "refresh": True},
+                headers=h,
+            )
+            mode["error"] = None
+            monkeypatch.setattr(
+                sync, "sonarr_get", lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError("down"))
+            )
+            r_sonarr = await client.post(
+                "/api/probe/qualities",
+                json={"tvdbId": 7, "seriesId": 8, "title": "Show"},
+                headers=h,
+            )
+            monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: eps if path == "episode" else {})
+            results = (
+                bad.status,
+                r1.status,
+                await r1.json(),
+                r2.status,
+                await r2.json(),
+                r_err.status,
+                await r_err.text(),
+                r_502.status,
+                await r_502.text(),
+                r_sonarr.status,
+            )
+        async with TestClient(TestServer(web.build_app(coordinator=alt_coord, register_loops=False))) as alt_client:
+            cookies = {web.SESSION_COOKIE: web.session_value(alt_coord.config_store.read_auth())}
+            r_alt = await alt_client.post(
+                "/api/probe/qualities",
+                json={"tvdbId": 9, "seriesId": 8, "title": "Alt"},
+                headers=h,
+                cookies=cookies,
+            )
+            return results, r_alt.status, await r_alt.json()
+
+    (bad_st, st1, b1, st2, b2, err_st, err_txt, st_502, txt_502, st_sonarr), alt_st, alt_b = asyncio.run(go())
+    assert bad_st == 400
+    assert st1 == 200
+    assert b1["qualities"] == {
+        "1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"},
+        "2": {"video": "1080p HEVC SDR", "audio": "EC3 5.1"},
+    }
+    assert st2 == 200
+    assert b2["qualities"] == {
+        "1": {"video": "2160p HEVC DV", "audio": "EC3 5.1"},
+        "2": {"video": "2160p HEVC DV", "audio": "EC3 5.1"},
+    }
+    assert probed_wanted[:3] == [["S02E01"], ["S01E01"], ["S02E01"]]
+    saved = json.loads(web.SERVICE_LISTS.read_text())["7"]
+    assert saved["qualities"] == b2["qualities"]
+    assert saved["elsewhere"] == {"3": {"service": "DSNP", "url": "u", "count": 4}}
+    assert err_st == 200 and "secretpass" not in err_txt
+    assert st_502 == 502 and "secretpass" not in txt_502
+    assert st_sonarr == 502
+    assert alt_st == 200 and alt_b["qualities"] == {"1": {"video": "720p AVC SDR", "audio": "AAC 2.0"}}
+    assert alt_wanted == [["S01E01"]]
+    assert "9" not in json.loads(web.SERVICE_LISTS.read_text())
+    assert json.loads((alt_coord.data_dir() / "service_lists.json").read_text())["9"]["qualities"] == alt_b["qualities"]
+
+
+def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    show = {"service": "ATVP", "title": "https://tv.apple.com/show/x"}
+    web.write_config(
+        {**web.read_config(), "auth": {"password": web.hash_password("pw"), "secret": "s"}, "series": {7: show}}
+    )
+    eps = [
+        {"id": 101, "seasonNumber": 1, "episodeNumber": 1, "title": "E1"},
+        {"id": 201, "seasonNumber": 2, "episodeNumber": 1, "title": "E2"},
+    ]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: eps if path == "episode" else {})
+    monkeypatch.setattr(sync, "sonarr_series", lambda ids=None: {7: {"id": 8, "tvdbId": 7, "title": "Show"}})
+    web.keep_service_list(
+        7,
+        show,
+        {
+            "available": {"101": {"service": "S01E01"}, "201": {"service": "S02E01"}},
+            "titles": [{"key": "S01E01"}, {"key": "S02E01"}],
+        },
+        qualities={"1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"}},
+    )
+    old_checked = json.loads(web.SERVICE_LISTS.read_text())["7"]["qualities_checked"]
+    monkeypatch.setattr(
+        sync,
+        "download_request",
+        lambda page, cfg, wanted, folder: {
+            "service": page["service"],
+            "title_id": page["title"],
+            "wanted": [wanted],
+            **({"remote": True} if wanted == "S01E01" else {}),
+        },
+    )
+
+    def _list_tracks(page, cfg, req, ladder=None):
+        if req["wanted"] == ["S02E01"] and fail_s2[0]:
+            raise _engine_error("transient")
+        return [{"video": [{"height": 2160, "codec": "HEVC", "range": "DV"}], "audio": []}]
+
+    fail_s2 = [True]
+    monkeypatch.setattr(sync, "list_tracks", _list_tracks)
+
+    async def go():
+        h = {"X-DownStream": "1"}
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "pw"}, headers=h)
+            bad_float = await client.post("/api/probe/qualities", json={"tvdbId": 7.9}, headers=h)
+            bad_season = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [1.5]}, headers=h)
+            bad_str = await client.post("/api/probe/qualities", json={"tvdbId": "inf"}, headers=h)
+            bad_long = await client.post("/api/probe/qualities", json={"tvdbId": "9" * 5000}, headers=h)
+            bad_saved = await client.post(
+                "/api/probe/qualities", json={"show": show, "seriesId": 8, "savedTvdbId": "not-an-id"}, headers=h
+            )
+            # Failed probe on season 2 does not advance qualities_checked.
+            r_fail = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [2]}, headers=h)
+            b_fail = await r_fail.json()
+            # Season 1 switched to --remote clears its stale local quality.
+            r_remote = await client.post(
+                "/api/probe/qualities", json={"tvdbId": 7, "seasons": [1], "refresh": True}, headers=h
+            )
+            b_remote = await r_remote.json()
+            # Concurrent/patch merge adds season 2 without clobbering another season already saved under the lock.
+            fail_s2[0] = False
+            web.keep_service_list(
+                7,
+                show,
+                {
+                    "available": {"101": {"service": "S01E01"}, "201": {"service": "S02E01"}},
+                    "titles": [{"key": "S01E01"}, {"key": "S02E01"}],
+                },
+                qualities_patch={"3": {"video": "720p AVC SDR", "audio": ""}},
+            )
+            r_s2 = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [2]}, headers=h)
+            # Older per-season write timestamp must not overwrite a newer season quality.
+            older_t = 1
+            web.keep_service_list(
+                7,
+                show,
+                {"available": {}, "titles": []},
+                qualities_patch={"2": {"video": "480p AVC SDR", "audio": ""}},
+                qualities_started=older_t,
+            )
+            after_older = json.loads(web.SERVICE_LISTS.read_text())["7"]["qualities"]
+            return (
+                bad_float.status,
+                bad_season.status,
+                bad_str.status,
+                bad_long.status,
+                bad_saved.status,
+                b_fail,
+                b_remote,
+                await r_s2.json(),
+                after_older,
+            )
+
+    st_f, st_s, st_i, st_l, st_sv, b_fail, b_remote, b_s2, after_older = asyncio.run(go())
+    assert (st_f, st_s, st_i, st_l, st_sv) == (400, 400, 400, 400, 400)
+    assert b_fail["qualities_checked"] == old_checked
+    assert "1" not in b_remote["qualities"]
+    assert b_s2["qualities"] == {
+        "2": {"video": "2160p HEVC DV", "audio": ""},
+        "3": {"video": "720p AVC SDR", "audio": ""},
+    }
+    assert after_older["2"] == {"video": "2160p HEVC DV", "audio": ""}
+
+
+def test_season_qualities_uses_configured_worker_and_preserves_partial_results_on_rate_limit(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    from downstream.downloader.core.engine import TrackList
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    show = {"service": "ATVP", "title": "show-w"}
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("pw"), "secret": "s"},
+            "series": {11: show},
+        }
+    )
+    eps = [
+        {"id": 111, "seasonNumber": 1, "episodeNumber": 1, "title": "E1"},
+        {"id": 112, "seasonNumber": 2, "episodeNumber": 1, "title": "E2"},
+    ]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: eps if path == "episode" else {})
+    monkeypatch.setattr(sync, "sonarr_series", lambda ids=None: {11: {"id": 9, "tvdbId": 11, "title": "ShowW"}})
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+
+    worker_calls: list[object] = []
+    worker_fake = FakeEngine(services=[{"tag": "ATVP", "cli_params": []}])
+
+    def _worker_tracks(service, title_id, *, wanted=None, **kw):
+        worker_calls.append(wanted)
+        if wanted == ["S02E01"]:
+            err = _engine_error("limited")
+            err.retry_after = 30
+            raise err
+        return TrackList(
+            raw={
+                "episodes": [
+                    {
+                        "video": [{"height": 2160, "codec": "HEVC", "range": "DV", "bitrate": 15_000_000}],
+                        "audio": [{"codec_display": "EC3", "channels": "5.1", "atmos": True}],
+                    }
+                ]
+            }
+        )
+
+    worker_fake.on_call("catalogue.list_tracks", _worker_tracks)
+    worker_eng = worker_fake.sync()
+    monkeypatch.setattr(sync, "resolve_worker", lambda service, config=None, **kw: ("remote-w", worker_eng))
+
+    web.keep_service_list(
+        11,
+        show,
+        {
+            "available": {"111": {"service": "S01E01"}, "112": {"service": "S02E01"}},
+            "titles": [{"key": "S01E01"}, {"key": "S02E01"}],
+        },
+        qualities={"9": {"video": "720p AVC SDR", "audio": ""}},
+    )
+    orig_checked = json.loads(web.SERVICE_LISTS.read_text())["11"]["qualities_checked"]
+
+    async def go():
+        h = {"X-DownStream": "1"}
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "pw"}, headers=h)
+            r = await client.post(
+                "/api/probe/qualities", json={"tvdbId": 11, "seriesId": 9, "title": "ShowW"}, headers=h
+            )
+            return r.status
+
+    st = asyncio.run(go())
+    assert st == 502
+    assert worker_calls == [["S01E01"], ["S02E01"]]
+    saved = json.loads(web.SERVICE_LISTS.read_text())["11"]
+    assert saved["qualities"]["1"] == {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}
+    assert saved["qualities_checked"] == orig_checked
+
+    # Refresh removal stamps qualities_at so an older patch cannot restore the removed season.
+    remove_t = web.time.time_ns() + 1000
+    web.keep_service_list(11, show, {"available": {}, "titles": []}, qualities={}, qualities_started=remove_t)
+    web.keep_service_list(
+        11,
+        show,
+        {"available": {}, "titles": []},
+        qualities_patch={"1": {"video": "480p AVC SDR", "audio": ""}},
+        qualities_started=remove_t - 500,
+    )
+    assert "1" not in json.loads(web.SERVICE_LISTS.read_text())["11"]["qualities"]

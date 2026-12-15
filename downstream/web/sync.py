@@ -6496,7 +6496,7 @@ def list_tracks(
 ) -> list[dict]:
     """The episode's tracks on the Service, nothing downloaded: one entry per part ([] when the Service has no such
     episode). For a quality ladder, the ranges and codecs of its steps are asked for: a Service lists only those."""
-    eng = engine or ENGINE
+    eng = engine or _coord_engine()
     keep = {
         "profile",
         "proxy",
@@ -6513,7 +6513,9 @@ def list_tracks(
         listed = set(RANGES) - {"HYBRID"} if "" in ranges else ranges
         if "HYBRID" in listed:  # not a track on the service: its DV and HDR10 tracks are
             listed = listed - {"HYBRID"} | {"DV", *HDR_BASES}
+        asked.setdefault("service_params", {})
         asked["range_"] = sorted(listed)
+        asked["range_fallback"] = True
         if "" not in codecs:
             asked["vcodec"] = sorted(codecs)
     try:
@@ -6720,19 +6722,24 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
     return hashlib.sha1(json.dumps(judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12]
 
 
-def generate_dv_of(show: dict, config: dict) -> bool:
+def generate_dv_of(show: dict, config: dict, *, engine: SyncEngine | None = None) -> bool:
     """--generate-dv for the series' downloads, as download_request sets it: its download options (series, then
     service, then every series), else the dl: in downstream.yaml. False when that can't be asked."""
     if is_multi_source(show) and not show.get("service"):
         return any(generate_dv_of(src, config) for src in sources.series_sources(show))
     try:
-        if options.to_params(stacked(show, config)[0], options.dl_specs()).get("generate_dv"):
-            return True
+        dl = stacked(show, config)[0]
+        for flag, value in dl.items():
+            if options.name_of(flag) == "generate_dv" and value not in (None, ""):
+                return bool(options.convert(value, "flag"))
         service_tag = show.get("service") or ""
         if not service_tag:
             return False
-        worker = configured_worker_for_service(service_tag, config)
-        eng = _engine_for_backend(worker) if worker else _coord_engine()
+        if engine is not None:
+            eng = engine
+        else:
+            worker = configured_worker_for_service(service_tag, config)
+            eng = _engine_for_backend(worker) if worker else _coord_engine()
         return bool(options.from_dl_config(eng.system.config().dl, service_tag).get("generate_dv"))
     except (EngineError, requests.RequestException, ValueError):
         return False
@@ -6850,6 +6857,55 @@ def step_label(step: dict) -> str:
 def track_label(t: dict) -> str:
     layers = t.get("layers") or []  # a hybrid file: "DV + HDR10P", not DV alone
     return f"{eq_height(t) or '?'}p {t.get('codec') or '?'} {' + '.join(layers) if len(layers) > 1 else t.get('range') or '?'}"
+
+
+EVERY_TRACK = {
+    "name": "every track",
+    "steps": [{"codec": "", "range": ""}],
+}  # list_tracks asks every range for it
+
+
+def summarize_tracks(parts: list[dict]) -> dict | None:
+    """Best video and audio labels across listed parts, or None when neither track kind is present."""
+    video = [t for p in parts for t in p.get("video") or []]
+    audio = [t for p in parts for t in p.get("audio") or []]
+    layout = lambda c: tuple(int(n) for n in str(c or 0).split(".") if n.isdigit())  # 2.0, 5.1, or "5.1.4"
+    best_audio = max(
+        audio,
+        key=lambda t: (
+            layout(t.get("channels")),
+            bool(t.get("atmos")),
+            int(t.get("bitrate") or 0),
+        ),
+        default=None,
+    )
+    best_video = max(
+        video,
+        key=lambda t: (
+            eq_height(t),
+            (t.get("range") or "SDR") != "SDR",
+            int(t.get("bitrate") or 0),
+        ),
+        default=None,
+    )
+    video_label = track_label(best_video) if best_video else ""
+    audio_label = (
+        " ".join(
+            filter(
+                None,
+                [
+                    best_audio.get("codec_display") or best_audio.get("codec"),
+                    str(best_audio["channels"]) if best_audio.get("channels") else "",
+                    "Atmos" if best_audio.get("atmos") else "",
+                ],
+            )
+        )
+        if best_audio
+        else ""
+    )
+    if not video_label and not audio_label:
+        return None
+    return {"video": video_label, "audio": audio_label}
 
 
 def apply_ladder(
@@ -7315,17 +7371,20 @@ def missing_video_codec(error: JobFailed | EngineError) -> bool:
     )
 
 
+def blind_step(ladder: dict, episodes: list[dict], found: tuple[int, dict] | None) -> tuple[int, dict] | None:
+    """The step a "blind" ladder tries though its codec is not listed: the first such one above `found`, climb's."""
+    if not ladder.get("blind"):
+        return None
+    higher = ladder["steps"][: found[0] - 1] if found else ladder["steps"]
+    listed = {t.get("codec") for ep in episodes for t in ep.get("video") or []}
+    return next(((i, st) for i, st in enumerate(higher, 1) if st.get("codec") and st["codec"] not in listed), None)
+
+
 def apply_ladder_tracks(
     show: dict, request: dict, ladder: dict, episodes: list, listed_fallback: dict | None = None
 ) -> int:
-    found, blind = climb(ladder, episodes, bool(request.get("generate_dv"))), None
-    if ladder.get("blind"):
-        higher = ladder["steps"][: found[0] - 1] if found else ladder["steps"]
-        listed = {t.get("codec") for ep in episodes for t in ep.get("video") or []}
-        blind = next(
-            ((i, st) for i, st in enumerate(higher, 1) if st.get("codec") and st["codec"] not in listed),
-            None,
-        )
+    found = climb(ladder, episodes, bool(request.get("generate_dv")))
+    blind = blind_step(ladder, episodes, found)
     if blind and found and listed_fallback is not None:
         listed_fallback.update(request)
         apply_ladder_tracks(show, listed_fallback, {**ladder, "blind": False}, episodes)
