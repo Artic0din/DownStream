@@ -1485,6 +1485,18 @@ class HLS:
         return plan if any(item is not None for item in plan) else None
 
     @staticmethod
+    def _format_concat_entry(segment: Path, duration: float | None = None) -> str:
+        """Format one FFmpeg concat demuxer ``file`` entry, escaping quotes and rejecting control characters."""
+        segment_str = str(segment.absolute())
+        if "\n" in segment_str or "\r" in segment_str or "\x00" in segment_str:
+            raise ValueError(f"Unsupported control character in FFmpeg concat path: {segment_str!r}")
+        escaped_segment = segment_str.replace("'", r"'\''")
+        entry = f"file '{escaped_segment}'"
+        if duration:
+            entry += f"\nduration {duration}"
+        return entry
+
+    @staticmethod
     def merge_segments(
         segments: list[Path],
         save_path: Path,
@@ -1639,7 +1651,7 @@ class HLS:
 
                 demuxer_file.write_text(
                     "\n".join(
-                        f"file '{segment.absolute()}'" + (f"\nduration {duration}" if duration else "")
+                        HLS._format_concat_entry(segment, duration)
                         for segment, duration in zip(inputs, durations or [None] * len(segments), strict=True)
                     ),
                     encoding="utf-8",

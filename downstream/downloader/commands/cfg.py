@@ -1,10 +1,10 @@
 import ast
 import io
 import logging
-import os
 import stat
 import sys
-import tempfile
+from collections.abc import MutableMapping
+from typing import Any
 
 import click
 from ruamel.yaml import YAML
@@ -17,7 +17,9 @@ from downstream.downloader.core.config import (
     load_yaml,
 )
 from downstream.downloader.core.constants import context_settings
+from downstream.downloader.core.utils.atomic_io import PRIVATE, shared_or_private, write_atomic
 from downstream.migration import is_legacy_engine_config
+from downstream.services._common import windows_files
 
 
 @click.command(
@@ -99,38 +101,36 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
         yaml.dump(data, sys.stdout)
     else:
         try:
-            parent_data = data
-            if parent_key:
-                parent_data = data.mlget(parent_key, default=data)
-                if parent_data == data:
-                    for key in parent_key:
-                        if not hasattr(parent_data, key):
-                            parent_data[key] = {}
-                        parent_data = parent_data[key]
+            parent_data: MutableMapping[str, Any] = data
             if is_write:
+                for part in parent_key:
+                    if part not in parent_data or parent_data[part] is None:
+                        parent_data[part] = {}
+                    next_data = parent_data[part]
+                    if not isinstance(next_data, MutableMapping):
+                        raise click.ClickException(f"Cannot set '{key}': '{part}' is not a mapping.")
+                    parent_data = next_data
                 parent_data[trailing_key] = value
                 log.info(f"Set {key} to {repr(value)}")
             elif is_delete:
+                for part in parent_key:
+                    next_data = parent_data[part]
+                    if not isinstance(next_data, MutableMapping):
+                        raise KeyError(part)
+                    parent_data = next_data
                 del parent_data[trailing_key]
                 log.info(f"Unset {key}")
         except KeyError:
             raise click.ClickException(f"Key '{key}' does not exist in the config.") from None
-        write_path.parent.mkdir(parents=True, exist_ok=True)
         buf = io.StringIO()
         yaml.dump(data, buf)
+        write_path.parent.mkdir(parents=True, exist_ok=True)
+        ceiling = shared_or_private(write_path.parent)
         if write_path.exists():
-            mode = stat.S_IMODE(write_path.stat().st_mode)
+            mode = stat.S_IMODE(write_path.stat().st_mode) & ceiling
         elif config_path.exists():
-            mode = stat.S_IMODE(config_path.stat().st_mode) & 0o600
+            mode = stat.S_IMODE(config_path.stat().st_mode) & PRIVATE
         else:
-            mode = 0o600
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{write_path.name}.", dir=write_path.parent)
-        try:
-            os.fchmod(fd, mode)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(buf.getvalue())
-            os.replace(tmp_name, write_path)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
+            mode = ceiling
+        opener = windows_files.create_new if sys.platform == "win32" else None
+        write_atomic(write_path, buf.getvalue(), mode=mode, opener=opener)
