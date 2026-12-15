@@ -778,12 +778,14 @@ def test_path_8_downloader_tools_downloader_yaml_and_backups(downstream, tmp_pat
         {"password": PASSWORD, "base": opened["base"], "text": "serve: [\n"},
     )
     assert bad.status == 400 and bad.text().startswith("Not valid YAML, line ")
-    edited = opened["text"].replace("api_secret: x", "api_secret: y")
+    edited = opened["text"].replace("api_secret: x", "api_secret: y\n  remote_only: true")
     saved = post(
         "/api/downloader/config-file/save",
         {"password": PASSWORD, "base": opened["base"], "text": edited},
     ).json()
-    assert saved["saved"] and saved["restart"] and len(saved["versions"]) == 1  # serve: changed; the file before kept
+    assert (
+        saved["saved"] and saved["restart"] and not saved["reloaded"] and len(saved["versions"]) == 1
+    )  # startup-only topology change; the file before kept
     stale = post(
         "/api/downloader/config-file/save",
         {"password": PASSWORD, "base": opened["base"], "text": edited + "# again\n"},

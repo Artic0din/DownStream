@@ -593,6 +593,7 @@ class FakeSystem:
         status_data: dict[str, Any] | None = None,
         sessions_data: list[dict[str, Any]] | None = None,
         log_lines: list[str] | None = None,
+        reload_result: ReloadResult | None = None,
     ) -> None:
         self._core = core
         self._started_at = datetime.now(UTC)
@@ -612,6 +613,7 @@ class FakeSystem:
         )
         self.sessions_data: list[dict[str, Any]] = list(sessions_data or [])
         self.log_lines: list[str] = list(log_lines or [])
+        self.reload_result: ReloadResult | None = reload_result
         self.reload_count = 0
 
     @property
@@ -691,14 +693,35 @@ class FakeSystem:
         records = [{"seq": i + 1, "msg": line} for i, line in enumerate(self.log_lines) if i + 1 > since]
         return LogPage(seq=len(self.log_lines), records=records)
 
-    async def reload(self, *, policy: KeyPolicy | None = None) -> ReloadResult:
-        res = self._core.record("system.reload", policy=policy)
+    async def reload(
+        self,
+        *,
+        config_path: Path | None = None,
+        reload_services: bool = True,
+        drain: bool = True,
+        policy: KeyPolicy | None = None,
+    ) -> ReloadResult:
+        res = self._core.record(
+            "system.reload",
+            config_path=config_path,
+            reload_services=reload_services,
+            drain=drain,
+            policy=policy,
+        )
         if res is not _UNSET:
             return res
         self.reload_count += 1
-        self._started_at = datetime.now(UTC)
+        now = datetime.now(UTC)
+        if self.reload_result is not None:
+            if self.reload_result.applied:
+                if reload_services:
+                    self._started_at = self.reload_result.reloaded_at or now
+                self._proxy_refused = ""
+            return self.reload_result
+        if reload_services:
+            self._started_at = now
         self._proxy_refused = ""
-        return ReloadResult(reloaded_at=self._started_at, changed_services=())
+        return ReloadResult(applied=True, reloaded_at=now, changed_services=())
 
 
 class FakeEngine:
@@ -728,6 +751,7 @@ class FakeEngine:
         status_data: dict[str, Any] | None = None,
         sessions_data: list[dict[str, Any]] | None = None,
         log_lines: list[str] | None = None,
+        reload_result: ReloadResult | None = None,
     ) -> None:
         self._core = _FakeCore()
         self._catalogue = FakeCatalogue(
@@ -757,6 +781,7 @@ class FakeEngine:
             status_data=status_data,
             sessions_data=sessions_data,
             log_lines=log_lines,
+            reload_result=reload_result,
         )
 
     @property

@@ -468,6 +468,7 @@ class FakeDownloader:
         self.remotes: list[str] = []  # its remote_services: a listing through one may wait on a login
         self.logins: list[dict] = []  # remote logins waiting on the person
         self.session_answer_override: dict | None = None
+        self._startup_restart_keys: dict[str, object] | None = None
 
         paths = (
             EnginePaths(
@@ -563,13 +564,52 @@ class FakeDownloader:
         eng.on_call("auth.submit_prompt", self._submit_prompt)
         eng.on_call("auth.close_session", self._close_session)
 
-    def _reload(self, *, policy=None) -> ReloadResult:
-        if any(self.draining.values()):
+    def _reload(
+        self,
+        *,
+        config_path=None,
+        reload_services: bool = True,
+        drain: bool = True,
+        policy=None,
+    ) -> ReloadResult:
+        if drain and any(self.draining.values()):
             raise EngineError(
                 APIErrorCode.CONFLICT,
                 "Downloader is still downloading: restart it once it is done",
             )
-        return ReloadResult(reloaded_at=NOW)
+        if not drain and not reload_services and config_path is not None:
+            from pathlib import Path
+
+            import yaml
+
+            from downstream.downloader.core.api.download_manager import configured_max_concurrent_downloads
+            from downstream.downloader.core.server_runtime import RESTART_KEYS, parse_refresh_interval
+
+            path = Path(config_path)
+            if path.is_file():
+                try:
+                    raw = yaml.safe_load(path.read_text(encoding="utf8")) or {}
+                except yaml.YAMLError as exc:
+                    return ReloadResult(applied=False, error=str(exc))
+                serve = raw.get("serve") if isinstance(raw, dict) and isinstance(raw.get("serve"), dict) else {}
+                current = {
+                    "remote_only": bool(serve.get("remote_only", False)),
+                    "services_refresh_interval": parse_refresh_interval(serve),
+                    "max_concurrent_downloads": configured_max_concurrent_downloads(serve),
+                }
+                baseline = (
+                    self._startup_restart_keys
+                    if self._startup_restart_keys is not None
+                    else {
+                        "remote_only": False,
+                        "services_refresh_interval": 0,
+                        "max_concurrent_downloads": 2,
+                    }
+                )
+                changed = tuple(f"serve.{k}" for k in RESTART_KEYS if current[k] != baseline[k])
+                if changed:
+                    return ReloadResult(applied=False, restart_required=changed)
+        return ReloadResult(applied=True, reloaded_at=NOW)
 
     def _clear_cache(self, *, policy=None) -> MaintenanceCleared:
         self.maintenance.append("clear-cache")

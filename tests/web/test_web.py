@@ -1314,27 +1314,37 @@ def test_a_service_offers_the_options_its_remote_servers_declare(monkeypatch):
 def test_downloader_yaml_is_checked_kept_and_saved_with_its_permissions(tmp_path, monkeypatch):
     import os
     import stat
+    from downstream.downloader.core.engine.types import ReloadResult
     from downstream.web import web
 
     assert "line 2" in web.yaml_problem("a: 1\n  b: [\n")
     assert web.yaml_problem("- a\n- b\n").startswith("downstream.yaml must hold settings")
     assert web.yaml_problem("") is None and web.yaml_problem("cdm:\n  default: x\n") is None
     monkeypatch.setattr(web, "CONFIG_HISTORY", tmp_path / "history")
-    conf = tmp_path / "downstream.yaml"
-    conf.write_text("serve:\n  api_secret: a\n")
-    os.chmod(conf, 0o664)
-    text = conf.read_text()
-    for i in range(12):
-        new = f"serve:\n  api_secret: a\ntag: T{i}\n"
-        answer = web.save_downloader_yaml(conf, text, new)
-        text = new
-    assert conf.read_text().endswith("tag: T11\n") and stat.S_IMODE(conf.stat().st_mode) == 0o664  # its own permissions
-    assert len(answer["versions"]) == 10 and answer["restart"] is False  # ten kept; serve untouched
-    kept = tmp_path / "history" / f"{answer['versions'][0]['id']}.yaml"
-    assert (
-        kept.read_text().endswith("tag: T10\n") and stat.S_IMODE(kept.stat().st_mode) == 0o600
-    )  # a secret: owner only
-    assert web.save_downloader_yaml(conf, text, "serve:\n  api_secret: b\n")["restart"] is True
+    fake = FakeEngine()
+    prev = web.sonarr_sync.set_engine(fake)
+    try:
+        conf = tmp_path / "downstream.yaml"
+        conf.write_text("serve:\n  api_secret: a\n")
+        os.chmod(conf, 0o664)
+        text = conf.read_text()
+        for i in range(12):
+            new = f"serve:\n  api_secret: a\ntag: T{i}\n"
+            answer = web.save_downloader_yaml(conf, text, new)
+            text = new
+        assert (
+            conf.read_text().endswith("tag: T11\n") and stat.S_IMODE(conf.stat().st_mode) == 0o664
+        )  # its own permissions
+        assert len(answer["versions"]) == 10 and answer["restart"] is False and answer["reloaded"] is True
+        kept = tmp_path / "history" / f"{answer['versions'][0]['id']}.yaml"
+        assert (
+            kept.read_text().endswith("tag: T10\n") and stat.S_IMODE(kept.stat().st_mode) == 0o600
+        )  # a secret: owner only
+        fake._system.reload_result = ReloadResult(applied=False, restart_required=("serve.remote_only",))
+        restart_answer = web.save_downloader_yaml(conf, text, "serve:\n  api_secret: b\n  remote_only: true\n")
+        assert restart_answer["restart"] is True and restart_answer["reloaded"] is False
+    finally:
+        web.sonarr_sync.set_engine(prev)
 
 
 def test_a_broken_downloader_yaml_still_opens_and_saves_in_its_editor_and_the_alerts_still_go(tmp_path, monkeypatch):
@@ -14135,15 +14145,20 @@ def test_a_cdm_action_makes_the_next_download_read_downloaders_config_again(tmp_
         "cdm_paths",
         lambda: (tmp_path / "downstream.yaml", tmp_path / "WVDs", tmp_path / "PRDs"),
     )
-    invalidated = []
+    from downstream.downloader.core.engine.types import ReloadResult
+
+    reloaded_calls = []
     fake = FakeEngine(services=[], config=EngineConfig(cdm={}))
-    fake.invalidate_caches = lambda: invalidated.append(True)
+    fake.on_call(
+        "system.reload",
+        lambda **kw: (reloaded_calls.append(kw), ReloadResult(applied=True))[1],
+    )
     web.sonarr_sync.set_engine(fake)
 
     cdm_routes_payload = web.cdm_routes_payload
 
     def read_config():
-        assert len(invalidated) == 1
+        assert len(reloaded_calls) == 1
         return {}
 
     def read_routes(state, *, include_map):
@@ -14160,7 +14175,8 @@ def test_a_cdm_action_makes_the_next_download_read_downloaders_config_again(tmp_
             return (await client.post(f"/api/cdm/{action}", json=body, headers=page)).status
 
     assert asyncio.run(go()) == 200
-    assert len(invalidated) == 1  # invalidated before the next read
+    assert len(reloaded_calls) == 1  # reloaded via Engine.system before the next read
+    assert reloaded_calls[0]["reload_services"] is False and reloaded_calls[0]["drain"] is False
 
 
 def test_sonarr_reads_wait_as_long_as_a_busy_sonarr_answers(tmp_path, monkeypatch):
@@ -17724,12 +17740,10 @@ def test_a_devices_pane_change_keeps_downloader_yaml_as_it_was_in_its_history(tm
         "keep_downloader_yaml",
         lambda old: (_ for _ in ()).throw(OSError("read-only")),
     )
-    configured = []
     fake = FakeEngine()
-    fake.invalidate_caches = lambda: configured.append(True)
     web.sonarr_sync.set_engine(fake)
     asyncio.run(web.cdm_action(Request()))
-    assert configured == [True] and "keep-me" not in (folder / "downstream.yaml").read_text()
+    assert len(fake.recorded("system.reload")) == 1 and "keep-me" not in (folder / "downstream.yaml").read_text()
 
 
 def test_two_language_checks_asked_at_once_start_one_scan(tmp_path, monkeypatch):

@@ -539,8 +539,24 @@ class SyncSystem:
             self._t(timeout),
         )
 
-    def reload(self, *, policy: KeyPolicy | None = None, timeout: float | None = None) -> ReloadResult:
-        return self._run(self._engine.system.reload(policy=policy), self._t(timeout))
+    def reload(
+        self,
+        *,
+        config_path: Path | None = None,
+        reload_services: bool = True,
+        drain: bool = True,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> ReloadResult:
+        return self._run(
+            self._engine.system.reload(
+                config_path=config_path,
+                reload_services=reload_services,
+                drain=drain,
+                policy=policy,
+            ),
+            self._t(timeout),
+        )
 
 
 class SyncEngine:

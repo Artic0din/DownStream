@@ -381,8 +381,6 @@ def create_app(
         dashboard_mounted=runtime.dashboard_mounted,
         engine=resolved_engine,
     )
-    root["_check_reload_topology"] = runtime.check_reload_topology
-    root["_reload_serve_config"] = runtime.sync_live_serve_config
     runtime.install_unified_lifecycle(
         root,
         engine=resolved_engine,

@@ -21,6 +21,7 @@ import re
 import signal
 import sys
 import threading
+import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -33,7 +34,12 @@ from aiohttp import web
 from downstream.downloader.core import config as core_config_module
 from downstream.downloader.core import services as services_module
 from downstream.downloader.core.api import cors_middleware, no_5xx_middleware
-from downstream.downloader.core.api.download_manager import get_download_manager, shutdown_download_manager
+from downstream.downloader.core.api.download_manager import (
+    configured_max_concurrent_downloads,
+    get_download_manager,
+    shutdown_download_manager,
+    sync_download_manager_retention,
+)
 from downstream.downloader.core.api.events import (
     close_event_streams,
     publish_refresh_events,
@@ -74,7 +80,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("downstream.server_runtime")
 
-RESTART_KEYS: tuple[str, ...] = ("remote_only", "services_refresh_interval")
+RESTART_KEYS: tuple[str, ...] = ("remote_only", "services_refresh_interval", "max_concurrent_downloads")
 """``serve.*`` keys a hot-reload cannot apply because they fix startup routes or background tasks."""
 
 WIDEVINE_DEVICE_PATTERN: str = r"(?!(?:api|js|css|playready|health)$)[^/]+"
@@ -138,6 +144,7 @@ class ServerRuntimeOptions:
     enable_docs: bool = True
     enable_dashboard: bool | None = None
     restart_on_last_playready_removed: bool = False
+    headless: bool = False
     explicit_serve_cfg: dict[str, Any] | None = None
     explicit_wvd_devices: tuple[Path, ...] | None = None
     explicit_prd_devices: tuple[Path, ...] | None = None
@@ -276,6 +283,26 @@ def _configured_user_keys(serve: Mapping[str, Any] | None, *, no_key: bool = Fal
 
 
 _identity_evict_lock = threading.Lock()
+_CONFIG_RELOAD_LOCK = threading.RLock()
+
+
+def _service_dir_entries(cfg_obj: Any) -> tuple[str, ...]:
+    raw_dirs = getattr(getattr(cfg_obj, "directories", None), "services", None)
+    if raw_dirs is None:
+        return ()
+    dirs_list = raw_dirs if isinstance(raw_dirs, (list, tuple)) else [raw_dirs]
+    return tuple(str(entry) for entry in dirs_list)
+
+
+def is_active_config_path(config_path: Path) -> bool:
+    """Whether ``config_path`` belongs to the active config directory (or matches the canonical config path)."""
+    canonical_path = core_config_module.get_config_path()
+    active_path = core_config_module.config_path or canonical_path
+    if active_path is None or not active_path.is_file():
+        return True
+    if config_path.parent.resolve() == active_path.parent.resolve():
+        return True
+    return canonical_path is not None and config_path.resolve() == canonical_path.resolve()
 
 
 def _evict_identity_cache_off_loop(
@@ -480,7 +507,10 @@ def prepare_serve_config(
                 raise ValueError(f"serve.tiers.{tier_name} must be a mapping of setting to value")
             if problem := rate_limit_error(f"serve.tiers.{tier_name}", tier_cfg.get("rate_limit")):
                 raise ValueError(problem)
-        for tag, cdm_entry in (getattr(cfg, "cdm", None) or {}).items():
+        raw_cdm = getattr(cfg, "cdm", None)
+        if raw_cdm is not None and not isinstance(raw_cdm, dict):
+            raise ValueError("cdm must be a mapping")
+        for tag, cdm_entry in (raw_cdm or {}).items():
             if isinstance(cdm_entry, dict):
                 try:
                     quality_key(cdm_entry, 1)
@@ -894,80 +924,10 @@ def install_service_refresh(
     app.on_shutdown.append(stop)
 
 
-def apply_standalone_config_reload(
-    candidate_config: Any,
-    *,
-    config_path: Path | None = None,
-    require_api_secret: bool = False,
-    validate_accounts: bool = True,
-    resolve_candidate_services: bool = False,
-    candidate_services: services_module.CandidateServiceMetadata | None = None,
-    strict_devices: bool = True,
-    before_apply: Callable[[], None] | None = None,
-    logger: logging.Logger | None = None,
-) -> ConfigReloadOutcome:
-    """Validate and atomically apply a candidate ``Config`` when no aiohttp ``ServerRuntime`` is attached.
-
-    ``before_apply`` runs once the candidate is accepted and before any live state changes; an
-    exception from it propagates and leaves the running config in place.
-    """
-    active_log = logger or log
-    raw_serve = candidate_config.serve
-    if raw_serve is not None and not isinstance(raw_serve, dict):
-        return ConfigReloadOutcome(applied=False, error="serve must be a mapping")
-    serve: dict[str, Any] = {} if raw_serve is None else raw_serve
-    candidate_config.serve = serve
-    try:
-        prepared = prepare_serve_config(
-            serve,
-            app_config=candidate_config,
-            no_key=False,
-            require_api_secret=require_api_secret,
-            validate_accounts=validate_accounts,
-            resolve_candidate_services=resolve_candidate_services,
-            candidate_services=candidate_services,
-            strict_devices=strict_devices,
-            validate=True,
-            logger=active_log,
-        )
-    except ValueError as exc:
-        return ConfigReloadOutcome(applied=False, error=str(exc))
-    if before_apply is not None:
-        before_apply()
-
-    old_cache_root = Path(core_config_module.config.directories.cache)
-    old_users = _configured_user_keys(core_config_module.config.serve)
-    new_users = _configured_user_keys(prepared.serve)
-    old_devices = _device_stems(core_config_module.config.serve)
-    new_devices = _device_stems(prepared.serve)
-
-    vars(core_config_module.config).update(vars(candidate_config))
-    if config_path is not None:
-        core_config_module.config_path = config_path
-    core_config_module.config_load_error = None
-    new_cache_root = Path(core_config_module.config.directories.cache)
-
-    CATALOGUES.clear()
-    invalidate_internal_policy()
-    with suppress(Exception):
-        reset_remote_pool()
-    _evict_identity_cache_off_loop(
-        old_users - new_users,
-        cache_roots=(old_cache_root, new_cache_root),
-        is_revoked=lambda k: k not in _configured_user_keys(core_config_module.config.serve),
-    )
-
-    return ConfigReloadOutcome(
-        applied=True,
-        keys_added=tuple(sorted(key_id(k) for k in new_users - old_users)),
-        keys_removed=tuple(sorted(key_id(k) for k in old_users - new_users)),
-        devices_added=tuple(sorted(new_devices - old_devices)),
-        devices_removed=tuple(sorted(old_devices - new_devices)),
-    )
-
-
 class ServerRuntime:
     """Deep shared runtime coordinator owning config prep, hot-reload, CDM state, and lifecycle."""
+
+    reload_lock: threading.RLock = _CONFIG_RELOAD_LOCK
 
     def __init__(
         self,
@@ -992,6 +952,9 @@ class ServerRuntime:
         self._startup_yaml_remote_only: bool = bool(raw_serve.get("remote_only", False))
         self._raw_serve: dict[str, Any] = raw_serve
 
+        effective_strict_startup = False if options.headless else strict_startup
+        effective_sync_live = False if options.headless else sync_live_config
+
         try:
             prepared = prepare_serve_config(
                 self._raw_serve,
@@ -1005,12 +968,12 @@ class ServerRuntime:
                 remote_only_override=options.remote_only,
                 explicit_wvd_devices=options.explicit_wvd_devices,
                 explicit_prd_devices=options.explicit_prd_devices,
-                validate=True,
-                log_policies=log_policies,
+                validate=not options.headless,
+                log_policies=log_policies and not options.headless,
                 logger=self._logger,
             )
         except ValueError as exc:
-            if strict_startup:
+            if effective_strict_startup:
                 raise
             self._logger.error("Invalid serve configuration at startup: %s", exc)
             prepared = prepare_serve_config(
@@ -1030,7 +993,7 @@ class ServerRuntime:
                 logger=self._logger,
             )
 
-        if sync_live_config and not self._explicit_serve and isinstance(core_config_module.config.serve, dict):
+        if effective_sync_live and not self._explicit_serve and isinstance(core_config_module.config.serve, dict):
             _sync_serve_policy_fields(
                 core_config_module.config.serve,
                 wvd_devices=prepared.wvd_devices,
@@ -1042,6 +1005,9 @@ class ServerRuntime:
         self._playready_config: dict[str, Any] = prepared.playready_config
         self._remote_only: bool = prepared.remote_only
         self._startup_refresh_interval: int = prepared.refresh_interval
+        self._startup_max_concurrent_downloads: int = configured_max_concurrent_downloads(
+            self._raw_serve, core_config_module.config
+        )
         self._widevine_enabled: bool = (
             False
             if self._remote_only
@@ -1071,6 +1037,44 @@ class ServerRuntime:
         self._root: web.Application | None = None
         self._playready_app: web.Application | None = None
         self._dashboard_app: web.Application | None = None
+        self._services_reload_pending: bool = False
+        self._async_reload_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._async_locks_guard = threading.Lock()
+
+    @classmethod
+    def standalone(
+        cls,
+        *,
+        strict_devices: bool = True,
+        require_api_secret: bool = False,
+        validate_server_accounts: bool = True,
+        logger: logging.Logger | None = None,
+    ) -> ServerRuntime:
+        """Create a headless runtime coordinator for EmbeddedEngine instances without an attached aiohttp app."""
+        return cls(
+            ServerRuntimeOptions(
+                no_key=False,
+                require_api_secret=require_api_secret,
+                validate_server_accounts=validate_server_accounts,
+                strict_devices=strict_devices,
+                headless=True,
+            ),
+            logger=logger,
+            strict_startup=False,
+            sync_live_config=False,
+        )
+
+    def async_reload_lock(self) -> asyncio.Lock:
+        """Return the per-event-loop ``asyncio.Lock`` serializing async Engine reloads."""
+        loop = asyncio.get_running_loop()
+        with self._async_locks_guard:
+            lock = self._async_reload_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._async_reload_locks[loop] = lock
+            return lock
 
     @classmethod
     def for_existing_app(
@@ -1206,24 +1210,42 @@ class ServerRuntime:
             if isinstance(engine, EmbeddedEngine):
                 engine.configure_hooks(relay_stop=self._relay_stop, server_runtime=self)
 
-    def check_reload_topology(
+    def _classify_reload_topology(
         self,
         candidate_config: Any | None = None,
         *,
         prepared: PreparedServeConfig | None = None,
-    ) -> list[str]:
-        """Return startup-only mount/task changes that require a process restart."""
+        deferred_transitions_only: bool = False,
+    ) -> tuple[list[str], list[str]]:
+        """Classify startup-only topology changes into ``(blocking, deferred_mounts)``.
+
+        ``blocking`` changes cannot be applied safely without a process restart (they abort the reload
+        and keep the running config). ``deferred_mounts`` indicate optional CDM HTTP endpoints that were
+        not mounted at startup: the config itself can still be applied live for local jobs while
+        informing callers that a restart is needed to expose the new HTTP CDM routes. When
+        ``deferred_transitions_only`` is True, deferred-mount notices fire only on the reload that
+        introduces the first WVD/PRD device rather than nagging on every later unrelated save.
+        """
+        if self._options.headless:
+            return [], []
         cfg_obj = core_config_module.config if candidate_config is None else candidate_config
         if self._explicit_serve:
             fresh_raw = dict(prepared.serve if prepared is not None else self._raw_serve)
         else:
             fresh_raw = dict(prepared.serve if prepared is not None else (cfg_obj.serve or {}))
-        reasons: list[str] = []
+        blocking: list[str] = []
+        deferred: list[str] = []
 
         if bool(fresh_raw.get("remote_only", False)) != self._startup_yaml_remote_only:
-            reasons.append("serve.remote_only")
+            blocking.append("serve.remote_only")
         if parse_refresh_interval(fresh_raw, logger=self._logger) != self._startup_refresh_interval:
-            reasons.append("serve.services_refresh_interval")
+            blocking.append("serve.services_refresh_interval")
+        if (
+            not self._options.cdm_only
+            and not self._remote_only
+            and configured_max_concurrent_downloads(fresh_raw, cfg_obj) != self._startup_max_concurrent_downloads
+        ):
+            blocking.append("serve.max_concurrent_downloads")
         if (
             not self._options.cdm_only
             and self._root is not None
@@ -1235,9 +1257,9 @@ class ServerRuntime:
             raw_dirs = cfg_obj.directories.services
             dirs_list = raw_dirs if isinstance(raw_dirs, list) else [raw_dirs]
             if any(isinstance(entry, str) and is_repo_spec(entry) for entry in dirs_list):
-                reasons.append("directories.services (periodic git repo refresh task)")
+                blocking.append("directories.services (periodic git repo refresh task)")
         if not self._dashboard_mounted and dashboard_key(fresh_raw):
-            reasons.append("serve.dashboard.key (dashboard off at startup)")
+            blocking.append("serve.dashboard.key (dashboard off at startup)")
 
         if not self._remote_only:
             if prepared is not None:
@@ -1256,14 +1278,31 @@ class ServerRuntime:
                     cfg_obj.directories.prds,
                     "*.prd",
                 )
-            if self._options.serve_widevine is not False and cand_wvds and not self._widevine_mounted:
-                reasons.append("Widevine CDM endpoints (first WVD device added)")
+            wvd_first_added = not deferred_transitions_only or not self._prepared.wvd_devices
+            prd_first_added = not deferred_transitions_only or not self._prepared.prd_devices
+            if (
+                self._options.serve_widevine is not False
+                and cand_wvds
+                and not self._widevine_mounted
+                and wvd_first_added
+            ):
+                deferred.append("Widevine CDM endpoints (first WVD device added)")
             if self._options.serve_playready is not False:
-                if cand_prds and not self._playready_mounted:
-                    reasons.append("PlayReady CDM endpoints (first PRD device added)")
+                if cand_prds and not self._playready_mounted and prd_first_added:
+                    deferred.append("PlayReady CDM endpoints (first PRD device added)")
                 elif self._options.restart_on_last_playready_removed and not cand_prds and self._playready_mounted:
-                    reasons.append("playready_devices (last PRD device removed)")
-        return reasons
+                    blocking.append("playready_devices (last PRD device removed)")
+        return blocking, deferred
+
+    def check_reload_topology(
+        self,
+        candidate_config: Any | None = None,
+        *,
+        prepared: PreparedServeConfig | None = None,
+    ) -> list[str]:
+        """Return startup-only mount/task changes that require a process restart."""
+        blocking, deferred = self._classify_reload_topology(candidate_config, prepared=prepared)
+        return [*blocking, *deferred]
 
     def _swap_runtime_state(self, prepared: PreparedServeConfig) -> tuple[set[str], set[str], set[str], set[str]]:
         old_users = set(self._serve_config.get("users") or {})
@@ -1276,7 +1315,9 @@ class ServerRuntime:
         new_serve_cfg = dict(prepared.serve_config)
         # Preserve pywidevine post-_startup {stem: Path} device mapping without clearing keys mid-flight.
         if isinstance(self._serve_config.get("devices"), dict):
-            wvd_active = prepared.wvd_devices if self._options.serve_widevine is not False else ()
+            wvd_active = (
+                prepared.wvd_devices if not self._remote_only and self._options.serve_widevine is not False else ()
+            )
             new_serve_cfg["devices"] = _device_map(wvd_active)
         for stale_key in set(self._serve_config) - set(new_serve_cfg):
             self._serve_config.pop(stale_key, None)
@@ -1293,8 +1334,11 @@ class ServerRuntime:
         if self._playready_app is not None:
             pr_cfg = self._playready_app["config"]
             pr_cfg["users"] = prepared.playready_config["users"]
+            prd_active = (
+                prepared.prd_devices if not self._remote_only and self._options.serve_playready is not False else ()
+            )
             pr_cfg["devices"] = (
-                _device_map(prepared.prd_devices)
+                _device_map(prd_active)
                 if isinstance(pr_cfg.get("devices"), dict)
                 else list(prepared.playready_config["devices"])
             )
@@ -1319,22 +1363,39 @@ class ServerRuntime:
         exception from it propagates and leaves the running config in place.
         """
         active_log = logger or self._logger
-        raw_serve = candidate_config.serve
-        if raw_serve is not None and not isinstance(raw_serve, dict):
-            err = "serve must be a mapping"
-            active_log.error("Config reload rejected, keeping the running config: %s", err)
-            return ConfigReloadOutcome(applied=False, error=err)
-        disk_serve: dict[str, Any] = {} if raw_serve is None else raw_serve
-        candidate_config.serve = disk_serve
+        with _CONFIG_RELOAD_LOCK:
+            raw_serve = candidate_config.serve
+            if raw_serve is not None and not isinstance(raw_serve, dict):
+                err = "serve must be a mapping"
+                active_log.error("Config reload rejected, keeping the running config: %s", err)
+                return ConfigReloadOutcome(applied=False, error=err)
+            disk_serve: dict[str, Any] = {} if raw_serve is None else raw_serve
+            candidate_config.serve = disk_serve
 
-        effective_serve = (
-            copy.deepcopy(self._explicit_serve_source) if self._explicit_serve_source is not None else disk_serve
-        )
-        try:
-            if self._explicit_serve:
-                # Validate candidate disk serve too so malformed YAML is still rejected.
-                prepare_serve_config(
-                    disk_serve,
+            effective_serve = (
+                copy.deepcopy(self._explicit_serve_source) if self._explicit_serve_source is not None else disk_serve
+            )
+            try:
+                if self._explicit_serve:
+                    # Validate candidate disk serve too so malformed YAML is still rejected.
+                    prepare_serve_config(
+                        disk_serve,
+                        app_config=candidate_config,
+                        no_key=self._options.no_key,
+                        require_api_secret=self._options.require_api_secret,
+                        validate_accounts=self._options.validate_server_accounts,
+                        resolve_candidate_services=resolve_candidate_services,
+                        candidate_services=candidate_services,
+                        strict_devices=self._options.strict_devices,
+                        serve_widevine=self._options.serve_widevine,
+                        serve_playready=self._options.serve_playready,
+                        remote_only_override=self._options.remote_only,
+                        validate=True,
+                        log_policies=False,
+                        logger=active_log,
+                    )
+                prepared = prepare_serve_config(
+                    effective_serve,
                     app_config=candidate_config,
                     no_key=self._options.no_key,
                     require_api_secret=self._options.require_api_secret,
@@ -1345,79 +1406,103 @@ class ServerRuntime:
                     serve_widevine=self._options.serve_widevine,
                     serve_playready=self._options.serve_playready,
                     remote_only_override=self._options.remote_only,
+                    explicit_wvd_devices=self._options.explicit_wvd_devices,
+                    explicit_prd_devices=self._options.explicit_prd_devices,
                     validate=True,
                     log_policies=False,
                     logger=active_log,
                 )
-            prepared = prepare_serve_config(
-                effective_serve,
-                app_config=candidate_config,
-                no_key=self._options.no_key,
-                require_api_secret=self._options.require_api_secret,
-                validate_accounts=self._options.validate_server_accounts,
-                resolve_candidate_services=resolve_candidate_services,
-                candidate_services=candidate_services,
-                strict_devices=self._options.strict_devices,
-                serve_widevine=self._options.serve_widevine,
-                serve_playready=self._options.serve_playready,
-                remote_only_override=self._options.remote_only,
-                explicit_wvd_devices=self._options.explicit_wvd_devices,
-                explicit_prd_devices=self._options.explicit_prd_devices,
-                validate=True,
-                log_policies=False,
-                logger=active_log,
+            except ValueError as exc:
+                err = str(exc).removeprefix("ERROR: ")
+                active_log.error("Config reload rejected, keeping the running config: %s", err)
+                return ConfigReloadOutcome(applied=False, error=err)
+
+            blocking, deferred = self._classify_reload_topology(
+                candidate_config,
+                prepared=prepared,
+                deferred_transitions_only=not resolve_candidate_services,
             )
-        except ValueError as exc:
-            err = str(exc).removeprefix("ERROR: ")
-            active_log.error("Config reload rejected, keeping the running config: %s", err)
-            return ConfigReloadOutcome(applied=False, error=err)
+            if blocking:
+                all_reasons = (*blocking, *deferred)
+                active_log.warning("Config reload skipped, restart to apply: %s", ", ".join(all_reasons))
+                return ConfigReloadOutcome(applied=False, restart_required=all_reasons)
+            services_dirs_changed = (
+                not resolve_candidate_services
+                and not self._options.cdm_only
+                and _service_dir_entries(core_config_module.config) != _service_dir_entries(candidate_config)
+            )
+            if (
+                not resolve_candidate_services
+                and not self._options.cdm_only
+                and (services_dirs_changed or self._services_reload_pending)
+            ):
+                deferred.append("directories.services")
+            if before_apply is not None:
+                before_apply()
 
-        reasons = self.check_reload_topology(candidate_config, prepared=prepared)
-        if reasons:
-            active_log.warning("Config reload skipped, restart to apply: %s", ", ".join(reasons))
-            return ConfigReloadOutcome(applied=False, restart_required=tuple(reasons))
-        if before_apply is not None:
-            before_apply()
+            old_cache_root = Path(core_config_module.config.directories.cache)
+            old_devices = _device_stems(core_config_module.config.serve)
+            old_live_users = _configured_user_keys(core_config_module.config.serve, no_key=self._options.no_key)
+            vars(core_config_module.config).update(vars(candidate_config))
+            if self._explicit_serve:
+                core_config_module.config.serve = dict(prepared.serve)
+            if config_path is not None:
+                core_config_module.config_path = config_path
+            core_config_module.config_load_error = None
+            if resolve_candidate_services:
+                self._services_reload_pending = False
+            elif services_dirs_changed:
+                self._services_reload_pending = True
+            new_cache_root = Path(core_config_module.config.directories.cache)
 
-        old_cache_root = Path(core_config_module.config.directories.cache)
-        old_devices = _device_stems(core_config_module.config.serve)
-        vars(core_config_module.config).update(vars(candidate_config))
-        if self._explicit_serve:
-            core_config_module.config.serve = dict(prepared.serve)
-        if config_path is not None:
-            core_config_module.config_path = config_path
-        core_config_module.config_load_error = None
-        new_cache_root = Path(core_config_module.config.directories.cache)
+            old_runtime_users, new_runtime_users, _raw_old_devices, new_devices = self._swap_runtime_state(prepared)
+            sync_download_manager_retention(prepared.serve, core_config_module.config)
+            if self._options.headless:
+                old_users = old_live_users
+                new_users = _configured_user_keys(prepared.serve, no_key=self._options.no_key)
 
-        old_users, new_users, _raw_old_devices, new_devices = self._swap_runtime_state(prepared)
-        with suppress(Exception):
-            reset_remote_pool()
-        CATALOGUES.clear()
-        invalidate_internal_policy()
-        _evict_identity_cache_off_loop(
-            old_users - new_users,
-            cache_roots=(old_cache_root, new_cache_root),
-            is_revoked=lambda k: k not in set(self._serve_config.get("users") or {}),
-        )
+                def _is_revoked(key: str) -> bool:
+                    return key not in _configured_user_keys(
+                        core_config_module.config.serve, no_key=self._options.no_key
+                    )
+            else:
+                old_users = old_runtime_users
+                new_users = new_runtime_users
 
-        keys_added = tuple(sorted(key_id(k) for k in new_users - old_users))
-        keys_removed = tuple(sorted(key_id(k) for k in old_users - new_users))
-        devices_added = tuple(sorted(new_devices - old_devices))
-        devices_removed = tuple(sorted(old_devices - new_devices))
-        active_log.info(
-            "Config reloaded: keys added %s, removed %s; devices added %s, removed %s",
-            list(keys_added),
-            list(keys_removed),
-            list(devices_added),
-            list(devices_removed),
-        )
-        return ConfigReloadOutcome(
-            applied=True,
-            keys_added=keys_added,
-            keys_removed=keys_removed,
-            devices_added=devices_added,
-            devices_removed=devices_removed,
-        )
+                def _is_revoked(key: str) -> bool:
+                    return key not in set(self._serve_config.get("users") or {})
+
+            with suppress(Exception):
+                reset_remote_pool()
+            CATALOGUES.clear()
+            invalidate_internal_policy()
+            _evict_identity_cache_off_loop(
+                old_users - new_users,
+                cache_roots=(old_cache_root, new_cache_root),
+                is_revoked=_is_revoked,
+            )
+
+            keys_added = tuple(sorted(key_id(k) for k in new_users - old_users))
+            keys_removed = tuple(sorted(key_id(k) for k in old_users - new_users))
+            devices_added = tuple(sorted(new_devices - old_devices))
+            devices_removed = tuple(sorted(old_devices - new_devices))
+            if deferred:
+                active_log.warning("Config reloaded; restart to apply: %s", ", ".join(deferred))
+            active_log.info(
+                "Config reloaded: keys added %s, removed %s; devices added %s, removed %s",
+                list(keys_added),
+                list(keys_removed),
+                list(devices_added),
+                list(devices_removed),
+            )
+            return ConfigReloadOutcome(
+                applied=True,
+                restart_required=tuple(deferred),
+                keys_added=keys_added,
+                keys_removed=keys_removed,
+                devices_added=devices_added,
+                devices_removed=devices_removed,
+            )
 
     def reload_from_path(
         self,
@@ -1427,61 +1512,87 @@ class ServerRuntime:
     ) -> ConfigReloadOutcome:
         """Read ``downstream.yaml`` from disk and apply an atomic hot-reload."""
         active_log = logger or self._logger
-        path = config_path if config_path is not None else core_config_module.config_path
-        try:
-            if not path:
-                raise ValueError("no config file found")
-            fresh = core_config_module.Config.from_yaml(path)
-        except (Exception, SystemExit) as exc:
-            err = str(exc).removeprefix("ERROR: ")
-            active_log.error("Config reload rejected, keeping the running config: %s", err)
-            return ConfigReloadOutcome(applied=False, error=err)
-        return self.apply_config_reload(fresh, config_path=path, logger=active_log)
+        with _CONFIG_RELOAD_LOCK:
+            path = (
+                Path(config_path)
+                if config_path is not None
+                else (core_config_module.config_path or core_config_module.get_config_path())
+            )
+            try:
+                if not path:
+                    raise ValueError("no config file found")
+                fresh = core_config_module.Config.from_yaml(path)
+            except (Exception, SystemExit) as exc:
+                err = str(exc).removeprefix("ERROR: ")
+                active_log.error("Config reload rejected, keeping the running config: %s", err)
+                return ConfigReloadOutcome(applied=False, error=err)
+            return self.apply_config_reload(fresh, config_path=path, logger=active_log)
 
-    def sync_live_serve_config(self, *, logger: logging.Logger | None = None) -> ConfigReloadOutcome:
+    def sync_live_serve_config(
+        self,
+        *,
+        check_topology: bool = False,
+        clear_caches: bool = False,
+        logger: logging.Logger | None = None,
+    ) -> ConfigReloadOutcome:
         """Re-sync runtime auth/CDM dicts from the current in-memory ``config.serve`` and evict revoked keys."""
         active_log = logger or self._logger
-        fresh_raw = (
-            copy.deepcopy(self._explicit_serve_source)
-            if self._explicit_serve_source is not None
-            else dict(core_config_module.config.serve or {})
-        )
-        prepared = prepare_serve_config(
-            fresh_raw,
-            app_config=core_config_module.config,
-            no_key=self._options.no_key,
-            require_api_secret=False,
-            validate_accounts=False,
-            strict_devices=False,
-            serve_widevine=self._options.serve_widevine,
-            serve_playready=self._options.serve_playready,
-            remote_only_override=self._options.remote_only,
-            explicit_wvd_devices=self._options.explicit_wvd_devices,
-            explicit_prd_devices=self._options.explicit_prd_devices,
-            validate=False,
-            log_policies=False,
-            logger=active_log,
-        )
-        if not self._explicit_serve and isinstance(core_config_module.config.serve, dict):
-            _sync_serve_policy_fields(
-                core_config_module.config.serve,
-                wvd_devices=prepared.wvd_devices,
-                prd_devices=prepared.prd_devices,
+        with _CONFIG_RELOAD_LOCK:
+            fresh_raw = (
+                copy.deepcopy(self._explicit_serve_source)
+                if self._explicit_serve_source is not None
+                else dict(core_config_module.config.serve or {})
             )
-        old_users, new_users, old_devices, new_devices = self._swap_runtime_state(prepared)
-        invalidate_internal_policy()
-        _evict_identity_cache_off_loop(
-            old_users - new_users,
-            cache_roots=(Path(core_config_module.config.directories.cache),),
-            is_revoked=lambda k: k not in set(self._serve_config.get("users") or {}),
-        )
-        return ConfigReloadOutcome(
-            applied=True,
-            keys_added=tuple(sorted(key_id(k) for k in new_users - old_users)),
-            keys_removed=tuple(sorted(key_id(k) for k in old_users - new_users)),
-            devices_added=tuple(sorted(new_devices - old_devices)),
-            devices_removed=tuple(sorted(old_devices - new_devices)),
-        )
+            prepared = prepare_serve_config(
+                fresh_raw,
+                app_config=core_config_module.config,
+                no_key=self._options.no_key,
+                require_api_secret=False,
+                validate_accounts=False,
+                strict_devices=False,
+                serve_widevine=self._options.serve_widevine,
+                serve_playready=self._options.serve_playready,
+                remote_only_override=self._options.remote_only,
+                explicit_wvd_devices=self._options.explicit_wvd_devices,
+                explicit_prd_devices=self._options.explicit_prd_devices,
+                validate=False,
+                log_policies=False,
+                logger=active_log,
+            )
+            deferred: list[str] = []
+            if check_topology:
+                blocking, deferred = self._classify_reload_topology(
+                    core_config_module.config, prepared=prepared, deferred_transitions_only=True
+                )
+                if blocking:
+                    all_reasons = (*blocking, *deferred)
+                    active_log.warning("Config reload skipped, restart to apply: %s", ", ".join(all_reasons))
+                    return ConfigReloadOutcome(applied=False, restart_required=all_reasons)
+            if not self._explicit_serve and isinstance(core_config_module.config.serve, dict):
+                _sync_serve_policy_fields(
+                    core_config_module.config.serve,
+                    wvd_devices=prepared.wvd_devices,
+                    prd_devices=prepared.prd_devices,
+                )
+            old_users, new_users, old_devices, new_devices = self._swap_runtime_state(prepared)
+            if clear_caches:
+                CATALOGUES.clear()
+                with suppress(Exception):
+                    reset_remote_pool()
+            invalidate_internal_policy()
+            _evict_identity_cache_off_loop(
+                old_users - new_users,
+                cache_roots=(Path(core_config_module.config.directories.cache),),
+                is_revoked=lambda k: k not in set(self._serve_config.get("users") or {}),
+            )
+            return ConfigReloadOutcome(
+                applied=True,
+                restart_required=tuple(deferred),
+                keys_added=tuple(sorted(key_id(k) for k in new_users - old_users)),
+                keys_removed=tuple(sorted(key_id(k) for k in old_users - new_users)),
+                devices_added=tuple(sorted(new_devices - old_devices)),
+                devices_removed=tuple(sorted(old_devices - new_devices)),
+            )
 
     def install_sighup_reload(self, app: web.Application, *, logger: logging.Logger | None = None) -> None:
         """Register a ``SIGHUP`` handler so ``systemctl reload`` hot-reloads ``downstream.yaml``."""

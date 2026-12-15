@@ -73,7 +73,7 @@ from downstream.web.files import (
 )
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.cdm.inventory import list_routable_device_names, scan_local_devices
-from downstream.downloader.core.engine import Engine, RemoteWorkerEngine, probe_worker
+from downstream.downloader.core.engine import Engine, ReloadResult, RemoteWorkerEngine, probe_worker
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import (
     sync as sonarr_sync,
@@ -5901,14 +5901,24 @@ def remote_unsupported(config: dict) -> list[str]:
 
 async def restart_downloader(request):
     try:
-        await _engine(request).system.reload()
+        result = await _engine(request).system.reload()
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
+    if not result.applied:
+        detail = (
+            "Restart the DownStream server process to apply changes to: " + ", ".join(result.restart_required)
+            if result.restart_required
+            else (result.error or "Could not reload downstream.yaml")
+        )
+        raise web.HTTPBadGateway(text=no_credentials(detail))
     health["downloader"] = {
         **await _run_ui_sync(downloader_health, True),
         "checked": datetime.now(timezone.utc).isoformat(),
     }
-    return web.json_response(health["downloader"])
+    payload = dict(health["downloader"])
+    if result.restart_required:
+        payload["restart_required"] = list(result.restart_required)
+    return web.json_response(payload)
 
 
 # ---- Cookies: Downloader's cookie files, seen and replaced from the page ----
@@ -6356,7 +6366,7 @@ async def cdm_action(request):
         raise web.HTTPRequestEntityTooLarge(cdm.MAX_SIZE, request.content_length or 0, text=cdm.TOO_LARGE) from None
     folder = body["folder"] if "folder" in body else None
 
-    def mutate() -> tuple[cdm.CdmRoute, dict] | None:
+    def mutate() -> tuple[tuple[cdm.CdmRoute, dict] | None, Path]:
         with cdm.ROUTE_LOCK:
             conf, wvds, prds = cdm_paths()
             if action in ("choose", "remote-save", "remote-delete", "route"):
@@ -6414,26 +6424,26 @@ async def cdm_action(request):
                         f"Could not keep downstream.yaml in its history: {no_credentials(e)}",
                         flush=True,
                     )
-            reloaded = True
-            eng = _engine(request)
-            if hasattr(eng, "reload_config"):
-                reloaded = bool(eng.reload_config(conf, loop=loop))
-                if not reloaded:
-                    print(f"In-process reload skipped or failed for {conf}", flush=True)
-            elif hasattr(eng, "invalidate_caches"):
-                eng.invalidate_caches()
-            return saved, reloaded
+            return saved, conf
 
     try:
-        loop = asyncio.get_running_loop()
-        saved, reloaded = await asyncio.to_thread(mutate)
+        saved, conf = await asyncio.to_thread(mutate)
+        try:
+            outcome = await _engine(request).system.reload(config_path=conf, reload_services=False, drain=False)
+        except EngineError as exc:
+            outcome = ReloadResult(applied=False, error=no_credentials(exc))
+        reloaded = outcome.applied
+        if not reloaded:
+            reason = outcome.error or ", ".join(outcome.restart_required) or "unknown reason"
+            print(f"In-process reload skipped or failed for {conf}: {no_credentials(reason)}", flush=True)
+        needs_restart = not reloaded or outcome.needs_restart
         if action == "delete" and not folder:
             await asyncio.to_thread(note_cdm_test, f"{body.get('kind')}:{body.get('name')}", None)
         if saved is not None:
             saved_route, saved_state = saved
             routes = await _run_ui_sync(cdm_routes_payload, saved_state, include_map=True)
             return web.json_response(
-                {**routes, "route": saved_route.to_dict(), **({"restart": True} if not reloaded else {})}
+                {**routes, "route": saved_route.to_dict(), **({"restart": True} if needs_restart else {})}
             )
     except (cdm.CdmError, EngineError) as e:
         raise web.HTTPBadRequest(text=no_credentials(e))
@@ -6441,7 +6451,8 @@ async def cdm_action(request):
         raise web.HTTPBadGateway(
             text=f"Could not save Downloader's files ({no_credentials(e)}). Check that DownStream can write to Downloader's config and CDM folders, then try again."
         )
-    return web.json_response(await _run_ui_sync(cdm_state))
+    state = await _run_ui_sync(cdm_state)
+    return web.json_response({**state, **({"restart": True} if needs_restart else {})})
 
 
 # ---- DownStream's own settings, backed up and restored from the page: the password again ----
@@ -6997,37 +7008,62 @@ def keep_downloader_yaml(old: str) -> None:
         extra.unlink(missing_ok=True)
 
 
-def save_downloader_yaml(path: Path, old: str, new: str, *, loop=None) -> dict:
+def _write_downloader_yaml_file(path: Path, old: str, new: str) -> tuple[Path, bool]:
     """Keep the file as it was, then write the new one (non-destructively migrating legacy engine YAML)."""
     write_path = _writable_downloader_yaml(path)
     keep_downloader_yaml(old)
     write_path.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(write_path, new)
-    broken = yaml_problem(old)  # saving over a broken file is how it gets fixed
-    before, after = (
-        {} if broken else yaml.safe_load(old) or {},
-        yaml.safe_load(new) or {},
-    )
-    reloaded = True
-    eng = sonarr_sync.async_engine()
-    if hasattr(eng, "reload_config"):
-        reloaded = bool(eng.reload_config(write_path, loop=loop))
-        if not reloaded:
-            print(f"In-process reload skipped or failed for {write_path}", flush=True)
-    elif hasattr(eng, "invalidate_caches"):
-        eng.invalidate_caches()
-    return {
+    return write_path, bool(yaml_problem(old))  # saving over a broken file is how it gets fixed
+
+
+def _build_yaml_save_response(
+    write_path: Path,
+    new: str,
+    outcome: ReloadResult,
+    *,
+    broken_before: bool,
+) -> dict:
+    reloaded = outcome.applied
+    if not reloaded:
+        reason = outcome.error or ", ".join(outcome.restart_required) or "unknown reason"
+        print(f"In-process reload skipped or failed for {write_path}: {no_credentials(reason)}", flush=True)
+    payload: dict = {
         "saved": True,
         "base": fingerprint(new),
         "versions": config_versions(),
         "reloaded": reloaded,
-        "restart": (
-            bool(broken)
-            or not reloaded
-            or before.get("serve") != after.get("serve")
-            or before.get("directories") != after.get("directories")
-        ),
-    }  # what serve runs with is unknown then
+        "restart": bool(broken_before) or not reloaded or outcome.needs_restart,
+    }
+    if outcome.error:
+        payload["reload_error"] = no_credentials(outcome.error)
+    return payload
+
+
+async def _reload_config_async(eng: Engine, config_path: Path) -> ReloadResult:
+    try:
+        return await eng.system.reload(config_path=config_path, reload_services=False, drain=False)
+    except EngineError as exc:
+        return ReloadResult(applied=False, error=no_credentials(exc))
+
+
+def _reload_config_sync(eng: Engine, config_path: Path) -> ReloadResult:
+    """Invoke ``Engine.system.reload(config_path=..., reload_services=False, drain=False)`` from sync callers."""
+    coro = _reload_config_async(eng, config_path)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def save_downloader_yaml(path: Path, old: str, new: str, *, engine: Engine | None = None) -> dict:
+    """Keep the file as it was, write the new one, and reload through ``Engine.system``."""
+    write_path, broken_before = _write_downloader_yaml_file(path, old, new)
+    eng = engine if engine is not None else sonarr_sync.async_engine()
+    outcome = _reload_config_sync(eng, write_path)
+    return _build_yaml_save_response(write_path, new, outcome, broken_before=broken_before)
 
 
 DOWNLOADER_SETTINGS_SCALARS: dict[str, tuple[str, object]] = {
@@ -7112,9 +7148,7 @@ async def downloader_settings(request):
     edits = body.get("settings") if isinstance(body.get("settings"), dict) else {}
     serve_edits = body.get("serve") if isinstance(body.get("serve"), dict) else {}
 
-    loop = asyncio.get_running_loop()
-
-    def apply_settings() -> dict:
+    def apply_settings() -> tuple[Path, str, bool] | None:
         from io import StringIO
 
         from ruamel.yaml import YAML
@@ -7182,15 +7216,21 @@ async def downloader_settings(request):
             buf = StringIO()
             rt.dump(doc, buf)
             new_text = buf.getvalue()
-            res = (
-                save_downloader_yaml(path, old_text, new_text, loop=loop)
-                if new_text != old_text
-                else {"saved": False, "restart": False}
-            )
-            read_path = _writable_downloader_yaml(path) if res.get("saved") else path
-            return {**_read_downloader_settings(read_path), **res}
+            if new_text == old_text:
+                return None
+            write_path, broken_before = _write_downloader_yaml_file(path, old_text, new_text)
+            return write_path, new_text, broken_before
 
-    return web.json_response(await asyncio.to_thread(apply_settings))
+    written = await asyncio.to_thread(apply_settings)
+    if written is not None:
+        write_path, new_text, broken_before = written
+        outcome = await _reload_config_async(_engine(request), write_path)
+        res = _build_yaml_save_response(write_path, new_text, outcome, broken_before=broken_before)
+        read_path = write_path
+    else:
+        res = {"saved": False, "restart": False}
+        read_path = path
+    return web.json_response({**(await asyncio.to_thread(_read_downloader_settings, read_path)), **res})
 
 
 async def downloader_yaml(request):
@@ -7235,9 +7275,7 @@ async def downloader_yaml(request):
     if len(new) > 1_000_000:
         raise web.HTTPBadRequest(text="That is too large for downstream.yaml")
 
-    loop = asyncio.get_running_loop()
-
-    def save():
+    def save() -> tuple[Path, bool] | dict:
         with cdm.ROUTE_LOCK:
             conflict = (
                 "downstream.yaml changed since you opened it (Services › Devices writes to it too): open it again"
@@ -7253,7 +7291,7 @@ async def downloader_yaml(request):
             if problem := yaml_problem(new):
                 raise web.HTTPBadRequest(text=problem)
             if new != text:
-                return save_downloader_yaml(path, text, new, loop=loop)
+                return _write_downloader_yaml_file(path, text, new)
             return {
                 "saved": False,
                 "base": fingerprint(text),
@@ -7261,7 +7299,12 @@ async def downloader_yaml(request):
                 "restart": False,
             }
 
-    return web.json_response(await asyncio.to_thread(save))
+    saved_file = await asyncio.to_thread(save)
+    if isinstance(saved_file, dict):
+        return web.json_response(saved_file)
+    write_path, broken_before = saved_file
+    outcome = await _reload_config_async(_engine(request), write_path)
+    return web.json_response(_build_yaml_save_response(write_path, new, outcome, broken_before=broken_before))
 
 
 async def allow_proxies(_):

@@ -371,10 +371,21 @@ class LogPage:
 
 @dataclass(frozen=True)
 class ReloadResult:
-    """Outcome of an atomic in-process Engine configuration and Service reload."""
+    """Structured outcome of an atomic Engine configuration (and optional Service) reload."""
 
-    reloaded_at: datetime
+    applied: bool = True
+    reloaded_at: datetime | None = None
     changed_services: tuple[str, ...] = ()
+    restart_required: tuple[str, ...] = ()
+    error: str | None = None
+    keys_added: tuple[str, ...] = ()
+    keys_removed: tuple[str, ...] = ()
+    devices_added: tuple[str, ...] = ()
+    devices_removed: tuple[str, ...] = ()
+
+    @property
+    def needs_restart(self) -> bool:
+        return bool(self.restart_required)
 
 
 # ---- Five cohesive domain sub-interface Protocols + single Engine seam ----
@@ -607,7 +618,14 @@ class SystemOperations(Protocol):
         logger: str | None = None,
         policy: KeyPolicy | None = None,
     ) -> LogPage: ...
-    async def reload(self, *, policy: KeyPolicy | None = None) -> ReloadResult: ...
+    async def reload(
+        self,
+        *,
+        config_path: Path | None = None,
+        reload_services: bool = True,
+        drain: bool = True,
+        policy: KeyPolicy | None = None,
+    ) -> ReloadResult: ...
 
 
 class Engine(Protocol):

@@ -931,7 +931,7 @@ def test_127_in_process_downloader_config_reloads_immediately_without_restart(tm
             assert ok.status == 200, await ok.text()
             assert core_config_module.config.existing_file_policy == "keep_both"
 
-            # 2d. Serve-edit validation, optimistic-lock 409, and reload_config failure branches
+            # 2d. Serve-edit validation, optimistic-lock 409, and Engine.system.reload failure branches
             bad_serve = await client.put(
                 "/api/downloader/settings",
                 json={"serve": {"max_concurrent_downloads": 999}},
@@ -948,22 +948,37 @@ def test_127_in_process_downloader_config_reloads_immediately_without_restart(tm
             other_dir.mkdir()
             other_yaml = other_dir / "downstream.yaml"
             other_yaml.write_text("tag: OTHER\n", encoding="utf8")
-            assert engine.reload_config(other_yaml) is False
+            other_outcome = await engine.system.reload(config_path=other_yaml, reload_services=False, drain=False)
+            assert other_outcome.applied is False
+            assert other_outcome.error
             assert core_config_module.config.tag == "AFTER"
             bad_yaml = tmp_path / "downstream.yaml"
             saved_good = bad_yaml.read_text(encoding="utf8")
             bad_yaml.write_text("existing_file_policy: invalid_policy\n", encoding="utf8")
-            assert engine.reload_config(bad_yaml) is False
+            bad_outcome = await engine.system.reload(config_path=bad_yaml, reload_services=False, drain=False)
+            assert bad_outcome.applied is False
+            assert bad_outcome.error
             assert core_config_module.config.existing_file_policy == "keep_both"
             bad_yaml.write_text(saved_good, encoding="utf8")
 
-            # 3. Serve change reports restart: True and preserves live serve topology
-            live_secret = core_config_module.config.serve.get("api_secret")
+            # 3. Hot-reloadable serve.api_secret applies live; startup-only topology change reports restart: True
             cur = dl_yaml.read_text(encoding="utf8")
             res2 = web_mod.save_downloader_yaml(dl_yaml, cur, cur.replace("api_secret: s", "api_secret: s2"))
-            assert res2["restart"] is True
-            assert res2["reloaded"] is False
-            assert core_config_module.config.serve.get("api_secret") == live_secret
+            assert res2["reloaded"] is True
+            assert res2["restart"] is False
+            assert core_config_module.config.serve.get("api_secret") == "s2"
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "s2"})).status == 200
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "s"})).status == 401
+
+            cur2 = dl_yaml.read_text(encoding="utf8")
+            res3 = web_mod.save_downloader_yaml(
+                dl_yaml,
+                cur2,
+                cur2.replace("api_secret: s2", "api_secret: s3\n  remote_only: true"),
+            )
+            assert res3["restart"] is True
+            assert res3["reloaded"] is False
+            assert core_config_module.config.serve.get("api_secret") == "s2"
 
     import threading
 

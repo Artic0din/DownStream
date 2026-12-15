@@ -47,19 +47,24 @@ class EngineRuntime:
         self.proxy_refused: str = ""
         self.relay_stop: RelayStop = relay_stop if relay_stop is not None else RelayStop()
         self.server_runtime: ServerRuntime | None = server_runtime
-        self._reload_lock: asyncio.Lock | None = None
-        self._reload_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._standalone_server_runtime: ServerRuntime | None = None
         self._relay_cache: tuple[float, list[RelayServices]] = (0.0, [])
         self._relay_cache_generation: int = 0
         self._relay_cache_lock = threading.Lock()
 
+    def active_server_runtime(self) -> ServerRuntime:
+        """Return the attached ServerRuntime or a lazily created headless standalone ServerRuntime."""
+        if self.server_runtime is not None:
+            return self.server_runtime
+        if self._standalone_server_runtime is None:
+            from downstream.downloader.core.server_runtime import ServerRuntime
+
+            self._standalone_server_runtime = ServerRuntime.standalone()
+        return self._standalone_server_runtime
+
     def reload_lock(self) -> asyncio.Lock:
-        """Return an asyncio.Lock bound to the currently running event loop."""
-        loop = asyncio.get_running_loop()
-        if self._reload_lock is None or self._reload_lock_loop is not loop:
-            self._reload_lock = asyncio.Lock()
-            self._reload_lock_loop = loop
-        return self._reload_lock
+        """Return the active ServerRuntime's per-loop asyncio.Lock."""
+        return self.active_server_runtime().async_reload_lock()
 
     def configure_hooks(
         self,
