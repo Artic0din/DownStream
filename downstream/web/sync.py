@@ -351,6 +351,16 @@ CONFIG_STORE = ConfigStore(
     ladders_fn=lambda cfg: ladders(cfg),
 )
 
+
+def _set_default_waiting(value: dict) -> None:
+    global waiting
+    waiting = value
+
+
+def _set_default_active_runs(value: set[str]) -> None:
+    EpisodeRun.active = value
+
+
 COORDINATOR = JobCoordinator(
     data_dir=lambda: DATA,
     config_store=CONFIG_STORE,
@@ -359,7 +369,9 @@ COORDINATOR = JobCoordinator(
     sonarr_client_adapter=_adapt_default_sonarr,
     settings_provider=_default_settings_snapshot,
     active_runs_provider=lambda: EpisodeRun.active,
+    active_runs_setter=_set_default_active_runs,
     waiting_provider=lambda: waiting,
+    waiting_setter=_set_default_waiting,
     timezone_provider=lambda: LOCAL,
     runs_dir=lambda: RUNS_DIR,
     jobs_file=lambda: JOBS_FILE,
@@ -400,14 +412,14 @@ def on_coordinator(coordinator: JobCoordinator | None) -> Iterator[JobCoordinato
 def set_sonarr(client: SonarrClient) -> SonarrClient:
     """Bind the active SonarrClient (live HttpSonarrClient or test FakeSonarr) for scheduler and web callers."""
     global SONARR_CLIENT
-    previous = COORDINATOR.set_sonarr(client)
+    previous = current_coordinator().set_sonarr(client)
     SONARR_CLIENT = COORDINATOR.sonarr
     return previous
 
 
 def set_engine(engine: Engine | SyncEngine) -> SyncEngine:
     """Bind the active Engine (live EmbeddedEngine or test FakeEngine) for scheduler and web callers."""
-    return COORDINATOR.set_engine(engine)
+    return current_coordinator().set_engine(engine)
 
 
 def async_engine(coordinator: JobCoordinator | None = None) -> Engine:

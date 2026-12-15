@@ -3094,15 +3094,25 @@ def test_isolated_backup_offsite_setup_found_and_event_lock_isolation(tmp_path: 
     """Isolated backup, backup_offsite, setup_found, and process_sonarr_events stay isolated from default state."""
     from aiohttp.test_utils import TestClient, TestServer
 
-    from downstream.web import offsite, sync, web
+    from downstream.web import offsite
 
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
     default_coord = sync.COORDINATOR
+    fixture_pw = "iso-fixture-pass"
+    default_coord.config_store.write(
+        {
+            "auth": {"password": web.hash_password(fixture_pw), "secret": "default-backup-secret"},
+            "settings": {"country": "AU", "sonarr_url": "http://default-sonarr.test"},
+            "series": {111: {"service": "RTLP", "title": "default-show"}},
+        }
+    )
     default_offsite_before = default_coord.data_path("backup_offsite.json").exists()
 
     iso_coord = JobCoordinator(data_dir=tmp_path / "iso", engine=FakeEngine())
     iso_coord.config_store.write(
         {
-            "auth": {"password": web.hash_password("iso-pass-123"), "secret": "iso-backup-secret"},
+            "auth": {"password": web.hash_password(fixture_pw), "secret": "iso-backup-secret"},
             "settings": {"country": "AU", "sonarr_url": "http://iso-sonarr.test"},
             "series": {777: {"service": "RTLP", "title": "iso-show"}},
         }
@@ -3120,20 +3130,23 @@ def test_isolated_backup_offsite_setup_found_and_event_lock_isolation(tmp_path: 
 
     monkeypatch.setattr(offsite, "send", fake_send)
 
+    app_default = web.build_app(register_loops=False)
     app_iso = web.build_app(coordinator=iso_coord, register_loops=False)
     app_fresh = web.build_app(coordinator=fresh_coord, register_loops=False)
+    default_cookies = {web.SESSION_COOKIE: web.session_value({"secret": "default-backup-secret"})}
     cookies = {web.SESSION_COOKIE: web.session_value({"secret": "iso-backup-secret"})}
     headers = {"X-DownStream": "1"}
 
     async def exercise() -> None:
         async with (
+            TestClient(TestServer(app_default)) as client_default,
             TestClient(TestServer(app_iso)) as client_iso,
             TestClient(TestServer(app_fresh)) as client_fresh,
         ):
             # 1. /api/backup returns the isolated app's config, not default's.
             r_backup = await client_iso.post(
                 "/api/backup",
-                json={"password": "iso-pass-123"},
+                json={"password": fixture_pw},
                 headers=headers,
                 cookies=cookies,
             )
@@ -3145,7 +3158,7 @@ def test_isolated_backup_offsite_setup_found_and_event_lock_isolation(tmp_path: 
             r_offsite = await client_iso.post(
                 "/api/backup/offsite",
                 json={
-                    "password": "iso-pass-123",
+                    "password": fixture_pw,
                     "settings": {
                         "backup_remote": "webdav",
                         "backup_remote_url": "https://iso-backup.example/dav",
@@ -3163,7 +3176,27 @@ def test_isolated_backup_offsite_setup_found_and_event_lock_isolation(tmp_path: 
             assert iso_coord.data_path("backup_offsite.json").exists()
             assert default_coord.data_path("backup_offsite.json").exists() == default_offsite_before
 
-            # 3. /api/setup/found succeeds on a fresh isolated app even when default is already set up.
+            # 3. /api/setup/found rejects configured default/isolated apps (401 unauth, 403 authed) while succeeding on a fresh app (200).
+            r_default_unauth = await client_default.post(
+                "/api/setup/found",
+                json={"setup_code": web.SETUP_CODE},
+                headers=headers,
+            )
+            assert r_default_unauth.status == 401
+            r_default_refused = await client_default.post(
+                "/api/setup/found",
+                json={"setup_code": web.SETUP_CODE},
+                headers=headers,
+                cookies=default_cookies,
+            )
+            assert r_default_refused.status == 403
+            r_iso_refused = await client_iso.post(
+                "/api/setup/found",
+                json={"setup_code": web.SETUP_CODE},
+                headers=headers,
+                cookies=cookies,
+            )
+            assert r_iso_refused.status == 403
             r_found = await client_fresh.post(
                 "/api/setup/found",
                 json={"setup_code": web.SETUP_CODE},
@@ -3186,3 +3219,112 @@ def test_isolated_backup_offsite_setup_found_and_event_lock_isolation(tmp_path: 
     assert finished.wait(5)
     worker.join(5)
     assert queue.pending() == {}
+
+
+def test_provider_backed_setters_context_rebind_and_create_app_subapp_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Provider-backed setters reject split writes, set_engine/set_sonarr scope to current_coordinator, and create_app propagates to sub-apps."""
+    import hashlib
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from downstream.server import create_app
+    from downstream.web.sonarr import FakeSonarr
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    sync = web.sonarr_sync
+
+    # 1. Provider-backed active_runs/waiting refuse reassignment instead of splitting state.
+    backed_runs: set[str] = {"r1"}
+    backed_waiting: dict[str, dict] = {"w1": {"id": "w1"}}
+    provider_coord = JobCoordinator(
+        data_dir=tmp_path / "provider",
+        active_runs_provider=lambda: backed_runs,
+        waiting_provider=lambda: backed_waiting,
+        engine=FakeEngine(),
+    )
+    with pytest.raises(AttributeError):
+        provider_coord.active_runs = set()
+    with pytest.raises(AttributeError):
+        provider_coord.waiting = {}
+    assert provider_coord.active_runs is backed_runs
+    assert provider_coord.waiting is backed_waiting
+
+    # Default coordinator routes waiting/active_runs setters back into sync globals with no split state.
+    orig_waiting = sync.waiting
+    orig_active = sync.EpisodeRun.active
+    try:
+        replacement_waiting = {"k": {"id": "k"}}
+        replacement_active = {"run-x"}
+        sync.COORDINATOR.waiting = replacement_waiting
+        sync.COORDINATOR.active_runs = replacement_active
+        assert sync.waiting is replacement_waiting
+        assert sync.COORDINATOR.waiting is replacement_waiting
+        assert sync.EpisodeRun.active is replacement_active
+        assert sync.COORDINATOR.active_runs is replacement_active
+    finally:
+        sync.COORDINATOR.waiting = orig_waiting
+        sync.COORDINATOR.active_runs = orig_active
+
+    # 2. set_engine and set_sonarr rebind the active ContextVar coordinator without touching COORDINATOR.
+    default_engine_before = sync.COORDINATOR.engine
+    default_sonarr_before = sync.COORDINATOR.sonarr
+    iso_eng_initial = FakeEngine(services=[{"tag": "INIT", "cli_params": []}])
+    iso_eng_swapped = FakeEngine(
+        services=[{"tag": "ISOONLY", "cli_params": []}],
+        jobs={"iso-job-1": {"job_id": "iso-job-1", "service": "ISOONLY", "status": "completed"}},
+    )
+    iso_sonarr_swapped = FakeSonarr(series=[{"tvdbId": 999, "title": "Iso Only"}])
+    iso_coord = JobCoordinator(data_dir=tmp_path / "iso_ctx", engine=iso_eng_initial)
+
+    with sync.on_coordinator(iso_coord):
+        sync.set_engine(iso_eng_swapped)
+        sync.set_sonarr(iso_sonarr_swapped)
+        assert sync.async_engine() is iso_eng_swapped
+        assert sync.current_coordinator().sonarr is iso_sonarr_swapped
+
+    assert sync.COORDINATOR.engine is default_engine_before
+    assert sync.COORDINATOR.sonarr is default_sonarr_before
+    assert sync.SONARR_CLIENT is default_sonarr_before
+
+    # 3. create_app propagates coordinator and app_engine to every mounted sub-app and serves sub-app routes from them.
+    v1_key = "iso-v1-key-value"
+    dl_key = "iso-dl-key-value"
+    iso_coord.config_store.write(
+        {
+            "auth": {
+                "password": web.hash_password("iso-fixture-pass"),
+                "secret": "iso-create-app-secret",
+                "api_key": hashlib.sha256(v1_key.encode()).hexdigest(),
+            },
+            "settings": {"country": "AU"},
+        }
+    )
+    app = create_app(
+        ui_routes=web.UI_ROUTES,
+        v1_routes=web.V1_ROUTES,
+        ui_middlewares=(web.same_origin_only, web.password_required),
+        v1_middlewares=(web.same_origin_only, web.password_required),
+        ui_security_headers=web.security_headers,
+        coordinator=iso_coord,
+        app_engine=iso_eng_swapped,
+        serve_cfg={"api_secret": dl_key},
+    )
+    assert app["_coordinator"] is iso_coord
+    assert app._subapps
+    for sub in app._subapps:
+        assert sub.get("_coordinator") is iso_coord
+        assert sub.get("_explicit_engine") is iso_eng_swapped
+        assert sub.get("engine") is iso_eng_swapped
+
+    async def exercise() -> None:
+        async with TestClient(TestServer(app)) as client:
+            r_v1 = await client.get("/api/v1/status", headers={"X-Api-Key": v1_key})
+            assert r_v1.status == 200
+            r_jobs = await client.get("/api/download/jobs", headers={"X-Secret-Key": dl_key})
+            assert r_jobs.status == 200
+            jobs_body = await r_jobs.json()
+            assert [j["job_id"] for j in jobs_body["jobs"]] == ["iso-job-1"]
+
+    asyncio.run(exercise())

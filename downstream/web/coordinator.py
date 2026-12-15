@@ -226,7 +226,9 @@ class JobCoordinator:
         engine_hook: tuple[Callable[[], SyncEngine], Callable[[SyncEngine], None]] | None = None,
         settings_provider: Callable[[], SettingsSnapshot] | None = None,
         active_runs_provider: Callable[[], set[str]] | None = None,
+        active_runs_setter: Callable[[set[str]], None] | None = None,
         waiting_provider: Callable[[], dict[Any, Any]] | None = None,
+        waiting_setter: Callable[[dict[Any, Any]], None] | None = None,
         capacity_limit: int = DEFAULT_ASKED_AT_ONCE,
     ) -> None:
         self._data_dir = data_dir
@@ -239,7 +241,9 @@ class JobCoordinator:
         self._engine_hook = engine_hook
         self._settings_provider = settings_provider
         self._active_runs_provider = active_runs_provider
+        self._active_runs_setter = active_runs_setter
         self._waiting_provider = waiting_provider
+        self._waiting_setter = waiting_setter
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._timezone_provider = timezone_provider
         self._sonarr_lock = threading.Lock()
@@ -340,6 +344,11 @@ class JobCoordinator:
 
     @active_runs.setter
     def active_runs(self, value: set[str]) -> None:
+        if self._active_runs_setter is not None:
+            self._active_runs_setter(value)
+            return
+        if self._active_runs_provider is not None:
+            raise AttributeError("active_runs is provider-backed; mutate the returned set in place")
         self._active_runs = value
 
     @property
@@ -350,6 +359,11 @@ class JobCoordinator:
 
     @waiting.setter
     def waiting(self, value: dict[Any, Any]) -> None:
+        if self._waiting_setter is not None:
+            self._waiting_setter(value)
+            return
+        if self._waiting_provider is not None:
+            raise AttributeError("waiting is provider-backed; mutate the returned dict in place")
         self._waiting = value
 
     def runs_dir(self) -> Path:
