@@ -225,7 +225,12 @@ async def retry_download_job_handler(job_id: str, request: web.Request | None = 
 @api_handler
 async def retry_download_job(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/download/jobs/{job_id}/retry``."""
-    return await retry_download_job_handler(request.match_info["job_id"], request)
+    job_id = request.match_info["job_id"]
+    started = await request_engine(request).jobs.retry(
+        job_id,
+        policy=auth_policy.request_policy(request),
+    )
+    return web.json_response(started.to_dict(), status=202)
 
 
 async def prioritize_download_job_handler(job_id: str, request: web.Request | None = None) -> web.Response:

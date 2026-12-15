@@ -576,6 +576,8 @@ class AttemptObservation:
     status: AttemptStatus
     failure: FailureClassification | None = None
     attempt_id: str | None = None
+    service: str | None = field(default=None, compare=False)
+    wanted: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)

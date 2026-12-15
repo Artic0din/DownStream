@@ -81,6 +81,7 @@ import unicodedata
 import uuid
 import time
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -119,7 +120,7 @@ from downstream.web.config_store import (
     ConfigStore,
 )
 from downstream.web.coordinator import RETRY_FIRST as RETRY_FIRST
-from downstream.web.coordinator import JobCoordinator
+from downstream.web.coordinator import JobCoordinator, StartReservation
 from downstream.web.files import fsync_directory, no_credentials, read_json, write_atomic
 from downstream.web.push import Push
 
@@ -1151,16 +1152,33 @@ def with_job_options(show: dict, batch: str | None, *, coordinator: JobCoordinat
     return with_options(show, current_coordinator(coordinator).get_job_options(batch))
 
 
+def _show_option_layers(show: Mapping[str, object]) -> tuple[Mapping[str, object] | None, ...]:
+    """Return preserved ordered flag layers when ``show['options']`` matches its merged snapshot."""
+    if isinstance(layers := show.get("_option_layers"), tuple) and show.get("options") == show.get(
+        "_option_layers_merged"
+    ):
+        return layers
+    raw = show.get("options")
+    return (raw if isinstance(raw, Mapping) else None,)
+
+
 def with_options(show: dict, extra: dict | None) -> dict:
     """The series with these options over its own: {"options", "service_options"} (false or "" turns one off)."""
     if not extra:
         return show
+    if extra_opts := extra.get("options"):
+        layers = (*_show_option_layers(show), extra_opts)
+        merged_opts = options.merge_flag_layers(*layers, clear_opposite_proxy=True)
+        option_fields: dict[str, object] = {
+            "options": merged_opts,
+            "_option_layers": layers,
+            "_option_layers_merged": merged_opts,
+        }
+    else:
+        option_fields = {}
     return {
         **show,
-        "options": {
-            **options.drop_legacy_explicit_empty_blanks(show.get("options")),
-            **options.drop_legacy_explicit_empty_blanks(extra.get("options")),
-        },
+        **option_fields,
         "service_options": {
             **(show.get("service_options") or {}),
             **(extra.get("service_options") or {}),
@@ -1195,9 +1213,23 @@ def stopping_worker(record: dict) -> bool:
     return record.get("status") == "cancelled" and "completed_time" in record and not record["completed_time"]
 
 
+def _extract_job_wanted(record: Mapping[str, object]) -> tuple[str, ...]:
+    """Extract normalized ``wanted`` selector strings from a backend job record."""
+    params = record.get("parameters")
+    wanted = params.get("wanted") if isinstance(params, Mapping) else None
+    if isinstance(wanted, (list, tuple)):
+        return tuple(w for w in wanted if isinstance(w, str) and w)
+    if isinstance(wanted, str) and (stripped := wanted.strip()):
+        return (stripped,)
+    return ()
+
+
 def observe_attempt(record: dict, attempt_id: str) -> jobs.AttemptObservation:
+    raw_service = record.get("service")
+    service = raw_service if isinstance(raw_service, str) and raw_service else None
+    wanted = _extract_job_wanted(record)
     if stopping_worker(record):
-        return jobs.AttemptObservation("downloading", attempt_id=attempt_id)
+        return jobs.AttemptObservation("downloading", attempt_id=attempt_id, service=service, wanted=wanted)
     status: object = record.get("status")
     match status:
         case "failed":
@@ -1214,9 +1246,9 @@ def observe_attempt(record: dict, attempt_id: str) -> jobs.AttemptObservation:
                 phase=str(record.get("phase") or ""),
                 stage=str(record.get("stage") or ""),
             )
-            return jobs.AttemptObservation(status, failure, attempt_id)
+            return jobs.AttemptObservation(status, failure, attempt_id, service=service, wanted=wanted)
         case "queued" | "downloading" | "completed" | "cancelled":
-            return jobs.AttemptObservation(status, attempt_id=attempt_id)
+            return jobs.AttemptObservation(status, attempt_id=attempt_id, service=service, wanted=wanted)
         case _:
             return jobs.AttemptObservation("unreachable")
 
@@ -3671,6 +3703,9 @@ def follow_job(
         trace(f"engine took it as job {job_id}")
     if run:  # what Activity's Stop button cancels; the figures, this job's from now (an ended try's: not cancelled)
         run.card["job_id"], run.card["live"] = job_id, {}
+        if not followed:
+            run.card.pop("reported_wanted", None)
+            run.card.pop("reported_service", None)
         run.save()
     last_status, line, saved = None, "", ""
     seen: dict[str, float] = {}  # serve lists only the tracks downloading now: keep the others
@@ -3922,6 +3957,8 @@ def follow_job(
         time.sleep(poll)
     if work is not None:
         work_claimed.pop(work, None)
+    if run:
+        _record_reported_job(run, job)
     if status != "completed":
         if isinstance(run, EpisodeRun):
             run.ended_attempt = job_id
@@ -4128,6 +4165,47 @@ def reconcile_unconfirmed_pause(run: EpisodeRun, batch: str) -> str | None:
     if current_child.state in jobs.TERMINAL_CHILD_STATES:
         raise JobFailed("Stopped before it started", "cancelled")
     return current_child.attempt_job_id
+
+
+def _record_reported_job(run: object, job: Mapping[str, object]) -> None:
+    """Record the downloader job's service and wanted selector on ``run.card``."""
+    card = getattr(run, "card", None)
+    if not isinstance(card, dict):
+        return
+    if reported_wanted := list(_extract_job_wanted(job)):
+        card["reported_wanted"] = reported_wanted
+    else:
+        card.pop("reported_wanted", None)
+    reported_service = job.get("service")
+    if isinstance(reported_service, str) and reported_service:
+        card["reported_service"] = reported_service
+    else:
+        card.pop("reported_service", None)
+
+
+def _resumed_output_target(show: dict, service_sxxeyy: str, card: Mapping[str, object]) -> tuple[dict, str, str]:
+    """Return ``(show, selector, service)`` recorded for a resumed attempt, or fall back to primary."""
+    reported_wanted = card.get("reported_wanted")
+    resumed_selector = (
+        reported_wanted[0]
+        if isinstance(reported_wanted, list) and reported_wanted and isinstance(reported_wanted[0], str)
+        else service_sxxeyy
+    )
+    reported_service = card.get("reported_service")
+    if (
+        isinstance(reported_service, str)
+        and reported_service
+        and reported_service != show.get("service")
+        and (alt := fallback_show(show))
+        and alt.get("service") == reported_service
+    ):
+        resumed_show = alt
+    else:
+        resumed_show = show
+    resumed_service = (
+        reported_service if isinstance(reported_service, str) and reported_service else resumed_show["service"]
+    )
+    return resumed_show, resumed_selector, resumed_service
 
 
 def run_job_retrying(
@@ -4811,11 +4889,12 @@ def stacked(show: dict, config: dict) -> tuple[dict, dict]:
     """The options for this series: the defaults, then the service's, then the series' own;
     each level overrides the one before for the same flag."""
     service = (config.get("service_defaults") or {}).get(show["service"]) or {}
-    dl = {
-        **options.drop_legacy_explicit_empty_blanks(config.get("defaults")),
-        **options.drop_legacy_explicit_empty_blanks(service.get("options")),
-        **options.drop_legacy_explicit_empty_blanks(show.get("options")),
-    }
+    dl = options.merge_flag_layers(
+        config.get("defaults"),
+        service.get("options"),
+        *_show_option_layers(show),
+        clear_opposite_proxy=True,
+    )
     own = {
         **(service.get("service_options") or {}),
         **(show.get("service_options") or {}),
@@ -4975,11 +5054,7 @@ def title_key(text: str) -> str:
     return re.sub(r"^the ", "", t)
 
 
-def _drop_yaml_proxy(value) -> bool:
-    try:
-        return urlparse(str(value)).username == "***"
-    except ValueError:
-        return True
+_drop_yaml_proxy = options.is_unusable_yaml_proxy
 
 
 def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -> dict:
@@ -4994,81 +5069,15 @@ def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -
         dl_config = {}
     except (requests.RequestException, ValueError, KeyError):
         dl_config = {}
-    specs = options.dl_specs()
-    by_flag = {s["flag"]: s.get("name") or options.name_of(s["flag"]) for s in specs} | {
-        s["short"]: s.get("name") or options.name_of(s["flag"]) for s in specs if s.get("short")
-    }
-    wanted = ("profile", "proxy", "no_proxy", "remote", "server")
-    yaml_wanted = ("profile", "proxy", "no_proxy")
-    yaml_global_raw = {k: v for k, v in dl_config.items() if not isinstance(v, dict)}
-    yaml_service_raw = dl_config.get(show["service"]) if isinstance(dl_config.get(show["service"]), dict) else {}
-    params: dict[str, object] = {}
-    proxy_winner: str | None = None
-    for raw in (yaml_global_raw, yaml_service_raw):
-        converted = {k: v for k, v in options.from_dl_config(raw, "").items() if k in yaml_wanted}
-        layer_no_proxy = bool(converted.get("no_proxy"))
-        layer_proxy = False
-        for k in yaml_wanted:
-            if k in raw and raw[k] in (None, False, ""):
-                params.pop(k, None)
-                continue
-            if k not in converted:
-                continue
-            if k == "proxy":
-                if _drop_yaml_proxy(converted[k]):
-                    params.pop("proxy", None)
-                    continue
-                if layer_no_proxy:
-                    continue
-                layer_proxy = True
-            elif k == "no_proxy" and not converted[k]:
-                params.pop("no_proxy", None)
-                continue
-            params[k] = converted[k]
-        if layer_no_proxy:
-            proxy_winner = "no_proxy"
-        elif layer_proxy:
-            proxy_winner = "proxy"
     service_opts = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("options") or {}
-    for layer in (
-        config.get("defaults") or {},
-        service_opts,
-        show.get("options") or {},
-    ):
-        if not isinstance(layer, dict):
-            continue
-        layer_by_name: dict[str, tuple[str, object]] = {}
-        for flag, value in layer.items():
-            name = by_flag.get(flag) or options.name_of(flag)
-            if name in wanted:
-                layer_by_name[name] = (flag, value)
-        layer_flags: dict[str, object] = {}
-        for name, (flag, value) in layer_by_name.items():
-            if value in (None, False, ""):
-                params.pop(name, None)
-            else:
-                layer_flags[flag] = value
-        converted = options.to_params(layer_flags, specs)
-        layer_no_proxy = bool(converted.get("no_proxy"))
-        layer_proxy = False
-        for k in wanted:
-            if k not in converted:
-                continue
-            if k == "proxy" and layer_no_proxy:
-                continue
-            params[k] = converted[k]
-            if k == "proxy" and converted[k]:
-                layer_proxy = True
-        if layer_no_proxy:
-            proxy_winner = "no_proxy"
-        elif layer_proxy:
-            proxy_winner = "proxy"
-    if params.get("no_proxy") and "proxy" in params:
-        if proxy_winner == "proxy":
-            params.pop("no_proxy", None)
-        else:
-            params.pop("proxy", None)
-    return params
+    return options.resolve_dl_params(
+        dl_config,
+        show["service"],
+        (config.get("defaults"), service_opts, *_show_option_layers(show)),
+        allowed=("profile", "proxy", "no_proxy", "remote", "server"),
+        yaml_allowed=("profile", "proxy", "no_proxy"),
+        preserve_false_yaml_flags=False,
+    )
 
 
 def serve_params(show: dict, config: dict, engine: SyncEngine | None = None) -> dict:
@@ -5259,12 +5268,14 @@ def download_request(
     if not dl.get("--cdm") and (why := no_cdm(show["service"], config, eng)):
         raise ValueError(why)
     service = options.to_params(own, options.service_specs(service_entry(show["service"], config, eng)))
-    dl_config = options.from_dl_config(eng.system.config().dl, show["service"])
-    dl_config.pop("skip_existing", None)
-    request = {
-        **dl_config,
-        **options.to_params(dl, options.dl_specs()),
-    }
+    service_opts = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("options") or {}
+    raw_dl = eng.system.config().dl
+    request = options.resolve_dl_params(
+        raw_dl if isinstance(raw_dl, Mapping) else {},
+        show["service"],
+        (config.get("defaults"), service_opts, *_show_option_layers(show)),
+        drop_yaml_keys=("skip_existing",),
+    )
     if int(show.get("parts") or 0) > 1:
         request.pop("skip_existing", None)
     if asked := show.get("asked_audio"):  # this download's own language first, the series' own after it as fallbacks
@@ -5387,9 +5398,13 @@ def multi_sxxeyy(group: list[dict]) -> str:
     return f"S{group[0]['seasonNumber']:02}" + "-".join(f"E{m['episodeNumber']:02}" for m in group)
 
 
+def _part_numbers_in(out: Path) -> set[int]:
+    return {int(m.group(1)) for f in videos_in(out) if (m := PART.search(f.name))}
+
+
 def parts_in(out: Path) -> int:
     """How many parts of the episode landed: its Part.N files, or 1 for a whole file."""
-    return len({int(m.group(1)) for f in out.rglob("*.mkv") if (m := PART.search(f.name))}) or 1
+    return len(_part_numbers_in(out)) or 1
 
 
 _AVC_HIGH_PROFILES = frozenset({100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135})
@@ -7778,21 +7793,19 @@ def instance_config(inst: dict, config: dict) -> dict:
         v: dict,
     ) -> dict:  # options (dl and the service's) the series adds for that Sonarr's copies only
         per = (v.get("sonarrs") or {}).get(inst["name"]) or {}
+        extra_layers: dict[str, object] = {}
+        if per_opts := per.get("options"):
+            layers = (*_show_option_layers(v), per_opts)
+            merged_opts = options.merge_flag_layers(*layers, clear_opposite_proxy=True)
+            extra_layers["options"] = merged_opts
+            extra_layers["_option_layers"] = layers
+            extra_layers["_option_layers_merged"] = merged_opts
+        if per.get("service_options"):
+            extra_layers["service_options"] = {**(v.get("service_options") or {}), **per["service_options"]}
         return {
             **v,
             **own,
-            **{
-                level: (
-                    {
-                        **options.drop_legacy_explicit_empty_blanks(v.get(level)),
-                        **options.drop_legacy_explicit_empty_blanks(per[level]),
-                    }
-                    if level == "options"
-                    else {**(v.get(level) or {}), **per[level]}
-                )
-                for level in ("options", "service_options")
-                if per.get(level)
-            },
+            **extra_layers,
         }
 
     return {
@@ -8094,6 +8107,14 @@ def resume_durable_attempt(
         return "finished"
     store = _coord_job_store(coord)
     updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
+    if observed.wanted:
+        run.card["reported_wanted"] = list(observed.wanted)
+    else:
+        run.card.pop("reported_wanted", None)
+    if observed.service:
+        run.card["reported_service"] = observed.service
+    else:
+        run.card.pop("reported_service", None)
     current_child = next(item for item in updated.children if item.id == child.id)
     run.attempt_generation = current_child.attempt_generation
     if current_child.attempt_generation:
@@ -8219,12 +8240,60 @@ def _archive_titles(entries: list[dict]) -> str:
     return ", ".join(label for entry in entries if (label := _archive_entry_label(entry)))
 
 
+@dataclass(frozen=True)
+class EpisodeOutputState:
+    """Completeness state of a downloaded or archive-skipped episode before Sonarr import."""
+
+    status: Literal["complete", "archived", "incomplete", "empty"]
+    found_parts: int = 0
+    expected_parts: int = 0
+    archived: tuple[dict, ...] = ()
+
+    @property
+    def missing_suffix(self) -> str:
+        if self.status == "incomplete" and self.expected_parts > 1:
+            return f" ({self.found_parts} of {self.expected_parts} parts)"
+        return ""
+
+
+def _expected_parts(show: dict, service_sxxeyy: str) -> int:
+    expected = int(show.get("parts") or 0)
+    return expected if expected > 1 and "." not in service_sxxeyy else 0
+
+
+def inspect_episode_output(
+    show: dict,
+    service_sxxeyy: str,
+    out: Path,
+    already_present: object,
+) -> EpisodeOutputState:
+    """Classify downloaded files or completion-archive hits against the series' expected part count."""
+    expected = _expected_parts(show, service_sxxeyy)
+    if videos_in(out):
+        if expected:
+            found_numbers = _part_numbers_in(out)
+            required = set(range(1, expected + 1))
+            if not found_numbers:
+                return EpisodeOutputState("incomplete", found_parts=1, expected_parts=expected)
+            if not required.issubset(found_numbers):
+                return EpisodeOutputState(
+                    "incomplete",
+                    found_parts=len(found_numbers & required),
+                    expected_parts=expected,
+                )
+        return EpisodeOutputState("complete")
+    if archived := _valid_already_present(already_present):
+        if expected and len(archived) < expected:
+            return EpisodeOutputState("incomplete", found_parts=len(archived), expected_parts=expected)
+        return EpisodeOutputState("archived", archived=tuple(archived))
+    return EpisodeOutputState("empty")
+
+
 def _sonarr_archive_hit(show: dict, service_sxxeyy: str, entries: object) -> list[dict]:
     archived = _valid_already_present(entries)
     if not archived:
         return []
-    expected = int(show.get("parts") or 0)
-    if expected > 1 and "." not in service_sxxeyy and len(archived) < expected:
+    if (expected := _expected_parts(show, service_sxxeyy)) and len(archived) < expected:
         return []
     return archived
 
@@ -9135,21 +9204,19 @@ def run_direct_child(
             )
 
 
-def start_direct_worker(batch: str, *, coordinator: JobCoordinator | None = None) -> threading.Thread | None:
+def start_direct_worker(
+    batch: str,
+    *,
+    reservation: StartReservation | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> threading.Thread | None:
     coord = current_coordinator(coordinator)
     is_default = coord is COORDINATOR
     store = _coord_job_store(coord)
     worker: dict = {"kind": "direct", "episodes": [], "stubs": {}, "closed": False}
 
     def release() -> None:
-        with coord.capacity_lock:
-            coord.running_jobs.pop(batch, None)
-        coord.batch_jobs.pop(batch, None)
-        job = store.get_job(batch)
-        active = bool(job and job.state in jobs.ACTIVE_JOB_STATES)
-        if not active:
-            coord.paused_jobs.discard(batch)
-        coord.release_slot(batch, keep_place=active and (batch in coord.paused_jobs or coord.pause_all_active))
+        coord.unregister_direct_worker(batch, store=store)
 
     def work() -> None:
         with on_coordinator(coord):
@@ -9185,21 +9252,7 @@ def start_direct_worker(batch: str, *, coordinator: JobCoordinator | None = None
                         release()
                 print(f"Direct job paused: {no_credentials(error)}", flush=True)
 
-    with coord.jobs_lock:
-        if batch in coord.running_jobs:
-            return None
-        coord.number_job(batch)
-        with coord.capacity_lock:
-            coord.reserved_starts.discard(batch)
-            coord.running_jobs[batch] = worker
-        coord.batch_jobs[batch] = [worker]
-        thread = threading.Thread(target=work, daemon=True)
-        try:
-            thread.start()
-        except RuntimeError:
-            release()
-            raise
-        return thread
+    return coord.start_direct_worker(batch, worker, work, store=store, reservation=reservation)
 
 
 def run_episodes(
@@ -9648,14 +9701,40 @@ def _run_episodes_in_context(
                     )
                     outcome = resume_durable_attempt(run, batch, durable, existing_backend)
                     if outcome == "downloaded":
-                        if videos_in(out):
+                        resumed_show, resumed_selector, resumed_service = _resumed_output_target(
+                            show, service_sxxeyy, run.card
+                        )
+                        output_state = inspect_episode_output(
+                            resumed_show, resumed_selector, out, run.card.get("already_present")
+                        )
+                        if output_state.status == "complete":
                             finish(run, ep, show, out, label, sxxeyy)
-                        elif archived := _sonarr_archive_hit(show, service_sxxeyy, run.card.get("already_present")):
+                        elif output_state.status == "archived":
                             shutil.rmtree(out, ignore_errors=True)
                             run.say(f"{label}: skipped (already in completion archive)")
-                            run.finish("kept", "Skipped: already in completion archive", _archive_titles(archived))
+                            run.finish(
+                                "kept",
+                                "Skipped: already in completion archive",
+                                _archive_titles(list(output_state.archived)),
+                            )
                         else:
-                            run.finish("unavailable", f"Not on {show['service']} yet")
+                            if output_state.status == "incomplete":
+                                run.say(
+                                    f"{label}: {output_state.found_parts} of {output_state.expected_parts} "
+                                    f"parts on {resumed_service}, waiting for the rest"
+                                )
+                            shutil.rmtree(out, ignore_errors=True)
+                            run.say(f"{label}: not on {resumed_service} yet{output_state.missing_suffix}")
+                            run.finish("unavailable", f"Not on {resumed_service} yet{output_state.missing_suffix}")
+                    elif outcome == "finished" and run.card.get("outcome") == "failed":
+                        resumed_show, resumed_selector, _ = _resumed_output_target(show, service_sxxeyy, run.card)
+                        if (
+                            inspect_episode_output(
+                                resumed_show, resumed_selector, out, run.card.get("already_present")
+                            ).status
+                            == "incomplete"
+                        ):
+                            shutil.rmtree(out, ignore_errors=True)
                     if outcome != "submit":
                         continue
                     if out.exists() and not videos_in(out):
@@ -10064,21 +10143,14 @@ def _run_episodes_in_context(
 
                 # A series whose episodes come in parts: one part out of two is not the episode.
                 # Nothing is imported, and it is tried again like an episode not out yet.
-                missing = ""
-                expected = int(show.get("parts") or 0)
-                if expected > 1 and "." not in service_sxxeyy:
-                    if videos_in(out):
-                        if (found := parts_in(out)) < expected:
-                            missing = f" ({found} of {expected} parts)"
-                            run.say(f"{label}: {found} of {expected} parts on {show['service']}, waiting for the rest")
-                            shutil.rmtree(out, ignore_errors=True)
-                    elif (archived_parts := _valid_already_present(run.card.get("already_present"))) and (
-                        len(archived_parts) < expected
-                    ):
-                        missing = f" ({len(archived_parts)} of {expected} parts)"
+                output_state = inspect_episode_output(asked_from, service_sxxeyy, out, run.card.get("already_present"))
+                if output_state.status == "incomplete":
+                    if not error:
                         run.say(
-                            f"{label}: {len(archived_parts)} of {expected} parts on {show['service']}, waiting for the rest"
+                            f"{label}: {output_state.found_parts} of {output_state.expected_parts} "
+                            f"parts on {asked_from['service']}, waiting for the rest"
                         )
+                    shutil.rmtree(out, ignore_errors=True)
 
                 if error and any(PART.search(f.name) for f in videos_in(out)):
                     # some parts came, the rest failed: never imported as the whole episode, kept aside
@@ -10110,7 +10182,8 @@ def _run_episodes_in_context(
                         auth_failed=authentication_failed,
                     )
                     continue
-                if not videos_in(out):
+
+                if output_state.status != "complete":
                     shutil.rmtree(out, ignore_errors=True)
                     if error:
                         with counted:
@@ -10162,14 +10235,17 @@ def _run_episodes_in_context(
                                 ),
                             )
                             run.finish("failed", cause, auth_failed=authentication_failed)
-                    elif not missing and (
-                        archived := _sonarr_archive_hit(show, service_sxxeyy, run.card.get("already_present"))
-                    ):
+                    elif output_state.status == "archived":
                         run.say(f"{label}: skipped (already in completion archive)")
-                        run.finish("kept", "Skipped: already in completion archive", _archive_titles(archived))
+                        run.finish(
+                            "kept",
+                            "Skipped: already in completion archive",
+                            _archive_titles(list(output_state.archived)),
+                        )
                     else:
-                        run.say(f"{label}: not on {show['service']} yet{missing}")
-                        run.finish("unavailable", f"Not on {show['service']} yet{missing}")
+                        missing = output_state.missing_suffix
+                        run.say(f"{label}: not on {asked_from['service']} yet{missing}")
+                        run.finish("unavailable", f"Not on {asked_from['service']} yet{missing}")
                         if not instance():
                             note_availability(ep, out, False, datetime.now(timezone.utc))
                         aired = ep.get("airDateUtc")
@@ -10185,7 +10261,7 @@ def _run_episodes_in_context(
                                 settings,
                                 "warning",
                                 f"Still unavailable: {label}",
-                                f"Aired {aired[:10]}, still not on {show['service']}{missing}.",
+                                f"Aired {aired[:10]}, still not on {asked_from['service']}{missing}.",
                                 batch=batch,
                                 details=episode_details(ep, show),
                             )

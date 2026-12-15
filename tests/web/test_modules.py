@@ -919,6 +919,105 @@ def test_web_options_explicit_empty_capability_and_legacy_blank_strings():
     assert "--sub-track-name-template ''" in cmd
 
 
+def test_options_resolve_dl_params_and_merge_flag_layers():
+    from downstream.web import options
+
+    # Per-layer blank filtering drops legacy blanks on explicit-empty flags while preserving other blanks and clears.
+    merged = options.merge_flag_layers(
+        {"--range-priority": "DV,HDR10", "--proxy": "de", "--no-proxy": True},
+        {"--range-priority": "", "--sub-track-name-template": {"clear": True}, "--proxy": "fr"},
+        clear_opposite_proxy=True,
+    )
+    assert merged == {
+        "--range-priority": "DV,HDR10",
+        "--proxy": "fr",
+        "--sub-track-name-template": {"clear": True},
+    }
+
+    # Global or service-level YAML no_proxy is cleared when web options specify a proxy, and vice versa.
+    for yaml_dl in ({"no_proxy": True}, {"RTLP": {"no_proxy": True}}):
+        assert options.resolve_dl_params(yaml_dl, "RTLP", [{}, {}, {"--proxy": "nordvpn:fr"}]) == {
+            "proxy": "nordvpn:fr"
+        }
+    assert options.resolve_dl_params(
+        {"proxy": "http://yaml:3128", "proxy_download": "http://yaml-dl:3128"},
+        "RTLP",
+        [{}, {}, {"--no-proxy": True, "--no-proxy-download": True}],
+    ) == {"no_proxy": True, "no_proxy_download": True}
+    assert options.resolve_dl_params(
+        {"no_proxy_download": True, "RTLP": {"proxy_download": "http://svc:3128"}},
+        "RTLP",
+        [{}, {}, {"--proxy-download": ""}],
+    ) == {"no_proxy_download": True}
+
+    # Explicit False / blank web options clear YAML defaults; intermediate undo restores the lower layer.
+    assert options.resolve_dl_params(
+        {"profile": "yaml", "no_subs": True, "proxy": "http://***@masked:3128", "proxy_download": "http://[bad"},
+        "RTLP",
+        [
+            {"--proxy": "http://default:3128"},
+            {"--no-proxy": True, "--no-subs": False},
+            {"--no-proxy": False, "--profile": ""},
+        ],
+    ) == {"proxy": "http://default:3128"}
+
+    # Explicit clear sentinel clears YAML priority/template defaults, while legacy blank inherits.
+    assert options.resolve_dl_params(
+        {"range_priority": ["DV", "HDR10"], "subtitle_track_name_template": "{name}"},
+        "RTLP",
+        [{"--range-priority": "", "--sub-track-name-template": {"clear": True}}],
+    ) == {"range_priority": ["DV", "HDR10"], "subtitle_track_name_template": ""}
+
+    # YAML proxy filter drops empty/bool/redacted/missing-host/bad-port URLs while preserving valid selectors & URLs.
+    for bad_proxy in (
+        None,
+        False,
+        True,
+        "",
+        "   ",
+        "***",
+        "http://***@masked:3128",
+        "http://:8080",
+        "http://p:bad",
+        "http://p:70000",
+    ):
+        assert options.is_unusable_yaml_proxy(bad_proxy) is True
+    for ok_proxy in (
+        "http://proxy.test:8080",
+        "socks5h://u:p@proxy.test:1080",
+        "controld://abc123",
+        "nordvpn:fr",
+        "us",
+        "tunnel:home",
+    ):
+        assert options.is_unusable_yaml_proxy(ok_proxy) is False
+
+    # Service-level YAML proxy: False clears inherited proxy without clobbering inherited no_proxy: True.
+    assert options.resolve_dl_params(
+        {"proxy": "http://global:8080", "no_proxy": True, "RTLP": {"proxy": False}},
+        "RTLP",
+        [],
+    ) == {"no_proxy": True}
+    assert (
+        options.resolve_dl_params(
+            {"proxy": "http://global:8080", "RTLP": {"proxy": False}},
+            "RTLP",
+            [],
+        )
+        == {}
+    )
+
+    # Explicit False YAML flags remain in outgoing params so job_spec overrides admission defaults unless disabled.
+    assert options.resolve_dl_params({"no_subs": False}, "RTLP", []) == {"no_subs": False}
+    assert options.resolve_dl_params({"no_subs": True, "RTLP": {"no_subs": False}}, "RTLP", []) == {"no_subs": False}
+    assert options.resolve_dl_params({"no_subs": True, "RTLP": {"no_subs": None}}, "RTLP", []) == {}
+    assert options.resolve_dl_params({"no_proxy": False}, "RTLP", [], preserve_false_yaml_flags=False) == {}
+    assert options.resolve_dl_params({"proxy": "http://global:8080", "RTLP": {"no_proxy": False}}, "RTLP", []) == {
+        "proxy": "http://global:8080",
+        "no_proxy": False,
+    }
+
+
 def test_relay_services_cache_and_invalidation(monkeypatch):
     import asyncio
     from downstream.downloader.core import config as core_config_mod

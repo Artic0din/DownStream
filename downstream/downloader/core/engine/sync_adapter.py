@@ -323,6 +323,15 @@ class SyncJobs:
     ) -> int:
         return self._run(self._engine.jobs.clear_finished(policy=policy), self._t(timeout))
 
+    def retry(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> JobStarted:
+        return self._run(self._engine.jobs.retry(job_id, policy=policy), self._t(timeout))
+
 
 class SyncAuth:
     """Synchronous view of Engine.auth for scheduler threads."""
