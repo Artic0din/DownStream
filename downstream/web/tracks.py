@@ -10,7 +10,7 @@ from typing import Any
 
 import langcodes
 
-from downstream.web import sources
+from downstream.web import quality, sources
 from downstream.web import sync as sonarr_sync
 
 _VIDEO_CODEC_DISPLAY: dict[str, str] = {
@@ -75,11 +75,6 @@ _DRM_LABELS: dict[str, str] = {
 
 _TOKEN_SPLIT_RE = re.compile(r"[,\s]+")
 _VALID_SDH_MODES = frozenset(("off", "instead", "in_addition"))
-
-
-def _audio_layout(channels: object) -> tuple[int, ...]:
-    parts = tuple(int(part) for part in str(channels or 0).split(".") if part.isdigit())
-    return parts or (0,)
 
 
 def _channel_total(channels: object) -> float:
@@ -284,7 +279,7 @@ def _normalize_video_track(
     return {
         "id": track_id,
         "height": height,
-        "eq_height": sonarr_sync.eq_height(dict(raw)) or height,
+        "eq_height": quality.eq_height(raw) or height,
         "width": width,
         "resolution": resolution,
         "label": _video_label(height, width),
@@ -490,12 +485,12 @@ def _default_video_id(
         return None, "", None
     raw_parts = [dict(p) for p in parts if isinstance(p, Mapping)]
     if isinstance(ladder, Mapping) and ladder.get("steps") and raw_parts:
-        climbed = sonarr_sync.climb(dict(ladder), raw_parts, bool(request.get("generate_dv")))
+        climbed = quality.climb(ladder, raw_parts, bool(request.get("generate_dv")))
         if climbed is not None:
             matched_id = _match_climbed_video_id(climbed[1], video)
             if matched_id is not None:
                 step = ladder["steps"][climbed[0] - 1]
-                is_hybrid = str(step.get("range") or "").strip().upper() == "HYBRID"
+                is_hybrid = quality.norm_range_name(step.get("range")) == "HYBRID"
                 video_range = "HYBRID" if is_hybrid else ""
                 raw_cap = step.get("max_kbps") if is_hybrid else None
                 cap = (
@@ -506,7 +501,7 @@ def _default_video_id(
                 return matched_id, video_range, cap
         return None, "", None
     if raw_parts:
-        filtered = sonarr_sync._filter_parts_for_request(list(raw_parts), request)
+        filtered = quality.filter_parts_for_request(raw_parts, request)
         matched_ids = {
             mid
             for part in filtered
@@ -515,22 +510,9 @@ def _default_video_id(
         }
         if matched_ids:
             raw_r = request.get("range") if request.get("range") is not None else request.get("range_")
-            r_tokens = {tok.upper().replace("HDR10+", "HDR10P") for tok in _normalize_tokens(raw_r)}
-            want_hybrid = bool(r_tokens & sonarr_sync._HYBRID_ALIASES)
+            want_hybrid = quality.is_hybrid_range(raw_r)
             gen_dv = bool(request.get("generate_dv"))
-            hybrid_ok = False
-            if want_hybrid:
-                for part in filtered:
-                    p_ranges = {
-                        sonarr_sync._norm_range_name(t.get("range"))
-                        for t in (part.get("video") or ())
-                        if isinstance(t, Mapping)
-                    }
-                    if ("DV" in p_ranges and bool(set(sonarr_sync.HDR_BASES) & p_ranges)) or (
-                        gen_dv and "HDR10P" in p_ranges
-                    ):
-                        hybrid_ok = True
-                        break
+            hybrid_ok = want_hybrid and quality.parts_satisfy_hybrid(filtered, generate_dv=gen_dv)
             req_max_kbps: int | None = None
             raw_vbr = request.get("vbitrate_range")
             if isinstance(raw_vbr, str) and "-" in raw_vbr:
@@ -539,8 +521,8 @@ def _default_video_id(
                     req_max_kbps = int(hi_s.strip())
             for item in video:
                 if str(item["id"]) in matched_ids:
-                    item_r = sonarr_sync._norm_range_name(item.get("range"))
-                    video_range = "HYBRID" if (hybrid_ok and item_r in ("DV", *sonarr_sync.HDR_BASES)) else ""
+                    item_r = quality.norm_range_name(item.get("range"))
+                    video_range = "HYBRID" if (hybrid_ok and item_r in ("DV", *quality.HDR_BASES)) else ""
                     return str(item["id"]), video_range, (req_max_kbps if video_range == "HYBRID" else None)
         if not request.get("best_available"):
             return None, "", None
@@ -617,10 +599,10 @@ def _default_audio_ids(
     if not eff_inc and not request.get("require_audio") and isinstance(ladder, Mapping) and ladder.get("audio"):
         raw_parts = [dict(p) for p in parts if isinstance(p, Mapping)]
         if raw_parts:
-            common = sonarr_sync.common_language(list(ladder["audio"]), [p.get("audio") or [] for p in raw_parts])
+            common = quality.common_language(list(ladder["audio"]), [p.get("audio") or [] for p in raw_parts])
             if common:
                 eff_inc = [common]
-        elif first := sonarr_sync.first_language(list(ladder["audio"]), [dict(t) for t in pool]):
+        elif first := quality.first_language(list(ladder["audio"]), [dict(t) for t in pool]):
             eff_inc = [first]
 
     orig_langs = list(dict.fromkeys(str(t["language"]) for t in pool if t.get("is_original") and t.get("language")))
@@ -724,12 +706,10 @@ def _default_subtitle_ids(
     if not raw_s_lang and not request.get("require_subs") and isinstance(ladder, Mapping) and ladder.get("subtitles"):
         raw_parts = [dict(p) for p in parts if isinstance(p, Mapping)]
         if raw_parts:
-            common = sonarr_sync.common_language(
-                list(ladder["subtitles"]), [p.get("subtitles") or [] for p in raw_parts]
-            )
+            common = quality.common_language(list(ladder["subtitles"]), [p.get("subtitles") or [] for p in raw_parts])
             if common:
                 raw_s_lang = [common]
-        elif first := sonarr_sync.first_language(list(ladder["subtitles"]), [dict(t) for t in subtitles]):
+        elif first := quality.first_language(list(ladder["subtitles"]), [dict(t) for t in subtitles]):
             raw_s_lang = [first]
 
     s_inc, s_excl = _partition_exclusions(raw_s_lang)
@@ -895,7 +875,7 @@ def build_season_tracks(
             if not tid:
                 continue
             item = _normalize_video_track(raw, tid, runtime_minutes)
-            sort_height = sonarr_sync.eq_height(dict(raw)) or item["height"]
+            sort_height = quality.eq_height(raw) or item["height"]
             sort_bitrate = _bitrate_bps(raw)
             video_pairs.append((item, sort_height, sort_bitrate))
     video_pairs.sort(key=lambda pair: (pair[1], pair[2]), reverse=True)
@@ -925,7 +905,7 @@ def build_season_tracks(
             audio.append(_normalize_audio_track(raw, tid, runtime_minutes))
     audio.sort(
         key=lambda item: (
-            _audio_layout(item["channels"]),
+            quality.audio_layout(item["channels"]),
             bool(item["atmos"]),
             int(item["bitrate"] or 0),
             not bool(item["descriptive"]),

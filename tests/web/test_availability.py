@@ -19,7 +19,6 @@ from downstream.downloader.core.engine.types import EnginePaths
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import availability
 from downstream.web.coordinator import JobCoordinator
-from downstream.web.sync import climb, eq_height, track_label
 
 FOUR_K_LADDER: dict[str, Any] = {
     "name": "4K-1080p",
@@ -353,9 +352,6 @@ def test_probe_series_availability_parallel_error_isolation_and_qualifier_retry(
         list_titles_fn=list_titles_fn,
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         max_workers=4,
         run_in_context=run_in_context,
     )
@@ -406,17 +402,11 @@ def test_compute_season_winners_fbi_scenario_and_dynamic_recomputation():
         ),
         ladder=FOUR_K_LADDER,
         generate_dv=False,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
     )
     hd_1080_quality = availability.extract_season_quality(
         _parts([{"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 8500}]),
         ladder=FOUR_K_LADDER,
         generate_dv=False,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
     )
 
     service_results = [
@@ -469,9 +459,6 @@ def test_compute_season_winners_fbi_scenario_and_dynamic_recomputation():
         ladder=FOUR_K_LADDER,
         show=None,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
     )
 
     # S1-S6: Stan 4K DV beats 1080p ATVP, PMTP, Binge.
@@ -505,9 +492,6 @@ def test_compute_season_winners_fbi_scenario_and_dynamic_recomputation():
         ladder=TEN_EIGHTY_LADDER,
         show=None,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
     )
     for season in range(1, 7):
         assert recomputed_1080[str(season)]["service"] == "ATVP"
@@ -520,10 +504,7 @@ def test_compute_season_winners_fbi_scenario_and_dynamic_recomputation():
         ladder=FOUR_K_LADDER,
         show=None,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
         only_services=["STAN", "BINGE"],
-        track_label_fn=track_label,
     )
     assert configured_only["1"]["service"] == "STAN"
     assert configured_only["7"]["service"] == "BINGE"
@@ -535,9 +516,6 @@ def test_compute_season_winners_fbi_scenario_and_dynamic_recomputation():
         ladder=None,
         show=None,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
     )
     assert no_ladder["1"]["service"] == "STAN"
     assert no_ladder["1"]["step"] is None
@@ -877,9 +855,6 @@ def test_probe_service_availability_track_auth_error_marks_needs_auth_and_keeps_
         list_titles_fn=lambda ps: _episode_list({1: 10, 2: 8, 3: 6}),
         list_tracks_fn=list_tracks_auth_fail,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
     )
     assert row["status"] == "needs_auth"
     assert "Playback cookies expired" in row["error"]
@@ -895,8 +870,6 @@ def test_probe_service_availability_track_auth_error_marks_needs_auth_and_keeps_
         ladder=FOUR_K_LADDER,
         show=None,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
     )
     assert winners == {}
 
@@ -1137,9 +1110,6 @@ def test_availability_signature_and_probe_select_same_first_attached_url(
             {"video": [{"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 6000}]}
         ],
         title_key_fn=lambda s: s.casefold(),
-        eq_height_fn=lambda t: int(t.get("height") or 0),
-        climb_fn=lambda lad, parts, dv: (1, parts[0]["video"][0]),
-        track_label_fn=lambda t: f"{t['height']}p",
     )
     assert probed_urls == [url_first]
     assert res["services"][0]["url"] == url_first
@@ -1229,9 +1199,6 @@ def test_probe_service_records_probed_at_and_source_url_for_all_statuses():
     common = dict(
         ladder=FOUR_K_LADDER,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         now=fixed_now,
     )
 
@@ -1317,17 +1284,11 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         _parts([{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000}]),
         ladder=FOUR_K_LADDER,
         generate_dv=False,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
     )
     q_1080 = availability.extract_season_quality(
         _parts([{"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 8500}]),
         ladder=FOUR_K_LADDER,
         generate_dv=False,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
     )
 
     cached_row = {
@@ -1397,9 +1358,6 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         list_titles_fn=list_titles_fn,
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         cached_row=cached_row,
         cached_checked=t0.isoformat(),
         force_tracks=False,
@@ -1423,9 +1381,6 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         list_titles_fn=lambda ps: _episode_list({1: 5}),
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         cached_row=row,
         cached_checked=t_3d.isoformat(),
         force_tracks=False,
@@ -1457,9 +1412,6 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         list_titles_fn=fallback_titles,
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         cached_row=cached_row,
         cached_checked=t0.isoformat(),
         force_tracks=False,
@@ -1485,9 +1437,6 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         ),
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         cached_row=cached_row,
         cached_checked=t0.isoformat(),
         force_tracks=False,
@@ -1506,9 +1455,6 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         list_titles_fn=lambda ps: (_ for _ in ()).throw(EngineError(APIErrorCode.AUTH_FAILED, "Cookies expired")),
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         cached_row=cached_row,
         cached_checked=t0.isoformat(),
         force_tracks=False,
@@ -1526,9 +1472,6 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         list_titles_fn=lambda ps: (_ for _ in ()).throw(RuntimeError("Upstream 503")),
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         cached_row=cached_row,
         cached_checked=t0.isoformat(),
         force_tracks=False,
@@ -1546,9 +1489,6 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         list_titles_fn=lambda ps: _episode_list({1: 6}),
         list_tracks_fn=lambda ps, ep: (_ for _ in ()).throw(RuntimeError("Manifest timeout")),
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         cached_row=row,
         cached_checked=t_3d.isoformat(),
         force_tracks=False,
@@ -1570,9 +1510,6 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         list_titles_fn=lambda ps: _episode_list({1: 6}),
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
-        eq_height_fn=eq_height,
-        climb_fn=climb,
-        track_label_fn=track_label,
         cached_row=row_track_err,
         cached_checked=(t_3d + timedelta(days=1)).isoformat(),
         force_tracks=False,
