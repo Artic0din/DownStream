@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 from collections.abc import Generator
+from functools import partial
 from http.cookiejar import CookieJar
 from typing import Any
 
@@ -24,6 +25,7 @@ from downstream.services._common.provider_http import (
     request as provider_request,
 )
 from downstream.services._common import retry_log_filter  # noqa: F401
+from downstream.services._common.dai import DAI_HLS_STREAM_URL, is_dai_ad_segment
 from downstream.services._common.paired_auth import (
     AuthLifecycle,
     PairedResult,
@@ -493,7 +495,7 @@ class TEN(Service):
         payload = {"auth-token": dai_auth} if dai_auth else {}
         stream = self._request(
             "POST",
-            f"https://dai.google.com/ondemand/v1/hls/content/{source_id}/vid/{video_id}/stream",
+            DAI_HLS_STREAM_URL.format(content_source=source_id, video=video_id),
             include_credentials=False,
             data=payload,
         )
@@ -510,8 +512,9 @@ class TEN(Service):
         # 10 Play muxes audio inside its HLS video variants, so each video track carries the audio language.
         for video in tracks.videos:
             video.data["audio_language"] = ORIGINAL_LANGUAGE
+        ad_filter = partial(is_dai_ad_segment, exact_host=AD_HOST)
         for track in tracks:
-            track.OnSegmentFilter = self._is_ad_segment
+            track.OnSegmentFilter = ad_filter
         return tracks
 
     def get_chapters(self, title: Title_T) -> Chapters:
@@ -920,10 +923,6 @@ class TEN(Service):
             hosts=("10.com.au",),
             message=f"TEN {name} URL must use HTTPS on 10.com.au",
         )
-
-    @staticmethod
-    def _is_ad_segment(segment: Any) -> bool:
-        return AD_HOST in (getattr(segment, "uri", None) or "")
 
     def _request(
         self,

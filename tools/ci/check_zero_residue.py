@@ -16,7 +16,7 @@ SCAN_EXTENSIONS = frozenset({".py", ".js", ".html", ".css", ".json", ".yaml", ".
 # (avoids false positives on English words like "molten").
 RESIDUE_PATTERN = re.compile(r"(unshacklarr|unshackle|(?<![A-Za-z0-9])molt(?![A-Za-z0-9]))", re.IGNORECASE)
 
-# Explicit narrow file allowlist (legal, changelogs, reserved migration module, Phase 2 baseline, scanner itself).
+# Explicit narrow file allowlist (legal, changelogs, reserved migration module, scanner itself).
 ALLOWLISTED_FILES = frozenset(
     {
         "LICENSE",
@@ -26,7 +26,6 @@ ALLOWLISTED_FILES = frozenset(
         "OLD-CHANGELOG-downloader.md",
         "CHANGELOG-services.md",
         "downstream/migration.py",
-        "tools/ci/phase2-test-baseline.json",
         "tools/ci/check_zero_residue.py",
     }
 )

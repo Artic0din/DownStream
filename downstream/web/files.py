@@ -12,11 +12,14 @@ import re
 from pathlib import Path
 
 from downstream.downloader.core.utils.atomic_io import (
+    FSYNC_UNSUPPORTED_ERRNOS,
     PRIVATE,
     FileStamp,
     exclusive_file_lock,
     file_stamp,
     fsync_directory,
+    fsync_fd,
+    fsync_file,
     lock_fd,
     shared_or_private,
     unlock_fd,
@@ -42,6 +45,7 @@ from downstream.downloader.core.utils.redact import (
 __all__ = [
     "CREDENTIALS",
     "CREDENTIALS_WITH_REST",
+    "FSYNC_UNSUPPORTED_ERRNOS",
     "FileStamp",
     "PRIVATE",
     "PRIVATE_QUERY_KEY",
@@ -56,6 +60,8 @@ __all__ = [
     "exclusive_file_lock",
     "file_stamp",
     "fsync_directory",
+    "fsync_fd",
+    "fsync_file",
     "lock_fd",
     "mask_credentials",
     "no_credentials",
