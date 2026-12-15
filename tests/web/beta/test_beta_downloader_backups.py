@@ -90,7 +90,7 @@ def test_core_path_downloader_its_yaml_and_backups(downstream, tmp_path, screen:
     closed(page)
     expect(editor).to_be_focused()
     assert_accessible(page)
-    editor.fill(editor.input_value().replace("api_secret: x", "api_secret: y"))
+    editor.fill(editor.input_value().replace("api_secret: x", "api_secret: y\n  remote_only: true"))
     expect(on_screen(page, "Edited", exact=True)).to_be_visible()
     page.get_by_role("button", name="Save", exact=True).click()
     sheet = page.get_by_role("dialog", name="Save downstream.yaml")
