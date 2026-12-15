@@ -40,6 +40,7 @@ from downstream.downloader.core.utilities import call_licence, declared_kwargs
 from downstream.downloader.core.utils.redact import redact_all
 
 log = logging.getLogger("api")
+_pending_vault_pushes: set[asyncio.Future[Any]] = set()
 
 
 def handle_proxy_license(
@@ -487,7 +488,18 @@ async def session_keys_handler(data: TrackKeys, session_id: str, policy: KeyPoli
                 finally:
                     vaults.close()
 
-            asyncio.get_running_loop().run_in_executor(None, _push_remote_and_close)
+            future = asyncio.get_running_loop().run_in_executor(None, _push_remote_and_close)
+            _pending_vault_pushes.add(future)
+
+            def _on_push_done(done_fut: asyncio.Future[Any]) -> None:
+                _pending_vault_pushes.discard(done_fut)
+                if done_fut.cancelled():
+                    return
+                exc = done_fut.exception()
+                if exc is not None:
+                    log.debug(f"Session {sanitize_log(session_id[:12])} remote vault push failed: {exc!r}")
+
+            future.add_done_callback(_on_push_done)
         else:
             await asyncio.to_thread(vaults.close)
     except (Exception, SystemExit) as e:

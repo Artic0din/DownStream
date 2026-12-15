@@ -535,3 +535,87 @@ def test_unit_seen_is_thread_safe_under_concurrent_updates() -> None:
         with web_mod.UNIT_SEEN_LOCK:
             web_mod.UNIT_SEEN.clear()
             web_mod.UNIT_SEEN.update(saved)
+
+
+def test_dl_with_vault_cleanup_flushes_and_closes_on_success_and_error() -> None:
+    from downstream.downloader.commands.dl import dl as dl_cls
+
+    class FakeVaults:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def wait_writes(self) -> None:
+            self.calls.append("wait_writes")
+
+        def close(self) -> None:
+            self.calls.append("close")
+
+    # Success path
+    inst = dl_cls.__new__(dl_cls)
+    fake_ok = FakeVaults()
+    inst.vaults = fake_ok  # type: ignore[assignment]
+    ok_fn = dl_cls._with_vault_cleanup(lambda _self: "ok")  # type: ignore[arg-type, return-value]
+    assert ok_fn(inst) == "ok"
+    assert fake_ok.calls == ["wait_writes", "close"]
+
+    # Error path
+    fake_err = FakeVaults()
+    inst.vaults = fake_err  # type: ignore[assignment]
+
+    def boom(_self: Any) -> Any:
+        raise RuntimeError("download failed")
+
+    err_fn = dl_cls._with_vault_cleanup(boom)
+    with pytest.raises(RuntimeError, match="download failed"):
+        err_fn(inst)
+    assert fake_err.calls == ["wait_writes", "close"]
+
+
+def test_handle_single_server_cdm_closes_only_owned_vaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    from downstream.downloader.core.api import server_keys
+
+    class FakeVaults:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    owned = FakeVaults()
+    caller_owned = FakeVaults()
+
+    def fake_inner(*_args: Any, shared: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
+        if shared is not None and "vaults" not in shared:
+            shared["vaults"] = owned
+        return {}
+
+    monkeypatch.setattr(server_keys, "_handle_single_server_cdm", fake_inner)
+
+    # When shared is None, wrapper creates and closes owned vaults.
+    server_keys.handle_single_server_cdm(
+        SimpleNamespace(),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        None,
+        "wv",
+        SimpleNamespace(),
+        None,
+        None,
+        shared=None,
+    )
+    assert owned.closed == 1
+
+    # When caller supplies shared, wrapper must not close caller's vaults.
+    caller_shared: dict[str, Any] = {"vaults": caller_owned}
+    server_keys.handle_single_server_cdm(
+        SimpleNamespace(),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        None,
+        "wv",
+        SimpleNamespace(),
+        None,
+        None,
+        shared=caller_shared,
+    )
+    assert caller_owned.closed == 0
