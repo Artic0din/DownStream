@@ -1,6 +1,5 @@
-import { S, api, day, empty, epLine, esc, failed, glyph, ic, img, live, paint, say, state, svc, turn } from 'app';
+import { S, api, day, empty, epLine, esc, failed, glyph, ic, img, live, paint, say, state, svc, time, turn } from 'app';
 
-/* ---------- Words, dates and art ---------- */
 export const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 export const code = e => `S${String(e.seasonNumber).padStart(2, '0')}E${String(e.episodeNumber).padStart(2, '0')}`;
 export const pct = p => `${Math.floor(p || 0)}%`;
@@ -14,7 +13,7 @@ export const pages = u => (u?.sources?.length ? u.sources.map(x => ({ ...u, ...x
 const uses = u => u ? pages(u).map(p => p.service) : [];
 export const progress = c => Number(c.live?.progress) || 0;
 export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
-export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+export const hm = d => time(d);
 export const thisYear = d => d.getFullYear() === new Date().getFullYear();
 export const weekday = d => `${day(d, { weekday: 'short' })} ${day(d, { day: 'numeric', month: 'short' })}`;
 const wall = (t, tz) => { const c = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric',
@@ -27,9 +26,10 @@ export function zoned(w, tz) {
 export function release(tvdb, iso) {
   if (!iso) return null;
   const u = S.config.series[tvdb] || {}, own = !!u.release_time || (u.release_day || 0) < 0, d = new Date(iso);
-  if (u.release_time && u.release_zone) try {
-    const a = new Date(wall(+d, u.release_zone)), [h, m] = u.release_time.split(':').map(Number);
-    const at = zoned(Date.UTC(a.getUTCFullYear(), a.getUTCMonth(), a.getUTCDate() + (u.release_day || 0), h || 0, m || 0), u.release_zone);
+  const rz = own ? ((u.release_time && u.release_zone) || S.config.settings?.timezone || '') : '';
+  if (rz) try {
+    const a = new Date(wall(+d, rz)), [h, m] = (u.release_time || '00:00').split(':').map(Number);
+    const at = zoned(Date.UTC(a.getUTCFullYear(), a.getUTCMonth(), a.getUTCDate() + (u.release_day || 0), h || 0, m || 0), rz);
     return { date: new Date(at.getFullYear(), at.getMonth(), at.getDate()), time: hm(at), at };
   } catch {}
   const date = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (own ? u.release_day || 0 : 0)), time = own ? u.release_time || '00:00' : hm(d);
@@ -75,7 +75,6 @@ const proper = n => n === n.toUpperCase() ? n : n[0].toLowerCase() + n.slice(1);
 export const orderName = (s, t) => s.orders?.[t] ? `${proper(s.orders[t])} order` : t === 'official' ? 'aired order' : `${t} order`;
 export const unmonitored = s => s.monitored === false;
 export const amb = s => s.fanart || s.poster ? `<div class="amb" aria-hidden="true">${img(s.fanart || s.poster)}</div>` : '';
-/* ---------- Drawing ---------- */
 const drawn = new WeakMap();
 export function fill(el, html) {
   if (!el || drawn.get(el) === html && !el.querySelector('.fnote.bad')) return;
@@ -90,15 +89,17 @@ export const running = c => !c.waiting && !c.prompt && c.step === 'downloading' 
 export const queued = c => c.waiting || c.step === 'queued';
 export function liveRuns(fn) {
   let streamed = [], waiting = [], left = [], ids = null, polls = 0, again = 0;
-  const tell = () => fn([...streamed, ...waiting.filter(w => !streamed.some(c => c.id === w.id)),
-    ...left.filter(w => !streamed.some(c => c.episodeId === w.episodeId && c.instance === w.instance))]);
+  const tell = () => {
+    const idsNow = new Set(streamed.map(c => c.id)), epKeys = new Set(streamed.map(c => `${c.instance || ''}:${c.episodeId}`));
+    fn([...streamed, ...waiting.filter(w => !idsNow.has(w.id)), ...left.filter(w => !epKeys.has(`${w.instance || ''}:${w.episodeId}`))]);
+  };
   const poll = () => {
     const mine = ++polls, more = e => mine === polls && (e || waiting.length || left.length) && (again = setTimeout(poll, 3000));
     clearTimeout(again);
     api('/api/runs?live=1').then(cards => {
       if (mine !== polls) return;
-      const now = cards.filter(c => c.waiting);
-      left = waiting.filter(w => !now.some(c => c.id === w.id));
+      const now = cards.filter(c => c.waiting), nowIds = new Set(now.map(c => c.id));
+      left = waiting.filter(w => !nowIds.has(w.id));
       waiting = now;
       tell();
       more();
@@ -117,15 +118,13 @@ export function liveRuns(fn) {
   return () => { stop(); clearTimeout(again); polls++; };
 }
 
-/* ---------- The library ---------- */
-// The sign-in key (a service it uses, or service@backend) a managed series waits on, or ''
 const signs = s => { const mine = uses(S.config.series[s.tvdbId]); return Object.keys(S.authentication || {})
   .find(k => mine.includes(k.split('@')[0]) && S.authentication[k]?.needs_user_action) || ''; };
 const FILTERS = { '': ['All', () => 1], on: ['Managed', u => u], off: ['Available to Manage', u => !u], miss: ['Missing Episodes', (u, s) => u && !unmonitored(s) && s.missing],
-  need: ['Needs Attention', (u, s, c) => u && (signs(s) || S.health[s.tvdbId] || held(s) || c.some(x => x.tvdbId === s.tvdbId && x.prompt))] };
+  need: ['Needs Attention', (u, s, p) => u && (signs(s) || S.health[s.tvdbId] || held(s) || p.has(s.tvdbId))] };
 let view;
-function tileState(s, cards) {
-  const mine = cards.filter(c => c.tvdbId === s.tvdbId), run = mine.find(running);
+function tileState(s, mine) {
+  const run = mine.find(running);
   if (mine.some(c => c.prompt)) return { flag: ['warn', 'ask', 'Question'] };
   if (signs(s)) return { flag: ['bad auth', 'key', 'Needs Sign-In'] };
   if (S.health[s.tvdbId]) return { flag: ['bad', 'bang', 'Failing'] };
@@ -136,8 +135,8 @@ function tileState(s, cards) {
   if (mine.some(c => c.paused)) return { flag: ['neutral', 'pause', 'Paused'] };
   return mine.length ? { sub: 'Queued' } : {};
 }
-function tile(s, cards) {
-  const u = S.config.series[s.tvdbId], st = u ? tileState(s, cards) : {}, r = release(s.tvdbId, s.nextAiring), n = u && !unmonitored(s) && s.missing;
+function tile(s, mine) {
+  const u = S.config.series[s.tvdbId], st = u ? tileState(s, mine) : {}, r = release(s.tvdbId, s.nextAiring), n = u && !unmonitored(s) && s.missing;
   const sub = st.sub || (upcoming(r) ? soon(r) : u ? svc(u.service) : s.network || '');
   const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', '), count = n ? `${n} missing` : '';
   if (view === 'list') return `<a class="tile row" href="#/series/${s.tvdbId}">${mini(s)}<span class="t"><b class="ell">${esc(s.title)}</b>
@@ -150,8 +149,8 @@ function tile(s, cards) {
     ${s.poster ? `<div class="name ell" aria-hidden="true">${esc(s.title)}</div>` : ''}<span class="sr">${esc(name)}</span>
     <div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }
-function pick(cards) {
-  const of = c => S.config.series[c.tvdbId] && S.series.find(s => s.tvdbId === c.tvdbId);
+function pick(cards, byTvdb) {
+  const of = c => S.config.series[c.tvdbId] && byTvdb.get(c.tvdbId);
   const asking = cards.find(c => c.prompt && of(c)), sign = S.series.find(signs), hold = S.series.find(s => held(s));
   const fail = S.series.find(s => S.config.series[s.tvdbId] && S.health[s.tvdbId]);
   if (!asking && (sign || fail || hold)) return { kind: sign ? 'sign' : fail ? 'fail' : 'held', s: sign || fail || hold };
@@ -202,21 +201,27 @@ export function render(root) {
     <span class="sr" role="status">Loading series</span></div>`;
   const body = root.querySelector('[data-body]'), jump = root.querySelector('[data-jump]'), mine = turn;
   const refresh = () => {
-    const p = !q && !filter && !service && pick(cards);
+    if (!root.isConnected || !S) return;
+    const byTvdb = new Map(S.series.map(s => [s.tvdbId, s])), byCard = Map.groupBy(cards, c => c.tvdbId);
+    const p = !q && !filter && !service && pick(cards, byTvdb);
     if (p?.kind === 'next' && (nextOf?.tvdb !== p.s.tvdbId || nextOf.at !== p.s.nextAiring)) {
       const mine = nextOf = { tvdb: p.s.tvdbId, at: p.s.nextAiring };
       episodesOf(p.s).then(eps => {
         mine.e = nextEp(eps, mine.tvdb);
-        if (nextOf === mine) redraw();
+        if (nextOf === mine && root.isConnected) redraw();
       }, () => {});
     }
     fill(body.querySelector('[data-k="ft"]'), p ? feature(p, nextOf) : '');
-    body.querySelectorAll('[data-tvdb]').forEach(el => fill(el, tile(S.series.find(s => s.tvdbId === +el.dataset.tvdb), cards)));
+    body.querySelectorAll('[data-tvdb]').forEach(el => {
+      const s = byTvdb.get(+el.dataset.tvdb);
+      if (s) fill(el, tile(s, byCard.get(s.tvdbId) || []));
+    });
   };
   redraw = refresh;
   const draw = () => {
-    const k = q.toLocaleLowerCase(), list = S.series.filter(s => [s.title, ...s.altTitles || []].some(t => t.toLocaleLowerCase().includes(k))
-      && (!service || uses(S.config.series[s.tvdbId]).includes(service)) && FILTERS[filter][1](S.config.series[s.tvdbId], s, cards));
+    const k = q.toLocaleLowerCase(), prompted = new Set(cards.filter(c => c.prompt).map(c => c.tvdbId));
+    const list = S.series.filter(s => [s.title, ...s.altTitles || []].some(t => t.toLocaleLowerCase().includes(k))
+      && (!service || uses(S.config.series[s.tvdbId]).includes(service)) && FILTERS[filter][1](S.config.series[s.tvdbId], s, prompted));
     const on = list.filter(s => S.config.series[s.tvdbId]), off = list.filter(s => !S.config.series[s.tvdbId]), none = q ? `No Results for “${q}”` : 'No Matching Series';
     const sec = (id, h, l) => l.length ? `<section aria-labelledby="${id}"><div class="sec"><h2 id="${id}" tabindex="-1">${h}
       <span class="n num" aria-hidden="true">${l.length}</span></h2></div><div class="grid ${view}">${l.map(s => `<div data-tvdb="${s.tvdbId}"></div>`).join('')}</div></section>` : '';
@@ -251,6 +256,7 @@ export function render(root) {
     const t = e.target;
     if (t.type === 'search') return search(t.value);
     t.matches('[data-f]') ? filter = t.value : service = t.value;
+    if (filter === 'need') needSet = needKey();
     draw();
     keep();
   });
@@ -290,12 +296,19 @@ export function render(root) {
       ([...root.querySelectorAll('.search input')].find(input => input.checkVisibility()) || root.querySelector('[data-f]'))?.focus();
     }
   });
-  const needKey = () => S ? S.series.filter(s => FILTERS.need[1](S.config.series[s.tvdbId], s, cards)).map(s => s.tvdbId).join() : '';
+  const needKey = () => {
+    if (!S) return '';
+    const prompted = new Set(cards.filter(c => c.prompt).map(c => c.tvdbId));
+    return S.series.filter(s => FILTERS.need[1](S.config.series[s.tvdbId], s, prompted)).map(s => s.tvdbId).join();
+  };
   const stop = liveRuns(c => {
     cards = c;
-    const next = needKey(), changed = next !== needSet;
-    needSet = next;
-    if (ready) (filter === 'need' && changed ? draw : refresh)();
+    if (!ready) return;
+    if (filter === 'need') {
+      const next = needKey();
+      if (next !== needSet) { needSet = next; return draw(); }
+    }
+    refresh();
   });
   state().then(() => {
     if (!root.isConnected) return;
@@ -306,5 +319,5 @@ export function render(root) {
     ready = true;
     keep();
   }, e => mine === turn && paint(root, loadFailed(e)));
-  return () => { removeEventListener('pagehide', keep); keep(); stop(); };
+  return () => { removeEventListener('pagehide', keep); keep(); stop(); if (redraw === refresh) redraw = () => {}; };
 }

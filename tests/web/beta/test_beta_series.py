@@ -1291,6 +1291,7 @@ def test_a_release_time_abroad_is_shown_on_this_browser_clock(downstream, tmp_pa
 @MELBOURNE
 def test_a_release_zone_this_browser_cannot_read_is_shown_on_local_time(downstream, tmp_path, page):
     config = configured(tmp_path)
+    config["settings"]["timezone"] = "Australia/Melbourne"
     config["series"][900001].update(release_time="06:00", release_zone="Factory")  # typed into config.yaml by hand
     server = signed_in(downstream, tmp_path, page, config)
     page.clock.set_fixed_time(datetime(NOW.year, 12, 31, 10, tzinfo=MEL))

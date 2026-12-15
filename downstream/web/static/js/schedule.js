@@ -4,22 +4,24 @@ import { S, api, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet
 import { amb, ask, logo, weekday } from './series.js';
 
 /* ---------- Days ---------- */
-// A day's key, YYYY-MM-DD as Melbourne dates it; a key's own moment is UTC midnight, which is that same date there
+// A day's key, YYYY-MM-DD in local time; a key's own moment is UTC midnight, formatted in UTC so offsets never drift
 const key = at => day(at, { year: 'numeric', month: '2-digit', day: '2-digit' }).split('/').reverse().join('-');
 const date = (k, n = 0) => {
   const [y, m, d] = k.split('-').map(Number);
   return Date.UTC(y, m - 1, d + n);
 };
+const shift = (k, n = 0) => new Date(date(k, n)).toISOString().slice(0, 10);
 const at = e => Date.parse(e.release || e.airDateUtc);  // a managed series' release time (web.py describe_episode), else the airing
 const named = k => {
   const n = (date(k) - date(key(Date.now()))) / 864e5;
   return ['Yesterday', 'Today', 'Tomorrow'][n + 1];
 };
-const long = k => day(date(k), { weekday: 'long', day: 'numeric', month: 'long' });
-const heading = k => named(k) ? `${named(k)} <span class="n">${day(date(k), { day: 'numeric', month: 'short' })}</span>` : long(k);
+const UTC = { timeZone: 'UTC' };
+const long = k => day(date(k), { ...UTC, weekday: 'long', day: 'numeric', month: 'long' });
+const heading = k => named(k) ? `${named(k)} <span class="n">${day(date(k), { ...UTC, day: 'numeric', month: 'short' })}</span>` : long(k);
 function span(k) {  // 5–11 Dec, or 29 Dec–4 Jan
-  const a = date(k), b = date(k, 6), month = day(a, { month: 'short' });
-  return `${day(a, { day: 'numeric' })}${month === day(b, { month: 'short' }) ? '' : ` ${month}`}–${day(b, { day: 'numeric', month: 'short' })}`;
+  const a = date(k), b = date(k, 6), month = day(a, { ...UTC, month: 'short' });
+  return `${day(a, { ...UTC, day: 'numeric' })}${month === day(b, { ...UTC, month: 'short' }) ? '' : ` ${month}`}–${day(b, { ...UTC, day: 'numeric', month: 'short' })}`;
 }
 
 /* ---------- Cards and rows ---------- */
@@ -64,7 +66,7 @@ const loading = thisWeek => `${thisWeek ? '<div class="sk feature-sk" aria-hidde
   .repeat(4)}</div></div>${sync('', skeleton(2))}</div><span class="sr" role="status">Loading the schedule</span>`;
 // Up Next is this week's only, the first still to arrive: its episode leaves the days, and a day with nothing else goes with it
 function week(cal, sch, start, thisWeek, sent, nets) {
-  const hidden = S.config.hidden_series, end = key(date(start, 7));
+  const hidden = S.config.hidden_series, end = shift(start, 7);
   const shown = cal.filter(e => at(e) && key(at(e)) >= start && key(at(e)) < end && !hidden.includes(e.tvdbId)).sort((a, b) => at(a) - at(b));
   const next = thisWeek && shown.find(e => e.managed && !e.hasFile && !e.waitingImport && at(e) > Date.now());
   const rest = shown.filter(e => e !== next), days = [...new Set(rest.map(e => key(at(e))))];
@@ -107,7 +109,7 @@ export function render(root) {
     data = null, error = '';
     draw();
     try {
-      const [cal, sch] = await Promise.all([api(`/api/calendar?start=${key(date(start, -2))}&days=${10 + EARLY}`), api('/api/schedule'), ready()]);
+      const [cal, sch] = await Promise.all([api(`/api/calendar?start=${shift(start, -2)}&days=${10 + EARLY}`), api('/api/schedule'), ready()]);
       if (mine === asked && !gone) {
         data = { cal, sch, nets: {} };
         const ids = [...new Set(cal.map(e => series(e).tmdbId).filter(Boolean))].slice(0, 50);
@@ -151,7 +153,7 @@ export function render(root) {
   root.addEventListener('click', e => {
     const b = e.target.closest('button');
     if (b?.dataset.week) {
-      start = b.dataset.week === '0' ? today : key(date(start, 7 * b.dataset.week));
+      start = b.dataset.week === '0' ? today : shift(start, 7 * b.dataset.week);
       load();
       if (b.hidden || !b.isConnected) root.querySelector('[data-week="1"]').focus();  // This Week or the empty week's own, gone once pressed
     }
