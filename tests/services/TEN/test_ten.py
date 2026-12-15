@@ -27,9 +27,10 @@ AUTH_URL = "https://10.com.au/api/user/auth"
 REFRESH_URL = "https://10.com.au/api/token/refresh"
 PAIR_URL = "https://10.com.au/api/device/code"
 PAIR_STATUS_URL = "https://10.com.au/api/device/status"
-SHOWS_URL = "https://10.com.au/api/shows"
+SHOWS_URL = "https://10.com.au/api/v3/web/show"
+MOVIES_URL = "https://10.com.au/api/v3/web/movie"
 VIDEOS_URL = "https://10.com.au/api/v1/videos"
-SEARCH_URL = "https://10.com.au/search"
+SEARCH_URL = "https://10.com.au/api/v3/web/search"
 
 
 class FakeResponse:
@@ -40,11 +41,13 @@ class FakeResponse:
         status_code: int = 200,
         headers: dict[str, str] | None = None,
         text: str = "",
+        url: str | None = None,
     ) -> None:
         self.payload = payload
         self.status_code = status_code
         self.headers = headers or {}
         self.text = text
+        self.url = url
 
     @property
     def ok(self) -> bool:
@@ -106,23 +109,67 @@ def make_service(
     return service
 
 
-def test_search_maps_current_site_results_to_canonical_urls() -> None:
+def search_payload(
+    items: list[dict[str, object]],
+    *,
+    title: str = "Recommended For You",
+    page: int = 1,
+    total_pages: int | None = None,
+    has_more: bool = False,
+) -> dict[str, object]:
+    resolved_total_pages = total_pages if total_pages is not None else (1 if items else 0)
+    return {
+        "title": title,
+        "items": items,
+        "pagination": {
+            "pageNumber": page,
+            "pageSize": 24,
+            "hasMore": has_more,
+            "totalResults": len(items),
+            "pageItemCount": len(items),
+            "totalPages": resolved_total_pages,
+        },
+    }
+
+
+def next_flight_html(payload: str) -> str:
+    return f"<script>self.__next_f.push([1,{json.dumps(payload)}])</script>"
+
+
+def test_search_maps_v3_show_and_movie_results_to_canonical_urls() -> None:
     session = FakeSession()
-    session.add(
-        "GET",
-        "https://10.com.au/ncis",
-        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"ncis"},"seasonList":[]};'),
-    )
     session.add(
         "GET",
         SEARCH_URL,
         FakeResponse(
-            text=(
-                'const searchLandingPageData = {"term":"ncis","results":['
-                '{"contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney",'
-                '"description":"Australian naval crime drama","episodes":33},'
-                '{"contentType":"shows","headline":"Missing URL","link":"https://example.invalid"}'
-                "]};"
+            search_payload(
+                [
+                    {
+                        "urlCode": "sh190320osw",
+                        "title": "NCIS",
+                        "contentType": "shows",
+                        "synopsis": "Naval crime drama",
+                        "link": {"href": "/show/ncis/sh190320osw", "type": "Internal"},
+                        "image": [
+                            {"src": "https://10.com.au/ip/s3/ncis-hero.jpg", "type": "HeroLarge"},
+                            {"src": "https://10.com.au/ip/s3/ncis-vertical.jpg", "type": "Vertical"},
+                        ],
+                    },
+                    {
+                        "urlCode": "mv260825lqioh",
+                        "title": "Big Fish",
+                        "contentType": "movie",
+                        "synopsis": "Tall tales of a father's life",
+                        "link": {"href": "/movie/big-fish/mv260825lqioh", "type": "Internal"},
+                        "image": [{"src": "https://10.com.au/ip/s3/big-fish.jpg", "type": "Vertical"}],
+                    },
+                    {
+                        "urlCode": "sh000bad",
+                        "title": "External URL",
+                        "contentType": "shows",
+                        "link": {"href": "https://example.invalid/show/bad/sh000bad", "type": "External"},
+                    },
+                ]
             )
         ),
     )
@@ -136,94 +183,111 @@ def test_search_maps_current_site_results_to_canonical_urls() -> None:
         results[0].description,
         results[0].label,
         results[0].url,
+        results[0].image,
     ) == (
         "NCIS",
-        None,
-        "show",
-        "https://10.com.au/ncis",
+        "Naval crime drama",
+        "shows",
+        "https://10.com.au/show/ncis/sh190320osw",
+        "https://10.com.au/ip/s3/ncis-vertical.jpg",
     )
     assert (
         results[1].title,
         results[1].description,
         results[1].label,
         results[1].url,
+        results[1].image,
     ) == (
-        "NCIS: Sydney",
-        "Australian naval crime drama",
-        "shows",
-        "https://10.com.au/ncis-sydney",
+        "Big Fish",
+        "Tall tales of a father's life",
+        "movie",
+        "https://10.com.au/movie/big-fish/mv260825lqioh",
+        "https://10.com.au/ip/s3/big-fish.jpg",
     )
     assert [result.id for result in results] == [result.url for result in results]
     assert session.calls == [
-        ("GET", "https://10.com.au/ncis", {"timeout": 30}),
-        ("GET", SEARCH_URL, {"params": {"query": "ncis"}, "timeout": 30}),
+        (
+            "GET",
+            SEARCH_URL,
+            {"params": {"term": "ncis", "page": 1}, "headers": {"Accept": "application/json"}, "timeout": 30},
+        )
     ]
-
-
-def test_search_keeps_exact_site_result_when_direct_probe_fails() -> None:
-    session = FakeSession()
-    session.add("GET", "https://10.com.au/ncis", FakeResponse(status_code=404))
-    session.add(
-        "GET",
-        SEARCH_URL,
-        FakeResponse(
-            text=(
-                'const searchLandingPageData = {"term":"ncis","results":['
-                '{"contentType":"shows","headline":"NCIS","link":"/ncis"}'
-                "]};"
-            )
-        ),
-    )
-    service = make_service(title="NCIS", session=session)
-
-    results = list(service.search())
-
-    assert [(result.title, result.url) for result in results] == [("NCIS", "https://10.com.au/ncis")]
-
-
-def test_search_keeps_site_result_when_direct_metadata_is_unusable() -> None:
-    session = FakeSession()
-    session.add(
-        "GET",
-        "https://10.com.au/ncis",
-        FakeResponse(text='const showPageData = {"show":{},"seasonList":[]};'),
-    )
-    session.add(
-        "GET",
-        SEARCH_URL,
-        FakeResponse(
-            text=(
-                'const searchLandingPageData = {"term":"ncis","results":['
-                '{"contentType":"shows","headline":"NCIS","link":"/ncis"}'
-                "]};"
-            )
-        ),
-    )
-    service = make_service(title="NCIS", session=session)
-
-    results = list(service.search())
-
-    assert [(result.title, result.url) for result in results] == [("NCIS", "https://10.com.au/ncis")]
 
 
 def test_search_deduplicates_canonical_urls_and_rejects_unsupported_routes() -> None:
     session = FakeSession()
     session.add(
         "GET",
-        "https://10.com.au/ncis",
-        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"ncis"}};'),
-    )
-    session.add(
-        "GET",
         SEARCH_URL,
         FakeResponse(
-            text=(
-                'const searchLandingPageData = {"term":"ncis","results":['
-                '{"contentType":"shows","headline":"NCIS","link":"/ncis/"},'
-                '{"contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney"},'
-                '{"contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney/"},'
-                '{"contentType":"clips","headline":"NCIS Extra","link":"/ncis/extras/clip"}'
-                "]};"
+            search_payload(
+                [
+                    {
+                        "urlCode": "sh190320osw",
+                        "contentType": "shows",
+                        "title": "NCIS",
+                        "link": {"href": "/show/ncis/sh190320osw/", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "sh190320osw",
+                        "contentType": "shows",
+                        "title": "NCIS",
+                        "link": {"href": "/show/ncis/sh190320osw", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "sh231127lqxhy",
+                        "contentType": "shows",
+                        "title": "NCIS: Sydney",
+                        "link": {"href": "/show/ncis-sydney/sh231127lqxhy", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "ch240924bwejq",
+                        "contentType": "channel",
+                        "title": "World Of Survivor",
+                        "link": {"href": "/live/world-of-survivor", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "nws261207aengz",
+                        "contentType": "news",
+                        "title": "10 News",
+                        "link": {"href": "/news/10-news/nws261207aengz", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "spt260825lkspd",
+                        "contentType": "sport",
+                        "title": "Australia Cup",
+                        "link": {"href": "/sport/australia-cup/spt260825lkspd", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "tpv123",
+                        "contentType": "clips",
+                        "title": "NCIS Extra",
+                        "link": {"href": "/ncis/extras/clip", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "tpvclip1",
+                        "contentType": "clips",
+                        "title": "NCIS Flat Video Clip",
+                        "link": {"href": "/ncis/sh190320osw/video/tpvclip1", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "tpvvid1",
+                        "contentType": "shows",
+                        "title": "Direct Video Route",
+                        "link": {"href": "/ncis/sh190320osw/video/tpvvid1", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "sh999clip",
+                        "contentType": "clips",
+                        "title": "Clip With Show Route",
+                        "link": {"href": "/show/clip-show/sh999clip", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "sh999none",
+                        "title": "Missing Content Type",
+                        "link": {"href": "/show/missing-type/sh999none", "type": "Internal"},
+                    },
+                ]
             )
         ),
     )
@@ -232,22 +296,120 @@ def test_search_deduplicates_canonical_urls_and_rejects_unsupported_routes() -> 
     results = list(service.search())
 
     assert [(result.title, result.url) for result in results] == [
-        ("NCIS", "https://10.com.au/ncis"),
-        ("NCIS: Sydney", "https://10.com.au/ncis-sydney"),
+        ("NCIS", "https://10.com.au/show/ncis/sh190320osw"),
+        ("NCIS: Sydney", "https://10.com.au/show/ncis-sydney/sh231127lqxhy"),
     ]
 
 
-def test_search_falls_back_after_direct_transport_failure_and_normalizes_query() -> None:
+def test_search_paginates_past_filtered_pages_and_never_sends_bearer_auth() -> None:
     session = FakeSession()
-    session.add("GET", "https://10.com.au/ncis-sydney", RequestException("connection failed"))
     session.add(
         "GET",
         SEARCH_URL,
         FakeResponse(
-            text=(
-                'const searchLandingPageData = {"term":"ncis sydney","results":['
-                '{"contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney"}'
-                "]};"
+            search_payload(
+                [
+                    {
+                        "urlCode": "ch1",
+                        "contentType": "channel",
+                        "title": "MasterChef Channel",
+                        "link": {"href": "/live/MasterChef", "type": "Internal"},
+                    }
+                ],
+                page=1,
+                total_pages=2,
+                has_more=True,
+            )
+        ),
+    )
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            search_payload(
+                [
+                    {
+                        "urlCode": "sh180829bgu",
+                        "contentType": "shows",
+                        "title": "MasterChef",
+                        "link": {"href": "/show/masterchef/sh180829bgu", "type": "Internal"},
+                    }
+                ],
+                page=2,
+                total_pages=2,
+                has_more=False,
+            )
+        ),
+    )
+    service = make_service(title="MasterChef", session=session)
+    service.access_token = "secret-access-token"
+
+    results = list(service.search())
+
+    assert [(result.title, result.url) for result in results] == [
+        ("MasterChef", "https://10.com.au/show/masterchef/sh180829bgu")
+    ]
+    assert [call[2]["params"] for call in session.calls] == [
+        {"term": "masterchef", "page": 1},
+        {"term": "masterchef", "page": 2},
+    ]
+    for _, _, kwargs in session.calls:
+        assert "Authorization" not in kwargs.get("headers", {})
+    assert session.headers == {}
+
+
+def test_search_preserves_earlier_page_results_when_a_later_page_fails(caplog: pytest.LogCaptureFixture) -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            search_payload(
+                [
+                    {
+                        "urlCode": "sh190320osw",
+                        "contentType": "shows",
+                        "title": "NCIS",
+                        "link": {"href": "/show/ncis/sh190320osw", "type": "Internal"},
+                    }
+                ],
+                page=1,
+                total_pages=2,
+                has_more=True,
+            )
+        ),
+    )
+    session.add("GET", SEARCH_URL, FakeResponse(status_code=503))
+    service = make_service(title="NCIS", session=session)
+    caplog.set_level("WARNING", logger="TEN")
+
+    results = list(service.search())
+
+    assert [call[2]["params"] for call in session.calls] == [
+        {"term": "ncis", "page": 1},
+        {"term": "ncis", "page": 2},
+    ]
+    assert [(result.title, result.url) for result in results] == [("NCIS", "https://10.com.au/show/ncis/sh190320osw")]
+    assert [record.getMessage() for record in caplog.records if record.name == "TEN"] == [
+        "TEN search stopped after page 1 (HTTPError); returning partial results"
+    ]
+
+
+def test_search_normalizes_query_punctuation() -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        SEARCH_URL,
+        FakeResponse(
+            search_payload(
+                [
+                    {
+                        "urlCode": "sh231127lqxhy",
+                        "contentType": "shows",
+                        "title": "NCIS: Sydney",
+                        "link": {"href": "/show/ncis-sydney/sh231127lqxhy", "type": "Internal"},
+                    }
+                ]
             )
         ),
     )
@@ -255,79 +417,59 @@ def test_search_falls_back_after_direct_transport_failure_and_normalizes_query()
 
     results = list(service.search())
 
-    assert [(result.title, result.url) for result in results] == [("NCIS: Sydney", "https://10.com.au/ncis-sydney")]
-    assert session.calls[-1] == (
-        "GET",
-        SEARCH_URL,
-        {"params": {"query": "ncis sydney"}, "timeout": 30},
-    )
+    assert [(result.title, result.url) for result in results] == [
+        ("NCIS: Sydney", "https://10.com.au/show/ncis-sydney/sh231127lqxhy")
+    ]
+    assert session.calls == [
+        (
+            "GET",
+            SEARCH_URL,
+            {"params": {"term": "ncis sydney", "page": 1}, "headers": {"Accept": "application/json"}, "timeout": 30},
+        )
+    ]
 
 
-def test_search_keeps_valid_direct_result_when_site_search_fails() -> None:
-    session = FakeSession()
-    session.add(
-        "GET",
-        "https://10.com.au/ncis",
-        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"ncis"}};'),
-    )
-    session.add("GET", SEARCH_URL, FakeResponse(status_code=503))
-    service = make_service(title="NCIS", session=session)
+def test_search_raises_on_http_failure_and_malformed_json() -> None:
+    http_session = FakeSession()
+    http_session.add("GET", SEARCH_URL, FakeResponse(status_code=503))
+    with pytest.raises(HTTPError, match="HTTP 503"):
+        list(make_service(title="NCIS", session=http_session).search())
 
-    results = list(service.search())
+    bad_json_session = FakeSession()
+    bad_json_session.add("GET", SEARCH_URL, FakeResponse(ValueError("not json")))
+    with pytest.raises(ValueError, match="not valid JSON"):
+        list(make_service(title="NCIS", session=bad_json_session).search())
 
-    assert [(result.title, result.url) for result in results] == [("NCIS", "https://10.com.au/ncis")]
-
-
-def test_search_parser_allows_assignment_delimiter_inside_json_string() -> None:
-    session = FakeSession()
-    session.add("GET", "https://10.com.au/ncis", FakeResponse(status_code=404))
-    session.add(
-        "GET",
-        SEARCH_URL,
-        FakeResponse(
-            text=(
-                'const searchLandingPageData = {"term":"ncis","results":['
-                '{"contentType":"shows","headline":"NCIS","link":"/ncis",'
-                '"description":"Text containing }; safely"}'
-                "]};"
-            )
-        ),
-    )
-    service = make_service(title="NCIS", session=session)
-
-    results = list(service.search())
-
-    assert [(result.title, result.description) for result in results] == [("NCIS", "Text containing }; safely")]
+    missing_items_session = FakeSession()
+    missing_items_session.add("GET", SEARCH_URL, FakeResponse({"title": "Recommended For You"}))
+    with pytest.raises(ValueError, match="did not include items"):
+        list(make_service(title="NCIS", session=missing_items_session).search())
 
 
 @pytest.mark.parametrize(
-    "results_json",
+    "items",
     [
-        "[]",
-        '[{"contentType":"clips","headline":"Missing Extra","link":"/missing/extras/clip"}]',
+        [],
+        [{"urlCode": "ch1", "contentType": "channel", "title": "Live Channel", "link": {"href": "/live/ch1"}}],
     ],
 )
-def test_search_returns_nothing_without_usable_results_or_a_direct_match(results_json: str) -> None:
+def test_search_returns_nothing_without_usable_results(items: list[dict[str, object]]) -> None:
     session = FakeSession()
-    session.add("GET", "https://10.com.au/missing", FakeResponse(status_code=404))
-    session.add(
-        "GET",
-        SEARCH_URL,
-        FakeResponse(text=f'const searchLandingPageData = {{"term":"missing","results":{results_json}}};'),
-    )
+    session.add("GET", SEARCH_URL, FakeResponse(search_payload(items)))
     service = make_service(title="Missing", session=session)
 
     assert list(service.search()) == []
 
 
-def test_search_returns_nothing_for_punctuation_only_query_without_calling_endpoint() -> None:
+@pytest.mark.parametrize("query", ["!!!", "a", "x!"])
+def test_search_returns_nothing_for_short_or_punctuation_queries_without_calling_endpoint(query: str) -> None:
     session = FakeSession()
     session.add(
         "GET",
         SEARCH_URL,
         FakeResponse(status_code=400, text="blank query rejected"),
     )
-    service = make_service(title="!!!", session=session)
+    service = make_service(title=query, session=session)
 
     assert list(service.search()) == []
     assert session.calls == []
@@ -939,49 +1081,88 @@ def test_external_request_excludes_ten_credentials() -> None:
     assert session.headers == {}
 
 
-CAPTURED_CATALOGUES: dict[str, dict[str, list[dict[str, object]]]] = json.loads(
+CAPTURED_CATALOGUES: dict[str, dict[str, object]] = json.loads(
     (Path(__file__).parent / "fixtures" / "season_catalogues.json").read_text()
 )
 
 
-def season_catalogue(components: dict[str, list[dict[str, object]]]) -> FakeResponse:
+def v3_season_page(
+    items: list[dict[str, object]],
+    *,
+    page: int = 1,
+    total_pages: int = 1,
+    has_more: bool = False,
+) -> FakeResponse:
     return FakeResponse(
-        {"content": [{"components": [{"title": title, "slides": slides} for title, slides in components.items()]}]}
+        {
+            "items": items,
+            "pagination": {
+                "pageNumber": page,
+                "pageSize": 100,
+                "hasMore": has_more,
+                "totalResults": len(items),
+                "pageItemCount": len(items),
+                "totalPages": total_pages,
+            },
+        }
     )
 
 
-def episode_card(url_code: str, link: str, title: str) -> dict[str, object]:
-    return {"contentType": "video", "urlCode": url_code, "cardLink": link, "cardTitle": title}
+def v3_episode_item(
+    url_code: str,
+    title: str,
+    *,
+    show_slug: str = "example-show",
+    show_code: str = "sh100000exa",
+    image: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
+    item: dict[str, object] = {
+        "urlCode": url_code,
+        "title": title,
+        "contentType": "video",
+        "link": {"href": f"/{show_slug}/{show_code}/video/{url_code}", "type": "Internal"},
+    }
+    if image is not None:
+        item["image"] = image
+    return item
 
 
-def serve_page(
+def serve_v3_show(
     session: FakeSession,
-    title_url: str,
-    *seasons: tuple[str, FakeResponse],
-    slug: str = "example-show",
+    show_code: str,
+    *seasons: tuple[str, str, list[FakeResponse]],
     title: str = "Example Show",
+    image: list[dict[str, str]] | None = None,
 ) -> None:
-    season_list = ",".join(f'{{"slug":"{season_slug}"}}' for season_slug, _ in seasons)
-    session.add(
-        "GET",
-        title_url,
-        FakeResponse(
-            text=f'const showPageData = {{"show":{{"slug":"{slug}","title":"{title}"}},"seasonList":[{season_list}]}};'
-        ),
-    )
-    for season_slug, catalogue in seasons:
-        session.add("GET", f"{SHOWS_URL}/{slug}/episodes/{season_slug}", catalogue)
+    seasons_url = f"{SHOWS_URL}/{show_code}/seasons/episodes"
+    show_payload: dict[str, object] = {
+        "urlCode": show_code,
+        "title": title,
+        "contentType": "shows",
+        "subNavs": [
+            {"title": "Episodes", "type": "Episodes", "apiEndpoint": seasons_url},
+            {"title": "Extras", "type": "Extras", "apiEndpoint": f"{SHOWS_URL}/{show_code}/seasons/extras"},
+        ],
+    }
+    if image is not None:
+        show_payload["image"] = image
+    session.add("GET", f"{SHOWS_URL}/{show_code}", FakeResponse(show_payload))
+    season_list = []
+    for season_code, season_title, pages in seasons:
+        endpoint = f"{SHOWS_URL}/{show_code}/season/{season_code}/episodes"
+        season_list.append({"urlCode": season_code, "title": season_title, "apiEndpoint": endpoint})
+        for page_response in pages:
+            session.add("GET", endpoint, page_response)
+    session.add("GET", seasons_url, FakeResponse(season_list))
 
 
-def test_show_catalogue_replays_captured_catalogues_without_per_episode_requests() -> None:
-    # Expected tuples come from the per-episode /api/v1/videos/<id> records captured for the same ids.
-    title_url = "https://10.com.au/australian-survivor"
+def test_show_catalogue_replays_captured_v3_catalogues_without_per_episode_requests() -> None:
+    title_url = "https://10.com.au/show/australian-survivor/sh180829hdu"
     session = FakeSession()
-    serve_page(
+    serve_v3_show(
         session,
-        title_url,
-        ("season-12-redemption", season_catalogue(CAPTURED_CATALOGUES["survivor"])),
-        slug="australian-survivor",
+        "sh180829hdu",
+        ("ss260209cnfmz", "Season 12: Redemption", [FakeResponse(CAPTURED_CATALOGUES["survivor_12"])]),
         title="Australian Survivor",
     )
     service = make_service(title=title_url, session=session)
@@ -989,22 +1170,21 @@ def test_show_catalogue_replays_captured_catalogues_without_per_episode_requests
     episodes = list(service.get_titles())
 
     assert [(e.id, e.title, e.season, e.number, e.name) for e in episodes] == [
-        ("tpv260409disko", "Australian Survivor", 12, 23, "S12 Ep. 23"),
-        ("tpv260414sahym", "Australian Survivor", 12, 24, "S12 Ep. 24"),
+        ("tpv260409disko", "Australian Survivor", 12, 23, "Ep.23"),
+        ("tpv260414sahym", "Australian Survivor", 12, 24, "Ep.24"),
     ]
     assert episodes[1].data["playbackApiEndpoint"] == f"{VIDEOS_URL}/playback/tpv260414sahym"
     assert [url for _, url, _ in session.calls if url.startswith(VIDEOS_URL)] == []
-    assert len(session.calls) == 2
+    assert len(session.calls) == 3
 
 
-def test_show_catalogue_reads_the_card_title_number_for_the_captured_ep_19_link() -> None:
-    title_url = "https://10.com.au/big-brother"
+def test_show_catalogue_skips_non_video_tiles_and_parses_ep_numbers() -> None:
+    title_url = "https://10.com.au/show/big-brother/sh251001ntbfa"
     session = FakeSession()
-    serve_page(
+    serve_v3_show(
         session,
-        title_url,
-        ("season-2026", season_catalogue(CAPTURED_CATALOGUES["big_brother"])),
-        slug="big-brother",
+        "sh251001ntbfa",
+        ("ss261006jfxzk", "Season 2026", [FakeResponse(CAPTURED_CATALOGUES["big_brother"])]),
         title="Big Brother",
     )
     service = make_service(title=title_url, session=session)
@@ -1012,19 +1192,25 @@ def test_show_catalogue_reads_the_card_title_number_for_the_captured_ep_19_link(
     episodes = list(service.get_titles())
 
     assert [(e.id, e.season, e.number, e.name) for e in episodes] == [
-        ("tpv261116xoaeh", 2026, 19, "S2026 Ep. 19"),
-        ("tpv261118kiszh", 2026, 21, "S2026 Ep. 21"),
+        ("tpv261116xoaeh", 2026, 19, "Ep.19"),
+        ("tpv261118kiszh", 2026, 21, "Ep.21"),
     ]
 
 
-def test_show_catalogue_keeps_distinct_episodes_that_share_a_card_title() -> None:
-    title_url = "https://10.com.au/neighbours"
+def test_show_catalogue_paginates_large_seasons() -> None:
+    title_url = "https://10.com.au/show/neighbours/sh190320tgy"
     session = FakeSession()
-    serve_page(
+    serve_v3_show(
         session,
-        title_url,
-        ("season-42", season_catalogue(CAPTURED_CATALOGUES["neighbours_42"])),
-        slug="neighbours",
+        "sh190320tgy",
+        (
+            "ss240821sxnjw",
+            "Season 42",
+            [
+                FakeResponse(CAPTURED_CATALOGUES["neighbours_42_p1"]),
+                FakeResponse(CAPTURED_CATALOGUES["neighbours_42_p2"]),
+            ],
+        ),
         title="Neighbours",
     )
     service = make_service(title=title_url, session=session)
@@ -1032,55 +1218,292 @@ def test_show_catalogue_keeps_distinct_episodes_that_share_a_card_title() -> Non
     episodes = list(service.get_titles())
 
     assert [(e.id, e.season, e.number, e.name) for e in episodes] == [
-        ("tpv251127zgvmd", 42, 9362, "Thu 11 Dec"),
-        ("tpv251127osyqp", 42, 9363, "Thu 11 Dec"),
+        ("tpv251127zgvmd", 42, 9362, "Ep.9362"),
+        ("tpv251127osyqp", 42, 9363, "Ep.9363"),
+    ]
+    season_calls = [call for call in session.calls if call[1].endswith("/episodes") and "/season/" in call[1]]
+    assert [call[2]["params"] for call in season_calls] == [
+        {"page": 1, "pageSize": 100},
+        {"page": 2, "pageSize": 100},
     ]
 
 
-def test_show_catalogue_strips_the_show_prefix_from_card_titles() -> None:
-    title_url = "https://10.com.au/example-show"
+def test_show_catalogue_resolves_named_episodes_via_video_api() -> None:
+    title_url = "https://10.com.au/show/ncis/sh190320osw"
     session = FakeSession()
-    serve_page(
+    serve_v3_show(
         session,
-        title_url,
-        (
-            "season-1",
-            season_catalogue(
-                {
-                    "Episodes": [
-                        episode_card(
-                            "tpv000000first",
-                            "/example-show/episodes/season-1/episode-1/tpv000000first",
-                            "Example Show - Second Episode",
-                        ),
-                    ]
-                }
-            ),
+        "sh190320osw",
+        ("ss190401yfl", "Season 13", [FakeResponse(CAPTURED_CATALOGUES["ncis_13"])]),
+        title="NCIS",
+    )
+    session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv250605bfrec",
+        FakeResponse(
+            {
+                "id": "tpv250605bfrec",
+                "tvShow": "NCIS",
+                "season": "13",
+                "episode": "14",
+                "vodTitle": "S13 Ep. 14 - Decompressed",
+                "playbackApiEndpoint": f"{VIDEOS_URL}/playback/tpv250605bfrec",
+            }
+        ),
+    )
+    session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv250609mosrh",
+        FakeResponse(
+            {
+                "id": "tpv250609mosrh",
+                "tvShow": "NCIS",
+                "season": "13",
+                "episode": "15",
+                "vodTitle": "S13 Ep. 15 - React",
+                "playbackApiEndpoint": f"{VIDEOS_URL}/playback/tpv250609mosrh",
+            }
         ),
     )
     service = make_service(title=title_url, session=session)
 
     episodes = list(service.get_titles())
 
-    assert [(e.number, e.name) for e in episodes] == [(1, "Second Episode")]
+    assert [(e.id, e.title, e.season, e.number, e.name) for e in episodes] == [
+        ("tpv250605bfrec", "NCIS", 13, 14, "Decompressed"),
+        ("tpv250609mosrh", "NCIS", 13, 15, "React"),
+    ]
 
 
-def test_show_catalogue_fails_when_no_episode_number_can_be_found() -> None:
-    title_url = "https://10.com.au/example-show"
+def test_show_catalogue_skips_unnumbered_season_teasers_and_keeps_real_seasons() -> None:
+    title_url = "https://10.com.au/show/australian-survivor/sh180829hdu"
     session = FakeSession()
-    serve_page(
+    serve_v3_show(
         session,
-        title_url,
-        (
-            "season-1",
-            season_catalogue(
-                {
-                    "Episodes": [
-                        episode_card("tpv000000000d1", "/example-show/episodes/season-1/tpv000000000d1", "Thu 11 Dec")
-                    ]
-                }
-            ),
+        "sh180829hdu",
+        ("ss261120nhoqb", "Season 13: Rivals", [FakeResponse(CAPTURED_CATALOGUES["survivor_13_promo"])]),
+        ("ss260209cnfmz", "Season 12: Redemption", [FakeResponse(CAPTURED_CATALOGUES["survivor_12"])]),
+        title="Australian Survivor",
+    )
+    session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv261120oznqt",
+        FakeResponse(
+            {
+                "id": "tpv261120oznqt",
+                "tvShow": "Australian Survivor",
+                "season": "13",
+                "vodTitle": "S13 Ep. -1",
+            }
         ),
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv260409disko", "tpv260414sahym"]
+
+
+def test_show_catalogue_continues_pagination_past_duplicate_middle_page() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
+    session = FakeSession()
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        (
+            "ss100000s1",
+            "Season 1",
+            [
+                v3_season_page([v3_episode_item("tpv001", "Ep.1")], page=1, total_pages=3, has_more=True),
+                v3_season_page([v3_episode_item("tpv001", "Ep.1")], page=2, total_pages=3, has_more=True),
+                v3_season_page([v3_episode_item("tpv002", "Ep.2")], page=3, total_pages=3, has_more=False),
+            ],
+        ),
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv001", "tpv002"]
+
+
+def test_show_catalogue_continues_pagination_past_non_video_page_without_total_pages() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
+    session = FakeSession()
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        (
+            "ss100000s1",
+            "Season 1",
+            [
+                FakeResponse(
+                    {
+                        "items": [v3_episode_item("tpv001", "Ep.1")],
+                        "pagination": {"pageNumber": 1, "hasMore": True},
+                    }
+                ),
+                FakeResponse(
+                    {
+                        "items": [{"contentType": "custom_tile", "title": "Vote Now", "urlCode": None}],
+                        "pagination": {"pageNumber": 2, "hasMore": True},
+                    }
+                ),
+                FakeResponse(
+                    {
+                        "items": [v3_episode_item("tpv002", "Ep.2")],
+                        "pagination": {"pageNumber": 3, "hasMore": False},
+                    }
+                ),
+            ],
+        ),
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv001", "tpv002"]
+
+
+def test_show_catalogue_pagination_stops_on_mismatched_page_number_and_duplicate_signature() -> None:
+    mismatch_session = FakeSession()
+    serve_v3_show(
+        mismatch_session,
+        "sh100000exa",
+        (
+            "ss100000s1",
+            "Season 1",
+            [
+                v3_season_page([v3_episode_item("tpv001", "Ep.1")], page=1, total_pages=3, has_more=True),
+                v3_season_page([v3_episode_item("tpv002", "Ep.2")], page=1, total_pages=3, has_more=True),
+            ],
+        ),
+    )
+    mismatch_service = make_service(title="https://10.com.au/show/example-show/sh100000exa", session=mismatch_session)
+    assert [e.id for e in mismatch_service.get_titles()] == ["tpv001", "tpv002"]
+    assert len([c for c in mismatch_session.calls if "/season/" in c[1]]) == 2
+
+    sig_session = FakeSession()
+    serve_v3_show(
+        sig_session,
+        "sh100000exa",
+        (
+            "ss100000s1",
+            "Season 1",
+            [
+                FakeResponse({"items": [v3_episode_item("tpv001", "Ep.1")], "pagination": {"hasMore": True}}),
+                FakeResponse({"items": [v3_episode_item("tpv002", "Ep.2")], "pagination": {"hasMore": True}}),
+                FakeResponse({"items": [v3_episode_item("tpv002", "Ep.2")], "pagination": {"hasMore": True}}),
+            ],
+        ),
+    )
+    sig_service = make_service(title="https://10.com.au/show/example-show/sh100000exa", session=sig_session)
+    assert [e.id for e in sig_service.get_titles()] == ["tpv001", "tpv002"]
+    assert len([c for c in sig_session.calls if "/season/" in c[1]]) == 3
+
+
+def test_show_catalogue_matches_episodes_nav_by_title_and_rejects_missing_nav() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
+    seasons_url = f"{SHOWS_URL}/sh100000exa/seasons/episodes"
+    season_ep_url = f"{SHOWS_URL}/sh100000exa/season/ss100000s1/episodes"
+
+    title_fallback_session = FakeSession()
+    title_fallback_session.add(
+        "GET",
+        f"{SHOWS_URL}/sh100000exa",
+        FakeResponse(
+            {
+                "urlCode": "sh100000exa",
+                "title": "Example Show",
+                "subNavs": [
+                    {"title": "Extras", "apiEndpoint": f"{SHOWS_URL}/sh100000exa/seasons/extras"},
+                    {"title": "Episodes", "apiEndpoint": seasons_url},
+                ],
+            }
+        ),
+    )
+    title_fallback_session.add(
+        "GET",
+        seasons_url,
+        FakeResponse([{"urlCode": "ss100000s1", "title": "Season 1", "apiEndpoint": season_ep_url}]),
+    )
+    title_fallback_session.add("GET", season_ep_url, v3_season_page([v3_episode_item("tpv001", "Ep.1")]))
+    assert [e.id for e in make_service(title=title_url, session=title_fallback_session).get_titles()] == ["tpv001"]
+
+    missing_nav_session = FakeSession()
+    missing_nav_session.add(
+        "GET",
+        f"{SHOWS_URL}/sh100000exa",
+        FakeResponse(
+            {
+                "urlCode": "sh100000exa",
+                "title": "Example Show",
+                "subNavs": [{"title": "About", "type": "About", "apiEndpoint": f"{SHOWS_URL}/sh100000exa/about"}],
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="TEN show did not include an episodes endpoint"):
+        make_service(title=title_url, session=missing_nav_session).get_titles()
+
+
+def test_show_catalogue_promo_does_not_suppress_later_numbered_episode_with_same_id() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
+    session = FakeSession()
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        ("ss100000s2", "Season 2", [v3_season_page([v3_episode_item("tpvshared", "Season Teaser")])]),
+        ("ss100000s1", "Season 1", [v3_season_page([v3_episode_item("tpvshared", "Ep.1")])]),
+    )
+    session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpvshared",
+        FakeResponse({"id": "tpvshared", "tvShow": "Example Show", "season": "2", "vodTitle": "S2 Ep. -1"}),
+    )
+    service = make_service(title=title_url, session=session)
+
+    episodes = list(service.get_titles())
+
+    assert [(e.id, e.season, e.number) for e in episodes] == [("tpvshared", 1, 1)]
+
+
+def test_show_catalogue_strips_the_show_prefix_from_item_titles() -> None:
+    title_url = "https://10.com.au/show/the-simple-life/sh200703zrjwi"
+    session = FakeSession()
+    serve_v3_show(
+        session,
+        "sh200703zrjwi",
+        (
+            "ss200703aiqbp",
+            "Season 1",
+            [
+                v3_season_page(
+                    [
+                        v3_episode_item(
+                            "tpv200703nidzu",
+                            "The Simple Life - S1 Ep. 1",
+                            show_slug="the-simple-life",
+                            show_code="sh200703zrjwi",
+                        )
+                    ]
+                )
+            ],
+        ),
+        title="The Simple Life",
+    )
+    service = make_service(title=title_url, session=session)
+
+    episodes = list(service.get_titles())
+
+    assert [(e.season, e.number, e.name) for e in episodes] == [(1, 1, "S1 Ep. 1")]
+
+
+def test_show_catalogue_fails_when_video_lookup_returns_malformed_episode_number() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
+    session = FakeSession()
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        ("ss100000s1", "Season 1", [v3_season_page([v3_episode_item("tpv000000000d1", "Thu 11 Dec")])]),
+    )
+    session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv000000000d1",
+        FakeResponse({"id": "tpv000000000d1", "season": "1", "episode": "not-a-number"}),
     )
     service = make_service(title=title_url, session=session)
 
@@ -1088,30 +1511,154 @@ def test_show_catalogue_fails_when_no_episode_number_can_be_found() -> None:
         service.get_titles()
 
 
-def test_show_catalogue_skips_a_captured_season_without_an_episodes_component() -> None:
-    title_url = "https://10.com.au/neighbours"
+def test_show_catalogue_rejects_off_host_subnav_endpoint() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
     session = FakeSession()
-    serve_page(
-        session,
-        title_url,
-        ("season-41", season_catalogue(CAPTURED_CATALOGUES["neighbours_41"])),
-        ("season-42", season_catalogue(CAPTURED_CATALOGUES["neighbours_42"])),
-        slug="neighbours",
-        title="Neighbours",
+    session.add(
+        "GET",
+        f"{SHOWS_URL}/sh100000exa",
+        FakeResponse(
+            {
+                "urlCode": "sh100000exa",
+                "title": "Example Show",
+                "subNavs": [{"type": "Episodes", "apiEndpoint": "https://example.invalid/seasons"}],
+            }
+        ),
     )
     service = make_service(title=title_url, session=session)
 
-    assert [e.id for e in service.get_titles()] == ["tpv251127zgvmd", "tpv251127osyqp"]
+    with pytest.raises(ValueError, match="TEN provider request URL must use HTTPS on 10.com.au"):
+        service.get_titles()
 
 
-def test_title_with_null_video_reports_missing_catalogue_metadata() -> None:
-    title_url = "https://10.com.au/example-show"
+def test_legacy_show_url_resolves_nextjs_flight_metadata() -> None:
+    title_url = "https://10.com.au/australian-survivor"
     session = FakeSession()
     session.add(
         "GET",
         title_url,
-        FakeResponse(text='const showPageData = {"video":null};'),
+        FakeResponse(
+            text=next_flight_html(
+                '{"basePath":"/show/other-show/sh000000oth"},'
+                '{"pageType":"shows","basePath":"/show/australian-survivor/sh180829hdu","displayPath":"/show/australian-survivor"}'
+            ),
+            url="https://10.com.au/show/australian-survivor",
+        ),
     )
+    serve_v3_show(
+        session,
+        "sh180829hdu",
+        ("ss260209cnfmz", "Season 12: Redemption", [FakeResponse(CAPTURED_CATALOGUES["survivor_12"])]),
+        title="Australian Survivor",
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv260409disko", "tpv260414sahym"]
+
+
+def test_explicit_show_url_does_not_resolve_to_same_slug_movie_in_flight() -> None:
+    title_url = "https://10.com.au/show/example-show"
+    session = FakeSession()
+    session.add(
+        "GET",
+        title_url,
+        FakeResponse(
+            text=next_flight_html(
+                '{"basePath":"/movie/example-show/mv260825exa"},'
+                '{"hero":{"heroUrlCode":"sh100000exa","heroTitle":"Example Show"}}'
+            ),
+            url="https://10.com.au/show/example-show",
+        ),
+    )
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        ("ss100000s1", "Season 1", [v3_season_page([v3_episode_item("tpv001", "Ep.1")])]),
+        title="Example Show",
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv001"]
+
+
+def test_legacy_url_keeps_requested_slug_when_final_url_is_unrecognized() -> None:
+    title_url = "https://10.com.au/australian-survivor"
+    session = FakeSession()
+    session.add(
+        "GET",
+        title_url,
+        FakeResponse(
+            text=next_flight_html(
+                '{"basePath":"/show/other-show/sh000000oth"},{"basePath":"/show/australian-survivor/sh180829hdu"}'
+            ),
+            url="https://10.com.au/home/featured",
+        ),
+    )
+    serve_v3_show(
+        session,
+        "sh180829hdu",
+        ("ss260209cnfmz", "Season 12: Redemption", [FakeResponse(CAPTURED_CATALOGUES["survivor_12"])]),
+        title="Australian Survivor",
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv260409disko", "tpv260414sahym"]
+
+
+def test_flight_resolution_prefers_hero_over_unrelated_base_path() -> None:
+    title_url = "https://10.com.au/show/example-show"
+    session = FakeSession()
+    session.add(
+        "GET",
+        title_url,
+        FakeResponse(
+            text=next_flight_html(
+                '{"basePath":"/show/related-show/sh100000rel"},'
+                '{"hero":{"heroUrlCode":"sh100000exa","heroTitle":"Example Show"}}'
+            ),
+            url="https://10.com.au/show/example-show",
+        ),
+    )
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        ("ss100000s1", "Season 1", [v3_season_page([v3_episode_item("tpv001", "Ep.1")])]),
+        title="Example Show",
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv001"]
+
+
+def test_explicit_show_url_preserves_kind_when_redirected_to_bare_slug() -> None:
+    title_url = "https://10.com.au/show/example-show"
+    session = FakeSession()
+    session.add(
+        "GET",
+        title_url,
+        FakeResponse(
+            text=next_flight_html(
+                '{"basePath":"/movie/example-show/mv260825exa"},'
+                '{"hero":{"heroUrlCode":"sh100000exa","heroTitle":"Example Show"}}'
+            ),
+            url="https://10.com.au/example-show",
+        ),
+    )
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        ("ss100000s1", "Season 1", [v3_season_page([v3_episode_item("tpv001", "Ep.1")])]),
+        title="Example Show",
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv001"]
+
+
+def test_title_page_without_flight_metadata_reports_missing_catalogue_metadata() -> None:
+    title_url = "https://10.com.au/example-show"
+    session = FakeSession()
+    session.add("GET", title_url, FakeResponse(text="<html><body>No metadata</body></html>"))
     service = make_service(title=title_url, session=session)
 
     with pytest.raises(ValueError, match="TEN title page did not include catalogue metadata"):
@@ -1119,40 +1666,92 @@ def test_title_with_null_video_reports_missing_catalogue_metadata() -> None:
 
 
 def test_movie_catalogue_maps_one_movie() -> None:
-    title_url = "https://10.com.au/example-movie"
+    title_url = "https://10.com.au/movie/big-fish/mv260825lqioh"
     session = FakeSession()
     session.add(
         "GET",
-        title_url,
-        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"movie"}};'),
-    )
-    session.add(
-        "GET",
-        f"{SHOWS_URL}/movie",
+        f"{MOVIES_URL}/mv260825lqioh",
         FakeResponse(
-            [
-                {
-                    "subtitle": "Movie",
-                    "seasons": [{"menuItems": [{"apiEndpoint": "https://10.com.au/api/movie"}]}],
-                }
-            ]
+            {
+                "urlCode": "mv260825lqioh",
+                "title": "Big Fish",
+                "marqueeButtons": [
+                    {
+                        "title": "Play Now",
+                        "type": "VideoPost",
+                        "link": {"href": "/big-fish/mv260825lqioh/video/tpv260301hbrlg", "type": "Internal"},
+                    }
+                ],
+                "image": [{"src": "https://10.com.au/ip/s3/big-fish-hero.jpg", "type": "HeroLarge"}],
+            }
         ),
     )
     session.add(
         "GET",
-        "https://10.com.au/api/movie",
-        FakeResponse([{"id": "movie-1", "title": "Example Movie", "season": 2025}]),
+        f"{VIDEOS_URL}/tpv260301hbrlg",
+        FakeResponse(
+            {
+                "id": "tpv260301hbrlg",
+                "title": "Big Fish",
+                "season": "2003",
+                "playbackApiEndpoint": f"{VIDEOS_URL}/playback/tpv260301hbrlg",
+                "posterImageUrl": "https://10.com.au/ip/s3/big-fish-poster.jpg",
+            }
+        ),
     )
     service = make_service(title=title_url, session=session)
 
     movies = list(service.get_titles())
 
     assert len(movies) == 1
-    assert (movies[0].name, movies[0].year) == ("Example Movie", 2025)
+    assert (movies[0].id, movies[0].name, movies[0].year) == ("tpv260301hbrlg", "Big Fish", 2003)
+    assert movies[0].data["playbackApiEndpoint"] == f"{VIDEOS_URL}/playback/tpv260301hbrlg"
+    assert movies[0].data["cover_url"] == "https://10.com.au/ip/s3/big-fish-poster.jpg"
 
 
-def test_direct_episode_url_maps_one_episode_without_show_lookup() -> None:
-    title_url = "https://10.com.au/example/episodes/season-1/episode-3/tpv123"
+@pytest.mark.parametrize("raw_season", ["1", "²", True])
+def test_movie_ignores_non_year_season_numbers(raw_season: object) -> None:
+    title_url = "https://10.com.au/movie/expedition-australia/mv260825wkzbx"
+    session = FakeSession()
+    session.add(
+        "GET",
+        f"{MOVIES_URL}/mv260825wkzbx",
+        FakeResponse(
+            {
+                "urlCode": "mv260825wkzbx",
+                "title": "Expedition Australia",
+                "marqueeButtons": [
+                    {
+                        "title": "Play Now",
+                        "type": "VideoPost",
+                        "link": {"href": "/expedition-australia/mv260825wkzbx/video/tpv250501myebq"},
+                    }
+                ],
+            }
+        ),
+    )
+    session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv250501myebq",
+        FakeResponse({"id": "tpv250501myebq", "title": "Expedition: Spice Islands", "season": raw_season}),
+    )
+    service = make_service(title=title_url, session=session)
+
+    movies = list(service.get_titles())
+
+    assert len(movies) == 1
+    assert (movies[0].name, movies[0].year) == ("Expedition Australia", None)
+
+
+@pytest.mark.parametrize(
+    "title_url",
+    [
+        "https://10.com.au/example/episodes/season-1/episode-3/tpv123",
+        "https://10.com.au/show/example/season-1/episodes/video/tpv123",
+        "https://10.com.au/example/sh100000exa/video/tpv123",
+    ],
+)
+def test_direct_episode_url_maps_one_episode_without_show_lookup(title_url: str) -> None:
     session = FakeSession()
     session.add(
         "GET",
@@ -1176,6 +1775,30 @@ def test_direct_episode_url_maps_one_episode_without_show_lookup() -> None:
     assert [call[:2] for call in session.calls] == [("GET", f"{VIDEOS_URL}/tpv123")]
 
 
+@pytest.mark.parametrize(
+    "title_url",
+    [
+        "https://10.com.au/movie/big-fish/video/tpv260301hbrlg",
+        "https://10.com.au/big-fish/mv260825lqioh/video/tpv260301hbrlg",
+    ],
+)
+def test_direct_movie_video_url_maps_one_movie(title_url: str) -> None:
+    session = FakeSession()
+    session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv260301hbrlg",
+        FakeResponse({"id": "tpv260301hbrlg", "title": "Big Fish", "season": "2003"}),
+    )
+    service = make_service(title=title_url, session=session)
+
+    movies = list(service.get_titles())
+
+    assert len(movies) == 1
+    assert (movies[0].id, movies[0].name, movies[0].year) == ("tpv260301hbrlg", "Big Fish", 2003)
+    assert [call[:2] for call in session.calls] == [("GET", f"{VIDEOS_URL}/tpv260301hbrlg")]
+    assert session.calls[0][2]["timeout"] == 30
+
+
 def test_movie_url_on_the_www_host_is_accepted() -> None:
     # www.10.com.au 301-redirects to the apex host; a pasted www URL must not
     # be rejected before any request.
@@ -1184,24 +1807,31 @@ def test_movie_url_on_the_www_host_is_accepted() -> None:
     session.add(
         "GET",
         title_url,
-        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"movie"}};'),
-    )
-    session.add(
-        "GET",
-        f"{SHOWS_URL}/movie",
         FakeResponse(
-            [
-                {
-                    "subtitle": "Movie",
-                    "seasons": [{"menuItems": [{"apiEndpoint": "https://10.com.au/api/movie"}]}],
-                }
-            ]
+            text=next_flight_html('{"hero":{"heroUrlCode":"mv260825exa","heroTitle":"Example Movie"}}'),
+            url="https://10.com.au/movie/example-movie",
         ),
     )
     session.add(
         "GET",
-        "https://10.com.au/api/movie",
-        FakeResponse([{"id": "movie-1", "title": "Example Movie", "season": 2025}]),
+        f"{MOVIES_URL}/mv260825exa",
+        FakeResponse(
+            {
+                "urlCode": "mv260825exa",
+                "title": "Example Movie",
+                "marqueeButtons": [
+                    {
+                        "type": "VideoPost",
+                        "link": {"href": "/example-movie/mv260825exa/video/tpv250001mov"},
+                    }
+                ],
+            }
+        ),
+    )
+    session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv250001mov",
+        FakeResponse({"id": "movie-1", "title": "Example Movie", "season": 2025}),
     )
     service = make_service(title=title_url, session=session)
 
@@ -1209,6 +1839,28 @@ def test_movie_url_on_the_www_host_is_accepted() -> None:
 
     assert len(movies) == 1
     assert (movies[0].name, movies[0].year) == ("Example Movie", 2025)
+
+
+@pytest.mark.parametrize(
+    "invalid_url",
+    [
+        "https://10.com.au/",
+        "https://10.com.au/show",
+        "https://10.com.au/show/",
+        "https://10.com.au/movie",
+        "https://10.com.au/live/moviesphere",
+        "https://10.com.au/news/10-news/nws123",
+        "https://10.com.au/sport/australia-cup/spt123",
+        "https://10.com.au/show/bad/mv260825lqioh",
+        "https://10.com.au/movie/bad/sh180829hdu",
+        "https://10.com.au/live/sh100000exa/video/tpv123",
+    ],
+)
+def test_title_regex_rejects_non_vod_and_bare_section_routes(invalid_url: str) -> None:
+    service = make_service(title=invalid_url)
+
+    with pytest.raises(ValueError, match="10.com.au show, movie, or episode URL"):
+        service.get_titles()
 
 
 @pytest.mark.parametrize(
@@ -1519,41 +2171,47 @@ def test_a_pairing_that_failed_to_save_is_renewed_from_the_run_tokens(
 def test_artwork_is_populated_across_search_series_and_single_episode() -> None:
     from downstream.downloader.core.api.handlers import serialize_title
 
-    show_page = {
-        "show": {"title": "Australian Survivor", "slug": "australian-survivor"},
-        "aboutDetails": {
-            "showPosterImage": {"url": "https://10.com.au/ip/s3/poster.jpg?image-profile=image_poster&io=portrait"}
-        },
-        "seasonList": [{"slug": "season-1"}],
-    }
-    search_page = {
-        "results": [
-            {
-                "tpId": "101",
-                "headline": "Survivor Special",
-                "link": "/survivor-special",
-                "contentType": "Show",
-                "image": "https://10.com.au/ip/s3/search-thumb.jpg?image-profile=index_thumb",
-            },
-            {
-                "tpId": "102",
-                "headline": "Broken",
-                "link": "/broken-show",
-                "contentType": "Show",
-                "image": "http://insecure.example/bad.jpg",
-            },
-        ]
-    }
     search_session = FakeSession()
     search_session.add(
         "GET",
-        "https://10.com.au/australian-survivor",
-        FakeResponse(text=f"<script>const showPageData = {json.dumps(show_page)};</script>"),
-    )
-    search_session.add(
-        "GET",
         SEARCH_URL,
-        FakeResponse(text=f"<script>const searchLandingPageData = {json.dumps(search_page)};</script>"),
+        FakeResponse(
+            search_payload(
+                [
+                    {
+                        "urlCode": "sh180829hdu",
+                        "title": "Australian Survivor",
+                        "link": {"href": "/show/australian-survivor/sh180829hdu", "type": "Internal"},
+                        "contentType": "shows",
+                        "image": [
+                            {
+                                "src": "https://10.com.au/ip/s3/poster.jpg?image-profile=image_poster&io=portrait",
+                                "type": "Vertical",
+                            }
+                        ],
+                    },
+                    {
+                        "urlCode": "sh200107vjklu",
+                        "title": "Survivor Special",
+                        "link": {"href": "/show/survivor-special/sh200107vjklu", "type": "Internal"},
+                        "contentType": "shows",
+                        "image": [
+                            {
+                                "src": "https://10.com.au/ip/s3/search-thumb.jpg?image-profile=index_thumb",
+                                "type": "HeroLarge",
+                            }
+                        ],
+                    },
+                    {
+                        "urlCode": "sh999999bad",
+                        "title": "Broken",
+                        "link": {"href": "/show/broken-show/sh999999bad", "type": "Internal"},
+                        "contentType": "shows",
+                        "image": [{"src": "http://insecure.example/bad.jpg", "type": "Vertical"}],
+                    },
+                ]
+            )
+        ),
     )
     results = list(make_service(title="Australian Survivor", session=search_session).search())
     assert results[0].image == "https://10.com.au/ip/s3/poster.jpg?image-profile=image_poster&io=portrait"
@@ -1561,40 +2219,41 @@ def test_artwork_is_populated_across_search_series_and_single_episode() -> None:
     assert results[2].image is None
 
     series_session = FakeSession()
-    series_session.add(
-        "GET",
-        "https://10.com.au/australian-survivor",
-        FakeResponse(text=f"<script>const showPageData = {json.dumps(show_page)};</script>"),
-    )
-    series_session.add(
-        "GET",
-        f"{SHOWS_URL}/australian-survivor/episodes/season-1",
-        FakeResponse(
-            {
-                "content": [
-                    {
-                        "components": [
-                            {
-                                "title": "Episodes",
-                                "slides": [
-                                    {
-                                        "contentType": "video",
-                                        "urlCode": "tpv12345",
-                                        "cardLink": "/australian-survivor/episodes/season-1/episode-1/tpv12345",
-                                        "cardTitle": "Australian Survivor - Ep. 1",
-                                        "cardImage": {
-                                            "url": "https://10play.com.au/ip/vs/ep1-still.jpg?image-profile=image_small"
-                                        },
-                                    }
-                                ],
-                            }
-                        ]
-                    }
-                ]
-            }
+    serve_v3_show(
+        series_session,
+        "sh180829hdu",
+        (
+            "ss190329sun",
+            "Season 1",
+            [
+                v3_season_page(
+                    [
+                        v3_episode_item(
+                            "tpv12345",
+                            "Australian Survivor - Ep. 1",
+                            show_slug="australian-survivor",
+                            show_code="sh180829hdu",
+                            image=[
+                                {
+                                    "src": "https://10play.com.au/ip/vs/ep1-still.jpg?image-profile=image_small",
+                                    "type": "Landscape",
+                                }
+                            ],
+                        )
+                    ]
+                )
+            ],
         ),
+        title="Australian Survivor",
+        image=[
+            {"src": "https://10.com.au/ip/s3/logo.png", "type": "Logo"},
+            {
+                "src": "https://10.com.au/ip/s3/poster.jpg?image-profile=image_poster&io=portrait",
+                "type": "HeroLarge",
+            },
+        ],
     )
-    series_svc = make_service(title="https://10.com.au/australian-survivor", session=series_session)
+    series_svc = make_service(title="https://10.com.au/show/australian-survivor/sh180829hdu", session=series_session)
     serialized_ep = serialize_title(series_svc.get_titles()[0], series_svc)
     assert serialized_ep["cover_url"] == "https://10play.com.au/ip/vs/ep1-still.jpg?image-profile=image_small"
     assert serialized_ep["series_cover_url"] == (
@@ -1630,42 +2289,62 @@ def test_search_result_ids_open_their_titles() -> None:
     session = FakeSession()
     session.add(
         "GET",
-        "https://10.com.au/ncis",
-        FakeResponse(text='const showPageData = {"video":{"showUrlCode":"ncis"}};'),
-    )
-    session.add(
-        "GET",
         SEARCH_URL,
         FakeResponse(
-            text=(
-                'const searchLandingPageData = {"term":"ncis","results":['
-                '{"tpId":"101","contentType":"shows","headline":"NCIS: Sydney","link":"/ncis-sydney"}'
-                "]};"
+            search_payload(
+                [
+                    {
+                        "urlCode": "sh190320osw",
+                        "contentType": "shows",
+                        "title": "NCIS",
+                        "link": {"href": "/show/ncis/sh190320osw", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "mv260825lqioh",
+                        "contentType": "movie",
+                        "title": "Big Fish",
+                        "link": {"href": "/movie/big-fish/mv260825lqioh", "type": "Internal"},
+                    },
+                ]
             )
         ),
     )
     results = list(make_service(title="NCIS", session=session).search())
-    assert [result.url for result in results] == ["https://10.com.au/ncis", "https://10.com.au/ncis-sydney"]
+    assert [result.url for result in results] == [
+        "https://10.com.au/show/ncis/sh190320osw",
+        "https://10.com.au/movie/big-fish/mv260825lqioh",
+    ]
 
-    for result in results:
-        title_session = FakeSession()
-        serve_page(
-            title_session,
-            result.url,
-            (
-                "season-1",
-                season_catalogue(
-                    {
-                        "Episodes": [
-                            episode_card(
-                                "tpv000000first",
-                                "/example-show/episodes/season-1/episode-1/tpv000000first",
-                                "Example Show - First Episode",
-                            )
-                        ]
-                    }
-                ),
-            ),
-        )
+    show_session = FakeSession()
+    serve_v3_show(
+        show_session,
+        "sh190320osw",
+        (
+            "ss190401yfl",
+            "Season 13",
+            [v3_season_page([v3_episode_item("tpv000000first", "Ep.1", show_slug="ncis", show_code="sh190320osw")])],
+        ),
+        title="NCIS",
+    )
+    assert len(make_service(title=results[0].id, session=show_session).get_titles()) == 1
 
-        assert len(make_service(title=result.id, session=title_session).get_titles()) == 1
+    movie_session = FakeSession()
+    movie_session.add(
+        "GET",
+        f"{MOVIES_URL}/mv260825lqioh",
+        FakeResponse(
+            {
+                "urlCode": "mv260825lqioh",
+                "title": "Big Fish",
+                "marqueeButtons": [
+                    {"type": "VideoPost", "link": {"href": "/big-fish/mv260825lqioh/video/tpv260301hbrlg"}}
+                ],
+            }
+        ),
+    )
+    movie_session.add(
+        "GET",
+        f"{VIDEOS_URL}/tpv260301hbrlg",
+        FakeResponse({"id": "tpv260301hbrlg", "title": "Big Fish", "season": "2003"}),
+    )
+    assert len(make_service(title=results[1].id, session=movie_session).get_titles()) == 1

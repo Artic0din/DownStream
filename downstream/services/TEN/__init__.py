@@ -11,7 +11,13 @@ from typing import Any
 import click
 from requests import HTTPError, RequestException
 
-from downstream.services._common.payloads import PayloadValidator, optional_https_url, make_search_result, with_artwork
+from downstream.services._common.payloads import (
+    PayloadValidator,
+    make_search_result,
+    optional_https_url,
+    optional_int,
+    with_artwork,
+)
 from downstream.services._common.provider_http import (
     ProviderUnavailableError,
     load_manifest_tracks,
@@ -42,11 +48,20 @@ from .pairing import DevicePairing, _positive_int, auth_header
 
 ORIGINAL_LANGUAGE = "en"
 AD_HOST = "redirector.googlevideo.com"
-SHOW_CATALOGUE_URL = "https://10.com.au/api/shows"
-SEARCH_URL = "https://10.com.au/search"
-SEASON_SLUG_RE = re.compile(r"^(?:season-)?(?P<number>\d+)")
-EPISODE_LINK_RE = re.compile(r"/episode-(?P<number>\d+)/")
-EPISODE_TITLE_RE = re.compile(r"\bEp\. (?P<number>\d+)")
+WEB_API_URL = "https://10.com.au/api/v3/web"
+SEARCH_API_URL = f"{WEB_API_URL}/search"
+SEARCH_CONTENT_TYPES = frozenset({"show", "shows", "movie", "movies"})
+MAX_SEARCH_PAGES = 5
+MAX_SEASON_PAGES = 100
+SEASON_PAGE_SIZE = 100
+_RESERVED_SLUG = r"(?!show(?:/|$)|movie(?:/|$)|live(?:/|$)|sport(?:/|$)|news(?:/|$)|search(?:/|$))"
+SEASON_TITLE_RE = re.compile(r"^(?:(?:season|series)\s+)?(?P<number>\d+)\b", re.IGNORECASE)
+EPISODE_TITLE_RE = re.compile(r"\bEp\.\s*(?P<number>\d+)")
+VIDEO_LINK_RE = re.compile(r"/video/(?P<id>[a-z0-9]+)/?$")
+NEXT_BASE_PATH_RE = re.compile(
+    r'"basePath"\s*:\s*"/(?P<kind>show|movie)/(?P<slug>[a-z0-9-]+)/(?P<code>(?:sh|mv)[a-z0-9]+)"'
+)
+NEXT_HERO_CODE_RE = re.compile(r'"heroUrlCode"\s*:\s*"(?P<code>(?:sh|mv)[a-z0-9]+)"')
 REQUEST_TIMEOUT = 30
 PAIRING_REQUEST_TIMEOUT = 10
 TOKEN_EXPIRY_MARGIN = 60
@@ -59,8 +74,15 @@ class TEN(Service):
     ANONYMOUS_SEARCH = True
 
     TITLE_RE = re.compile(
-        r"^https://(?:www\.)?10\.com\.au/[a-z0-9-]+"
-        r"(?:/episodes/(?:season-)?[a-z0-9-]+/(?:episode-)?[a-z0-9-]+/(?P<id>[a-z0-9]+))?/?$"
+        r"^https://(?:www\.)?10\.com\.au/(?:"
+        r"show/(?P<show_slug>[a-z0-9-]+)(?:/(?P<show_code>sh[a-z0-9]+))?"
+        r"|movie/(?P<movie_slug>[a-z0-9-]+)(?:/(?P<movie_code>mv[a-z0-9]+))?"
+        r"|show/[a-z0-9-]+/[a-z0-9-]+/[a-z0-9-]+/video/(?P<show_video_id>[a-z0-9]+)"
+        r"|movie/[a-z0-9-]+/video/(?P<movie_video_id>[a-z0-9]+)"
+        rf"|{_RESERVED_SLUG}[a-z0-9-]+/(?P<v3_parent_code>(?:sh|mv)[a-z0-9]+)/video/(?P<v3_video_id>[a-z0-9]+)"
+        rf"|{_RESERVED_SLUG}[a-z0-9-]+/episodes/(?:season-)?[a-z0-9-]+/(?:episode-)?[a-z0-9-]+/(?P<id>[a-z0-9]+)"
+        rf"|(?P<legacy_slug>{_RESERVED_SLUG}[a-z0-9-]+)"
+        r")/?$"
     )
 
     @staticmethod
@@ -271,120 +293,169 @@ class TEN(Service):
         if not match:
             raise ValueError("TEN title must be a 10.com.au show, movie, or episode URL")
 
-        video_id = match.group("id")
-        if video_id:
-            return Series([self._episode(video_id)])
+        movie_video_id = match.group("movie_video_id")
+        v3_video_id = match.group("v3_video_id")
+        v3_parent_code = match.group("v3_parent_code")
+        if movie_video_id or (v3_video_id and v3_parent_code and v3_parent_code.startswith("mv")):
+            video_id = movie_video_id or v3_video_id
+            return Movies([self._movie_from_video(self._video(video_id), fallback_id=video_id)])
 
-        page_data = self._page_data(self.title)
-        if page_data.get("seasonList"):
-            return Series(self._page_series(page_data))
+        episode_video_id = match.group("id") or match.group("show_video_id") or v3_video_id
+        if episode_video_id:
+            return Series([self._episode(episode_video_id)])
 
-        if not self._has_catalogue_metadata(page_data):
-            raise ValueError("TEN title page did not include catalogue metadata")
-        show_id = page_data["video"]["showUrlCode"]
-        page_poster = self._page_poster(page_data)
-        show = self._show(show_id)
-        if "movie" in str(show.get("subtitle", "")).lower():
-            return Movies([self._movie(show, fallback_cover_url=page_poster)])
-        return Series(self._series(show, fallback_series_cover_url=page_poster))
+        show_code = match.group("show_code")
+        if show_code:
+            return Series(self._series(show_code))
+
+        movie_code = match.group("movie_code")
+        if movie_code:
+            return Movies([self._movie(movie_code)])
+
+        kind, url_code = self._resolve_page_target(self.title)
+        if kind == "movie":
+            return Movies([self._movie(url_code)])
+        return Series(self._series(url_code))
 
     @staticmethod
-    def _image_url(image: object) -> str | None:
-        if isinstance(image, dict):
-            return optional_https_url(image.get("url")) or optional_https_url(image.get("retinaUrl"))
-        return optional_https_url(image)
-
-    @classmethod
-    def _page_poster(cls, page_data: object) -> str | None:
-        if not isinstance(page_data, dict):
+    def _v3_image_url(
+        images: object,
+        *,
+        preferred: tuple[str, ...] = ("Vertical", "Poster", "HeroLarge", "HeroSmall", "Landscape"),
+    ) -> str | None:
+        if isinstance(images, dict):
+            return optional_https_url(images.get("src"))
+        if not isinstance(images, list):
             return None
-        about = page_data.get("aboutDetails")
-        if isinstance(about, dict) and (url := cls._image_url(about.get("showPosterImage"))) is not None:
-            return url
-        video = page_data.get("video")
-        if isinstance(video, dict) and (url := optional_https_url(video.get("poster"))) is not None:
-            return url
-        show = page_data.get("show")
-        if isinstance(show, dict) and (url := optional_https_url(show.get("logoImage"))) is not None:
-            return url
-        return None
-
-    @staticmethod
-    def _has_catalogue_metadata(page_data: dict[str, Any]) -> bool:
-        video = page_data.get("video")
-        return bool(page_data.get("seasonList")) or (
-            isinstance(video, dict) and isinstance(video.get("showUrlCode"), str) and bool(video["showUrlCode"])
-        )
-
-    def search(self) -> Generator[SearchResult, None, None]:
-        slug = re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-")
-        search_query = re.sub(r"[^a-z0-9]+", " ", self.title.lower()).strip()
-        if not search_query:
-            return
-        direct_url = f"https://10.com.au/{slug}"
-        direct_data: dict[str, Any] = {}
-        if self.TITLE_RE.fullmatch(direct_url):
-            try:
-                direct_data = self._page_data(direct_url)
-            except (RequestException, ValueError):
-                direct_data = {}
-        seen_urls: set[str] = set()
-        if self._has_catalogue_metadata(direct_data):
-            yield make_search_result(
-                SearchResult,
-                id_=direct_url,
-                title=self.title,
-                label="show",
-                url=direct_url,
-                image=self._page_poster(direct_data),
-            )
-            seen_urls.add(direct_url)
-
-        try:
-            response = self.session.get(
-                SEARCH_URL,
-                params={"query": search_query},
-                timeout=REQUEST_TIMEOUT,
-            )
-            if not response.ok:
-                raise HTTPError(
-                    f"TEN search request failed with HTTP {response.status_code}",
-                    response=response,
-                )
-            search_data = self._assigned_json(response.text, "searchLandingPageData")
-            if search_data is None:
-                raise ValueError("TEN search page did not include result metadata")
-            if not isinstance(search_data, dict) or not isinstance(search_data.get("results"), list):
-                raise ValueError("TEN search metadata did not include results")
-        except json.JSONDecodeError as error:
-            if seen_urls:
-                return
-            raise ValueError("TEN search metadata was not valid JSON") from error
-        except (RequestException, ValueError):
-            if seen_urls:
-                return
-            raise
-
-        for entry in search_data["results"]:
+        by_type: dict[str, str] = {}
+        fallback: str | None = None
+        for entry in images:
             if not isinstance(entry, dict):
                 continue
-            title = entry.get("headline")
-            path = entry.get("link")
-            if not isinstance(title, str) or not title or not isinstance(path, str) or not path.startswith("/"):
+            url = optional_https_url(entry.get("src"))
+            if url is None:
                 continue
-            url = f"https://10.com.au{path}".rstrip("/")
-            if not self.TITLE_RE.fullmatch(url) or url in seen_urls:
-                continue
-            seen_urls.add(url)
-            yield make_search_result(
-                SearchResult,
-                id_=url,
-                title=title,
-                description=entry.get("description") if isinstance(entry.get("description"), str) else None,
-                label=entry.get("contentType") if isinstance(entry.get("contentType"), str) else None,
-                url=url,
-                image=optional_https_url(entry.get("image")),
+            if fallback is None:
+                fallback = url
+            image_type = entry.get("type")
+            if isinstance(image_type, str) and image_type not in by_type:
+                by_type[image_type] = url
+        for image_type in preferred:
+            if image_type in by_type:
+                return by_type[image_type]
+        return fallback
+
+    @staticmethod
+    def _is_video_url_match(match: re.Match[str]) -> bool:
+        return bool(
+            match.group("id")
+            or match.group("show_video_id")
+            or match.group("movie_video_id")
+            or match.group("v3_video_id")
+        )
+
+    @staticmethod
+    def _next_page(
+        pagination: object,
+        page: int,
+        *,
+        max_pages: int,
+        saw_new_signature: bool,
+    ) -> int | None:
+        if not isinstance(pagination, dict) or not pagination.get("hasMore") or page >= max_pages:
+            return None
+        page_number = optional_int(pagination.get("pageNumber"), minimum=1)
+        if page_number is not None and page_number != page:
+            return None
+        total_pages = optional_int(pagination.get("totalPages"), minimum=1)
+        if total_pages is not None:
+            return page + 1 if page < total_pages else None
+        if page_number is not None:
+            return page + 1
+        return page + 1 if saw_new_signature else None
+
+    def search(self) -> Generator[SearchResult, None, None]:
+        search_query = re.sub(r"[^a-z0-9]+", " ", self.title.lower()).strip()
+        if len(search_query) < 2:
+            return
+
+        seen_urls: set[str] = set()
+        seen_pages: set[tuple[str, ...]] = set()
+        page = 1
+        while True:
+            try:
+                response = self.session.get(
+                    SEARCH_API_URL,
+                    params={"term": search_query, "page": page},
+                    headers={"Accept": "application/json"},
+                    timeout=REQUEST_TIMEOUT,
+                )
+                if not response.ok:
+                    raise HTTPError(
+                        f"TEN search request failed with HTTP {response.status_code}",
+                        response=response,
+                    )
+                try:
+                    search_data = response.json()
+                except ValueError as error:
+                    raise ValueError("TEN search response was not valid JSON") from error
+                if not isinstance(search_data, dict):
+                    raise ValueError("TEN search response was not an object")
+                items = search_data.get("items")
+                if not isinstance(items, list):
+                    raise ValueError("TEN search response did not include items")
+            except (RequestException, ValueError) as error:
+                if page > 1 and seen_urls:
+                    self.log.warning(
+                        "TEN search stopped after page %d (%s); returning partial results",
+                        page - 1,
+                        type(error).__name__,
+                    )
+                    return
+                raise
+
+            page_signature: list[str] = []
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                title = entry.get("title")
+                link = entry.get("link")
+                path = link.get("href") if isinstance(link, dict) else None
+                if not isinstance(title, str) or not title or not isinstance(path, str) or not path.startswith("/"):
+                    continue
+                url = f"https://10.com.au{path}".rstrip("/")
+                page_signature.append(url)
+                content_type = entry.get("contentType")
+                if not isinstance(content_type, str) or content_type.strip().lower() not in SEARCH_CONTENT_TYPES:
+                    continue
+                url_match = self.TITLE_RE.fullmatch(url)
+                if not url_match or self._is_video_url_match(url_match) or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                synopsis = entry.get("synopsis")
+                yield make_search_result(
+                    SearchResult,
+                    id_=url,
+                    title=title,
+                    description=synopsis if isinstance(synopsis, str) and synopsis else None,
+                    label=content_type,
+                    url=url,
+                    image=self._v3_image_url(entry.get("image")),
+                )
+
+            signature_key = tuple(page_signature)
+            saw_new_signature = bool(signature_key) and signature_key not in seen_pages
+            if signature_key:
+                seen_pages.add(signature_key)
+            next_page = self._next_page(
+                search_data.get("pagination"),
+                page,
+                max_pages=MAX_SEARCH_PAGES,
+                saw_new_signature=saw_new_signature,
             )
+            if next_page is None:
+                break
+            page = next_page
 
     def get_tracks(self, title: Title_T) -> Tracks:
         playback_url = title.data.get("playbackApiEndpoint")
@@ -443,179 +514,369 @@ class TEN(Service):
     def get_chapters(self, title: Title_T) -> Chapters:
         return Chapters()
 
-    def _page_data(self, url: str) -> dict[str, Any]:
+    def _resolve_page_target(self, url: str) -> tuple[str, str]:
         response = self.session.get(url, timeout=REQUEST_TIMEOUT)
         if not response.ok:
             raise HTTPError(
                 f"TEN title request failed with HTTP {response.status_code}",
                 response=response,
             )
-        try:
-            page_data = self._assigned_json(response.text, "showPageData")
-        except json.JSONDecodeError as error:
-            raise ValueError("TEN title page metadata was not valid JSON") from error
-        if page_data is None:
-            raise ValueError("TEN title page did not include show metadata")
-        if not isinstance(page_data, dict):
-            raise ValueError("TEN title page metadata was not an object")
-        return page_data
+        final_url = getattr(response, "url", None)
+        expected_kind: str | None = None
+        expected_slug: str | None = None
+        for candidate_url in (final_url, url):
+            if not isinstance(candidate_url, str) or not candidate_url:
+                continue
+            clean_url = candidate_url.split("?", 1)[0].split("#", 1)[0]
+            route_match = self.TITLE_RE.fullmatch(clean_url)
+            if not route_match:
+                continue
+            if show_code := route_match.group("show_code"):
+                return "show", show_code
+            if movie_code := route_match.group("movie_code"):
+                return "movie", movie_code
+            if show_slug := route_match.group("show_slug"):
+                expected_kind = expected_kind or "show"
+                expected_slug = expected_slug or show_slug
+            elif movie_slug := route_match.group("movie_slug"):
+                expected_kind = expected_kind or "movie"
+                expected_slug = expected_slug or movie_slug
+            elif legacy_slug := route_match.group("legacy_slug"):
+                expected_slug = expected_slug or legacy_slug
+
+        flight = self._next_flight_text(response.text)
+        candidates = [
+            (match.group("kind"), match.group("slug"), match.group("code"))
+            for match in NEXT_BASE_PATH_RE.finditer(flight)
+            if (match.group("kind") == "show" and match.group("code").startswith("sh"))
+            or (match.group("kind") == "movie" and match.group("code").startswith("mv"))
+        ]
+        if expected_kind is not None:
+            candidates = [candidate for candidate in candidates if candidate[0] == expected_kind]
+        if expected_slug:
+            for kind, slug, code in candidates:
+                if slug == expected_slug:
+                    return kind, code
+        for hero_match in NEXT_HERO_CODE_RE.finditer(flight):
+            code = hero_match.group("code")
+            kind = "movie" if code.startswith("mv") else "show"
+            if expected_kind is None or kind == expected_kind:
+                return kind, code
+        if candidates:
+            return candidates[0][0], candidates[0][2]
+        raise ValueError("TEN title page did not include catalogue metadata")
 
     @staticmethod
-    def _assigned_json(text: str, variable: str) -> object | None:
-        marker = f"const {variable} = "
-        start = text.find(marker)
-        if start < 0:
-            return None
-        value, _ = json.JSONDecoder().raw_decode(text, start + len(marker))
-        return value
+    def _next_flight_text(html: str) -> str:
+        decoder = json.JSONDecoder()
+        marker = "self.__next_f.push([1,"
+        chunks: list[str] = []
+        pos = 0
+        while True:
+            start = html.find(marker, pos)
+            if start < 0:
+                break
+            value_start = start + len(marker)
+            try:
+                value, end = decoder.raw_decode(html, value_start)
+            except json.JSONDecodeError:
+                pos = value_start
+                continue
+            if isinstance(value, str):
+                chunks.append(value)
+            pos = end
+        return "".join(chunks)
 
-    def _show(self, show_id: str) -> dict[str, Any]:
-        response = self._request("GET", f"{SHOW_CATALOGUE_URL}/{show_id}")
-        if isinstance(response, list):
-            response = response[0] if response else None
-        if not isinstance(response, dict):
+    def _series(self, show_code: str) -> list[Episode]:
+        show = self._request(
+            "GET",
+            f"{WEB_API_URL}/show/{show_code}",
+            headers={"Accept": "application/json"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if not isinstance(show, dict):
             raise ValueError("TEN show response was not an object")
-        return response
-
-    def _page_series(self, page_data: dict[str, Any]) -> list[Episode]:
-        show = page_data.get("show")
-        seasons = page_data.get("seasonList")
-        if not isinstance(show, dict) or not isinstance(show.get("slug"), str) or not isinstance(seasons, list):
-            raise ValueError("TEN title page did not include a season list")
-
         show_title = show.get("title")
         if not isinstance(show_title, str) or not show_title:
-            raise ValueError("TEN title page did not include a show title")
-        series_cover_url = self._page_poster(page_data)
+            raise ValueError("TEN show response did not include a title")
+        series_cover_url = self._v3_image_url(
+            show.get("image"),
+            preferred=("Vertical", "Poster", "HeroLarge", "HeroSmall"),
+        )
+
+        episodes_endpoint = self._episodes_endpoint(show)
+        seasons = self._request(
+            "GET",
+            episodes_endpoint,
+            headers={"Accept": "application/json"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if not isinstance(seasons, list):
+            raise ValueError("TEN seasons response was not a list")
 
         episodes: dict[str, Episode] = {}
+        unnumbered_video_ids: set[str] = set()
         for season in seasons:
-            if not isinstance(season, dict) or not isinstance(season.get("slug"), str):
+            if not isinstance(season, dict):
                 continue
-            season_match = SEASON_SLUG_RE.match(season["slug"])
+            season_endpoint = season.get("apiEndpoint")
+            if not isinstance(season_endpoint, str) or not season_endpoint:
+                continue
+            season_title = season.get("title")
+            season_match = SEASON_TITLE_RE.match(season_title.strip()) if isinstance(season_title, str) else None
             season_number = season_match["number"] if season_match else None
+            self._collect_season_episodes(
+                season_endpoint,
+                show_title,
+                season_number,
+                series_cover_url=series_cover_url,
+                episodes=episodes,
+                unnumbered_video_ids=unnumbered_video_ids,
+            )
+
+        if not episodes:
+            raise ValueError("TEN show did not include episodes")
+        return list(episodes.values())
+
+    @staticmethod
+    def _episodes_endpoint(show: dict[str, Any]) -> str:
+        sub_navs = show.get("subNavs")
+        if not isinstance(sub_navs, list):
+            raise ValueError("TEN show did not include an episodes endpoint")
+        for nav in sub_navs:
+            if not isinstance(nav, dict):
+                continue
+            nav_type = str(nav.get("type", "")).lower()
+            nav_title = str(nav.get("title", "")).lower()
+            endpoint = nav.get("apiEndpoint")
+            if (nav_type == "episodes" or nav_title == "episodes") and isinstance(endpoint, str) and endpoint:
+                return endpoint
+        raise ValueError("TEN show did not include an episodes endpoint")
+
+    def _collect_season_episodes(
+        self,
+        season_endpoint: str,
+        show_title: str,
+        season_number: str | None,
+        *,
+        series_cover_url: str | None,
+        episodes: dict[str, Episode],
+        unnumbered_video_ids: set[str],
+    ) -> None:
+        seen_pages: set[tuple[str, ...]] = set()
+        page = 1
+        while True:
             catalogue = self._request(
                 "GET",
-                f"{SHOW_CATALOGUE_URL}/{show['slug']}/episodes/{season['slug']}",
+                season_endpoint,
+                params={"page": page, "pageSize": SEASON_PAGE_SIZE},
+                headers={"Accept": "application/json"},
+                timeout=REQUEST_TIMEOUT,
             )
             if not isinstance(catalogue, dict):
                 raise ValueError("TEN season catalogue was not an object")
-            for content in catalogue.get("content", []):
-                if not isinstance(content, dict):
+            items = catalogue.get("items")
+            if not isinstance(items, list):
+                raise ValueError("TEN season catalogue did not include items")
+
+            page_signature: list[str] = []
+            for item in items:
+                if not isinstance(item, dict) or item.get("contentType") != "video":
                     continue
-                for component in content.get("components", []):
-                    if not isinstance(component, dict) or component.get("title") != "Episodes":
-                        continue
-                    for slide in component.get("slides", []):
-                        if not isinstance(slide, dict) or slide.get("contentType") != "video":
-                            continue
-                        video_id = slide.get("urlCode")
-                        if isinstance(video_id, str) and video_id and video_id not in episodes:
-                            episodes[video_id] = self._episode_from_card(
-                                slide,
-                                video_id,
-                                show_title,
-                                season_number,
-                                series_cover_url=series_cover_url,
-                            )
+                video_id = item.get("urlCode")
+                if not isinstance(video_id, str) or not video_id:
+                    continue
+                page_signature.append(video_id)
+                if video_id in episodes:
+                    continue
+                episode = self._episode_from_v3_item(
+                    item,
+                    video_id,
+                    show_title,
+                    season_number,
+                    series_cover_url=series_cover_url,
+                    unnumbered_video_ids=unnumbered_video_ids,
+                )
+                if episode is not None:
+                    episodes[video_id] = episode
 
-        if not episodes:
-            raise ValueError("TEN season catalogues did not include episodes")
-        return list(episodes.values())
+            signature_key = tuple(page_signature)
+            saw_new_signature = bool(signature_key) and signature_key not in seen_pages
+            if signature_key:
+                seen_pages.add(signature_key)
+            next_page = self._next_page(
+                catalogue.get("pagination"),
+                page,
+                max_pages=MAX_SEASON_PAGES,
+                saw_new_signature=saw_new_signature,
+            )
+            if next_page is None:
+                break
+            page = next_page
 
-    def _episode_from_card(
+    def _episode_from_v3_item(
         self,
-        card: dict[str, Any],
+        item: dict[str, Any],
         video_id: str,
         show_title: str,
         season_number: str | None,
         *,
         series_cover_url: str | None = None,
-    ) -> Episode:
-        link = card.get("cardLink")
-        card_title = card.get("cardTitle")
-        # A few links omit the "episode-<n>" segment; the card title then carries "Ep. <n>".
-        match = EPISODE_LINK_RE.search(link) if isinstance(link, str) else None
-        match = match or (EPISODE_TITLE_RE.search(card_title) if isinstance(card_title, str) else None)
-        return Episode(
-            id_=video_id,
-            service=self.__class__,
-            title=show_title,
-            season=self._number(season_number, "season number"),
-            number=self._number(match["number"] if match else None, "episode number"),
-            name=(card_title.removeprefix(f"{show_title} - ") if isinstance(card_title, str) else "") or None,
-            language=ORIGINAL_LANGUAGE,
-            data=with_artwork(
-                {"id": video_id, "playbackApiEndpoint": f"{self.config['endpoints']['videos']}/playback/{video_id}"},
-                cover_url=self._image_url(card.get("cardImage")),
-                series_cover_url=series_cover_url,
-            ),
+        unnumbered_video_ids: set[str] | None = None,
+    ) -> Episode | None:
+        raw_title = item.get("title")
+        cleaned_title = (
+            raw_title.removeprefix(f"{show_title} - ").strip() if isinstance(raw_title, str) else ""
+        ) or None
+        cover_url = self._v3_image_url(
+            item.get("image"),
+            preferred=("Landscape", "HeroLarge", "HeroSmall"),
         )
-
-    def _series(self, show: dict[str, Any], *, fallback_series_cover_url: str | None = None) -> list[Episode]:
-        seasons = show.get("seasons")
-        if not isinstance(seasons, list):
-            raise ValueError("TEN show did not include seasons")
-
-        episodes: list[Episode] = []
-        for season in seasons:
-            if not isinstance(season, dict):
-                continue
-            menu_items = season.get("menuItems")
-            if not isinstance(menu_items, list) or not menu_items:
-                continue
-            menu = menu_items[0]
-            if not isinstance(menu, dict) or str(menu.get("menuTitle", "")).lower() != "episodes":
-                continue
-            endpoint = menu.get("apiEndpoint")
-            if not isinstance(endpoint, str) or not endpoint:
-                continue
-            result = self._request("GET", endpoint)
-            if not isinstance(result, list):
-                raise ValueError("TEN season response was not a list")
-            episodes.extend(
-                self._episode_from_data(item, fallback_series_cover_url=fallback_series_cover_url)
-                for item in result
-                if isinstance(item, dict)
+        ep_match = EPISODE_TITLE_RE.search(raw_title) if isinstance(raw_title, str) else None
+        if season_number is not None and ep_match is not None:
+            return Episode(
+                id_=video_id,
+                service=self.__class__,
+                title=show_title,
+                season=self._number(season_number, "season number"),
+                number=self._number(ep_match["number"], "episode number"),
+                name=cleaned_title,
+                language=ORIGINAL_LANGUAGE,
+                data=with_artwork(
+                    {
+                        "id": video_id,
+                        "playbackApiEndpoint": f"{self.config['endpoints']['videos']}/playback/{video_id}",
+                    },
+                    cover_url=cover_url,
+                    series_cover_url=series_cover_url,
+                ),
             )
 
-        if not episodes:
-            raise ValueError("TEN show did not include episodes")
-        return episodes
-
-    def _movie(self, show: dict[str, Any], *, fallback_cover_url: str | None = None) -> Movie:
-        endpoint = next(
-            (
-                item.get("apiEndpoint")
-                for season in show.get("seasons", [])
-                if isinstance(season, dict)
-                for item in season.get("menuItems", [])[:1]
-                if isinstance(item, dict) and isinstance(item.get("apiEndpoint"), str)
-            ),
-            None,
-        )
-        if not endpoint:
-            raise ValueError("TEN movie did not include a catalogue endpoint")
-        response = self._request("GET", endpoint)
-        if not isinstance(response, list) or not response or not isinstance(response[0], dict):
-            raise ValueError("TEN movie response did not include a title")
-        movie = response[0]
-        cover_url = (
-            optional_https_url(movie.get("posterImageUrl"))
-            or fallback_cover_url
-            or optional_https_url(movie.get("imageUrl"))
-        )
-        return Movie(
-            id_=movie.get("id"),
+        if unnumbered_video_ids is not None and video_id in unnumbered_video_ids:
+            return None
+        video = self._video(video_id)
+        raw_episode = video.get("episode")
+        if raw_episode is None or raw_episode == "":
+            if unnumbered_video_ids is not None:
+                unnumbered_video_ids.add(video_id)
+            return None
+        raw_season = video.get("season")
+        if raw_season is None or raw_season == "":
+            raw_season = season_number
+        vod_title = video.get("vodTitle")
+        fallback_name = (
+            vod_title.removeprefix(f"{show_title} - ").strip() if isinstance(vod_title, str) else ""
+        ) or None
+        playback_endpoint = video.get("playbackApiEndpoint")
+        if not isinstance(playback_endpoint, str) or not playback_endpoint:
+            playback_endpoint = f"{self.config['endpoints']['videos']}/playback/{video_id}"
+        return Episode(
+            id_=video.get("id") or video_id,
             service=self.__class__,
-            name=movie.get("title"),
-            year=movie.get("season"),
+            title=show_title,
+            season=self._number(raw_season, "season number"),
+            number=self._number(raw_episode, "episode number"),
+            name=cleaned_title or fallback_name,
             language=ORIGINAL_LANGUAGE,
-            data=with_artwork(movie, cover_url=cover_url),
+            data=with_artwork(
+                {**video, "id": video.get("id") or video_id, "playbackApiEndpoint": playback_endpoint},
+                cover_url=cover_url or optional_https_url(video.get("imageUrl")),
+                series_cover_url=optional_https_url(video.get("posterImageUrl")) or series_cover_url,
+            ),
         )
+
+    def _movie(self, movie_code: str) -> Movie:
+        movie_page = self._request(
+            "GET",
+            f"{WEB_API_URL}/movie/{movie_code}",
+            headers={"Accept": "application/json"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if not isinstance(movie_page, dict):
+            raise ValueError("TEN movie response was not an object")
+        video_id = self._marquee_video_id(movie_page)
+        if not video_id:
+            raise ValueError("TEN movie did not include a video")
+        page_title = movie_page.get("title")
+        fallback_title = page_title if isinstance(page_title, str) and page_title else None
+        fallback_cover = self._v3_image_url(
+            movie_page.get("image"),
+            preferred=("Vertical", "Poster", "HeroLarge", "HeroSmall"),
+        )
+        return self._movie_from_video(
+            self._video(video_id),
+            fallback_id=video_id,
+            fallback_title=fallback_title,
+            fallback_cover_url=fallback_cover,
+        )
+
+    @staticmethod
+    def _marquee_video_id(movie: dict[str, Any]) -> str | None:
+        buttons = movie.get("marqueeButtons")
+        if not isinstance(buttons, list):
+            return None
+        preferred = [button for button in buttons if isinstance(button, dict) and button.get("type") == "VideoPost"]
+        others = [button for button in buttons if isinstance(button, dict) and button.get("type") != "VideoPost"]
+        for button in (*preferred, *others):
+            link = button.get("link")
+            href = link.get("href") if isinstance(link, dict) else None
+            if isinstance(href, str) and (match := VIDEO_LINK_RE.search(href)):
+                return match.group("id")
+        return None
+
+    def _movie_from_video(
+        self,
+        video: dict[str, Any],
+        *,
+        fallback_id: str,
+        fallback_title: str | None = None,
+        fallback_cover_url: str | None = None,
+    ) -> Movie:
+        movie_id = video.get("id") or fallback_id
+        raw_title = fallback_title or video.get("title")
+        if not isinstance(raw_title, str) or not raw_title:
+            raise ValueError("TEN movie response did not include a title")
+        cover_url = (
+            optional_https_url(video.get("posterImageUrl"))
+            or fallback_cover_url
+            or optional_https_url(video.get("imageUrl"))
+        )
+        playback_endpoint = video.get("playbackApiEndpoint")
+        if not isinstance(playback_endpoint, str) or not playback_endpoint:
+            playback_endpoint = f"{self.config['endpoints']['videos']}/playback/{fallback_id}"
+        return Movie(
+            id_=movie_id,
+            service=self.__class__,
+            name=raw_title,
+            year=self._movie_year(video.get("season")),
+            language=ORIGINAL_LANGUAGE,
+            data=with_artwork(
+                {**video, "id": movie_id, "playbackApiEndpoint": playback_endpoint},
+                cover_url=cover_url,
+            ),
+        )
+
+    @staticmethod
+    def _movie_year(value: object) -> int | None:
+        normalized = value.strip() if isinstance(value, str) else value
+        return optional_int(normalized, minimum=1888, allow_str=True)
+
+    def _video(self, video_id: str) -> dict[str, Any]:
+        response = self._request(
+            "GET",
+            f"{self.config['endpoints']['videos']}/{video_id}",
+            timeout=REQUEST_TIMEOUT,
+        )
+        if not isinstance(response, dict):
+            raise ValueError("TEN video response was not an object")
+        return response
 
     def _episode(self, video_id: str) -> Episode:
-        response = self._request("GET", f"{self.config['endpoints']['videos']}/{video_id}")
+        response = self._request(
+            "GET",
+            f"{self.config['endpoints']['videos']}/{video_id}",
+            timeout=REQUEST_TIMEOUT,
+        )
         if not isinstance(response, dict):
             raise ValueError("TEN episode response was not an object")
         return self._episode_from_data(response)

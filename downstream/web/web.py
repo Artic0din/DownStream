@@ -640,9 +640,23 @@ def series_title(url: str) -> str:
         return f"https://www.sbs.com.au/ondemand/tv-series/{show.group(1)}"
     if on_site(url, "u.co.uk") and (show := re.match(r"/shows/([a-z0-9-]+)", path)):
         return f"https://u.co.uk/shows/{show.group(1)}/watch-online"
-    if on_site(url, "10play.com.au", "10.com.au") and (show := re.match(r"/([a-z0-9-]+)(?:/|$)", path)):
-        # JustWatch episode links on 10play.com.au; TEN wants the 10.com.au show page.
-        return f"https://10.com.au/{show.group(1)}"
+    if on_site(url, "10play.com.au", "10.com.au"):
+        ten_reserved = r"(?!show(?:/|$)|movie(?:/|$)|live(?:/|$)|sport(?:/|$)|news(?:/|$)|search(?:/|$))"
+        if match := re.match(r"/show/([a-z0-9-]+)/(sh[a-z0-9]+)/?$", path):
+            return f"https://10.com.au/show/{match.group(1)}/{match.group(2)}"
+        if match := re.match(r"/movie/([a-z0-9-]+)/(mv[a-z0-9]+)/?$", path):
+            return f"https://10.com.au/movie/{match.group(1)}/{match.group(2)}"
+        if match := re.match(r"/show/([a-z0-9-]+)(?:/[a-z0-9-]+/[a-z0-9-]+/video/[a-z0-9]+)?/?$", path):
+            return f"https://10.com.au/show/{match.group(1)}"
+        if match := re.match(r"/movie/([a-z0-9-]+)(?:/video/[a-z0-9]+)?/?$", path):
+            return f"https://10.com.au/movie/{match.group(1)}"
+        if match := re.match(rf"/{ten_reserved}([a-z0-9-]+)/(sh[a-z0-9]+)/video/[a-z0-9]+/?$", path):
+            return f"https://10.com.au/show/{match.group(1)}/{match.group(2)}"
+        if match := re.match(rf"/{ten_reserved}([a-z0-9-]+)/(mv[a-z0-9]+)/video/[a-z0-9]+/?$", path):
+            return f"https://10.com.au/movie/{match.group(1)}/{match.group(2)}"
+        if show := re.match(rf"/{ten_reserved}([a-z0-9-]+)(?:/|$)", path):
+            # JustWatch episode links on 10play.com.au; TEN wants the 10.com.au show page.
+            return f"https://10.com.au/{show.group(1)}"
     if on_site(url, "9now.com.au") and (show := re.match(r"/([a-z0-9-]+)(?:/|$)", path)):
         # JustWatch may link a season or episode; NINE wants the show page.
         return f"https://www.9now.com.au/{show.group(1)}"
