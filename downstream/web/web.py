@@ -3215,6 +3215,36 @@ async def download_movie(request):
     return web.json_response({"queued": True})
 
 
+async def movie_quality(request):
+    """Best video and audio available on the movie's service, cached 7 days per setup."""
+    raw = await request.read()
+    if raw.strip():
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest(text="Send a JSON object")
+    else:
+        body = {}
+    try:
+        result = await _run_ui_sync(
+            movies.probe_quality,
+            int(request.match_info["tmdb"]),
+            _coordinator(request),
+            refresh=bool(body.get("refresh")),
+        )
+    except movies.NotNow as e:
+        raise web.HTTPConflict(text=str(e))
+    except sonarr_sync.Unmatched as e:
+        raise web.HTTPBadRequest(text=str(e))
+    except (requests.RequestException, ValueError) as e:
+        raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
+    except (EngineError, OSError) as e:
+        raise web.HTTPBadGateway(text=no_credentials(e))
+    return web.json_response(result)
+
+
 async def test_notification(request):
     """A test message to each address given, one by one: what each one said."""
     saved = [t["url"] for t in sonarr_sync.notification_targets(read_config()["notifications"])]
@@ -9686,16 +9716,22 @@ async def service_list(request):
     return web.json_response(hit if same_listing(hit, show) else None)
 
 
-EVERY_TRACK = {
-    "name": "every track",
-    "steps": [{"codec": "", "range": ""}],
-}  # list_tracks asks every range for it
+EVERY_TRACK = sonarr_sync.EVERY_TRACK
 
 
-def season_qualities(show: dict, serie: dict, found: dict, before: dict | None = None) -> dict | None:
+def season_qualities(
+    show: dict,
+    serie: dict,
+    found: dict,
+    before: dict | None = None,
+    *,
+    seasons: set[int] | None = None,
+    pause: float | None = None,
+) -> dict | None:
     """Each season's best video and audio on the service, {season: {"video", "audio"}}: the tracks of its latest
     episode the listing found, one list-tracks a season (a login each), as a service has a season in one quality.
     A season that fails keeps its answer from before; None when every season asked failed (asked again next hour)."""
+    serie = {**serie, "tvdbId": serie.get("tvdbId", 0)}
     config, latest = sonarr_sync.read_file(), {}
     available = {
         str(k): v for k, v in found["available"].items()
@@ -9703,11 +9739,18 @@ def season_qualities(show: dict, serie: dict, found: dict, before: dict | None =
     for e in sonarr_sync.sonarr_get("episode", seriesId=serie["id"]):
         if (
             e["seasonNumber"] > 0
+            and (seasons is None or e["seasonNumber"] in seasons)
             and str(e["id"]) in available
             and e["episodeNumber"] > latest.get(e["seasonNumber"], {}).get("episodeNumber", 0)
         ):
             latest[e["seasonNumber"]] = e
-    out, asked, failed = {}, 0, 0
+    out = (
+        {k: v for k, v in (before or {}).items() if not (str(k).isdigit() and int(k) in seasons)}
+        if seasons is not None
+        else {}
+    )
+    wait = SERVICE_LIST_PAUSE if pause is None else pause
+    asked, failed = 0, 0
     for season, e in sorted(latest.items()):
         page = sonarr_sync.season_page(show, season)
         try:
@@ -9733,45 +9776,9 @@ def season_qualities(show: dict, serie: dict, found: dict, before: dict | None =
                 out[str(season)] = before[str(season)]
             continue
         finally:
-            time.sleep(SERVICE_LIST_PAUSE)
-        video = [t for p in parts for t in p.get("video") or []]
-        audio = [t for p in parts for t in p.get("audio") or []]
-        layout = lambda c: tuple(
-            int(n) for n in str(c or 0).split(".") if n.isdigit()
-        )  # 2.0, 5.1, or "5.1.4" (immersive)
-        best_audio = max(
-            audio,
-            key=lambda t: (
-                layout(t.get("channels")),
-                bool(t.get("atmos")),
-                int(t.get("bitrate") or 0),
-            ),
-            default=None,
-        )
-        best_video = max(
-            video,
-            key=lambda t: (
-                sonarr_sync.eq_height(t),
-                (t.get("range") or "SDR") != "SDR",
-                int(t.get("bitrate") or 0),
-            ),
-            default=None,
-        )
-        out[str(season)] = {
-            "video": sonarr_sync.track_label(best_video) if best_video else "",
-            "audio": " ".join(
-                filter(
-                    None,
-                    [
-                        best_audio.get("codec_display") or best_audio.get("codec"),
-                        str(best_audio["channels"]) if best_audio.get("channels") else "",
-                        "Atmos" if best_audio.get("atmos") else "",
-                    ],
-                )
-            )
-            if best_audio
-            else "",
-        }
+            if wait > 0:
+                time.sleep(wait)
+        out[str(season)] = sonarr_sync.summarize_tracks(parts) or {"video": "", "audio": ""}
     return None if asked and failed == asked else out
 
 
@@ -10061,8 +10068,158 @@ async def probe(request):
                         elsewhere=found["elsewhere"],
                         expected_checked=checked,
                     )
+        saved_qualities = {}
+        if body.get("tvdbId"):
+            saved_hit = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
+            if same_listing(saved_hit, show):
+                saved_qualities = {k: saved_hit[k] for k in ("qualities", "qualities_checked") if k in saved_hit}
         found.pop("_probe_started", None)
-        return web.json_response({**found, "checked": datetime.now(timezone.utc).isoformat()})
+        return web.json_response({**found, **saved_qualities, "checked": datetime.now(timezone.utc).isoformat()})
+    except EngineError as e:
+        raise web.HTTPBadGateway(text=no_credentials(e))
+    except requests.RequestException as e:
+        raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else ""))
+
+
+async def probe_qualities(request):
+    """Best video and audio for listed seasons of a series, probing missing or refreshed seasons on demand."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    body = await json_object(request)
+
+    def _int_field(val, name: str, *, min_value: int = 1) -> int:
+        if isinstance(val, bool):
+            raise web.HTTPBadRequest(text=f"{name} must be an integer >= {min_value}")
+        try:
+            num = int(val)
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text=f"{name} must be an integer >= {min_value}")
+        if num < min_value:
+            raise web.HTTPBadRequest(text=f"{name} must be an integer >= {min_value}")
+        return num
+
+    raw_tvdb = body.get("tvdbId")
+    tvdb = _int_field(raw_tvdb, "tvdbId") if raw_tvdb not in (None, "") else None
+    config = read_config() if is_default else read_config(coord)
+    if "show" in body and body["show"] is not None:
+        if not isinstance(body["show"], dict):
+            raise web.HTTPBadRequest(text="show must be a JSON object")
+        show = dict(body["show"])
+        saved = tvdb or body.get("savedTvdbId")
+        real_series(
+            show,
+            config["series"].get(int(saved)) if saved else None,
+            sonarr_was(body.get("sonarrs"), config["settings"].get("sonarrs")),
+        )
+    elif tvdb is not None:
+        show = dict(config["series"].get(tvdb) or {})
+    else:
+        show = {}
+    if not show.get("service") or not show.get("title"):
+        raise web.HTTPBadRequest(text="Pick a service and its URL first")
+    show = {
+        **show,
+        "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()},
+    }
+    requested_seasons: set[int] | None = None
+    if body.get("seasons") is not None:
+        raw_seasons = body["seasons"]
+        if not isinstance(raw_seasons, list):
+            raise web.HTTPBadRequest(text="seasons must be a list of season numbers")
+        if raw_seasons:
+            requested_seasons = {n for item in raw_seasons if (n := _int_field(item, "seasons", min_value=0)) > 0}
+    raw_series_id = body.get("seriesId")
+    req_series_id = _int_field(raw_series_id, "seriesId", min_value=0) if raw_series_id not in (None, "") else 0
+    refresh = bool(body.get("refresh"))
+    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    inst = sonarr_named(
+        str(body.get("sonarr") or ""),
+        **({} if is_default else {"coordinator": coord}),
+    )
+
+    def _work() -> dict:
+        hit = read_json(lists_path, {}).get(str(tvdb)) if (tvdb and not inst) else None
+        same = same_listing(hit, show)
+        before = dict(hit.get("qualities") or {}) if same else {}
+        prev_checked = hit.get("qualities_checked") if same else None
+        expected_checked = hit.get("checked") if same else None
+
+        series_id = req_series_id
+        title = str(body.get("title") or "")
+        if (not series_id or not title) and tvdb:
+            matched_series = sonarr_sync.sonarr_series({tvdb}).get(tvdb)
+            if not series_id:
+                if not matched_series:
+                    raise web.HTTPNotFound(text=f"No series with TVDB id {tvdb}")
+                series_id = int(matched_series["id"])
+            if not title and matched_series:
+                title = str(matched_series.get("title") or "")
+        if not series_id:
+            raise web.HTTPBadRequest(text="Specify seriesId or tvdbId")
+
+        persistable = False
+        if same:
+            found = {
+                "available": dict(hit.get("available") or {}),
+                "titles": list(hit.get("titles") or []),
+                "local_titles": dict(hit.get("local_titles") or {}),
+                "titlesAgree": hit.get("titlesAgree", True),
+                "pages": dict(hit.get("pages") or {}),
+                **({"_probe_started": hit["probe_started"]} if hit.get("probe_started") else {}),
+                **({"untrusted": True} if hit.get("untrusted") else {}),
+                **({"number_conflicts": list(hit["number_conflicts"])} if hit.get("number_conflicts") else {}),
+            }
+            persistable = True
+        elif isinstance(body.get("available"), dict):
+            found = {"available": dict(body["available"]), "titles": []}
+        else:
+            found = probe_series(show, series_id, title)
+            if tvdb and not inst:
+                expected_checked = keep_service_list(tvdb, show, found)
+                persistable = True
+
+        available = {str(k): v for k, v in (found.get("available") or {}).items()}
+        eps_list = sonarr_sync.sonarr_get("episode", seriesId=series_id) if available else []
+        listed_seasons = {
+            int(e["seasonNumber"]) for e in eps_list if e.get("seasonNumber", 0) > 0 and str(e["id"]) in available
+        }
+        target_seasons = listed_seasons if requested_seasons is None else (listed_seasons & requested_seasons)
+        to_probe = target_seasons if refresh else {n for n in target_seasons if str(n) not in before}
+
+        merged = dict(before)
+        qualities_checked = prev_checked
+        if to_probe:
+            probed = season_qualities(
+                show,
+                {"id": series_id, "tvdbId": tvdb or 0, "title": title},
+                found,
+                before=before,
+                seasons=to_probe,
+                pause=0.0,
+            )
+            if probed is not None and any(str(n) in probed for n in to_probe):
+                merged = {**before, **probed}
+                qualities_checked = datetime.now(timezone.utc).isoformat()
+                if persistable and tvdb and not inst:
+                    keep_service_list(
+                        tvdb,
+                        show,
+                        found,
+                        qualities=merged,
+                        expected_checked=expected_checked,
+                    )
+        return {
+            "qualities": merged,
+            "qualities_checked": qualities_checked,
+            "available": found.get("available") or {},
+        }
+
+    def _run_scoped() -> dict:
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return on_sonarr(inst, _work)
+
+    try:
+        return web.json_response(await _run_ui_sync(_run_scoped))
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
     except requests.RequestException as e:
@@ -15059,6 +15216,7 @@ UI_ROUTES = [
     web.get("/api/movies", movie_list),
     web.put(r"/api/movies/{tmdb:\d{1,9}}", save_movie),
     web.post(r"/api/movies/{tmdb:\d{1,9}}/download", download_movie),
+    web.post(r"/api/movies/{tmdb:\d{1,9}}/quality", movie_quality),
     web.post("/api/notifications/test", test_notification),
     web.get("/api/notifications/sent", sent_notifications),
     web.post("/api/sync", start_sync),
@@ -15078,6 +15236,7 @@ UI_ROUTES = [
     web.get("/api/upgrades/groups", upgrade_groups),
     web.post(r"/api/upgrades/{action:check|stop}", upgrades_action),
     web.post("/api/probe", probe),
+    web.post("/api/probe/qualities", probe_qualities),
     web.get(r"/api/probe/{tvdb:\d+}", service_list),
     web.get("/api/push/key", push_key),
     web.post("/api/push/status", push_status),

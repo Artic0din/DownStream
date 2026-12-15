@@ -1235,3 +1235,168 @@ def test_a_movies_setup_is_saved_on_the_requests_own_coordinator(page, tmp_path)
     assert asyncio.run(go()) == (200, {"service": "RTLP", "title": "https://rtl/m2"})
     assert web.read_config(coord)["movies"] == {603: {"service": "RTLP", "title": "https://rtl/m2"}}
     assert web.read_config()["movies"] == default_movies  # the process's own config is left as it was
+
+
+@responses.activate
+def test_movie_quality_endpoint_probes_caches_refreshes_and_never_leaks_options(page, env, tmp_path):
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from downstream.downloader.core.engine import TrackList
+
+    web, run = page
+    sync, movies_mod, _, fake, _ = env
+    radarr_list([{**MATRIX, "hasFile": False}])
+    set_config(
+        sync,
+        movies={
+            603: {
+                "service": "RTLP",
+                "title": "https://rtl/matrix",
+                "options": {"--proxy": PROXY},
+            }
+        },
+    )
+    calls: list[dict] = []
+    mode = {"quality": "4k", "error": None}
+
+    def list_tracks_handler(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        calls.append({"service": service, "title_id": title_id, "wanted": wanted})
+        if mode["error"] == "engine":
+            raise EngineError(APIErrorCode.NETWORK_ERROR, f"{PROXY} timed out")
+        h = 2160 if mode["quality"] == "4k" else 1080
+        r = "DV" if mode["quality"] == "4k" else "SDR"
+        return TrackList(
+            raw={
+                "video": [{"height": h, "codec": "HEVC", "range": r, "bitrate": 16_000_000}],
+                "audio": [{"codec_display": "EC3", "channels": "5.1", "atmos": True, "bitrate": 768_000}],
+            }
+        )
+
+    fake.on_call("catalogue.list_tracks", list_tracks_handler)
+
+    async def steps(web, browser, script):
+        anon = await script.post("/api/movies/603/quality", headers=PAGE)
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        key = (await (await browser.post("/api/api-key/new", headers=PAGE, json={"password": "pw-for-tests"})).json())[
+            "key"
+        ]
+        keyed = await script.post("/api/movies/603/quality", headers={"X-Api-Key": key})
+        first = await browser.post("/api/movies/603/quality", headers=PAGE)
+        first_txt = await first.text()
+        cached = await browser.post("/api/movies/603/quality", headers=PAGE, json={})
+        listed = await browser.get("/api/movies", headers=PAGE)
+        listed_txt = await listed.text()
+        mode["quality"] = "1080p"
+        refreshed = await browser.post("/api/movies/603/quality", headers=PAGE, json={"refresh": True})
+        no_svc = await browser.post("/api/movies/604/quality", headers=PAGE)
+        mode["error"] = "engine"
+        failed = await browser.post("/api/movies/603/quality", headers=PAGE, json={"refresh": True})
+        mode["error"] = None
+        fake.catalogue.titles[("RTLP", "https://rtl/empty")] = []
+        set_config(sync, movies={603: {"service": "RTLP", "title": "https://rtl/empty"}})
+        unmatched = await browser.post("/api/movies/603/quality", headers=PAGE)
+        return (
+            anon.status,
+            keyed.status,
+            first.status,
+            first_txt,
+            cached.status,
+            await cached.json(),
+            listed.status,
+            listed_txt,
+            refreshed.status,
+            await refreshed.json(),
+            no_svc.status,
+            failed.status,
+            await failed.text(),
+            unmatched.status,
+            await unmatched.text(),
+        )
+
+    (
+        anon_st,
+        keyed_st,
+        st1,
+        txt1,
+        st2,
+        b2,
+        lst_st,
+        lst_txt,
+        ref_st,
+        ref_b,
+        nosvc_st,
+        fail_st,
+        fail_txt,
+        unm_st,
+        unm_txt,
+    ) = run(steps)
+    assert (anon_st, keyed_st) == (401, 401)
+    assert st1 == 200 and st2 == 200 and ref_st == 200 and lst_st == 200
+    assert json.loads(txt1)["video"] == "2160p HEVC DV"
+    assert json.loads(txt1)["audio"] == "EC3 5.1 Atmos"
+    assert b2 == json.loads(txt1)
+    assert len(calls) == 3  # first probe, refresh, failed refresh (cached call did not hit engine)
+    assert calls[0]["wanted"] is None
+    assert ref_b["video"] == "1080p HEVC SDR"
+    assert not any(leak in txt1 for leak in ("hunter2", '"options"', '"service_options"', '"for"'))
+    assert not any(leak in lst_txt for leak in ("hunter2", '"options"', '"service_options"', '"for"'))
+    listed_movie = json.loads(lst_txt)["movies"][0]
+    assert listed_movie["quality"]["video"] == "2160p HEVC DV"
+    assert listed_movie["quality"]["audio"] == "EC3 5.1 Atmos"
+    assert nosvc_st == 409
+    assert fail_st == 502 and "hunter2" not in fail_txt
+
+    # Unmatched film returns 400 and never pollutes movies.json with a download miss.
+    assert unm_st == 400 and "lists 0 films" in unm_txt
+    assert "quality" not in movies_mod.listing(URL, KEY, sync.COORDINATOR)[0]
+    assert "miss" not in (movies_mod.read_state(sync.COORDINATOR).get("603") or {})
+    assert movies_mod.listing(URL, KEY, sync.COORDINATOR)[0]["why"] == ""
+
+    # Remote movie download skips list_tracks and listing() omits empty quality.
+    set_config(sync, movies={603: {"service": "RTLP", "title": "https://rtl/matrix", "options": {"--remote": True}}})
+    before_calls = len(calls)
+    remote_q = movies_mod.probe_quality(603, sync.COORDINATOR, refresh=True)
+    assert remote_q["remote"] is True and remote_q["video"] == "" and remote_q["audio"] == ""
+    assert len(calls) == before_calls
+    assert "quality" not in movies_mod.listing(URL, KEY, sync.COORDINATOR)[0]
+
+    # Coordinator isolation: a separate JobCoordinator writes only to its own movies.json.
+    alt_coord = web.JobCoordinator(data_dir=tmp_path / "alt-movies")
+    alt_fake = FakeEngine(
+        services=SERVICES,
+        config=EngineConfig(dl={}, cdm={"default": "local_wvd"}),
+        titles={("RTLP", "https://rtl/alt"): [{"type": "movie", "name": "The Matrix", "id": "m1", "year": 1999}]},
+    )
+    alt_fake.on_call(
+        "catalogue.list_tracks",
+        lambda *a, **kw: TrackList(
+            raw={
+                "video": [{"height": 720, "codec": "AVC", "range": "SDR", "bitrate": 4_000_000}],
+                "audio": [{"codec_display": "AAC", "channels": "2.0", "bitrate": 192_000}],
+            }
+        ),
+    )
+    alt_coord.set_engine(alt_fake.sync())
+    alt_auth = {"password": web.hash_password("alt-pw"), "secret": "s2"}
+    alt_coord.config_store.write(
+        {
+            "auth": alt_auth,
+            "settings": {"radarr_url": URL, "radarr_api_key": KEY},
+            "movies": {603: {"service": "RTLP", "title": "https://rtl/alt"}},
+        },
+        writer=web.write_atomic,
+        serializer=web._dump_config_preserving_comments,
+    )
+    default_state_before = movies_mod.read_state(sync.COORDINATOR)
+
+    async def alt_go():
+        async with TestClient(TestServer(web.build_app(coordinator=alt_coord, register_loops=False))) as client:
+            cookies = {web.SESSION_COOKIE: web.session_value(alt_coord.config_store.read_auth())}
+            r = await client.post("/api/movies/603/quality", headers=PAGE, cookies=cookies, json={})
+            return r.status, await r.json()
+
+    alt_st, alt_body = asyncio.run(alt_go())
+    assert alt_st == 200 and alt_body["video"] == "720p AVC SDR" and alt_body["audio"] == "AAC 2.0"
+    assert movies_mod.read_state(alt_coord)["603"]["quality"]["video"] == "720p AVC SDR"
+    assert movies_mod.read_state(sync.COORDINATOR) == default_state_before

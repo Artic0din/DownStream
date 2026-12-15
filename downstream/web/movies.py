@@ -35,6 +35,7 @@ import re
 import shutil
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -238,7 +239,16 @@ def find_film(entry: dict, movie: dict, engine: SyncEngine, params: dict) -> dic
     return {"title": film["page"], "name": film.get("name") or film.get("title"), "year": year_of(film), "how": how}
 
 
-def matched(entry: dict, movie: dict, config: dict, coord, engine: SyncEngine, *, manual: bool = False) -> dict:
+def matched(
+    entry: dict,
+    movie: dict,
+    config: dict,
+    coord,
+    engine: SyncEngine,
+    *,
+    manual: bool = False,
+    record_miss: bool = True,
+) -> dict:
     """find_film's match, kept until the movie's service or title changes; a miss is looked for again a day on."""
     tmdb, key = int(movie["tmdbId"]), setup_key(entry)
     own = read_state(coord).get(str(tmdb)) or {}
@@ -255,14 +265,32 @@ def matched(entry: dict, movie: dict, config: dict, coord, engine: SyncEngine, *
     try:
         found = find_film(entry, movie, engine, sonarr_sync.serve_params(show, config, engine))
     except sonarr_sync.Unmatched as e:
-        change_state(coord, tmdb, miss={"at": time.time(), "why": str(e), "for": key}, match=None)
+        if record_miss:
+            change_state(coord, tmdb, miss={"at": time.time(), "why": str(e), "for": key}, match=None)
         raise
     found = {**found, "for": key}
-    change_state(coord, tmdb, match=found, miss=None)
+    if record_miss:
+        change_state(coord, tmdb, match=found, miss=None)
+    else:
+        change_state(coord, tmdb, match=found)
     return found
 
 
 # ---- The download: one direct job per film ----
+
+
+def _movie_dl_params(show: dict, config: dict, engine: SyncEngine) -> tuple[dict, dict]:
+    service = str(show["service"])
+    dl, own = sonarr_sync.stacked(show, config)
+    dl_config = options.from_dl_config(engine.system.config().dl, service)  # downstream.yaml's, as for an episode
+    dl_config.pop("skip_existing", None)  # the archive would skip a film Radarr has lost since: nothing to import
+    for key in ("proxy", "proxy_download"):
+        if key in dl_config and sonarr_sync._drop_yaml_proxy(dl_config[key]):
+            dl_config.pop(key)  # its login masked (http://***@host) by the engine's config: no proxy to log in to
+    for flag, value in dl.items():
+        if value is False:  # to_params drops false flags: the movie's own off still beats downstream.yaml's on
+            dl_config.pop(options.name_of(flag), None)
+    return {**dl_config, **options.to_params(dl, options.dl_specs())}, own
 
 
 def movie_request(
@@ -273,16 +301,7 @@ def movie_request(
     against its tracks."""
     tmdb, service = int(movie["tmdbId"]), str(entry["service"])
     show = {**entry, "service": service}
-    dl, own = sonarr_sync.stacked(show, config)
-    dl_config = options.from_dl_config(engine.system.config().dl, service)  # downstream.yaml's, as for an episode
-    dl_config.pop("skip_existing", None)  # the archive would skip a film Radarr has lost since: nothing to import
-    for key in ("proxy", "proxy_download"):
-        if key in dl_config and sonarr_sync._drop_yaml_proxy(dl_config[key]):
-            dl_config.pop(key)  # its login masked (http://***@host) by the engine's config: no proxy to log in to
-    for flag, value in dl.items():
-        if value is False:  # to_params drops false flags: the movie's own off still beats downstream.yaml's on
-            dl_config.pop(options.name_of(flag), None)
-    params = {**dl_config, **options.to_params(dl, options.dl_specs())}
+    params, own = _movie_dl_params(show, config, engine)
     if audio := entry.get("audio"):
         params["a_lang"] = [str(a) for a in ([audio] if isinstance(audio, str) else audio)]
     if subtitles := entry.get("subtitles"):
@@ -643,6 +662,78 @@ def where(
     return "missing", why
 
 
+def _quality_fresh(quality: dict | None, key: list[str]) -> bool:
+    if not isinstance(quality, dict) or quality.get("for") != key or not quality.get("checked"):
+        return False
+    try:
+        checked = datetime.fromisoformat(str(quality["checked"]))
+    except (TypeError, ValueError):
+        return False
+    return datetime.now(timezone.utc) - checked < timedelta(days=7)
+
+
+def _public_quality(quality: dict | None, entry: dict) -> dict | None:
+    if not isinstance(quality, dict) or quality.get("for") != setup_key(entry) or quality.get("remote"):
+        return None
+    video, audio = str(quality.get("video") or ""), str(quality.get("audio") or "")
+    if not video and not audio:
+        return None
+    return {"video": video, "audio": audio, "checked": str(quality.get("checked") or "")}
+
+
+def _movie_track_request(entry: dict, match: dict, config: dict, engine: SyncEngine) -> dict:
+    service = str(entry["service"])
+    show = {**entry, "service": service}
+    params, _ = _movie_dl_params(show, config, engine)
+    return {
+        **params,
+        **sonarr_sync.serve_params(show, config, engine),
+        "service": service,
+        "title_id": match["title"],
+        "wanted": None,
+    }
+
+
+def probe_quality(tmdb: int, coord, *, refresh: bool = False) -> dict:
+    """Best video and audio available on the movie's service, cached 7 days per setup in movies.json."""
+    with sonarr_sync.on_coordinator(coord) as coord:
+        url, key = radarr_setup(coord)
+        if not url:
+            raise NotNow("Set up Radarr in Settings › Connections first")
+        config = sonarr_sync.read_file(coord)
+        entry = movie_entries(config).get(tmdb) or {}
+        if not entry.get("service"):
+            raise NotNow("Pick a service for this movie first")
+        skey = setup_key(entry)
+        own = read_state(coord).get(str(tmdb)) or {}
+        if not refresh and _quality_fresh(own.get("quality"), skey):
+            q = own["quality"]
+            return {
+                "video": str(q.get("video") or ""),
+                "audio": str(q.get("audio") or ""),
+                "checked": str(q.get("checked") or ""),
+                **({"remote": True} if q.get("remote") else {}),
+            }
+        found = [m for m in radarr.radarr_movies(url, key, tmdb_id=tmdb) if m.get("tmdbId") == tmdb]
+        if len(found) != 1:
+            raise NotNow(f"Radarr has no movie with TMDB id {tmdb}")
+        movie = found[0]
+        _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
+        match = matched(entry, movie, config, coord, engine, manual=True, record_miss=False)
+        show = {**entry, "service": str(entry["service"])}
+        asked = _movie_track_request(entry, match, config, engine)
+        now = datetime.now(timezone.utc).isoformat()
+        if asked.get("remote"):
+            stored = {"video": "", "audio": "", "remote": True, "checked": now, "for": skey}
+            change_state(coord, tmdb, quality=stored)
+            return {"video": "", "audio": "", "remote": True, "checked": now}
+        tracks = sonarr_sync.list_tracks(show, config, asked, sonarr_sync.EVERY_TRACK, engine)
+        summary = sonarr_sync.summarize_tracks(tracks) or {"video": "", "audio": ""}
+        stored = {"video": summary["video"], "audio": summary["audio"], "checked": now, "for": skey}
+        change_state(coord, tmdb, quality=stored)
+        return {"video": summary["video"], "audio": summary["audio"], "checked": now}
+
+
 def listing(url: str, key: str, coord) -> list[dict]:
     """Every movie Radarr has, with its art, its setup here and where it stands, by title."""
     with sonarr_sync.on_coordinator(coord) as coord:
@@ -657,6 +748,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
             entry = entries.get(m["tmdbId"]) or {}
             own = state.get(str(m["tmdbId"])) or {}
             status, why = where(m, entry, own, busy, downloads, job_failures.get(m["tmdbId"]))
+            quality = _public_quality(own.get("quality"), entry)
             out.append(
                 {
                     "tmdbId": m["tmdbId"],
@@ -669,6 +761,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
                     "status": status,
                     "why": said(why, key),
                     "setup": setup_of(entry),
+                    **({"quality": quality} if quality else {}),
                 }
             )
         return sorted(out, key=lambda m: m["title"].lower())
