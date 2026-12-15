@@ -66,13 +66,13 @@ function available({ search, status, waiting }) {
   if (!search) return '';
   const n = search.searched.length, rows = search.matches.map((h, i) => `<div class="cell" role="listitem"><div><div class="t">${esc(svc(h.service))}</div>${
     h.quality ? `<div class="s">${esc(h.quality)}</div>` : ''}${h.track_error ? `<div class="s bad">${esc(h.track_error)}</div>`
-    : h.step_label ? `<div class="s"><span class="qpill">Step ${h.ladder_step}: ${esc(h.step_label)}</span></div>` : ''}${
+    : h.step_label ? `<div class="s"><span class="qpill">Step ${esc(h.ladder_step)}: ${esc(h.step_label)}</span></div>` : ''}${
     [spoken('Audio', h.audio), spoken('Subtitles', h.subtitles)].filter(Boolean).map(l => `<div class="s">${esc(l)}</div>`).join('')}</div><button class="btn sm"
     type="button" data-get="${i}" aria-label="Download from ${esc(svc(h.service))}" ${status === 'missing' && !waiting && h.ladder_fit ? '' : 'disabled'}>Download</button></div>`).join('');
   return `<section data-found aria-labelledby="mv-found"><div class="sec"><h2 id="mv-found">Available On</h2></div>${rows ? `<div class="group" role="list">${rows}</div>`
     : n ? empty('search', 'Not Found on Configured Services', '')
     : empty('key', 'No Services to Search', '', '<a class="btn primary" href="#/services">Connect a Service</a>')}${
-    n ? `<p class="fnote">Searched ${n} service${n === 1 ? '' : 's'} · ${when(search.searched_at * 1000)}</p>` : ''}${
+    n ? `<p class="fnote">Searched ${esc(n)} service${n === 1 ? '' : 's'} · ${esc(when(search.searched_at * 1000))}</p>` : ''}${
     search.failures.map(f => `<p class="fnote bad">${ic('alert')}<span>${esc(svc(f.service))}: ${esc(f.reason)}</span></p>`).join('')}</section>`;
 }
 function movie(root, m, u = m.setup) {  // u: the preferences shown, what was typed when the movie is drawn again

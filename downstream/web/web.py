@@ -3101,6 +3101,8 @@ def check_settings(body: dict, previous: dict) -> dict:
         )
     if name and name in {i["name"] for i in settings["sonarrs"]}:
         raise web.HTTPBadRequest(text=f"Two Sonarr instances are named {name}")
+    if "service_priority" in previous:
+        settings["service_priority"] = copy.deepcopy(previous["service_priority"])
     return settings
 
 

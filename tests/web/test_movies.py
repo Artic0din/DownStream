@@ -1662,6 +1662,8 @@ def test_search_prioritizes_matching_ids_before_title_filter_and_drops_credentia
     sync, movies, _, fake, _ = env
     fake.catalogue.search_results[("RTLP", "The Matrix")] = [
         {"title": "The Matrix", "id": "https://user:secret@rtl/matrix"},
+        {"title": "The Matrix", "id": "https://rtl/matrix?token=secret-tok"},
+        {"title": "The Matrix", "id": "https://rtl/matrix#access_token=frag-tok"},
         {"title": "Matrix (Director's Cut)", "id": "localized-hit", "tmdb_id": "603"},
     ]
     fake.catalogue.titles[("RTLP", "localized-hit")] = [
@@ -1669,6 +1671,7 @@ def test_search_prioritizes_matching_ids_before_title_filter_and_drops_credentia
     ]
     found = find(movies, sync, fake, {"service": "RTLP"}, MATRIX)
     assert found == {"title": "localized-hit", "name": "Matrix (Director's Cut)", "year": 1999, "how": "id"}
+    assert [a[1] for a, _ in fake.recorded("catalogue.list_titles")] == ["localized-hit"]
 
 
 def test_uncached_picked_title_rejects_different_film_from_the_same_year(env):
@@ -1819,3 +1822,77 @@ def test_cached_report_without_ladder_stamp_is_invalidated_when_ladder_is_active
     set_config(sync, quality_ladders=[LADDER], settings={"quality_ladder": "4K first"})
     legacy = {"search": {"ladder_name": "4K first", "matches": [], "searched": [], "failures": [], "searched_at": 1}}
     assert movies.last_search(legacy, {}, sync.read_file()) is None
+
+
+def test_no_ladder_movie_request_propagates_best_video_track_and_active_ladder_refuses_empty_tracks(env):
+    sync, movies, downloads, fake, _ = env
+    on_services(fake, {"AA": [video(2160, "DV", 24000), video(720, "SDR", 3000)]})
+    req = movies.movie_request({}, MATRIX, "AA", "AA-603", sync.read_file(), downloads, fake.sync())
+    dl = req.runtime_options()["options"]
+    assert (dl["--quality"], dl["--vcodec"], dl["--range"]) == ([2160], ["HEVC"], ["DV"])
+
+    set_config(sync, quality_ladders=[LADDER], settings={"quality_ladder": "4K first"})
+    fake.catalogue.tracks[("AA", "AA-603")] = {"episodes": []}
+    with pytest.raises(ValueError, match="No tracks listed on AA"):
+        movies.movie_request({}, MATRIX, "AA", "AA-603", sync.read_file(), downloads, fake.sync())
+
+
+def test_older_search_report_does_not_overwrite_newer_and_radarr_metadata_change_invalidates_cache(env):
+    sync, movies, _, _, _ = env
+    newer = {
+        "searched_at": 200.0,
+        "ladder_name": "",
+        "ladder_stamp": "",
+        "movie_title": "The Matrix",
+        "movie_year": 1999,
+    }
+    older = {
+        "searched_at": 100.0,
+        "ladder_name": "",
+        "ladder_stamp": "",
+        "movie_title": "The Matrix",
+        "movie_year": 1999,
+    }
+    movies.save_search_report(sync.COORDINATOR, 603, newer)
+    movies.save_search_report(sync.COORDINATOR, 603, older)
+    own = movies.read_state(sync.COORDINATOR)["603"]
+    assert own["search"]["searched_at"] == 200.0
+    assert movies.last_search(own, {}, sync.read_file(), MATRIX) is not None
+    assert movies.last_search(own, {}, sync.read_file(), {**MATRIX, "year": 2021}) is None
+
+
+@responses.activate
+def test_retry_import_refuses_when_import_is_already_in_progress_and_stopped_reason_shows(env):
+    sync, movies, downloads, _, _ = env
+    folder = downloads / "radarr-603" / "The Matrix (1999)"
+    folder.mkdir(parents=True)
+    (folder / "matrix.mkv").write_bytes(b"film")
+    radarr_list([{**MATRIX, "hasFile": False}])
+    with movies.importing_lock:
+        movies.importing.add(603)
+    try:
+        with pytest.raises(movies.NotNow, match="already being imported"):
+            movies.download_now(603, sync.COORDINATOR)
+    finally:
+        with movies.importing_lock:
+            movies.importing.discard(603)
+    status, why = movies.where(
+        {**MATRIX, "hasFile": False}, {"stopped": {"why": "Radarr moved file elsewhere", "at": 1}}, set(), downloads
+    )
+    assert (status, why) == ("missing", "Radarr moved file elsewhere")
+
+
+def test_configured_services_does_not_resolve_workers_serially_before_search(env, monkeypatch):
+    sync, movies, _, fake, _ = env
+    fake.catalogue.services = []
+    set_config(sync, service_defaults={"REM": {"backend": "slow-worker"}})
+    called = []
+    monkeypatch.setattr(sync, "resolve_worker", lambda *a, **kw: called.append(a))
+    assert movies.configured_services(sync.read_file(), sync.COORDINATOR) == ["REM"]
+    assert called == []
+
+
+def test_check_settings_preserves_service_priority(page):
+    web, _ = page
+    checked = web.check_settings({}, {"service_priority": ["ATVP", "STAN"]})
+    assert checked["service_priority"] == ["ATVP", "STAN"]

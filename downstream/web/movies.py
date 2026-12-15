@@ -52,6 +52,10 @@ SEARCHES_AT_ONCE = 8
 RANGE_RANK = {"HYBRID": 6, "DV": 5, "HDR10P": 4, "HDR10": 3, "HLG": 2, "SDR": 1, "": 0}
 ANY_VIDEO = {"name": "", "steps": [{"codec": "", "range": "", "min": 0, "max": 0}]}  # lists HDR and 4K tracks too
 CREDENTIAL_URL = re.compile(r"://[^/\s@]+@")
+SECRET_QUERY = re.compile(
+    r"[?&#](?:token|access_token|api[_-]?key|auth|password|passwd|pwd|secret|key|sig|signature|cookie|session)=",
+    re.IGNORECASE,
+)
 NOT_FLAGS = {"service", "title_id", "wanted", "service_params", "output_dir"}
 
 sweep_lock = threading.Lock()  # one movie sync at a time
@@ -91,18 +95,27 @@ def movie_ladder(entry: dict, config: dict) -> dict | None:
     return sonarr_sync.ladder_of({"service": "", "ladder": entry.get("ladder")}, config)
 
 
-def ladder_fingerprint(ladder: dict | None) -> str:
-    """Digest of a ladder's name, steps and blind flag so editing steps invalidates cached fits."""
-    if not ladder:
+def ladder_fingerprint(ladder: dict | None, config: dict | None = None) -> str:
+    """Digest of a ladder's steps/blind flag and service priority so editing either invalidates cached fits."""
+    priority = service_priority_map(config) if config is not None else {}
+    if not ladder and not priority:
         return ""
-    raw = json.dumps([ladder.get("name"), ladder.get("steps"), bool(ladder.get("blind"))], sort_keys=True)
+    raw = json.dumps(
+        [
+            ladder.get("name") if ladder else "",
+            ladder.get("steps") if ladder else [],
+            bool(ladder.get("blind")) if ladder else False,
+            sorted(priority.items(), key=lambda kv: kv[1]),
+        ],
+        sort_keys=True,
+    )
     return hashlib.sha1(raw.encode(), usedforsecurity=False).hexdigest()[:12]
 
 
 def safe_locator(value: object) -> str:
-    """A catalogue locator safe to store and return: non-empty, no leading '-', no URL credentials."""
+    """A catalogue locator safe to store and return: non-empty, no leading '-', no URL or query/fragment secrets."""
     text = str(value or "").strip()
-    if not text or text.startswith("-") or CREDENTIAL_URL.search(text):
+    if not text or text.startswith("-") or CREDENTIAL_URL.search(text) or SECRET_QUERY.search(text):
         return ""
     return text
 
@@ -139,6 +152,19 @@ def change_state(coord, tmdb: int, **fields) -> None:
         state = read_state(coord, strict=True)
         own = {**(state.get(str(tmdb)) or {}), **fields}
         state[str(tmdb)] = {k: v for k, v in own.items() if v is not None}
+        write_atomic(state_path(coord), json.dumps(state))
+
+
+def save_search_report(coord, tmdb: int, report: dict) -> None:
+    """Persist a search report only if no newer search has already completed for this movie."""
+    with coord.jobs_lock:
+        state = read_state(coord, strict=True)
+        own = dict(state.get(str(tmdb)) or {})
+        existing_at = float((own.get("search") or {}).get("searched_at") or 0)
+        if existing_at > float(report.get("searched_at") or 0):
+            return
+        own["search"] = report
+        state[str(tmdb)] = own
         write_atomic(state_path(coord), json.dumps(state))
 
 
@@ -194,30 +220,25 @@ def open_in(service: dict, country: str) -> bool:
 
 def configured_services(config: dict, coord) -> list[str]:
     """The services a movie is searched on: those set up here, wherever they play (a VPN or a worker may take them
-    there), and those open to anyone in the settings' country."""
+    there), and those open to anyone in the settings' country. Worker-routed services are checked inside the bounded
+    parallel search so an unreachable worker never stalls unrelated services."""
     with sonarr_sync.on_coordinator(coord) as coord:
         engine = sonarr_sync._coord_engine(coord)
         country = str(sonarr_sync._coord_settings(coord).get("country") or "AU").upper()
         connected = signed_in(coord, engine) | in_use(config)
         catalogue = {s["tag"]: s for s in engine.catalogue.list_services().services if isinstance(s.get("tag"), str)}
-        for tag, levels in (config.get("service_defaults") or {}).items():
-            if not (isinstance(levels, dict) and (levels.get("worker") or levels.get("backend"))):
-                continue
-            try:
-                _, worker_engine = sonarr_sync.resolve_worker(tag, config, coordinator=coord)
-                routed = next(
-                    (s for s in worker_engine.catalogue.list_services().services if s.get("tag") == tag), None
-                )
-            except (sonarr_sync.JobFailed, EngineError):
-                # Keep unreachable worker-routed services so search surfaces the worker failure instead of hiding it.
-                catalogue.setdefault(tag, {"tag": tag, "has_search": True})
-                continue
-            if routed is not None:
-                catalogue[tag] = routed
-        return sorted(
+        worker_routed = {
             tag
-            for tag, s in catalogue.items()
-            if s.get("has_search") is not False and (tag in connected or open_in(s, country))
+            for tag, levels in (config.get("service_defaults") or {}).items()
+            if isinstance(levels, dict) and (levels.get("worker") or levels.get("backend"))
+        }
+        return sorted(
+            {
+                tag
+                for tag, s in catalogue.items()
+                if s.get("has_search") is not False and (tag in connected or open_in(s, country))
+            }
+            | worker_routed
         )
 
 
@@ -433,7 +454,9 @@ class MovieSearchReport:
     failures: tuple[ServiceSearchFailure, ...]
     ladder_name: str  # the ladder the matches were judged by; "" for none
     searched_at: float
-    ladder_stamp: str = ""  # digest of the ladder's steps, so editing a ladder invalidates cached fits
+    ladder_stamp: str = ""  # digest of ladder steps and service priority
+    movie_title: str = ""  # Radarr title when searched, so metadata edits invalidate stale matches
+    movie_year: int | None = None
 
     @property
     def best(self) -> MovieCandidate | None:
@@ -447,19 +470,28 @@ class MovieSearchReport:
             "failures": [f.to_public() for f in self.failures],
             "ladder_name": self.ladder_name,
             "ladder_stamp": self.ladder_stamp,
+            "movie_title": self.movie_title,
+            "movie_year": self.movie_year,
             "searched_at": self.searched_at,
         }
 
 
-def judged(film: MovieCandidate, ladder: dict | None, parts: list[dict], generate_dv: bool) -> MovieCandidate:
-    """The film with the picture its ladder would take there, or the service's best when there is none to take."""
+def best_video(parts: list[dict]) -> dict | None:
+    """Highest-ranked video track across `parts`: height, dynamic range, then bitrate."""
     videos = [t for part in parts for t in part.get("video") or []]
     if not videos:
-        return replace(film, ladder_fit=not ladder, track_error="The service listed no video")
-    video = max(
+        return None
+    return max(
         videos,
         key=lambda t: (sonarr_sync.eq_height(t), RANGE_RANK.get(t.get("range") or "", 0), int(t.get("bitrate") or 0)),
     )
+
+
+def judged(film: MovieCandidate, ladder: dict | None, parts: list[dict], generate_dv: bool) -> MovieCandidate:
+    """The film with the picture its ladder would take there, or the service's best when there is none to take."""
+    video = best_video(parts)
+    if video is None:
+        return replace(film, ladder_fit=not ladder, track_error="The service listed no video")
     number, step, label, error = None, {}, "", ""
     if ladder:
         climbed = sonarr_sync.climb(ladder, parts, generate_dv)
@@ -525,8 +557,13 @@ def search_service(
     where the coordinator has to be bound again."""
     with sonarr_sync.on_coordinator(coord):
         show = {**entry, "service": service}
-        _, engine = sonarr_sync.resolve_worker(service, config, coordinator=coord)
+        worker, engine = sonarr_sync.resolve_worker(service, config, coordinator=coord)
         bounded = _engine_within(engine, deadline)
+        if worker:
+            routed = next((s for s in bounded.catalogue.list_services().services if s.get("tag") == service), None)
+            if routed is not None and routed.get("has_search") is False:
+                return None
+            bounded = _engine_within(engine, deadline)
         params = sonarr_sync.serve_params(show, config, bounded)
         bounded = _engine_within(engine, deadline)
         try:
@@ -540,7 +577,8 @@ def search_service(
             parts = _list_movie_tracks(show, config, request, ladder or ANY_VIDEO, bounded)
         except EngineError as e:
             return replace(film, ladder_fit=not ladder, track_error=no_credentials(e))
-        return judged(film, ladder, parts, bool(ladder) and sonarr_sync.generate_dv_of(show, config))
+        dv = bool(ladder) and sonarr_sync.generate_dv_of(show, config, engine=_engine_within(engine, deadline))
+        return judged(film, ladder, parts, dv)
 
 
 def _bounded_search(
@@ -558,27 +596,27 @@ def _bounded_search(
 def search_services(
     services: list[str], entry: dict, movie: dict, config: dict, ladder: dict | None, coord
 ) -> tuple[list[MovieCandidate], list[ServiceSearchFailure]]:
-    """Each service searched on its own, at most SEARCHES_AT_ONCE together: one that fails or never answers is told,
-    and takes nothing from the others."""
+    """Each service searched on its own under one overall deadline, at most SEARCHES_AT_ONCE together: one that fails
+    or never answers is told, and takes nothing from the others."""
+    if not services:
+        return [], []
     matches, failures = [], []
-    for start in range(0, len(services), SEARCHES_AT_ONCE):  # in rounds: one that hangs never holds a later one's place
-        batch = services[start : start + SEARCHES_AT_ONCE]
-        deadline = time.monotonic() + SEARCH_TIMEOUT
-        pool = ThreadPoolExecutor(max_workers=len(batch), thread_name_prefix="movie-search")
-        try:
-            asked = {
-                pool.submit(_bounded_search, tag, entry, movie, config, ladder, coord, deadline): tag for tag in batch
-            }
-            done, _ = wait(asked, timeout=SEARCH_TIMEOUT)
-        finally:
-            pool.shutdown(wait=False)
-        for future, tag in asked.items():
-            if future not in done:
-                failures.append(ServiceSearchFailure(tag, f"No answer within {SEARCH_TIMEOUT} s"))
-            elif error := future.exception():
-                failures.append(ServiceSearchFailure(tag, no_credentials(error) or type(error).__name__))
-            elif match := future.result():
-                matches.append(match)
+    deadline = time.monotonic() + SEARCH_TIMEOUT
+    pool = ThreadPoolExecutor(max_workers=min(SEARCHES_AT_ONCE, len(services)), thread_name_prefix="movie-search")
+    try:
+        asked = {
+            pool.submit(_bounded_search, tag, entry, movie, config, ladder, coord, deadline): tag for tag in services
+        }
+        done, _ = wait(asked, timeout=max(0.0, deadline - time.monotonic()))
+    finally:
+        pool.shutdown(wait=False)
+    for future, tag in asked.items():
+        if future not in done:
+            failures.append(ServiceSearchFailure(tag, f"No answer within {SEARCH_TIMEOUT} s"))
+        elif error := future.exception():
+            failures.append(ServiceSearchFailure(tag, no_credentials(error) or type(error).__name__))
+        elif match := future.result():
+            matches.append(match)
     return matches, failures
 
 
@@ -593,6 +631,7 @@ def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchR
     """The movie looked for on every service set up, the matches best first, kept for the page. movie: Radarr's, when
     it was just read."""
     with sonarr_sync.on_coordinator(coord) as coord:
+        started = time.time()
         movie = movie or radarrs_movie(*connected_radarr(coord), tmdb)
         config = sonarr_sync.read_file(coord)
         entry = movie_entries(config).get(tmdb) or {}
@@ -606,10 +645,12 @@ def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchR
             matches=tuple(sorted(matches, key=lambda m: m.rank_for(priority, has_ladder=bool(ladder)))),
             failures=tuple(failures),
             ladder_name=ladder["name"] if ladder else "",
-            ladder_stamp=ladder_fingerprint(ladder),
-            searched_at=time.time(),
+            ladder_stamp=ladder_fingerprint(ladder, config),
+            movie_title=str(movie.get("title") or ""),
+            movie_year=movie.get("year") or None,
+            searched_at=started,
         )
-        change_state(coord, tmdb, search=report.to_public())
+        save_search_report(coord, tmdb, report.to_public())
         return report
 
 
@@ -651,9 +692,29 @@ def movie_request(
             "title_id": title_id,
             "wanted": None,
         }
-        if tracks := _list_movie_tracks(show, config, asked, ladder, engine):
-            sonarr_sync.apply_ladder_tracks(show, asked, ladder, tracks)
+        tracks = _list_movie_tracks(show, config, asked, ladder, engine)
+        if not tracks:
+            raise ValueError(f"No tracks listed on {service} to check against quality ladder {ladder['name']}")
+        sonarr_sync.apply_ladder_tracks(show, asked, ladder, tracks)
         params = asked
+    elif not any(params.get(k) for k in ("quality", "vcodec", "range")):
+        asked = {
+            **params,
+            **sonarr_sync.serve_params(show, config, engine),
+            "service": service,
+            "title_id": title_id,
+            "wanted": None,
+        }
+        with contextlib.suppress(EngineError):
+            if (tracks := _list_movie_tracks(show, config, asked, ANY_VIDEO, engine)) and (
+                chosen := best_video(tracks)
+            ):
+                if height := int(chosen.get("height") or 0) or sonarr_sync.eq_height(chosen):
+                    params["quality"] = [height]
+                if codec := chosen.get("codec"):
+                    params["vcodec"] = [codec]
+                if video_range := chosen.get("range"):
+                    params["range"] = [video_range]
     flags = {options.flag_of(k): v for k, v in params.items() if k not in NOT_FLAGS}
     label = describe(movie)
     direct = jobs.DirectDownloadRequest(
@@ -944,7 +1005,7 @@ def where(
     tmdb = int(movie["tmdbId"])
     if movie.get("hasFile"):
         return "imported", ""
-    told = own.get("failed") or {}
+    told = own.get("failed") or own.get("stopped") or {}
     why = told.get("why") or ""
     if job_failed and not (own.get("pending") or waiting(tmdb, downloads)) and job_failed[0] > (told.get("at") or 0):
         why = job_failed[1]
@@ -955,13 +1016,18 @@ def where(
     return "missing", why
 
 
-def last_search(own: dict, entry: dict, config: dict) -> dict | None:
-    """The movie's last search, while the ladder (and its steps) that judged it is still the movie's."""
+def last_search(own: dict, entry: dict, config: dict, movie: dict | None = None) -> dict | None:
+    """The movie's last search, while the ladder, service priority, and Radarr identity still match."""
     report, ladder = own.get("search"), movie_ladder(entry, config)
     if not isinstance(report, dict) or (report.get("ladder_name") or "") != (ladder["name"] if ladder else ""):
         return None
-    if (report.get("ladder_stamp") or "") != ladder_fingerprint(ladder):
+    if (report.get("ladder_stamp") or "") != ladder_fingerprint(ladder, config):
         return None
+    if movie is not None and report.get("movie_title"):
+        if report.get("movie_title") != str(movie.get("title") or "") or report.get("movie_year") != (
+            movie.get("year") or None
+        ):
+            return None
     return report
 
 
@@ -993,7 +1059,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
                     "why": said(why, key),
                     "waiting": bool(waiting(m["tmdbId"], downloads)),
                     "setup": setup_of(entry),
-                    "search": last_search(own, entry, config),
+                    "search": last_search(own, entry, config, m),
                 }
             )
         return sorted(out, key=lambda m: m["title"].lower())
@@ -1034,7 +1100,7 @@ def picked_title(service: str, title: str | None, entry: dict, own: dict, movie:
         raise sonarr_sync.Unmatched("A title cannot start with '-'")
     if title and not safe_locator(title):
         raise sonarr_sync.Unmatched("The title picked cannot include credentials")
-    cached = last_search(own, entry, config)
+    cached = last_search(own, entry, config, movie)
     if (
         title
         and cached
@@ -1059,6 +1125,9 @@ def download_now(tmdb: int, coord, *, service: str | None = None, title: str | N
         own = read_state(coord).get(str(tmdb)) or {}
         forgotten = dict.fromkeys(("failed", "stopped", "miss", "match"))  # all but failed: an older DownStream's
         if waiting(tmdb, downloads) or own.get("pending"):
+            with importing_lock:
+                if tmdb in importing:
+                    raise NotNow(f"{describe(movie)} is already being imported by Radarr")
             change_state(coord, tmdb, **forgotten)  # the import tells its own outcome
             if import_and_tell(movie, downloads, url, key, coord):
                 why = ((read_state(coord).get(str(tmdb)) or {}).get("failed") or {}).get("why")

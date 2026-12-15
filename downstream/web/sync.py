@@ -6558,7 +6558,7 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
     return hashlib.sha1(json.dumps(judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12]
 
 
-def generate_dv_of(show: dict, config: dict) -> bool:
+def generate_dv_of(show: dict, config: dict, *, engine: SyncEngine | None = None) -> bool:
     """--generate-dv for the series' downloads, as download_request sets it: its download options (series, then
     service, then every series), else the dl: in downstream.yaml. False when that can't be asked."""
     try:
@@ -6566,8 +6566,11 @@ def generate_dv_of(show: dict, config: dict) -> bool:
         for flag, value in dl.items():
             if options.name_of(flag) == "generate_dv" and value not in (None, ""):
                 return bool(options.convert(value, "flag"))
-        worker = configured_worker_for_service(show["service"], config)
-        eng = _engine_for_backend(worker) if worker else _coord_engine()
+        if engine is not None:
+            eng = engine
+        else:
+            worker = configured_worker_for_service(show["service"], config)
+            eng = _engine_for_backend(worker) if worker else _coord_engine()
         return bool(options.from_dl_config(eng.system.config().dl, show["service"]).get("generate_dv"))
     except (EngineError, requests.RequestException, ValueError):
         return False
