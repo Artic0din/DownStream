@@ -20464,6 +20464,61 @@ def test_concurrent_resume_and_resume_all_do_not_duplicate_worker(tmp_path, monk
     assert not sync.reserved_starts
 
 
+def test_resume_reclaims_slot_after_thread_start_failure_or_unadopted_worker(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    from downstream.web import jobs
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    store = sync.job_store()
+    monkeypatch.setattr(web, "ASKED_AT_ONCE", 1)
+
+    batch = "20261021-121233-33d6d0"
+    item = jobs.episode_item(None, 5)
+    store.admit(jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"}), job_id=batch)
+    sync.pause_job(batch, True)
+
+    def make_app():
+        application = web.web.Application()
+        application.router.add_post("/api/jobs/{batch}/{action:pause|resume}", web.pause_job)
+        return application
+
+    # 1. A monkeypatched run_sync returning a dummy Thread does not leak a reserved slot.
+    async def drive():
+        async with TestClient(TestServer(make_app())) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(web, "run_sync", lambda ids, **kw: threading.Thread())
+                first = await asyncio.wait_for(client.post(f"/api/jobs/{batch}/resume"), timeout=3)
+            assert first.status == 200
+            assert not sync.reserved_starts
+
+            # 2. A real worker start failure releases the slot so a later resume succeeds.
+            sync.pause_job(batch, True)
+
+            class FailingThread:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def start(self):
+                    raise RuntimeError("thread limit reached")
+
+            with monkeypatch.context() as patch:
+                patch.setattr("downstream.web.coordinator.threading.Thread", FailingThread)
+                failed = await asyncio.wait_for(client.post(f"/api/jobs/{batch}/resume"), timeout=3)
+                assert failed.status == 500
+            assert not sync.reserved_starts
+
+            sync.pause_job(batch, True)
+            with monkeypatch.context() as patch:
+                patch.setattr(web, "run_sync", lambda ids, **kw: store.complete_child(batch, item.id) and None)
+                recovered = await asyncio.wait_for(client.post(f"/api/jobs/{batch}/resume"), timeout=3)
+                assert recovered.status == 200
+            assert not sync.reserved_starts
+            assert store.get_job(batch).state == "completed"
+
+    asyncio.run(drive())
+
+
 def test_audio_add_retained_attempt_pauses_when_library_file_unavailable(tmp_path, monkeypatch):
     from pathlib import Path
     from downstream.web import jobs

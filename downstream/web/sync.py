@@ -9107,14 +9107,7 @@ def start_direct_worker(batch: str, *, coordinator: JobCoordinator | None = None
     worker: dict = {"kind": "direct", "episodes": [], "stubs": {}, "closed": False}
 
     def release() -> None:
-        with coord.capacity_lock:
-            coord.running_jobs.pop(batch, None)
-        coord.batch_jobs.pop(batch, None)
-        job = store.get_job(batch)
-        active = bool(job and job.state in jobs.ACTIVE_JOB_STATES)
-        if not active:
-            coord.paused_jobs.discard(batch)
-        coord.release_slot(batch, keep_place=active and (batch in coord.paused_jobs or coord.pause_all_active))
+        coord.unregister_direct_worker(batch, store=store)
 
     def work() -> None:
         with on_coordinator(coord):
@@ -9150,21 +9143,7 @@ def start_direct_worker(batch: str, *, coordinator: JobCoordinator | None = None
                         release()
                 print(f"Direct job paused: {no_credentials(error)}", flush=True)
 
-    with coord.jobs_lock:
-        if batch in coord.running_jobs:
-            return None
-        coord.number_job(batch)
-        with coord.capacity_lock:
-            coord.reserved_starts.discard(batch)
-            coord.running_jobs[batch] = worker
-        coord.batch_jobs[batch] = [worker]
-        thread = threading.Thread(target=work, daemon=True)
-        try:
-            thread.start()
-        except RuntimeError:
-            release()
-            raise
-        return thread
+    return coord.start_direct_worker(batch, worker, work, store=store)
 
 
 def run_episodes(

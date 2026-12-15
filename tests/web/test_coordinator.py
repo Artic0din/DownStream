@@ -2157,3 +2157,86 @@ def test_an_isolated_coordinator_guards_its_config_and_logouts_with_its_own_lock
     closed = real_read(coord.logged_out_file(), {})
     assert {first.rpartition(".")[2], second.rpartition(".")[2]} <= set(closed)
     assert not web.LOGGED_OUT_FILE.exists()
+
+
+def test_coordinator_slot_reservations_and_worker_start_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine(), capacity_limit=1)
+
+    # claim_resume_slot releases on scope exit if not adopted, and reports capacity when full.
+    status, slot = coord.claim_resume_slot("batch-a")
+    assert status == "reserved" and slot is not None
+    assert "batch-a" in coord.reserved_starts
+    assert coord.claim_resume_slot("batch-a") == ("already_active", None)
+    assert coord.claim_resume_slot("batch-b") == ("capacity", None)
+    slot.release()
+    assert "batch-a" not in coord.reserved_starts
+
+    # start_sync_worker adopts the reservation and releases it when the thread fails to start or finishes.
+    status, slot = coord.claim_resume_slot("batch-a")
+    assert status == "reserved" and slot is not None
+    real_thread = threading.Thread
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", FailingThread)
+    with slot, pytest.raises(RuntimeError, match="can't start"):
+        coord.start_sync_worker("batch-a", lambda: None)
+    assert "batch-a" not in coord.reserved_starts
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", real_thread)
+    launch_slot = coord.claim_launch_slot("batch-b")
+    assert launch_slot is not None
+    entered = threading.Event()
+    release_run = threading.Event()
+
+    def target() -> None:
+        entered.set()
+        assert release_run.wait(5)
+
+    with launch_slot:
+        thread = coord.start_sync_worker("batch-b", target)
+        assert entered.wait(5)
+        assert "batch-b" in coord.reserved_starts
+    # Leaving launch_slot context after adoption does not clear reserved_starts while worker is starting.
+    assert "batch-b" in coord.reserved_starts
+    release_run.set()
+    thread.join(5)
+    assert "batch-b" not in coord.reserved_starts
+
+    # start_direct_worker rolls back worker/slot state when thread creation fails and deduplicates active workers.
+    req = jobs.DirectDownloadRequest("NF", "title-1", (jobs.DirectItemRequest("item-1", None, "Film"),))
+    batch = coord.job_store().admit(req.to_normalized_request(tmp_path)).job_id
+    worker = {"kind": "direct", "episodes": [], "stubs": {}, "closed": False}
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", FailingThread)
+    with pytest.raises(RuntimeError, match="can't start"):
+        coord.start_direct_worker(batch, worker, lambda: None)
+    assert batch not in coord.running_jobs
+    assert batch not in coord.batch_jobs
+    assert batch not in coord.reserved_starts
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", real_thread)
+    direct_entered = threading.Event()
+    direct_release = threading.Event()
+
+    def direct_target() -> None:
+        direct_entered.set()
+        assert direct_release.wait(5)
+        with coord.jobs_lock:
+            coord.unregister_direct_worker(batch)
+
+    direct_thread = coord.start_direct_worker(batch, worker, direct_target)
+    assert direct_thread is not None
+    assert direct_entered.wait(5)
+    assert coord.start_direct_worker(batch, worker, direct_target) is None
+    direct_release.set()
+    direct_thread.join(5)
+    assert batch not in coord.running_jobs
+    assert batch not in coord.batch_jobs
+    assert coord.claim_resume_slot(batch)[0] == "reserved"
+    coord.release_reserved_start(batch)
