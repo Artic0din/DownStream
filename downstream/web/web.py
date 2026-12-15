@@ -4001,8 +4001,9 @@ def start_audio_pass(
     *,
     batch: str,
     anyway: bool,
+    reserved_slot: StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
-) -> threading.Thread:
+) -> threading.Thread | None:
     """Start or extend a batch's audio pass with jobs_lock held."""
     is_default = _is_default_coord(coordinator)
     active = sonarr_sync.COORDINATOR if is_default else coordinator
@@ -4119,7 +4120,8 @@ def start_audio_pass(
 
     audio = AudioPass(work)
     audio.pending.extend((episode_id, lang, anyway) for episode_id in episode_ids)
-    active.register_audio_pass(batch, audio)
+    if not active.register_audio_pass(batch, audio, reservation=reserved_slot):
+        return None
     try:
         audio.thread.start()
     except Exception:
@@ -4219,9 +4221,22 @@ async def confirm_audio(request):
                                 dismiss_audio_question(watched, episode_id, coordinator=coord)
                             if choice == "add":
                                 if is_default:
-                                    start_audio_pass([episode_id], want, batch=batch, anyway=True)
+                                    start_audio_pass(
+                                        [episode_id],
+                                        want,
+                                        batch=batch,
+                                        anyway=True,
+                                        reserved_slot=reserved_slot,
+                                    )
                                 else:
-                                    start_audio_pass([episode_id], want, batch=batch, anyway=True, coordinator=coord)
+                                    start_audio_pass(
+                                        [episode_id],
+                                        want,
+                                        batch=batch,
+                                        anyway=True,
+                                        reserved_slot=reserved_slot,
+                                        coordinator=coord,
+                                    )
                                 reserved_slot = None
                                 return
                             if audio := passes.get(batch):
@@ -6789,9 +6804,7 @@ async def pause_job(request):
                 if (
                     updated is not None
                     and updated.state in ("waiting", "running")
-                    and not coord.has_worker_or_reservation(
-                        batch, allow_reserved=slot.batch if slot is not None else None
-                    )
+                    and not coord.has_worker_or_reservation(batch, allow_reserved=slot)
                     and (
                         updated.request.direct
                         or _durable_record_groups(updated, None, set(), coordinator=None if is_default else coord)[0]
@@ -7667,6 +7680,8 @@ def run_sync(
         whole_sync=episode_ids is None,
         reservation=reserved_slot,
     )
+    if thread is None:
+        return None
     if is_default and COORDINATOR is not active:
         COORDINATOR.track_sync_thread(thread, whole_sync=episode_ids is None)
     return thread
@@ -10883,22 +10898,32 @@ def admit_download(
     )
 
 
-def start_admitted_direct_download(result: jobs.Added, *, coordinator: JobCoordinator | None = None) -> None:
+def start_admitted_direct_download(
+    result: jobs.Added,
+    *,
+    reserved_slot: StartReservation | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> bool:
     is_default = _is_default_coord(coordinator)
     active = sonarr_sync.COORDINATOR if is_default else coordinator
     assert active is not None
     try:
+        start_kw = {"reservation": reserved_slot} if reserved_slot is not None else {}
         thread = (
-            sonarr_sync.start_direct_worker(result.job_id)
+            sonarr_sync.start_direct_worker(result.job_id, **start_kw)
             if is_default
-            else sonarr_sync.start_direct_worker(result.job_id, coordinator=active)
+            else sonarr_sync.start_direct_worker(result.job_id, coordinator=active, **start_kw)
         )
         if thread is not None:
             active.track_sync_thread(thread)
             if is_default and COORDINATOR is not active:
                 COORDINATOR.track_sync_thread(thread)
+        return thread is not None
     finally:
-        (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
+        if reserved_slot is not None:
+            reserved_slot.release()
+        else:
+            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
 
 
 def start_admitted_download(
@@ -15015,7 +15040,7 @@ async def security_headers(request, response):
 def _batch_has_worker_or_reservation(
     batch: str,
     *,
-    allow_reserved: str | None = None,
+    allow_reserved: str | StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> bool:
     active = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
@@ -15080,17 +15105,17 @@ def launch_durable_records(
     grouped_jobs = []
     watched = None
     answered_audio: set[int] = set()
-    reserved_batch = reserved_slot.batch if reserved_slot is not None else None
     for record in records:
         if record.state not in jobs.ACTIVE_JOB_STATES:
             continue
         if mark_paused and (record.state == "paused" or active.pause_all_active):
             active.paused_jobs.add(record.id)
-        if _batch_has_worker_or_reservation(record.id, allow_reserved=reserved_batch, **coord_kw):
+        record_slot = reserved_slot if reserved_slot is not None and reserved_slot.batch == record.id else None
+        if _batch_has_worker_or_reservation(record.id, allow_reserved=record_slot, **coord_kw):
             continue
         if record.request.direct:
-            start_admitted_direct_download(jobs.Added(record.id), **coord_kw)
-            count += sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
+            if start_admitted_direct_download(jobs.Added(record.id), reserved_slot=record_slot, **coord_kw):
+                count += sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
             continue
         effective = record.request.runtime_options()
         if isinstance(override := effective.get("options"), dict):
@@ -15119,16 +15144,13 @@ def launch_durable_records(
             if slot is not None:
                 batch_stack.enter_context(slot)
             previous = None
-            if _batch_has_worker_or_reservation(
-                batch, allow_reserved=slot.batch if slot is not None else None, **coord_kw
-            ):
+            if _batch_has_worker_or_reservation(batch, allow_reserved=slot, **coord_kw):
                 continue
             audio_groups = [(group, ids) for group, ids in groups if group.get("kind") == "audio_add"]
             if audio_groups:
+                aborted_audio = False
                 with active.jobs_lock:
-                    if _batch_has_worker_or_reservation(
-                        batch, allow_reserved=slot.batch if slot is not None else None, **coord_kw
-                    ):
+                    if _batch_has_worker_or_reservation(batch, allow_reserved=slot, **coord_kw):
                         continue
                     for group, ids in audio_groups:
                         previous = start_audio_pass(
@@ -15136,9 +15158,16 @@ def launch_durable_records(
                             group["audio"],
                             batch=batch,
                             anyway=group.get("anyway") is True,
+                            reserved_slot=slot,
                             **coord_kw,
                         )
+                        if previous is None:
+                            aborted_audio = True
+                            break
+                        slot = None
                         count += len(ids)
+                if aborted_audio:
+                    continue
                     whole_group = {
                         "sonarr": None,
                         "kind": "upgrade",

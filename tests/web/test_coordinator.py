@@ -2315,24 +2315,32 @@ def test_thread_constructor_failure_and_audio_handoff_handle_rollback(tmp_path: 
     newer_slot.release()
     assert "batch-audio" not in coord.reserved_starts
 
-    # Stale reservation passed to start_sync_worker must not release a newer replacement reservation on startup failure.
+    # Stale reservation handle is rejected before launching sync, direct, or audio workers, preserving slot2.
     slot1 = coord.claim_launch_slot("batch-stale")
     assert slot1 is not None
     slot1.release()
     slot2 = coord.claim_launch_slot("batch-stale")
     assert slot2 is not None and "batch-stale" in coord.reserved_starts
 
-    class FailingStartThread:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def start(self) -> None:
-            raise RuntimeError("thread limit reached")
-
-    with monkeypatch.context() as patch:
-        patch.setattr("downstream.web.coordinator.threading.Thread", FailingStartThread)
-        with pytest.raises(RuntimeError, match="thread limit"):
-            coord.start_sync_worker("batch-stale", lambda: None, reservation=slot1)
+    assert coord.has_worker_or_reservation("batch-stale", allow_reserved=slot1) is True
+    assert coord.has_worker_or_reservation("batch-stale", allow_reserved=slot2) is False
+    ran = []
+    assert coord.start_sync_worker("batch-stale", lambda: ran.append(1), reservation=slot1) is None
+    assert ran == []
+    assert (
+        coord.start_direct_worker(
+            "batch-stale",
+            {"kind": "direct", "episodes": [], "stubs": {}, "closed": False},
+            lambda: None,
+            reservation=slot1,
+        )
+        is None
+    )
+    stale_audio = AudioPass(lambda: None)
+    with coord.jobs_lock:
+        assert coord.register_audio_pass("batch-stale", stale_audio, reservation=slot1) is False
+    assert "batch-stale" not in coord.running_jobs
+    assert "batch-stale" not in coord.audio_passes
     assert "batch-stale" in coord.reserved_starts
     slot2.release()
     assert "batch-stale" not in coord.reserved_starts

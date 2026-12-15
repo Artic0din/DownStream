@@ -120,7 +120,7 @@ from downstream.web.config_store import (
     ConfigStore,
 )
 from downstream.web.coordinator import RETRY_FIRST as RETRY_FIRST
-from downstream.web.coordinator import JobCoordinator
+from downstream.web.coordinator import JobCoordinator, StartReservation
 from downstream.web.files import fsync_directory, no_credentials, read_json, write_atomic
 from downstream.web.push import Push
 
@@ -1213,9 +1213,23 @@ def stopping_worker(record: dict) -> bool:
     return record.get("status") == "cancelled" and "completed_time" in record and not record["completed_time"]
 
 
+def _extract_job_wanted(record: Mapping[str, object]) -> tuple[str, ...]:
+    """Extract normalized ``wanted`` selector strings from a backend job record."""
+    params = record.get("parameters")
+    wanted = params.get("wanted") if isinstance(params, Mapping) else None
+    if isinstance(wanted, (list, tuple)):
+        return tuple(w for w in wanted if isinstance(w, str) and w)
+    if isinstance(wanted, str) and (stripped := wanted.strip()):
+        return (stripped,)
+    return ()
+
+
 def observe_attempt(record: dict, attempt_id: str) -> jobs.AttemptObservation:
+    raw_service = record.get("service")
+    service = raw_service if isinstance(raw_service, str) and raw_service else None
+    wanted = _extract_job_wanted(record)
     if stopping_worker(record):
-        return jobs.AttemptObservation("downloading", attempt_id=attempt_id)
+        return jobs.AttemptObservation("downloading", attempt_id=attempt_id, service=service, wanted=wanted)
     status: object = record.get("status")
     match status:
         case "failed":
@@ -1232,9 +1246,9 @@ def observe_attempt(record: dict, attempt_id: str) -> jobs.AttemptObservation:
                 phase=str(record.get("phase") or ""),
                 stage=str(record.get("stage") or ""),
             )
-            return jobs.AttemptObservation(status, failure, attempt_id)
+            return jobs.AttemptObservation(status, failure, attempt_id, service=service, wanted=wanted)
         case "queued" | "downloading" | "completed" | "cancelled":
-            return jobs.AttemptObservation(status, attempt_id=attempt_id)
+            return jobs.AttemptObservation(status, attempt_id=attempt_id, service=service, wanted=wanted)
         case _:
             return jobs.AttemptObservation("unreachable")
 
@@ -4155,15 +4169,7 @@ def _record_reported_job(run: object, job: Mapping[str, object]) -> None:
     card = getattr(run, "card", None)
     if not isinstance(card, dict):
         return
-    params = job.get("parameters")
-    wanted = params.get("wanted") if isinstance(params, dict) else None
-    if isinstance(wanted, (list, tuple)):
-        reported_wanted = [w for w in wanted if isinstance(w, str) and w]
-    elif isinstance(wanted, str) and wanted.strip():
-        reported_wanted = [wanted.strip()]
-    else:
-        reported_wanted = []
-    if reported_wanted:
+    if reported_wanted := list(_extract_job_wanted(job)):
         card["reported_wanted"] = reported_wanted
     else:
         card.pop("reported_wanted", None)
@@ -8091,6 +8097,10 @@ def resume_durable_attempt(
     if observed is None:
         run.finish("stopped")
         return "finished"
+    if observed.wanted:
+        run.card["reported_wanted"] = list(observed.wanted)
+    if observed.service:
+        run.card["reported_service"] = observed.service
     store = _coord_job_store(coord)
     updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
     current_child = next(item for item in updated.children if item.id == child.id)
@@ -9173,7 +9183,12 @@ def run_direct_child(
             )
 
 
-def start_direct_worker(batch: str, *, coordinator: JobCoordinator | None = None) -> threading.Thread | None:
+def start_direct_worker(
+    batch: str,
+    *,
+    reservation: StartReservation | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> threading.Thread | None:
     coord = current_coordinator(coordinator)
     is_default = coord is COORDINATOR
     store = _coord_job_store(coord)
@@ -9216,7 +9231,7 @@ def start_direct_worker(batch: str, *, coordinator: JobCoordinator | None = None
                         release()
                 print(f"Direct job paused: {no_credentials(error)}", flush=True)
 
-    return coord.start_direct_worker(batch, worker, work, store=store)
+    return coord.start_direct_worker(batch, worker, work, store=store, reservation=reservation)
 
 
 def run_episodes(

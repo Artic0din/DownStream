@@ -20573,6 +20573,39 @@ def test_start_audio_pass_thread_start_failure_does_not_deadlock(tmp_path, monke
     assert batch not in coord.running_jobs
 
 
+def test_launch_durable_records_ignores_stale_reservation_handle(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    coord = sync.COORDINATOR
+    store = sync.job_store()
+
+    direct_req = jobs.DirectDownloadRequest("NF", "title-1", (jobs.DirectItemRequest("item-1", None, "Film"),))
+    direct_batch = store.admit(direct_req.to_normalized_request(tmp_path)).job_id
+    audio_batch = store.admit(
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 5),), {"kind": "audio_add", "audio": "en"})
+    ).job_id
+    sync_batch = store.admit(
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 6),), {"kind": "manual"})
+    ).job_id
+
+    for batch in (direct_batch, audio_batch, sync_batch):
+        stale = coord.claim_launch_slot(batch)
+        assert stale is not None
+        stale.release()
+        fresh = coord.claim_launch_slot(batch)
+        assert fresh is not None
+        record = store.get_job(batch)
+        assert record is not None
+        assert web.launch_durable_records((record,), mark_paused=False, reserved_slot=stale, coordinator=coord) == 0
+        assert batch not in coord.running_jobs
+        assert batch not in coord.audio_passes
+        assert batch in coord.reserved_starts
+        fresh.release()
+        assert batch not in coord.reserved_starts
+
+
 def test_audio_add_retained_attempt_pauses_when_library_file_unavailable(tmp_path, monkeypatch):
     from pathlib import Path
     from downstream.web import jobs

@@ -667,6 +667,12 @@ class JobCoordinator:
 
     # ---- Capacity & start reservations ----
 
+    def _matches_reservation_locked(self, batch: str, reservation: StartReservation) -> bool:
+        """Whether ``reservation`` still owns ``batch`` (caller holds ``capacity_lock``)."""
+        return (
+            reservation._active and reservation.batch == batch and self._active_reservations.get(batch) is reservation
+        )
+
     def _adopt_reservation_locked(self, batch: str) -> None:
         """Detach any active StartReservation handle when a worker takes ownership (caller holds ``capacity_lock``)."""
         if (reservation := self._active_reservations.pop(batch, None)) is not None:
@@ -723,11 +729,20 @@ class JobCoordinator:
             self.reserved_starts.update(slot_set)
             return "ok"
 
-    def has_worker_or_reservation(self, batch: str, *, allow_reserved: str | None = None) -> bool:
+    def has_worker_or_reservation(
+        self,
+        batch: str,
+        *,
+        allow_reserved: str | StartReservation | None = None,
+    ) -> bool:
         with self.capacity_lock:
             if batch in self.running_jobs or batch in self.audio_passes:
                 return True
-            return batch in self.reserved_starts and batch != allow_reserved
+            if batch not in self.reserved_starts:
+                return False
+            if isinstance(allow_reserved, StartReservation):
+                return not self._matches_reservation_locked(batch, allow_reserved)
+            return batch != allow_reserved
 
     def claim_resume_slot(
         self,
@@ -839,14 +854,15 @@ class JobCoordinator:
         *,
         whole_sync: bool = False,
         reservation: StartReservation | None = None,
-    ) -> threading.Thread:
-        """Launch a sync worker thread, adopting any start reservation and releasing it on failure or exit."""
+    ) -> threading.Thread | None:
+        """Launch a sync worker thread, adopting any matching start reservation and releasing it on failure or exit."""
         worker_reservation: StartReservation | None = None
         if batch:
             with self.capacity_lock:
                 if reservation is not None:
-                    if reservation._active and self._active_reservations.get(batch) is reservation:
-                        worker_reservation = self._claim_reservation_locked(batch)
+                    if not self._matches_reservation_locked(batch, reservation):
+                        return None
+                    worker_reservation = self._claim_reservation_locked(batch)
                 elif batch in self.reserved_starts:
                     worker_reservation = self._claim_reservation_locked(batch)
 
@@ -885,16 +901,19 @@ class JobCoordinator:
         target: Callable[[], None],
         *,
         store: jobs.JobStore | None = None,
+        reservation: StartReservation | None = None,
     ) -> threading.Thread | None:
         """Register and launch a direct download worker under ``batch``, rolling back if thread creation fails."""
         with self.jobs_lock:
             if batch in self.running_jobs:
                 return None
-            self.number_job(batch)
             with self.capacity_lock:
+                if reservation is not None and not self._matches_reservation_locked(batch, reservation):
+                    return None
                 self._adopt_reservation_locked(batch)
                 self.reserved_starts.discard(batch)
                 self.running_jobs[batch] = worker
+            self.number_job(batch)
             self.batch_jobs[batch] = [worker]
             try:
                 thread = threading.Thread(target=target, daemon=True)
@@ -929,14 +948,23 @@ class JobCoordinator:
             if last:
                 self.release_slot(batch, keep_place=active or self.pause_all_active)
 
-    def register_audio_pass(self, batch: str, audio: AudioPass) -> None:
+    def register_audio_pass(
+        self,
+        batch: str,
+        audio: AudioPass,
+        *,
+        reservation: StartReservation | None = None,
+    ) -> bool:
         """Register a running AudioPass under ``capacity_lock`` (caller holds ``jobs_lock``)."""
         with self.capacity_lock:
+            if reservation is not None and not self._matches_reservation_locked(batch, reservation):
+                return False
             self._adopt_reservation_locked(batch)
             self.reserved_starts.discard(batch)
             self.running_jobs.setdefault(batch, audio.marker)
             self.batch_jobs.setdefault(batch, []).append(audio.marker)
             self.audio_passes[batch] = audio
+            return True
 
     def release_audio_pass(self, batch: str, audio: AudioPass, *, handoff: bool = False) -> StartReservation | None:
         """Release an AudioPass (caller holds ``jobs_lock``); returns the handoff StartReservation when claimed."""

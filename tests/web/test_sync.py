@@ -13264,6 +13264,60 @@ def test_sonarr_resumed_failed_multipart_clears_folder_for_retry(tmp_path, monke
     assert len(commands()) == 1
 
 
+@responses.activate
+def test_sonarr_resumed_early_failed_fallback_multipart_uses_probe_selector(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    # Primary uses explicit one-part selection, while fallback asks for whole 2-part episode S02E05.
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {
+            111: {
+                "service": "RTLP",
+                "title": "show-1",
+                "parts": 2,
+                "episode_map": {"S02E05": "S02E05.1"},
+                "fallback": {"service": "DSNP", "title": "fallback-1"},
+            }
+        },
+    }
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def early_failed_probe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "Show.S02E05.Part.1.mkv").touch()
+        return {
+            "status": "failed",
+            "service": "DSNP",
+            "parameters": {"wanted": ["S02E05"]},
+            "error_message": "Part 2 failed",
+        }
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", early_failed_probe)
+    sync.set_engine(fake.sync())
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+    assert not out.exists()
+    assert store.get_job(batch).state == "failed"
+    card = json.loads(next(sync.RUNS_DIR.glob("*.json")).read_text())
+    assert card["reported_service"] == "DSNP"
+    assert card["reported_wanted"] == ["S02E05"]
+
+
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
     from downstream.web import jobs
 
