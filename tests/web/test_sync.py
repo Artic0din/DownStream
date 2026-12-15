@@ -5274,16 +5274,18 @@ def test_a_quality_ladder_takes_its_first_step_the_episode_has_and_nothing_outsi
         ([1080], ["SDR"]),
         ([2160], ["HYBRID"]),
     ]
+    from downstream.web import quality
+
     ladder = config["quality_ladders"][0]
     assert (
-        sync.step_of(
+        quality.step_of(
             ladder,
             {"height": 2160, "codec": "HEVC", "range": "DV", "layers": ["DV", "HDR10"]},
         )
-        == 0
+        == 1
     )
     assert (
-        sync.step_of(ladder, {"height": 2160, "codec": "HEVC", "range": "DV", "layers": ["DV"]}) == 2
+        quality.step_of(ladder, {"height": 2160, "codec": "HEVC", "range": "DV", "layers": ["DV"]}) is None
     )  # DV alone: an upgrade
     video["S02E05"].pop()
     del config["quality_ladders"]
@@ -5651,24 +5653,25 @@ def test_the_rename_keeps_the_resolution_and_a_title_starting_with_a_number(tmp_
     assert [f.name for f in out.iterdir()] == ["Bake.Off.S17E03.1080p.ALL4.WEB-DL.mkv"]
 
 
-def test_a_track_at_a_standard_height_keeps_that_class_however_wide_it_is(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+def test_a_track_at_a_standard_height_keeps_that_class_however_wide_it_is():
+    from downstream.web import quality
+
     assert (
-        sync.eq_height({"width": 1998, "height": 1080}) == 1080
-        and sync.eq_height({"width": 4096, "height": 2160}) == 2160
+        quality.eq_height({"width": 1998, "height": 1080}) == 1080
+        and quality.eq_height({"width": 4096, "height": 2160}) == 2160
     )
     assert (
-        sync.eq_height({"width": 1920, "height": 800}) == 1080
-        and sync.eq_height({"width": 1920, "height": 960}) == 1080
+        quality.eq_height({"width": 1920, "height": 800}) == 1080
+        and quality.eq_height({"width": 1920, "height": 960}) == 1080
     )
     assert (
-        sync.eq_height({"width": 1918, "height": 802}) == 1080
-        and sync.eq_height({"width": 3840, "height": 1920}) == 2160
+        quality.eq_height({"width": 1918, "height": 802}) == 1080
+        and quality.eq_height({"width": 3840, "height": 1920}) == 2160
     )
     assert (
-        sync.eq_height({"width": 4096, "height": 1440}) == 2304
+        quality.eq_height({"width": 4096, "height": 1440}) == 2304
     )  # far wider: a crop of a bigger picture, by its width as before
-    assert sync.eq_height({"width": 2160, "height": 1080}) == 1080  # 2:1 at full height
+    assert quality.eq_height({"width": 2160, "height": 1080}) == 1080  # 2:1 at full height
 
 
 def test_the_server_names_the_unit_of_each_part_of_a_duration():
@@ -5687,7 +5690,9 @@ def test_a_ladder_takes_widescreen_tracks_by_their_16_9_height_and_its_language_
     sync = load(tmp_path, monkeypatch)
     config = sync.read_file()
     config["series"][111]["ladder"] = "1080p"
-    config["quality_ladders"] = [{**sync.BUILTIN_LADDERS[0], "audio": ["en-AU", "en"], "subtitles": ["fr"]}]
+    from downstream.web import quality
+
+    config["quality_ladders"] = [{**quality.BUILTIN_LADDERS[0], "audio": ["en-AU", "en"], "subtitles": ["fr"]}]
     tracks = {
         "video": [{"height": 800, "width": 1920, "codec": "AVC", "range": "SDR"}],
         "audio": [{"language": "en-GB"}, {"language": "de"}],
@@ -5711,10 +5716,10 @@ def test_a_ladder_takes_widescreen_tracks_by_their_16_9_height_and_its_language_
     }  # the series asks for languages itself: the ladder's order stays out
     sync.sync(config, {}, [episode(111, 2, 6)], manual=True, kind="manual")
     assert "a_lang" not in downloads[1]
-    assert sync.eq_height({"width": 3840, "height": 1920}) == 2160 and sync.eq_height({"height": 720}) == 720
-    assert sync.eq_height({"width": 1918, "height": 802}) == 1080  # Apple's: 1078 at 16:9, within 2% of 1080
-    assert sync.eq_height({"width": 1280, "height": 534}) == 720 and sync.eq_height({"height": 900}) == 900
-    assert sync.first_language(["pt-BR", "pt"], [{"language": "pt-PT"}, {"language": "pt-BR"}]) == "pt-BR"
+    assert quality.eq_height({"width": 3840, "height": 1920}) == 2160 and quality.eq_height({"height": 720}) == 720
+    assert quality.eq_height({"width": 1918, "height": 802}) == 1080  # Apple's: 1078 at 16:9, within 2% of 1080
+    assert quality.eq_height({"width": 1280, "height": 534}) == 720 and quality.eq_height({"height": 900}) == 900
+    assert quality.first_language(["pt-BR", "pt"], [{"language": "pt-PT"}, {"language": "pt-BR"}]) == "pt-BR"
 
 
 def test_a_number_its_title_gives_to_another_episode_is_not_downloaded(tmp_path, monkeypatch):
@@ -6356,7 +6361,7 @@ def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatc
 
 
 def test_a_hybrid_dolby_vision_file_stands_where_its_best_layer_does(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    load(tmp_path, monkeypatch)
     import downstream.web.web
 
     web = importlib.reload(downstream.web.web)
@@ -6375,13 +6380,17 @@ def test_a_hybrid_dolby_vision_file_stands_where_its_best_layer_does(tmp_path, m
             "videoDynamicRangeType": dynamic,
         }
     )
+    from downstream.web import quality
+
     assert track("DV HDR10Plus")["layers"] == ["DV", "HDR10P"] and track("DV HDR10")["layers"] == ["DV", "HDR10"]
-    assert sync.step_of(four_k, track("DV HDR10Plus")) == 0  # its HDR10+ layer: step 1, nothing to upgrade
-    assert sync.step_of(four_k, track("DV HDR10")) == 1  # its HDR10 layer: step 2, before plain DV
-    assert sync.step_of(four_k, track("DV")) == 2 and sync.step_of(four_k, track("HDR10Plus")) == 0
+    assert quality.step_of(four_k, track("DV HDR10Plus")) == 1  # its HDR10+ layer: step 1, nothing to upgrade
+    assert quality.step_of(four_k, track("DV HDR10")) == 2  # its HDR10 layer: step 2, before plain DV
+    assert quality.step_of(four_k, track("DV")) == 3 and quality.step_of(four_k, track("HDR10Plus")) == 1
     assert track("")["layers"] == ["SDR"]
-    assert sync.track_label(track("DV HDR10Plus")) == "2160p HEVC DV + HDR10P"  # labelled by every layer, not DV alone
-    assert sync.track_label(track("DV")) == "2160p HEVC DV"
+    assert (
+        quality.track_label(track("DV HDR10Plus")) == "2160p HEVC DV + HDR10P"
+    )  # labelled by every layer, not DV alone
+    assert quality.track_label(track("DV")) == "2160p HEVC DV"
 
 
 def test_the_release_group_set_only_in_downloader_yaml_is_read_from_the_file(tmp_path, monkeypatch):
@@ -10798,19 +10807,21 @@ def test_generate_dv_lets_hdr10_plus_alone_fill_a_hybrid_step(tmp_path, monkeypa
     dv = {"height": 2160, "codec": "HEVC", "range": "DV", "bitrate": 16000}
     sdr = {"height": 1080, "codec": "AVC", "range": "SDR"}
     part = lambda *tracks: {"video": list(tracks)}
-    assert sync.climb(ladder, [part(hdr10p, sdr)], generate_dv=True) == (
+    from downstream.web import quality
+
+    assert quality.climb(ladder, [part(hdr10p, sdr)], generate_dv=True) == (
         1,
         hdr10p,
     )  # its DV made from the HDR10+
-    assert sync.climb(ladder, [part(hdr10p, sdr)]) == (
+    assert quality.climb(ladder, [part(hdr10p, sdr)]) == (
         2,
         sdr,
     )  # without the option, as before: the next step
-    assert sync.climb(ladder, [part(hdr10p, hdr10, sdr)], generate_dv=True) == (
+    assert quality.climb(ladder, [part(hdr10p, hdr10, sdr)], generate_dv=True) == (
         1,
         hdr10p,
     )  # never the plain HDR10 for it
-    assert sync.climb(ladder, [part(hdr10, sdr)], generate_dv=True) == (
+    assert quality.climb(ladder, [part(hdr10, sdr)], generate_dv=True) == (
         2,
         sdr,
     )  # plain HDR10 has nothing to make DV from
@@ -10818,8 +10829,8 @@ def test_generate_dv_lets_hdr10_plus_alone_fill_a_hybrid_step(tmp_path, monkeypa
         False,
         True,
     ):  # a native DV and an HDR base: the step, with the option or not
-        assert sync.climb(ladder, [part(dv, hdr10, sdr)], generate_dv)[0] == 1
-    assert sync.climb(ladder, [part(hdr10p, sdr), part(hdr10, sdr)], generate_dv=True) == (
+        assert quality.climb(ladder, [part(dv, hdr10, sdr)], generate_dv)[0] == 1
+    assert quality.climb(ladder, [part(hdr10p, sdr), part(hdr10, sdr)], generate_dv=True) == (
         2,
         sdr,
     )  # every part must have it
@@ -14975,8 +14986,10 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
     fake.on_call("catalogue.list_tracks", amzn_handler)
     engine = fake.sync()
 
+    from downstream.web import quality
+
     # EVERY_TRACK (used by series availability probing, season qualities, and multi-source upgrades)
-    parts = sync.list_tracks({"service": "AMZN"}, {}, req, sync.EVERY_TRACK, engine)
+    parts = sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine)
     assert parts == sdr_listing["episodes"]
     assert len(seen) == 2
     assert "range_" in seen[0] and seen[0].get("range_fallback") is True
@@ -14984,7 +14997,7 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
 
     # Multi-codec SDR ladder (rejects non-AVC vcodec list, retries once unfiltered while keeping service_params)
     seen.clear()
-    ladder_1080p = next(lad for lad in sync.BUILTIN_LADDERS if lad["name"] == "1080p")
+    ladder_1080p = next(lad for lad in quality.BUILTIN_LADDERS if lad["name"] == "1080p")
     req_with_params = {**req, "service_params": {"region": "au"}}
     parts = sync.list_tracks({"service": "AMZN"}, {}, req_with_params, ladder_1080p, engine)
     assert parts == sdr_listing["episodes"]
@@ -15002,7 +15015,7 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
         return TrackList(raw=sdr_listing)
 
     fake.on_call("catalogue.list_tracks", reject_params)
-    assert sync.list_tracks({"service": "AMZN"}, {}, req, sync.EVERY_TRACK, engine) == sdr_listing["episodes"]
+    assert sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine) == sdr_listing["episodes"]
     assert len(seen) == 2 and "range_" not in seen[1]
 
     # Persistent non-filter INVALID_INPUT propagates after one unfiltered retry
@@ -15014,7 +15027,7 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
 
     fake.on_call("catalogue.list_tracks", bad_title)
     with pytest.raises(EngineError, match="bad title id") as caught:
-        sync.list_tracks({"service": "AMZN"}, {}, req, sync.EVERY_TRACK, engine)
+        sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine)
     assert caught.value.code is APIErrorCode.INVALID_INPUT and len(seen) == 2
 
     # Unfiltered call does not retry INVALID_INPUT
@@ -15032,7 +15045,7 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
 
     fake.on_call("catalogue.list_tracks", auth_failed)
     with pytest.raises(EngineError, match="cookies expired"):
-        sync.list_tracks({"service": "AMZN"}, {}, req, sync.EVERY_TRACK, engine)
+        sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine)
     assert len(seen) == 1
 
     # remote_services relays wrap remote INVALID_INPUT/INVALID_PARAMETERS as SERVICE_ERROR with details.remote_code
@@ -15050,7 +15063,7 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
         return TrackList(raw=sdr_listing)
 
     fake.on_call("catalogue.list_tracks", relay_invalid_input)
-    assert sync.list_tracks({"service": "AMZN"}, {}, req, sync.EVERY_TRACK, engine) == sdr_listing["episodes"]
+    assert sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine) == sdr_listing["episodes"]
     assert len(seen) == 2 and "range_" not in seen[1]
 
     # A relayed SERVICE_ERROR without a filter-rejection remote_code is not retried
@@ -15066,5 +15079,5 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
 
     fake.on_call("catalogue.list_tracks", relay_server_error)
     with pytest.raises(EngineError, match="upstream outage"):
-        sync.list_tracks({"service": "AMZN"}, {}, req, sync.EVERY_TRACK, engine)
+        sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine)
     assert len(seen) == 1

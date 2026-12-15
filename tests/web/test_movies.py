@@ -354,10 +354,12 @@ def test_global_service_priority_breaks_same_ladder_step_ties_without_outranking
     matches = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX).matches
     assert [m.service for m in matches] == ["AA", "BB", "DD", "CC"]
 
-    # Without a ladder, better picture wins first and service_priority breaks equal-picture ties.
+    # Without a ladder, better picture (including higher bitrate) wins first and service_priority breaks equal-picture ties.
     set_config(sync, quality_ladders=[LADDER], settings={"service_priority": ["BB", "AA"]})
     on_services(fake, {"AA": [video(1080, "SDR", 8000)], "BB": [video(1080, "SDR", 8000)]})
     assert [m.service for m in movies.search_movie(603, sync.COORDINATOR, movie=MATRIX).matches] == ["BB", "AA"]
+    on_services(fake, {"AA": [video(1080, "SDR", 12000)], "BB": [video(1080, "SDR", 2500)]})
+    assert [m.service for m in movies.search_movie(603, sync.COORDINATOR, movie=MATRIX).matches] == ["AA", "BB"]
 
 
 def test_without_a_ladder_the_better_picture_comes_first_resolution_then_range_then_bitrate(env):

@@ -272,6 +272,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- Unified HDR dynamic-range ranking (Hybrid > DV > HDR10+ > HDR10 > HLG > SDR) and audio track label formatting across series summaries, availability checks, and movie searches. (#296)
 - **Retrying every missing episode of a series is one request, and each episode keeps how it was last asked.**
   Retry on a series page asked for each episode by itself, so after 20 the rest were refused with "Too many downloads
   requested at once". It now sends them together: each is downloaded with its own last numbering, Replace anyway and

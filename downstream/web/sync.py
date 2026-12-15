@@ -108,7 +108,7 @@ from downstream.downloader.core.engine import (
 )
 from downstream.downloader.core.placement import fit_utf8_name, stage_beside
 from downstream.migration import legacy_web_config_path, resolve_env
-from downstream.web import i18n, jobs, options, sources
+from downstream.web import i18n, jobs, options, quality, sources
 from downstream.web.cdm import NO_CDM
 from downstream.web.config_store import (
     SETTINGS_DEFAULTS as SETTINGS_DEFAULTS,
@@ -1213,14 +1213,7 @@ def _strip_manual_track_flags(
 
 
 def _manual_requests_hybrid(extra_opts: Mapping[str, object]) -> bool:
-    raw_range = extra_opts.get("--range")
-    if isinstance(raw_range, str):
-        tokens = [tok.strip().upper() for tok in re.split(r"[,\s]+", raw_range) if tok.strip()]
-    elif isinstance(raw_range, (list, tuple, set, frozenset)):
-        tokens = [str(tok).strip().upper() for tok in raw_range if str(tok).strip()]
-    else:
-        tokens = []
-    return any(tok in _HYBRID_ALIASES for tok in tokens)
+    return quality.is_hybrid_range(extra_opts.get("--range"))
 
 
 def _source_matches_service(src: Mapping[str, object], target_svc: str) -> bool:
@@ -6703,9 +6696,9 @@ def list_tracks(
     if ladder:
         ranges = {step.get("range") or "" for step in ladder["steps"]}
         codecs = {step.get("codec") or "" for step in ladder["steps"]}
-        listed = set(RANGES) - {"HYBRID"} if "" in ranges else ranges
+        listed = set(quality.RANGES) - {"HYBRID"} if "" in ranges else ranges
         if "HYBRID" in listed:  # not a track on the service: its DV and HDR10 tracks are
-            listed = listed - {"HYBRID"} | {"DV", *HDR_BASES}
+            listed = listed - {"HYBRID"} | {"DV", *quality.HDR_BASES}
         asked.setdefault("service_params", {})
         asked["range_"] = sorted(listed)
         asked["range_fallback"] = True
@@ -6796,41 +6789,8 @@ def tracks_on_service(
 # Quality ladders: steps tried in order against the episode's video tracks; the first one a track fits is downloaded,
 # nothing outside them. A step: a codec and a range (empty: any), a height from min to max (0: no limit), a highest
 # bitrate in kbps (max_kbps, none when absent).
-CODECS = ("AVC", "HEVC", "AV1", "VP9", "VP8", "VC1")  # Downloader's names: H.264, H.265…
-RANGES = (
-    "SDR",
-    "HDR10",
-    "HDR10P",
-    "DV",
-    "HLG",
-    "HYBRID",
-)  # HYBRID: Downloader merges a DV track onto an HDR10 one
-HDR_BASES = ("HDR10", "HDR10P")
-BUILTIN_LADDERS = [
-    {
-        "name": "1080p",
-        "steps": [
-            {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080},
-            {"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080},
-            {"codec": "AVC", "range": "SDR", "min": 720, "max": 720},
-            {"codec": "HEVC", "range": "SDR", "min": 720, "max": 720},
-        ],
-    },
-    {
-        "name": "4K, then 1080p",
-        "steps": [
-            {"codec": "", "range": "DV", "min": 2160, "max": 0},
-            {"codec": "", "range": "HDR10", "min": 2160, "max": 0},
-            {"codec": "", "range": "SDR", "min": 2160, "max": 0},
-            {"codec": "", "range": "SDR", "min": 1080, "max": 1080},
-        ],
-    },
-    {"name": "Archival", "steps": [{"codec": "", "range": "", "min": 0, "max": 0}]},
-]
-
-
 def ladders(config: dict) -> list[dict]:
-    return config["quality_ladders"] if "quality_ladders" in config else BUILTIN_LADDERS
+    return config["quality_ladders"] if "quality_ladders" in config else quality.BUILTIN_LADDERS
 
 
 def ladder_of(show: dict, config: dict) -> dict | None:
@@ -6846,7 +6806,7 @@ def ladder_of(show: dict, config: dict) -> dict | None:
         }
         return {
             **own,
-            "name": f"asked for this download ({step_label(step)})",
+            "name": f"asked for this download ({quality.step_label(step)})",
             "steps": [step],
         }
     service_tag = show.get("service") or ""
@@ -6976,169 +6936,6 @@ def generate_dv_of(show: dict, config: dict, *, engine: SyncEngine | None = None
         return False
 
 
-HEIGHTS = (
-    4320,
-    2160,
-    1440,
-    1080,
-    720,
-    576,
-    540,
-    480,
-    360,
-    240,
-)  # the classes a picture is called by
-
-
-def eq_height(track: dict) -> int:
-    """A track's class, as a ladder reads it: its height, or its width's at 16:9, each taken to the class within 2%
-    of it (a 1920x800 film and a 2:1 1920x960 series are 1080p, Apple's 1918x802 too, a 3840x1920 one 2160p).
-    A height already a class stays it when the width's, a little above it, is no class (1998x1080 is 1080p, not 1123)."""
-
-    def classed(value: float) -> int:
-        return next((h for h in HEIGHTS if abs(value - h) <= h * 0.02), int(value))
-
-    by_height, by_width = (
-        classed(int(track.get("height") or 0)),
-        classed(int(track.get("width") or 0) * 9 / 16),
-    )
-    # up to about 2.2:1 (DCI 1.9:1, 2:1): its height; much wider is a crop of a bigger picture (4096x1440)
-    return (
-        by_height
-        if by_height in HEIGHTS and by_width not in HEIGHTS and by_width < by_height * 1.25
-        else max(by_height, by_width)
-    )
-
-
-def fits(step: dict, track: dict) -> bool:
-    height = eq_height(track)
-    if step.get("range") == "HYBRID":  # a listed track: DV or HDR10 (climb wants both); a file: both layers
-        layers = track.get("layers")
-        ranged = (
-            "DV" in layers and any(b in layers for b in HDR_BASES)
-            if layers
-            else track.get("range") in ("DV", *HDR_BASES)
-        )
-    else:
-        ranged = not step.get("range") or track.get("range") == step["range"]
-    return (
-        (not step.get("codec") or track.get("codec") == step["codec"])
-        and ranged
-        and height >= int(step.get("min") or 0)
-        and (not step.get("max") or height <= int(step["max"]))
-        and (not step.get("max_kbps") or int(track.get("bitrate") or 0) <= int(step["max_kbps"]))
-    )
-
-
-def climb(ladder: dict, episodes: list[dict], generate_dv: bool = False) -> tuple[int, dict] | None:
-    """The first step every part of the episode has a track for, and its best track there (height, then bitrate).
-    generate_dv (--generate-dv): Downloader makes the Dolby Vision from HDR10+, so HDR10+ alone fills a Hybrid step."""
-
-    def hybrid(
-        tracks: list[dict],
-    ) -> list[dict]:  # a part has it with both a DV track and an HDR10 one
-        ranges = {t.get("range") for t in tracks}
-        if "DV" in ranges and set(HDR_BASES) & ranges:
-            return tracks
-        return [t for t in tracks if t.get("range") == "HDR10P"] if generate_dv else []
-
-    for number, step in enumerate(ladder["steps"], 1):
-        found = [[t for t in ep.get("video") or [] if fits(step, t)] for ep in episodes]
-        if step.get("range") == "HYBRID":
-            found = [hybrid(f) for f in found]
-        if found and all(found):
-            return number, max(found[0], key=lambda t: (eq_height(t), int(t.get("bitrate") or 0)))
-    return None
-
-
-def step_of(ladder: dict, track: dict) -> int:
-    """Where a track stands on a ladder: the index of the first step it fits, len(steps) when none. A file with
-    several layers (DV on an HDR10+ base) stands where its best layer does."""
-    if len(track.get("layers") or []) > 1:
-        return min(step_of(ladder, {**track, "range": r, "layers": None}) for r in track["layers"])
-    return next(
-        (i for i, step in enumerate(ladder["steps"]) if fits(step, track)),
-        len(ladder["steps"]),
-    )
-
-
-def step_label(step: dict) -> str:
-    height = (
-        f"{step.get('min') or 0}-{step['max']}p"
-        if step.get("max") and step.get("max") != step.get("min")
-        else f"{step['max']}p"
-        if step.get("max")
-        else f"{step['min']}p and up"
-        if step.get("min")
-        else "any height"
-    )
-    return " ".join(
-        filter(
-            None,
-            [
-                height,
-                step.get("codec") or "any codec",
-                step.get("range") or "any range",
-                f"up to {step['max_kbps']} kbps" if step.get("max_kbps") else "",
-            ],
-        )
-    )
-
-
-def track_label(t: dict) -> str:
-    layers = t.get("layers") or []  # a hybrid file: "DV + HDR10P", not DV alone
-    return f"{eq_height(t) or '?'}p {t.get('codec') or '?'} {' + '.join(layers) if len(layers) > 1 else t.get('range') or '?'}"
-
-
-EVERY_TRACK = {
-    "name": "every track",
-    "steps": [{"codec": "", "range": ""}],
-}  # list_tracks asks every range for it
-
-
-def summarize_tracks(parts: list[dict]) -> dict | None:
-    """Best video and audio labels across listed parts, or None when neither track kind is present."""
-    video = [t for p in parts for t in p.get("video") or []]
-    audio = [t for p in parts for t in p.get("audio") or []]
-    layout = lambda c: tuple(int(n) for n in str(c or 0).split(".") if n.isdigit())  # 2.0, 5.1, or "5.1.4"
-    best_audio = max(
-        audio,
-        key=lambda t: (
-            layout(t.get("channels")),
-            bool(t.get("atmos")),
-            int(t.get("bitrate") or 0),
-        ),
-        default=None,
-    )
-    best_video = max(
-        video,
-        key=lambda t: (
-            eq_height(t),
-            (t.get("range") or "SDR") != "SDR",
-            int(t.get("bitrate") or 0),
-        ),
-        default=None,
-    )
-    video_label = track_label(best_video) if best_video else ""
-    audio_label = (
-        " ".join(
-            filter(
-                None,
-                [
-                    best_audio.get("codec_display") or best_audio.get("codec"),
-                    str(best_audio["channels"]) if best_audio.get("channels") else "",
-                    "Atmos" if best_audio.get("atmos") else "",
-                ],
-            )
-        )
-        if best_audio
-        else ""
-    )
-    if not video_label and not audio_label:
-        return None
-    return {"video": video_label, "audio": audio_label}
-
-
 def apply_ladder(
     show: dict,
     config: dict,
@@ -7162,200 +6959,6 @@ def apply_ladder(
     if not episodes:  # ponytail: not on the service (yet): the download finds nothing either, and says so as usual
         return None
     return apply_ladder_tracks(show, request, ladder, episodes, listed_fallback)
-
-
-_CODEC_ALIASES: dict[str, str] = {
-    "H264": "AVC",
-    "H.264": "AVC",
-    "X264": "AVC",
-    "H265": "HEVC",
-    "H.265": "HEVC",
-    "X265": "HEVC",
-    "H266": "VVC",
-    "H.266": "VVC",
-}
-_HYBRID_ALIASES: frozenset[str] = frozenset({"HYBRID", "DV+HDR10", "DV+HDR10P"})
-
-
-def _norm_codec_name(value: object) -> str:
-    raw = str(value or "").strip().upper()
-    return _CODEC_ALIASES.get(raw, raw)
-
-
-def _norm_range_name(value: object) -> str:
-    raw = str(value or "").strip().upper().replace("HDR10+", "HDR10P")
-    return raw
-
-
-def _filter_parts_for_request(parts: list[dict], req: Mapping[str, object] | None) -> list[dict]:
-    """Filter each part's video tracks by effective constraints in ``req`` (quality, vcodec, range, bitrate)."""
-    if not req:
-        return parts
-    raw_q = req.get("quality")
-    allowed_q: set[int] = set()
-    if raw_q is not None:
-        q_items = raw_q if isinstance(raw_q, (list, tuple, set, frozenset)) else [raw_q]
-        for item in q_items:
-            text = str(item).strip().rstrip("pP")
-            if text.isdigit() and int(text) > 0:
-                allowed_q.add(int(text))
-
-    raw_vc = req.get("vcodec")
-    allowed_vc: set[str] = set()
-    if raw_vc is not None:
-        vc_items = raw_vc if isinstance(raw_vc, (list, tuple, set, frozenset)) else [raw_vc]
-        allowed_vc = {_norm_codec_name(item) for item in vc_items if str(item or "").strip()}
-
-    raw_r = req.get("range") if req.get("range") is not None else req.get("range_")
-    allowed_r: set[str] = set()
-    if raw_r is not None:
-        r_items = raw_r if isinstance(raw_r, (list, tuple, set, frozenset)) else [raw_r]
-        allowed_r = {_norm_range_name(item) for item in r_items if str(item or "").strip()}
-    if "AUTO" in allowed_r:
-        allowed_r = set()
-
-    exact_br: int | None = None
-    raw_exact_br = req.get("vbitrate")
-    if raw_exact_br is not None and not isinstance(raw_exact_br, bool):
-        br_item = (
-            next(iter(raw_exact_br), None) if isinstance(raw_exact_br, (list, tuple, set, frozenset)) else raw_exact_br
-        )
-        if isinstance(br_item, int) and not isinstance(br_item, bool):
-            if br_item > 0:
-                exact_br = br_item
-        elif isinstance(br_item, str) and br_item.strip().isdigit() and int(br_item.strip()) > 0:
-            exact_br = int(br_item.strip())
-
-    br_bounds: tuple[int, int] | None = None
-    if raw_br := str(req.get("vbitrate_range") or "").strip():
-        if m := re.fullmatch(r"(\d+)\s*-\s*(\d+)", raw_br):
-            br_bounds = (int(m[1]), int(m[2]))
-
-    if not (allowed_q or allowed_vc or allowed_r or exact_br is not None or br_bounds):
-        return parts
-
-    want_hybrid = bool(allowed_r & _HYBRID_ALIASES)
-    plain_r = allowed_r - _HYBRID_ALIASES
-    gen_dv = bool(req.get("generate_dv"))
-
-    def _apply_range_filter(cands: list[Mapping[str, object]]) -> list[Mapping[str, object]]:
-        part_ranges = {_norm_range_name(t.get("range")) for t in cands}
-        hybrid_ok = want_hybrid and (
-            ("DV" in part_ranges and bool(set(HDR_BASES) & part_ranges)) or (gen_dv and "HDR10P" in part_ranges)
-        )
-        kept: list[Mapping[str, object]] = []
-        for t in cands:
-            tr = _norm_range_name(t.get("range"))
-            layers = {_norm_range_name(layer) for layer in (t.get("layers") or ()) if layer}
-            if tr in plain_r or bool(layers & plain_r):
-                kept.append(t)
-            elif hybrid_ok and (tr in ("DV", *HDR_BASES) or ("DV" in layers and bool(set(HDR_BASES) & layers))):
-                kept.append(t)
-        return kept
-
-    filtered: list[dict] = []
-    for part in parts:
-        tracks = [t for t in (part.get("video") or []) if isinstance(t, Mapping)]
-        if allowed_q:
-            tracks = [t for t in tracks if int(t.get("height") or 0) in allowed_q or eq_height(dict(t)) in allowed_q]
-        if allowed_vc:
-            tracks = [t for t in tracks if _norm_codec_name(t.get("codec")) in allowed_vc]
-        if allowed_r:
-            tracks = _apply_range_filter(tracks)
-        if exact_br is not None:
-            if want_hybrid:
-                tracks = [
-                    t
-                    for t in tracks
-                    if _norm_range_name(t.get("range")) == "DV"
-                    or (t.get("bitrate") is not None and int(t.get("bitrate") or 0) == exact_br)
-                ]
-                if not any(_norm_range_name(t.get("range")) != "DV" for t in tracks):
-                    tracks = []
-            else:
-                tracks = [t for t in tracks if t.get("bitrate") is not None and int(t.get("bitrate") or 0) == exact_br]
-        if br_bounds is not None:
-            lo, hi = br_bounds
-            tracks = [t for t in tracks if t.get("bitrate") is None or lo <= int(t.get("bitrate") or 0) <= hi]
-        if allowed_r and want_hybrid and (exact_br is not None or br_bounds is not None):
-            tracks = _apply_range_filter(tracks)
-        filtered.append({**part, "video": [dict(t) for t in tracks]})
-    return filtered
-
-
-def map_tracks_to_ladder(
-    shared_ladder: dict,
-    parts: list[dict],
-    generate_dv: bool = False,
-    *,
-    source_step: dict | None = None,
-    selected_track: dict | None = None,
-    req: Mapping[str, object] | None = None,
-) -> tuple[int, dict] | None:
-    """Evaluate ``parts`` against ``shared_ladder`` via ``climb`` so HYBRID requires both DV and HDR10/HDR10P.
-
-    When ``selected_track`` is given (cross-ladder ranking), restrict ``parts`` to the tracks the
-    source's own ladder request will actually select rather than every track fitting ``source_step``.
-    """
-    if selected_track is not None:
-        eff_req: dict[str, object] = {"generate_dv": generate_dv}
-        if height := (int(selected_track.get("height") or 0) or eq_height(selected_track)):
-            eff_req["quality"] = [height]
-        if codec := selected_track.get("codec"):
-            eff_req["vcodec"] = [codec]
-        raw_req_r = req.get("range") if req is not None else None
-        if raw_req_r is None and req is not None:
-            raw_req_r = req.get("range_")
-        req_r_items = (
-            raw_req_r
-            if isinstance(raw_req_r, (list, tuple, set, frozenset))
-            else ([raw_req_r] if raw_req_r is not None else [])
-        )
-        req_ranges = [str(r).strip() for r in req_r_items if _norm_range_name(r) and _norm_range_name(r) != "AUTO"]
-        if req_ranges:
-            eff_req["range"] = req_ranges
-        elif source_step is not None and source_step.get("range") == "HYBRID":
-            eff_req["range"] = ["HYBRID"]
-        elif selected_track.get("range"):
-            eff_req["range"] = [selected_track["range"]]
-        if source_step is not None and source_step.get("max_kbps"):
-            eff_req["vbitrate_range"] = f"0-{source_step['max_kbps']}"
-        scoped = _filter_parts_for_request(parts, eff_req)
-        picked_scoped: list[dict] = []
-        is_hybrid = eff_req.get("range") == ["HYBRID"]
-        for part in scoped:
-            vids = list(part.get("video") or [])
-            if not vids:
-                picked_scoped.append({**part, "video": []})
-                continue
-            if is_hybrid:
-                chosen: list[dict] = []
-                dv_vids = [t for t in vids if _norm_range_name(t.get("range")) == "DV"]
-                hdr_vids = [t for t in vids if _norm_range_name(t.get("range")) in HDR_BASES]
-                if dv_vids:
-                    chosen.append(max(dv_vids, key=lambda t: (eq_height(t), int(t.get("bitrate") or 0))))
-                if hdr_vids:
-                    chosen.append(max(hdr_vids, key=lambda t: (eq_height(t), int(t.get("bitrate") or 0))))
-                picked_scoped.append({**part, "video": chosen})
-            else:
-                best = max(vids, key=lambda t: (eq_height(t), int(t.get("bitrate") or 0)))
-                picked_scoped.append({**part, "video": [best]})
-        scoped = picked_scoped
-    elif source_step is not None:
-        scoped = [{**p, "video": [t for t in (p.get("video") or []) if fits(source_step, t)]} for p in parts]
-    else:
-        scoped = parts
-    return climb(shared_ladder, scoped, generate_dv)
-
-
-def _best_video_track(parts: list[dict], req: Mapping[str, object] | None = None) -> dict | None:
-    scoped = _filter_parts_for_request(parts, req) if req else parts
-    video = [t for ep_part in scoped for t in (ep_part.get("video") or [])]
-    return max(
-        video,
-        key=lambda t: (eq_height(t), sources.track_hdr_rank(t), int(t.get("bitrate") or 0)),
-        default=None,
-    )
 
 
 class _WrongNumberError(ValueError):
@@ -7534,21 +7137,11 @@ def _probe_and_rank_episode_sources(
         step: int | None = None
         track: dict | None = None
         if src_ladder is not None:
-            climbed = climb(src_ladder, parts, gen_dv)
+            climbed = quality.climb(src_ladder, parts, gen_dv)
             if climbed is None:
-                blind = None
-                if src_ladder.get("blind"):
-                    listed_codecs = {t.get("codec") for p in parts for t in (p.get("video") or [])}
-                    blind = next(
-                        (
-                            i
-                            for i, st in enumerate(src_ladder["steps"], 1)
-                            if st.get("codec") and st["codec"] not in listed_codecs
-                        ),
-                        None,
-                    )
+                blind = quality.blind_step(src_ladder, parts, None)
                 if blind is None:
-                    have = sorted({track_label(t) for p in parts for t in (p.get("video") or [])})
+                    have = sorted({quality.track_label(t) for p in parts for t in (p.get("video") or [])})
                     probe_errors.append(
                         (
                             page,
@@ -7560,12 +7153,12 @@ def _probe_and_rank_episode_sources(
                         )
                     )
                     continue
-                step = blind
+                step = blind[0]
                 track = None
             else:
                 step, track = climbed
                 if series_ladder is not None and src_ladder["name"] != series_ladder["name"]:
-                    mapped = map_tracks_to_ladder(
+                    mapped = quality.map_tracks_to_ladder(
                         series_ladder,
                         parts,
                         gen_dv,
@@ -7578,10 +7171,10 @@ def _probe_and_rank_episode_sources(
                     else:
                         step = None
         else:
-            filtered_parts = _filter_parts_for_request(parts, req)
-            track = _best_video_track(filtered_parts)
+            filtered_parts = quality.filter_parts_for_request(parts, req)
+            track = quality.best_video_track(filtered_parts)
             if series_ladder is not None:
-                mapped = map_tracks_to_ladder(series_ladder, filtered_parts, gen_dv)
+                mapped = quality.map_tracks_to_ladder(series_ladder, filtered_parts, gen_dv)
                 if mapped is not None:
                     step, track = mapped
                 else:
@@ -7615,7 +7208,6 @@ def _probe_and_rank_episode_sources(
             show=show,
             config=config,
             fallback_order=fallback_order,
-            eq_height_fn=eq_height,
         ),
     )
     if target and not strict_target:
@@ -7664,25 +7256,16 @@ def missing_video_codec(error: JobFailed | EngineError) -> bool:
     )
 
 
-def blind_step(ladder: dict, episodes: list[dict], found: tuple[int, dict] | None) -> tuple[int, dict] | None:
-    """The step a "blind" ladder tries though its codec is not listed: the first such one above `found`, climb's."""
-    if not ladder.get("blind"):
-        return None
-    higher = ladder["steps"][: found[0] - 1] if found else ladder["steps"]
-    listed = {t.get("codec") for ep in episodes for t in ep.get("video") or []}
-    return next(((i, st) for i, st in enumerate(higher, 1) if st.get("codec") and st["codec"] not in listed), None)
-
-
 def apply_ladder_tracks(
     show: dict, request: dict, ladder: dict, episodes: list, listed_fallback: dict | None = None
 ) -> int:
-    found = climb(ladder, episodes, bool(request.get("generate_dv")))
-    blind = blind_step(ladder, episodes, found)
+    found = quality.climb(ladder, episodes, bool(request.get("generate_dv")))
+    blind = quality.blind_step(ladder, episodes, found)
     if blind and found and listed_fallback is not None:
         listed_fallback.update(request)
         apply_ladder_tracks(show, listed_fallback, {**ladder, "blind": False}, episodes)
     if not found and not blind:
-        have = sorted({track_label(t) for ep in episodes for t in ep.get("video") or []})
+        have = sorted({quality.track_label(t) for ep in episodes for t in ep.get("video") or []})
         raise ValueError(
             f"None of the quality ladder {ladder['name']}'s steps is on {show['service']} (it has {', '.join(have) or 'no video'})"
         )
@@ -7698,16 +7281,17 @@ def apply_ladder_tracks(
             **({"vbitrate_range": f"0-{step['max_kbps']}"} if step.get("max_kbps") else {}),
         )
         trace(
-            f"quality ladder {ladder['name']}: step {number} ({step_label(step)}) is not listed by {show['service']}: tried anyway"
+            f"quality ladder {ladder['name']}: step {number} ({quality.step_label(step)}) is not listed by {show['service']}: tried anyway"
         )
     else:
+        assert found is not None
         number, track = found
         if cap := ladder["steps"][number - 1].get("max_kbps"):
             request["vbitrate_range"] = f"0-{cap}"
         # its own height: Downloader's --quality takes a track by it exactly (its 16:9 class may be no exact match there)
         # a --range the series or its service ask for themselves (HYBRID: DV merged onto HDR10) is kept, not the track's
         request.update(
-            quality=[int(track.get("height") or 0) or eq_height(track)],
+            quality=[int(track.get("height") or 0) or quality.eq_height(track)],
             vcodec=[track["codec"]],
             **(
                 {
@@ -7722,7 +7306,7 @@ def apply_ladder_tracks(
             ),
         )
         trace(
-            f"quality ladder {ladder['name']}: step {number} ({step_label(ladder['steps'][number - 1])}), {track_label(track)}"
+            f"quality ladder {ladder['name']}: step {number} ({quality.step_label(ladder['steps'][number - 1])}), {quality.track_label(track)}"
         )
     # its language order picks among the episode's tracks, unless the series or its service ask for languages themselves
     for key, kind, asked in (
@@ -7730,12 +7314,12 @@ def apply_ladder_tracks(
         ("s_lang", "subtitles", ("s_lang", "require_subs")),
     ):
         # one every part has: a language one part lacks would stop the download of that part
-        common = common_language(ladder.get(kind) or [], [ep.get(kind) or [] for ep in episodes])
+        common = quality.common_language(ladder.get(kind) or [], [ep.get(kind) or [] for ep in episodes])
         if (
             ladder.get(kind)
             and not any(request.get(k) for k in asked)
             and common
-            and (lang := first_language([common], episodes[0].get(kind) or []))
+            and (lang := quality.first_language([common], episodes[0].get(kind) or []))
         ):
             request[key] = [lang]
             trace(f"quality ladder {ladder['name']}: {kind} in {lang}")
@@ -7814,32 +7398,6 @@ def forget_download_answer(episode_id: int) -> None:
         if (seen.get(str(episode_id)) or {}).get("download"):
             del seen[str(episode_id)]
             write_atomic(path, json.dumps(seen))
-
-
-def common_language(order: list[str], parts: list[list[dict]]) -> str | None:
-    """The first language of the order every part has a track in: exactly first, then by base language, as
-    first_language goes (en-US, fr with en-GB and fr: fr)."""
-    base = lambda code: code.lower().split("-")[0]
-    have = [{str(t["language"]) for t in p if t.get("language") and not t.get("forced")} for p in parts]
-    for same in (lambda a, b: a.lower() == b.lower(), lambda a, b: base(a) == base(b)):
-        if hit := next(
-            (w for w in order if all(any(same(h, w) for h in langs) for langs in have)),
-            None,
-        ):
-            return hit
-    return None
-
-
-def first_language(order: list[str], tracks: list[dict]) -> str | None:
-    """The first language of the order the episode has a track in (forced subtitles aside): exactly, else by its
-    base language (en takes en-GB)."""
-    have = [str(t["language"]) for t in tracks if t.get("language") and not t.get("forced")]
-    base = lambda code: code.lower().split("-")[0]
-    for same in (lambda a, b: a.lower() == b.lower(), lambda a, b: base(a) == base(b)):
-        for wanted in order:
-            if hit := next((h for h in have if same(h, wanted)), None):
-                return hit
-    return None
 
 
 def mkvmerge_info(path: Path) -> dict:
@@ -7942,9 +7500,9 @@ def quality_ranks(profile: dict) -> dict[int, int]:
     """Quality id -> rank in the series' profile, lowest first; a group shares one rank."""
     ranks = {}
     for rank, item in enumerate(profile["items"]):
-        for quality in [item.get("quality")] + [sub.get("quality") for sub in item.get("items") or []]:
-            if quality:
-                ranks[quality["id"]] = rank
+        for qual in [item.get("quality")] + [sub.get("quality") for sub in item.get("items") or []]:
+            if qual:
+                ranks[qual["id"]] = rank
     return ranks
 
 
