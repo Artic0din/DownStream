@@ -55,6 +55,7 @@ sweep_lock = threading.Lock()  # one movie sync at a time
 last_failure: dict[str, str] = {}  # why the last sync could not ask Radarr: told once per cause
 importing: set[int] = set()  # movies handed to Radarr right now: the sync and a download's follower never both
 importing_lock = threading.Lock()
+imports_ended = 0  # each import's end, told or not: the live stream carries it, the Movies screens load again (#257)
 
 
 def radarr_setup(coord=None) -> tuple[str, str]:
@@ -325,6 +326,28 @@ def active_movies(coord) -> set[int]:
     return busy
 
 
+def failed_downloads(coord) -> dict[int, tuple[float, str]]:
+    """Per TMDB id whose newest job failed: when it ended and why, its run's own cause (a failure before any video
+    leaves nothing for Radarr, so no import tells it)."""
+    newest: dict[int, jobs.DownstreamJob] = {}
+    for job in sonarr_sync._coord_job_store(coord).load():
+        tmdb = job.request.effective_options.get("radarr_tmdb")
+        if isinstance(tmdb, int) and (tmdb not in newest or job.created_at > newest[tmdb].created_at):
+            newest[tmdb] = job
+    failed = {job.id: tmdb for tmdb, job in newest.items() if job.state == "failed"}
+    causes: dict[str, str] = {}
+    if failed:
+        for path in sorted(sonarr_sync._coord_runs_dir(coord).glob("*.json"), reverse=True):  # newest run first
+            card = read_json(path, {})
+            batch = card.get("batch") if isinstance(card, dict) else None
+            if isinstance(batch, str) and batch in failed and card.get("cause"):  # a card's batch may be anything
+                causes.setdefault(batch, str(card["cause"]))
+    return {
+        tmdb: (newest[tmdb].updated_at.timestamp(), causes.get(job_id) or "The download failed")
+        for job_id, tmdb in failed.items()
+    }
+
+
 def dispatch(request: jobs.NormalizedJobRequest, coord) -> threading.Thread | None:
     """Admit the film's job and start it, as a film picked on the page is; None when it is not started now (the same
     film queued already, or no room: the next sync asks again)."""
@@ -467,6 +490,7 @@ def after_download(thread: threading.Thread, movie: dict, downloads: Path, coord
 def import_and_tell(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> bool:
     """import_movie, with its outcome told; True when it failed. Once at a time per movie: a second scan of the same
     file would race the first, and could stop the movie while the first still imports it."""
+    global imports_ended
     tmdb = int(movie["tmdbId"])
     with importing_lock:
         if tmdb in importing:
@@ -477,6 +501,7 @@ def import_and_tell(movie: dict, entry: dict, downloads: Path, url: str, key: st
     finally:
         with importing_lock:
             importing.discard(tmdb)
+            imports_ended += 1
 
 
 def tell_import(movie: dict, entry: dict, downloads: Path, url: str, key: str, coord) -> bool:
@@ -588,20 +613,27 @@ def setup_of(entry: dict) -> dict:
     return {k: [v] if k in ("audio", "subtitles") and isinstance(v, str) else v for k, v in setup.items()}
 
 
-def where(movie: dict, entry: dict, own: dict, busy: set[int], downloads: Path) -> tuple[str, str]:
+def where(
+    movie: dict, entry: dict, own: dict, busy: set[int], downloads: Path, job_failed: tuple[float, str] | None = None
+) -> tuple[str, str]:
     """(status, why): imported, downloading (or handed to Radarr), held (or skipped), else missing; why, the last
-    thing that went wrong, while it still counts: a file an import failed on waits for a Retry, not a download."""
+    thing that went wrong, while it still counts: a file an import failed on waits for a Retry, not a download, and
+    so does a download that failed before any video (`job_failed`, its newest job's), unless told since."""
     tmdb, key = int(movie["tmdbId"]), setup_key(entry)
     if movie.get("hasFile"):
         return "imported", ""
-    why = next(
+    told: dict = max(  # the newest told: what the job's failure is newer than, or not
         (
-            own[k]["why"]
+            own[k]
             for k in ("failed", "stopped", "miss")
             if (own.get(k) or {}).get("why") and (k == "failed" or own[k].get("for") == key)
         ),
-        "",
+        key=lambda record: float(record.get("at") or 0),
+        default={},
     )
+    why = told.get("why") or ""
+    if job_failed and not (own.get("pending") or waiting(tmdb, downloads)) and job_failed[0] > (told.get("at") or 0):
+        why = job_failed[1]
     # a scan Radarr may still be importing (its poll cut short) is no failure yet: the next sync checks it
     fresh = time.time() - float((own.get("pending") or {}).get("at") or 0) <= sonarr_sync.IMPORT_WAIT
     if tmdb in busy or tmdb in importing or fresh or ((own.get("pending") or waiting(tmdb, downloads)) and not why):
@@ -616,13 +648,15 @@ def listing(url: str, key: str, coord) -> list[dict]:
     with sonarr_sync.on_coordinator(coord) as coord:
         entries = movie_entries(sonarr_sync.read_file(coord))
         state, busy, downloads = read_state(coord), active_movies(coord), sonarr_sync._coord_downloads(coord)
+        job_failures = failed_downloads(coord)
         out = []
         for m in radarr.radarr_movies(url, key):
             if not isinstance(m.get("tmdbId"), int):
                 continue
             art = {i.get("coverType"): i.get("remoteUrl") for i in m.get("images") or [] if isinstance(i, dict)}
             entry = entries.get(m["tmdbId"]) or {}
-            status, why = where(m, entry, state.get(str(m["tmdbId"])) or {}, busy, downloads)
+            own = state.get(str(m["tmdbId"])) or {}
+            status, why = where(m, entry, own, busy, downloads, job_failures.get(m["tmdbId"]))
             out.append(
                 {
                     "tmdbId": m["tmdbId"],

@@ -702,6 +702,31 @@ def test_one_import_of_a_movie_at_a_time(env, monkeypatch):
     assert ran == [1] and movies.importing == set()
 
 
+def test_each_import_that_ends_told_or_failed_is_counted_for_the_movies_screens_one_skipped_is_not(env, monkeypatch):
+    sync, movies, downloads, _, _ = env
+    outcomes: list = [7, OSError("Permission denied")]
+
+    def import_movie(*a):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(movies, "import_movie", import_movie)
+    args = (MATRIX, entry_of(sync), downloads, URL, KEY, sync.COORDINATOR)
+    assert movies.imports_ended == 0
+    assert movies.import_and_tell(*args) is False  # Radarr has the file: On Disk
+    assert movies.imports_ended == 1
+    assert movies.import_and_tell(*args) is True  # failed: Failed, with a Retry
+    assert movies.imports_ended == 2
+    movies.importing.add(603)  # handed over already: this one ends nothing
+    try:
+        assert movies.import_and_tell(*args) is False
+    finally:
+        movies.importing.discard(603)
+    assert movies.imports_ended == 2
+
+
 def test_a_coordinators_own_radarr_is_the_one_asked(env):
     _, movies, _, _, _ = env
     other = type(
@@ -813,6 +838,94 @@ def test_a_language_alone_is_a_list_and_a_failed_import_whose_file_waits_offers_
         assert [m["status"] for m in movies.listing(URL, KEY, coord)] == ["downloading"]
     finally:
         movies.importing.discard(603)
+
+
+def failed_job(sync, movies, downloads, fake, cause: str = "") -> jobs.DownstreamJob:
+    """The Matrix's job, admitted and failed before any video; its run's card tells `cause`."""
+    from dataclasses import replace
+
+    config = sync.read_file()
+    request = movies.movie_request(config["movies"][603], MATRIX, {"title": "m1"}, config, downloads, fake.sync())
+    store = sync.job_store()
+    added = store.admit(request)
+    assert isinstance(added, jobs.Added)
+    job = next(j for j in store.load() if j.id == added.job_id)
+    job = replace(job, state="failed", children=tuple(replace(c, state="failed") for c in job.children))
+    store.save([job])
+    if cause:
+        sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        card = {"id": "20990101-000000-000000-direct-x", "batch": job.id, "outcome": "failed", "cause": cause}
+        (sync.RUNS_DIR / f"{card['id']}.json").write_text(json.dumps(card), encoding="utf-8")
+    return job
+
+
+@responses.activate
+def test_a_download_that_failed_before_any_video_shows_failed_with_its_cause_and_a_retry(env):
+    sync, movies, downloads, fake, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    movies.change_state(coord, 603, failed={"why": "Radarr's import failed: Permission denied", "at": 1})  # older
+    failed_job(sync, movies, downloads, fake, cause=f"Licence refused by {KEY}")
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [
+        ("missing", "Licence refused by •••")  # the newer failure, Radarr's key never shown: a Retry
+    ]
+    movies.change_state(coord, 603, failed={"why": "Radarr's import failed: later", "at": time.time() + 60})
+    assert [m["why"] for m in movies.listing(URL, KEY, coord)] == ["Radarr's import failed: later"]  # told since
+
+
+@responses.activate
+def test_an_import_radarr_may_still_be_doing_outranks_an_older_failed_download(env):
+    sync, movies, downloads, fake, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    failed_job(sync, movies, downloads, fake, cause="Licence refused")
+    movies.change_state(coord, 603, pending={"old": None, "at": time.time(), "url": URL})
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
+    movies.change_state(coord, 603, pending=None)  # Radarr refused the scan: the failure shows, with its Retry
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", "Licence refused")]
+
+
+@responses.activate
+def test_a_failed_download_is_compared_with_the_newest_thing_told_not_the_first_kind(env):
+    sync, movies, downloads, fake, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    failed_job(sync, movies, downloads, fake, cause="Licence refused")
+    key = movies.setup_key(entry_of(sync))
+    later = time.time() + 60
+    movies.change_state(coord, 603, failed={"why": "Radarr's import failed: old", "at": 1})
+    movies.change_state(coord, 603, stopped={"why": "Radarr has no new file", "for": key, "at": later})
+    assert [m["why"] for m in movies.listing(URL, KEY, coord)] == ["Radarr has no new file"]  # newer than the job
+
+
+@responses.activate
+def test_a_run_card_whose_batch_is_no_id_is_passed_over(env):
+    sync, movies, downloads, fake, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    failed_job(sync, movies, downloads, fake)
+    sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    card = {"id": "20990102-000000-000000-direct-y", "batch": {"id": "x"}, "outcome": "failed", "cause": "odd"}
+    (sync.RUNS_DIR / f"{card['id']}.json").write_text(json.dumps(card), encoding="utf-8")
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", "The download failed")]
+
+
+@responses.activate
+def test_a_failed_download_without_its_cause_still_shows_failed_until_imported_or_downloading_again(env):
+    sync, movies, downloads, fake, _ = env
+    coord = sync.COORDINATOR
+    job = failed_job(sync, movies, downloads, fake)
+    radarr_list([{**MATRIX, "hasFile": False}])
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", "The download failed")]
+    responses.replace(responses.GET, f"{URL}/api/v3/movie", json=[{**MATRIX, "hasFile": True}])
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("imported", "")]
+    responses.replace(responses.GET, f"{URL}/api/v3/movie", json=[{**MATRIX, "hasFile": False}])
+    waiting_file(downloads)  # a video it left after all: handed to Radarr, not a failed download
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
+    for f in downloads.rglob("*.mkv"):
+        f.unlink()
+    assert isinstance(sync.job_store().admit(job.request), jobs.Added)  # a newer download of it runs
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
 
 
 @responses.activate
@@ -976,6 +1089,23 @@ def test_the_movie_routes_need_a_signed_in_page_never_an_api_key(page):
     assert status == 200 and "The Matrix" in text and KEY not in text
 
 
+def test_an_import_that_ends_while_radarr_answers_leaves_api_movies_on_the_count_before_it(page, monkeypatch):
+    web, run = page
+
+    def listing(*a):
+        web.movies.imports_ended += 1  # an import ends while /api/movies waits on Radarr
+        return []
+
+    monkeypatch.setattr(web.movies, "listing", listing)
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        return await (await browser.get("/api/movies", headers=PAGE)).json()
+
+    assert run(steps) == {"radarr": True, "movies": [], "ended": 0}
+    assert web.movies.imports_ended == 1  # the stream's 1 differs from 0: the screen loads again
+
+
 @responses.activate
 def test_a_movies_setup_is_checked_and_saved_at_once_keeping_its_options(page, monkeypatch):
     web, run = page
@@ -1014,6 +1144,39 @@ def test_a_movies_setup_is_checked_and_saved_at_once_keeping_its_options(page, m
     assert films[603] == {**saved, "options": {"--proxy": PROXY}}  # set in config.yaml, kept
     assert (new, cleared) == ({"service": "RTLP"}, {}) and 700 not in films
     assert (refused, why) == (409, "Pick a service for this movie first")
+
+
+@responses.activate
+def test_a_movies_languages_take_downloaders_exclusions_and_nothing_option_like(page):
+    web, run = page
+    sync = web.sonarr_sync
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        bad = [
+            (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
+            for codes in (["-"], ["--quality"], ["--a-lang=en"], ["-e n"], "en, --x")
+        ]
+        # codes Downloader can't match: a second region, an unregistered language, leaving out every language
+        unknown = [
+            (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
+            for codes in ("all, -en-US-GB", ["-zzz"], ["zzz"], ["en-US-GB"], ["-all"], ["-best"], ["und"])
+        ]
+        fine = [
+            (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
+            for codes in ("en, es, fr, en-US, pt-BR, zh-Hans", "orig, -orig, best", "all, -en-US")
+        ]
+        saved = await browser.put(
+            "/api/movies/603", headers=PAGE, json={"audio": "all, -es", "subtitles": ["en", "-fr"]}
+        )
+        return bad, unknown, fine, saved.status, await saved.json()
+
+    bad, unknown, fine, status, saved = run(steps)
+    assert bad == [400] * 5
+    assert unknown == [400] * 7
+    assert fine == [200] * 3
+    assert status == 200 and (saved["audio"], saved["subtitles"]) == (["all", "-es"], ["en", "-fr"])
+    assert yaml.safe_load(sync.CONFIG_FILE.read_text())["movies"][603]["audio"] == ["all", "-es"]
 
 
 @responses.activate

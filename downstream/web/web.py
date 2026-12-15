@@ -38,6 +38,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlencode, parse_qs, unquote, urlparse
 
 import apprise
+import langcodes
 import requests
 import yaml
 from aiohttp import web
@@ -3081,14 +3082,27 @@ async def movie_list(request):
     url, key = movies.radarr_setup(coord)
     if not url:
         return web.json_response({"radarr": False, "movies": []})
+    # ended: read before Radarr is asked, so an import that ends while it answers still differs from the stream (#257)
+    ended = movies.imports_ended
     try:
         found = await asyncio.to_thread(movies.listing, url, key, coord)
     except (requests.RequestException, ValueError) as e:
         raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
-    return web.json_response({"radarr": True, "movies": found})
+    return web.json_response({"radarr": True, "movies": found, "ended": ended})
 
 
-MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|orig|all|best")
+MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
+
+
+def movie_language(code) -> bool:
+    """A code Downloader's --a-lang and --s-lang take: orig, all, best or a registered tag (en, pt-BR, zh-Hans); one
+    with a leading '-' leaves that language out (all, -es), though never every language or the best."""
+    if not isinstance(code, str):
+        return False
+    tag = code.removeprefix("-")
+    if tag in ("orig", "all", "best"):
+        return tag == code or tag == "orig"
+    return bool(MOVIE_LANGUAGE.fullmatch(tag)) and langcodes.tag_is_valid(tag) and not tag.lower().startswith("und")
 
 
 def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int) -> dict:
@@ -3103,8 +3117,10 @@ def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int
     for name in ("audio", "subtitles"):
         given = body.get(name) or []
         codes = [c for c in re.split(r"[,\s]+", given) if c] if isinstance(given, str) else given
-        if not isinstance(codes, list) or not all(isinstance(c, str) and MOVIE_LANGUAGE.fullmatch(c) for c in codes):
-            raise web.HTTPBadRequest(text=f"The {name} languages of {where} must be codes like en, fr")
+        if not isinstance(codes, list) or not all(movie_language(c) for c in codes):
+            raise web.HTTPBadRequest(
+                text=f"The {name} languages of {where} must be codes like en, fr (-es leaves one out)"
+            )
         setup[name] = list(dict.fromkeys(codes))
     setup.update({flag: True for flag in ("hold", "skip") if body.get(flag) is True})
     return movies.setup_of(setup)
@@ -13281,6 +13297,8 @@ async def runs_live(request):
             # changes (an episode queued or taken out in another tab, #569). A hash: short, for the browser to send back
             ids = ",".join(sorted(waiting_map))
             mark = hashlib.sha256(ids.encode()).hexdigest()[:16] if ids else ""
+            # then, after a "~", the movie imports ended: the Movies screens load again once Radarr has the file (#257)
+            mark += f"~{movies.imports_ended}" if movies.imports_ended else ""
             if data != last or mark != queue:
                 head = f"id: {mark}\n" if mark != queue else ""
                 await response.write(f"{head}data: {data}\n\n".encode())
@@ -14275,15 +14293,23 @@ def restart_sessions(coord: JobCoordinator | None = None) -> None:
         _invalidate_json_cache(path)
 
 
+LOGOUT_NOT_SAVED = (
+    "Signed out of this browser, but DownStream couldn’t save the sign-out, so a copy of this sign-in still works "
+    "until it expires. Sign in, then use Sign Out Other Devices to end it."
+)
+
+
 async def logout(request):
     coord = _coordinator(request)
     is_default = _is_default_coord(coord)
     auth = read_auth() if is_default else read_auth(coord)
+    saved = True
     if logged_in(request, auth):
         try:
             await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE], coord)
-        except OSError:
-            pass  # the list can't be written now: the cookie still goes from this browser
+        except OSError as e:  # the cookie still goes from this browser, but the answer says the sign-out wasn't kept
+            saved = False
+            print(f"Logout: could not save the sign-out: {no_credentials(e)}", flush=True)
         if getattr(request, "can_read_body", False):
             raw = await request.read()
             if raw:
@@ -14298,7 +14324,7 @@ async def logout(request):
                         await asyncio.to_thread(push.unsubscribe, endpoint)
                     except OSError as e:
                         print(f"Push: could not drop device on logout: {no_credentials(e)}", flush=True)
-    response = web.json_response({"logged_in": False})
+    response = web.json_response({"logged_in": False}) if saved else web.Response(status=503, text=LOGOUT_NOT_SAVED)
     response.del_cookie(SESSION_COOKIE, path="/")
     return response
 
