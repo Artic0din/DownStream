@@ -109,7 +109,10 @@ class TitleCacher:
             if titles:
                 self.log.debug(f"Successfully fetched titles for {title_id}, updating cache")
                 cache = self.cacher.get(cache_key, version=1)
-                cache.set(titles, expiration=datetime.now() + timedelta(seconds=config.title_cache_time))
+                try:
+                    cache.set(titles, expiration=datetime.now() + timedelta(seconds=config.title_cache_time))
+                except (TypeError, RecursionError) as exc:
+                    self.log.debug(f"Skipping title cache write for {title_id}: {exc}")
 
             return titles
 
@@ -131,7 +134,10 @@ class TitleCacher:
                     extended_expiration = current_time + timedelta(minutes=5)
                     if extended_expiration < max_retention_time:
                         cache.expiration = extended_expiration
-                        cache.set(cache.data, expiration=extended_expiration)
+                        try:
+                            cache.set(cache.data, expiration=extended_expiration)
+                        except (TypeError, RecursionError) as exc:
+                            self.log.debug(f"Skipping fallback title cache update for {title_id}: {exc}")
 
                     return cache.data
                 else:
@@ -237,7 +243,11 @@ class TitleCacher:
             }
 
         setattr(cache.data, f"{provider_name}_data", cache_entry)
-        cache.set(cache.data, expiration=cache.expiration)
+        try:
+            cache.set(cache.data, expiration=cache.expiration)
+        except (TypeError, RecursionError) as exc:
+            self.log.debug(f"Skipping {provider_name} provider cache write for {title_id}: {exc}")
+            return
         self.log.debug(f"Cached {provider_name} data for {title_id}")
 
 

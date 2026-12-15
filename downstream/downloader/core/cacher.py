@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
 import zlib
-from datetime import datetime
+from datetime import date, datetime
 from os import stat_result
 from pathlib import Path
 from typing import Any
 
-import jsonpickle
 import jwt
 
 from downstream.downloader.core.config import config
@@ -18,6 +18,302 @@ EXP_T = datetime | str | int | float
 
 # A number below this is seconds until expiration; at or above it, a unix timestamp (2001-09-09 onwards).
 ABSOLUTE_TIMESTAMP_MIN = 1_000_000_000
+
+_TYPE_TAG = "__downstream_type__"
+
+
+def _payload_checksum(payload: dict[str, Any]) -> int:
+    """CRC32 over canonical JSON (sorted keys, compact separators)."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf8")
+    return zlib.crc32(encoded)
+
+
+def _has_jsonpickle_tag(root: Any) -> bool:
+    """Return True if *root* contains any legacy jsonpickle marker key anywhere in its tree."""
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(key, str) and (key.startswith("py/") or key == "__reduce__"):
+                    return True
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return False
+
+
+def _provider_attrs(obj: Any) -> dict[str, Any]:
+    return {
+        k: _encode_cache_value(v)
+        for k, v in vars(obj).items()
+        if isinstance(k, str) and k.endswith("_data") and k.isidentifier() and not k.startswith("_")
+    }
+
+
+def _apply_provider_attrs(obj: Any, raw_attrs: Any) -> None:
+    if raw_attrs is None:
+        return
+    if not isinstance(raw_attrs, dict):
+        raise ValueError("Invalid cached provider attributes")
+    for key, value in raw_attrs.items():
+        if not (isinstance(key, str) and key.endswith("_data") and key.isidentifier() and not key.startswith("_")):
+            raise ValueError(f"Invalid cached provider attribute name: {key!r}")
+        setattr(obj, key, _decode_cache_value(value))
+
+
+def _service_stub(name: Any) -> type:
+    if not isinstance(name, str) or not name.isidentifier():
+        raise ValueError(f"Invalid cached service tag: {name!r}")
+    return type(name, (), {})
+
+
+def _encode_cache_value(value: Any) -> Any:
+    """Convert *value* into plain JSON data, using explicit tags only for allowlisted domain types."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, datetime):
+        return {_TYPE_TAG: "datetime", "value": value.isoformat()}
+    if isinstance(value, date):
+        return {_TYPE_TAG: "date", "value": value.isoformat()}
+    if isinstance(value, dict):
+        if not all(isinstance(k, str) for k in value):
+            raise TypeError("Cache dictionary keys must be strings")
+        encoded = {k: _encode_cache_value(v) for k, v in value.items()}
+        if _TYPE_TAG in encoded:
+            return {_TYPE_TAG: "dict", "value": encoded}
+        return encoded
+    if isinstance(value, (list, tuple)):
+        return [_encode_cache_value(item) for item in value]
+
+    from langcodes import Language
+
+    from downstream.downloader.core.titles import Album, Episode, Movie, Movies, Music, Series, Song
+    from downstream.downloader.core.titles.music import MUSIC_FIELDS, SONG_FIELDS
+
+    if isinstance(value, Language):
+        return {_TYPE_TAG: "language", "value": str(value)}
+    if isinstance(value, Movie):
+        return {
+            _TYPE_TAG: "movie",
+            "id": _encode_cache_value(value.id),
+            "service": value.service.__name__,
+            "name": value.name,
+            "year": value.year,
+            "language": str(value.language) if value.language is not None else None,
+            "data": _encode_cache_value(value.data),
+            "description": value.description,
+            "anime": value.anime,
+            "daily": value.daily,
+            "metadata_provider": value.metadata_provider,
+        }
+    if isinstance(value, Episode):
+        return {
+            _TYPE_TAG: "episode",
+            "id": _encode_cache_value(value.id),
+            "service": value.service.__name__,
+            "title": value.title,
+            "season": value.season,
+            "number": value.number,
+            "name": value.name,
+            "year": value.year,
+            "language": str(value.language) if value.language is not None else None,
+            "data": _encode_cache_value(value.data),
+            "description": value.description,
+            "air_date": _encode_cache_value(value.air_date),
+            "part": value.part,
+            "absolute": value.absolute,
+            "sport": value.sport,
+            "anime": value.anime,
+            "daily": value.daily,
+            "metadata_provider": value.metadata_provider,
+        }
+    if isinstance(value, Song):
+        return {
+            _TYPE_TAG: "song",
+            "id": _encode_cache_value(value.id),
+            "service": value.service.__name__,
+            "name": value.name,
+            "year": value.year,
+            "language": str(value.language) if value.language is not None else None,
+            "data": _encode_cache_value(value.data),
+            "anime": value.anime,
+            "daily": value.daily,
+            "metadata_provider": value.metadata_provider,
+            **{field: getattr(value, field, None) for field in SONG_FIELDS},
+        }
+    if isinstance(value, Movies):
+        return {
+            _TYPE_TAG: "movies",
+            "items": [_encode_cache_value(item) for item in value],
+            "attrs": _provider_attrs(value),
+        }
+    if isinstance(value, Series):
+        return {
+            _TYPE_TAG: "series",
+            "items": [_encode_cache_value(item) for item in value],
+            "attrs": _provider_attrs(value),
+        }
+    if isinstance(value, Music):
+        return {
+            _TYPE_TAG: "album" if type(value) is Album else "music",
+            "items": [_encode_cache_value(item) for item in value],
+            "fields": {field: getattr(value, field, None) for field in MUSIC_FIELDS},
+            "attrs": _provider_attrs(value),
+        }
+    raise TypeError(f"Object of type {type(value).__name__} is not cache-serializable")
+
+
+def _decode_cache_value(value: Any) -> Any:
+    """Restore plain JSON data and allowlisted domain types without importing arbitrary classes."""
+    if isinstance(value, list):
+        return [_decode_cache_value(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if _TYPE_TAG not in value:
+        return {k: _decode_cache_value(v) for k, v in value.items()}
+
+    kind = value[_TYPE_TAG]
+    if kind == "dict":
+        inner = value.get("value")
+        if not isinstance(inner, dict):
+            raise ValueError("Invalid escaped cache dict")
+        return {k: _decode_cache_value(v) for k, v in inner.items()}
+    if kind == "datetime":
+        raw = value.get("value")
+        if not isinstance(raw, str):
+            raise ValueError("Invalid cached datetime")
+        return datetime.fromisoformat(raw)
+    if kind == "date":
+        raw = value.get("value")
+        if not isinstance(raw, str):
+            raise ValueError("Invalid cached date")
+        return date.fromisoformat(raw)
+
+    from langcodes import Language
+
+    from downstream.downloader.core.titles import Album, Episode, Movie, Movies, Music, Series, Song
+
+    if kind == "language":
+        raw = value.get("value")
+        if not isinstance(raw, str):
+            raise ValueError("Invalid cached language")
+        return Language.get(raw)
+    if kind == "movie":
+        movie = Movie(
+            id_=_decode_cache_value(value["id"]),
+            service=_service_stub(value["service"]),
+            name=value["name"],
+            year=value.get("year"),
+            language=value.get("language"),
+            data=_decode_cache_value(value.get("data")),
+            description=value.get("description"),
+        )
+        movie.anime = value.get("anime")
+        movie.daily = value.get("daily")
+        movie.metadata_provider = value.get("metadata_provider")
+        return movie
+    if kind == "episode":
+        episode = Episode(
+            id_=_decode_cache_value(value["id"]),
+            service=_service_stub(value["service"]),
+            title=value["title"],
+            season=value["season"],
+            number=value["number"],
+            name=value.get("name"),
+            year=value.get("year"),
+            language=value.get("language"),
+            data=_decode_cache_value(value.get("data")),
+            description=value.get("description"),
+            air_date=_decode_cache_value(value.get("air_date")),
+            part=value.get("part"),
+            absolute=value.get("absolute"),
+            sport=bool(value.get("sport", False)),
+        )
+        episode.anime = value.get("anime")
+        episode.daily = value.get("daily")
+        episode.metadata_provider = value.get("metadata_provider")
+        return episode
+    if kind == "song":
+        song = Song(
+            id_=_decode_cache_value(value["id"]),
+            service=_service_stub(value["service"]),
+            name=value["name"],
+            artist=value["artist"],
+            album=value["album"],
+            track=value["track"],
+            disc=value.get("disc", 1),
+            year=value.get("year"),
+            language=value.get("language"),
+            data=_decode_cache_value(value.get("data")),
+            album_artist=value.get("album_artist"),
+            release_type=value.get("release_type") or "album",
+            total_tracks=value.get("total_tracks"),
+            total_discs=value.get("total_discs"),
+            genre=value.get("genre"),
+            explicit=value.get("explicit"),
+            isrc=value.get("isrc"),
+            upc=value.get("upc"),
+            copyright=value.get("copyright"),
+            label=value.get("label"),
+            lyrics=value.get("lyrics"),
+            artwork_url=value.get("artwork_url"),
+            synced_lyrics=value.get("synced_lyrics"),
+            lyrics_suffix=value.get("lyrics_suffix"),
+            position=value.get("position"),
+        )
+        song.anime = value.get("anime")
+        song.daily = value.get("daily")
+        song.metadata_provider = value.get("metadata_provider")
+        return song
+    if kind == "movies":
+        items = value.get("items")
+        if not isinstance(items, list):
+            raise ValueError("Invalid cached Movies collection")
+        decoded_items = _decode_cache_value(items)
+        if not all(isinstance(item, Movie) for item in decoded_items):
+            raise ValueError("Invalid cached Movie item")
+        movies = Movies(decoded_items)
+        _apply_provider_attrs(movies, value.get("attrs"))
+        return movies
+    if kind == "series":
+        items = value.get("items")
+        if not isinstance(items, list):
+            raise ValueError("Invalid cached Series collection")
+        decoded_items = _decode_cache_value(items)
+        if not all(isinstance(item, Episode) for item in decoded_items):
+            raise ValueError("Invalid cached Episode item")
+        series = Series(decoded_items)
+        _apply_provider_attrs(series, value.get("attrs"))
+        return series
+    if kind in ("music", "album"):
+        items = value.get("items")
+        fields = value.get("fields")
+        if not isinstance(items, list) or not isinstance(fields, dict):
+            raise ValueError("Invalid cached Music collection")
+        decoded_items = _decode_cache_value(items)
+        if not all(isinstance(item, Song) for item in decoded_items):
+            raise ValueError("Invalid cached Song item")
+        cls = Album if kind == "album" else Music
+        collection = cls(
+            decoded_items,
+            kind=fields.get("kind") or "album",
+            title=fields.get("title"),
+            artist=fields.get("artist"),
+            year=fields.get("year"),
+            total_tracks=fields.get("total_tracks"),
+            total_discs=fields.get("total_discs"),
+            artwork_url=fields.get("artwork_url"),
+            total_duration=fields.get("total_duration"),
+            owner=fields.get("owner"),
+            description=fields.get("description"),
+        )
+        _apply_provider_attrs(collection, value.get("attrs"))
+        return collection
+    raise ValueError(f"Unknown cache type tag: {kind!r}")
 
 
 def write_cache_file(path: Path, content: bytes) -> None:
@@ -36,7 +332,7 @@ def write_cache_file(path: Path, content: bytes) -> None:
 
 
 class Cacher:
-    """Cacher for Services to get and set arbitrary data with expiration dates."""
+    """Cacher for Services to get and set cached data with expiration dates."""
 
     def __init__(
         self,
@@ -81,31 +377,57 @@ class Cacher:
         Get the cached data of the service by cache key.
         :param key: the filename to save the data to, should be url-safe.
         :param version: the config data version you expect to use.
-        :returns: Cache object containing the cached data or None if the file does not exist.
+        :returns: Cache object containing the cached data or empty if missing/unreadable legacy.
         """
         tag = self.route[1] if self.route and key.startswith(self.route[0]) else self.service_tag
         cache = Cacher(tag, key, version, route=self.route)
-        if cache.path.is_file():
-            data = jsonpickle.loads(cache.path.read_text(encoding="utf8"))
-            payload = data.copy()
-            del payload["crc32"]
-            checksum = data["crc32"]
-            calculated = zlib.crc32(jsonpickle.dumps(payload).encode("utf8"))
-            if calculated != checksum:
-                raise ValueError(f"Cache payload checksum mismatch: {checksum} != calculated {calculated}")
-            cache.data = data["data"]
-            # The pickled `expiration` is local wall-clock and only right in the zone that wrote it.
-            expires_at = data.get("expires_at")
-            cache.expiration = datetime.fromtimestamp(expires_at) if expires_at is not None else data["expiration"]
-            cache.version = data["version"]
-            if cache.version != version:
-                raise ValueError(f"The {self.service_tag} {key} cache is outdated, delete {cache.path}")
+        if not cache.path.is_file():
+            return cache
+        try:
+            data = json.loads(cache.path.read_text(encoding="utf8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            return cache
+        if not isinstance(data, dict) or _has_jsonpickle_tag(data):
+            return cache
+        if "crc32" not in data or "data" not in data or "version" not in data:
+            return cache
+        checksum = data["crc32"]
+        if isinstance(checksum, bool) or not isinstance(checksum, int):
+            return cache
+        payload = {k: v for k, v in data.items() if k != "crc32"}
+        try:
+            calculated = _payload_checksum(payload)
+            legacy_match = calculated != checksum and zlib.crc32(json.dumps(payload).encode("utf8")) == checksum
+        except RecursionError:
+            return cache
+        if calculated != checksum and not legacy_match:
+            raise ValueError(f"Cache payload checksum mismatch: {checksum} != calculated {calculated}")
+        expires_at = data.get("expires_at")
+        expiration_raw = data.get("expiration")
+        try:
+            if expires_at is not None:
+                if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+                    raise ValueError("Invalid cached expires_at")
+                cache.expiration = datetime.fromtimestamp(expires_at)
+            elif expiration_raw is not None:
+                if not isinstance(expiration_raw, str):
+                    raise ValueError("Invalid cached expiration")
+                cache.expiration = self.resolve_datetime(expiration_raw)
+            else:
+                cache.expiration = None
+            decoded_data = _decode_cache_value(data["data"])
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError, OverflowError, OSError):
+            return cache
+        cache.data = decoded_data
+        cache.version = data["version"]
+        if cache.version != version:
+            raise ValueError(f"The {self.service_tag} {key} cache is outdated, delete {cache.path}")
         return cache
 
     def set(self, data: Any, expiration: EXP_T | None = None) -> Any:
         """
         Set the cached data of the service by cache key.
-        :param data: absolutely anything including None.
+        :param data: JSON-serializable data or allowlisted title collections, including None.
         :param expiration: when the data expires, optional. Can be ISO 8601, seconds
             til expiration, unix timestamp, or a datetime object.
         :returns: the data provided for quick wrapping of functions or vars.
@@ -120,15 +442,15 @@ class Cacher:
 
         self.expiration = self.resolve_datetime(expiration) if expiration is not None else None
 
-        payload = {
-            "data": self.data,
-            "expiration": self.expiration,
+        payload: dict[str, Any] = {
+            "data": _encode_cache_value(self.data),
+            "expiration": None,
             "expires_at": self.expiration.timestamp() if self.expiration else None,
             "version": self.version,
         }
-        payload["crc32"] = zlib.crc32(jsonpickle.dumps(payload).encode("utf8"))
+        payload["crc32"] = _payload_checksum(payload)
 
-        write_cache_file(self.path, jsonpickle.dumps(payload).encode("utf8"))
+        write_cache_file(self.path, json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf8"))
 
         return self.data
 

@@ -381,13 +381,13 @@ def test_a_lent_device_session_returns_no_cache_at_the_end(monkeypatch: pytest.M
     assert not cache
 
 
-def test_a_lent_device_session_keeps_its_auth_headers_and_track_secrets() -> None:
+def test_a_lent_device_session_withholds_auth_headers_cookies_and_track_secrets() -> None:
     session = lent_device_session()
 
     headers, cookies = session_handlers.client_session_auth(session)
 
     assert headers == {"User-Agent": "ua"}
-    assert wire.cookie_values(cookies) == {"account": "client"}
+    assert wire.cookie_values(cookies) == {}
     assert session_handlers.scrub_track_data({"token": "server", "id": 1}, session) == {"id": 1}
 
 
