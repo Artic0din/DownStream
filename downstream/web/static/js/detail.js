@@ -672,8 +672,8 @@ function setUp(root, s, u) {
   // The sign-in its service waits on, or '': this server's own downloader's (a bare tag), which searches and checks; a worker's signs in on its machine
   const signIn = () => S.authentication?.[st.service]?.needs_user_action ? st.service : '';
   const on = () => esc(svc(st.service)), sec = (id, h) => `<div class="sec"><h2 id="${id}">${h}</h2></div>`;
-  const multi = () => (st.sources.length > 1 && (!hadFallback || st.srcDirty)) || !!u?.sources?.length
-    || st.priority.length > 0 || !!u?.service_priority?.length;
+  const multi = () => (st.sources.length > 1 && !hadFallback) || (hadFallback && st.srcDirty)
+    || !!u?.sources?.length || st.priority.length > 0 || !!u?.service_priority?.length;
   const canSave = () => !!st.probe || (st.sources.length > 1 && (!hadFallback || st.srcDirty))
     || ((!!u?.sources?.length || (hadFallback && st.srcDirty)) && st.sources.length >= 1)
     || (!!u && st.priority.length > 0 && st.sources.length >= 1);
@@ -870,7 +870,7 @@ function setUp(root, s, u) {
     if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
       unoops(t.parentElement);
       const show = { ...u, service: st.service, title: st.title.trim(), ...moved(),
-        ...(multi() && st.sources.length > 1 ? { sources: st.sources, ...(st.priority.length ? { service_priority: st.priority } : {}) } : {}) };
+        ...(multi() ? { sources: st.sources, service_priority: st.priority, ...(hadFallback && st.srcDirty ? { fallback: null } : {}) } : {}) };
       const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages(show).map(p => p.service), 'Listing episodes');
       const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, savedTvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }))
         .finally(stop);
@@ -895,7 +895,7 @@ function setUp(root, s, u) {
       }
       const ordered = effectiveOrder(st.sources, st.priority), primary = ordered[0] || { service: st.service, title: st.title.trim() };
       const hour = primary.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
-      const num = st.probe ? numbered() : {};
+      const num = st.probe && (st.numbering === 'suggested' || st.numbering === 'edit') ? numbered() : st.probe && !st.sources.length ? moved() : {};
       const surv = num.season_map ? { ...primary, season_map: num.season_map } : primary;
       const topOwn = st.sources.length === 1 ? {
         service_options: surv.service_options || {}, season_map: surv.season_map || {}, season_offset: surv.season_offset || 0,

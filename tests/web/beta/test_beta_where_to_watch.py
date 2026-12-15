@@ -481,3 +481,89 @@ def test_setup_preserves_legacy_settings_on_multi_transition_and_single_survivor
             "season_map": {4: 2},
         }
     ]
+
+
+def test_setup_removing_one_legacy_fallback_member_clears_fallback_and_probes_current_sources(
+    downstream, tmp_path, screen
+):
+    # Finding 13: removing one member of a legacy primary+fallback pair clears fallback: null on save,
+    # and Check Episodes sends current st.sources (not stale u.sources / u.fallback).
+    cfg = configured(tmp_path)
+    cfg["settings"]["country"] = "AU"
+    cfg["settings"]["service_priority"] = ["ATVP", "BINGE"]
+    cookies_dir = tmp_path / "cookies"
+    cookies_dir.mkdir(exist_ok=True)
+    for tag in ("ATVP", "BINGE"):
+        (cookies_dir / f"{tag}.txt").write_text(COOKIE_TEXT, encoding="utf8")
+
+    cfg["series"][900001].update(
+        {
+            "service": "ATVP",
+            "title": URLS["ATVP"],
+            "fallback": {"service": "BINGE", "title": URLS["BINGE"]},
+        }
+    )
+    server = downstream(cfg)
+    server.downloader.services = list(MULTI_SERVICES)
+    server.downloader.search_results = {
+        "ATVP": [{"id": "atvp-hl", "title": "Harbor Lights", "url": URLS["ATVP"], "type": "series"}],
+        "BINGE": [{"id": "binge-hl", "title": "Harbor Lights", "url": URLS["BINGE"], "type": "series"}],
+    }
+    server.downloader.titles_by_source = {
+        ("ATVP", URLS["ATVP"]): _episodes_for(range(1, 3)),
+        ("BINGE", URLS["BINGE"]): _episodes_for(range(1, 3)),
+    }
+    server.downloader.tracks_by_source = {
+        ("ATVP", URLS["ATVP"]): VIDEO_1080_SDR,
+        ("BINGE", URLS["BINGE"]): VIDEO_1080_SDR,
+    }
+    server.log_in(screen)
+
+    probe_payloads: list[dict] = []
+    screen.on(
+        "request",
+        lambda req: (
+            probe_payloads.append(req.post_data_json)
+            if req.method == "POST" and req.url.endswith("/api/probe")
+            else None
+        ),
+    )
+
+    screen.goto(f"{server.url}/#/series/900001/setup")
+    prio = prio_region(screen)
+    expect(prio.get_by_role("button", name="Remove Binge")).to_be_visible()
+    prio.get_by_role("button", name="Remove Binge").click()
+
+    # Check Episodes must probe ONLY the surviving ATVP source with fallback cleared (never stale BINGE).
+    screen.get_by_role("button", name="Check Episodes").click()
+    expect(screen.get_by_role("heading", name="Review Episodes")).to_be_visible()
+    assert probe_payloads
+    last_show = probe_payloads[-1]["show"]
+    assert last_show.get("fallback") is None
+    assert last_show.get("sources") == [{"service": "ATVP", "title": URLS["ATVP"]}]
+
+    # Save must explicitly clear legacy fallback from config.yaml.
+    screen.get_by_role("button", name="Save").click()
+    wait_until(lambda: "fallback" not in (server.config()["series"][900001] or {}))
+    saved_after = server.config()["series"][900001]
+    assert saved_after["service"] == "ATVP"
+    assert saved_after["title"] == URLS["ATVP"]
+    assert "fallback" not in saved_after
+
+    # Also verify multi-source -> 1 survivor Check Episodes drops stale saved u.sources!
+    cfg2 = server.config()
+    cfg2["series"][900001]["sources"] = [
+        {"service": "ATVP", "title": URLS["ATVP"]},
+        {"service": "BINGE", "title": URLS["BINGE"]},
+    ]
+    import yaml
+
+    (server.data / "config.yaml").write_text(yaml.safe_dump(cfg2), encoding="utf8")
+    probe_payloads.clear()
+    screen.goto(f"{server.url}/#/series/900001/setup")
+    prio = prio_region(screen)
+    expect(prio.get_by_role("button", name="Remove Binge")).to_be_visible()
+    prio.get_by_role("button", name="Remove Binge").click()
+    screen.get_by_role("button", name="Check Episodes").click()
+    expect(screen.get_by_role("heading", name="Review Episodes")).to_be_visible()
+    assert probe_payloads[-1]["show"]["sources"] == [{"service": "ATVP", "title": URLS["ATVP"]}]

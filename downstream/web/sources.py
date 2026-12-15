@@ -316,6 +316,18 @@ def lookup_source_entry(
     return None
 
 
+def canonical_upgrade_targets(raw: object) -> list[list[str]] | None:
+    """Return a canonically sorted list of ``[service, title, episode_code]`` upgrade targets, or None if invalid."""
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    normalized: list[list[str]] = []
+    for entry in raw:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+            return None
+        normalized.append([str(entry[0]), str(entry[1]), str(entry[2])])
+    return sorted(normalized)
+
+
 def upgrade_by_service_priority_enabled(
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,

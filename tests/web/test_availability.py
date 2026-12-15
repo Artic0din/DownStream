@@ -1041,3 +1041,96 @@ async def test_availability_endpoint_routes_list_titles_to_configured_worker(
     local_list_titles = [c for c in local_engine.calls if c[0] == "catalogue.list_titles"]
     assert len(worker_list_titles) == 1
     assert local_list_titles == []
+
+
+def test_match_search_results_does_not_misparsed_numeric_show_title_as_release_year():
+    # Finding 12: bare numeric show title like "1923" (released 2022) must NOT be parsed as year 1923.
+    import re
+
+    key_fn = lambda s: re.sub(r"[^a-z0-9]", "", s.casefold())
+    numeric_results = [
+        {"id": "p-1923", "title": "1923", "url": "https://www.paramountplus.com/shows/1923", "label": "Series"},
+    ]
+    best, _ = availability.match_search_results(numeric_results, "1923", 2022, title_key_fn=key_fn)
+    assert best is not None
+    assert best["url"] == "https://www.paramountplus.com/shows/1923"
+
+    # Trailing parenthesized year in title IS respected as release year.
+    paren_results = [
+        {"id": "old", "title": "1923 (1999)", "url": "https://example.com/1923-old", "label": ""},
+    ]
+    best_old, _ = availability.match_search_results(paren_results, "1923", 2022, title_key_fn=key_fn)
+    assert best_old is None
+
+    # Conflicting year in label still rejects remakes (e.g., FBI 1965 vs FBI 2018).
+    remake_results = [
+        {"id": "fbi-1965", "title": "FBI", "url": "https://example.com/fbi-1965", "label": "1965"},
+    ]
+    best_remake, _ = availability.match_search_results(remake_results, "FBI", 2018, title_key_fn=key_fn)
+    assert best_remake is None
+
+
+def test_availability_signature_and_probe_select_same_first_attached_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Finding 10: duplicate same-service URLs select the FIRST attached URL in BOTH probe and cache signature.
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    url_first = "https://www.stan.com.au/watch/show-first"
+    url_second = "https://www.stan.com.au/watch/show-second"
+    show = {
+        "sources": [
+            {"service": "STAN", "title": url_first},
+            {"service": "STAN", "title": url_second},
+        ]
+    }
+    probed_urls: list[str] = []
+
+    def fake_list_titles(probe_show: dict) -> list[dict]:
+        probed_urls.append(str(probe_show["title"]))
+        return _episode_list({1: 2})
+
+    res = availability.probe_series_availability(
+        [{"tag": "STAN", "name": "Stan", "has_search": True}],
+        {"tvdbId": 349422, "title": "FBI", "year": 2018},
+        show=show,
+        config={"settings": {}},
+        ladder=FOUR_K_LADDER,
+        search_fn=lambda tag, q: [],
+        list_titles_fn=fake_list_titles,
+        list_tracks_fn=lambda ps, ep: [
+            {"video": [{"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 6000}]}
+        ],
+        title_key_fn=lambda s: s.casefold(),
+        eq_height_fn=lambda t: int(t.get("height") or 0),
+        climb_fn=lambda lad, parts, dv: (1, parts[0]["video"][0]),
+        track_label_fn=lambda t: f"{t['height']}p",
+    )
+    assert probed_urls == [url_first]
+    assert res["services"][0]["url"] == url_first
+
+    sig_base = web_mod._availability_probe_signature(
+        [{"tag": "STAN"}],
+        {"title": "FBI", "year": 2018},
+        show,
+        {"settings": {}},
+        {},
+        {},
+    )
+    sig_second_changed = web_mod._availability_probe_signature(
+        [{"tag": "STAN"}],
+        {"title": "FBI", "year": 2018},
+        {"sources": [{"service": "STAN", "title": url_first}, {"service": "STAN", "title": url_second + "-alt"}]},
+        {"settings": {}},
+        {},
+        {},
+    )
+    sig_first_changed = web_mod._availability_probe_signature(
+        [{"tag": "STAN"}],
+        {"title": "FBI", "year": 2018},
+        {"sources": [{"service": "STAN", "title": url_first + "-alt"}, {"service": "STAN", "title": url_second}]},
+        {"settings": {}},
+        {},
+        {},
+    )
+    assert sig_base == sig_second_changed
+    assert sig_base != sig_first_changed

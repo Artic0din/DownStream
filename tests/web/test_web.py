@@ -12228,7 +12228,7 @@ def test_a_download_keeps_the_services_best_as_its_upgrades_answer(tmp_path, mon
         sync.apply_ladder(config["series"][1], config, {**request, "remote": True}) == 2
     )  # --remote lists its tracks too
     assert sync.apply_ladder(config["series"][1], config, request) == 2  # the service's best now: step 2
-    sync.note_download_answer(11, config["series"][1], config, False)
+    sync.note_download_answer(11, config["series"][1], config, False, target=["X", "t", "S01E01"])
     seen = web.read_json(web.upgrades_seen_file(), {})["11"]
     assert seen["download"] and seen["file"] is None and seen["item"] is None
 
@@ -12894,7 +12894,7 @@ def test_a_kept_upgrade_answer_is_asked_again_once_the_ladder_it_was_judged_agai
         (71, [hevc, avc], []),
         (72, [hevc, avc, {**hevc, "codec": "AV1"}], ["X"]),
     ):
-        sync.note_download_answer(1, config["series"][1], config, False)
+        sync.note_download_answer(1, config["series"][1], config, False, target=["X", "t", "S01E01"])
         then = datetime.fromisoformat(web.read_json(web.upgrades_seen_file(""), {})["1"]["checked"])
         files[1], added = file, (then + timedelta(minutes=40)).isoformat()
         config["quality_ladders"][0]["steps"] = steps
@@ -13020,7 +13020,9 @@ def test_a_kept_upgrade_answer_is_asked_again_once_generate_dv_changes_for_a_lad
     dl.clear()
     request = sync.download_request(config["series"][1], config, "S01E01", tmp_path)
     dl["generate_dv"] = True
-    sync.note_download_answer(1, config["series"][1], config, bool(request.get("generate_dv")))
+    sync.note_download_answer(
+        1, config["series"][1], config, bool(request.get("generate_dv")), target=["X", "t", "S01E01"]
+    )
     added = (
         datetime.fromisoformat(web.read_json(web.upgrades_seen_file(""), {})["1"]["checked"]) + timedelta(minutes=40)
     ).isoformat()
@@ -13113,7 +13115,7 @@ def test_a_kept_upgrade_answer_is_asked_again_once_its_series_moves_to_another_s
     # a download's own answer: kept for the file it brings while the series stays where it was downloaded from
     from datetime import datetime, timedelta
 
-    sync.note_download_answer(1, config["series"][1], config, False)
+    sync.note_download_answer(1, config["series"][1], config, False, target=["B", "u", "S01E01"])
     file, added = (
         71,
         (

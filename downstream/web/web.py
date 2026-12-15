@@ -3585,12 +3585,7 @@ def _availability_probe_signature(
     coordinator: JobCoordinator | None = None,
 ) -> str:
     """Deterministic SHA-256 signature of effective per-service availability probe inputs."""
-    attached = sources.series_sources(show)
-    attached_by_tag: dict[str, dict] = {}
-    for src in attached:
-        tag = str(src.get("service") or "")
-        if tag and tag not in attached_by_tag:
-            attached_by_tag[tag] = src
+    attached_by_tag = availability.attached_source_by_service(sources.series_sources(show))
     per_service = []
     for svc in sorted(target_services, key=lambda s: str(s.get("tag") or "")):
         tag = str(svc.get("tag") or "")
@@ -10349,7 +10344,7 @@ def _update_multi_service_list_source(
         (s for s in ordered if s.get("service") == svc and str(s.get("title") or "").strip() == ttl),
         None,
     )
-    if matched_src is None:
+    if matched_src is None or listing_numbering(single_show) != listing_numbering(matched_src):
         return
     unique_tags = sources.unique_service_tags(ordered)
     skey = sources.source_key(matched_src["service"], matched_src["title"], unique_services=unique_tags)
@@ -11527,7 +11522,14 @@ def cdm_refusal(
     which series they belong to only when a series' service lacks one."""
     is_default = _is_default_coord(coordinator)
     config = read_config() if is_default else read_config(coordinator)
-    shows = {tvdb: s for tvdb, s in config["series"].items() if s.get("service") or sonarr_sync.is_multi_source(s)}
+    shows: dict = {}
+    for tvdb, raw_show in config["series"].items():
+        if sonarr_sync.is_multi_source(raw_show):
+            shows[tvdb] = raw_show
+        else:
+            eff = sources.materialize_single_source(raw_show)
+            if eff.get("service"):
+                shows[tvdb] = eff
     services = (
         {s["service"] for s in shows.values() if s.get("service")}
         | {p["service"] for s in shows.values() for p in (s.get("season_pages") or {}).values() if p.get("service")}
@@ -13181,12 +13183,13 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     seen.pop(str(e["id"]), None)
                     upgrade_scan["done"] += 1
                     continue
-                resolved_targets = [[page["service"], str(page.get("title") or ""), code] for page, code in src_numbers]
+                resolved_targets = sources.canonical_upgrade_targets(
+                    [[page["service"], str(page.get("title") or ""), code] for page, code in src_numbers]
+                )
                 hit = seen.get(str(e["id"]))
-                if hit and hit.get("download") and download_answer_fits(hit, w[4].get("added")):
+                if hit and hit.get("download") and "targets" in hit and download_answer_fits(hit, w[4].get("added")):
                     hit = seen[str(e["id"])] = {k: v for k, v in hit.items() if k != "download"} | {
                         "file": e.get("episodeFileId"),
-                        **({"targets": resolved_targets} if "targets" not in hit else {}),
                     }
                 if (
                     keep_days
@@ -13194,7 +13197,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     and hit.get("file") == e.get("episodeFileId")
                     and hit.get("groups", "") == w[4].get("ours", "")
                     and hit.get("ladder") == sonarr_sync.ladder_stamp(w[2], show, config)
-                    and hit.get("targets") == resolved_targets
+                    and sources.canonical_upgrade_targets(hit.get("targets")) == resolved_targets
                     and now - datetime.fromisoformat(hit["checked"]) < timedelta(days=kept_days(e["id"], keep_days))
                 ):
                     upgrade_scan["done"] += 1
@@ -13233,10 +13236,11 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             numbers[e["id"]] = number
             resolved_target = [w[1]["service"], str(w[1].get("title") or ""), number]
             hit = seen.get(str(e["id"]))
-            if hit and hit.get("download") and download_answer_fits(hit, w[4].get("added")):  # by mj23au
+            if (
+                hit and hit.get("download") and "target" in hit and download_answer_fits(hit, w[4].get("added"))
+            ):  # by mj23au
                 hit = seen[str(e["id"])] = {k: v for k, v in hit.items() if k != "download"} | {
                     "file": e.get("episodeFileId"),
-                    **({"target": resolved_target} if "target" not in hit else {}),
                 }
             if (
                 keep_days
@@ -13417,6 +13421,8 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                                 parts,
                                 gen_dv,
                                 source_step=entry_ladder["steps"][num_1based - 1],
+                                selected_track=cand_track,
+                                req=request,
                             )
                             if mapped is None:
                                 continue

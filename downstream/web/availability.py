@@ -162,11 +162,28 @@ def _parse_year_value(value: object) -> int | None:
 
 
 def _result_year(result: Mapping[str, Any]) -> int | None:
-    for field in ("year", "label", "title"):
-        parsed = _parse_year_value(result.get(field))
-        if parsed is not None:
-            return parsed
+    if (parsed := _parse_year_value(result.get("year"))) is not None:
+        return parsed
+    if (parsed := _parse_year_value(result.get("label"))) is not None:
+        return parsed
+    title = result.get("title")
+    if isinstance(title, str) and (trailing := _TRAILING_YEAR_RE.search(title)):
+        return int(trailing.group(1))
     return None
+
+
+def attached_source_by_service(
+    attached_sources: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Map each service tag to its first (highest-priority) attached source with a title."""
+    by_tag: dict[str, dict[str, Any]] = {}
+    for src in attached_sources:
+        if not isinstance(src, Mapping):
+            continue
+        tag = str(src.get("service") or "").strip()
+        if tag and src.get("title") and tag not in by_tag:
+            by_tag[tag] = dict(src)
+    return by_tag
 
 
 def _clean_candidate(result: Mapping[str, Any]) -> dict[str, str]:
@@ -958,9 +975,7 @@ def probe_series_availability(
     run_in_context: Callable[[Callable[[], dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Probe configured services in parallel and compute sorted rows plus per-season winners."""
-    existing_by_tag = {
-        str(src["service"]): src for src in sources.series_sources(show) if src.get("service") and src.get("title")
-    }
+    existing_by_tag = attached_source_by_service(sources.series_sources(show))
     needs_hybrid_dv = _ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
 
     def _probe_one(svc: Mapping[str, Any]) -> dict[str, Any]:
