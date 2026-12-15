@@ -14,6 +14,7 @@ import base64
 import binascii
 import gzip
 import json
+import math
 import random
 import time
 import zlib
@@ -117,7 +118,7 @@ def mastertoken_renewal_window(master_token: JsonObject) -> int:
         "master token data",
     )
     renewal_window = tokendata.get("renewalwindow")
-    if not isinstance(renewal_window, int):
+    if isinstance(renewal_window, bool) or not isinstance(renewal_window, int):
         raise ValueError("Netflix MSL returned an invalid master token renewal window")
     return renewal_window
 
@@ -135,7 +136,7 @@ def _android_master_token(data: object) -> object:
 def android_cache_entry(service_tag: str, credential: Credential, cdm: object) -> Cacher:
     """Return the Cacher entry scoped to the account hash and Widevine system ID."""
     system_id = getattr(cdm, "system_id", None)
-    if not isinstance(system_id, int):
+    if isinstance(system_id, bool) or not isinstance(system_id, int):
         raise ValueError("Netflix Android session caching requires a Widevine system ID")
     return Cacher(service_tag, f"android_session_{credential.sha1}_{system_id}")
 
@@ -153,6 +154,7 @@ def read_android_cache(cached: Cacher) -> object | None:
         version != cached.version
         or isinstance(expires_at, bool)
         or not isinstance(expires_at, (int, float))
+        or (isinstance(expires_at, float) and not math.isfinite(expires_at))
         or isinstance(checksum, bool)
         or not isinstance(checksum, int)
         or (expiration_value is not None and not isinstance(expiration_value, dict))
@@ -312,7 +314,11 @@ class AndroidSession:
                 session=session,
                 sender=require_string(state.get("esn"), "stored Android ESN"),
                 keys=msl_keys,
-                message_id=message_id if isinstance(message_id, int) else random.randint(0, 2**52),
+                message_id=(
+                    message_id
+                    if isinstance(message_id, int) and not isinstance(message_id, bool)
+                    else random.randint(0, 2**52)
+                ),
             )
             return cls(
                 msl=msl,
@@ -359,7 +365,7 @@ class AndroidSession:
         app_version = require_string(android.get("app_version"), "Android app version")
         device_model = require_string(android.get("device_model"), "Android device model")
         system_id = getattr(cdm, "system_id", None)
-        if not isinstance(system_id, int):
+        if isinstance(system_id, bool) or not isinstance(system_id, int):
             raise ValueError("Netflix Android login requires a Widevine CDM with a system ID")
         esn = build_esn(system_id, device_model)
 

@@ -84,11 +84,17 @@ def build_single_shot_session(session: Any, *, user_agent: str | None) -> reques
     """Build a non-retrying session pinned to the run proxy for licence POSTs and signed probes."""
     client = _TimedSession()
     client.headers.update({"User-Agent": user_agent, **API_HEADERS})
+    client.trust_env = bool(getattr(session, "trust_env", True))
+    verify = getattr(session, "verify", None)
+    if verify:
+        client.verify = verify
     proxies = getattr(session, "proxies", None) or {}
     proxy_value = proxies.get("all") or proxies.get("https") or proxies.get("http") or None
     if proxy_value:
         client.proxies.update({"http": proxy_value, "https": proxy_value})
         run_proxy.pin(client)
+    elif client.trust_env is False and client.verify is True:
+        client.verify = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or True
     return client
 
 
@@ -234,7 +240,7 @@ class ParamountClient:
         self.log.info(f" + Session started for: {data.get('maskedEmail', 'Unknown')}")
 
         cbs_info = data.get("cbsPackageInfo")
-        if isinstance(cbs_info, list) and len(cbs_info) > 0:
+        if isinstance(cbs_info, list) and len(cbs_info) > 0 and isinstance(cbs_info[0], dict):
             if cbs_info[0].get("planType") == "ads":
                 self.log.info(" + User has standard with ads plan.")
             else:

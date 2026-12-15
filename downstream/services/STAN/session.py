@@ -4,24 +4,55 @@ from __future__ import annotations
 
 import atexit
 import logging
+import math
 import threading
+import time
 from collections.abc import Callable
 
 import requests
 
 from downstream.services._common.provider_http import ProviderRequestError, clone_session
-from downstream.downloader.core.session import BACKOFF_FACTOR, MAX_RETRIES
 
 from .pairing import REQUEST_TIMEOUT_SECONDS, SessionDeniedError
 
 
-# A heartbeat during close() can run an exchange, an update, and the unlock
-# sequentially. The exchange goes through the core session, which can try
-# MAX_RETRIES more times with exponential backoff between tries; the update
-# and the unlock use the lease's own transport and run once. Each try can
-# spend the request timeout twice: once connecting and once reading.
-# shortcut: a Retry-After reply can stretch one retry to 60 s, which this does not cover; raise it if Stan sends one.
-CLEANUP_TIMEOUT_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS * (MAX_RETRIES + 3) + BACKOFF_FACTOR * 2**MAX_RETRIES + 5
+# Bound lease teardown to 60 s (matching Binge) so a stalled exchange or
+# multiple stalled leases cannot freeze teardown or process exit for minutes.
+CLEANUP_TIMEOUT_SECONDS = 60.0
+MAX_UPDATE_INTERVAL_SECONDS = min(86_400.0, float(threading.TIMEOUT_MAX))
+
+_ATEXIT_LOCK = threading.Lock()
+_ATEXIT_LEASES: set[StreamLease] = set()
+_ATEXIT_REGISTERED = False
+
+
+def _close_leases_at_exit() -> None:
+    with _ATEXIT_LOCK:
+        leases = list(_ATEXIT_LEASES)
+        _ATEXIT_LEASES.clear()
+    for lease in leases:
+        lease.request_close()
+    deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+    for lease in leases:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            lease.close(timeout=remaining)
+        except ValueError:
+            logging.getLogger("STAN").warning("Stan stream cleanup timed out during process exit")
+
+
+def _register_atexit_lease(lease: StreamLease) -> None:
+    global _ATEXIT_REGISTERED
+    with _ATEXIT_LOCK:
+        _ATEXIT_LEASES.add(lease)
+        if not _ATEXIT_REGISTERED:
+            atexit.register(_close_leases_at_exit)
+            _ATEXIT_REGISTERED = True
+
+
+def _unregister_atexit_lease(lease: StreamLease) -> None:
+    with _ATEXIT_LOCK:
+        _ATEXIT_LEASES.discard(lease)
 
 
 class RenewalDeferred(ValueError):
@@ -57,7 +88,17 @@ class StreamLease:
             raise ValueError("Stan returned invalid stream lock ID")
         if not isinstance(sequence, (str, int)) or isinstance(sequence, bool) or str(sequence) == "":
             raise ValueError("Stan returned invalid stream sequence")
-        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)):
+            raise ValueError("Stan returned invalid stream update interval")
+        try:
+            interval_seconds = float(interval)
+        except OverflowError:
+            raise ValueError("Stan returned invalid stream update interval") from None
+        if (
+            not math.isfinite(interval_seconds)
+            or interval_seconds <= 0
+            or interval_seconds > MAX_UPDATE_INTERVAL_SECONDS
+        ):
             raise ValueError("Stan returned invalid stream update interval")
         if transport is None and source is None:
             raise ValueError("Stan stream lease requires a session or transport")
@@ -87,7 +128,7 @@ class StreamLease:
         # common-access-token response header (captured at /streams time) on
         # every heartbeat and unlock; the web capture sends none.
         self._headers = {"common-access-token": common_access_token} if common_access_token else {}
-        self._interval = max(1.0, float(interval))
+        self._interval = max(1.0, interval_seconds)
         self._stopped = threading.Event()
         self._lifecycle_lock = threading.Lock()
         self._release_lock = threading.Lock()
@@ -103,11 +144,11 @@ class StreamLease:
             if self._thread is not None or self._stopped.is_set():
                 return
             thread = threading.Thread(target=self._run, daemon=True, name="stan-stream-lease")
-            atexit.register(self.close)
+            _register_atexit_lease(self)
             try:
                 thread.start()
             except BaseException:
-                atexit.unregister(self.close)
+                _unregister_atexit_lease(self)
                 raise
             self._thread = thread
 
@@ -136,6 +177,10 @@ class StreamLease:
             token = self._token_provider()
         except RenewalDeferred:
             deferred = True
+        except SessionDeniedError:
+            logging.getLogger("STAN").warning("Stan stream token renewal was denied; stopping stream lease")
+            self._stopped.set()
+            return None
         except (requests.RequestException, ProviderRequestError, ValueError):
             token = None
         renewal_failures = 0
@@ -211,15 +256,17 @@ class StreamLease:
     def request_close(self) -> None:
         self._stopped.set()
 
-    def close(self) -> None:
+    def close(self, *, timeout: float | None = None) -> None:
         self.request_close()
+        _unregister_atexit_lease(self)
         with self._lifecycle_lock:
             thread = self._thread
         if thread is None:
             self._release()
             return
         if threading.current_thread() is not thread:
-            thread.join(timeout=CLEANUP_TIMEOUT_SECONDS)
+            join_timeout = CLEANUP_TIMEOUT_SECONDS if timeout is None else max(0.0, timeout)
+            thread.join(timeout=join_timeout)
             if thread.is_alive():
                 raise ValueError("Stan stream cleanup is still running")
 
@@ -240,4 +287,4 @@ class StreamLease:
             logging.getLogger("STAN").warning("Stan stream release failed; the provider lock will expire")
         finally:
             self._transport.close()
-            atexit.unregister(self.close)
+            _unregister_atexit_lease(self)

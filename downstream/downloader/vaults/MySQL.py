@@ -12,7 +12,7 @@ import pymysql
 from pymysql.cursors import DictCursor
 
 from downstream.downloader.core.config import config
-from downstream.downloader.core.vault import Vault, is_null_key
+from downstream.downloader.core.vault import Vault, escape_identifier, is_null_key, quote_identifier
 
 
 class MySQL(Vault):
@@ -49,9 +49,10 @@ class MySQL(Vault):
         if not table:
             return None
 
+        quoted = escape_identifier(table)
         with self.conn_factory.cursor() as cursor:
             cursor.execute(
-                f"SELECT `id`, `key_` FROM `{table}` WHERE `kid`=%s AND `key_`!=%s",
+                f"SELECT `id`, `key_` FROM {quoted} WHERE `kid`=%s AND `key_`!=%s",
                 (kid, "0" * 32),
             )
             cek = cursor.fetchone()
@@ -62,9 +63,10 @@ class MySQL(Vault):
         if not table:
             return None
 
+        quoted = escape_identifier(table)
         with self.conn_factory.cursor() as cursor:
             cursor.execute(
-                f"SELECT `kid`, `key_` FROM `{table}` WHERE `key_`!=%s",
+                f"SELECT `kid`, `key_` FROM {quoted} WHERE `key_`!=%s",
                 ("0" * 32,),
             )
             rows = cursor.fetchall()
@@ -75,12 +77,17 @@ class MySQL(Vault):
         if is_null_key(key):
             raise ValueError("You cannot add a NULL Content Key to a Vault.")
 
-        service = self.resolve_table(service) or service
+        existing = self.resolve_table(service)
+        if existing:
+            service = existing
+            quoted = escape_identifier(service)
+        else:
+            quoted = quote_identifier(service)
 
         if not self.has_permission("INSERT", table=service):
             raise PermissionError(f"MySQL vault {self.slug} has no INSERT permission.")
 
-        if not self.has_table(service):
+        if not existing:
             try:
                 self.create_table(service)
             except PermissionError:
@@ -91,12 +98,12 @@ class MySQL(Vault):
 
         with self.conn_factory.cursor() as cursor:
             cursor.execute(
-                f"SELECT `id` FROM `{service}` WHERE `kid`=%s AND `key_`=%s",
+                f"SELECT `id` FROM {quoted} WHERE `kid`=%s AND `key_`=%s",
                 (kid, key),
             )
             if not cursor.fetchone():
                 cursor.execute(
-                    f"INSERT INTO `{service}` (kid, key_) VALUES (%s, %s)",
+                    f"INSERT INTO {quoted} (kid, key_) VALUES (%s, %s)",
                     (kid, key),
                 )
         return True
@@ -106,12 +113,17 @@ class MySQL(Vault):
             if is_null_key(key):
                 raise ValueError("You cannot add a NULL Content Key to a Vault.")
 
-        service = self.resolve_table(service) or service
+        existing = self.resolve_table(service)
+        if existing:
+            service = existing
+            quoted = escape_identifier(service)
+        else:
+            quoted = quote_identifier(service)
 
         if not self.has_permission("INSERT", table=service):
             raise PermissionError(f"MySQL vault {self.slug} has no INSERT permission.")
 
-        if not self.has_table(service):
+        if not existing:
             try:
                 self.create_table(service)
             except PermissionError:
@@ -134,7 +146,7 @@ class MySQL(Vault):
             for i in range(0, len(kid_list), 10000):
                 batch = kid_list[i : i + 10000]
                 placeholders = ",".join(["%s"] * len(batch))
-                cursor.execute(f"SELECT kid FROM `{service}` WHERE kid IN ({placeholders})", batch)
+                cursor.execute(f"SELECT kid FROM {quoted} WHERE kid IN ({placeholders})", batch)
                 existing_kids.update(row["kid"].lower() for row in cursor.fetchall())
 
             new_keys = {
@@ -146,7 +158,7 @@ class MySQL(Vault):
                 return 0
 
             cursor.executemany(
-                f"INSERT INTO `{service}` (kid, key_) VALUES (%s, %s)",
+                f"INSERT INTO {quoted} (kid, key_) VALUES (%s, %s)",
                 new_keys.values(),
             )
         return len(new_keys)
@@ -191,6 +203,7 @@ class MySQL(Vault):
 
     def create_table(self, name: str) -> None:
         """Make a Table with the specified name if it does not exist yet."""
+        quoted = quote_identifier(name)
         if self.has_table(name):
             return
 
@@ -200,7 +213,7 @@ class MySQL(Vault):
         with self.conn_factory.cursor() as cursor:
             cursor.execute(
                 f"""
-                CREATE TABLE IF NOT EXISTS `{name}` (
+                CREATE TABLE IF NOT EXISTS {quoted} (
                   id          int AUTO_INCREMENT PRIMARY KEY,
                   kid         VARCHAR(64) NOT NULL,
                   key_        VARCHAR(64) NOT NULL,
@@ -209,19 +222,29 @@ class MySQL(Vault):
                 """
             )
 
-    def get_permissions(self) -> list:
+    def get_permissions(self) -> list[tuple[list[str], list[str]]]:
         """Get and parse Grants to a more usable list tuple array."""
         with self.conn_factory.cursor() as cursor:
             cursor.execute("SHOW GRANTS")
-            grants = [next(iter(x.values())) for x in cursor.fetchall()]
-        grants = [tuple(x[6:].split(" TO ")[0].split(" ON ")) for x in grants]
-        return [
-            (
-                list(map(str.strip, perms.replace("ALL PRIVILEGES", "*").split(","))),
-                location.replace("`", "").split("."),
+            rows = [next(iter(x.values())) for x in cursor.fetchall()]
+        parsed: list[tuple[list[str], list[str]]] = []
+        for grant in rows:
+            if not isinstance(grant, str) or not grant.upper().startswith("GRANT "):
+                continue
+            target = grant[6:].split(" TO ", 1)[0]
+            if " ON " not in target:
+                continue
+            perms, location = target.split(" ON ", 1)
+            location_parts = location.replace("`", "").strip().split(".")
+            if len(location_parts) < 2:
+                continue
+            parsed.append(
+                (
+                    [p.strip().upper() for p in perms.replace("ALL PRIVILEGES", "*").split(",") if p.strip()],
+                    location_parts[:2],
+                )
             )
-            for perms, location in grants
-        ]
+        return parsed
 
     def has_permission(self, operation: str, database: str | None = None, table: str | None = None) -> bool:
         """Return True if the current connection has a specific permission."""

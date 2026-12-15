@@ -118,6 +118,8 @@ class SBS(Service):
     GEOFENCE = ("AU",)
     WATCH_PATH = re.compile(r"^/ondemand/watch/(?P<id>\d+)/?$")
     SERIES_PATH = re.compile(r"^/ondemand/tv-series/(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*)/?$")
+    MAX_SEARCH_PAGES = 20
+    MAX_SEARCH_RESULTS = 200
 
     @staticmethod
     @click.command(name="SBS", short_help="https://www.sbs.com.au/ondemand", help=__doc__)
@@ -391,7 +393,7 @@ class SBS(Service):
         seen: set[str] = set()
         seen_cursors: set[str] = set()
         cursor: str | None = None
-        while True:
+        for _ in range(self.MAX_SEARCH_PAGES):
             params = {"q": self.title_id}
             if cursor is not None:
                 params["cursor"] = cursor
@@ -410,6 +412,8 @@ class SBS(Service):
                     continue
                 seen.add(result.url)
                 yield result
+                if len(seen) >= self.MAX_SEARCH_RESULTS:
+                    return
             next_cursor = meta.get("nextCursor")
             # Any repeated cursor ends pagination, not just a consecutive repeat:
             # an upstream cycle (A → B → A) would otherwise page forever.
@@ -417,6 +421,9 @@ class SBS(Service):
                 break
             seen_cursors.add(next_cursor)
             cursor = next_cursor
+        else:
+            if getattr(self, "log", None) is not None:
+                self.log.warning("SBS search reached the %d-page limit", self.MAX_SEARCH_PAGES)
 
     def _search_result(self, item: JsonObject) -> SearchResult | None:
         # Series list through the catalogue by slug; standalone movies and programmes play

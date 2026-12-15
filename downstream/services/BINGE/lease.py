@@ -15,6 +15,7 @@ from downstream.services._common.payloads import PayloadValidator, optional_int
 from downstream.services._common.provider_http import ProviderRequestError, clone_session
 
 _PAYLOAD = PayloadValidator("Binge")
+MAX_UPDATE_INTERVAL_SECONDS = min(86_400, int(threading.TIMEOUT_MAX))
 
 
 class SessionDeniedError(ValueError):
@@ -48,7 +49,7 @@ class PlaybackLease:
         interval = optional_int(lock.get("UpdateLockIntervalSeconds"), minimum=1)
         if not isinstance(identifier, str) or not identifier or "/" in identifier:
             raise ValueError("Binge returned an invalid playback lock ID")
-        if interval is None:
+        if interval is None or interval > MAX_UPDATE_INTERVAL_SECONDS:
             raise ValueError("Binge returned an invalid playback lock interval")
         if transport is None and source is None:
             raise ValueError("Binge playback lease requires a session or transport")
@@ -110,6 +111,11 @@ class PlaybackLease:
                         # spend it on a token the peer's rotation may already
                         # have invalidated. Skip the beat and retry shortly (#215).
                         deferred = True
+                    except SessionDeniedError as error:
+                        logging.getLogger("BINGE").warning(
+                            "Binge token refresh denied; stopping playback lease: %s", error
+                        )
+                        return
                     except (requests.RequestException, ProviderRequestError, ValueError, OSError) as error:
                         # OSError: the refresh persists the session file, so a full disk
                         # or read-only directory surfaces here and must not kill the beat.

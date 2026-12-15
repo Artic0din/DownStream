@@ -7090,3 +7090,41 @@ def test_license_disables_redirects_and_rejects_redirect_response() -> None:
 
     assert len(instance.session.calls) == 1
     assert instance.session.calls[0][2].get("allow_redirects") is False
+
+
+@pytest.mark.parametrize("bad_start", [float("nan"), float("inf"), float("-inf"), -1, True, False, 1e30])
+def test_stan_get_chapters_rejects_non_finite_negative_and_bool_starts(bad_start: object) -> None:
+    instance = service("51543", [])
+    title = SimpleNamespace(data={"chapters": [{"start": bad_start, "name": "Intro"}]})
+
+    with pytest.raises(ValueError, match="invalid chapter start"):
+        instance.get_chapters(title)
+
+
+def test_stan_close_signals_all_leases_and_shares_one_cleanup_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from downstream.services.STAN.session import StreamLease
+
+    instance = service("51543", [])
+    events: list[str] = []
+    timeouts: list[float | None] = []
+
+    class RecordingLease(StreamLease):
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def request_close(self) -> None:
+            events.append(f"signal:{self.name}")
+
+        def close(self, *, timeout: float | None = None) -> None:
+            events.append(f"join:{self.name}")
+            timeouts.append(timeout)
+
+    instance._stream_leases = [RecordingLease("a"), RecordingLease("b"), RecordingLease("c")]
+    clock = iter([100.0, 100.0, 125.0, 170.0])
+    monkeypatch.setattr("downstream.services.STAN.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("downstream.services.STAN.CLEANUP_TIMEOUT_SECONDS", 60.0)
+
+    instance.close()
+
+    assert events == ["signal:a", "signal:b", "signal:c", "join:a", "join:b", "join:c"]
+    assert timeouts == [60.0, 35.0, 0.0]
