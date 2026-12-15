@@ -844,16 +844,88 @@ def verified(
         raise RuntimeError(why)
     if not waiting(tmdb, downloads):
         shutil.rmtree(movie_root(tmdb, downloads), ignore_errors=True)
-    change_state(coord, tmdb, imported={"file": file_id, "at": time.time()}, failed=None, pending=None)
+    change_state(coord, tmdb, imported={"file": file_id, "at": time.time()}, failed=None, pending=None, replace=None)
     return int(file_id)
+
+
+def _active_replace(own: dict, movie: dict, url: str = "") -> dict | None:
+    """The active replacement permission when it still matches the current Radarr server and existing movie file."""
+    replace = own.get("replace")
+    if not isinstance(replace, dict):
+        return None
+    norm = url.rstrip("/")
+    if norm and (replace.get("url") or "").rstrip("/") != norm:
+        return None
+    if movie.get("hasFile"):
+        old = replace.get("old")
+        current = (movie.get("movieFile") or {}).get("id")
+        if old is None or current is None or current != old:
+            return None
+    return replace
+
+
+def _active_pending(own: dict, movie: dict, url: str = "") -> dict | None:
+    """The pending Radarr scan when it still belongs to this server and an unfinished import."""
+    pending = own.get("pending")
+    if not isinstance(pending, dict):
+        return None
+    norm = url.rstrip("/")
+    if norm and (pending.get("url") or "").rstrip("/") != norm:
+        return None
+    if movie.get("hasFile") and _active_replace(own, movie, norm) is None:
+        return None
+    return pending
+
+
+def _file_stamp(root: Path, path: Path) -> dict[str, object]:
+    """Stable identity of a waiting replacement file: its relative path, size, and mtime."""
+    stat = path.stat()
+    return {"path": path.relative_to(root).as_posix(), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _retire_replace_if_empty(coord, tmdb: int, downloads: Path, own: dict) -> None:
+    """Retire replace permission once a download ends with no waiting output, keeping any job failure for display."""
+    if not isinstance(own.get("replace"), dict) or own.get("pending") or waiting(tmdb, downloads):
+        return
+    replace = own["replace"]
+    failed = None
+    job_fail = failed_downloads(coord).get(tmdb)
+    if job_fail and job_fail[0] >= float(replace.get("at") or 0):
+        failed = {
+            "why": job_fail[1],
+            "at": job_fail[0],
+            "old": replace.get("old"),
+            "url": replace.get("url"),
+        }
+    change_state(coord, tmdb, replace=None, **({"failed": failed} if failed else {}))
+
+
+def _manual_import_payload(url: str, key: str, seen_folder: str, expected_path: str, movie_id: int) -> list[dict]:
+    """The exact waiting video file Radarr sees inside `seen_folder`, shaped for a ManualImport command."""
+    expected = expected_path.replace("\\", "/")
+    candidates = [
+        c
+        for c in radarr.manual_import_candidates(url, key, seen_folder)
+        if str(c.get("path") or "").replace("\\", "/") == expected
+    ]
+    if not candidates:
+        raise RuntimeError(f"Radarr sees no matching video file at {expected_path}")
+    chosen = candidates[0]
+    entry: dict[str, object] = {"path": chosen["path"], "movieId": int(movie_id)}
+    for field in ("quality", "languages", "releaseGroup", "indexerFlags", "folderName"):
+        if chosen.get(field) is not None:
+            entry[field] = chosen[field]
+    return [entry]
 
 
 def import_movie(movie: dict, downloads: Path, url: str, key: str, coord) -> int | None:
     """Hand what waits for the movie to Radarr and check Radarr has its new file: the file's id. None when Radarr
-    already had one (what waits stays, for a look by hand), or when nothing waits and no scan is left unchecked."""
+    already had one (unless a matching replacement was asked for; what waits stays for a look by hand), or when nothing
+    waits and no scan is left unchecked."""
     tmdb, url = int(movie["tmdbId"]), url.rstrip("/")
     root = movie_root(tmdb, downloads)
-    if pending := (read_state(coord).get(str(tmdb)) or {}).get("pending"):
+    own = read_state(coord).get(str(tmdb)) or {}
+    if pending := own.get("pending"):
         if pending.get("url") != url:  # handed to a Radarr since replaced: this one never had the scan to check
             change_state(coord, tmdb, pending=None)
         else:
@@ -863,17 +935,62 @@ def import_movie(movie: dict, downloads: Path, url: str, key: str, coord) -> int
     files = waiting(tmdb, downloads)
     if not files:
         return None
+    raw_replace = own.get("replace") if isinstance(own.get("replace"), dict) else None
+    if raw_replace and (raw_replace.get("url") or "").rstrip("/") != url:
+        change_state(coord, tmdb, replace=None)
+        raw_replace = None
+    if raw_replace is not None:
+        if len(files) > 1:
+            raise RuntimeError(f"Multiple video files wait in {root.name}, for one movie: nothing imported")
+        stamp = _file_stamp(root, files[0])
+        if expected_file := raw_replace.get("file"):
+            if expected_file != stamp:
+                change_state(coord, tmdb, replace=None)
+                raise RuntimeError(
+                    f"Waiting file for {describe(movie)} changed since the replacement download finished"
+                )
+        else:
+            raw_replace = {**raw_replace, "file": stamp}
+            change_state(coord, tmdb, replace=raw_replace)
     before = this_radarrs(url, key, movie)
-    if before.get("hasFile"):
-        print(f"Radarr already has {describe(movie)}: its download waits in {root.name}", flush=True)
-        return None
     old = (before.get("movieFile") or {}).get("id")
+    if before.get("hasFile"):
+        if not raw_replace:
+            print(f"Radarr already has {describe(movie)}: its download waits in {root.name}", flush=True)
+            return None
+        if raw_replace.get("old") is None or old is None or old != raw_replace["old"]:
+            change_state(coord, tmdb, replace=None)
+            raise RuntimeError(f"Radarr already replaced {describe(movie)} while the download ran")
     top = root / files[0].relative_to(root).parts[0]
     folder = top if top.is_dir() else root
+    seen_folder = sonarr_sync.seen_by("radarr_downloads", folder)
+    manual_files: list[dict] | None = None
+    if before.get("hasFile"):
+        expected_path = sonarr_sync.seen_by("radarr_downloads", files[0])
+        manual_files = _manual_import_payload(url, key, seen_folder, expected_path, int(before["id"]))
+        # Recheck right before posting ManualImport so neither Radarr's file nor the waiting file changed mid-discovery.
+        before = this_radarrs(url, key, movie)
+        old = (before.get("movieFile") or {}).get("id")
+        if before.get("hasFile"):
+            if raw_replace is None or raw_replace.get("old") is None or old is None or old != raw_replace["old"]:
+                change_state(coord, tmdb, replace=None)
+                raise RuntimeError(f"Radarr already replaced {describe(movie)} while the download ran")
+            now_files = waiting(tmdb, downloads)
+            if len(now_files) != 1 or _file_stamp(root, now_files[0]) != raw_replace.get("file"):
+                change_state(coord, tmdb, replace=None)
+                raise RuntimeError(
+                    f"Waiting file for {describe(movie)} changed since the replacement download finished"
+                )
+        else:
+            manual_files = None
     # kept until Radarr is seen to have the file, on the Radarr sent the scan
     change_state(coord, tmdb, pending={"old": old, "at": time.time(), "url": url})
     try:
-        queued = radarr.downloaded_movies_scan(url, key, sonarr_sync.seen_by("radarr_downloads", folder))
+        queued = (
+            radarr.manual_import(url, key, manual_files)
+            if manual_files is not None
+            else radarr.downloaded_movies_scan(url, key, seen_folder)
+        )
     except (requests.HTTPError, radarr.RadarrKeyError) as e:
         # Radarr refused the scan (4xx), or it was never sent: nothing queued to check. A 5xx may have queued one
         if isinstance(e, radarr.RadarrKeyError) or (e.response is not None and e.response.status_code < 500):
@@ -892,8 +1009,17 @@ def after_download(thread: threading.Thread, movie: dict, downloads: Path, coord
     """Once the film's job is over, its file goes to Radarr at once, not at the next sync."""
     thread.join()
     with sonarr_sync.on_coordinator(coord):
-        if int(movie["tmdbId"]) in active_movies(coord):
+        tmdb = int(movie["tmdbId"])
+        if tmdb in active_movies(coord):
             return  # paused or waiting again: the next sync imports it once it is done
+        own = read_state(coord).get(str(tmdb)) or {}
+        files = waiting(tmdb, downloads)
+        if not files and not own.get("pending"):
+            _retire_replace_if_empty(coord, tmdb, downloads, own)
+            return
+        if len(files) == 1 and isinstance(own.get("replace"), dict) and not own["replace"].get("file"):
+            stamped = {**own["replace"], "file": _file_stamp(movie_root(tmdb, downloads), files[0])}
+            change_state(coord, tmdb, replace=stamped)
         url, key = radarr_setup(coord)
         if url:
             import_and_tell(movie, downloads, url, key, coord)
@@ -948,7 +1074,7 @@ def sync_movies(*, coordinator=None) -> int:
     try:
         with sonarr_sync.on_coordinator(coordinator) as coord:
             try:
-                missing = radarr.radarr_movies(url, key, missing=True)
+                all_movies = radarr.radarr_movies(url, key)
                 last_failure.pop("radarr", None)
             except (requests.RequestException, ValueError) as e:
                 why = radarr.radarr_failure(e)
@@ -958,18 +1084,54 @@ def sync_movies(*, coordinator=None) -> int:
                 last_failure["radarr"] = why
                 print(f"Movie sync stopped: {why}", flush=True)
                 return 1
-            return finish_imports(missing, url, key, coord)
+            state = read_state(coord)
+            due = [
+                m
+                for m in all_movies
+                if not m.get("hasFile")
+                or (
+                    isinstance(own := state.get(str(m.get("tmdbId"))), dict)
+                    and _active_replace(own, m, url) is not None
+                )
+            ]
+            return finish_imports(due, url, key, coord, snapshot=state)
     finally:
         sweep_lock.release()
 
 
-def finish_imports(missing: list[dict], url: str, key: str, coord) -> int:
+def finish_imports(missing: list[dict], url: str, key: str, coord, *, snapshot: dict | None = None) -> int:
     downloads = sonarr_sync._coord_downloads(coord)
     busy, failed = active_movies(coord), 0
     listed = {str(m.get("tmdbId")) for m in missing}
-    for tmdb, own in read_state(coord).items():
-        if tmdb not in listed and isinstance(own, dict) and own.get("pending"):
-            change_state(coord, int(tmdb), pending=None)  # Radarr has it now, or wants it no more: nothing to check
+    source = read_state(coord) if snapshot is None else snapshot
+    with starting_lock:
+        live_state = read_state(coord)
+        live_busy = active_movies(coord)
+        for tmdb, snap_own in source.items():
+            if not isinstance(snap_own, dict):
+                continue
+            live_own = live_state.get(tmdb)
+            if not isinstance(live_own, dict):
+                continue
+            if tmdb not in listed:
+                updates: dict[str, object] = {}
+                if snap_own.get("pending") and live_own.get("pending") == snap_own.get("pending"):
+                    updates["pending"] = None
+                if (
+                    snap_own.get("replace")
+                    and live_own.get("replace") == snap_own.get("replace")
+                    and int(tmdb) not in live_busy
+                ):
+                    updates["replace"] = None
+                if updates:
+                    change_state(coord, int(tmdb), **updates)
+            elif (
+                int(tmdb) not in live_busy
+                and isinstance(snap_own.get("replace"), dict)
+                and live_own.get("replace") == snap_own.get("replace")
+            ):
+                # A paused or restored replacement that later failed with no output retires its overwrite permission here.
+                _retire_replace_if_empty(coord, int(tmdb), downloads, live_own)
     for movie in missing:
         tmdb = movie.get("tmdbId")
         if not isinstance(tmdb, int) or tmdb in busy or not movie.get("id"):
@@ -997,22 +1159,50 @@ def setup_of(entry: dict) -> dict:
 
 
 def where(
-    movie: dict, own: dict, busy: set[int], downloads: Path, job_failed: tuple[float, str] | None = None
+    movie: dict,
+    own: dict,
+    busy: set[int],
+    downloads: Path,
+    job_failed: tuple[float, str] | None = None,
+    *,
+    url: str = "",
 ) -> tuple[str, str]:
     """(status, why): imported, downloading (or handed to Radarr), else missing; why, the last thing that went wrong,
     while it still counts: a file an import failed on waits for a Retry, not a download, and so does a download that
     failed before any video (`job_failed`, its newest job's), unless told since."""
     tmdb = int(movie["tmdbId"])
-    if movie.get("hasFile"):
-        return "imported", ""
+    norm_url = url.rstrip("/")
+    has_file = bool(movie.get("hasFile"))
     told = own.get("failed") or own.get("stopped") or {}
-    why = told.get("why") or ""
-    if job_failed and not (own.get("pending") or waiting(tmdb, downloads)) and job_failed[0] > (told.get("at") or 0):
-        why = job_failed[1]
+    current_file = (movie.get("movieFile") or {}).get("id") if has_file else None
+    replace = _active_replace(own, movie, norm_url)
+    replace_at = float(replace.get("at") or 0) if replace else 0.0
+    imported_at = float((own.get("imported") or {}).get("at") or 0)
+    active_pending = _active_pending(own, movie, norm_url)
+    has_waiting = bool(waiting(tmdb, downloads))
+    active_wait = bool(active_pending or (has_waiting and (not has_file or replace is not None)))
+    retired_failure = (
+        has_file
+        and current_file is not None
+        and told.get("old") is not None
+        and told.get("old") == current_file
+        and (not norm_url or (told.get("url") or "").rstrip("/") == norm_url)
+    )
+    why = (
+        told.get("why") or ""
+        if (not has_file or (replace is not None and float(told.get("at") or 0) >= replace_at) or retired_failure)
+        else ""
+    )
+    if job_failed and not active_wait:
+        since = max(float(told.get("at") or 0), imported_at if has_file else 0.0)
+        if job_failed[0] > since and (not has_file or (replace is not None and job_failed[0] >= replace_at)):
+            why = job_failed[1]
     # a scan Radarr may still be importing (its poll cut short) is no failure yet: the next sync checks it
-    fresh = time.time() - float((own.get("pending") or {}).get("at") or 0) <= sonarr_sync.IMPORT_WAIT
-    if tmdb in busy or tmdb in importing or fresh or ((own.get("pending") or waiting(tmdb, downloads)) and not why):
+    fresh = bool(active_pending and time.time() - float(active_pending.get("at") or 0) <= sonarr_sync.IMPORT_WAIT)
+    if tmdb in busy or tmdb in importing or fresh or (active_wait and not why):
         return "downloading", ""
+    if has_file:
+        return "imported", why
     return "missing", why
 
 
@@ -1045,7 +1235,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
             art = {i.get("coverType"): i.get("remoteUrl") for i in m.get("images") or [] if isinstance(i, dict)}
             entry = entries.get(m["tmdbId"]) or {}
             own = state.get(str(m["tmdbId"])) or {}
-            status, why = where(m, own, busy, downloads, job_failures.get(m["tmdbId"]))
+            status, why = where(m, own, busy, downloads, job_failures.get(m["tmdbId"]), url=url)
             out.append(
                 {
                     "tmdbId": m["tmdbId"],
@@ -1057,7 +1247,9 @@ def listing(url: str, key: str, coord) -> list[dict]:
                     "monitored": bool(m.get("monitored")),
                     "status": status,
                     "why": said(why, key),
-                    "waiting": bool(waiting(m["tmdbId"], downloads)),
+                    "waiting": bool(waiting(m["tmdbId"], downloads))
+                    if (not m.get("hasFile") or _active_replace(own, m, url) is not None)
+                    else False,
                     "setup": setup_of(entry),
                     "search": last_search(own, entry, config, m),
                 }
@@ -1115,19 +1307,37 @@ def picked_title(service: str, title: str | None, entry: dict, own: dict, movie:
     return find_film({"service": service, "title": title}, movie, bounded, params)["title"]
 
 
-def download_now(tmdb: int, coord, *, service: str | None = None, title: str | None = None) -> None:
+def download_now(
+    tmdb: int,
+    coord,
+    *,
+    service: str | None = None,
+    title: str | None = None,
+    replace: bool = False,
+    retry: bool = False,
+) -> None:
     """The movie downloaded now, asked for by hand: from the service picked, else from the best match on its ladder.
-    What waits for it is handed to Radarr instead."""
+    What waits for it is handed to Radarr instead. `replace=True` allows redownloading a movie already on disk;
+    `retry=True` restricts the call to retrying an existing waiting import."""
     with sonarr_sync.on_coordinator(coord) as coord:
         url, key = connected_radarr(coord)
+        norm_url = url.rstrip("/")
         movie, downloads = radarrs_movie(url, key, tmdb), sonarr_sync._coord_downloads(coord)
-        if movie.get("hasFile"):
+        own = read_state(coord).get(str(tmdb)) or {}
+        has_waiting = bool(waiting(tmdb, downloads))
+        had_file = bool(movie.get("hasFile"))
+        old_file = (movie.get("movieFile") or {}).get("id") if had_file else None
+        if had_file and not replace:
             raise NotNow(f"Radarr already has {describe(movie)}")
+        if had_file and old_file is None:
+            raise NotNow(f"Radarr did not report a file id for {describe(movie)}")
         if tmdb in active_movies(coord):
             raise NotNow(f"{describe(movie)} is downloading already")
-        own = read_state(coord).get(str(tmdb)) or {}
+        replace_rec = _active_replace(own, movie, norm_url)
+        pending_rec = _active_pending(own, movie, norm_url)
+        retry_waiting = bool(pending_rec is not None or (has_waiting and (not had_file or replace_rec is not None)))
         forgotten = dict.fromkeys(("failed", "stopped", "miss", "match"))  # all but failed: an older DownStream's
-        if waiting(tmdb, downloads) or own.get("pending"):
+        if retry_waiting:
             with importing_lock:
                 if tmdb in importing:
                     raise NotNow(f"{describe(movie)} is already being imported by Radarr")
@@ -1136,6 +1346,13 @@ def download_now(tmdb: int, coord, *, service: str | None = None, title: str | N
                 why = ((read_state(coord).get(str(tmdb)) or {}).get("failed") or {}).get("why")
                 raise NotNow(why or f"Radarr did not import {describe(movie)}")
             return
+        if retry:
+            raise NotNow(f"No download is waiting to import for {describe(movie)}")
+        if had_file and has_waiting:
+            raise NotNow(
+                f"An earlier download for {describe(movie)} is waiting in {movie_root(tmdb, downloads).name}; "
+                "clear it before redownloading"
+            )
         config = sonarr_sync.read_file(coord)
         entry = movie_entries(config).get(tmdb) or {}
         if service:
@@ -1144,18 +1361,30 @@ def download_now(tmdb: int, coord, *, service: str | None = None, title: str | N
             service, title_id = best_match(movie, coord)
         _, engine = sonarr_sync.resolve_worker(service, config, coordinator=coord)
         request = movie_request(entry, movie, service, title_id, config, downloads, engine)
-        if radarrs_movie(url, key, tmdb).get("hasFile"):
-            raise NotNow(f"Radarr already has {describe(movie)}")
+        latest_movie = radarrs_movie(url, key, tmdb)
+        if latest_movie.get("hasFile"):
+            if not replace or not had_file:
+                raise NotNow(f"Radarr already has {describe(movie)}")
+            latest_file = (latest_movie.get("movieFile") or {}).get("id")
+            if latest_file is None or latest_file != old_file:
+                raise NotNow(f"Radarr imported another file for {describe(movie)}")
+        started_at = time.time()
         with starting_lock:
             if tmdb in active_movies(coord):
                 raise NotNow(f"{describe(movie)} is downloading already")
             latest = read_state(coord).get(str(tmdb)) or {}
-            if waiting(tmdb, downloads) or latest.get("pending"):
+            if waiting(tmdb, downloads) or _active_pending(latest, latest_movie, norm_url) is not None:
                 raise NotNow(f"{describe(movie)} is already waiting to import into Radarr")
             thread = dispatch(request, coord)
-        if thread is None:
-            raise NotNow(f"{describe(movie)} can't start now: it is queued already, or no download has room")
-        change_state(coord, tmdb, **forgotten)  # forgotten once it starts: a refusal keeps it
+            if thread is None:
+                raise NotNow(f"{describe(movie)} can't start now: it is queued already, or no download has room")
+            change_state(
+                coord,
+                tmdb,
+                **forgotten,
+                pending=None,
+                replace={"old": old_file, "at": started_at, "url": norm_url} if replace and had_file else None,
+            )  # forgotten once it starts: a refusal keeps it
         follower = threading.Thread(target=after_download, args=(thread, movie, downloads, coord), daemon=True)
         follower.start()
         coord.track_sync_thread(follower)

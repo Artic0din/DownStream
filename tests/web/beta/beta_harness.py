@@ -278,11 +278,38 @@ class FakeSonarr:
             if m := re.fullmatch(rf"{re.escape(RADARR_URL)}/api/v3/movie/(\d+)", url):
                 found = next((x for x in self.radarr if x.get("id") == int(m[1])), None)
                 return response(url, found, 200) if found else response(url, {"message": "NotFound"}, 404)
+            if url == f"{RADARR_URL}/api/v3/manualimport":
+                folder = str((params or {}).get("folder") or "").rstrip("/")
+                local = self.downloads / folder.removeprefix("/radarr-dl").lstrip("/")
+                items = (
+                    [
+                        {
+                            "path": f"{folder}/{p.relative_to(local).as_posix()}",
+                            "folderName": local.name,
+                            "quality": {"quality": {"id": 19, "name": "WEBDL-1080p"}},
+                            "languages": [{"id": 1, "name": "English"}],
+                        }
+                        for p in sorted(local.rglob("*"))
+                        if p.is_file()
+                    ]
+                    if local.is_dir()
+                    else []
+                )
+                return response(url, items)
             if url == f"{RADARR_URL}/api/v3/command" and method.upper() == "POST":
                 if self.radarr_import_error:
                     return response(url, {"message": self.radarr_import_error}, 400)
+                body = json or {}
+                if body.get("name") == "ManualImport":
+                    for item in body.get("files") or []:
+                        movie = next((x for x in self.radarr if x.get("id") == item.get("movieId")), None)
+                        if movie is not None:
+                            old_id = int((movie.get("movieFile") or {}).get("id") or 900)
+                            movie["hasFile"] = True
+                            movie["movieFile"] = {"id": old_id + 1}
+                    return response(url, {"id": 77, "status": "completed"})
                 for movie in self.radarr:
-                    if not movie.get("hasFile") and f"radarr-{movie['tmdbId']}" in str((json or {}).get("path") or ""):
+                    if not movie.get("hasFile") and f"radarr-{movie['tmdbId']}" in str(body.get("path") or ""):
                         movie["hasFile"] = True
                         movie["movieFile"] = {"id": 900 + int(movie["id"])}
                 return response(url, {"id": 77, "status": "completed"})
