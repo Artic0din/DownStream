@@ -161,10 +161,10 @@ def test_a_refused_cookie_file_keeps_the_sheet_open_with_the_reason(downstream, 
     assert not list((tmp_path / "cookies").glob("*.txt"))
 
 
+@pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")
 @pytest.mark.parametrize("days", [0, 2])
 def test_a_refused_proxy_shows_in_melbourne_time(downstream, tmp_path, page: Page, days):
-    """The browser here is in Paris (TZ=Europe/Paris): 07:00 in Melbourne is the evening before there. Today it shows
-    as a time, before today as a day, each as Melbourne has it."""
+    """In a Melbourne browser, today shows as a time and earlier days show as a calendar date."""
     now = datetime.now(MELBOURNE)
     here = (now - timedelta(days=days)).replace(hour=7, minute=0, second=0, microsecond=0)
     server = downstream(configured(tmp_path))
@@ -213,7 +213,7 @@ def test_a_sign_in_waiting_on_a_device_shows_its_link_and_code(downstream, tmp_p
     )  # digits in columns
     expect(on_screen(sheet, "Waiting for approval")).to_be_visible()
     page.wait_for_function(
-        "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+        "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
     )  # faded in
     assert_accessible(page)
     sheet.get_by_role("button", name="Cancel").click()
@@ -1159,7 +1159,7 @@ def test_restoring_another_file_starts_afresh(downstream, tmp_path, page: Page):
     page.get_by_role("button", name="Restore From Backup").click()
     sheet = page.get_by_role("dialog")
     page.wait_for_function(
-        "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+        "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
     )  # opened
     groups = sheet.locator(".group")
     first, second = groups.nth(0).bounding_box(), groups.nth(1).bounding_box()
@@ -1649,7 +1649,7 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     expect(page.get_by_role("dialog").get_by_label("Range Priority", exact=True)).to_have_value("clear")
     expect(page.get_by_role("dialog").get_by_label("Download Options (--flag value)")).to_have_value("")
     page.wait_for_function(
-        "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+        "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
     )  # faded in
     assert_accessible(page)
 

@@ -104,11 +104,17 @@ Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
 class MaskAccessKey(logging.Filter):
-    """Mask the ``secret_key`` query parameter the SSE routes accept before access lines are stored."""
+    """Mask ``secret_key`` and other sensitive query parameters before access log lines are stored."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str) and "secret_key=" in record.msg:
-            record.msg = re.sub(r"secret_key=[^&\s]*", "secret_key=***", record.msg)
+        if isinstance(record.msg, str) and "?" in record.msg:
+            from downstream.downloader.core.utils.redact import redact_query_string
+
+            record.msg = re.sub(
+                r"\?([^\s\"]+)",
+                lambda m: f"?{redact_query_string(m.group(1))}",
+                record.msg,
+            )
         return True
 
 
@@ -653,18 +659,14 @@ def make_dashboard_auth_middleware(
     prefix_only: bool = False,
 ) -> Any:
     """Gate ``/api/dashboard/*`` behind ``serve.dashboard.key`` only (404 when disabled)."""
+    from downstream.downloader.core.api.auth_policy import authenticate_dashboard_request
 
     @web.middleware
     async def dashboard_auth(request: web.Request, handler: Handler) -> web.StreamResponse:
         if prefix_only and not request.path.startswith(DASHBOARD_PREFIX):
             return await handler(request)
-        expected = dashboard_key() if serve_cfg is None else dashboard_key(serve_cfg)
-        if not expected:
-            raise web.HTTPNotFound()
-        provided = request_secret_key(request)
-        if not provided or not hmac.compare_digest(provided, expected):
-            return web.json_response({"status": 401, "message": "Dashboard key is invalid."}, status=401)
-        return await handler(request)
+        effective_serve = _request_serve_map(request) if serve_cfg is None else serve_cfg
+        return await authenticate_dashboard_request(request, handler, serve=effective_serve)
 
     return dashboard_auth
 

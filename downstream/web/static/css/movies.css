@@ -1,5 +1,3 @@
 /* Movies (#132): the shelf of Series and the hero of a series' screens, for Radarr's movies. */
-@import url("series.css");
-@import url("detail.css");
 .hero + :is(.callout, [data-err]) { margin-top: var(--s5); } [data-setup] > .stack { margin-top: var(--s5); }
 :is([data-found], [data-setup]) > .fnote { margin-top: var(--s3); } [data-found] > .empty { padding-block: var(--s5); }

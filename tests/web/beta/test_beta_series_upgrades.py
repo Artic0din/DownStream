@@ -25,7 +25,7 @@ from beta_harness import (
 
 SLOW = 5_000  # a running check is read again every 1.5 s
 BETTER = "720p AVC SDR → 1080p AVC SDR"
-SETTLED = "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 BUSY = "A check of Sonarr is running: The Long Field. Try again once it ends."
 
 

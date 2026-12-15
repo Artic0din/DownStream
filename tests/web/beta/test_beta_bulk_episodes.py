@@ -18,7 +18,7 @@ from beta_harness import (
     with_files,
 )
 
-SETTLED = "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 ATVP_URL = SERIES[0][3]
 DSNP_URL = "https://disneyplus.com/series/harbor-lights"
 

@@ -8,6 +8,8 @@ atomically, eliminating torn stamp/payload reads under concurrent access.
 from __future__ import annotations
 
 import copy
+import logging
+import math
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
@@ -21,8 +23,18 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from downstream.migration import legacy_web_config_path, resolve_env, strip_legacy_web_keys
+from downstream.migration import LEGACY_ENV_ALIASES, legacy_web_config_path, resolve_env, strip_legacy_web_keys
 from downstream.web.files import PRIVATE, file_stamp, write_atomic
+
+log = logging.getLogger("downstream.web.config_store")
+
+_DICT_SECTIONS = frozenset({"settings", "auth", "defaults", "service_defaults", "series", "movies", "notifications"})
+_LIST_SECTIONS = frozenset({"tmdb_countries", "hidden_series", "quality_ladders"})
+
+
+class ConfigCorruptError(RuntimeError):
+    """Raised when a write is attempted while config.yaml on disk is malformed or has invalid section types."""
+
 
 T = TypeVar("T")
 
@@ -181,6 +193,33 @@ class ConfigSnapshot:
 EMPTY_SNAPSHOT = ConfigSnapshot()
 
 
+def _coerce_float(value: Any, default: float) -> float:
+    if isinstance(value, bool):
+        return float(default)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    return parsed if math.isfinite(parsed) else float(default)
+
+
+def _coerce_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return int(default)
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return int(default)
+
+
+def _coerce_timedelta_hours(value: Any, default: float) -> timedelta:
+    hours = _coerce_float(value, default)
+    try:
+        return timedelta(hours=hours)
+    except OverflowError:
+        return timedelta(hours=float(default))
+
+
 @dataclass(frozen=True)
 class SettingsSnapshot:
     """Derived runtime settings computed from a merged settings dictionary (deeply immutable)."""
@@ -201,29 +240,41 @@ class SettingsSnapshot:
     def from_settings(cls, settings: Mapping[str, Any], *, data_dir: Path) -> SettingsSnapshot:
         values = copy.deepcopy(dict(settings))
         debug = values.get("debug") in (True, "true", "on", 1)
-        sonarr_url = str(values["sonarr_url"]).rstrip("/")
-        sonarr_headers = {"X-Api-Key": str(values["sonarr_api_key"])}
-        downloads = Path(str(values["downloads"]) or data_dir / "downloads")
+        sonarr_url = str(values.get("sonarr_url") or "").rstrip("/")
+        sonarr_headers = {"X-Api-Key": str(values.get("sonarr_api_key") or "")}
+        downloads_raw = values.get("downloads")
+        downloads = Path(
+            str(downloads_raw)
+            if isinstance(downloads_raw, (str, os.PathLike)) and str(downloads_raw)
+            else data_dir / "downloads"
+        )
         try:
-            tz = ZoneInfo(str(values["timezone"]))
-        except (KeyError, ValueError):
+            tz = ZoneInfo(str(values.get("timezone") or ""))
+        except (KeyError, ValueError, TypeError, OSError):
             tz = ZoneInfo("Australia/Melbourne")
-        late_after = timedelta(hours=float(values["late_warning_hours"]))
-        auto_days = float(values["auto_days"])
-        runs_keep = int(values["history_keep"])
-        runs_max_days = int(values["history_days"])
+        late_after = _coerce_timedelta_hours(values.get("late_warning_hours"), SETTINGS_DEFAULTS["late_warning_hours"])
+        auto_days = _coerce_float(values.get("auto_days"), SETTINGS_DEFAULTS["auto_days"])
+        runs_keep = _coerce_int(values.get("history_keep"), SETTINGS_DEFAULTS["history_keep"])
+        runs_max_days = _coerce_int(values.get("history_days"), SETTINGS_DEFAULTS["history_days"])
         sonarrs: dict[str, dict[str, Any]] = {}
-        for item in values.get("sonarrs") or []:
-            sonarrs[item["name"]] = {
-                "name": item["name"],
-                "url": str(item.get("url") or "").rstrip("/"),
-                "api_key": str(item.get("api_key") or ""),
-                "downloads": str(item.get("downloads") or ""),
-                "quality_ladder": str(item.get("quality_ladder") or ""),
-                "download_only": item.get("download_only"),
-                "library_sonarr_root": str(item.get("library_sonarr_root") or ""),
-                "library_local_root": str(item.get("library_local_root") or ""),
-            }
+        raw_sonarrs = values.get("sonarrs")
+        if isinstance(raw_sonarrs, (list, tuple)):
+            for item in raw_sonarrs:
+                if not isinstance(item, Mapping):
+                    continue
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                sonarrs[name] = {
+                    "name": name,
+                    "url": str(item.get("url") or "").rstrip("/"),
+                    "api_key": str(item.get("api_key") or ""),
+                    "downloads": str(item.get("downloads") or ""),
+                    "quality_ladder": str(item.get("quality_ladder") or ""),
+                    "download_only": item.get("download_only"),
+                    "library_sonarr_root": str(item.get("library_sonarr_root") or ""),
+                    "library_local_root": str(item.get("library_local_root") or ""),
+                }
         return cls(
             values=_freeze_value(values),
             debug=debug,
@@ -264,7 +315,7 @@ class ConfigStore:
         self._config_path = config_path
         self._data_dir = data_dir
         self._resolve_read_path = resolve_read_path or default_resolve_read_path
-        self._env_getter = env_getter or os.environ.get
+        self._custom_env_getter = env_getter
         self._on_external_reload = on_external_reload
         self._on_write = on_write
         self._ladders_fn = ladders_fn
@@ -274,9 +325,37 @@ class ConfigStore:
         self._generation: int = 0
         self._applied_generation: int = 0
         self._observed_missing: bool = False
+        self._bad_stamp: ConfigStamp = ()
+        self._corrupt_stamp: ConfigStamp = ()
+        self._last_read_error: str | None = None
+        self._last_error: str | None = None
         self._snapshot: ConfigSnapshot = EMPTY_SNAPSHOT
         self._settings: SettingsSnapshot | None = None
         self._settings_generation: int = -1
+
+    @property
+    def load_error(self) -> str | None:
+        """Return the active error when config.yaml on disk is unreadable, unparseable, or has wrong section types."""
+        try:
+            _, stamp = self._current_disk_stamp(self.config_path())
+        except OSError as exc:
+            return f"config.yaml could not be read ({type(exc).__name__})"
+        with self._cache_lock:
+            if self._last_read_error is not None:
+                return self._last_read_error
+            if stamp and stamp in (self._bad_stamp, self._corrupt_stamp):
+                return self._last_error or "config.yaml has invalid structure"
+            return None
+
+    def _resolve_setting_env(self, canonical: str) -> str | None:
+        if self._custom_env_getter is None:
+            return resolve_env(canonical) or None
+        if val := self._custom_env_getter(canonical):
+            return val
+        for alias in LEGACY_ENV_ALIASES.get(canonical, ()):
+            if val := self._custom_env_getter(alias):
+                return val
+        return None
 
     def config_path(self) -> Path:
         return self._config_path() if callable(self._config_path) else self._config_path
@@ -313,6 +392,10 @@ class ConfigStore:
         with self._cache_lock:
             self._generation += 1
             self._observed_missing = False
+            self._bad_stamp = ()
+            self._corrupt_stamp = ()
+            self._last_read_error = None
+            self._last_error = None
             self._snapshot = ConfigSnapshot(generation=self._generation)
 
     def _current_disk_stamp(self, canonical: Path) -> tuple[Path, ConfigStamp]:
@@ -348,14 +431,21 @@ class ConfigStore:
         """
         for _ in range(8):
             canonical = self.config_path()
-            source, stamp = self._current_disk_stamp(canonical)
+            try:
+                source, stamp = self._current_disk_stamp(canonical)
+            except OSError as exc:
+                err_label = type(exc).__name__
+                log.warning("Could not stat config %s (%s)", canonical, err_label)
+                with self._cache_lock:
+                    self._last_read_error = f"config.yaml could not be read ({err_label})"
+                    return self._snapshot
 
             with self._cache_lock:
                 cached = self._snapshot
                 seen_gen = self._generation
-                if stamp and cached.stamp == stamp:
+                if stamp and (cached.stamp == stamp or self._bad_stamp == stamp) and self._last_read_error is None:
                     return cached
-                if not stamp and not cached.stamp:
+                if not stamp and not cached.stamp and self._last_read_error is None:
                     self._observed_missing = True
                     return cached
 
@@ -366,18 +456,60 @@ class ConfigStore:
                 except FileNotFoundError:
                     stamp = ()
                     parsed: dict[str, Any] = {}
+                except UnicodeDecodeError as exc:
+                    err_label = type(exc).__name__
+                    log.warning("Could not decode config %s as UTF-8 (%s)", source, err_label)
+                    with self._cache_lock:
+                        self._bad_stamp = stamp
+                        self._last_read_error = None
+                        self._last_error = f"config.yaml could not be decoded ({err_label})"
+                        return self._snapshot
+                except OSError as exc:
+                    # Transient permission/IO errors are not cached against the file stamp so chmod recovery works,
+                    # but _last_read_error still blocks destructive writes and first-run setup until a read succeeds.
+                    err_label = type(exc).__name__
+                    log.warning("Could not read config %s (%s)", source, err_label)
+                    with self._cache_lock:
+                        self._last_read_error = f"config.yaml could not be read ({err_label})"
+                        return self._snapshot
                 else:
                     if post_stamp != stamp:
                         continue  # File changed mid-read; re-read cleanly.
-                    loaded = yaml.load(text, Loader=YAML_LOADER)  # nosec B506 - YAML_LOADER is CSafeLoader/SafeLoader
+                    try:
+                        loaded = yaml.load(text, Loader=YAML_LOADER)  # nosec B506 - YAML_LOADER is CSafeLoader/SafeLoader
+                    except (yaml.YAMLError, ValueError, KeyError, IndexError, AttributeError) as exc:
+                        err_label = type(exc).__name__
+                        log.warning("Ignoring malformed YAML in %s (%s)", source, err_label)
+                        with self._cache_lock:
+                            self._bad_stamp = stamp
+                            self._last_read_error = None
+                            self._last_error = f"config.yaml could not be parsed ({err_label})"
+                            return self._snapshot
+                    if loaded is not None and not isinstance(loaded, dict):
+                        log.warning("Ignoring non-mapping YAML root in %s (%s)", source, type(loaded).__name__)
+                        with self._cache_lock:
+                            self._bad_stamp = stamp
+                            self._last_read_error = None
+                            self._last_error = f"Expected YAML mapping, got {type(loaded).__name__}"
+                            return self._snapshot
                     parsed = loaded if isinstance(loaded, dict) else {}
             else:
                 parsed = {}
 
+            has_corrupt_sections = any(
+                (k in _DICT_SECTIONS and v is not None and not isinstance(v, dict))
+                or (k in _LIST_SECTIONS and v is not None and not isinstance(v, list))
+                for k, v in parsed.items()
+            )
+
             edited = False
             with self._cache_lock:
                 if self._generation != seen_gen:
-                    if stamp and self._snapshot.stamp == stamp:
+                    if (
+                        stamp
+                        and (self._snapshot.stamp == stamp or self._bad_stamp == stamp)
+                        and self._last_read_error is None
+                    ):
                         return self._snapshot
                     _, disk_stamp = self._current_disk_stamp(self.config_path())
                     if disk_stamp != stamp:
@@ -388,8 +520,15 @@ class ConfigStore:
                         continue
 
                 before = self._snapshot.stamp
-                edited = (bool(before) and stamp != before) or (self._observed_missing and bool(stamp))
+                had_prior_error = bool(self._bad_stamp or self._corrupt_stamp or self._last_read_error is not None)
+                edited = (bool(before) and stamp != before) or (
+                    (self._observed_missing or had_prior_error) and bool(stamp)
+                )
                 self._observed_missing = not stamp
+                self._bad_stamp = ()
+                self._corrupt_stamp = stamp if has_corrupt_sections else ()
+                self._last_read_error = None
+                self._last_error = "config.yaml contains invalid section types" if has_corrupt_sections else None
                 self._generation += 1
                 gen = self._generation
                 new_snapshot = ConfigSnapshot(
@@ -430,8 +569,11 @@ class ConfigStore:
     def load_settings(self, config: Mapping[str, Any] | None = None) -> dict[str, Any]:
         raw = self.read_copy() if config is None else dict(config)
         cleaned = strip_legacy_web_keys(raw) if isinstance(raw, dict) else {}
-        from_env = {k: val for k, env_name in SETTINGS_FROM_ENV.items() if (val := self._env_getter(env_name))}
-        own = {k: v for k, v in (cleaned.get("settings") or {}).items() if v not in (None, "")}
+        from_env = {k: val for k, env_name in SETTINGS_FROM_ENV.items() if (val := self._resolve_setting_env(env_name))}
+        raw_settings = cleaned.get("settings")
+        own = (
+            {k: v for k, v in raw_settings.items() if v not in (None, "")} if isinstance(raw_settings, Mapping) else {}
+        )
         return {**SETTINGS_DEFAULTS, **from_env, **own}
 
     def settings_snapshot(self, config: Mapping[str, Any] | None = None) -> SettingsSnapshot:
@@ -467,18 +609,29 @@ class ConfigStore:
         config = self.read_copy()
         ladders_resolver = ladders_fn or self._ladders_fn
         quality_ladders = (
-            ladders_resolver(config) if ladders_resolver is not None else (config.get("quality_ladders") or [])
+            ladders_resolver(config)
+            if ladders_resolver is not None
+            else (config.get("quality_ladders") if isinstance(config.get("quality_ladders"), list) else [])
         )
+
+        def _as_dict(key: str) -> dict[str, Any]:
+            val = config.get(key)
+            return val if isinstance(val, dict) else {}
+
+        tmdb_countries = config.get("tmdb_countries")
+        hidden_series = config.get("hidden_series")
         return {
-            "settings": config.get("settings") or {},
-            "auth": config.get("auth") or {},
-            "defaults": config.get("defaults") or {},
-            "service_defaults": config.get("service_defaults") or {},
-            "series": config.get("series") or {},
-            "movies": config.get("movies") or {},  # kept through every save of the page, as series are
-            "notifications": config.get("notifications") or {},
-            "tmdb_countries": config.get("tmdb_countries") or [self.load_settings(config)["country"]],
-            "hidden_series": config.get("hidden_series") or [],
+            "settings": _as_dict("settings"),
+            "auth": _as_dict("auth"),
+            "defaults": _as_dict("defaults"),
+            "service_defaults": _as_dict("service_defaults"),
+            "series": _as_dict("series"),
+            "movies": _as_dict("movies"),  # kept through every save of the page, as series are
+            "notifications": _as_dict("notifications"),
+            "tmdb_countries": tmdb_countries
+            if isinstance(tmdb_countries, list) and tmdb_countries
+            else [self.load_settings(config)["country"]],
+            "hidden_series": hidden_series if isinstance(hidden_series, list) else [],
             "quality_ladders": quality_ladders,
         }
 
@@ -498,6 +651,21 @@ class ConfigStore:
             data_dir=self.data_dir(),
         )
         target = self.config_path()
+        # Re-probe disk state first so transient read failures recover if fixed, while unreadable/corrupt files are never overwritten.
+        self.snapshot()
+        try:
+            _, disk_stamp = self._current_disk_stamp(target)
+        except OSError as exc:
+            raise ConfigCorruptError(
+                f"Refusing to overwrite unreadable config.yaml ({type(exc).__name__}); fix permissions first."
+            ) from None
+        with self._cache_lock:
+            if self._last_read_error is not None or (
+                disk_stamp and disk_stamp in (self._bad_stamp, self._corrupt_stamp)
+            ):
+                raise ConfigCorruptError(
+                    "Refusing to overwrite unreadable or malformed config.yaml; fix the file on disk first."
+                )
         dump = (
             serializer(target, committed_data)
             if serializer is not None
@@ -517,6 +685,10 @@ class ConfigStore:
             self._generation += 1
             gen = self._generation
             self._observed_missing = False
+            self._bad_stamp = ()
+            self._corrupt_stamp = ()
+            self._last_read_error = None
+            self._last_error = None
             self._snapshot = ConfigSnapshot(
                 source=target if committed_stamp != ("__written__", (0, 0, 0)) else None,
                 stamp=committed_stamp,

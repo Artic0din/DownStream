@@ -1,0 +1,307 @@
+"""Browser security tests (#308): strict CSP enforcement without UI violations, plus DOM XSS sink escaping."""
+
+import json
+import re
+
+from playwright.sync_api import Page, expect
+
+from beta_harness import (
+    FAILED_RUN,
+    configured,
+    on_screen,
+    seed_downloads,
+)
+
+SKIPPED_TRANSITION = "Transition was skipped. New ViewTransition started"
+
+
+def _install_csp_collector(page: Page) -> list[str]:
+    errors: list[str] = []
+
+    def on_error(err) -> None:
+        text = str(err)
+        if SKIPPED_TRANSITION not in text:
+            errors.append(text)
+
+    page.on("pageerror", on_error)
+    page.add_init_script(
+        """
+        window.__cspViolations = [];
+        document.addEventListener('securitypolicyviolation', e => {
+            window.__cspViolations.push({
+                violatedDirective: e.violatedDirective,
+                effectiveDirective: e.effectiveDirective,
+                blockedURI: e.blockedURI,
+                sourceFile: e.sourceFile,
+                lineNumber: e.lineNumber,
+            });
+        });
+        """
+    )
+    return errors
+
+
+def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstream, tmp_path, page: Page):
+    page_errors = _install_csp_collector(page)
+    art_url = "http://art.test/fanart.svg"
+    page.route(
+        art_url,
+        lambda route: route.fulfill(
+            body='<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#1d3557"/></svg>',
+            content_type="image/svg+xml",
+        ),
+    )
+    server = downstream(configured(tmp_path))
+    seed_downloads(server.data)
+    server.sonarr.changed[1] = {
+        "images": [
+            {"coverType": "fanart", "remoteUrl": art_url},
+            {"coverType": "poster", "remoteUrl": art_url},
+        ]
+    }
+    server.log_in(page)
+
+    with page.expect_response(re.compile(r"/api/runs/live$")):
+        page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    page.wait_for_function("() => navigator.serviceWorker.getRegistrations().then(r => r.length > 0)")
+
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.get_by_role("heading", name="Harbor Lights", exact=True)).to_be_visible()
+
+    page.goto(f"{server.url}/#/downloads/log/{FAILED_RUN}")
+    page.get_by_role("button", name="View Details").click()
+    expect(page.locator(f"#log-{FAILED_RUN}")).to_contain_text("session expired")
+
+    for route, heading in (
+        ("settings/quality", "Quality"),
+        ("services", "Services"),
+        ("inbox", "Inbox"),
+        ("settings", "Settings"),
+    ):
+        page.goto(f"{server.url}/#/{route}")
+        expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+
+    violations = page.evaluate("() => window.__cspViolations")
+    assert violations == [], f"Unexpected CSP violations during normal UI navigation: {violations}"
+    assert page_errors == [], f"Unexpected page errors during normal UI navigation: {page_errors}"
+
+    result = page.evaluate(
+        """() => new Promise(resolve => {
+            window.__cspViolations = [];
+            window.__cspBypass = false;
+            window.__inlineHandlerBypass = false;
+            window.__evalBypass = false;
+            const s = document.createElement('script');
+            s.textContent = 'window.__cspBypass = true;';
+            document.body.appendChild(s);
+            const st = document.createElement('style');
+            st.textContent = 'body { outline: 1px solid red; }';
+            document.body.appendChild(st);
+            const img = document.createElement('img');
+            img.setAttribute('onerror', 'window.__inlineHandlerBypass = true;');
+            img.src = '/nonexistent-csp-probe.png';
+            document.body.appendChild(img);
+            setTimeout(() => {
+                let evalBlocked = false;
+                try {
+                    new Function('window.__evalBypass = true;')();
+                } catch {
+                    evalBlocked = true;
+                }
+                resolve({
+                    cspBypass: window.__cspBypass,
+                    inlineHandlerBypass: window.__inlineHandlerBypass,
+                    evalBypass: window.__evalBypass,
+                    evalBlocked,
+                });
+            }, 0);
+        })"""
+    )
+    assert result["cspBypass"] is False
+    assert result["inlineHandlerBypass"] is False
+    assert result["evalBypass"] is False
+    assert result["evalBlocked"] is True
+
+    page.wait_for_function(
+        """() => {
+            const dirs = new Set(window.__cspViolations.map(v => v.effectiveDirective || v.violatedDirective || ''));
+            return [...dirs].some(d => d.startsWith('script-src-elem') || d === 'script-src')
+                && dirs.has('script-src-attr')
+                && dirs.has('style-src-elem');
+        }"""
+    )
+
+
+def test_img_helper_restricts_src_to_http_https_or_root_relative(downstream, tmp_path, page: Page):
+    page_errors = _install_csp_collector(page)
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+
+    results = page.evaluate(
+        """async () => {
+            const { img } = await import('app');
+            return {
+                js: img('javascript:alert(1)'),
+                data: img('data:image/svg+xml,<svg onload=alert(1)>'),
+                protoRel: img('//evil.test/x.png'),
+                backslashRel: img('/\\\\evil.test/x.png'),
+                https: img('https://art.test/p.jpg', 'Poster'),
+                http: img('http://art.test/p.jpg'),
+                rootRel: img('/icon-32.png'),
+            };
+        }"""
+    )
+    assert results["js"] == ""
+    assert results["data"] == ""
+    assert results["protoRel"] == ""
+    assert results["backslashRel"] == ""
+    assert results["https"] == '<img src="https://art.test/p.jpg" alt="Poster">'
+    assert results["http"] == '<img src="http://art.test/p.jpg" alt="">'
+    assert results["rootRel"] == '<img src="/icon-32.png" alt="">'
+    assert page.evaluate("() => window.__cspViolations") == []
+    assert page_errors == []
+
+
+def test_downloads_stage_escapes_prompt_and_approval_keys(downstream, tmp_path, page: Page):
+    page_errors = _install_csp_collector(page)
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+
+    bad_prompt_id = '"><img class="xss-probe" src="x">'
+    bad_run_id = '"><svg class="xss-probe"></svg>'
+    bad_series = '<b class="xss-probe">Hostile Series</b>'
+    bad_prompt_text = '<em class="xss-probe">Enter the 6-digit code</em>'
+    live_runs = [
+        {
+            "id": "run-ask-1",
+            "series": bad_series,
+            "tvdbId": 900001,
+            "sxxeyy": "S01E03",
+            "title": "Episode 3",
+            "service": "ATVP",
+            "kind": "auto",
+            "started": "2026-12-05T09:00:00+00:00",
+            "outcome": "running",
+            "step": "downloading",
+            "prompt": {
+                "id": bad_prompt_id,
+                "service": "ATVP",
+                "text": bad_prompt_text,
+            },
+        },
+        {
+            "id": bad_run_id,
+            "series": "Harbor Lights",
+            "tvdbId": 900001,
+            "sxxeyy": "S01E04",
+            "title": "Episode 4",
+            "service": "ATVP",
+            "kind": "auto",
+            "started": "2026-12-05T09:05:00+00:00",
+            "outcome": "running",
+            "step": "downloading",
+        },
+    ]
+
+    page.route(
+        re.compile(r"/api/runs(\?.*)?$"),
+        lambda route: route.fulfill(status=200, body=json.dumps(live_runs), content_type="application/json"),
+    )
+    page.route(
+        re.compile(r"/api/busy(\?.*)?$"),
+        lambda route: route.fulfill(
+            status=200,
+            body=json.dumps(
+                {
+                    "approvals": [{"run": bad_run_id, "service": "ATVP", "message": "Approve on device"}],
+                    "audio_questions": 0,
+                }
+            ),
+            content_type="application/json",
+        ),
+    )
+    page.route(
+        re.compile(r"/api/runs/live$"),
+        lambda route: route.fulfill(
+            status=200,
+            body=f"data: {json.dumps(live_runs)}\n\n",
+            content_type="text/event-stream",
+        ),
+    )
+
+    page.goto(f"{server.url}/#/downloads")
+    expect(on_screen(page, bad_prompt_text)).to_be_visible()
+    expect(on_screen(page, "Approve on device")).to_be_visible()
+
+    assert page.locator(".xss-probe").count() == 0
+    ask_heading = page.locator("section.stage.ask h2", has_text=bad_prompt_text)
+    assert ask_heading.get_attribute("id") == f"q-{bad_prompt_id}"
+    ask_input = page.locator('form[data-answer="run-ask-1"] input[name="answer"]')
+    assert ask_input.get_attribute("aria-labelledby") == f"q-{bad_prompt_id}"
+    assert page.evaluate("() => window.__cspViolations") == []
+    assert page_errors == []
+
+
+def test_quality_step_label_and_inputs_escape_untrusted_values(downstream, tmp_path, page: Page):
+    page_errors = _install_csp_collector(page)
+    config = configured(tmp_path)
+    bad_codec = '<img class="xss-probe" src="x">'
+    bad_range = '<span class="xss-probe">HDR</span>'
+    config["settings"]["upgrade_check_days"] = '7" data-xss-probe="1'
+    config["quality_ladders"] = [
+        {
+            "name": "Custom Ladder",
+            "steps": [{"min": 1080, "max": 1080, "codec": bad_codec, "range": bad_range}],
+        }
+    ]
+    server = downstream(config)
+    server.log_in(page)
+
+    page.goto(f"{server.url}/#/settings/quality")
+    expect(page.get_by_role("heading", name="Quality", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Custom Ladder", exact=True)).to_be_visible()
+    assert page.locator(".xss-probe").count() == 0
+    assert page.locator("[data-xss-probe]").count() == 0
+    expect(page.locator(".rungs li")).to_contain_text(bad_codec)
+
+    page.goto(f"{server.url}/#/settings/quality/0")
+    expect(page.get_by_role("heading", name="Custom Ladder", exact=True)).to_be_visible()
+    assert page.locator(".xss-probe").count() == 0
+    expect(page.locator(".step-t .s")).to_contain_text(bad_codec)
+    assert page.evaluate("() => window.__cspViolations") == []
+    assert page_errors == []
+
+
+def test_detail_sonarr_link_rejects_non_http_schemes_and_encodes_slug(downstream, tmp_path, page: Page):
+    page_errors = _install_csp_collector(page)
+    config = configured(tmp_path)
+    config["settings"]["sonarr_public_url"] = "javascript:alert(1)"
+    server = downstream(config)
+    server.sonarr.changed[1] = {"monitored": False, "titleSlug": 'harbor-lights" onclick="window.__xss=1'}
+    server.log_in(page)
+
+    page.goto(f"{server.url}/#/series/900001")
+    expect(on_screen(page, "Not Monitored in Sonarr")).to_be_visible()
+    expect(page.get_by_role("link", name="Open in Sonarr")).to_have_count(0)
+    assert page.locator('a[href^="javascript:"]').count() == 0
+
+    cfg = server.config()
+    cfg["settings"]["sonarr_public_url"] = "https://sonarr.example.com/"
+    server.web.write_config(cfg)
+
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    page.goto(f"{server.url}/#/series/900001")
+    expect(on_screen(page, "Not Monitored in Sonarr")).to_be_visible()
+    link = page.get_by_role("link", name="Open in Sonarr")
+    expect(link).to_be_visible()
+    assert link.get_attribute("onclick") is None
+    assert (
+        link.get_attribute("href")
+        == "https://sonarr.example.com/series/harbor-lights%22%20onclick%3D%22window.__xss%3D1"
+    )
+    assert page.evaluate("() => window.__cspViolations") == []
+    assert page_errors == []

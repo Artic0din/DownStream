@@ -11,8 +11,8 @@ const n = (v, cls = '') => `<td class="num ${cls} ${v ? '' : 'z'}">${v}</td>`;  
 const share = (w, most) => `<div class="sbar" aria-hidden="true" style="--w:${most ? 100 * (w.downloaded + w.failed + w.kept) / most : 0}%">${
   [['ok', w.downloaded], ['bad', w.failed], ['warn', w.kept]].filter(([, v]) => v).map(([c, v]) => `<i class="${c}" style="flex:${v}"></i>`).join('')}</div>`;
 const key = (cls, word) => `<span class="hk"><span class="sw ${cls}" aria-hidden="true"></span>${word}</span>`;
-// A week starts on its Monday where the user is (stats_of): noon UTC of that date is the same date in Melbourne
-const monday = w => day(`${w.start}T12:00:00Z`, { day: 'numeric', month: 'short' });
+// A week starts on its Monday (stats_of); format its YYYY-MM-DD in UTC so local offsets never shift the date
+const monday = w => day(`${w.start}T12:00:00Z`, { timeZone: 'UTC', day: 'numeric', month: 'short' });
 
 function stats(St) {
   if (!St.since) return `${head}${empty('down', 'No Downloads Yet', 'Stats add up the download history once episodes have downloaded.')}`;

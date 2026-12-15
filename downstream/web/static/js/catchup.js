@@ -85,12 +85,16 @@ export function render(root) {
   let checking = 0;
   const check = () => {
     if (checking || !sent.size || !root.isConnected) return;
-    checking = setTimeout(() => api('/api/runs').then(cards => {
-      const of = ([id, job]) => cards.filter(c => c.batch === job && c.episodeId === id && !c.instance);  // a try before may have left its card
-      const over = [...sent].filter(s => of(s).length && !of(s).some(c => c.outcome === 'running'));
-      over.forEach(([id]) => sent.delete(id));
-      if (over.length && root.isConnected) items ? load(false, true) : stale = true;
-    }, () => {}).finally(() => { checking = 0; check(); }), 2000);
+    checking = setTimeout(() => {
+      if (!root.isConnected) { checking = 0; return; }
+      api('/api/runs').then(cards => {
+        if (!root.isConnected) return;
+        const of = ([id, job]) => cards.filter(c => c.batch === job && c.episodeId === id && !c.instance);  // a try before may have left its card
+        const over = [...sent].filter(s => of(s).length && !of(s).some(c => c.outcome === 'running'));
+        over.forEach(([id]) => sent.delete(id));
+        if (over.length) items ? load(false, true) : stale = true;
+      }, () => {}).finally(() => { checking = 0; check(); });
+    }, 2000);
   };
   filter.addEventListener('change', () => { days = filter.value; sel.clear(); load(true); });
   root.addEventListener('change', e => {
@@ -127,5 +131,5 @@ export function render(root) {
     });
   });
   (S ? Promise.resolve() : state().catch(() => {})).then(() => root.isConnected && load());  // the series' art, from /api/state
-  return stop;
+  return () => { stop(); clearTimeout(checking); checking = 0; };
 }

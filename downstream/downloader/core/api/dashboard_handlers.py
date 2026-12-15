@@ -14,7 +14,7 @@ from aiohttp import web
 
 from downstream.downloader.core.api import auth_policy, job_handlers, service_catalogue
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.http import CORS_HEADERS, _poll_cursor, _since, api_handler, request_engine
+from downstream.downloader.core.api.http import _poll_cursor, _since, api_handler, cors_headers_for, request_engine
 from downstream.downloader.core.api.key_policy import KeyPolicy, api_keys, named_services
 from downstream.downloader.core.binaries import binary_version
 from downstream.downloader.core.config import config
@@ -428,7 +428,7 @@ async def dashboard_events_handler(request: web.Request) -> web.StreamResponse:
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
-            **CORS_HEADERS,
+            **cors_headers_for(request),
         }
     )
     await response.prepare(request)

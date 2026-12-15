@@ -49,12 +49,14 @@ def test_the_app_installs_and_its_worker_replaces_the_retired_one_caching_nothin
     expect(screen.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
     wait_until(lambda: bool(retired))
     # the retired worker installs, then takes itself away: nothing controls the page
-    screen.wait_for_function("navigator.serviceWorker.getRegistrations().then(r => r.length === 0)")
+    screen.wait_for_function("() => navigator.serviceWorker.getRegistrations().then(r => r.length === 0)")
     screen.context.unroute("**/sw.js")
     api = []
     screen.on("response", lambda r: api.append(r) if "/api/" in r.url else None)
     screen.reload()
-    screen.wait_for_function("navigator.serviceWorker.controller?.scriptURL.endsWith('/sw.js')")  # the new one claims
+    screen.wait_for_function(
+        "() => navigator.serviceWorker.controller?.scriptURL.endsWith('/sw.js')"
+    )  # the new one claims
     screen.reload()  # now under the worker: every request still goes to the server
     expect(screen.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
     assert screen.evaluate("navigator.serviceWorker.controller.scriptURL").endswith("/sw.js")
@@ -323,7 +325,7 @@ def test_unchanged_inbox_refresh_keeps_focus_and_inflight_save_keeps_newer_edits
     save_btn = messages.get_by_role("button", name="Save")
     expect(save_btn).to_be_enabled()
     save_btn.click()
-    page.wait_for_function("typeof window.__releasePut === 'function'")
+    page.wait_for_function("() => typeof window.__releasePut === 'function'")
 
     messages.get_by_role("switch", name="Low Disk Space").click()
     page.evaluate("window.__releasePut()")

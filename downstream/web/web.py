@@ -81,7 +81,7 @@ from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import (
     sync as sonarr_sync,
 )  # the schedule shows the very downloads the sync will ask for
-from downstream.web.config_store import ConfigStore, _freeze_value
+from downstream.web.config_store import ConfigCorruptError, ConfigStore, _freeze_value
 from downstream.web.coordinator import DEFAULT_ASKED_AT_ONCE, AudioPass, JobCoordinator, StartReservation
 
 HERE = Path(__file__).parent
@@ -1589,10 +1589,11 @@ def _apply_config_settings(config: dict) -> None:
     }
     loaded = sonarr_sync.load_settings(config)
     new_main = (str(loaded["sonarr_url"]).rstrip("/"), str(loaded["sonarr_api_key"]))
+    raw_sonarrs = loaded.get("sonarrs")
     new_others = {
         item["name"]: (str(item.get("url") or "").rstrip("/"), str(item.get("api_key") or ""))
-        for item in loaded.get("sonarrs") or []
-        if isinstance(item, Mapping) and item.get("name")
+        for item in (raw_sonarrs if isinstance(raw_sonarrs, (list, tuple)) else ())
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str) and item.get("name")
     }
     invalidated = [name for name, conn in prev_others.items() if new_others.get(name) != conn]
     expire_ui: list[str] = []
@@ -1753,22 +1754,35 @@ def broadcast_next(config: dict, now: datetime, coordinator: JobCoordinator | No
     return out
 
 
-page_cache: tuple[tuple, dict[str, str], str] = ((), {}, "")
+page_cache: tuple[tuple, dict[str, str], str, str] = ((), {}, "", "")
 
 
-def page_build() -> tuple[dict[str, str], str]:
-    """Each page file's version (its content's hash), and index.html with each stylesheet and script at an address of
-    its version (app.css?v=…): an app on a phone that kept the old ones (iOS does, whatever no-cache says) gets the new
-    ones with the new page. The import map sends "app" and every page file, /js/<name>.js and /css/<name>.css, to its
-    version's address too: a screen loaded on demand is the current one, a screen that imports "./app.js" gets the
-    page's own shell, and the shell finds a screen's own stylesheet there (import.meta.resolve)."""
+def _csp_header(*extra_script_sources: str) -> str:
+    script_src = " ".join(["'self'", *extra_script_sources])
+    return (
+        f"default-src 'self'; "
+        f"script-src {script_src}; "
+        f"style-src 'self' 'unsafe-inline'; "
+        f"style-src-elem 'self'; "
+        f"style-src-attr 'unsafe-inline'; "
+        f"connect-src 'self'; "
+        f"img-src 'self' https: http:; "
+        f"frame-ancestors 'none'; "
+        f"object-src 'none'; "
+        f"base-uri 'self'; "
+        f"form-action 'self'"
+    )
+
+
+def _build_page() -> tuple[dict[str, str], str, str]:
     global page_cache
     files = [
         HERE / "static" / "index.html",
         *(HERE / "static" / p.lstrip("/") for p in sorted(PAGE_FILES)),
     ]
     stamp = tuple(file_stamp(f) for f in files)
-    if stamp != page_cache[0]:
+    cached = page_cache
+    if stamp != cached[0]:
         versions = {
             path: hashlib.sha256((HERE / "static" / path.lstrip("/")).read_bytes()).hexdigest()[:10]
             for path in PAGE_FILES
@@ -1778,14 +1792,26 @@ def page_build() -> tuple[dict[str, str], str]:
             html = html.replace(f'"{path}"', f'"{path}?v={version}"')
         addresses = {path: f"{path}?v={version}" for path, version in sorted(versions.items())}
         imports = json.dumps({"imports": {"app": addresses["/js/app.js"], **addresses}})
+        importmap_hash = base64.b64encode(hashlib.sha256(imports.encode("utf8")).digest()).decode("ascii")
         html = re.sub(
             r'<script type="importmap">.*?</script>',
             lambda _: f'<script type="importmap">{imports}</script>',
             html,
             count=1,
         )
-        page_cache = (stamp, versions, html)
-    return page_cache[1], page_cache[2]
+        cached = (stamp, versions, html, _csp_header(f"'sha256-{importmap_hash}'"))
+        page_cache = cached
+    return cached[1], cached[2], cached[3]
+
+
+def page_build() -> tuple[dict[str, str], str]:
+    """Each page file's version (its content's hash), and index.html with each stylesheet and script at an address of
+    its version (app.css?v=…): an app on a phone that kept the old ones (iOS does, whatever no-cache says) gets the new
+    ones with the new page. The import map sends "app" and every page file, /js/<name>.js and /css/<name>.css, to its
+    version's address too: a screen loaded on demand is the current one, a screen that imports "./app.js" gets the
+    page's own shell, and the shell finds a screen's own stylesheet there (import.meta.resolve)."""
+    versions, html, _ = _build_page()
+    return versions, html
 
 
 def page_html() -> str:
@@ -1794,10 +1820,11 @@ def page_html() -> str:
 
 async def index(_):
     # Always revalidated: a cached page from before a deploy misreads the new API.
+    _, html, csp = await asyncio.to_thread(_build_page)
     return web.Response(
-        text=await asyncio.to_thread(page_html),
+        text=html,
         content_type="text/html",
-        headers={"Cache-Control": "no-cache"},
+        headers={"Cache-Control": "no-cache", "Content-Security-Policy": csp},
     )
 
 
@@ -3154,7 +3181,11 @@ def checked_url(url: str, what: str) -> str:
     url = url.strip().rstrip("/")
     if url and not URL.fullmatch(url):
         raise web.HTTPBadRequest(text=f"The {what} URL must start with http:// or https://")
-    if "@" in urlparse(url).netloc:  # it would show in every error message: a proxy's own login stays in the proxy
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        raise web.HTTPBadRequest(text=f"The {what} URL is not valid") from None
+    if "@" in parsed.netloc:  # it would show in every error message: a proxy's own login stays in the proxy
         raise web.HTTPBadRequest(text=f"The {what} URL cannot hold a user name or password")
     return url
 
@@ -7359,7 +7390,7 @@ async def clear_cache_of(request):
     try:
         freed = await _run_ui_sync(clear_service_cache, request.match_info["tag"])
     except EngineError as e:
-        raise web.HTTPBadGateway(text=str(e))
+        raise web.HTTPBadGateway(text=no_credentials(e))
     clear_unwritable_cache()
     return web.json_response({"freed_bytes": freed})
 
@@ -8107,7 +8138,7 @@ async def watch_remote_logins():
             if read_config()["auth"]:
                 await _run_ui_sync(check_remote_logins)
         except Exception as e:
-            print(f"Remote logins: {e}", flush=True)
+            print(f"Remote logins: {no_credentials(e)}", flush=True)
         await asyncio.sleep(3)
 
 
@@ -8120,7 +8151,7 @@ async def answer_remote_login(request):
     try:
         await _engine(request).auth.submit_relay_login_input(login, answer)
     except EngineError as e:
-        raise web.HTTPBadGateway(text=str(e))
+        raise web.HTTPBadGateway(text=no_credentials(e))
     return web.json_response({"sent": True})
 
 
@@ -15930,8 +15961,11 @@ def password_ok(password: str, stored: str) -> bool:
 
 
 def session_value(auth: dict) -> str:
+    secret = auth.get("secret")
+    if not isinstance(secret, str) or not secret:
+        raise ValueError("Invalid session secret in auth config")
     signed = f"{int(time.time()) + SESSION_DAYS * 86400}.{secrets.token_hex(8)}"  # the nonce: two sessions never share a signature
-    return f"{signed}.{hmac.new(auth['secret'].encode(), signed.encode(), 'sha256').hexdigest()}"
+    return f"{signed}.{hmac.new(secret.encode(), signed.encode(), 'sha256').hexdigest()}"
 
 
 def read_session(value: str) -> tuple[int, str, str] | None:
@@ -15947,7 +15981,7 @@ def from_proxy(request) -> bool:
     """Whether the connection comes from one of the reverse proxy's addresses: the peer itself, never X-Real-IP or
     X-Forwarded-For, which anyone writes."""
     try:
-        peer = ipaddress.ip_address(request.remote or "")
+        peer = ipaddress.ip_address(getattr(request, "remote", None) or "")
     except ValueError:
         return False
     settings = _coord_settings(_coordinator(request))
@@ -15965,15 +15999,20 @@ def proxy_networks(sources) -> list:
 def proxy_user(request) -> str:
     """The user a reverse proxy vouches for: its header, only on a connection from the proxy. Empty otherwise."""
     header = _coord_settings(_coordinator(request)).get("proxy_auth_header")
-    return request.headers.get(header, "").strip()[:200] if header and from_proxy(request) else ""
+    return (
+        request.headers.get(header, "").strip()[:200]
+        if isinstance(header, str) and header and from_proxy(request)
+        else ""
+    )
 
 
 def logged_in(request, auth: dict) -> bool:
     session = read_session(request.cookies.get(SESSION_COOKIE, ""))
-    if not session or session[0] < time.time() or not auth.get("secret"):
+    secret = auth.get("secret")
+    if not session or session[0] < time.time() or not isinstance(secret, str) or not secret:
         return False
     _, signed, signature = session
-    expected = hmac.new(auth["secret"].encode(), signed.encode(), "sha256").hexdigest()
+    expected = hmac.new(secret.encode(), signed.encode(), "sha256").hexdigest()
     if not hmac.compare_digest(signature.encode(), expected.encode()):
         return False
     revoked = revoked_sessions(_coordinator(request))
@@ -15992,6 +16031,21 @@ def revoked_sessions(coord: JobCoordinator | None = None) -> dict | None:
 def setup_code_ok(body: dict) -> bool:
     """Bytes compared: compare_digest raises on non-ASCII text, which would be a 500 instead of a wrong code."""
     return hmac.compare_digest(str(body.get("setup_code") or "").strip().encode(), SETUP_CODE.encode())
+
+
+def setup_code_try(request, body: dict) -> bool:
+    """Check the setup code under login's per-IP failure limit so setup endpoints cannot be brute-forced."""
+    ip, now = client_ip(request), time.time()
+    coord = _coordinator(request)
+    failed = _coord_failed_logins(coord)
+    recent_failures(ip, now, coord, message="Too many wrong setup codes: wait 5 minutes")
+    if setup_code_ok(body):
+        failed.pop(ip, None)
+        return True
+    if ip not in failed and len(failed) >= FAILED_LOGIN_MAX_IPS:
+        failed.pop(next(iter(failed)), None)
+    failed.setdefault(ip, []).append(now)
+    return False
 
 
 LOGGED_OUT_FILE = sonarr_sync.DATA / "logged_out.json"  # sessions closed before their end: {signature: expires}
@@ -16037,13 +16091,20 @@ def with_session(request, response, auth: dict):
 
 
 LOGIN_TRIES = 5  # per address, in 5 minutes
+FAILED_LOGIN_MAX_IPS = 4096
 
 
 def _coord_failed_logins(coord: JobCoordinator | None = None) -> dict[str, list[float]]:
     return failed_logins if _is_default_coord(coord) else coord.failed_logins  # type: ignore[union-attr]
 
 
-def recent_failures(ip: str, now: float, coord: JobCoordinator | None = None) -> list[float]:
+def recent_failures(
+    ip: str,
+    now: float,
+    coord: JobCoordinator | None = None,
+    *,
+    message: str = "Too many wrong passwords: wait 5 minutes",
+) -> list[float]:
     """This address's wrong passwords of the last 5 minutes, or a 429 when there were too many. Per address only:
     a cap on all addresses together would let anyone lock the owner out."""
     failed = _coord_failed_logins(coord)
@@ -16051,7 +16112,7 @@ def recent_failures(ip: str, now: float, coord: JobCoordinator | None = None) ->
         failed.pop(key, None)  # forgotten after 5 minutes: the table never grows
     recent = [t for t in failed.get(ip, []) if now - t < 300]
     if len(recent) >= LOGIN_TRIES:
-        raise web.HTTPTooManyRequests(text="Too many wrong passwords: wait 5 minutes")
+        raise web.HTTPTooManyRequests(text=message)
     return recent
 
 
@@ -16065,10 +16126,12 @@ async def password_try(request, password: str) -> bool:
     coord = _coordinator(request)
     failed = _coord_failed_logins(coord)
     recent_failures(ip, now, coord)  # 429 when there were too many
+    if ip not in failed and len(failed) >= FAILED_LOGIN_MAX_IPS:
+        failed.pop(next(iter(failed)), None)
     failed.setdefault(ip, []).append(now)  # no await since the check: nothing slips in between
     stored = read_auth(coord).get("password")
     async with password_slots:
-        ok = bool(stored) and await asyncio.to_thread(password_ok, password, stored)
+        ok = isinstance(stored, str) and bool(stored) and await asyncio.to_thread(password_ok, password, stored)
     if ok:
         failed.pop(ip, None)
     return ok
@@ -16077,7 +16140,7 @@ async def password_try(request, password: str) -> bool:
 def client_ip(request) -> str:
     """Who is trying to log in. X-Real-IP is believed only from the proxy's listed addresses, as the proxy sets it
     itself; X-Forwarded-For never: its first entry is the client's to write, which would let anyone dodge the limit."""
-    remote = request.remote or "?"
+    remote = getattr(request, "remote", None) or "?"
     ip = (request.headers.get("X-Real-IP", "").strip() if from_proxy(request) else "") or remote
     try:
         address = ipaddress.ip_address(ip)
@@ -16098,11 +16161,13 @@ def api_key_ok(request, auth: dict) -> bool:
     """The key opens /api/v1 only: the password, cookies, CDM and downstream.yaml stay behind the login.
     Only its hash is kept, so the config file never holds it."""
     given = request.headers.get(API_KEY_HEADER, "")
+    stored_key = auth.get("api_key")
     return bool(
         given
-        and auth.get("api_key")
+        and isinstance(stored_key, str)
+        and stored_key
         and request.path.startswith("/api/v1/")
-        and hmac.compare_digest(hashlib.sha256(given.encode()).hexdigest(), auth["api_key"])
+        and hmac.compare_digest(hashlib.sha256(given.encode()).hexdigest().encode(), stored_key.encode())
     )
 
 
@@ -16509,14 +16574,23 @@ async def password_required(request, handler):
     if request.path == sonarr_events.PATH and getattr(request, "method", None) == "POST":
         return await sonarr_webhook(request)
     coord = _coordinator(request)
-    auth = read_auth() if _is_default_coord(coord) else read_auth(coord)
-    if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
+    is_default = _is_default_coord(coord)
+    auth = read_auth() if is_default else read_auth(coord)
+    store = CONFIG_STORE if is_default else coord.config_store  # type: ignore[union-attr]
+    if store.load_error and not auth.get("password"):
+        if request.path in OPEN_PATHS and request.path != "/api/login":
+            return await handler(request)
+        raise web.HTTPServiceUnavailable(text="config.yaml could not be loaded; fix the file and reload")
+    try:
+        if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
+            return await handler(request)
+        if not auth.get("password"):
+            raise web.HTTPForbidden(text="Set Downloader up first")
+        if not signed_in(request, auth):
+            raise web.HTTPUnauthorized(text="Sign in first")
         return await handler(request)
-    if not auth.get("password"):
-        raise web.HTTPForbidden(text="Set Downloader up first")
-    if not signed_in(request, auth):
-        raise web.HTTPUnauthorized(text="Sign in first")
-    return await handler(request)
+    except ConfigCorruptError as e:
+        raise web.HTTPServiceUnavailable(text=str(e)) from None
 
 
 def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
@@ -16535,6 +16609,9 @@ async def session(request):
     config = _coord_read_config(coord)
     load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings
     auth, settings = config["auth"], load(config)
+    store = CONFIG_STORE if _is_default_coord(coord) else coord.config_store  # type: ignore[union-attr]
+    if store.load_error and not auth.get("password"):
+        return web.json_response({"configured": True, "logged_in": False, "config_error": True})
     by_proxy = proxy_user(request) if auth.get("password") else ""  # the setup comes first, whatever the proxy says
     body = {
         "configured": bool(auth.get("password")),
@@ -16680,7 +16757,7 @@ async def setup_restore(request):
     if config["auth"].get("password"):
         raise web.HTTPForbidden(text=ALREADY_SET_UP)
     body = await json_object(request)
-    if not setup_code_ok(body):
+    if not setup_code_try(request, body):
         raise web.HTTPForbidden(text=WRONG_SETUP_CODE)
     password = str(body.get("password") or "")
     if len(password) < 8:
@@ -16735,9 +16812,11 @@ async def login(request):
     password = str((await json_object(request)).get("password") or "")
     if not await password_try(request, password):
         raise web.HTTPUnauthorized(text="Wrong password")
-    if revoked_sessions(coord) is None:  # the list of revoked sessions is lost: a new secret ends every old session
-        await asyncio.to_thread(restart_sessions, coord)
     auth = read_auth() if is_default else read_auth(coord)
+    if revoked_sessions(coord) is None or not isinstance(auth.get("secret"), str) or not auth.get("secret"):
+        # revoked list lost or secret damaged: a fresh secret ends every old session and restores sign-in
+        await asyncio.to_thread(restart_sessions, coord)
+        auth = read_auth() if is_default else read_auth(coord)
     return with_session(request, web.json_response({"logged_in": True}), auth)
 
 
@@ -16809,8 +16888,11 @@ def stored_key_for(url: str, what: str = "sonarr") -> str:
 def trusted(request, body: dict) -> bool:
     """Signed in, as password_required accepts it, or holding the setup code. The proxy counts only once a
     password exists: the setup comes first, whatever the proxy says."""
-    auth = read_config()["auth"]
-    return logged_in(request, auth) or bool(auth.get("password") and proxy_user(request)) or setup_code_ok(body)
+    coord = _coordinator(request)
+    auth = read_auth() if _is_default_coord(coord) else read_auth(coord)
+    if logged_in(request, auth) or bool(auth.get("password") and proxy_user(request)):
+        return True
+    return setup_code_try(request, body)
 
 
 async def test_sonarr(request):
@@ -16820,6 +16902,7 @@ async def test_sonarr(request):
     url = str(body.get("sonarr_url") or "").strip()
     if not URL.fullmatch(url.rstrip("/")):
         raise web.HTTPBadRequest(text="The address must start with http:// or https://")
+    url = checked_url(url, "Sonarr")  # as a save checks it: no login in the address, sent as Basic auth
     key = str(body.get("sonarr_api_key") or "").strip() or stored_key_for(url)
     if not key:
         raise web.HTTPBadRequest(text="Enter the API key to test this Sonarr")
@@ -16956,7 +17039,7 @@ async def setup(request):
     if config["auth"].get("password"):
         raise web.HTTPForbidden(text=ALREADY_SET_UP)
     body = await json_object(request)
-    if not setup_code_ok(body):
+    if not setup_code_try(request, body):
         raise web.HTTPForbidden(text=WRONG_SETUP_CODE)
     password = str(body.get("password") or "")
     if len(password) < 8:
@@ -17101,7 +17184,7 @@ async def stop_downloader(app):
 
 SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",  # never inside another site's frame: no clickjacking
-    "Content-Security-Policy": "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+    "Content-Security-Policy": _csp_header(),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
 }

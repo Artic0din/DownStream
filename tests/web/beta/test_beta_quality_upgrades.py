@@ -31,9 +31,7 @@ CHANGED = (
     "Load the list again to see what is still worth replacing."
 )  # as web.py file_changed words it
 SLOW = 5_000  # the page reads a running check again every 1.5 s
-SETTLED = (
-    "document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"  # Download's fill, eased in
-)
+SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"  # Download's fill, eased in
 
 
 def heading(page: Page, name: str):

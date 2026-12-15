@@ -7,7 +7,7 @@ import requests
 from requests import Session
 
 from downstream.downloader.core import __version__
-from downstream.downloader.core.cdm.http_cdm import HttpCdm, HttpCdmExceptions, b64_or_utf8
+from downstream.downloader.core.cdm.http_cdm import HttpCdm, HttpCdmExceptions, SecretSession, b64_or_utf8
 
 CustomRemoteCDMExceptions = HttpCdmExceptions
 
@@ -374,6 +374,8 @@ class CustomRemoteCDM(HttpCdm):
             key = self.auth_config.get("key", "")
             if key:
                 session.headers[header_name] = key
+                if isinstance(session, SecretSession):
+                    session.add_secret_header(header_name)
 
         elif auth_type == "bearer":
             token = self.auth_config.get("bearer_token") or self.auth_config.get("key", "")

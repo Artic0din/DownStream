@@ -32,6 +32,7 @@ from downstream.downloader.core.constants import LOCAL_STORAGE_DOMAIN
 from downstream.downloader.core.remote_protocol import APIErrorCode, coded
 from downstream.downloader.core.utilities import get_debug_logger, log_event
 from downstream.downloader.core.utils import run_proxy
+from downstream.downloader.core.utils.redact import redact_query_string
 
 # rnet's only distinguishing role is TLS fingerprinting; retry, backoff,
 # pooling, and timeouts must match the plain-requests path. Both RnetSession
@@ -845,7 +846,7 @@ def record_request(
             "method": method,
             "host": host,
             "path": parts.path or "/",
-            "query": parts.query or None,
+            "query": redact_query_string(parts.query) if parts.query else None,
             "attempt": attempt,
             **sent_fields,
         },
@@ -1242,14 +1243,13 @@ class RnetSession:
             if not port_str:
                 port_str = ":443" if parsed_url.scheme == "https" else ":80"
             host_url = f"{parsed_url.scheme}://{parsed_url.hostname}{port_str}"
-            path_and_query = parsed_url.path + (f"?{parsed_url.query}" if parsed_url.query else "")
-            if not path_and_query:
-                path_and_query = "/"
+            safe_query = redact_query_string(parsed_url.query) if parsed_url.query else ""
+            safe_path_and_query = parsed_url.path + (f"?{safe_query}" if safe_query else "")
+            if not safe_path_and_query:
+                safe_path_and_query = "/"
             content_length = response.headers.get("content-length") or response.content_length
 
-            log_msg = (
-                f'{host_url} "{method} {path_and_query} {response.version}" {response.status_code} {content_length}'
-            )
+            log_msg = f'{host_url} "{method} {safe_path_and_query} {response.version}" {response.status_code} {content_length}'
             self.log.debug(log_msg)
         if record:
             record_request(method, url, attempt, duration=headers_at - started, response=response, body=read, sent=sent)

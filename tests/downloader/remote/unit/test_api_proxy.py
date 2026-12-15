@@ -186,6 +186,13 @@ def test_a_proxy_host_that_does_not_resolve_is_refused():
     assert error.message == "Proxy host unresolvable.invalid does not resolve"
 
 
+def test_a_proxy_host_with_empty_resolver_result_is_refused():
+    """An empty address list from the resolver must be refused instead of vacuously passing all()."""
+    error = refusal(PLAIN, "http://empty.invalid:3128", resolver=lambda host: set())
+    assert error.error_code == APIErrorCode.INVALID_PROXY
+    assert error.message == "Proxy host empty.invalid does not resolve"
+
+
 def test_the_loopback_uris_the_server_builds_pass_without_server_proxy(monkeypatch):
     """The check reads the client's value, so the loopback URIs that tunnel: and controld:// become pass."""
     monkeypatch.setattr(api_proxy, "tunnel_proxy", lambda tunnel_id, owner: owner and "http://u:p@127.0.0.1:5000")
@@ -218,6 +225,14 @@ class TestAdmit:
 
     def test_server_proxy_leaves_the_proxy_to_dl(self, no_providers):
         admit(SERVER_PROXY, "EXAMPLE", {"proxy": "us", "proxy_download": "http://127.0.0.1:9", "client_region": "gb"})
+
+    def test_server_proxy_without_local_proxy_still_refuses_local_proxy_uris(self, no_providers):
+        grant = ProxyGrant(server_proxy=True, local_proxy=False)
+        admit(grant, "EXAMPLE", {"proxy": "us", "client_region": "gb"})
+        for params in ({"proxy": "http://127.0.0.1:8080"}, {"proxy_download": "http://169.254.169.254:80"}):
+            with pytest.raises(APIError) as exc_info:
+                admit(grant, "EXAMPLE", params)
+            assert exc_info.value.error_code == APIErrorCode.INVALID_PROXY
 
     def test_the_region_check_runs_at_submit(self, server_region):
         server_region("IN")

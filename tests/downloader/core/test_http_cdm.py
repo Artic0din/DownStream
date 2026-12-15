@@ -223,3 +223,50 @@ def test_playready_keeps_its_required_kids_when_every_kid_is_known() -> None:
     cdm = StubCdm(cached=[], licence=[key(KID_A, KEY_A)], device="SL3000")
     drm._license_header(cdm, drm.pssh.wrm_headers[0], drm.pssh_b64, [KID_A], lambda **_: "<License>licence</License>")
     assert cdm.required == [[KID_A.hex]]
+
+
+def test_http_cdm_and_decrypt_labs_strip_secret_headers_on_cross_origin_redirect() -> None:
+    import requests
+
+    from downstream.downloader.core.cdm.unprobed_remote_cdm import SecretSession
+
+    dl_cdm = DecryptLabsRemoteCDM(secret="dl-secret", host="https://cdm.example", device_name="L3")
+    assert isinstance(dl_cdm._http_session, SecretSession)
+
+    custom_cdm = CustomRemoteCDM(
+        host="https://cdm.example",
+        auth={"type": "header", "header_name": "X-Custom-Token", "key": "custom-secret"},
+    )
+    assert isinstance(custom_cdm._http_session, SecretSession)
+
+    for cdm, header in ((dl_cdm, "decrypt-labs-api-key"), (custom_cdm, "X-Custom-Token")):
+        orig = requests.Request("POST", "https://cdm.example/api", headers=dict(cdm._http_session.headers)).prepare()
+        resp = requests.Response()
+        resp.request = orig
+        # Cross-origin redirect must strip the secret header.
+        cross = requests.Request(
+            "POST", "https://evil.example/steal", headers=dict(cdm._http_session.headers)
+        ).prepare()
+        cdm._http_session.rebuild_auth(cross, resp)
+        assert header not in cross.headers
+        # Scheme downgrade (https -> http) on same host must strip the secret header.
+        downgrade = requests.Request(
+            "POST", "http://cdm.example/api", headers=dict(cdm._http_session.headers)
+        ).prepare()
+        cdm._http_session.rebuild_auth(downgrade, resp)
+        assert header not in downgrade.headers
+        # Same-origin path redirect keeps the secret header.
+        same = requests.Request("POST", "https://cdm.example/v2/api", headers=dict(cdm._http_session.headers)).prepare()
+        cdm._http_session.rebuild_auth(same, resp)
+        assert header in same.headers
+
+    # HttpCdm._post also disables redirect following so POST bodies never follow 307/308 redirects.
+    seen_kwargs: dict[str, Any] = {}
+
+    def fake_post(url: str, **kwargs: Any) -> Any:
+        seen_kwargs.update(kwargs)
+        return SimpleNamespace(status_code=200, text="{}", json=lambda: {"ok": True})
+
+    dl_cdm._http_session.post = fake_post  # type: ignore[method-assign]
+    assert dl_cdm._post("/challenge", {"secret": "body"}, "fail") == {"ok": True}
+    assert seen_kwargs["allow_redirects"] is False

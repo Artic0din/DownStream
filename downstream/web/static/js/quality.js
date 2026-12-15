@@ -57,12 +57,12 @@ const inline = (aria, choices, value, attrs) => `<select class="field inline" ar
 function num(name, text, value, unit, max, zero = '') {
   const id = `q${++uid}`, shown = value || (value === 0 && !zero) ? value : '';
   return `<div class="cell"><label for="${id}">${text}</label><span class="numin"><input class="field" id="${id}" name="${name}" type="number" inputmode="numeric"
-    min="0" max="${max}" value="${shown}" ${zero ? `placeholder="${zero}"` : ''}><span class="unit">${unit}</span></span></div>`;
+    min="0" max="${max}" value="${esc(shown)}" ${zero ? `placeholder="${esc(zero)}"` : ''}><span class="unit">${esc(unit)}</span></span></div>`;
 }
 // A refused save: the server's sentence over the form as it is; changed elsewhere (409), a Reload
 const notSaved = e => `<div class="group callout" role="alert" tabindex="-1"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Saved</div>
   <div class="s">${esc(e.message)}</div></div>${e.status === 409 ? '<button type="button" class="btn sm" data-reload>Reload</button>' : '<span></span>'}</div></div>`;
-const rungs = steps => `<ol class="rungs">${steps.map((st, i) => `<li><span class="rn num" aria-hidden="true">${i + 1}</span><span>${stepLabel(st)}</span></li>`).join('')}</ol>`;
+const rungs = steps => `<ol class="rungs">${steps.map((st, i) => `<li><span class="rn num" aria-hidden="true">${i + 1}</span><span>${esc(stepLabel(st))}</span></li>`).join('')}</ol>`;
 function ladderCard(C, l, i) {
   const u = usedBy(C, l.name);
   return `<a class="lad" href="#/settings/quality/${i}">
@@ -120,7 +120,7 @@ function stepEditor(st, k, n) {
   const no = k + 1, sr = `<span class="sr">, Step ${no}</span>`, sel = (name, text, choices) => { const id = `q${++uid}`;
     return `<div class="cell"><label for="${id}">${text}${sr}</label><select class="field inline" id="${id}" name="${name}">${opts(choices, st[name])}</select></div>`; };
   return `<li class="step" data-i="${k}" aria-labelledby="st-${no}"><div class="step-h"><span class="rn num" aria-hidden="true">${no}</span>
-    <div class="step-t"><h3 id="st-${no}">Step ${no}</h3><div class="s">${stepLabel(st)}</div></div><div class="step-a">
+    <div class="step-t"><h3 id="st-${no}">Step ${no}</h3><div class="s">${esc(stepLabel(st))}</div></div><div class="step-a">
     <button type="button" class="icon-btn" data-mv="-1" data-i="${k}" aria-label="Move Step ${no} Up" ${k ? '' : 'disabled'}>${ic('up', 'b')}</button>
     <button type="button" class="icon-btn" data-mv="1" data-i="${k}" aria-label="Move Step ${no} Down" ${k < n - 1 ? '' : 'disabled'}>${ic('up', 'b flip')}</button>
     <button type="button" class="icon-btn" data-rm="${k}" aria-label="Remove Step ${no}" ${n > 1 ? '' : 'disabled'}>${ic('trash')}</button></div></div>

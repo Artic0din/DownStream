@@ -20,8 +20,9 @@ function row(i, readAt) {
 }
 
 export function render(root) {
-  let alive = true, loading = false, dirty = false, armed = false, last = '';
+  let alive = true, loading = false, dirty = false, last = '', liveSig = null;
   const snap = box => JSON.stringify([box, box.items.map(pending)]);
+  const sig = (cards, queue) => `${queue}|${cards.map(c => `${c.id}:${c.prompt?.id || ''}`).sort().join()}`;
   root.innerHTML = `${head('')}${skeleton(4)}<span class="sr" role="status">Loading the inbox</span>`;
 
   function draw(box, key = snap(box)) {
@@ -69,9 +70,12 @@ export function render(root) {
       act(b, '/api/inbox/clear', 'Clearing', 'Notifications cleared');
     }
   });
+  const stop = live((cards, queue) => {
+    const next = sig(cards, queue);
+    if (liveSig !== null ? next !== liveSig : loading && cards.some(c => c.prompt)) load();
+    liveSig = next;
+  });
   load();
-  const stop = live(() => { if (armed) load(); });
-  armed = true;
   const timer = setInterval(() => load(), 15000);
   return () => { alive = false; stop(); clearInterval(timer); };
 }

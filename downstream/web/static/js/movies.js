@@ -8,6 +8,10 @@ const noRadarr = () => `<div class="titlebar"><h1 class="large" id="view-h">Movi
   '<a class="btn primary" href="#/settings/connections">Set Up Radarr</a>')}`;
 const cantLoad = e => failed('Movies', e.status === 502 ? 'Can’t Reach Radarr' : 'Can’t Load Movies', e.message);
 const ended = queue => queue.split('~')[1] || '';  // the imports ended, after the stream's mark of its queue (#257)
+const movieIds = (cards, tmdb = '') => cards
+  .filter(c => c.tvdbId == null && c.episodeId == null
+    && (!tmdb || !c.childId || c.childId === `tmdb-${tmdb}` || c.childId.endsWith(`:tmdb-${tmdb}`)))
+  .map(c => c.id).sort().join();
 
 /* ---------- The shelf ---------- */
 function tile(m) {
@@ -52,8 +56,8 @@ function shelf(root) {
     draw();
     root.querySelector('input').focus();
   });
-  let ids = null;  // the runs' ids: a download that starts or ends changes where a movie stands, as does an import that ends
-  const stop = live((cards, queue) => { const now = cards.map(c => c.id).join(), more = (last = +ended(queue)) !== (seen ?? last);
+  let ids = null;  // the movie runs' ids: a download that starts or ends changes where a movie stands, as does an import that ends
+  const stop = live((cards, queue) => { const now = movieIds(cards), more = (last = +ended(queue)) !== (seen ?? last);
     if (more || ids !== null && now !== ids) { if (more) seen = last; load(); } ids = now; });
   load();
   return stop;
@@ -129,7 +133,7 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
 let asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
 function open(root, tmdb, again, mine = turn, keep = again) {  // mine: the screen's turn, not the one its Save or Download ends in; keep: what is typed
   const now = mine === turn ? ++asked : -1;
-  return Promise.all([api('/api/movies'), state().catch(() => {})]).then(([a]) => {
+  return Promise.all([api('/api/movies'), S ? Promise.resolve() : state().catch(() => {})]).then(([a]) => {
     if (mine !== turn || now !== asked || !root.isConnected) return;
     const m = a.movies.find(x => x.tmdbId === +tmdb), form = root.querySelector('[data-setup]'), first = seen === null;
     seen = a.ended;
@@ -143,9 +147,10 @@ function open(root, tmdb, again, mine = turn, keep = again) {  // mine: the scre
 export function render(root, { tmdb }) {
   if (!tmdb) return shelf(root);
   root.innerHTML = `<h1 class="sr" id="view-h">Movies</h1><div class="sk feature-sk" aria-hidden="true"></div>${skeleton(3)}`;
-  let ids = seen = null;  // ids: the runs', as the shelf has them: a download that starts, ends or fails changes where it stands (#259)
+  let ids = seen = null;  // ids: this movie's runs, as the shelf has them: a download that starts, ends or fails changes where it stands (#259)
+  last = 0;
   open(root, tmdb);
   // that, or an import that ends after /api/movies answered: the movie shown as it stands now, without leaving (#257)
-  return live((cards, queue) => { const now = cards.map(c => c.id).join(), more = (last = +ended(queue)) !== (seen ?? last);
+  return live((cards, queue) => { const now = movieIds(cards, tmdb), more = (last = +ended(queue)) !== (seen ?? last);
     if (more || ids !== null && now !== ids) { if (more) seen = last; open(root, tmdb, true); } ids = now; });
 }

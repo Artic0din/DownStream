@@ -11,7 +11,7 @@ from aiohttp import web
 
 from downstream.downloader.core.api import auth_policy
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.http import CORS_HEADERS, api_handler, json_body, request_engine
+from downstream.downloader.core.api.http import api_handler, cors_headers_for, json_body, request_engine
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.config import config
@@ -114,7 +114,7 @@ async def download_job_events_handler(job_id: str, request: web.Request) -> web.
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
-            **CORS_HEADERS,
+            **cors_headers_for(request),
         }
     )
     await response.prepare(request)

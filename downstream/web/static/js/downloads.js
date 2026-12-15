@@ -5,10 +5,10 @@ import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, l
   epLine, goRow, badge, needing, applySyncLog, onSync, syncErr, isSyncing } from 'app';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 
-const PAGE_SIZE = 20;
+const PAGE_SIZE = 20, MAX_LOG_LINES = 2000, MAX_TAIL_CHARS = 32768;
 const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, details: '', err: {} };
-const LOG = { run: '', ws: null, done: '', tail: '' };
-let root = null, params = {};
+const LOG = { run: '', ws: null, lines: [], tail: '', err: false, el: null, tailEl: null, tailText: '' };
+let root = null, params = {}, optsSeq = 0;
 
 const videoTag = v => v ? [v.quality && `${v.quality}p`, { AVC: 'H.264', HEVC: 'H.265' }[v.vcodec] || v.vcodec].filter(Boolean).join(' ') : '';
 
@@ -60,16 +60,16 @@ const retriesAt = at => `Retries at ${time(at * 1000)}`;
 /* ---------- Cards and rows ---------- */
 // A download waiting on the user: dark in both themes, lit by its series' art, which can come after a typed answer
 function stage(key, c, icon, who, service, text, rest) {
-  const a = art(c), backdrop = a.fanart || a.poster;
-  return `<section class="stage card ask" aria-labelledby="${key}" data-key="${key}">${backdrop
+  const a = art(c), backdrop = a.fanart || a.poster, safeKey = esc(key);
+  return `<section class="stage card ask" aria-labelledby="${safeKey}" data-key="${safeKey}">${backdrop
     ? `<div class="amb" aria-hidden="true" data-key="amb">${lazy(backdrop)}</div>` : ''}${a.fanart ? `<div class="band" data-key="band">${lazy(a.fanart)}</div>` : ''}
-    <div class="copy" data-key="copy"><div class="who">${glyph('warn', icon)}${who}</div>
+    <div class="copy" data-key="copy"><div class="who">${glyph('warn', icon)}${esc(who)}</div>
     <div class="ttl"><b>${esc(c.series)}</b> · ${[epLine(c.sxxeyy, c.title), esc(svc(service))].filter(Boolean).join(' · ')}</div>
-    <h2 class="q ${[...text].length > 90 ? 'long' : ''}" id="${key}">${esc(text)}</h2>${rest}<div class="acts"><button class="btn" type="button"
+    <h2 class="q ${[...text].length > 90 ? 'long' : ''}" id="${safeKey}">${esc(text)}</h2>${rest}<div class="acts"><button class="btn" type="button"
     data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}Stop</button></div>${note(`s:${c.id}`)}</div></section>`;
 }
 const askCard = c => stage(`q-${c.prompt.id}`, c, 'ask', 'Needs Your Answer', c.prompt.service, c.prompt.text, `<form data-answer="${esc(c.id)}" novalidate>
-  <input class="field" name="answer" aria-labelledby="q-${c.prompt.id}" autocomplete="one-time-code" ${/\b\d+-digit\b/i.test(c.prompt.text)
+  <input class="field" name="answer" aria-labelledby="q-${esc(c.prompt.id)}" autocomplete="one-time-code" ${/\b\d+-digit\b/i.test(c.prompt.text)
     ? 'inputmode="numeric"' : ''}><button class="btn primary">Send</button></form>${note(`a:${c.id}`)}`);
 // A download's sign-in approval (/api/busy): it goes on once approved elsewhere. Its code shows with or without a link;
 // Copy Code only where the browser can copy (https, or this machine): DownStream is often opened at http://<address>.
@@ -101,7 +101,7 @@ function jobRow(c) {
       c.batch ? `${note(`jp:${c.batch}`)}${note(`js:${c.batch}`)}` : ''}</div>
     ${finishing ? '<span></span>' : `<button class="icon-btn" type="button" data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}</button>`}</div>`;
 }
-const part = (key, title, rows, acts = '') => rows ? `<div data-key="${key}"><div class="sec"><h2>${title}</h2>${acts}</div><div class="jobs">${rows}</div></div>` : '';
+const part = (key, title, rows, acts = '') => rows ? `<div data-key="${esc(key)}"><div class="sec"><h2>${esc(title)}</h2>${acts}</div><div class="jobs">${rows}</div></div>` : '';
 function queue(waiting) {
   const held = waiting.filter(c => c.paused && c.batch), plain = waiting.filter(c => !held.includes(c));
   const rows = plain.map(c => `<div class="job small" data-key="w:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}</div>
@@ -122,7 +122,7 @@ function queue(waiting) {
 }
 const retryButton = h => `<button class="btn sm" type="button" data-retry="${esc(h.id)}" aria-label="Retry ${esc(name(h))}">${ic('retry')}Retry</button>`;
 const requeueButton = h => `<button class="btn sm" type="button" data-requeue="${esc(h.id)}" aria-label="Queue ${esc(name(h))} again">${ic('retry')}Queue Again</button>`;
-// The raw log, folded away until asked for; written to all the same, so it opens whole
+// The raw log, folded away until asked for; streamed only while visible
 const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log" id="log-${esc(h.id)}" data-own data-key="log:${esc(h.id)}" ${
   S.details === h.id ? '' : 'hidden'}></pre>`;
 const detailsButton = h => `<button class="btn sm" type="button" data-details="${esc(h.id)}" aria-expanded="${S.details === h.id}" aria-controls="log-${esc(h.id)}">${
@@ -148,13 +148,14 @@ function reference(h) {
   return ref ? `<button class="btn sm" type="button" data-error-ref="${ref}">Error ref ${ref}</button>` : '';
 }
 async function showReference(ref) {
-  const d = sheet(`Error ref ${ref}`, '<pre class="log" role="log">Loading…</pre>', { cancel: 'Close' });
-  const answer = await api(`/api/downloader/log?ref=${ref}`).catch(e => ({ log: e.message }));
-  d.querySelector('pre').textContent = answer.log || 'This error is no longer in the recent log.';
+  const visit = root, d = sheet(`Error ref ${ref}`, '<pre class="log" role="log">Loading…</pre>', { cancel: 'Close' }), pre = d.querySelector('pre');
+  const answer = await api(`/api/downloader/log?ref=${encodeURIComponent(ref)}`).catch(e => ({ log: e.message }));
+  if (root !== visit || !d.open || !pre?.isConnected) return;
+  pre.textContent = answer.log || 'This error is no longer in the recent log.';
 }
 const logActs = (h, showRetry = true) => `<div class="acts">${recovery(h)}${showRetry && again(h) ? retryButton(h) : ''}${
   h.outcome === 'cancelled' && h.episodeId ? requeueButton(h) : ''}${retryOptions(h)}${reference(h)}${detailsButton(h)}
-  <a class="btn sm" href="/api/runs/${esc(h.id)}/diagnostic" download>Download Diagnostic Report</a>
+  <a class="btn sm" href="/api/runs/${esc(encodeURIComponent(h.id))}/diagnostic" download>Download Diagnostic Report</a>
   ${h.batch ? `<button class="btn sm danger" type="button" data-job-del="${esc(h.batch)}">Delete Job</button>` : ''}</div>${h.batch ? note(`jd:${h.batch}`) : ''}${note(`rq:${h.id}`)}`;
 const FILTERS = [['all', 'All', () => true], ['downloaded', 'Imported', h => h.outcome === 'downloaded'], ['failed', 'Failed', h => h.outcome === 'failed'],
   ['stopped', 'Stopped', h => ['stopped', 'cancelled', 'interrupted'].includes(h.outcome)],
@@ -289,13 +290,48 @@ const plain = text => text.split('\n').map(line => line.split('\r').reduce((show
   const over = part.replace(ANSI, '');
   return ERASE.test(part) ? over : over + shown.slice(over.length);
 }, ''));
-const marked = lines => lines.map(l => /ERROR|✗|^failed/.test(l) ? `<span class="e">${esc(l)}</span>` : l.startsWith('──') ? `<span class="h">${esc(l)}</span>`
-  : esc(l)).join('\n');
+const lineClass = l => /ERROR|✗|^failed/.test(l) ? 'e' : l.startsWith('──') ? 'h' : '';
+const lineNode = l => {
+  const cls = lineClass(l);
+  return cls ? Object.assign(document.createElement('span'), { className: cls, textContent: `${l}\n` }) : document.createTextNode(`${l}\n`);
+};
+function syncTail() {
+  if (!LOG.tailEl?.isConnected) return;
+  const shown = plain(LOG.tail.replace(/\x1b(\[[0-?]*[ -/]*)?$/, ''))[0] || '';
+  const cls = LOG.err ? 'e' : lineClass(shown);
+  if (shown !== LOG.tailText || LOG.tailEl.className !== cls) {
+    LOG.tailText = shown;
+    LOG.tailEl.className = cls;
+    LOG.tailEl.textContent = shown;
+  }
+}
+function mountLog(el) {
+  LOG.el = el;
+  LOG.tailEl = document.createElement('span');
+  LOG.tailText = '';
+  const frag = document.createDocumentFragment();
+  LOG.lines.forEach(l => frag.append(lineNode(l)));
+  frag.append(LOG.tailEl);
+  el.replaceChildren(frag);
+  syncTail();
+}
+function appendLines(added) {
+  if (!added.length) return;
+  const keep = (added.length > MAX_LOG_LINES ? added.slice(-MAX_LOG_LINES) : added).map(l => l.length > MAX_TAIL_CHARS ? l.slice(-MAX_TAIL_CHARS) : l);
+  const drop = Math.max(0, LOG.lines.length + keep.length - MAX_LOG_LINES);
+  if (drop) LOG.lines.splice(0, drop);
+  LOG.lines.push(...keep);
+  if (!LOG.el?.isConnected || !LOG.tailEl) return;
+  for (let i = 0; i < drop && LOG.el.firstChild && LOG.el.firstChild !== LOG.tailEl; i++) LOG.el.firstChild.remove();
+  const frag = document.createDocumentFragment();
+  keep.forEach(l => frag.append(lineNode(l)));
+  LOG.el.insertBefore(frag, LOG.tailEl);
+}
 function showLog() {
-  const el = root.querySelector('pre[data-own]');
+  const el = !document.hidden && root?.querySelector('pre[data-own]:not([hidden])');
   if (!el) return closeLog();
   if (LOG.run !== params.run) openLog(params.run);
-  el.innerHTML = LOG.done + marked(plain(LOG.tail.replace(/\x1b(\[[0-?]*[ -/]*)?$/, '')));  // an escape code cut in two: its rest comes next
+  if (LOG.el !== el) mountLog(el);
 }
 function openLog(run) {
   closeLog();
@@ -304,22 +340,39 @@ function openLog(run) {
   LOG.run = run;
   ws.binaryType = 'arraybuffer';
   ws.onmessage = e => {
+    if (LOG.ws !== ws || !root) return;
     LOG.tail += text.decode(e.data, { stream: true });
     const cut = LOG.tail.lastIndexOf('\n') + 1;  // whole lines are final; the last one can still be written over
-    LOG.done += cut ? `${marked(plain(LOG.tail.slice(0, cut - 1)))}\n` : '';
-    LOG.tail = LOG.tail.slice(cut);
-    root && showLog();
+    if (cut) {
+      const added = plain(LOG.tail.slice(0, cut - 1));
+      LOG.tail = LOG.tail.slice(cut);
+      appendLines(added);
+    }
+    const r = LOG.tail.lastIndexOf('\r');
+    if (r > 0) {
+      const prev = LOG.tail.slice(0, r);
+      if (prev.includes('\r') || prev.length > 256) LOG.tail = `${plain(prev)[0]}\r${LOG.tail.slice(r + 1)}`;
+    }
+    if (LOG.tail.length > MAX_TAIL_CHARS) LOG.tail = LOG.tail.slice(-MAX_TAIL_CHARS);
+    syncTail();
   };
   ws.onclose = e => {  // nothing came: no log was kept, so the lines its card accounts for
     const h = S.runs?.find(c => c.id === run);
-    if (LOG.ws !== ws || LOG.done || LOG.tail || !h) return;
-    LOG.done = e.wasClean ? marked([`▸ ${name(h)} on ${svc(h.service)}`, out(h)[2](h) || '']) : '<span class="e">The log didn’t load. Try again.</span>';
-    root && showLog();
+    if (LOG.ws !== ws || LOG.lines.length || LOG.tail || !h) return;
+    if (e.wasClean) {
+      appendLines([`▸ ${name(h)} on ${svc(h.service)}`]);
+      LOG.tail = (out(h)[2](h) || '').slice(0, MAX_TAIL_CHARS);
+    } else {
+      LOG.err = true;
+      LOG.tail = 'The log didn’t load. Try again.';
+    }
+    if (root) syncTail();
   };
 }
 function closeLog() {
   LOG.ws?.close();
-  Object.assign(LOG, { run: '', ws: null, done: '', tail: '' });
+  if (LOG.el?.isConnected) LOG.el.textContent = '';
+  Object.assign(LOG, { run: '', ws: null, lines: [], tail: '', err: false, el: null, tailEl: null, tailText: '' });
 }
 
 /* ---------- The server ---------- */
@@ -357,10 +410,12 @@ const act = (button, label, key, call, done) => busy(button, label, async () => 
   if (button.isConnected) return LATE;
 });
 async function openJobOpts(batch, service, retry = null) {
+  const visit = root, seq = ++optsSeq;
   const [cur, cfg] = await Promise.all([
     retry ? { options: {}, service_options: {} } : api(`/api/jobs/${encodeURIComponent(batch)}/options`).catch(e => e),
     Array.isArray(library?.dl_options) ? null : api('/api/ui/config').catch(() => null),
   ]);
+  if (root !== visit || seq !== optsSeq || !visit?.isConnected) return;
   if (cur instanceof Error) {
     S.err[`jp:${batch}`] = cur.message;
     draw();
@@ -441,8 +496,8 @@ function onClick(e) {
       ...(h.batch ? { batch: h.batch } : {}), ...(h.instance ? { sonarr: h.instance } : {}) });
   }
   if (d.jobOpts) openJobOpts(d.jobOpts, d.jobSvc || '');
-  if (d.stop) act(b, 'Stopping', `s:${d.stop}`, () => api(`/api/runs/${d.stop}/stop`, {}));
-  if (d.resume) act(b, 'Resuming', `r:${d.resume}`, () => api(`/api/jobs/${d.resume}/resume`, {}));
+  if (d.stop) act(b, 'Stopping', `s:${d.stop}`, () => api(`/api/runs/${encodeURIComponent(d.stop)}/stop`, {}));
+  if (d.resume) act(b, 'Resuming', `r:${d.resume}`, () => api(`/api/jobs/${encodeURIComponent(d.resume)}/resume`, {}));
   if (d.unqueue && c) act(b, 'Removing', `q:${c.id}`, () => api(`/api/queue/${c.episodeId}/remove${c.instance ? `?sonarr=${encodeURIComponent(c.instance)}` : ''}`, {}));
   if (d.requeue && c) act(b, 'Queueing', `rq:${c.id}`, () => api(`/api/queue/${c.episodeId}/add`, { batch: c.batch, run: c.id }));
   if (d.retry && c) act(b, 'Retrying', `h:${c.id}`, () => api('/api/ui/download', { episodeIds: [c.episodeId], retry: true,
@@ -457,7 +512,7 @@ function onClick(e) {
 function onSubmit(e) {
   e.preventDefault();
   const form = e.target, id = form.dataset.answer;
-  if (id) act(form.querySelector('button'), 'Sending', `a:${id}`, () => api(`/api/runs/${id}/input`, { response: form.answer.value }));
+  if (id) act(form.querySelector('button'), 'Sending', `a:${id}`, () => api(`/api/runs/${encodeURIComponent(id)}/input`, { response: form.answer.value }));
 }
 
 export function render(main, p) {
@@ -483,10 +538,14 @@ export function render(main, p) {
     changed ? refresh() : draw();
   });
   const tick = setInterval(() => S.live.length && refresh(), 5000);
+  const onVis = () => showLog();
+  document.addEventListener('visibilitychange', onVis);
   return () => {
     root = null;
+    optsSeq++;
     asking = rerun = null;
     S.err = {};
+    document.removeEventListener('visibilitychange', onVis);
     stopSync();
     stopLive();
     clearInterval(tick);
