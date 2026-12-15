@@ -795,6 +795,42 @@ def test_choose_tracks_multi_codec_audio_lower_bitrate_and_hybrid_range(downstre
     assert dl_requests[1]["options"]["--abitrate"] == 384
 
 
+def test_choose_tracks_capped_hybrid_single_episode_uses_vbitrate_range(downstream, tmp_path, page: Page):
+    cfg = configured(tmp_path)
+    cfg["quality_ladders"] = [
+        {
+            "name": "Capped-Hybrid",
+            "steps": [{"min": 2160, "max": 2160, "codec": "HEVC", "range": "HYBRID", "max_kbps": 15000}],
+        }
+    ]
+    cfg["series"][900001]["ladder"] = "Capped-Hybrid"
+    server = open_episodes(downstream, tmp_path, page, cfg)
+    server.downloader.tracks_payload_by_source[("ATVP", ATVP_URL)] = {
+        "video": [
+            {"id": "v-dv-hi", "height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 24000},
+            {"id": "v-dv-lo", "height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 12000},
+            {"id": "v-hdr-hi", "height": 2160, "width": 3840, "codec": "HEVC", "range": "HDR10", "bitrate": 22000},
+            {"id": "v-hdr-lo", "height": 2160, "width": 3840, "codec": "HEVC", "range": "HDR10", "bitrate": 14000},
+        ],
+        "audio": [{"id": "a-en", "language": "en-US", "codec": "EC3", "channels": "5.1", "bitrate": 640}],
+        "subtitles": [{"id": "s-en", "language": "en-US", "codec": "VTT"}],
+        "chapters": [],
+    }
+    dl_requests: list[dict] = []
+    page.on("request", lambda r: r.url.endswith("/api/ui/download") and dl_requests.append(r.post_data_json))
+
+    page.locator('.tick[value="1003"]').check()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Choose Tracks").click()
+    dlg = page.get_by_role("dialog", name="Choose Tracks")
+    expect(dlg.locator(".trk-row.on")).to_contain_text("Hybrid")
+    dlg.get_by_role("button", name="Start Download (1)").click()
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+    assert len(dl_requests) == 1
+    assert dl_requests[0]["options"]["--range"] == "HYBRID"
+    assert "--vbitrate" not in dl_requests[0]["options"]
+    assert dl_requests[0]["options"]["--vbitrate-range"] in ("0-12600", "0-14700")
+
+
 def test_choose_tracks_merges_multi_season_plans_with_identical_options(downstream, tmp_path, page: Page):
     server = open_episodes(downstream, tmp_path, page, multi_season=True)
     server.downloader.tracks_payload_by_source[("ATVP", ATVP_URL)] = RICH_TRACKS_S1

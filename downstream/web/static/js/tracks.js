@@ -108,7 +108,7 @@ export function buildTrackOptions(sel, data, { bulk = false } = {}) {
         t => (t.height || 0) === (v.height || 0) && (t.codec || '') === (v.codec || '') && (t.range || '') === (v.range || ''),
       );
       if (v.bitrate > 0 && peers.some(p => (p.bitrate || 0) > v.bitrate)) {
-        if (bulk) opts['--vbitrate-range'] = `0-${Math.ceil(v.bitrate * 1.05)}`;
+        if (bulk || isHybrid) opts['--vbitrate-range'] = `0-${Math.ceil(v.bitrate * 1.05)}`;
         else opts['--vbitrate'] = Math.round(v.bitrate);
       }
     }
@@ -303,7 +303,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
     st.sel = defaultSel(sData);
   }
 
-  async function probeSeasons(targetSeasons, service = '') {
+  async function probeSeasons(targetSeasons, service = '', restoreFocus = '') {
     const episodeIds = Object.fromEntries(targetSeasons.map(n => [String(n), seasonState.get(n).eps.map(e => e.id)]));
     const seqs = new Map();
     for (const n of targetSeasons) {
@@ -334,7 +334,12 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
         st.error = err.message || 'Failed to load tracks';
       }
     }
-    if (dialog.isConnected) paint();
+    if (dialog.isConnected) {
+      paint();
+      if (restoreFocus && (!document.activeElement || document.activeElement === document.body)) {
+        dialog.querySelector(restoreFocus)?.focus({ preventScroll: true });
+      }
+    }
   }
 
   function paintBody(st) {
@@ -459,7 +464,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
 
   dialog.addEventListener('change', e => {
     const t = e.target, st = seasonState.get(activeSeason);
-    if (t.matches('[data-trk-svc]')) return void probeSeasons([activeSeason], t.value);
+    if (t.matches('[data-trk-svc]')) return void probeSeasons([activeSeason], t.value, '[data-trk-svc]');
     if (t.matches('[data-trk-chapters]')) {
       st.sel.chapters = t.checked;
       return paintFoot(st);
@@ -508,7 +513,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
       dialog.querySelector('[data-trk-ch-exp]')?.focus();
       return;
     }
-    if (b.matches('[data-trk-retry]')) return void probeSeasons([activeSeason], st.service);
+    if (b.matches('[data-trk-retry]')) return void probeSeasons([activeSeason], st.service, '[data-trk-retry], #trk-mt-video, #trk-t');
     if (b.matches('[data-trk-all]')) {
       const pickAudio = () => filtered(st, 'audio').forEach(t => st.sel.audio.add(t.id));
       const pickSubs = () => filtered(st, 'subtitles').forEach(t => st.sel.subtitles.add(t.id));

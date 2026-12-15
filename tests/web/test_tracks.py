@@ -1335,6 +1335,35 @@ def test_default_video_respects_request_constraints_without_ladder_and_preserves
     assert sdr_fallback["defaults"]["video"] == "v-1080-avc"
     assert "video_range" not in sdr_fallback["defaults"]
 
+    # Without a ladder, HYBRID + SDR/HDR10 request only emits video_range == "HYBRID" when hybrid is actually possible.
+    no_ladder_sdr = tracks.build_season_tracks(
+        sdr_only_parts,
+        show=no_ladder,
+        config=config,
+        request={"range": ["HYBRID", "SDR"]},
+    )
+    assert no_ladder_sdr["defaults"]["video"] == "v-1080-avc"
+    assert "video_range" not in no_ladder_sdr["defaults"]
+
+    hdr10_only_parts = [{**parts[0], "video": [parts[0]["video"][1]]}]
+    no_ladder_hdr10 = tracks.build_season_tracks(
+        hdr10_only_parts,
+        show=no_ladder,
+        config=config,
+        request={"range": ["HYBRID", "HDR10"]},
+    )
+    assert no_ladder_hdr10["defaults"]["video"] == "v-2160-hdr10"
+    assert "video_range" not in no_ladder_hdr10["defaults"]
+
+    no_ladder_hybrid_ok = tracks.build_season_tracks(
+        parts,
+        show=no_ladder,
+        config=config,
+        request={"range": ["HYBRID", "SDR"]},
+    )
+    assert no_ladder_hybrid_ok["defaults"]["video"] == "v-2160-dv"
+    assert no_ladder_hybrid_ok["defaults"]["video_range"] == "HYBRID"
+
 
 def test_none_codec_string_is_treated_as_empty():
     parts = [

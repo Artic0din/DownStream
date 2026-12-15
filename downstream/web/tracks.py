@@ -487,9 +487,25 @@ def _default_video_id(
         if matched_ids:
             raw_r = request.get("range") if request.get("range") is not None else request.get("range_")
             r_tokens = {tok.upper().replace("HDR10+", "HDR10P") for tok in _normalize_tokens(raw_r)}
-            video_range = "HYBRID" if (r_tokens & sonarr_sync._HYBRID_ALIASES) else ""
+            want_hybrid = bool(r_tokens & sonarr_sync._HYBRID_ALIASES)
+            gen_dv = bool(request.get("generate_dv"))
+            hybrid_ok = False
+            if want_hybrid:
+                for part in filtered:
+                    p_ranges = {
+                        sonarr_sync._norm_range_name(t.get("range"))
+                        for t in (part.get("video") or ())
+                        if isinstance(t, Mapping)
+                    }
+                    if ("DV" in p_ranges and bool(set(sonarr_sync.HDR_BASES) & p_ranges)) or (
+                        gen_dv and "HDR10P" in p_ranges
+                    ):
+                        hybrid_ok = True
+                        break
             for item in video:
                 if str(item["id"]) in matched_ids:
+                    item_r = sonarr_sync._norm_range_name(item.get("range"))
+                    video_range = "HYBRID" if (hybrid_ok and item_r in ("DV", *sonarr_sync.HDR_BASES)) else ""
                     return str(item["id"]), video_range
     return str(video[0]["id"]), ""
 
