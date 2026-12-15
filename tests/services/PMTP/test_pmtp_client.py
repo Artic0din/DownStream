@@ -33,6 +33,7 @@ from downstream.services.PMTP.client import (
     API_HEADERS,
     LoginStatusForbiddenError,
     ParamountClient,
+    build_single_shot_session,
     cookie_jar_from_state,
     exhausted_retry_status,
     generate_at_token,
@@ -137,6 +138,52 @@ class TestClientPrimitives:
             == "https://vod.example.com/x/stream.mpd"
         )
         assert loggable_url("https://[broken/stream.mpd?sig=SECRET") == "<invalid URL>"
+
+    def test_build_single_shot_session_propagates_trust_env_and_verify(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+        monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+
+        source = requests.Session()
+        source.trust_env = False
+        source.verify = "/etc/ssl/custom-ca.pem"
+        client = build_single_shot_session(source, user_agent="PMTP/1.0")
+        assert client.trust_env is False
+        assert client.verify == "/etc/ssl/custom-ca.pem"
+        client.close()
+
+        proxied = requests.Session()
+        proxied.proxies = {"https": "http://proxy.internal:8080"}
+        proxied.verify = "/etc/ssl/proxied-ca.pem"
+        proxied_client = build_single_shot_session(proxied, user_agent="PMTP/1.0")
+        assert proxied_client.trust_env is False
+        assert proxied_client.verify == "/etc/ssl/proxied-ca.pem"
+        assert proxied_client.proxies == {
+            "http": "http://proxy.internal:8080",
+            "https": "http://proxy.internal:8080",
+        }
+        proxied_client.close()
+
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ssl/env-ca.pem")
+        # RnetSession has no trust_env attribute and honours env proxies unless pinned by a run proxy.
+        rnet_like = SimpleNamespace(proxies={})
+        rnet_client = build_single_shot_session(rnet_like, user_agent="PMTP/1.0")
+        assert rnet_client.trust_env is True
+        assert rnet_client.verify is True
+        rnet_client.close()
+
+        pinned_no_proxy = requests.Session()
+        pinned_no_proxy.trust_env = False
+        pinned_client = build_single_shot_session(pinned_no_proxy, user_agent="PMTP/1.0")
+        assert pinned_client.trust_env is False
+        assert pinned_client.verify == "/etc/ssl/env-ca.pem"
+        pinned_client.close()
+
+        monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+        insecure = requests.Session()
+        insecure.verify = False
+        insecure_client = build_single_shot_session(insecure, user_agent="PMTP/1.0")
+        assert insecure_client.verify is True
+        insecure_client.close()
 
     def test_replace_paramount_cookies_keeps_unrelated_domains_on_rnet_adapter(self) -> None:
         adapter = RnetCookieAdapter(None)
@@ -510,3 +557,16 @@ class TestStrictManifestUrlValidation:
         single.get.assert_not_called()
         mock_dash.from_url.assert_not_called()
         mock_hls.from_url.assert_not_called()
+
+
+def test_check_login_status_ignores_non_dict_cbs_package_info() -> None:
+    session = FakeSession(FakeResponse({"isLoggedIn": True, "maskedEmail": "a@b.c", "cbsPackageInfo": ["not-a-dict"]}))
+    client = ParamountClient(session, FakeSession(), app_secret=SECRET, log=FormattingLog())
+
+    assert client.check_login_status("https://example.test/status") is True
+
+
+def test_extract_section_page_rejects_bool_item_count() -> None:
+    items, total = extract_section_page({"itemList": [{"contentId": "1"}], "itemCount": True})
+    assert items == [{"contentId": "1"}]
+    assert total is None

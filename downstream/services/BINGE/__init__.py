@@ -32,6 +32,7 @@ from downstream.services._common.payloads import (
     PayloadValidator,
     jwt_expiry,
     optional_https_url,
+    optional_int,
     make_search_result,
     with_artwork,
 )
@@ -612,7 +613,12 @@ class BINGE(Service):
             episode = require_object(item.get("Episode"), "episode metadata")
             season_number = season.get("SeasonNumber")
             episode_number = episode.get("EpisodeNumber")
-            if not isinstance(season_number, int) or not isinstance(episode_number, int):
+            if (
+                isinstance(season_number, bool)
+                or not isinstance(season_number, int)
+                or isinstance(episode_number, bool)
+                or not isinstance(episode_number, int)
+            ):
                 raise ValueError("Binge returned invalid episode numbering")
             resolved_series_cover = series_cover_url or self._image_url(event, ("PortraitImage", "Image"))
             return Episode(
@@ -622,7 +628,7 @@ class BINGE(Service):
                 season=season_number,
                 number=episode_number,
                 name=require_string(item.get("Title"), "episode title"),
-                year=event.get("ReleaseYear"),
+                year=optional_int(event.get("ReleaseYear"), minimum=1, allow_str=True),
                 language=None,
                 data=with_artwork(
                     item,
@@ -636,7 +642,7 @@ class BINGE(Service):
                 id_=asset_id,
                 service=self.__class__,
                 name=require_string(item.get("Title"), "movie title"),
-                year=item.get("ReleaseYear"),
+                year=optional_int(item.get("ReleaseYear"), minimum=1, allow_str=True),
                 language=None,
                 data=with_artwork(item, cover_url=self._image_url(item, ("PortraitImage", "Image"))),
                 description=item.get("Synopsis") if isinstance(item.get("Synopsis"), str) else None,

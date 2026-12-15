@@ -10,6 +10,8 @@ from urllib.parse import urljoin
 
 import requests
 
+from downstream.services._common.payloads import optional_int
+
 from .client import exhausted_retry_status, redact_at_token
 
 
@@ -179,13 +181,14 @@ def extract_section_page(data: Mapping[str, Any]) -> tuple[list[dict[str, Any]],
         if item_list is not None:
             page_items = list(item_list)
 
-    total_count: int | None = None
+    raw_total: object = None
     if results:
-        total_count = (results[0].get("sectionItems") or {}).get("itemCount", 0)
+        raw_total = (results[0].get("sectionItems") or {}).get("itemCount", 0)
     elif section_items:
-        total_count = section_items.get("itemCount", data.get("itemCount", 0))
+        raw_total = section_items.get("itemCount", data.get("itemCount", 0))
     elif "itemCount" in data:
-        total_count = data["itemCount"]
+        raw_total = data["itemCount"]
+    total_count = optional_int(raw_total, minimum=0)
 
     return page_items, total_count
 

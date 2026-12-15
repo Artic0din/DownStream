@@ -1014,7 +1014,7 @@ def test_living_room_playback_rejects_tv_authentication_after_one_retry(monkeypa
     monkeypatch.setattr(
         service,
         "_tv_actor_token",
-        lambda *, force_refresh=False: "refreshed-actor" if force_refresh else "rejected-actor",
+        lambda *, force_refresh=False, **_kwargs: "refreshed-actor" if force_refresh else "rejected-actor",
     )
 
     with pytest.raises(TVAuthenticationRejected, match="playback request") as raised:
@@ -2208,3 +2208,279 @@ def test_playback_asks_for_the_drm_system_of_the_live_cdm() -> None:
 
     assert service._streaming_technology()["drmType"] == "PlayReady"
     assert service._streaming_technology()["drmKeyScheme"] == "SingleKey"
+
+
+def test_living_room_playready_licence_uses_tv_bearer_and_refreshes_on_401() -> None:
+    import base64
+
+    service = make_service(
+        FakeResponse({}, status_code=401),
+        FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}}),
+        FakeResponse({"device_tokens": [{"actor_access_token": {"token": "fresh-actor", "expires_in": 3600}}]}),
+        FakeResponse({"playReadyLicense": {"license": "living-room-pr-license"}}),
+    )
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    service._tv_http = service.session
+    service._tv_session.actor_token = "expired-actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+    track = SimpleNamespace(data={"amzn": {"playback_envelope": "env-pr", "playback_family": "living_room"}})
+
+    licence = service.get_playready_license(
+        challenge="<PlayReadyChallenge/>", title=SimpleNamespace(id="title-1"), track=track
+    )
+
+    assert licence == "living-room-pr-license"
+    pr_calls = [call for call in service.session.calls if call[1].endswith("GetPlayReadyLicense")]
+    assert len(pr_calls) == 2
+    assert [call[2]["headers"]["Authorization"] for call in pr_calls] == [
+        "Bearer expired-actor",
+        "Bearer fresh-actor",
+    ]
+    body = pr_calls[1][2]["json"]
+    assert body == {
+        "playbackEnvelope": "env-pr",
+        "licenseChallenge": base64.b64encode(b"<PlayReadyChallenge/>").decode(),
+        "deviceCapabilityFamily": "LivingRoomPlayer",
+        "packagingFormat": "MPEG_DASH",
+    }
+    assert "includeHdcpTestKey" not in body
+
+
+def test_living_room_playready_licence_requires_tv_session_and_rejects_provider_errors() -> None:
+    service = make_service()
+    service._tv_session = None
+    track = SimpleNamespace(data={"amzn": {"playback_envelope": "env-pr", "playback_family": "living_room"}})
+
+    with pytest.raises(RuntimeError, match="paired TV playback is unavailable"):
+        service.get_playready_license(challenge=b"req", title=SimpleNamespace(id="title-1"), track=track)
+
+    errored = make_service(FakeResponse({"errorsByResource": {"PlayReadyLicense": {"message": "denied"}}}))
+    errored._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    errored._tv_http = errored.session
+    errored._tv_session.actor_token = "actor"
+    errored._tv_session.actor_expires_at = 2_000_000_000
+
+    with pytest.raises(RuntimeError, match="rejected the playready licence request"):
+        errored.get_playready_license(challenge=b"req", title=SimpleNamespace(id="title-1"), track=track)
+
+
+def test_concurrent_living_room_licence_calls_return_isolated_licences() -> None:
+    import threading
+
+    class ThreadSafeLicenseSession:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+            self.cookies = RequestsCookieJar()
+            self._lock = threading.Lock()
+            self.calls = 0
+
+        def post(self, url: str, **kwargs: Any) -> FakeResponse:
+            with self._lock:
+                self.calls += 1
+            body = kwargs["json"]
+            key = "widevineLicense" if url.endswith("GetWidevineLicense") else "playReadyLicense"
+            return FakeResponse({key: {"license": f"lic-{body['playbackEnvelope']}"}})
+
+    service = make_service()
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    ts_session = ThreadSafeLicenseSession()
+    service._tv_http = ts_session
+    service._tv_session.actor_token = "actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+
+    barrier = threading.Barrier(6)
+    results: dict[int, str] = {}
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            track = SimpleNamespace(
+                data={"amzn": {"playback_envelope": f"env-{index}", "playback_family": "living_room"}}
+            )
+            if index % 2 == 0:
+                results[index] = service.get_playready_license(
+                    challenge=f"pr-{index}", title=SimpleNamespace(id=f"t-{index}"), track=track
+                )
+            else:
+                results[index] = service.get_widevine_license(
+                    challenge=f"wv-{index}".encode(), title=SimpleNamespace(id=f"t-{index}"), track=track
+                )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert results == {i: f"lic-env-{i}" for i in range(6)}
+    assert ts_session.calls == 6
+
+
+def test_concurrent_living_room_licence_calls_coalesce_actor_token_renewal() -> None:
+    import threading
+
+    rejection_barrier = threading.Barrier(4)
+
+    class RenewalSession:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+            self.cookies = RequestsCookieJar()
+            self._lock = threading.Lock()
+            self.token_calls = 0
+
+        def get(self, url: str, **kwargs: Any) -> FakeResponse:
+            return FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}})
+
+        def post(self, url: str, **kwargs: Any) -> FakeResponse:
+            if url.endswith("/auth/token"):
+                with self._lock:
+                    self.token_calls += 1
+                    current = self.token_calls
+                return FakeResponse(
+                    {"device_tokens": [{"actor_access_token": {"token": f"fresh-actor-{current}", "expires_in": 3600}}]}
+                )
+            auth = kwargs["headers"]["Authorization"]
+            if auth == "Bearer stale-actor":
+                rejection_barrier.wait(timeout=5)
+                return FakeResponse({}, status_code=401)
+            body = kwargs["json"]
+            return FakeResponse({"playReadyLicense": {"license": f"pr-{auth}-{body['playbackEnvelope']}"}})
+
+    service = make_service()
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    renewal_session = RenewalSession()
+    service._tv_http = renewal_session
+    service._tv_session.actor_token = "stale-actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+
+    results: dict[int, str] = {}
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        try:
+            track = SimpleNamespace(
+                data={"amzn": {"playback_envelope": f"env-{index}", "playback_family": "living_room"}}
+            )
+            results[index] = service.get_playready_license(
+                challenge=f"pr-{index}", title=SimpleNamespace(id=f"t-{index}"), track=track
+            )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert renewal_session.token_calls == 1
+    assert results == {i: f"pr-Bearer fresh-actor-1-env-{i}" for i in range(4)}
+
+
+def test_concurrent_living_room_playback_calls_coalesce_actor_token_renewal() -> None:
+    import threading
+
+    rejection_barrier = threading.Barrier(2)
+
+    class PlaybackRenewalSession:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+            self.cookies = RequestsCookieJar()
+            self._lock = threading.Lock()
+            self.token_calls = 0
+
+        def get(self, url: str, **kwargs: Any) -> FakeResponse:
+            return FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}})
+
+        def post(self, url: str, **kwargs: Any) -> FakeResponse:
+            if url.endswith("/auth/token"):
+                with self._lock:
+                    self.token_calls += 1
+                    current = self.token_calls
+                return FakeResponse(
+                    {"device_tokens": [{"actor_access_token": {"token": f"pb-actor-{current}", "expires_in": 3600}}]}
+                )
+            auth = kwargs["headers"]["Authorization"]
+            if auth == "Bearer stale-pb-actor":
+                rejection_barrier.wait(timeout=5)
+                return FakeResponse({}, status_code=401)
+            return FakeResponse({"ok": auth})
+
+    service = make_service()
+    service._install_paired_session(
+        {
+            "accessToken": "access",
+            "cookies": [],
+            "deviceSerialNumber": "tv-id",
+            "deviceType": "tv-type",
+            "expiresAt": 2_000_000_000,
+            "refreshToken": "refresh",
+        }
+    )
+    pb_session = PlaybackRenewalSession()
+    service._tv_http = pb_session
+    service._tv_session.actor_token = "stale-pb-actor"
+    service._tv_session.actor_expires_at = 2_000_000_000
+    service._living_room_playback_envelope = lambda _title, **_kwargs: "env-pb"  # type: ignore[method-assign]
+
+    results: list[object] = []
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        try:
+            outcome = service._request_living_room_playback(SimpleNamespace(id=f"t-{index}"))
+            assert outcome is not None
+            results.append(outcome[0].json())
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert pb_session.token_calls == 1
+    assert results == [{"ok": "Bearer pb-actor-1"}, {"ok": "Bearer pb-actor-1"}]

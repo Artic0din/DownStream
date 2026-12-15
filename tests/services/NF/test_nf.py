@@ -2341,3 +2341,51 @@ def test_v4_tracks_never_leak_cad_token_in_serialized_tracks_and_scope_shared_li
     assert msl.calls[0][2]["params"][0]["xid"] == "111111111111111111"  # type: ignore[index]
     assert msl.calls[1][2]["common"] == {"cadToken": "secret-cad-token-ep2"}
     assert msl.calls[1][2]["params"][0]["xid"] == "222222222222222222"  # type: ignore[index]
+
+
+def test_nf_payload_guards_reject_bool_nan_and_inf() -> None:
+    from downstream.services.NF import require_number
+
+    for bad in (True, False, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="video width"):
+            require_number(bad, "video width")
+
+    service = make_service()
+    movie = service._movie({"id": 1001, "title": "Film", "year": True})
+    assert movie.year is None
+
+    with pytest.raises(ValueError, match="invalid season number"):
+        service._series({"title": "Show", "seasons": [{"seq": True, "episodes": []}]})
+    with pytest.raises(ValueError, match="invalid episode number"):
+        service._series({"title": "Show", "seasons": [{"seq": 1, "episodes": [{"seq": False, "id": 1}]}]})
+
+    chapters_bool = service.get_chapters(
+        Movie(
+            id_=1001,
+            service=NF,
+            name="Film",
+            data={"skipMarkers": {"credit": {"start": False, "end": True}}, "creditsOffset": True},
+        )
+    )
+    assert list(chapters_bool) == []
+
+    for bad_credits in (float("nan"), float("inf"), float("-inf"), 1e30):
+        chapters = service.get_chapters(Movie(id_=1001, service=NF, name="Film", data={"creditsOffset": bad_credits}))
+        assert list(chapters) == []
+
+    for huge_bitrate in (1e308, 10**308):
+        overflow_manifest = manifest_payload()
+        overflow_manifest["video_tracks"][0]["streams"][0]["bitrate"] = huge_bitrate  # type: ignore[index]
+        with pytest.raises(ValueError, match="video bitrate"):
+            service._tracks_from_manifest(overflow_manifest, Language.get("en"))
+
+    fps_overflow_manifest = manifest_payload()
+    fps_overflow_manifest["video_tracks"][0]["streams"][0]["framerate_value"] = 10**309  # type: ignore[index]
+    fps_overflow_manifest["video_tracks"][0]["streams"][0]["framerate_scale"] = 1  # type: ignore[index]
+    with pytest.raises(ValueError, match="frame rate"):
+        service._tracks_from_manifest(fps_overflow_manifest, Language.get("en"))
+
+    channels_overflow_manifest = manifest_payload()
+    channels_overflow_manifest["audio_tracks"][0]["streams"][0]["channels"] = 10**309  # type: ignore[index]
+    with pytest.raises(ValueError, match="audio channels"):
+        service._tracks_from_manifest(channels_overflow_manifest, Language.get("en"))

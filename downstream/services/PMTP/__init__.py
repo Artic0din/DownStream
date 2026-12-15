@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 import uuid
 from collections.abc import Generator
 from http.cookiejar import CookieJar
@@ -23,6 +25,7 @@ from downstream.downloader.core.utilities import is_close_match
 
 from downstream.services._common import retry_log_filter  # noqa: F401
 from downstream.services._common.payloads import (
+    jwt_expiry,
     optional_https_url,
     optional_int,
     parse_secure_url,
@@ -93,6 +96,8 @@ MOVIE_POSTER_KEYS = (
     "filepath_movie_hero",
 )
 ERROR_DETAIL_LIMIT = 120
+IRDETO_SESSION_TTL_SECONDS = 5400
+IRDETO_EXPIRY_MARGIN_SECONDS = 60
 
 
 def _error_detail(value: object) -> str:
@@ -161,8 +166,14 @@ class PMTP(Service):
         self.region_config = self.config["regions"]["INTL"]
         self.endpoints = self.region_config["endpoints"]
 
-        # P0: irdeto session cache (content_id -> response dict)
-        self._session_cache: dict = {}
+        # P0: irdeto session cache (content_id -> (ls_session, expires_at))
+        self._session_cache: dict[str, tuple[str, float]] = {}
+        self._session_cache_lock = threading.Lock()
+
+    def close(self) -> None:
+        client, self.client = getattr(self, "client", None), None
+        if client is not None and hasattr(client, "close"):
+            client.close()
 
     def _fail(self, message: str):
         self.log.error(message)
@@ -212,30 +223,46 @@ class PMTP(Service):
             self._fail(" - Paramount+ search returned an unexpected response")
 
         for result in terms:
+            if not isinstance(result, dict):
+                continue
             term_type = result.get("term_type")
-            if term_type == "movie" and result.get("movie_content_id"):
-                content_slug = f"/movies/video/{result['movie_content_id']}/"
+            raw_movie_id = result.get("movie_content_id")
+            if (
+                term_type == "movie"
+                and not isinstance(raw_movie_id, bool)
+                and isinstance(raw_movie_id, (str, int))
+                and str(raw_movie_id).strip()
+            ):
+                content_slug = f"/movies/video/{raw_movie_id}/"
                 image_url = self._asset_url(result.get("movieAssets"), MOVIE_POSTER_KEYS)
-            elif term_type == "show" and result.get("path"):
+            elif term_type == "show" and isinstance(result.get("path"), str) and result["path"]:
                 content_slug = result["path"]
                 image_url = self._asset_url(result.get("showAssets"), SHOW_POSTER_KEYS)
             else:
                 # Sports, collections, other term types, and terms without an ID or path have no URL.
                 continue
+            title = result.get("title")
+            if not isinstance(title, str) or not title:
+                continue
             content_url = urljoin(self.region_config["base_url"], content_slug)
             if not re.match(self.TITLE_RE, content_url):
                 # A show path can name a collection, which get_titles cannot open.
                 continue
-            available_features = result.get("premiumFeatures", [])
+            raw_features = result.get("premiumFeatures")
+            available_features = (
+                [feature for feature in raw_features if isinstance(feature, str) and feature]
+                if isinstance(raw_features, list)
+                else []
+            )
             # search api usually returns correct premium features but result for some content doesn't have correct info, check tracks of content manually.
             yield make_search_result(
                 SearchResult,
                 id_=content_url,
-                title=result["title"],
+                title=title,
                 description=f"Available features: {', '.join(available_features)}"
                 if available_features
                 else "No premium features",
-                label="SERIES" if result["term_type"] == "show" else result["term_type"].upper(),
+                label="SERIES" if term_type == "show" else term_type.upper(),
                 url=content_url,
                 image=image_url,
             )
@@ -511,17 +538,32 @@ class PMTP(Service):
             self._fail(f" - Error getting show: {_error_detail(data.get('errors') or 'Unknown error')}")
 
         episodes = data.get("itemList", [])
+        if episodes is None:
+            episodes = []
+        if not isinstance(episodes, list):
+            self._fail(" - Paramount+ video request returned an unexpected response")
         return Series([title for title in (self._build_episode(ep) for ep in episodes) if title is not None])
 
     def _build_episode(self, ep: dict, *, series_cover_url: str | None = None) -> Optional[Episode]:
         """Build an Episode from a metadata item, or None when required fields are missing."""
+        if not isinstance(ep, dict):
+            return None
         content_id = ep.get("contentId") or ep.get("content_id")
         if is_clip(ep):
             number = ep.get("positionNum")
         else:
             episode_num = ep.get("episodeNum")
             number = episode_num if episode_num is not None else ep.get("positionNum")
-        if not content_id or number is None:
+        season_num = ep.get("seasonNum")
+        season_number = ep.get("season_number")
+        if (
+            not content_id
+            or isinstance(content_id, bool)
+            or number is None
+            or isinstance(number, bool)
+            or isinstance(season_num, bool)
+            or isinstance(season_number, bool)
+        ):
             return None
         resolved_series_cover = series_cover_url or self._asset_url(ep.get("showAssets"), SHOW_POSTER_KEYS)
         try:
@@ -529,7 +571,7 @@ class PMTP(Service):
                 id_=content_id,
                 service=self.__class__,
                 title=ep.get("seriesTitle") or ep.get("series_title"),
-                season=ep.get("seasonNum") or ep.get("season_number") or 0,
+                season=season_num or season_number or 0,
                 number=number,
                 name=ep.get("label"),
                 description=ep.get("shortDescription", "") if ep.get("shortDescription") else "",
@@ -572,16 +614,26 @@ class PMTP(Service):
         if not metadata.get("success"):
             self._fail(f" - Error getting show: {_error_detail(metadata.get('errors') or 'Unknown error')}")
 
-        movie = metadata["movie"]
-        data = movie["movieContent"]
-        air_year = (data.get("_airDateISO") or "")[:4]
+        movie = metadata.get("movie")
+        data = movie.get("movieContent") if isinstance(movie, dict) else None
+        movie_id = data.get("contentId") if isinstance(data, dict) else None
+        if (
+            not isinstance(movie, dict)
+            or not isinstance(data, dict)
+            or isinstance(movie_id, bool)
+            or not isinstance(movie_id, (str, int))
+            or not str(movie_id).strip()
+        ):
+            self._fail(" - Paramount+ movie request returned an unexpected response")
+        raw_air_date = data.get("_airDateISO")
+        air_year = raw_air_date[:4] if isinstance(raw_air_date, str) else ""
         year = int(air_year) if len(air_year) == 4 and air_year.isdigit() else None
         cover_url = self._asset_url(movie.get("movieAssets"), MOVIE_POSTER_KEYS) or self._thumbnail_url(data)
 
         return Movies(
             [
                 Movie(
-                    id_=data["contentId"],
+                    id_=movie_id,
                     service=self.__class__,
                     name=movie.get("title") or data.get("title"),
                     description=data.get("shortDescription", "") if data.get("shortDescription") else "",
@@ -592,7 +644,7 @@ class PMTP(Service):
             ]
         )
 
-    def _get_series(self, content_id: str) -> Optional[Series]:
+    def _get_series(self, content_id: str) -> Series:
         """Get series episodes or clips."""
         url = self.endpoints["shows"].format(title=content_id)
 
@@ -660,7 +712,7 @@ class PMTP(Service):
             )
 
         if not episodes:
-            return None
+            return Series([])
 
         # fetch_from_configs already dedupes by item ID, and Series sorts itself.
         series_cover_url = self._asset_url(data.get("showAssets"), SHOW_POSTER_KEYS)
@@ -782,48 +834,63 @@ class PMTP(Service):
         return Chapters(Chapter(milliseconds, markers[milliseconds]) for milliseconds in sorted(markers))
 
     def _get_irdeto_session(self, content_id: str) -> str:
-        if content_id in self._session_cache:
-            return self._session_cache[content_id].get("ls_session")
+        lock = self.__dict__.setdefault("_session_cache_lock", threading.Lock())
+        with lock:
+            now = time.time()
+            cached = self._session_cache.get(content_id)
+            if isinstance(cached, tuple) and len(cached) == 2:
+                token, expires_at = cached
+                if isinstance(token, str) and token and now < expires_at:
+                    return token
 
-        irdeto_url = self.region_config["endpoints"].get("irdeto_session")
-        if not irdeto_url:
-            self._fail(" - irdeto_session endpoint not configured in YAML")
+            irdeto_url = self.region_config["endpoints"].get("irdeto_session")
+            if not irdeto_url:
+                self._fail(" - irdeto_session endpoint not configured in YAML")
 
-        device_cfg = self.config.get("device", {})
-        platform = device_cfg.get("platform", "PP_AndroidApp")
-        app_version = device_cfg.get("app_version", "17.2.0")
+            device_cfg = self.config.get("device", {})
+            platform = device_cfg.get("platform", "PP_AndroidApp")
+            app_version = device_cfg.get("app_version", "17.2.0")
 
-        params = self._get_params(
-            {
-                "contentId": content_id,
-                "model": device_cfg.get("model", "SM-S911B"),
-                "firmwareVersion": device_cfg.get("firmware_version", "14"),
-                "version": f"{platform} {app_version}",
-                "platform": platform,
-                "locale": self._locale(),
-            }
-        )
+            params = self._get_params(
+                {
+                    "contentId": content_id,
+                    "model": device_cfg.get("model", "SM-S911B"),
+                    "firmwareVersion": device_cfg.get("firmware_version", "14"),
+                    "version": f"{platform} {app_version}",
+                    "platform": platform,
+                    "locale": self._locale(),
+                }
+            )
 
-        response = self._authenticated_get(
-            irdeto_url,
-            authenticated_operation=True,
-            params=params,
-            headers={"Cache-Control": "max-age=10", "Accept-Encoding": "gzip"},
-        )
+            response = self._authenticated_get(
+                irdeto_url,
+                authenticated_operation=True,
+                params=params,
+                headers={"Cache-Control": "max-age=10", "Accept-Encoding": "gzip"},
+            )
 
-        if response.status_code != 200:
-            self._fail(f" - Failed to get irdeto session: {response.status_code}")
+            if response.status_code != 200:
+                self._fail(f" - Failed to get irdeto session: {response.status_code}")
 
-        data = self._json_object(response, "irdeto session")
+            data = self._json_object(response, "irdeto session")
 
-        if not data.get("success"):
-            self._fail(f" - irdeto session error: {_error_detail(data.get('message', 'Unknown error'))}")
-        if not isinstance(data.get("ls_session"), str) or not data["ls_session"].strip():
-            self._fail(" - irdeto session reply has no ls_session")
+            if not data.get("success"):
+                self._fail(f" - irdeto session error: {_error_detail(data.get('message', 'Unknown error'))}")
+            ls_session = data.get("ls_session")
+            if not isinstance(ls_session, str) or not ls_session.strip():
+                self._fail(" - irdeto session reply has no ls_session")
 
-        self._session_cache[content_id] = data
-        self.log.debug(f" + irdeto session OK for {content_id} (JWT ~2h TTL)")
-        return data.get("ls_session")
+            fetched_at = time.time()
+            exp = jwt_expiry(ls_session)
+            if exp is not None and exp <= fetched_at:
+                self._fail(" - irdeto session reply returned an expired ls_session")
+            expires_at = (
+                exp - IRDETO_EXPIRY_MARGIN_SECONDS if exp is not None else fetched_at + IRDETO_SESSION_TTL_SECONDS
+            )
+            if expires_at > fetched_at:
+                self._session_cache[content_id] = (ls_session, expires_at)
+            self.log.debug(f" + irdeto session OK for {content_id} (JWT ~2h TTL)")
+            return ls_session
 
     def _post_license(
         self, title: Title_T, endpoint: str, challenge: bytes, headers: dict[str, str]

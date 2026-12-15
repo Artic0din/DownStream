@@ -164,7 +164,7 @@ def authorize_paired_device(
     if payload.get("success") is False:
         raise PairingDeniedError("Hayu rejected the stored device pairing")
     token = _string(payload.get("token"), "paired playback token")
-    expires_at = payload.get("expire")
-    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or int(expires_at) != expires_at:
+    expires_at = optional_int(payload.get("expire"), allow_whole_float=True)
+    if expires_at is None:
         raise ValueError("Hayu returned invalid paired playback token expiry")
-    return token, int(expires_at)
+    return token, expires_at
