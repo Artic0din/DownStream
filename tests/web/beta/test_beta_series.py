@@ -1741,3 +1741,129 @@ def test_an_episode_aired_but_not_out_yet_is_next_not_missing(downstream, tmp_pa
     missing = heading(page, "Missing").locator("xpath=../following-sibling::div[1]")
     expect(missing).to_contain_text("Episode 4")
     expect(missing).not_to_contain_text("Episode 5")
+
+
+def test_series_detail_and_episodes_show_available_quality_and_unavailable_before_download(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    aired_s2 = (NOW - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    server.sonarr.added.append(
+        {
+            "id": 1021,
+            "seriesId": 1,
+            "seasonNumber": 2,
+            "episodeNumber": 1,
+            "title": "Season Two Opener",
+            "airDateUtc": aired_s2,
+            "airDate": aired_s2[:10],
+            "hasFile": False,
+            "monitored": True,
+            "episodeFileId": 0,
+        }
+    )
+    show = server.config()["series"][900001]
+    server.web.keep_service_list(
+        900001,
+        show,
+        {
+            "available": {str(1000 + n): {"service": f"S01E0{n}"} for n in range(1, 5)},
+            "titles": [{"key": f"S01E0{n}"} for n in range(1, 5)],
+        },
+        qualities={"1": {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}},
+    )
+    changed(
+        page,
+        "series/1/episodes",
+        lambda rows: [
+            {**r, "file": {"height": 720, "video": "H.264", "size": 1_200_000_000}} if r["id"] == 1001 else r
+            for r in rows
+        ],
+    )
+    page.goto(f"{server.url}/#/series/900001")
+    missing_sec = page.locator('[data-k="missing"]')
+    expect(missing_sec).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos")
+    expect(missing_sec).to_contain_text("Not on Apple TV+")
+
+    s1_btn = page.get_by_role("button", name=re.compile(r"^Season 1"))
+    s2_btn = page.get_by_role("button", name=re.compile(r"^Season 2"))
+    expect(s1_btn).to_contain_text("2160p HEVC DV · EC3 5.1 Atmos")
+    expect(s2_btn).to_contain_text("Not on Apple TV+")
+
+    s1_btn.click()
+    s1_panel = page.locator('[data-season-panel="1"]')
+    expect(s1_panel).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos")
+    s1_panel.get_by_role("button", name="Redownload Harbor Lights S01E01").click()
+    confirm = page.get_by_role("alertdialog", name="Replace S01E01?")
+    expect(confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
+    expect(confirm).to_contain_text("On disk: 720p · H.264 · 1.2 GB")
+    expect(confirm).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos.")
+    confirm.get_by_role("button", name="Cancel").click()
+    expect(page.get_by_role("alertdialog")).to_have_count(0)
+    assert_accessible(page)
+
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    expect(page.locator('[data-sq="1"]')).to_contain_text("2160p HEVC DV · EC3 5.1 Atmos")
+    expect(page.locator('[data-sq="2"]')).to_contain_text("Not on Apple TV+")
+    expect(page.locator('[data-ep="1003"]')).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos")
+    expect(page.locator('[data-ep="1021"]')).to_contain_text("Not on Apple TV+")
+    page.locator('.tick[data-kind="disk"][value="1001"]').check()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode").click()
+    ep_confirm = page.get_by_role("alertdialog", name="Replace 1 Episode?")
+    expect(ep_confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
+    expect(ep_confirm).to_contain_text("On disk: 720p · H.264 · 1.2 GB")
+    expect(ep_confirm).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos.")
+    ep_confirm.get_by_role("button", name="Cancel").click()
+    expect(page.get_by_role("alertdialog")).to_have_count(0)
+    assert_accessible(page)
+
+
+def test_check_episodes_preserves_cached_qualities_then_updates_with_fresh_probe(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    show = server.config()["series"][900001]
+    server.web.keep_service_list(
+        900001,
+        show,
+        {
+            "available": {str(1000 + n): {"service": f"S01E0{n}"} for n in range(1, 5)},
+            "titles": [{"key": f"S01E0{n}"} for n in range(1, 5)],
+        },
+        qualities={"1": {"video": "720p AVC SDR", "audio": "AAC 2.0"}},
+    )
+    q_routes = held(page, "probe/qualities")
+    page.goto(f"{server.url}/#/series/900001")
+    s1_btn = page.get_by_role("button", name=re.compile(r"^Season 1"))
+    expect(s1_btn).to_contain_text("720p AVC SDR · AAC 2.0")
+
+    with page.expect_response(re.compile(r"/api/probe$")):
+        page.get_by_role("button", name="Check Episodes").click()
+    until(page, lambda: bool(q_routes))
+    # Existing quality stays visible while refreshed quality is in flight.
+    expect(s1_btn).to_contain_text("720p AVC SDR · AAC 2.0")
+    expect(page.locator('[data-k="missing"]')).to_contain_text("Available on Apple TV+: 720p AVC SDR · AAC 2.0")
+
+    q_routes.pop(0).continue_()
+    expect(s1_btn).to_contain_text("1080p AVC SDR")
+    expect(page.locator('[data-k="missing"]')).to_contain_text("Available on Apple TV+: 1080p AVC SDR")
+
+
+def test_opening_series_with_unprobed_season_autofills_quality_once(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    show = server.config()["series"][900001]
+    server.web.keep_service_list(
+        900001,
+        show,
+        {
+            "available": {str(1000 + n): {"service": f"S01E0{n}"} for n in range(1, 5)},
+            "titles": [{"key": f"S01E0{n}"} for n in range(1, 5)],
+        },
+    )
+    asked = []
+    page.on("request", lambda r: r.url.endswith("/api/probe/qualities") and asked.append(r.post_data_json))
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.get_by_role("button", name=re.compile(r"^Season 1"))).to_contain_text("1080p AVC SDR")
+    expect(page.locator('[data-k="missing"]')).to_contain_text("Available on Apple TV+: 1080p AVC SDR")
+    assert len(asked) == 1 and asked[0]["seasons"] == [1]
+
+    page.reload()
+    expect(page.get_by_role("button", name=re.compile(r"^Season 1"))).to_contain_text("1080p AVC SDR")
+    page.wait_for_timeout(300)
+    assert len(asked) == 1

@@ -642,6 +642,15 @@ class FakeDownloader:
         self, service: str, title_id: str, *, wanted=None, options=None, remote=None, policy=None
     ) -> TrackList:
         keys = [wanted] if isinstance(wanted, str) else list(wanted or [])
+        if not keys and title_id == FILM_URL:
+            return TrackList(
+                raw={
+                    "title": {"type": "movie", "name": FILM["title"], "year": FILM["year"]},
+                    "video": SERVICE_VIDEO,
+                    "audio": [{"language": "en", "codec_display": "EC3", "channels": "5.1"}],
+                    "subtitles": [{"language": "en"}],
+                }
+            )
         return TrackList(
             raw={
                 "episodes": [

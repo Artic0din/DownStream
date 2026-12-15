@@ -251,3 +251,37 @@ def test_a_refresh_that_fails_keeps_the_shelf_shown(downstream, tmp_path, page: 
     page.wait_for_timeout(300)  # the failed answer handled
     expect(page.get_by_role("heading", name="Can’t Reach Radarr")).to_be_hidden()
     expect(downloading).to_be_visible()
+
+
+def test_movie_page_shows_available_quality_before_download_probed_and_cached(downstream, tmp_path, page: Page):
+    config = with_radarr(tmp_path)
+    config["movies"][FILM["tmdbId"]]["service"] = "ATVP"
+    server = downstream(config)
+    server.sonarr.radarr = [FILM]
+    server.log_in(page)
+
+    probed = []
+    page.on("request", lambda r: r.url.endswith(f"/api/movies/{FILM['tmdbId']}/quality") and probed.append(r.url))
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    expect(page.locator("[data-mq]")).to_contain_text("Apple TV+: 1080p AVC SDR · EC3 5.1")
+    expect(page.get_by_role("button", name="Download")).to_be_visible()
+    expect(page.locator("#live")).to_have_text("")
+    expect(page.get_by_role("alert")).to_have_count(0)
+    assert len(probed) == 1
+    assert_accessible(page)
+
+    # Cached in movies.json and exposed on GET /api/movies: reload displays immediately without re-probing.
+    page.reload()
+    expect(page.locator("[data-mq]")).to_contain_text("Apple TV+: 1080p AVC SDR · EC3 5.1")
+    page.wait_for_timeout(300)
+    assert len(probed) == 1
+
+    # Failed background quality check stays silent (no alert, no #live announcement).
+    config["movies"][FILM["tmdbId"]]["title"] = "https://tv.apple.com/movie/broken/umc.cmc.missing"
+    server.web.write_config({**server.web.read_config(), "movies": config["movies"]})
+    page.reload()
+    expect(page.get_by_role("button", name="Download")).to_be_visible()
+    page.wait_for_timeout(300)
+    expect(page.locator("[data-mq]")).to_be_empty()
+    expect(page.get_by_role("alert")).to_have_count(0)
+    expect(page.locator("#live")).to_have_text("")
