@@ -600,8 +600,18 @@ class _RemoteSystem:
             records=list(records) if isinstance(records, list) else [],
         )
 
-    async def reload(self, *, policy: KeyPolicy | None = None) -> ReloadResult:
-        raise EngineError(APIErrorCode.INVALID_INPUT, "Remote worker config reload is unsupported")
+    async def reload(
+        self,
+        *,
+        config_path: Path | None = None,
+        reload_services: bool = True,
+        drain: bool = True,
+        policy: KeyPolicy | None = None,
+    ) -> ReloadResult:
+        msg = "Remote worker config reload is unsupported"
+        if drain or reload_services:
+            raise EngineError(APIErrorCode.INVALID_INPUT, msg)
+        return ReloadResult(applied=False, error=msg)
 
 
 class RemoteWorkerEngine:

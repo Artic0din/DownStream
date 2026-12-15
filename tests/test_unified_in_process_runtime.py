@@ -1934,3 +1934,383 @@ async def test_rejected_forced_reload_keeps_local_edits_in_a_stale_clone(
     finally:
         core_config_mod.config.__dict__.clear()
         core_config_mod.config.__dict__.update(orig_cfg)
+
+
+@pytest.mark.asyncio
+async def test_unified_config_reload_seam_preserves_cdm_maps_evicts_keys_and_matches_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Issue #301: one ServerRuntime / Engine.system reload seam across Embedded, RemoteWorker, and Fake engines."""
+    from types import SimpleNamespace
+
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core import server_runtime as server_runtime_mod
+    from downstream.downloader.core.api.download_manager import get_download_manager
+    from downstream.downloader.core.api.handlers import key_namespace
+    from downstream.downloader.core.engine import (
+        EmbeddedEngine,
+        FakeEngine,
+        ReloadResult,
+        RemoteWorkerEngine,
+    )
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+
+    # 1. Deleted legacy reload seams stay removed.
+    assert not hasattr(EmbeddedEngine, "reload_config")
+    assert not hasattr(server_runtime_mod, "apply_standalone_config_reload")
+
+    # 2. Protocol contract parity across FakeEngine and RemoteWorkerEngine.
+    fake = FakeEngine()
+    fake_res = await fake.system.reload(config_path=tmp_path / "downstream.yaml", reload_services=False, drain=False)
+    assert isinstance(fake_res, ReloadResult)
+    assert fake_res.applied is True
+    assert fake_res.restart_required == ()
+    assert fake_res.error is None
+    assert fake.recorded("system.reload")[-1][1]["reload_services"] is False
+    assert fake.recorded("system.reload")[-1][1]["drain"] is False
+
+    fake_restart = FakeEngine(reload_result=ReloadResult(applied=False, restart_required=("serve.remote_only",)))
+    fake_restart_res = await fake_restart.system.reload(reload_services=False, drain=False)
+    assert fake_restart_res.applied is False
+    assert fake_restart_res.needs_restart is True
+    assert fake_restart_res.restart_required == ("serve.remote_only",)
+
+    remote = RemoteWorkerEngine("http://worker.invalid:8786")
+    remote_light = await remote.system.reload(reload_services=False, drain=False)
+    assert isinstance(remote_light, ReloadResult)
+    assert remote_light.applied is False
+    assert remote_light.error and "unsupported" in remote_light.error.lower()
+    with pytest.raises(EngineError) as remote_full_err:
+        await remote.system.reload()
+    assert remote_full_err.value.code == APIErrorCode.INVALID_INPUT
+    await remote.close()
+
+    # 3. EmbeddedEngine + ServerRuntime UI YAML save:
+    #    - preserves post-startup pywidevine & pyplayready dict[str, Path] device maps,
+    #    - syncs playready_app["config"]["users"],
+    #    - evicts revoked API keys off-loop,
+    #    - works while downloads are active (light reload),
+    #    - reports restart_required only on startup-only topology changes.
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    cfg_dir = tmp_path / "seam_cfg"
+    cache_dir = tmp_path / "seam_cache"
+    wvds_dir = tmp_path / "seam_wvds"
+    prds_dir = tmp_path / "seam_prds"
+    for d in (cfg_dir, cache_dir, wvds_dir, prds_dir):
+        d.mkdir()
+    wvd_one = wvds_dir / "wvd_one.wvd"
+    prd_one = prds_dir / "prd_one.prd"
+    wvd_one.write_bytes(b"WVD\x02\x02\x01" + b"\x00" * 32)
+    prd_one.write_bytes(b"PRD\x02" + b"\x00" * 32)
+    cfg_file = cfg_dir / "downstream.yaml"
+
+    def _yaml_doc(serve_section: dict[str, Any]) -> str:
+        return yaml.safe_dump(
+            {
+                "directories": {
+                    "cache": str(cache_dir),
+                    "cookies": str(tmp_path / "cookies"),
+                    "downloads": str(tmp_path / "downloads"),
+                    "temp": str(tmp_path / "temp"),
+                    "logs": str(tmp_path / "logs"),
+                    "wvds": str(wvds_dir),
+                    "prds": str(prds_dir),
+                },
+                "serve": serve_section,
+            }
+        )
+
+    initial_yaml = _yaml_doc(
+        {
+            "api_secret": "seam-master",
+            "users": {
+                "keep-user": {"username": "keep", "devices": ["wvd_one"], "playready_devices": ["prd_one"]},
+                "revoke-user": {"username": "rev", "devices": ["wvd_one"], "playready_devices": ["prd_one"]},
+            },
+        }
+    )
+    cfg_file.write_text(initial_yaml, encoding="utf-8")
+    monkeypatch.setenv("DOWNSTREAM_CONFIG_DIR", str(cfg_file))
+    initial_cfg = core_config_mod.Config.from_yaml(cfg_file)
+    orig_cfg_dict = dict(core_config_mod.config.__dict__)
+    core_config_mod.config.__dict__.update(initial_cfg.__dict__)
+    monkeypatch.setattr(core_config_mod, "config_path", cfg_file)
+    monkeypatch.setattr(core_config_mod, "config_load_error", None)
+    monkeypatch.setattr(web_mod, "CONFIG_HISTORY", tmp_path / "seam_history")
+
+    eng = EmbeddedEngine()
+    try:
+        app = create_app(
+            ui_routes=web_mod.UI_ROUTES,
+            v1_routes=web_mod.V1_ROUTES,
+            ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            ui_security_headers=web_mod.security_headers,
+            serve_widevine=True,
+            serve_playready=True,
+            engine=eng,
+        )
+        assert "_check_reload_topology" not in app
+        assert "_reload_serve_config" not in app
+
+        async with TestClient(TestServer(app)) as client:
+            # Post-startup: pywidevine and pyplayready convert app["config"]["devices"] into dict[str, Path].
+            assert isinstance(app["config"]["devices"], dict)
+            assert app["config"]["devices"] == {"wvd_one": wvd_one}
+            assert isinstance(app["playready_app"]["config"]["devices"], dict)
+            assert app["playready_app"]["config"]["devices"] == {"prd_one": prd_one}
+
+            keep_id_dir = cache_dir / "_identity" / key_namespace("keep-user")
+            revoke_id_dir = cache_dir / "_identity" / key_namespace("revoke-user")
+            keep_id_dir.mkdir(parents=True)
+            revoke_id_dir.mkdir(parents=True)
+            (keep_id_dir / "state.txt").write_text("keep", encoding="utf-8")
+            (revoke_id_dir / "state.txt").write_text("revoke", encoding="utf-8")
+
+            # Add second WVD and PRD, rotate user keys while a download job is active.
+            wvd_two = wvds_dir / "wvd_two.wvd"
+            prd_two = prds_dir / "prd_two.prd"
+            wvd_two.write_bytes(b"WVD\x02\x02\x01" + b"\x01" * 32)
+            prd_two.write_bytes(b"PRD\x02" + b"\x01" * 32)
+            monkeypatch.setattr(get_download_manager(), "list_jobs", lambda: [SimpleNamespace(status="downloading")])
+
+            updated_yaml = _yaml_doc(
+                {
+                    "api_secret": "seam-master",
+                    "users": {
+                        "keep-user": {
+                            "username": "keep",
+                            "devices": ["wvd_one", "wvd_two"],
+                            "playready_devices": ["prd_one", "prd_two"],
+                        },
+                        "added-user": {
+                            "username": "added",
+                            "devices": ["wvd_two"],
+                            "playready_devices": ["prd_two"],
+                        },
+                    },
+                }
+            )
+            save_res = web_mod.save_downloader_yaml(cfg_file, initial_yaml, updated_yaml, engine=eng)
+            assert save_res["reloaded"] is True
+            assert save_res["restart"] is False
+
+            # Post-startup dict[str, Path] device maps are preserved and updated for both Widevine and PlayReady.
+            assert isinstance(app["config"]["devices"], dict)
+            assert app["config"]["devices"] == {"wvd_one": wvd_one, "wvd_two": wvd_two}
+            assert isinstance(app["playready_app"]["config"]["devices"], dict)
+            assert app["playready_app"]["config"]["devices"] == {"prd_one": prd_one, "prd_two": prd_two}
+            assert set(app["playready_app"]["config"]["users"]) == {"seam-master", "keep-user", "added-user"}
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "added-user"})).status == 200
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "revoke-user"})).status == 401
+
+            deadline = time.monotonic() + 5.0
+            while revoke_id_dir.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert not revoke_id_dir.exists(), "Revoked key identity cache was not evicted via UI YAML save"
+            assert (keep_id_dir / "state.txt").is_file()
+
+            # Startup-only topology change reports restart: True, reloaded: False and keeps live state intact.
+            topo_yaml = _yaml_doc(
+                {
+                    "api_secret": "seam-master",
+                    "remote_only": True,
+                    "users": {"keep-user": {"username": "keep"}},
+                }
+            )
+            topo_res = web_mod.save_downloader_yaml(cfg_file, updated_yaml, topo_yaml, engine=eng)
+            assert topo_res["reloaded"] is False
+            assert topo_res["restart"] is True
+            assert (await client.get("/api/health", headers={"X-Secret-Key": "added-user"})).status == 200
+    finally:
+        core_config_mod.config.__dict__.clear()
+        core_config_mod.config.__dict__.update(orig_cfg_dict)
+
+
+@pytest.mark.asyncio
+async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression coverage for autoreview R1 findings against real HTTP handlers:
+    1. First CDM upload + choose + tag edit applies live and never blocks Restart.
+    2. Editing directories.services via YAML editor flags restart: True, and Restart loads the service.
+    3. Saving malformed ``cdm: [x]`` returns HTTP 200 with saved: True, reloaded: False, reload_error (never 500).
+    """
+    import base64
+
+    from downstream.downloader.core import config as core_config_mod
+    from downstream.downloader.core import services as services_mod
+    from downstream.downloader.core.engine import EmbeddedEngine
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    cfg_dir = tmp_path / "r1_cfg"
+    wvds_dir = tmp_path / "r1_wvds"
+    prds_dir = tmp_path / "r1_prds"
+    extra_svc_root = tmp_path / "r1_extra_services"
+    for d in (cfg_dir, wvds_dir, prds_dir, extra_svc_root / "R1SVC"):
+        d.mkdir(parents=True)
+    (extra_svc_root / "R1SVC" / "__init__.py").write_text(
+        "from downstream.downloader.core.service import Service\nclass R1SVC(Service):\n    ALIASES = ('r1svc',)\n",
+        encoding="utf-8",
+    )
+
+    cfg_file = cfg_dir / "downstream.yaml"
+    base_yaml = yaml.safe_dump(
+        {
+            "directories": {
+                "cache": str(tmp_path / "r1_cache"),
+                "cookies": str(tmp_path / "r1_cookies"),
+                "downloads": str(tmp_path / "r1_downloads"),
+                "temp": str(tmp_path / "r1_temp"),
+                "logs": str(tmp_path / "r1_logs"),
+                "wvds": str(wvds_dir),
+                "prds": str(prds_dir),
+            },
+            "serve": {"api_secret": "r1-secret"},
+        }
+    )
+    cfg_file.write_text(base_yaml, encoding="utf-8")
+    monkeypatch.setenv("DOWNSTREAM_CONFIG_DIR", str(cfg_file))
+    initial_cfg = core_config_mod.Config.from_yaml(cfg_file)
+    orig_cfg_dict = dict(core_config_mod.config.__dict__)
+    orig_services = list(services_mod.SERVICES)
+    orig_modules = dict(services_mod.MODULES)
+    orig_aliases = dict(services_mod.ALIASES)
+    core_config_mod.config.__dict__.update(initial_cfg.__dict__)
+    monkeypatch.setattr(core_config_mod, "config_path", cfg_file)
+    monkeypatch.setattr(core_config_mod, "config_load_error", None)
+    monkeypatch.setattr(web_mod, "CONFIG_HISTORY", tmp_path / "r1_history")
+    monkeypatch.setitem(web_mod.sonarr_sync.SETTINGS, "downloader_config_dir", str(cfg_file))
+    web_mod.write_config(
+        {
+            **web_mod.read_config(),
+            "settings": {**web_mod.sonarr_sync.SETTINGS, "downloader_config_dir": str(cfg_file)},
+            "auth": {"password": web_mod.hash_password("pw-r1-test"), "secret": "r1-cookie-secret"},
+        }
+    )
+
+    eng = EmbeddedEngine()
+    try:
+        # Start with ZERO WVD/PRD devices so Widevine/PlayReady HTTP endpoints are not mounted.
+        app = create_app(
+            ui_routes=web_mod.UI_ROUTES,
+            v1_routes=web_mod.V1_ROUTES,
+            ui_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            v1_middlewares=(web_mod.same_origin_only, web_mod.password_required),
+            ui_security_headers=web_mod.security_headers,
+            engine=eng,
+        )
+        assert app["_optional_features"]["widevine"] is False
+
+        async with TestClient(TestServer(app)) as client:
+            headers = {"X-DownStream": "1"}
+            login = await client.post("/api/login", json={"password": "pw-r1-test"}, headers=headers)
+            assert login.status == 200
+
+            # 1. Upload first WVD, choose it as default, then edit tag via YAML editor:
+            #    first upload notifies once (`restart: True`), while subsequent unrelated edits apply cleanly
+            #    (`reloaded: True, restart: False`) instead of nagging on every future save.
+            wvd_b64 = base64.b64encode(b"WVD\x02\x02\x01" + b"\x00" * 40).decode("ascii")
+            add_r = await client.post(
+                "/api/cdm/add",
+                json={"filename": "one.wvd", "data": wvd_b64},
+                headers=headers,
+            )
+            assert add_r.status == 200, await add_r.text()
+            assert (await add_r.json()).get("restart") is True
+
+            choose_r = await client.post(
+                "/api/cdm/choose",
+                json={"service": "default", "device": "one"},
+                headers=headers,
+            )
+            assert choose_r.status == 200, await choose_r.text()
+            assert (await choose_r.json()).get("restart") is None
+            assert core_config_mod.config.cdm.get("default") == "one"
+
+            opened = await (
+                await client.post("/api/downloader/config-file/open", json={"password": "pw-r1-test"}, headers=headers)
+            ).json()
+            tag_save_r = await client.post(
+                "/api/downloader/config-file/save",
+                json={"password": "pw-r1-test", "base": opened["base"], "text": opened["text"] + "\ntag: ABC\n"},
+                headers=headers,
+            )
+            assert tag_save_r.status == 200, await tag_save_r.text()
+            tag_save = await tag_save_r.json()
+            assert tag_save["saved"] is True
+            assert tag_save["reloaded"] is True
+            assert tag_save["restart"] is False
+            assert core_config_mod.config.tag == "ABC"
+
+            # 2. Editing directories.services via YAML editor flags restart: True, and Restart loads the service.
+            doc = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+            doc["directories"]["services"] = [str(extra_svc_root)]
+            svc_save_r = await client.post(
+                "/api/downloader/config-file/save",
+                json={"password": "pw-r1-test", "base": tag_save["base"], "text": yaml.safe_dump(doc)},
+                headers=headers,
+            )
+            assert svc_save_r.status == 200, await svc_save_r.text()
+            svc_save = await svc_save_r.json()
+            assert svc_save["saved"] is True
+            assert svc_save["reloaded"] is True
+            assert svc_save["restart"] is True
+
+            restart_r = await client.post("/api/downloader/restart", headers=headers)
+            assert restart_r.status == 200, await restart_r.text()
+            restart_body = await restart_r.json()
+            assert any("Widevine" in reason for reason in restart_body.get("restart_required", []))
+            assert "R1SVC" in services_mod.Services.get_tags()
+
+            # 3. serve.job_retention_hours updates the live download manager singleton;
+            #    serve.max_concurrent_downloads requires a process restart.
+            from downstream.downloader.core.api.download_manager import get_download_manager
+
+            mgr = get_download_manager()
+            ret_r = await client.put(
+                "/api/downloader/settings",
+                json={"serve": {"job_retention_hours": 48}},
+                headers=headers,
+            )
+            assert ret_r.status == 200, await ret_r.text()
+            ret_body = await ret_r.json()
+            assert ret_body["reloaded"] is True
+            assert ret_body["restart"] is False
+            assert mgr.job_retention_hours == 48
+
+            conc_r = await client.put(
+                "/api/downloader/settings",
+                json={"serve": {"max_concurrent_downloads": 6}},
+                headers=headers,
+            )
+            assert conc_r.status == 200, await conc_r.text()
+            conc_body = await conc_r.json()
+            assert conc_body["reloaded"] is False
+            assert conc_body["restart"] is True
+            assert mgr.max_concurrent_downloads != 6
+
+            # 4. Saving malformed `cdm: [x]` returns HTTP 200 with saved: True, reloaded: False, reload_error (never 500).
+            opened_after_settings = await (
+                await client.post("/api/downloader/config-file/open", json={"password": "pw-r1-test"}, headers=headers)
+            ).json()
+            bad_save_r = await client.post(
+                "/api/downloader/config-file/save",
+                json={"password": "pw-r1-test", "base": opened_after_settings["base"], "text": "cdm:\n  - x\n"},
+                headers=headers,
+            )
+            assert bad_save_r.status == 200, await bad_save_r.text()
+            bad_save = await bad_save_r.json()
+            assert bad_save["saved"] is True
+            assert bad_save["reloaded"] is False
+            assert bad_save["restart"] is True
+            assert bad_save["base"] != opened_after_settings["base"]
+            assert "cdm must be a mapping" in (bad_save.get("reload_error") or "")
+    finally:
+        services_mod.SERVICES[:] = orig_services
+        services_mod.MODULES.clear()
+        services_mod.MODULES.update(orig_modules)
+        services_mod.ALIASES.clear()
+        services_mod.ALIASES.update(orig_aliases)
+        core_config_mod.config.__dict__.clear()
+        core_config_mod.config.__dict__.update(orig_cfg_dict)

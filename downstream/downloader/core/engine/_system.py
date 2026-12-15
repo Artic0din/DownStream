@@ -17,7 +17,7 @@ from downstream.downloader.core import services as services_module
 from downstream.downloader.core.api import handlers
 from downstream.downloader.core.api.download_manager import get_download_manager
 from downstream.downloader.core.api.errors import EngineError
-from downstream.downloader.core.api.key_policy import KeyPolicy, invalidate_internal_policy
+from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.session_store import get_session_store
 from downstream.downloader.core.api.stats import ring
 from downstream.downloader.core.engine.runtime import EngineRuntime
@@ -30,9 +30,8 @@ from downstream.downloader.core.engine.types import (
     MaintenanceCleared,
     ReloadResult,
 )
-from downstream.downloader.core.proxies.proxy import CATALOGUES
 from downstream.downloader.core.remote_protocol import APIErrorCode
-from downstream.downloader.core.server_runtime import apply_standalone_config_reload
+from downstream.downloader.core.server_runtime import ConfigReloadOutcome, is_active_config_path
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.utils.redact import redact_secrets
 
@@ -224,12 +223,49 @@ class EmbeddedSystem:
 
         return await self._runtime.run("dashboard_logs", _op, policy=policy, allow_config_error=True)
 
-    async def reload(self, *, policy: KeyPolicy | None = None) -> ReloadResult:
-        """Atomically drain, verify idle, reload downstream.yaml, refresh changed Services, and undrain."""
+    async def reload(
+        self,
+        *,
+        config_path: Path | None = None,
+        reload_services: bool = True,
+        drain: bool = True,
+        policy: KeyPolicy | None = None,
+    ) -> ReloadResult:
+        """Atomically reload downstream.yaml via ServerRuntime, optionally draining and refreshing Services."""
 
         async def _op(eff_policy: KeyPolicy) -> ReloadResult:
             handlers.require_admin(eff_policy)
+            server_runtime = self._runtime.active_server_runtime()
             async with self._runtime.reload_lock():
+                light_reload = not drain and not reload_services
+                resolved_path = Path(config_path) if config_path is not None else core_config_module.get_config_path()
+                if config_path is not None and not is_active_config_path(Path(config_path)):
+                    self._runtime.invalidate_relay_cache()
+                    err = redact_secrets(f"Configuration path {config_path} does not match active config directory")
+                    if light_reload:
+                        return ReloadResult(applied=False, error=err)
+                    raise EngineError(APIErrorCode.INVALID_INPUT, err or "Configuration path mismatch")
+
+                if light_reload:
+                    light_outcome = await self._apply_light_reload(server_runtime, resolved_path)
+                    self._runtime.invalidate_relay_cache()
+                    if not light_outcome.applied:
+                        return ReloadResult(
+                            applied=False,
+                            restart_required=light_outcome.restart_required,
+                            error=redact_secrets(light_outcome.error) if light_outcome.error else None,
+                        )
+                    self._runtime.proxy_refused = ""
+                    return ReloadResult(
+                        applied=True,
+                        reloaded_at=datetime.now(UTC),
+                        restart_required=light_outcome.restart_required,
+                        keys_added=light_outcome.keys_added,
+                        keys_removed=light_outcome.keys_removed,
+                        devices_added=light_outcome.devices_added,
+                        devices_removed=light_outcome.devices_removed,
+                    )
+
                 store = get_session_store()
                 manager = get_download_manager()
                 staging = service_repo.StagedServiceRepos()
@@ -242,76 +278,69 @@ class EmbeddedSystem:
                     with services_module.RELOAD_LOCK:
                         staging.cleanup()
 
-                store.start_drain()
+                if drain:
+                    store.start_drain()
                 try:
-                    active_jobs = sum(
-                        1
-                        for j in manager.list_jobs()
-                        if getattr(getattr(j, "status", None), "value", str(getattr(j, "status", "")))
-                        in ("downloading", "queued")
-                    )
-                    active_sessions = len(store.list())
-                    if active_jobs or active_sessions:
-                        raise EngineError(
-                            APIErrorCode.CONFLICT,
-                            "Downloader is still downloading: restart it once it is done",
+                    if drain:
+                        active_jobs = sum(
+                            1
+                            for j in manager.list_jobs()
+                            if getattr(getattr(j, "status", None), "value", str(getattr(j, "status", "")))
+                            in ("downloading", "queued")
                         )
+                        active_sessions = len(store.list())
+                        if active_jobs or active_sessions:
+                            raise EngineError(
+                                APIErrorCode.CONFLICT,
+                                "Downloader is still downloading: restart it once it is done",
+                            )
 
-                    cfg_path = core_config_module.get_config_path()
                     reloaded = None
-                    if cfg_path and cfg_path.is_file():
+                    if resolved_path and resolved_path.is_file():
                         try:
-                            reloaded = await asyncio.to_thread(core_config_module.Config.from_yaml, cfg_path)
+                            reloaded = await asyncio.to_thread(core_config_module.Config.from_yaml, resolved_path)
                         except (Exception, SystemExit) as exc:
                             raise EngineError(
                                 APIErrorCode.INVALID_INPUT,
                                 f"Could not reload downstream.yaml: {redact_secrets(str(exc))}",
                             ) from None
 
+                    outcome: ConfigReloadOutcome
                     if reloaded is not None:
-                        server_runtime = self._runtime.server_runtime
-                        explicit_serve = (
-                            server_runtime.options.explicit_serve_cfg if server_runtime is not None else None
-                        )
-                        await _finish_off_loop(
-                            lambda: staging.stage(
-                                reloaded.directories.services,
-                                data_dir=reloaded.directories.data,
-                                force=bool(reloaded.services_repo_force),
+                        explicit_serve = server_runtime.options.explicit_serve_cfg
+                        candidate_services: services_module.CandidateServiceMetadata | None = None
+                        if reload_services:
+                            await _finish_off_loop(
+                                lambda: staging.stage(
+                                    reloaded.directories.services,
+                                    data_dir=reloaded.directories.data,
+                                    force=bool(reloaded.services_repo_force),
+                                )
                             )
-                        )
-                        candidate_services = await asyncio.to_thread(
-                            services_module.CandidateServiceMetadata.for_server_accounts,
-                            reloaded.directories,
-                            reloaded.serve,
-                            explicit_serve,
-                            staged=staging.overrides,
-                        )
+                            candidate_services = await asyncio.to_thread(
+                                services_module.CandidateServiceMetadata.for_server_accounts,
+                                reloaded.directories,
+                                reloaded.serve,
+                                explicit_serve,
+                                staged=staging.overrides,
+                            )
                         # promote only once the config is accepted (a forced reset must not discard local
                         # edits for a rejected reload) and before it applies, so a failed promotion keeps
                         # the previous config.
                         # shortcut: promotion's local git calls block the loop, move them off it if a
                         # reload ever runs while requests are served
                         try:
-                            if server_runtime is not None:
-                                outcome = server_runtime.apply_config_reload(
-                                    reloaded,
-                                    config_path=cfg_path,
-                                    resolve_candidate_services=True,
-                                    candidate_services=candidate_services,
-                                    before_apply=_promote,
-                                )
-                            else:
-                                outcome = apply_standalone_config_reload(
-                                    reloaded,
-                                    config_path=cfg_path,
-                                    resolve_candidate_services=True,
-                                    candidate_services=candidate_services,
-                                    before_apply=_promote,
-                                )
+                            outcome = server_runtime.apply_config_reload(
+                                reloaded,
+                                config_path=resolved_path,
+                                resolve_candidate_services=reload_services,
+                                candidate_services=candidate_services,
+                                before_apply=_promote if reload_services else None,
+                            )
                         except service_repo.PromotionError as exc:
                             raise EngineError(
-                                APIErrorCode.CONFLICT, f"Could not reload downstream.yaml: {redact_secrets(str(exc))}"
+                                APIErrorCode.CONFLICT,
+                                f"Could not reload downstream.yaml: {redact_secrets(str(exc))}",
                             ) from None
                         if not outcome.applied:
                             if outcome.restart_required:
@@ -325,59 +354,85 @@ class EmbeddedSystem:
                                 APIErrorCode.INVALID_INPUT,
                                 f"Could not reload downstream.yaml: {redact_secrets(outcome.error or 'Invalid serve configuration')}",
                             )
-                        staging.commit()
+                        if reload_services:
+                            staging.commit()
                     else:
-                        if cfg_path is None:
+                        if resolved_path is None:
                             core_config_module.config_load_error = None
-                        CATALOGUES.clear()
-                        if self._runtime.server_runtime is not None:
-                            self._runtime.server_runtime.sync_live_serve_config()
-                        invalidate_internal_policy()
-                        with suppress(Exception):
-                            handlers.reset_remote_pool()
+                        outcome = server_runtime.sync_live_serve_config(clear_caches=True)
 
                     self._runtime.invalidate_relay_cache()
                     self._runtime.proxy_refused = ""
 
-                    def _reload_services_off_loop() -> tuple[str, ...]:
-                        with services_module.RELOAD_LOCK:
-                            old_paths = {p.parent.stem: p for p in services_module.SERVICES}
-                            old_tags = set(old_paths) | set(services_module.MODULES)
-                            old_commits = dict(services_module.LOADED_COMMITS)
-                            new_paths_list, new_shadowed = services_module.discover_services()
-                            new_paths = {p.parent.stem: p for p in new_paths_list}
-                            changed_tags = (
-                                (old_tags ^ set(new_paths))
-                                | {t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]}
-                                | services_module.restart_reimports(new_paths)
-                            )
-                            repo_heads: dict[Path, str | None] = {}
-                            for tag, path in new_paths.items():
-                                source = path.parent.parent
-                                if (source / ".git").exists():
-                                    if source not in repo_heads:
-                                        repo_heads[source] = service_repo.head(source)
-                                    cur_head = repo_heads[source]
-                                    if cur_head and old_commits.get(tag) and cur_head != old_commits[tag]:
-                                        changed_tags.add(tag)
-                            services_module.SERVICES[:] = new_paths_list
-                            services_module.SHADOWED[:] = new_shadowed
-                            if changed_tags:
-                                services_module.reload_services(changed_tags)
-                            return tuple(sorted(changed_tags))
+                    changed: tuple[str, ...] = ()
+                    if reload_services:
 
-                    changed = await _finish_off_loop(_reload_services_off_loop)
+                        def _reload_services_off_loop() -> tuple[str, ...]:
+                            with services_module.RELOAD_LOCK:
+                                old_paths = {p.parent.stem: p for p in services_module.SERVICES}
+                                old_tags = set(old_paths) | set(services_module.MODULES)
+                                old_commits = dict(services_module.LOADED_COMMITS)
+                                new_paths_list, new_shadowed = services_module.discover_services()
+                                new_paths = {p.parent.stem: p for p in new_paths_list}
+                                changed_tags = (
+                                    (old_tags ^ set(new_paths))
+                                    | {t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]}
+                                    | services_module.restart_reimports(new_paths)
+                                )
+                                repo_heads: dict[Path, str | None] = {}
+                                for tag, path in new_paths.items():
+                                    source = path.parent.parent
+                                    if (source / ".git").exists():
+                                        if source not in repo_heads:
+                                            repo_heads[source] = service_repo.head(source)
+                                        cur_head = repo_heads[source]
+                                        if cur_head and old_commits.get(tag) and cur_head != old_commits[tag]:
+                                            changed_tags.add(tag)
+                                services_module.SERVICES[:] = new_paths_list
+                                services_module.SHADOWED[:] = new_shadowed
+                                if changed_tags:
+                                    services_module.reload_services(changed_tags)
+                                return tuple(sorted(changed_tags))
+
+                        changed = await _finish_off_loop(_reload_services_off_loop)
                     self._runtime.started_at = datetime.now(UTC)
-                    return ReloadResult(reloaded_at=self._runtime.started_at, changed_services=changed)
+                    return ReloadResult(
+                        applied=True,
+                        reloaded_at=self._runtime.started_at,
+                        changed_services=changed,
+                        restart_required=outcome.restart_required,
+                        keys_added=outcome.keys_added,
+                        keys_removed=outcome.keys_removed,
+                        devices_added=outcome.devices_added,
+                        devices_removed=outcome.devices_removed,
+                    )
                 finally:
                     if staging.root is not None:
                         # a rejected or cancelled reload puts back any clone it promoted
                         with suppress(Exception, asyncio.CancelledError):
                             await _finish_off_loop(_cleanup_off_loop)
-                    with suppress(Exception):
-                        store.stop_drain()
+                    if drain:
+                        with suppress(Exception):
+                            store.stop_drain()
 
         return await self._runtime.run("reload", _op, policy=policy, allow_config_error=True)
+
+    async def _apply_light_reload(self, server_runtime: Any, resolved_path: Path | None) -> ConfigReloadOutcome:
+        """Apply a config-only reload via ``ServerRuntime`` without draining jobs or staging service repos."""
+        if resolved_path and resolved_path.is_file():
+            try:
+                reloaded = await asyncio.to_thread(core_config_module.Config.from_yaml, resolved_path)
+                return server_runtime.apply_config_reload(reloaded, config_path=resolved_path)
+            except (Exception, SystemExit) as exc:
+                err = str(exc).removeprefix("ERROR: ")
+                log.warning("In-process config reload failed for %s: %s", resolved_path, err)
+                return ConfigReloadOutcome(applied=False, error=err)
+        try:
+            return server_runtime.sync_live_serve_config(check_topology=True, clear_caches=True)
+        except (Exception, SystemExit) as exc:
+            err = str(exc).removeprefix("ERROR: ")
+            log.warning("In-process config sync failed: %s", err)
+            return ConfigReloadOutcome(applied=False, error=err)
 
 
 _T = TypeVar("_T")

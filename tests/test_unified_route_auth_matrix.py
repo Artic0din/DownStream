@@ -539,7 +539,7 @@ async def test_numeric_user_key_enforces_policy_and_remote_only_hides_download_r
         # Dashboard is pre-mounted when enable_dashboard=None: 404 without key, 200 after live reload adds key.
         assert (await client.get("/api/dashboard/status", headers={"X-Secret-Key": "dash-new"})).status == 404
         core_config_mod.config.serve["dashboard"] = {"key": "dash-new"}
-        app["_reload_serve_config"]()
+        app["server_runtime"].sync_live_serve_config()
         assert (await client.get("/api/dashboard/status", headers={"X-Secret-Key": "dash-new"})).status == 200
 
     # 2. serve.remote_only=True must mount /api/health & /api/session/* while returning 404 for download/maintenance/docs.
@@ -613,12 +613,12 @@ async def test_invalid_serve_limits_never_fall_back_to_unlimited_access(
         users = core_config_mod.config.serve["users"]
         users["issue89-good"]["rate_limit"] = "5"
         users["issue89-quoted"]["rate_limit"] = 5
-        app["_reload_serve_config"]()
+        app["server_runtime"].sync_live_serve_config()
         assert await health("issue89-good") == 401
         assert await health("issue89-quoted") == 200
         # The api_secret's own broken entry refuses it too, instead of re-adding it as an unlimited default user.
         core_config_mod.config.serve["users"]["master-secret"] = {"username": "master", "rate_limit": "9"}
-        app["_reload_serve_config"]()
+        app["server_runtime"].sync_live_serve_config()
         assert await health("master-secret") == 401
         assert await health("issue89-quoted") == 200
 
@@ -682,7 +682,7 @@ async def test_malformed_grants_refuse_their_key_instead_of_widening_access(
         users = core_config_mod.config.serve["users"]
         users["issue233-good"]["server_cdm"] = {"EXAMPLE": True}
         users["issue233-int"]["server_cdm"] = True
-        app["_reload_serve_config"]()
+        app["server_runtime"].sync_live_serve_config()
         assert await health("issue233-good") == 401
         assert await health("issue233-int") == 200
 
