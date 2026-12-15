@@ -6502,15 +6502,30 @@ NOT_LISTED = re.compile(
 )  # the episode is not on the service (yet)
 
 
+_FILTER_REJECTION_CODES = (APIErrorCode.INVALID_PARAMETERS, APIErrorCode.INVALID_INPUT)
+_FILTER_REJECTION_CODE_VALUES = frozenset(code.value for code in _FILTER_REJECTION_CODES)
+
+
+def _is_filter_rejection(error: EngineError) -> bool:
+    if error.code in _FILTER_REJECTION_CODES:
+        return True
+    if error.code is APIErrorCode.SERVICE_ERROR:
+        return isinstance(error.details, Mapping) and error.details.get("remote_code") in _FILTER_REJECTION_CODE_VALUES
+    return False
+
+
 def list_tracks(
     show: dict,
     config: dict,
     request: dict,
     ladder: dict | None = None,
     engine: SyncEngine | None = None,
+    *,
+    deadline: float | None = None,
 ) -> list[dict]:
     """The episode's tracks on the Service, nothing downloaded: one entry per part ([] when the Service has no such
-    episode). For a quality ladder, the ranges and codecs of its steps are asked for: a Service lists only those."""
+    episode). For a quality ladder, the ranges and codecs of its steps are asked for: a Service lists only those; if an
+    adapter refuses those filters with INVALID_PARAMETERS or INVALID_INPUT, retry once unfiltered."""
     eng = engine or _coord_engine()
     keep = {
         "profile",
@@ -6521,7 +6536,8 @@ def list_tracks(
         "server",
         "service_params",
     }
-    asked = {k: v for k, v in request.items() if k in keep}
+    base = {k: v for k, v in request.items() if k in keep}
+    asked = dict(base)
     if ladder:
         ranges = {step.get("range") or "" for step in ladder["steps"]}
         codecs = {step.get("codec") or "" for step in ladder["steps"]}
@@ -6533,18 +6549,33 @@ def list_tracks(
         asked["range_fallback"] = True
         if "" not in codecs:
             asked["vcodec"] = sorted(codecs)
+
+    def _fetch(opts: dict, call_engine: SyncEngine) -> list[dict]:
+        try:
+            found = call_engine.catalogue.list_tracks(
+                str(request["service"]),
+                str(request["title_id"]),
+                wanted=request["wanted"],
+                options=opts,
+            )
+        except EngineError as e:
+            if e.code is APIErrorCode.NO_CONTENT or NOT_LISTED.search(str(e)):
+                return []
+            raise
+        return found.episodes
+
     try:
-        found = eng.catalogue.list_tracks(
-            str(request["service"]),
-            str(request["title_id"]),
-            wanted=request["wanted"],
-            options=asked,
-        )
+        return _fetch(asked, eng)
     except EngineError as e:
-        if e.code is APIErrorCode.NO_CONTENT or NOT_LISTED.search(str(e)):
-            return []
+        if ladder and _is_filter_rejection(e):
+            retry_eng = eng
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("No answer within search deadline") from None
+                retry_eng = eng.with_timeout(remaining) if hasattr(eng, "with_timeout") else eng
+            return _fetch(base, retry_eng)
         raise
-    return found.episodes
 
 
 def listed_once(
