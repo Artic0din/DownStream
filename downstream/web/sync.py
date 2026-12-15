@@ -1152,14 +1152,7 @@ def with_job_options(show: dict, batch: str | None, *, coordinator: JobCoordinat
     return with_options(show, current_coordinator(coordinator).get_job_options(batch))
 
 
-def _show_option_layers(show: Mapping[str, object]) -> tuple[Mapping[str, object] | None, ...]:
-    """Return preserved ordered flag layers when ``show['options']`` matches its merged snapshot."""
-    if isinstance(layers := show.get("_option_layers"), tuple) and show.get("options") == show.get(
-        "_option_layers_merged"
-    ):
-        return layers
-    raw = show.get("options")
-    return (raw if isinstance(raw, Mapping) else None,)
+_show_option_layers = options.item_option_layers
 
 
 _MANUAL_TRACK_YAML_KEYS: frozenset[str] = frozenset(
@@ -5125,10 +5118,7 @@ def stacked(show: dict, config: dict) -> tuple[dict, dict]:
         *_show_option_layers(show),
         clear_opposite_proxy=True,
     )
-    own = {
-        **(service.get("service_options") or {}),
-        **(show.get("service_options") or {}),
-    }
+    own = options.config_service_options(config, service_tag, show)
     return dl, own
 
 
@@ -5288,9 +5278,6 @@ def title_key(text: str) -> str:
     return re.sub(r"^the ", "", t)
 
 
-_drop_yaml_proxy = options.is_unusable_yaml_proxy
-
-
 def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -> dict:
     """What picks a lookup's login and server: the series' profile, proxy and relay, over the profile and proxy of
     downstream.yaml's dl: (serve does not apply it). Its remote and server are not taken: only the series relays a lookup."""
@@ -5303,11 +5290,10 @@ def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -
         dl_config = {}
     except (requests.RequestException, ValueError, KeyError):
         dl_config = {}
-    service_opts = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("options") or {}
     return options.resolve_dl_params(
         dl_config,
         show["service"],
-        (config.get("defaults"), service_opts, *_show_option_layers(show)),
+        options.config_flag_layers(config, show["service"], show),
         allowed=("profile", "proxy", "no_proxy", "remote", "server"),
         yaml_allowed=("profile", "proxy", "no_proxy"),
         preserve_false_yaml_flags=False,
