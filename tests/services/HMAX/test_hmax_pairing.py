@@ -489,7 +489,7 @@ def test_rejected_paired_request_keeps_recovery_pending_after_transport_failure(
 
 
 def test_transport_error_on_the_re_paired_licence_retry_does_not_leak_the_signed_url(tmp_path: Path) -> None:
-    signed_url = "https://license.example.test/widevine?auth=synthetic-licence-token"
+    signed_url = "https://default.any-apac.prd.api.discomax.com/widevine?auth=synthetic-licence-token"
     old_token = jwt(int(time.time()) + 3600, "old")
     service = service_with(tmp_path / "hmax.json", FakeSession([]))
     service._paired = True
@@ -508,7 +508,7 @@ def test_transport_error_on_the_re_paired_licence_retry_does_not_leak_the_signed
             )
 
     assert post.call_count == 2
-    assert "license.example.test" not in str(raised.value)
+    assert "default.any-apac.prd.api.discomax.com" not in str(raised.value)
     assert "auth=" not in str(raised.value)
     assert "synthetic-licence-token" not in str(raised.value)
     assert raised.value.__cause__ is None
@@ -813,7 +813,7 @@ def test_license_401_repairs_once_but_403_does_not_re_pair(
     service._paired_token = token
     service._paired_expires_at = int(time.time()) + 3600
     service._api_headers = {"Authorization": f"Bearer {token}"}
-    track = SimpleNamespace(data={"hmax_license_url": "https://license.example.test/widevine"})
+    track = SimpleNamespace(data={"hmax_license_url": "https://default.any-apac.prd.api.discomax.com/widevine"})
 
     with patch.object(service, "_ensure_fresh_paired_session") as ensure:
         assert service._license(b"challenge", track, "application/octet-stream") == b"licence"

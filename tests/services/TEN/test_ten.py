@@ -2348,3 +2348,45 @@ def test_search_result_ids_open_their_titles() -> None:
         FakeResponse({"id": "tpv260301hbrlg", "title": "Big Fish", "season": "2003"}),
     )
     assert len(make_service(title=results[1].id, session=movie_session).get_titles()) == 1
+
+
+@pytest.mark.parametrize(
+    ("source_id", "video_id"),
+    [
+        ("../evil", "video"),
+        ("source", "video?x=1"),
+        ("source/other", "video"),
+    ],
+)
+def test_get_tracks_rejects_unsafe_dai_identifiers(source_id: str, video_id: str) -> None:
+    playback_url = "https://10.com.au/api/v2/playback/123"
+    session = FakeSession()
+    session.add("GET", playback_url, FakeResponse({"dai": {"contentSourceId": source_id, "videoId": video_id}}))
+    service = make_service(session=session)
+    service.access_token = "unit-test-access"
+
+    with pytest.raises(ValueError, match="DAI"):
+        service.get_tracks(SimpleNamespace(data={"playbackApiEndpoint": playback_url}))
+
+    assert len(session.calls) == 1
+
+
+def test_get_tracks_rejects_non_https_dai_manifest_url() -> None:
+    playback_url = "https://10.com.au/api/v2/playback/123"
+    stream_url = "https://dai.google.com/ondemand/v1/hls/content/source/vid/video/stream"
+    session = FakeSession()
+    session.add("GET", playback_url, FakeResponse({"dai": {"contentSourceId": "source", "videoId": "video"}}))
+    session.add("POST", stream_url, FakeResponse({"stream_manifest": "http://insecure.example/master.m3u8"}))
+    service = make_service(session=session)
+    service.access_token = "unit-test-access"
+
+    with pytest.raises(ValueError, match="HTTPS|manifest"):
+        service.get_tracks(SimpleNamespace(data={"playbackApiEndpoint": playback_url}))
+
+
+def test_video_rejects_traversal_url_code() -> None:
+    session = FakeSession()
+    service = make_service(session=session)
+    with pytest.raises(ValueError, match="video ID"):
+        service._video("../admin")
+    assert session.calls == []

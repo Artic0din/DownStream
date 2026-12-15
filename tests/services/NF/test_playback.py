@@ -670,3 +670,47 @@ def test_manifest_summary_never_logs_urls_tokens_esns_or_licence_data(caplog: py
         str(pssh_bytes),
     ):
         assert forbidden not in logged
+
+
+def test_web_playback_v4_scopes_cad_token_and_xid_per_title() -> None:
+    def v4_manifest(license_href: str) -> dict[str, object]:
+        return {
+            "links": {"license": {"href": license_href}},
+            "videoTracks": [],
+            "audioTracks": [],
+            "timedtexttracks": [],
+        }
+
+    msl = FakeMsl(
+        {},
+        v4_manifest("https://license.test/ep1"),
+        {},
+        v4_manifest("https://license.test/ep2"),
+        {"license": "ep1-lic"},
+        {"license": "ep2-lic"},
+        commons=[{"cadToken": "cad-ep1"}, None, {"cadToken": "cad-ep2"}, None, None, None],
+    )
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="",
+        playready_challenge="pr-bootstrap-challenge",
+        user_auth={"scheme": "NETFLIXID", "authdata": {"netflixid": "a", "securenetflixid": "b"}},
+        config=sample_config(),
+    )
+    ep1 = SimpleNamespace(id=101, data={"id": 101})
+    ep2 = SimpleNamespace(id=202, data={"id": 202})
+
+    with patch("downstream.services.NF.playback.time.time_ns", side_effect=[111111111111111111, 222222222222222222]):
+        playback.request_manifest(ep1)
+        playback.request_manifest(ep2)
+
+    playback.request_license(challenge=b"c1", license_url="https://license.test/ep1")
+    playback.request_license(challenge=b"c2", license_url="https://license.test/ep2")
+
+    ep1_lic_call = msl.calls[4][2]
+    ep2_lic_call = msl.calls[5][2]
+    assert ep1_lic_call["common"] == {"cadToken": "cad-ep1"}
+    assert ep1_lic_call["params"][0]["xid"] == "111111111111111111"  # type: ignore[index]
+    assert ep2_lic_call["common"] == {"cadToken": "cad-ep2"}
+    assert ep2_lic_call["params"][0]["xid"] == "222222222222222222"  # type: ignore[index]

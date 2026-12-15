@@ -440,3 +440,31 @@ class TestServiceDefault:
     @pytest.mark.parametrize("service", [object(), SimpleNamespace(config=None), SimpleNamespace(config="bad")])
     def test_missing_attribute_and_config_never_raise(self, service: object) -> None:
         assert service_default(service, "default_language") is None
+
+
+class TestCookieHelpers:
+    def test_cookie_value_filters_by_domain_and_expiry(self) -> None:
+        from requests.cookies import RequestsCookieJar, create_cookie
+
+        from downstream.services._common.payloads import cookie_dict, cookie_value
+
+        jar = RequestsCookieJar()
+        jar.set_cookie(create_cookie("st", "wrong-host", domain=".evil.example"))
+        jar.set_cookie(create_cookie("st", "expired", domain=".hbomax.com", expires=1))
+        jar.set_cookie(create_cookie("st", "valid", domain=".api.hbomax.com", expires=4_102_444_800))
+        jar.set_cookie(create_cookie("gmid", "wrong-sub", domain=".notidp.hayu.com"))
+        jar.set_cookie(create_cookie("gmid", "right-host", domain=".idp.hayu.com"))
+
+        assert cookie_value(jar, "st", domains=("hbomax.com",)) == "valid"
+        assert cookie_value(jar, "st", domains=("max.com",)) is None
+        assert cookie_value(jar, "gmid", exact_hosts=("idp.hayu.com",)) == "right-host"
+        assert cookie_dict(jar, domains=("hbomax.com",)) == {"st": "valid"}
+
+    @pytest.mark.parametrize("bad", ["", ".", "..", "../etc", "a/b", "a\\b", "a?b=1", "a#frag", "a b", "a%2fb"])
+    def test_path_segment_rejects_traversal_and_url_metacharacters(self, bad: str) -> None:
+        with pytest.raises(ValueError, match="Example returned invalid video ID"):
+            PayloadValidator("Example").path_segment(bad, "video ID")
+
+    @pytest.mark.parametrize("good", ["season-1", "2488267", "2496193091620D", "paired_device.1"])
+    def test_path_segment_accepts_safe_identifiers(self, good: str) -> None:
+        assert PayloadValidator("Example").path_segment(good, "video ID") == good

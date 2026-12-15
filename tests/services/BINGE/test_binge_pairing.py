@@ -173,3 +173,12 @@ def test_device_pairing_rejects_a_missing_playback_token() -> None:
 
     with pytest.raises(ValueError, match="invalid paired playback token"):
         device_pairing.poll()
+
+
+@pytest.mark.parametrize("bad_id", ["../admin", "id?extra=1", "id#frag", "a/b", "id@evil.example"])
+def test_device_pairing_rejects_unsafe_second_screen_id(bad_id: str) -> None:
+    session = FakeSession(FakeResponse({"secondScreenId": bad_id}, status_code=201))
+    device_pairing = pairing(session)
+
+    with pytest.raises(ValueError, match="pairing session"):
+        device_pairing.start()

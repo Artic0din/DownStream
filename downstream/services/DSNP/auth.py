@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -143,6 +144,7 @@ class DsnpAuth:
         self._session_method = "pairing"
         self._session_profile_index: int | None = None
         self._rejected_session_method: str | None = None
+        self._token_lock = threading.RLock()
 
     @property
     def authorization(self) -> str:
@@ -296,67 +298,73 @@ class DsnpAuth:
         ).authenticate(emit_ready=False)
 
     def headers(self, **extra: str) -> dict[str, str]:
-        if not self._authorization:
-            raise EnvironmentError("Disney+ authentication is not initialized")
-        if self._token_expires_at is not None and time.time() >= self._token_expires_at - TOKEN_RENEWAL_MARGIN_SECONDS:
-            self._renew_token()
-        return {"Authorization": self._authorization, **extra}
+        with self._token_lock:
+            if not self._authorization:
+                raise EnvironmentError("Disney+ authentication is not initialized")
+            if (
+                self._token_expires_at is not None
+                and time.time() >= self._token_expires_at - TOKEN_RENEWAL_MARGIN_SECONDS
+            ):
+                self._renew_token()
+            return {"Authorization": self._authorization, **extra}
 
     def _use_token(self, payload: JsonObject) -> None:
-        self._authorization = f"Bearer {self._access_token(payload)}"
-        try:
-            token = _PAYLOAD.object(self._sdk_data(payload).get("token"), "authentication token")
-        except ValueError:
-            token = {}  # No token details means no renewal data; the run keeps the token it has.
-        expires_in = optional_int(token.get("expiresIn"), allow_str=True)
-        self._token_expires_at = time.time() + expires_in if expires_in is not None and expires_in > 0 else None
-        self._session_refresh_token = optional_string(token.get("refreshToken"))
+        with self._token_lock:
+            self._authorization = f"Bearer {self._access_token(payload)}"
+            try:
+                token = _PAYLOAD.object(self._sdk_data(payload).get("token"), "authentication token")
+            except ValueError:
+                token = {}  # No token details means no renewal data; the run keeps the token it has.
+            expires_in = optional_int(token.get("expiresIn"), allow_str=True)
+            self._token_expires_at = time.time() + expires_in if expires_in is not None and expires_in > 0 else None
+            self._session_refresh_token = optional_string(token.get("refreshToken"))
 
     def _renew_token(self) -> None:
-        if not self._session_refresh_token:
-            return
-        classified: BaseException | None = None
-        try:
-            renewed = self._graphql(
-                endpoint_url(self.config, "register"),
-                "refreshToken",
-                REFRESH_TOKEN_QUERY,
-                {"input": {"refreshToken": self._session_refresh_token}},
-                self._client_key,
-            )
-            self._use_token(renewed)
-        except requests.JSONDecodeError as error:
-            raise ValueError("Disney+ could not renew the access token; retry the run") from error
-        except requests.RequestException as error:
-            response = getattr(error, "response", None)
-            if response is None or response.status_code in (408, 425, 429) or response.status_code >= 500:
-                # Worded without "token": the API reads that word as a sign-in failure and stops retrying.
-                # Raise outside except so __context__ does not retain the raw request URL.
-                classified = classify_error(error, service="Disney+", operation="account renewal")
-            else:
+        with self._token_lock:
+            if not self._session_refresh_token:
+                return
+            classified: BaseException | None = None
+            try:
+                renewed = self._graphql(
+                    endpoint_url(self.config, "register"),
+                    "refreshToken",
+                    REFRESH_TOKEN_QUERY,
+                    {"input": {"refreshToken": self._session_refresh_token}},
+                    self._client_key,
+                )
+                self._use_token(renewed)
+            except requests.JSONDecodeError as error:
                 raise ValueError("Disney+ could not renew the access token; retry the run") from error
-        except ValueError as error:
-            raise ValueError("Disney+ could not renew the access token; retry the run") from error
-        if classified is not None:
-            raise classified
-        # Disney issues a new refresh token on every refresh; keep the file on the newest one.
-        # The renewed token already works, so a busy or unwritable file only costs a warning.
-        try:
-            with self.sessions.lock(timeout=RENEWED_SESSION_SAVE_WAIT_SECONDS) as path:
-                # Another run may have signed in to a different account on this file since this run
-                # last saved it; its label and refresh token must not be overwritten.
-                if path is not None and self._file_refresh_token() != self._saved_refresh_token:
-                    _LOG.warning(
-                        "DSNP kept the renewed session in memory: the session file was replaced by another run"
-                    )
-                    return
-                self._store_session(renewed, method=self._session_method, keep_label=True, session_path=path)
-                # A failed write leaves the earlier token on disk; track that, not the renewed one.
-                self._saved_refresh_token = self._file_refresh_token()
-        except UnsafeSessionFileError:
-            raise
-        except (OSError, ValueError) as error:
-            _LOG.warning("DSNP could not save the renewed session: %s", error)
+            except requests.RequestException as error:
+                response = getattr(error, "response", None)
+                if response is None or response.status_code in (408, 425, 429) or response.status_code >= 500:
+                    # Worded without "token": the API reads that word as a sign-in failure and stops retrying.
+                    # Raise outside except so __context__ does not retain the raw request URL.
+                    classified = classify_error(error, service="Disney+", operation="account renewal")
+                else:
+                    raise ValueError("Disney+ could not renew the access token; retry the run") from error
+            except ValueError as error:
+                raise ValueError("Disney+ could not renew the access token; retry the run") from error
+            if classified is not None:
+                raise classified
+            # Disney issues a new refresh token on every refresh; keep the file on the newest one.
+            # The renewed token already works, so a busy or unwritable file only costs a warning.
+            try:
+                with self.sessions.lock(timeout=RENEWED_SESSION_SAVE_WAIT_SECONDS) as path:
+                    # Another run may have signed in to a different account on this file since this run
+                    # last saved it; its label and refresh token must not be overwritten.
+                    if path is not None and self._file_refresh_token() != self._saved_refresh_token:
+                        _LOG.warning(
+                            "DSNP kept the renewed session in memory: the session file was replaced by another run"
+                        )
+                        return
+                    self._store_session(renewed, method=self._session_method, keep_label=True, session_path=path)
+                    # A failed write leaves the earlier token on disk; track that, not the renewed one.
+                    self._saved_refresh_token = self._file_refresh_token()
+            except UnsafeSessionFileError:
+                raise
+            except (OSError, ValueError) as error:
+                _LOG.warning("DSNP could not save the renewed session: %s", error)
 
     def _parse_stored_session(
         self,
