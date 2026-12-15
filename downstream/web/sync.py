@@ -6387,7 +6387,7 @@ def list_tracks(
 ) -> list[dict]:
     """The episode's tracks on the Service, nothing downloaded: one entry per part ([] when the Service has no such
     episode). For a quality ladder, the ranges and codecs of its steps are asked for: a Service lists only those."""
-    eng = engine or ENGINE
+    eng = engine or _coord_engine()
     keep = {
         "profile",
         "proxy",
@@ -6688,6 +6688,55 @@ def step_label(step: dict) -> str:
 def track_label(t: dict) -> str:
     layers = t.get("layers") or []  # a hybrid file: "DV + HDR10P", not DV alone
     return f"{eq_height(t) or '?'}p {t.get('codec') or '?'} {' + '.join(layers) if len(layers) > 1 else t.get('range') or '?'}"
+
+
+EVERY_TRACK = {
+    "name": "every track",
+    "steps": [{"codec": "", "range": ""}],
+}  # list_tracks asks every range for it
+
+
+def summarize_tracks(parts: list[dict]) -> dict | None:
+    """Best video and audio labels across listed parts, or None when neither track kind is present."""
+    video = [t for p in parts for t in p.get("video") or []]
+    audio = [t for p in parts for t in p.get("audio") or []]
+    layout = lambda c: tuple(int(n) for n in str(c or 0).split(".") if n.isdigit())  # 2.0, 5.1, or "5.1.4"
+    best_audio = max(
+        audio,
+        key=lambda t: (
+            layout(t.get("channels")),
+            bool(t.get("atmos")),
+            int(t.get("bitrate") or 0),
+        ),
+        default=None,
+    )
+    best_video = max(
+        video,
+        key=lambda t: (
+            eq_height(t),
+            (t.get("range") or "SDR") != "SDR",
+            int(t.get("bitrate") or 0),
+        ),
+        default=None,
+    )
+    video_label = track_label(best_video) if best_video else ""
+    audio_label = (
+        " ".join(
+            filter(
+                None,
+                [
+                    best_audio.get("codec_display") or best_audio.get("codec"),
+                    str(best_audio["channels"]) if best_audio.get("channels") else "",
+                    "Atmos" if best_audio.get("atmos") else "",
+                ],
+            )
+        )
+        if best_audio
+        else ""
+    )
+    if not video_label and not audio_label:
+        return None
+    return {"video": video_label, "audio": audio_label}
 
 
 def apply_ladder(
