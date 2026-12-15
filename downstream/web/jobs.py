@@ -1474,8 +1474,9 @@ class JobStore:
                 self._snapshot = None
             return False, StoreDocument((), frozenset())
         after_stat = self._stat_key(target)
-        stable_stat = stat_key if stat_key is not None and stat_key == after_stat else None
-        return True, self._parse_document(raw, stat_key=stable_stat)
+        if stat_key is None or stat_key != after_stat:
+            return True, _parse_store_document(raw)
+        return True, self._parse_document(raw, stat_key=stat_key)
 
     def snapshot_text(self) -> str | None:
         with self._snapshot_lock:

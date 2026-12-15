@@ -559,7 +559,6 @@ class DownloadQueueManager:
         max_queued_jobs: int = DEFAULT_MAX_QUEUED_JOBS,
         max_retained_jobs: int = DEFAULT_MAX_RETAINED_JOBS,
     ) -> None:
-        sweep_job_dirs()
         self.max_concurrent_downloads = max_concurrent_downloads
         self.job_retention_hours = job_retention_hours
         self.max_queued_jobs = max(0, int(max_queued_jobs))
@@ -574,11 +573,20 @@ class DownloadQueueManager:
         self._workers: dict[str, WorkerProcess] = {}
         self._worker_tasks: list[asyncio.Task[None]] = []
         self._cleanup_task: asyncio.Task[None] | None = None
-        self._pending_history: deque[DownloadJob] = deque(maxlen=max(DEFAULT_MAX_RETAINED_JOBS, self.max_retained_jobs))
+        self._sweep_task: asyncio.Task[None] | None = None
+        self._pending_history: deque[DownloadJob] = deque()
+        self._max_pending_history = max(DEFAULT_MAX_RETAINED_JOBS, self.max_retained_jobs)
         self._history_task: asyncio.Task[None] | None = None
         self._workers_started = False
         self._shutdown_event = asyncio.Event()
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            sweep_job_dirs()
+        else:
+            self._sweep_task = loop.create_task(asyncio.to_thread(sweep_job_dirs), name="sweep-job-dirs")
 
         log.info(
             f"Initialized download queue manager: max_concurrent={max_concurrent_downloads}, retention_hours={job_retention_hours}"
@@ -656,6 +664,12 @@ class DownloadQueueManager:
                 raise APIError(
                     APIErrorCode.RATE_LIMITED,
                     f"Download queue is full ({self.max_queued_jobs} queued jobs); wait for some to finish",
+                    retryable=True,
+                )
+            if len(self._pending_history) >= self._max_pending_history:
+                raise APIError(
+                    APIErrorCode.RATE_LIMITED,
+                    "Job history persistence is backed up; wait before submitting more downloads",
                     retryable=True,
                 )
         self._prune_retained_jobs(reserve=1)
@@ -884,6 +898,10 @@ class DownloadQueueManager:
         self._worker_tasks.clear()
         self._cleanup_task = None
         self._workers_started = False
+
+        if self._sweep_task is not None:
+            await asyncio.gather(self._sweep_task, return_exceptions=True)
+            self._sweep_task = None
 
         while self._history_task is not None:
             task = self._history_task

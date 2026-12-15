@@ -3007,7 +3007,7 @@ def test_download_slot_releases_slots_lock_during_limit_provider_and_on_wait(tmp
         t_holder.join(5)
 
     assert wait_observed.is_set()
-    assert lock_free_in_limit and all(lock_free_in_limit)
+    assert len(lock_free_in_limit) >= 2 and all(lock_free_in_limit)
     assert lock_free_in_on_wait == [True]
 
 

@@ -1548,3 +1548,46 @@ async def test_execute_download_offloads_worker_read_progress(monkeypatch: pytes
     job = mgr.create_job("EXAMPLE", "progress-offload")
     await mgr.execute_download(job)
     assert progress_threads and loop_thread not in progress_threads
+
+
+async def test_pending_history_backpressure_preserves_every_cancelled_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from downstream.downloader.core.api import download_manager
+    from downstream.downloader.core.api.errors import APIError
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+
+    started = threading.Event()
+    release = threading.Event()
+    recorded: list[str] = []
+
+    def slow_history(job: DownloadJob) -> None:
+        started.set()
+        release.wait(timeout=5.0)
+        recorded.append(job.job_id)
+
+    monkeypatch.setattr(download_manager, "record_job_history", slow_history)
+    mgr = DownloadQueueManager(
+        max_concurrent_downloads=1, job_retention_hours=24, max_queued_jobs=2, max_retained_jobs=2
+    )
+    mgr._max_pending_history = 2
+
+    j1 = mgr.create_job("EXAMPLE", "t1")
+    assert mgr.cancel_job(j1.job_id) is True
+    await asyncio.to_thread(started.wait, 5.0)
+
+    j2 = mgr.create_job("EXAMPLE", "t2")
+    assert mgr.cancel_job(j2.job_id) is True
+    j3 = mgr.create_job("EXAMPLE", "t3")
+    assert mgr.cancel_job(j3.job_id) is True
+
+    # Buffer is at capacity (2 waiting behind j1); creating another job applies retryable backpressure instead of dropping history.
+    with pytest.raises(APIError) as exc:
+        mgr.create_job("EXAMPLE", "t4")
+    assert exc.value.code is APIErrorCode.RATE_LIMITED
+
+    release.set()
+    await asyncio.wait_for(mgr.shutdown(), timeout=5.0)
+    assert recorded == [j1.job_id, j2.job_id, j3.job_id]
