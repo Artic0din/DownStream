@@ -58,6 +58,7 @@ from downstream.web import (
     servicecheck,
     sonarr_events,
     sources,
+    tracks,
 )
 from downstream.web.files import (
     CREDENTIALS,
@@ -4110,6 +4111,225 @@ async def series_availability(request):
             **view,
         }
     )
+
+
+_TRACKS_MAX_SEASONS = 50
+
+
+async def series_tracks(request):
+    """Probe representative episode tracks per requested season for manual track selection."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    coord_kw = {} if is_default else {"coordinator": coord}
+    tvdb = int(request.match_info["tvdb"])
+    body = await json_object(request)
+
+    raw_seasons = body.get("seasons")
+    if not isinstance(raw_seasons, list) or not raw_seasons or not all(type(s) is int and s >= 0 for s in raw_seasons):
+        raise web.HTTPBadRequest(text="seasons must be a non-empty list of non-negative integers")
+    requested_seasons = list(dict.fromkeys(raw_seasons))
+    if len(requested_seasons) > _TRACKS_MAX_SEASONS:
+        raise web.HTTPBadRequest(text=f"Request at most {_TRACKS_MAX_SEASONS} seasons at once")
+
+    raw_service = body.get("service")
+    if raw_service is not None and not isinstance(raw_service, str):
+        raise web.HTTPBadRequest(text="Expected a service name")
+    target_service = raw_service.strip() if isinstance(raw_service, str) else ""
+    if target_service and not sources.SERVICE_TAG_RE.fullmatch(target_service):
+        raise web.HTTPBadRequest(text="Expected a service name")
+
+    sonarr_name = body.get("sonarr", "")
+    if sonarr_name is None:
+        sonarr_name = ""
+    if not isinstance(sonarr_name, str):
+        raise web.HTTPBadRequest(text="Choose a Sonarr instance by name")
+    inst = sonarr_named(sonarr_name, **coord_kw)
+
+    raw_episode_ids = body.get("episodeIds")
+    episode_ids_by_season: dict[int, int] = {}
+    if raw_episode_ids is not None:
+        if not isinstance(raw_episode_ids, dict) or not all(
+            isinstance(k, str) and k.isascii() and k.isdigit() and len(k) < 10 and type(v) is int and v > 0
+            for k, v in raw_episode_ids.items()
+        ):
+            raise web.HTTPBadRequest(text='"episodeIds" must map season numbers to positive episode ids')
+        episode_ids_by_season = {int(k): v for k, v in raw_episode_ids.items()}
+
+    config = await asyncio.to_thread(read_config if is_default else functools.partial(read_config, coord))
+    if tvdb not in (config.get("series") or {}):
+        raise web.HTTPNotFound(text=f"Series {tvdb} is not managed by DownStream")
+    if inst:
+        config = sonarr_sync.instance_config(inst, config)
+    show = config["series"][tvdb]
+
+    configured_tags = tracks.configured_service_tags(show, config)
+    if target_service and target_service not in configured_tags:
+        raise web.HTTPBadRequest(text=f"Service {target_service} is not configured for this series")
+
+    service_names: dict[str, str] = {}
+    try:
+        for entry in await _async_all_services(request):
+            if isinstance(entry, Mapping) and entry.get("tag"):
+                tag = str(entry["tag"]).strip()
+                service_names[tag] = sonarr_sync.service_name(dict(entry))
+    except EngineError:
+        pass
+    services_list = [{"tag": tag, "name": service_names.get(tag, tag)} for tag in configured_tags]
+
+    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    ordered = sources.ordered_sources(show, config)
+    unique_tags = sources.unique_service_tags(ordered)
+
+    def _work() -> dict:
+        serie = sonarr_sync.sonarr_series({tvdb}).get(tvdb)
+        if serie is None:
+            raise web.HTTPNotFound(text=f"Series {tvdb} not found in Sonarr")
+        eps_list = sonarr_sync.sonarr_get("episode", seriesId=serie["id"])
+
+        raw_hit = read_json(lists_path, {}).get(str(tvdb)) if not inst else None
+        cached_hit = raw_hit if same_listing(raw_hit, show, config=config) else None
+        cached_available = {str(k): v for k, v in (cached_hit.get("available") or {}).items()} if cached_hit else {}
+        cached_sources = (
+            cached_hit.get("sources") if cached_hit and isinstance(cached_hit.get("sources"), Mapping) else {}
+        )
+        cached_qualities = (
+            cached_hit.get("qualities") if cached_hit and isinstance(cached_hit.get("qualities"), Mapping) else {}
+        )
+
+        now = datetime.now(timezone.utc)
+        seasons_out: dict[str, dict] = {}
+        for season in requested_seasons:
+            page, owner_src = tracks.resolve_season_page(
+                show, ordered, season, target_service, cached_qualities, configured_tags
+            )
+            if page is None:
+                seasons_out[str(season)] = {
+                    "season": season,
+                    "service": target_service,
+                    **tracks.empty_tracks_payload(),
+                    "error": (
+                        f"Season {season} is not configured on {target_service}"
+                        if target_service
+                        else "No streaming service configured for this series"
+                    ),
+                }
+                continue
+
+            svc_tag = str(page.get("service") or "").strip()
+            svc_available: dict[str, object] = {}
+            if cached_sources:
+                lookup_title = owner_src.get("title") if owner_src is not None else page.get("title")
+                src_found = sources.lookup_source_entry(
+                    cached_sources, svc_tag, lookup_title, unique_services=unique_tags
+                )
+                if src_found is None and owner_src is not None and owner_src.get("service") != svc_tag:
+                    src_found = sources.lookup_source_entry(
+                        cached_sources,
+                        str(owner_src.get("service") or ""),
+                        owner_src.get("title"),
+                        unique_services=unique_tags,
+                    )
+                if isinstance(src_found, Mapping):
+                    svc_available = {str(k): v for k, v in (src_found.get("available") or {}).items()}
+            elif cached_hit is not None and (cached_hit.get("service") == svc_tag or page.get("page_of") == season):
+                svc_available = cached_available
+
+            season_eps = [e for e in eps_list if e.get("seasonNumber") == season]
+            ep = tracks.pick_representative_episode(season_eps, episode_ids_by_season.get(season), svc_available, now)
+            if ep is None:
+                seasons_out[str(season)] = {
+                    "season": season,
+                    "service": svc_tag,
+                    **tracks.empty_tracks_payload(),
+                    "error": f"No episodes found in Sonarr for season {season}",
+                }
+                continue
+
+            sonarr_season = int(ep["seasonNumber"])
+            sonarr_number = int(ep["episodeNumber"])
+            sonarr_code = f"S{sonarr_season:02d}E{sonarr_number:02d}"
+            ep_runtime = int(ep.get("runtime") or 0) or int(serie.get("runtime") or 0) or None
+            base_meta: dict[str, object] = {
+                "season": season,
+                "service": svc_tag,
+                "episodeId": ep.get("id"),
+                "episode": sonarr_code,
+                "episodeTitle": str(ep.get("title") or ""),
+                "runtime": ep_runtime,
+            }
+
+            avail_entry = svc_available.get(str(ep["id"]))
+            if isinstance(avail_entry, Mapping) and avail_entry.get("service"):
+                service_ep_code: str | None = str(avail_entry["service"])
+            else:
+                service_ep_code = sonarr_sync.service_episode(page, sonarr_season, sonarr_number)
+            if not service_ep_code:
+                seasons_out[str(season)] = {
+                    **base_meta,
+                    "serviceEpisode": "",
+                    **tracks.empty_tracks_payload(),
+                    "error": f"Episode {sonarr_code} maps outside {svc_tag}'s range",
+                }
+                continue
+            base_meta["serviceEpisode"] = service_ep_code
+
+            ep_with_series = {**ep, "series": serie}
+            try:
+                worker_name, worker_engine = sonarr_sync.resolve_worker(svc_tag, config)
+                dl_kwargs = {"engine": worker_engine} if worker_name else {}
+                req = sonarr_sync.download_request(
+                    page,
+                    config,
+                    service_ep_code,
+                    sonarr_sync.episode_folder(ep_with_series),
+                    **dl_kwargs,
+                )
+                if req.get("remote"):
+                    seasons_out[str(season)] = {
+                        **base_meta,
+                        **tracks.empty_tracks_payload(),
+                        "error": f"Track listing is not supported for remote service {svc_tag}",
+                    }
+                    continue
+                parts = sonarr_sync.list_tracks(page, config, req, EVERY_TRACK, **dl_kwargs)
+            except (EngineError, ValueError, sonarr_sync.JobFailed) as err:
+                seasons_out[str(season)] = {
+                    **base_meta,
+                    **tracks.empty_tracks_payload(),
+                    "error": no_credentials(err),
+                }
+                continue
+
+            if not parts:
+                seasons_out[str(season)] = {
+                    **base_meta,
+                    **tracks.empty_tracks_payload(),
+                    "error": f"No tracks found for {service_ep_code} on {svc_tag}",
+                }
+                continue
+
+            normalized = tracks.build_season_tracks(
+                parts,
+                runtime_minutes=ep_runtime,
+                show=page,
+                config=config,
+                request=req,
+            )
+            seasons_out[str(season)] = {
+                **base_meta,
+                **normalized,
+            }
+
+        return {"services": services_list, "seasons": seasons_out}
+
+    def _run_scoped() -> dict:
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return on_sonarr(inst, _work)
+
+    try:
+        return web.json_response(await _run_ui_sync(_run_scoped))
+    except requests.RequestException as e:
+        raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else "")) from None
 
 
 # Sonarr's qualifier a service's own title may not carry: "WAR (2026)", "Paramedics (AU)".
@@ -13048,6 +13268,12 @@ async def _submit_download(coord: JobCoordinator, body: dict):
         raw_service_options is not None and not isinstance(raw_service_options, dict)
     ):
         raise web.HTTPBadRequest(text="Expected an options object")
+    raw_bypass_ladder = body.get("bypass_ladder")
+    if raw_bypass_ladder is not None and not isinstance(raw_bypass_ladder, bool):
+        raise web.HTTPBadRequest(text="Expected bypass_ladder to be a boolean")
+    bypass_ladder = raw_bypass_ladder is True
+    if bypass_ladder and (not isinstance(raw_options, dict) or not raw_options):
+        raise web.HTTPBadRequest(text="bypass_ladder requires explicit options")
     extra = None
     if isinstance(raw_options, dict) or isinstance(
         raw_service_options, dict
@@ -13055,14 +13281,18 @@ async def _submit_download(coord: JobCoordinator, body: dict):
         known = await _run_ui_sync(
             (lambda: known_services()) if is_default else (lambda: _known_services_for_coord(coord))
         )
+        checked_options = check_options(real_options(raw_options or {}, {}), options.dl_specs(), "this download")
+        if bypass_ladder and not checked_options:
+            raise web.HTTPBadRequest(text="bypass_ladder requires explicit options")
         extra = {
-            "options": check_options(real_options(raw_options or {}, {}), options.dl_specs(), "this download"),
+            "options": checked_options,
             "service_options": check_options(
                 real_options(raw_service_options or {}, {}, dl=False),
                 (known or {}).get(target_service) if known is not None else None,
                 "this download",
                 free=True,
             ),
+            **({"bypass_ladder": True} if bypass_ladder else {}),
         }
     store = await asyncio.to_thread(sonarr_sync.job_store if is_default else coord.job_store)
     await asyncio.to_thread(
@@ -17109,6 +17339,7 @@ UI_ROUTES = [
     web.post(r"/api/leftovers/{action:import|delete}", leftover_action),
     web.get(r"/api/series/{tvdb:\d+}/release", release_seen),
     web.get(r"/api/series/{tvdb:\d+}/availability", series_availability),
+    web.post(r"/api/series/{tvdb:\d+}/tracks", series_tracks),
     web.get("/api/log", sync_log),
     web.get("/api/terminal", terminal),
     web.get("/api/runs", runs),

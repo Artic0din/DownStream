@@ -1162,6 +1162,22 @@ def _show_option_layers(show: Mapping[str, object]) -> tuple[Mapping[str, object
     return (raw if isinstance(raw, Mapping) else None,)
 
 
+_BYPASS_AUDIO_FLAGS: tuple[str, ...] = (
+    "--a-lang",
+    "--no-audio",
+    "--lang",
+    "--audio-only",
+    "--audio-description-only",
+)
+_BYPASS_SUBS_FLAGS: tuple[str, ...] = (
+    "--s-lang",
+    "--no-subs",
+    "--forced-subs-only",
+    "--forced-s-lang",
+    "--subs-only",
+)
+
+
 def with_options(show: dict, extra: dict | None) -> dict:
     """The series with these options over its own: {"options", "service_options"} (false or "" turns one off)."""
     if not extra:
@@ -1184,12 +1200,22 @@ def with_options(show: dict, extra: dict | None) -> dict:
             **(extra.get("service_options") or {}),
         },
     }
+    if extra.get("bypass_ladder"):
+        merged["ladder"] = "off"
+        raw_extra_opts = extra.get("options") if isinstance(extra.get("options"), Mapping) else {}
+        if any(raw_extra_opts.get(flag) not in (None, False, "") for flag in _BYPASS_AUDIO_FLAGS):
+            merged["_bypass_audio_accept"] = True
+        if any(raw_extra_opts.get(flag) not in (None, False, "") for flag in _BYPASS_SUBS_FLAGS):
+            merged["_bypass_subs_accept"] = True
     if isinstance(show.get("sources"), (list, tuple)):
         target_svc = str(extra.get("service") or "").strip()
+        bypass_kw = {"bypass_ladder": True} if extra.get("bypass_ladder") else {}
         merged["sources"] = [
             with_options(
                 dict(src),
-                extra if not target_svc or src.get("service") == target_svc else {"options": extra.get("options")},
+                extra
+                if not target_svc or src.get("service") == target_svc
+                else {"options": extra.get("options"), **bypass_kw},
             )
             if isinstance(src, Mapping)
             else src
@@ -5948,6 +5974,8 @@ def accepted_audio(show: dict, config: dict, serie: dict | None = None) -> list[
     """The audio languages a download must have one of (fr, en): the series' own, else the settings'; none
     set, the language asked for first, as before. orig is the series' original language (Sonarr's), left out
     when Sonarr doesn't say it. A download asked in its own language (the API's "audio") accepts that one first."""
+    if show.get("_bypass_audio_accept"):
+        return []
     raw = show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept") or ""
     accepted = [c.strip().lower() for c in re.split(r"[,\s]+", str(raw)) if c.strip()]
     orig = original_language(serie)
@@ -6476,6 +6504,8 @@ def note_upgrade(
 
 def accepted_subs(show: dict, config: dict) -> list[str]:
     """The subtitle languages a download must have one of (fr): the series' own, else the settings'; none: not checked."""
+    if show.get("_bypass_subs_accept"):
+        return []
     raw = show.get("subs_accept") or (config.get("settings") or {}).get("subs_accept") or ""
     return [c.strip().lower() for c in re.split(r"[,\s]+", str(raw)) if c.strip()]
 
@@ -10778,9 +10808,10 @@ def _run_episodes_in_context(
                     run.say(f"{label}: downloading from {show['service']}{on_service}")
                 wanted_langs = {
                     "audio": accepted_audio(show, config, ep.get("series"))
-                    if show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept")
+                    if not show.get("_bypass_audio_accept")
+                    and (show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept"))
                     else [],
-                    "subtitles": accepted_subs(show, config),
+                    "subtitles": [] if show.get("_bypass_subs_accept") else accepted_subs(show, config),
                 }
 
                 def no_language(e: "Missing") -> None:
@@ -11254,9 +11285,14 @@ def _run_episodes_in_context(
                                 )
                             wanted_langs = {
                                 "audio": accepted_audio(cand_show, config, ep.get("series"))
-                                if cand_show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept")
+                                if not cand_show.get("_bypass_audio_accept")
+                                and (
+                                    cand_show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept")
+                                )
                                 else [],
-                                "subtitles": accepted_subs(cand_show, config),
+                                "subtitles": []
+                                if cand_show.get("_bypass_subs_accept")
+                                else accepted_subs(cand_show, config),
                             }
                             cand_allow_note = all_probed_cleanly and cand_idx == 0 and not target_service
                             try:
