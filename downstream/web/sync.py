@@ -1162,16 +1162,142 @@ def _show_option_layers(show: Mapping[str, object]) -> tuple[Mapping[str, object
     return (raw if isinstance(raw, Mapping) else None,)
 
 
+_MANUAL_TRACK_YAML_KEYS: frozenset[str] = frozenset(
+    {
+        "quality",
+        "vcodec",
+        "range",
+        "vbitrate",
+        "vbitrate_range",
+        "worst",
+        "no_video",
+        "video_only",
+        "a_lang",
+        "lang",
+        "v_lang",
+        "acodec",
+        "abitrate",
+        "abitrate_range",
+        "channels",
+        "no_atmos",
+        "no_audio",
+        "audio_only",
+        "audio_description",
+        "audio_description_only",
+        "require_audio",
+        "require_video",
+        "s_lang",
+        "no_subs",
+        "subs_only",
+        "forced_subs",
+        "forced_subs_only",
+        "forced_s_lang",
+        "sdh_mode",
+        "require_subs",
+        "no_chapters",
+        "chapters_only",
+    }
+)
+_MANUAL_TRACK_FLAGS: frozenset[str] = frozenset(options.flag_of(k) for k in _MANUAL_TRACK_YAML_KEYS)
+_GENERATE_DV_FLAG: str = options.flag_of("generate_dv")
+
+
+def _strip_manual_track_flags(
+    layer: Mapping[str, object] | None, *, strip_generate_dv: bool = False
+) -> dict[str, object] | None:
+    if not isinstance(layer, Mapping):
+        return None
+    drop_flags = _MANUAL_TRACK_FLAGS | ({_GENERATE_DV_FLAG} if strip_generate_dv else frozenset())
+    drop_keys = _MANUAL_TRACK_YAML_KEYS | ({"generate_dv"} if strip_generate_dv else frozenset())
+    return {k: v for k, v in layer.items() if k not in drop_flags and options.name_of(str(k)) not in drop_keys}
+
+
+def _manual_requests_hybrid(extra_opts: Mapping[str, object]) -> bool:
+    raw_range = extra_opts.get("--range")
+    if isinstance(raw_range, str):
+        tokens = [tok.strip().upper() for tok in re.split(r"[,\s]+", raw_range) if tok.strip()]
+    elif isinstance(raw_range, (list, tuple, set, frozenset)):
+        tokens = [str(tok).strip().upper() for tok in raw_range if str(tok).strip()]
+    else:
+        tokens = []
+    return any(tok in _HYBRID_ALIASES for tok in tokens)
+
+
+def _source_matches_service(src: Mapping[str, object], target_svc: str) -> bool:
+    if str(src.get("service") or "").strip() == target_svc:
+        return True
+    raw_pages = src.get("season_pages")
+    if isinstance(raw_pages, Mapping):
+        return any(
+            isinstance(page, Mapping) and str(page.get("service") or "").strip() == target_svc
+            for page in raw_pages.values()
+        )
+    return False
+
+
 def with_options(show: dict, extra: dict | None) -> dict:
     """The series with these options over its own: {"options", "service_options"} (false or "" turns one off)."""
     if not extra:
         return show
+    bypass_ladder = bool(extra.get("bypass_ladder"))
+    target_svc = str(extra.get("service") or "").strip()
+    raw_sources = show.get("sources")
+    if (
+        bypass_ladder
+        and target_svc
+        and isinstance(raw_sources, (list, tuple))
+        and any(isinstance(src, Mapping) and _source_matches_service(src, target_svc) for src in raw_sources)
+    ):
+        # Apply manual track overrides only to the target service's source(s) so other sources never
+        # inherit track constraints probed on target_svc.
+        base_show = {
+            k: v for k, v in show.items() if k not in ("sources", "options", "_option_layers", "_option_layers_merged")
+        }
+        top_layers = _show_option_layers(show)
+        new_sources = []
+        for src in raw_sources:
+            if not isinstance(src, Mapping):
+                new_sources.append(src)
+                continue
+            src_dict = dict(src)
+            if top_layers:
+                src_layers = (*top_layers, *_show_option_layers(src_dict))
+                src_merged = options.merge_flag_layers(*src_layers, clear_opposite_proxy=True)
+                src_dict = {
+                    **src_dict,
+                    "options": src_merged,
+                    "_option_layers": src_layers,
+                    "_option_layers_merged": src_merged,
+                }
+            if _source_matches_service(src, target_svc):
+                new_sources.append(with_options(src_dict, extra))
+            else:
+                new_sources.append(src_dict)
+        return {
+            **base_show,
+            "_strict_target_service": target_svc,
+            "sources": new_sources,
+        }
+    raw_extra_opts = extra.get("options") if isinstance(extra.get("options"), Mapping) else {}
+    strip_gen_dv = bypass_ladder and not _manual_requests_hybrid(raw_extra_opts)
+    base_layers = (
+        tuple(_strip_manual_track_flags(layer, strip_generate_dv=strip_gen_dv) for layer in _show_option_layers(show))
+        if bypass_ladder
+        else _show_option_layers(show)
+    )
     if extra_opts := extra.get("options"):
-        layers = (*_show_option_layers(show), extra_opts)
+        layers = (*base_layers, extra_opts)
         merged_opts = options.merge_flag_layers(*layers, clear_opposite_proxy=True)
         option_fields: dict[str, object] = {
             "options": merged_opts,
             "_option_layers": layers,
+            "_option_layers_merged": merged_opts,
+        }
+    elif bypass_ladder:
+        merged_opts = options.merge_flag_layers(*base_layers, clear_opposite_proxy=True)
+        option_fields = {
+            "options": merged_opts,
+            "_option_layers": base_layers,
             "_option_layers_merged": merged_opts,
         }
     else:
@@ -1184,8 +1310,13 @@ def with_options(show: dict, extra: dict | None) -> dict:
             **(extra.get("service_options") or {}),
         },
     }
-    if isinstance(show.get("sources"), (list, tuple)):
-        target_svc = str(extra.get("service") or "").strip()
+    if bypass_ladder:
+        merged["ladder"] = "off"
+        merged["_bypass_track_defaults"] = True
+        merged["_bypass_generate_dv"] = strip_gen_dv
+        merged["_bypass_audio_accept"] = True
+        merged["_bypass_subs_accept"] = True
+    if isinstance(raw_sources, (list, tuple)):
         merged["sources"] = [
             with_options(
                 dict(src),
@@ -1193,7 +1324,7 @@ def with_options(show: dict, extra: dict | None) -> dict:
             )
             if isinstance(src, Mapping)
             else src
-            for src in show["sources"]
+            for src in raw_sources
         ]
     return merged
 
@@ -4976,9 +5107,21 @@ def stacked(show: dict, config: dict) -> tuple[dict, dict]:
     each level overrides the one before for the same flag."""
     service_tag = show.get("service") or ""
     service = ((config.get("service_defaults") or {}).get(service_tag) or {}) if service_tag else {}
+    bypass_defaults = bool(show.get("_bypass_track_defaults"))
+    strip_gen_dv = bool(show.get("_bypass_generate_dv"))
+    defaults_layer = (
+        _strip_manual_track_flags(config.get("defaults"), strip_generate_dv=strip_gen_dv)
+        if bypass_defaults
+        else config.get("defaults")
+    )
+    service_layer = (
+        _strip_manual_track_flags(service.get("options"), strip_generate_dv=strip_gen_dv)
+        if bypass_defaults
+        else service.get("options")
+    )
     dl = options.merge_flag_layers(
-        config.get("defaults"),
-        service.get("options"),
+        defaults_layer,
+        service_layer,
         *_show_option_layers(show),
         clear_opposite_proxy=True,
     )
@@ -5361,11 +5504,26 @@ def download_request(
     service = options.to_params(own, options.service_specs(service_entry(show["service"], config, eng)))
     service_opts = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("options") or {}
     raw_dl = eng.system.config().dl
+    bypass_defaults = bool(show.get("_bypass_track_defaults"))
+    strip_gen_dv = bool(show.get("_bypass_generate_dv"))
+    defaults_layer = (
+        _strip_manual_track_flags(config.get("defaults"), strip_generate_dv=strip_gen_dv)
+        if bypass_defaults
+        else config.get("defaults")
+    )
+    service_layer = (
+        _strip_manual_track_flags(service_opts, strip_generate_dv=strip_gen_dv) if bypass_defaults else service_opts
+    )
+    drop_yaml = (
+        ("skip_existing", *_MANUAL_TRACK_YAML_KEYS, *(["generate_dv"] if strip_gen_dv else ()))
+        if bypass_defaults
+        else ("skip_existing",)
+    )
     request = options.resolve_dl_params(
         raw_dl if isinstance(raw_dl, Mapping) else {},
         show["service"],
-        (config.get("defaults"), service_opts, *_show_option_layers(show)),
-        drop_yaml_keys=("skip_existing",),
+        (defaults_layer, service_layer, *_show_option_layers(show)),
+        drop_yaml_keys=drop_yaml,
     )
     if int(show.get("parts") or 0) > 1:
         request.pop("skip_existing", None)
@@ -5948,6 +6106,8 @@ def accepted_audio(show: dict, config: dict, serie: dict | None = None) -> list[
     """The audio languages a download must have one of (fr, en): the series' own, else the settings'; none
     set, the language asked for first, as before. orig is the series' original language (Sonarr's), left out
     when Sonarr doesn't say it. A download asked in its own language (the API's "audio") accepts that one first."""
+    if show.get("_bypass_audio_accept"):
+        return []
     raw = show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept") or ""
     accepted = [c.strip().lower() for c in re.split(r"[,\s]+", str(raw)) if c.strip()]
     orig = original_language(serie)
@@ -6476,6 +6636,8 @@ def note_upgrade(
 
 def accepted_subs(show: dict, config: dict) -> list[str]:
     """The subtitle languages a download must have one of (fr): the series' own, else the settings'; none: not checked."""
+    if show.get("_bypass_subs_accept"):
+        return []
     raw = show.get("subs_accept") or (config.get("settings") or {}).get("subs_accept") or ""
     return [c.strip().lower() for c in re.split(r"[,\s]+", str(raw)) if c.strip()]
 
@@ -10438,7 +10600,14 @@ def _run_episodes_in_context(
                     _page_with_numbering(s, ep["seasonNumber"], numbering, default_service=target_service)
                     for s in ordered_initial
                 ]
-                strict_upgrade = bool(replace and target_service)
+                strict_upgrade = bool(
+                    target_service
+                    and (
+                        replace
+                        or multi_show.get("_bypass_track_defaults")
+                        or multi_show.get("_strict_target_service") == target_service
+                    )
+                )
                 scoped_pages = (
                     [p for p in initial_pages if p["service"] == target_service] if strict_upgrade else initial_pages
                 )
@@ -10778,9 +10947,10 @@ def _run_episodes_in_context(
                     run.say(f"{label}: downloading from {show['service']}{on_service}")
                 wanted_langs = {
                     "audio": accepted_audio(show, config, ep.get("series"))
-                    if show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept")
+                    if not show.get("_bypass_audio_accept")
+                    and (show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept"))
                     else [],
-                    "subtitles": accepted_subs(show, config),
+                    "subtitles": [] if show.get("_bypass_subs_accept") else accepted_subs(show, config),
                 }
 
                 def no_language(e: "Missing") -> None:
@@ -11076,7 +11246,14 @@ def _run_episodes_in_context(
                     multi_cancelled = False
                     multi_failed_early = False
                     all_probed_cleanly = False
-                    strict_upgrade = bool(replace and target_service)
+                    strict_upgrade = bool(
+                        target_service
+                        and (
+                            replace
+                            or multi_show.get("_bypass_track_defaults")
+                            or multi_show.get("_strict_target_service") == target_service
+                        )
+                    )
                     try:
                         if rank_episode_sources is _DEFAULT_RANK_EPISODE_SOURCES:
                             ranked_candidates, probe_errors, _, all_probed_cleanly = _probe_and_rank_episode_sources(
@@ -11254,9 +11431,14 @@ def _run_episodes_in_context(
                                 )
                             wanted_langs = {
                                 "audio": accepted_audio(cand_show, config, ep.get("series"))
-                                if cand_show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept")
+                                if not cand_show.get("_bypass_audio_accept")
+                                and (
+                                    cand_show.get("audio_accept") or (config.get("settings") or {}).get("audio_accept")
+                                )
                                 else [],
-                                "subtitles": accepted_subs(cand_show, config),
+                                "subtitles": []
+                                if cand_show.get("_bypass_subs_accept")
+                                else accepted_subs(cand_show, config),
                             }
                             cand_allow_note = all_probed_cleanly and cand_idx == 0 and not target_service
                             try:
@@ -11815,7 +11997,13 @@ def _run_episodes_in_context(
                         missing = output_state.missing_suffix
                         target_names = (
                             target_service
-                            if multi and replace and target_service
+                            if multi
+                            and target_service
+                            and (
+                                replace
+                                or multi_show.get("_bypass_track_defaults")
+                                or multi_show.get("_strict_target_service") == target_service
+                            )
                             else (
                                 ", ".join(s["service"] for s in sources.ordered_sources(multi_show, config))
                                 if multi

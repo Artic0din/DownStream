@@ -458,6 +458,7 @@ class FakeDownloader:
         self.search_results: dict[str, list[dict]] = {}
         self.titles_by_source: dict[tuple[str, str], list[dict]] = {}
         self.tracks_by_source: dict[tuple[str, str], list[dict]] = {}
+        self.tracks_payload_by_source: dict[tuple, dict] = {}
         self.films: dict[str, list[dict]] = {  # The Long Harbor's video tracks, per service that has it (#273)
             "ATVP": [{"codec": "HEVC", "range": "DV", "width": 3840, "height": 2160, "bitrate": 15200}],
             "DSNP": [{"codec": "AVC", "range": "SDR", "width": 1920, "height": 1080, "bitrate": 6400}],
@@ -716,19 +717,25 @@ class FakeDownloader:
             return TrackList(raw={"video": self.films[service], "audio": languages, "subtitles": languages[:1]})
         keys = [wanted] if isinstance(wanted, str) else list(wanted or [])
         video = self.tracks_by_source.get((service, title_id), SERVICE_VIDEO)
-        return TrackList(
-            raw={
-                "episodes": [
-                    {
-                        "title": {"season": int(key[1:3]), "number": int(key[4:6])},
-                        "video": video,
-                        "audio": [{"language": "en"}],
-                        "subtitles": [{"language": "en"}],
-                    }
-                    for key in keys
-                ]
-            }
-        )
+        episodes_out = []
+        for key in keys:
+            payload = (
+                self.tracks_payload_by_source.get((service, title_id, key))
+                or self.tracks_payload_by_source.get((service, title_id))
+                or {}
+            )
+            if payload.get("error"):
+                raise self.error(502, str(payload["error"]))
+            episodes_out.append(
+                {
+                    "title": {"season": int(key[1:3]), "number": int(key[4:6])},
+                    "video": payload.get("video", video),
+                    "audio": payload.get("audio", [{"language": "en"}]),
+                    "subtitles": payload.get("subtitles", [{"language": "en"}]),
+                    **({"chapters": payload["chapters"]} if "chapters" in payload else {}),
+                }
+            )
+        return TrackList(raw={"episodes": episodes_out})
 
     def _start_job(self, service: str, title_id: str, *, options=None, remote=None, policy=None) -> JobStarted:
         body = options or {}

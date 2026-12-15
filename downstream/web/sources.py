@@ -235,6 +235,14 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
                 materialized["fallback_profiles"] = str(entry["fallback_profiles"])
             if entry.get("ladder"):
                 materialized["ladder"] = str(entry["ladder"])
+            for bypass_key in (
+                "_bypass_track_defaults",
+                "_bypass_generate_dv",
+                "_bypass_audio_accept",
+                "_bypass_subs_accept",
+            ):
+                if bypass_key in entry:
+                    materialized[bypass_key] = bool(entry[bypass_key])
             out.append(materialized)
         return out
 

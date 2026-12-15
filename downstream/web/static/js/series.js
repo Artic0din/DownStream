@@ -51,13 +51,16 @@ export function episodesOf(s) {
   if (Object.keys(S.config.series[s.tvdbId]?.episode_map || {}).length) query.set('tvdb', s.tvdbId);
   return api(`/api/series/${id}/episodes${String(query) ? '?' + query : ''}`);
 }
-export async function ask(ids, { sonarr = '', retry = false, replace = false, files, service = '' } = {}) {
+export async function ask(ids, { sonarr = '', retry = false, replace = false, files, service = '', options, bypassLadder = false } = {}) {
   const queued = [];
   let refusal = '', job;
   for (const episodeIds of Array.isArray(ids[0]) ? ids : [ids]) {
-    const error = await api('/api/ui/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}),
-      ...(service ? { service } : {}), ...(files && { episodeFileIds: files(episodeIds) }) })
-      .then(a => void (job = a?.job_id), e => e);
+    const body = {
+      episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}),
+      ...(service ? { service } : {}), ...(options ? { options } : {}), ...(bypassLadder ? { bypass_ladder: true } : {}),
+      ...(files && { episodeFileIds: files(episodeIds) }),
+    };
+    const error = await api('/api/ui/download', body).then(a => void (job = a?.job_id), e => e);
     if (error) { refusal = error.message; break; }
     queued.push(...episodeIds);
   }

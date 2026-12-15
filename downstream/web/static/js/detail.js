@@ -5,6 +5,7 @@ import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph,
 import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, upcoming, weekday } from './series.js';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
+import { formatEpisodeSpans, openTrackPicker, parseRangeExpr } from './tracks.js';
 
 // Out: aired and its release time gone (aired 07:00 but out 09:30 is still next, not missing)
 const due = (tvdb, e) => aired(e) && !upcoming(release(tvdb, e.airDateUtc));
@@ -1063,56 +1064,200 @@ function setUp(root, s, u) {
   });
 }
 
-/* ---------- Episodes: pick the missing ones and the upgrades, and download them ---------- */
+/* ---------- Episodes: fast bulk selection, filtering, ranges, and optional Choose Tracks ---------- */
 // The selection bar follows the list, so Tab reaches it from the last episode; it is drawn beside the heading or at the foot
 const epPage = (tvdb, title = 'Series', list) => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${esc(tvdb)}">${ic('back')}${esc(title)}</a></div>
   <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1></div></div>${list}<div class="selbar material" role="toolbar" aria-label="Selection">
-  <span data-count role="status">Select Episodes</span><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></div>`;
+  <span class="sel-info"><span data-count role="status">Select Episodes</span><span class="sel-spans num" data-spans hidden></span></span>
+  <span class="sel-acts"><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button>
+  <button class="btn" type="button" data-tracks disabled>Choose Tracks</button>
+  <button class="btn sm" type="button" data-clear-sel aria-label="Clear selection" hidden>Clear</button></span></div>`;
 const VERBS = { miss: ['Download', 'Downloads'], disk: ['Replace', 'Replaces the file on disk of'], up: ['Upgrade', 'Upgrades the file on disk of'] };
+const EP_FILTERS = [['all', 'All'], ['miss', 'Missing'], ['disk', 'On Disk'], ['up', 'Upgrades'], ['avail', 'Available']];
 function episodes(root, s, u, watch) {
-  const sent = new Set(), where = home(s);
-  let eps = null, cards = [], asked = 0, U = null, probeData = null;
+  const sent = new Set(), selected = new Set(), collapsed = new Set(), where = home(s);
+  let eps = null, cards = [], asked = 0, U = null, probeData = null, statusFilter = 'all', query = '', lastClickedId = null, shiftHeld = false, epSig = '';
   const qt = qualityTracker(root, s, u, where, () => probeData, p => { probeData = p; }, () => eps, () => refresh(), { probeIfMissing: true });
+  const infoOf = e => {
+    const t = trail(e, cards, sent), f = e.hasFile ? fullFile(e.file) : '', up = !t && e.hasFile && U?.items.find(i => i.episodeId === e.id && !i.running);
+    const kind = t ? 'busy' : up ? 'up' : e.hasFile ? 'disk' : !aired(e) ? 'unaired' : 'miss';
+    const selectable = kind === 'miss' || kind === 'disk' || kind === 'up';
+    const av = up ? { kind: 'none', text: '' } : epAvail(probeData, e, u, qt.checking, qt.trusty());
+    const available = qt.trusty() ? String(e.id) in (probeData?.available || {}) : av.kind === 'known' || (aired(e) && av.kind !== 'unavailable');
+    return { t, f, up, kind, selectable, av, available };
+  };
+  const epSeasons = () => [...new Set((eps || []).map(e => e.seasonNumber))].sort((a, b) => b - a);
+  const selectableList = () => (eps || []).filter(e => infoOf(e).selectable);
+  const matchesStatus = (e, info) => statusFilter === 'all' ? true : statusFilter === 'miss' ? info.kind === 'miss'
+    : statusFilter === 'disk' ? Boolean(e.hasFile) : statusFilter === 'up' ? info.kind === 'up' : info.available;
+  const currentRange = () => parseRangeExpr(query, (eps || []).filter(e => { const info = infoOf(e); return info.selectable && matchesStatus(e, info); }));
+  const matchesText = (e, hasRange) => {
+    const q = query.trim().toLocaleLowerCase();
+    if (!q || hasRange) return true;
+    return [e.title, code(e), e.combined || '', e.seasonNumber ? `Season ${e.seasonNumber}` : 'Specials']
+      .some(v => String(v || '').toLocaleLowerCase().includes(q));
+  };
   function row(e) {
-    const t = trail(e, cards, sent), f = e.hasFile && fullFile(e.file), up = !t && e.hasFile && U?.items.find(i => i.episodeId === e.id && !i.running);
+    const { t, f, up, kind, selectable, av } = infoOf(e);
     const upTxt = up && (up.upgrade_reason === 'service'
       ? `${up.current_service ? `${svc(up.current_service)} → ` : ''}${svc(up.service)} (${up.better})`
       : `${up.file} → ${up.better}${up.service ? ` · ${svc(up.service)}` : ''}`);
-    const av = up ? { kind: 'none', text: '' } : epAvail(probeData, e, u, qt.checking, qt.trusty());
-    const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${upTxt ? `<div class="up">${ic('up')}<span>${
-      esc(upTxt)}</span></div>` : ''}${f ? `<div class="qmeta">${esc(f)}</div>` : ''}${availLine(av)}</div>`;
-    if (t) return `<div class="ep"><span></span>${body}<div class="trail">${t}</div></div>`;
-    if (up) return `<label class="ep pick upg"><input class="tick" type="checkbox" value="${e.id}" data-kind="up">${body}<span></span></label>`;
-    if (f) return `<label class="ep pick disk"><input class="tick" type="checkbox" value="${e.id}" data-kind="disk">${body}<span></span></label>`;
-    if (!aired(e)) return `<div class="ep dim"><span></span>${body}<div class="trail">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'Not announced'}</div></div>`;
-    return `<label class="ep pick"><input class="tick" type="checkbox" value="${e.id}" data-kind="miss">${body}<span></span></label>`;
+    const dateStr = e.airDateUtc ? day(e.airDateUtc) : '';
+    const rtStr = e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : '';
+    const avHtml = av.text ? `<span class="qavail ${av.kind}">${esc(av.text)}</span>` : '';
+    const meta = [dateStr && `<span class="ep-date">${dateStr}${rtStr}</span>`, upTxt && `<span class="up">${ic('up')}<span>${esc(upTxt)}</span></span>`,
+      f && `<span class="qmeta">${esc(f)}</span>`, avHtml].filter(Boolean).join('');
+    const epCode = `<span class="ep-code num">${esc(e.combined || code(e))}</span>`;
+    const main = `<span class="ep-main"><span class="t">${esc(e.title)}</span>${meta ? `<span class="ep-meta">${meta}</span>` : ''}</span>`;
+    if (t) return `<div class="ep-row busy"><span class="ep-pad" aria-hidden="true"></span>${epCode}${main}<span class="trail">${t}</span></div>`;
+    if (!selectable) return `<div class="ep-row dim"><span class="ep-pad" aria-hidden="true"></span>${epCode}${main}
+      <span class="ep-pill dim">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'Not announced'}</span></div>`;
+    const on = selected.has(e.id);
+    const pill = kind === 'up' ? '<span class="ep-pill up">Upgrade</span>'
+      : kind === 'disk' ? '<span class="ep-pill disk">On Disk</span>' : '<span class="ep-pill miss">Missing</span>';
+    return `<label class="ep-row pick ${kind}${on ? ' on' : ''}"><input class="tick" type="checkbox" value="${e.id}" data-kind="${kind}"${
+      on ? ' checked' : ''}>${epCode}${main}${pill}</label>`;
   }
-  const ticksOf = b => [...b.closest('section').querySelectorAll(`.tick[data-kind="${b.dataset.kind}"]`)];
-  const of = k => [...root.querySelectorAll(`.tick[data-kind="${k}"]:checked`)].map(x => +x.value);
-  // What the selection does, by its kinds: one names it; more than one is reviewed before anything is sent
+  const of = k => (eps || []).filter(e => selected.has(e.id) && infoOf(e).kind === k).map(e => e.id);
   const verb = () => { const k = Object.keys(VERBS).filter(k => of(k).length); return k.length > 1 ? 'Review' : VERBS[k[0]]?.[0] || 'Download'; };
-  const count = () => {
-    const n = root.querySelectorAll('.tick:checked').length, get = root.querySelector('[data-get]');
-    root.querySelector('[data-count]').textContent = n ? `${n} Selected` : 'Select Episodes';
-    get.disabled = !n, get.innerHTML = `${ic('down')}${n ? `${verb()} ${plural(n, 'Episode', 'Episodes')}` : 'Download'}`;
-    for (const b of root.querySelectorAll('[data-season]')) {
-      const ticks = ticksOf(b), label = `${ticks.every(x => x.checked) ? 'Deselect' : 'Select'} ${b.dataset.kind === 'up' ? 'Upgrades' : 'Missing'}`;
-      b.hidden = !ticks.length, b.textContent = label, b.setAttribute('aria-label', `${label}, ${b.dataset.season}`);
+  const visibleSelectableIds = () => [...root.querySelectorAll('.ep-sec:not([hidden]) .ep-list:not([hidden]) > [data-ep]:not([hidden]) .tick[data-kind]')].map(x => +x.value);
+  const visibleSeasonIds = (sn, kind = '') => {
+    const rangeActive = currentRange() !== null;
+    return (eps || []).filter(x => {
+      if (x.seasonNumber !== sn) return false;
+      const info = infoOf(x);
+      return (kind ? info.kind === kind : info.selectable) && matchesStatus(x, info) && matchesText(x, rangeActive);
+    }).map(x => x.id);
+  };
+  const pruneSelected = () => {
+    const ok = new Set(selectableList().map(e => e.id));
+    for (const id of [...selected]) if (!ok.has(id)) selected.delete(id);
+  };
+  const syncControls = () => {
+    const picked = (eps || []).filter(e => selected.has(e.id)), n = picked.length;
+    const get = root.querySelector('[data-get]'), trk = root.querySelector('[data-tracks]'), clr = root.querySelector('[data-clear-sel]');
+    const cnt = root.querySelector('[data-count]'), sp = root.querySelector('[data-spans]');
+    if (cnt) cnt.textContent = n ? `${n} Selected` : 'Select Episodes';
+    if (sp) { const text = formatEpisodeSpans(picked); sp.textContent = text; sp.hidden = !text; }
+    if (clr) clr.hidden = !n;
+    if (trk) trk.disabled = !n;
+    if (get) { get.disabled = !n; get.innerHTML = `${ic('down')}${n ? `${verb()} ${plural(n, 'Episode', 'Episodes')}` : 'Download'}`; }
+    const range = currentRange(), applyBtn = root.querySelector('[data-apply-range]');
+    if (applyBtn) {
+      applyBtn.hidden = !range;
+      if (range) { applyBtn.disabled = !range.size; applyBtn.textContent = range.size ? `Select ${range.size} matching` : 'No matches'; }
+    }
+    const vis = visibleSelectableIds();
+    const bulkAll = root.querySelector('[data-bulk-all]'), bulkInv = root.querySelector('[data-bulk-invert]');
+    const bulkClr = root.querySelector('[data-bulk-clear]'), bulkFold = root.querySelector('[data-bulk-fold]');
+    if (bulkAll) {
+      const allOn = vis.length > 0 && vis.every(id => selected.has(id));
+      bulkAll.disabled = !vis.length;
+      bulkAll.textContent = allOn ? 'Deselect All' : 'Select All';
+    }
+    if (bulkInv) bulkInv.disabled = !vis.length;
+    if (bulkClr) bulkClr.disabled = !n;
+    if (bulkFold) {
+      const shownSecs = [...root.querySelectorAll('.ep-sec:not([hidden])')].map(el => +el.dataset.seasonSec);
+      bulkFold.hidden = epSeasons().length < 2;
+      const allFolded = shownSecs.length > 0 && shownSecs.every(x => collapsed.has(x));
+      bulkFold.textContent = allFolded ? 'Expand All' : 'Collapse All';
+    }
+    if (eps?.length) {
+      const infos = new Map(eps.map(e => [e.id, infoOf(e)]));
+      const counts = {
+        all: eps.length, miss: eps.filter(e => infos.get(e.id).kind === 'miss').length,
+        disk: eps.filter(e => e.hasFile).length, up: eps.filter(e => infos.get(e.id).kind === 'up').length,
+        avail: eps.filter(e => infos.get(e.id).available).length,
+      };
+      for (const b of root.querySelectorAll('[data-ep-filter]')) {
+        const k = b.dataset.epFilter;
+        b.setAttribute('aria-pressed', String(k === statusFilter));
+        const cEl = b.querySelector('.ep-fc');
+        if (cEl) cEl.textContent = String(counts[k] ?? 0);
+      }
+      const rangeActive = range !== null;
+      for (const secEl of root.querySelectorAll('.ep-sec')) {
+        const sn = +secEl.dataset.seasonSec, sEps = eps.filter(e => e.seasonNumber === sn), sLbl = sn ? `Season ${sn}` : 'Specials';
+        const visEps = sEps.filter(e => matchesStatus(e, infos.get(e.id)) && matchesText(e, rangeActive));
+        const selIds = visEps.filter(e => infos.get(e.id).selectable).map(e => e.id);
+        const allBtn = secEl.querySelector('[data-season-all]');
+        if (allBtn) {
+          const on = selIds.length > 0 && selIds.every(id => selected.has(id));
+          allBtn.hidden = !selIds.length;
+          allBtn.textContent = on ? 'Deselect All' : 'Select All';
+          allBtn.setAttribute('aria-label', `${on ? 'Deselect All' : 'Select All'}, ${sLbl}`);
+        }
+        for (const b of secEl.querySelectorAll('[data-season]')) {
+          const kIds = visEps.filter(e => infos.get(e.id).kind === b.dataset.kind).map(e => e.id);
+          const on = kIds.length > 0 && kIds.every(id => selected.has(id));
+          const lbl = `${on ? 'Deselect' : 'Select'} ${b.dataset.kind === 'up' ? 'Upgrades' : 'Missing'}`;
+          b.hidden = !kIds.length;
+          b.textContent = lbl;
+          b.setAttribute('aria-label', `${lbl}, ${b.dataset.season}`);
+        }
+      }
     }
   };
+  const syncCheckedDom = () => {
+    root.querySelectorAll('.tick[data-kind]').forEach(x => {
+      const on = selected.has(+x.value);
+      x.checked = on;
+      x.closest('.ep-row')?.classList.toggle('on', on);
+    });
+    syncControls();
+  };
+  const buildListMarkup = () => epSeasons().map(n => {
+    const label = n ? `Season ${n}` : 'Specials', list = eps.filter(e => e.seasonNumber === n), isCol = collapsed.has(n);
+    return `<section class="ep-sec" data-season-sec="${n}" aria-labelledby="sn-${n}"><div class="sec ep-sec-head"><span class="sec-h">
+      <button class="ep-col-btn" type="button" data-ep-season-toggle="${n}" aria-expanded="${!isCol}" aria-controls="ep-s-${n}"
+        aria-label="${isCol ? 'Expand' : 'Collapse'} ${label}">${ic('chev', 'chev')}</button>
+      <h2 id="sn-${n}">${label}</h2><span class="ep-scount num" data-sc="${n}">${list.length}</span>
+      <span data-sq="${n}">${seasonBadge(probeData, n, list, u, qt.checking, qt.trusty())}</span></span><span class="sec-acts">
+      <button class="btn sm" type="button" data-season-all="${n}" hidden></button>${
+      ['miss', 'up'].map(k => `<button class="btn sm" type="button" data-season="${label}" data-kind="${k}" hidden></button>`).join('')}</span></div>
+      <div class="group ep-list" id="ep-s-${n}"${isCol ? ' hidden' : ''}>${list.map(e => `<div data-ep="${e.id}"></div>`).join('')}</div></section>`;
+  }).join('') + `<div class="ep-fempty" data-ep-empty hidden><p class="quiet">No episodes match this filter.</p>
+    <button class="btn sm" type="button" data-ep-reset-filter>Clear Filters</button></div>`;
+  const barMarkup = () => `<div class="ep-bar"><div class="ep-bar-top"><div class="ep-search">${ic('search')}
+    <input type="search" data-ep-q aria-label="Filter episodes or enter range" placeholder="Filter or range (S01-S02, S01E01-E05, all)"
+      autocomplete="off" spellcheck="false"><button class="btn sm primary" type="button" data-apply-range hidden></button></div>
+    <div class="ep-bulk-acts" role="group" aria-label="Bulk selection">
+      <button class="btn sm" type="button" data-bulk-all>Select All</button>
+      <button class="btn sm" type="button" data-bulk-invert>Invert</button>
+      <button class="btn sm" type="button" data-bulk-clear disabled>Clear</button>
+      <button class="btn sm" type="button" data-bulk-fold hidden>Collapse All</button></div></div>
+    <div class="ep-filters" role="group" aria-label="Filter by status">${EP_FILTERS.map(([k, lbl]) =>
+      `<button class="btn sm ep-pill-btn" type="button" data-ep-filter="${k}" aria-pressed="${k === statusFilter}">${lbl} <span class="ep-fc num">0</span></button>`).join('')}
+    </div></div>`;
   const refresh = () => {
-    const ticked = new Set([...root.querySelectorAll('.tick:checked')].map(x => `${x.dataset.kind}:${x.value}`));
-    root.querySelectorAll('[data-ep]').forEach(el => {
-      const e = eps.find(e => e.id === +el.dataset.ep);
-      if (!e) return;
-      fill(el, row(e));
-      el.querySelectorAll('.tick').forEach(x => { if (ticked.has(`${x.dataset.kind}:${x.value}`)) x.checked = true; });
-    });
-    root.querySelectorAll('[data-sq]').forEach(el => {
-      const n = +el.dataset.sq;
-      fill(el, seasonBadge(probeData, n, eps.filter(e => e.seasonNumber === n), u, qt.checking, qt.trusty()));
-    });
-    count();
+    pruneSelected();
+    if (!eps?.length) return syncControls();
+    const hasRange = currentRange() !== null;
+    let totalShown = 0;
+    for (const secEl of root.querySelectorAll('.ep-sec')) {
+      const sn = +secEl.dataset.seasonSec, list = eps.filter(e => e.seasonNumber === sn), isCol = collapsed.has(sn), label = sn ? `Season ${sn}` : 'Specials';
+      let shown = 0;
+      for (const e of list) {
+        const el = secEl.querySelector(`[data-ep="${e.id}"]`);
+        if (!el) continue;
+        const info = infoOf(e), vis = matchesStatus(e, info) && matchesText(e, hasRange);
+        el.hidden = !vis;
+        if (vis) { shown++; fill(el, row(e)); }
+      }
+      secEl.hidden = !shown;
+      totalShown += shown;
+      const sc = secEl.querySelector(`[data-sc="${sn}"]`);
+      if (sc) sc.textContent = shown === list.length ? String(list.length) : `${shown}/${list.length}`;
+      const listEl = secEl.querySelector('.ep-list'), tog = secEl.querySelector('[data-ep-season-toggle]');
+      if (listEl) listEl.hidden = isCol;
+      if (tog) { tog.setAttribute('aria-expanded', String(!isCol)); tog.setAttribute('aria-label', `${isCol ? 'Expand' : 'Collapse'} ${label}`); }
+      const sq = secEl.querySelector(`[data-sq="${sn}"]`);
+      if (sq) fill(sq, seasonBadge(probeData, sn, list, u, qt.checking, qt.trusty()));
+    }
+    const fempty = root.querySelector('[data-ep-empty]');
+    if (fempty) fempty.hidden = totalShown > 0;
+    syncCheckedDom();
   };
   const load = () => {
     const mine = ++asked;
@@ -1121,16 +1266,49 @@ function episodes(root, s, u, watch) {
         '<button class="btn primary" type="button" data-reload>Try Again</button>', true))));
   };
   function show(answer) {
-    const seasons = [...new Set(answer.map(e => e.seasonNumber))].sort((a, b) => b - a), again = eps;
+    const again = eps;
     eps = answer;
     if (!root.isConnected) return;
-    if (!again) paint(root, epPage(s.tvdbId, s.title, !eps.length ? empty('series', 'No Episodes in Sonarr', 'Sonarr hasn’t listed any episodes for this series yet.')
-      : `<div class="eplist">${seasons.map(n => `<section aria-labelledby="sn-${n}"><div class="sec"><span class="sec-h"><h2 id="sn-${n}">${n ? `Season ${n}` : 'Specials'}</h2>
-      <span data-sq="${n}">${seasonBadge(probeData, n, eps.filter(e => e.seasonNumber === n), u, qt.checking, qt.trusty())}</span></span><span class="sec-acts">${
-      ['miss', 'up'].map(k => `<button class="btn sm" type="button" data-season="${n ? `Season ${n}` : 'Specials'}" data-kind="${k}" hidden></button>`).join('')}</span></div>
-      <div class="eps">${eps.filter(e => e.seasonNumber === n).map(e => `<div data-ep="${e.id}"></div>`).join('')}</div></section>`).join('')}</div>`));
+    const sig = eps.map(e => e.id).join(',');
+    if (!eps.length) {
+      selected.clear();
+      if (!again || sig !== epSig) {
+        epSig = '';
+        paint(root, epPage(s.tvdbId, s.title, empty('series', 'No Episodes in Sonarr', 'Sonarr hasn’t listed any episodes for this series yet.')));
+      }
+    } else if (!again || !root.querySelector('.eplist')) {
+      epSig = sig;
+      paint(root, epPage(s.tvdbId, s.title, `${barMarkup()}<div class="eplist">${buildListMarkup()}</div>`));
+    } else if (sig !== epSig) {
+      epSig = sig;
+      root.querySelector('.eplist').innerHTML = buildListMarkup();
+    }
     refresh();
     qt.auto();
+  }
+  const applyRange = () => {
+    const m = currentRange();
+    if (!m || !m.size) return;
+    selected.clear();
+    m.forEach(id => selected.add(id));
+    query = '';
+    const inp = root.querySelector('[data-ep-q]');
+    if (inp) inp.value = '';
+    refresh();
+    say(`${m.size} selected`, root);
+  };
+  async function confirmSelection(sel) {
+    const picked = Object.entries(sel).filter(([, ids]) => ids.length);
+    const total = picked.reduce((acc, [, ids]) => acc + ids.length, 0);
+    const kList = picked.map(([k]) => k), v = kList.length > 1 ? 'Review' : VERBS[kList[0]]?.[0] || 'Download';
+    const diskEps = sel.disk.map(id => eps.find(e => e.id === id)).filter(Boolean);
+    const note = replaceNote(probeData, diskEps, u, qt.checking, qt.trusty());
+    const text = picked.map(([k, ids]) => `${VERBS[k][1]} ${ids.map(id => eps.find(e => e.id === id)).map(e => `${code(e)} ${e.title}`).join(', ')}.`).join('\n') + note;
+    const up = Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && sel.up.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
+    const disk = Object.fromEntries((eps || []).filter(e => e.episodeFileId && sel.disk.includes(e.id)).map(e => [e.id, e.episodeFileId]));
+    const w = v === 'Review' ? 'Download' : v;
+    if (v !== 'Download' && !await confirmed(`${w} ${plural(total, 'Episode', 'Episodes')}?`, w, text)) return null;
+    return { up, disk };
   }
   const upgrades = upgradesOf(root, s, answer => { U = answer; if (eps) refresh(); });
   follow(watch, s, sent, (c, ended) => { cards = c; if (ended) load(), upgrades(); else if (eps) refresh(); });
@@ -1140,28 +1318,139 @@ function episodes(root, s, u, watch) {
   });
   load();
   upgrades();
-  root.addEventListener('change', count);
-  root.addEventListener('click', async e => {
-    const t = e.target.closest('button');
-    if (t?.dataset.season) {
-      const ticks = ticksOf(t), all = ticks.every(x => x.checked);
-      ticks.forEach(x => { x.checked = !all; }), count();
+  root.addEventListener('pointerdown', e => { shiftHeld = e.shiftKey; });
+  root.addEventListener('mousedown', e => { if (e.shiftKey && e.target.closest('label.ep-row')) e.preventDefault(); });
+  root.addEventListener('keydown', e => {
+    if (e.target.matches?.('[data-ep-q]') && e.key === 'Enter' && currentRange()?.size) {
+      e.preventDefault();
+      applyRange();
+      return;
     }
-    if (t?.matches('[data-get]')) {
-      // A file on disk is replaced only once the episodes it replaces are seen and confirmed; Cancel sends nothing. The files sent are those
-      // seen then: a list read again while it asks does not change them, so the server refuses one Sonarr has changed since (#535)
-      const v = verb(), n = root.querySelectorAll('.tick:checked').length, sel = Object.fromEntries(Object.keys(VERBS).map(k => [k, of(k)]));
-      const picked = Object.entries(sel).filter(([, ids]) => ids.length);
-      const diskEps = sel.disk.map(id => eps.find(e => e.id === id)).filter(Boolean);
-      const note = replaceNote(probeData, diskEps, u, qt.checking, qt.trusty());
-      const text = picked.map(([k, ids]) => `${VERBS[k][1]} ${ids.map(id => eps.find(e => e.id === id)).map(e => `${code(e)} ${e.title}`).join(', ')}.`).join('\n') + note;
-      const up = Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && sel.up.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
-      const disk = Object.fromEntries((eps || []).filter(e => e.episodeFileId && sel.disk.includes(e.id)).map(e => [e.id, e.episodeFileId]));
-      const w = v === 'Review' ? 'Download' : v;  // anything but missing episodes replaces a file on disk, an upgrade too: confirmed first
-      if (v !== 'Download' && !await confirmed(`${w} ${plural(n, 'Episode', 'Episodes')}?`, w, text)) return;
+    if (e.target.matches?.('.tick')) shiftHeld = e.shiftKey;
+  });
+  root.addEventListener('input', e => {
+    if (!e.target.matches?.('[data-ep-q]')) return;
+    query = e.target.value;
+    refresh();
+  });
+  root.addEventListener('change', e => {
+    const x = e.target;
+    if (!x.matches?.('.tick[data-kind]')) return;
+    const id = +x.value, want = x.checked;
+    if (shiftHeld && lastClickedId != null) {
+      const vis = visibleSelectableIds(), i1 = vis.indexOf(lastClickedId), i2 = vis.indexOf(id);
+      if (i1 >= 0 && i2 >= 0) {
+        for (let i = Math.min(i1, i2); i <= Math.max(i1, i2); i++) want ? selected.add(vis[i]) : selected.delete(vis[i]);
+      } else want ? selected.add(id) : selected.delete(id);
+    } else want ? selected.add(id) : selected.delete(id);
+    lastClickedId = id;
+    shiftHeld = false;
+    syncCheckedDom();
+  });
+  root.addEventListener('click', async e => {
+    if (e.target.matches?.('.tick')) shiftHeld = shiftHeld || e.shiftKey;
+    const t = e.target.closest('button');
+    if (!t) return;
+    if (t.matches('[data-reload]')) return eps = null, load();
+    if (t.matches('[data-apply-range]')) return applyRange();
+    if (t.matches('[data-ep-reset-filter]')) {
+      statusFilter = 'all';
+      query = '';
+      const inp = root.querySelector('[data-ep-q]');
+      if (inp) inp.value = '';
+      return refresh();
+    }
+    if (t.dataset.epFilter) {
+      statusFilter = t.dataset.epFilter;
+      return refresh();
+    }
+    if (t.dataset.epSeasonToggle != null) {
+      const n = +t.dataset.epSeasonToggle;
+      collapsed.has(n) ? collapsed.delete(n) : collapsed.add(n);
+      refresh();
+      return;
+    }
+    if (t.matches('[data-bulk-fold]')) {
+      const shown = [...root.querySelectorAll('.ep-sec:not([hidden])')].map(el => +el.dataset.seasonSec);
+      const allFolded = shown.length > 0 && shown.every(x => collapsed.has(x));
+      shown.forEach(x => allFolded ? collapsed.delete(x) : collapsed.add(x));
+      return refresh();
+    }
+    if (t.matches('[data-bulk-all]')) {
+      const vis = visibleSelectableIds(), allOn = vis.length > 0 && vis.every(id => selected.has(id));
+      vis.forEach(id => allOn ? selected.delete(id) : selected.add(id));
+      return syncCheckedDom();
+    }
+    if (t.matches('[data-bulk-invert]')) {
+      for (const id of visibleSelectableIds()) selected.has(id) ? selected.delete(id) : selected.add(id);
+      return syncCheckedDom();
+    }
+    if (t.matches('[data-bulk-clear], [data-clear-sel]')) {
+      selected.clear();
+      return syncCheckedDom();
+    }
+    if (t.dataset.seasonAll != null) {
+      const ids = visibleSeasonIds(+t.dataset.seasonAll);
+      const allOn = ids.length > 0 && ids.every(id => selected.has(id));
+      ids.forEach(id => allOn ? selected.delete(id) : selected.add(id));
+      return syncCheckedDom();
+    }
+    if (t.dataset.season) {
+      const ids = visibleSeasonIds(+t.closest('[data-season-sec]').dataset.seasonSec, t.dataset.kind);
+      const allOn = ids.length > 0 && ids.every(id => selected.has(id));
+      ids.forEach(id => allOn ? selected.delete(id) : selected.add(id));
+      return syncCheckedDom();
+    }
+    if (t.matches('[data-tracks]')) {
+      const pickedEps = (eps || []).filter(x => selected.has(x.id) && infoOf(x).selectable);
+      if (!pickedEps.length) return;
+      openTrackPicker({
+        s, u, where, selectedEps: pickedEps,
+        onConfirm: async plans => {
+          if (!root.isConnected) return;
+          const allIds = plans.flatMap(p => p.episodeIds);
+          const sel = { miss: [], disk: [], up: [] };
+          for (const id of allIds) {
+            const ep = eps.find(x => x.id === id);
+            if (!ep) continue;
+            const k = infoOf(ep).kind;
+            if (sel[k]) sel[k].push(id);
+          }
+          const files = await confirmSelection(sel);
+          if (!files || !root.isConnected) return;
+          const fileMap = { ...files.disk, ...files.up };
+          const missSet = new Set(sel.miss), repSet = new Set([...sel.disk, ...sel.up]);
+          const merged = new Map();
+          for (const plan of plans) {
+            const opts = plan.options || {};
+            const key = `${plan.service || ''}\0${JSON.stringify(Object.entries(opts).sort(([a], [b]) => a.localeCompare(b)))}`;
+            const cur = merged.get(key);
+            if (cur) cur.episodeIds.push(...plan.episodeIds);
+            else merged.set(key, { service: plan.service || '', options: opts, episodeIds: [...plan.episodeIds] });
+          }
+          const asks = [];
+          for (const plan of merged.values()) {
+            const hasOpts = Object.keys(plan.options).length > 0;
+            const base = { sonarr: where.sonarr, ...(plan.service ? { service: plan.service } : {}), ...(hasOpts ? { options: plan.options, bypassLadder: true } : {}) };
+            const pMiss = plan.episodeIds.filter(id => missSet.has(id));
+            const pRep = plan.episodeIds.filter(id => repSet.has(id));
+            if (pMiss.length) asks.push([pMiss, base]);
+            if (pRep.length) {
+              asks.push([pRep, { ...base, replace: true, files: ids => Object.fromEntries(ids.map(id => [id, fileMap[id]]).filter(([, fid]) => fid)) }]);
+            }
+          }
+          download(asks, root.querySelector('[data-get]'), sent, refresh, root);
+        },
+      });
+      return;
+    }
+    if (t.matches('[data-get]')) {
+      const sel = Object.fromEntries(Object.keys(VERBS).map(k => [k, of(k)]));
+      const files = await confirmSelection(sel);
+      if (!files || !root.isConnected) return;
       const upAsks = [...Map.groupBy(sel.up, id => U?.items.find(i => i.episodeId === id)?.service || '').entries()]
-        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, files: () => up, ...(service ? { service } : {}) }]);
-      download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => disk }], ...upAsks], t, sent, refresh);
+        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, files: () => files.up, ...(service ? { service } : {}) }]);
+      download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => files.disk }], ...upAsks], t, sent, refresh, root);
     }
   });
 }
