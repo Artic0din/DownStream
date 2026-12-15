@@ -1828,7 +1828,8 @@ async def state(request):
     coord = _coordinator(request)
 
     def _load_run_cards() -> list[dict]:
-        return run_cards(coordinator=coord) if coord.runs_dir().exists() else []
+        with sonarr_sync.on_coordinator(coord):
+            return run_cards() if coord.runs_dir().exists() else []
 
     def _load_state_files() -> tuple[dict | None, dict, dict]:
         with sonarr_sync.on_coordinator(coord):
