@@ -666,6 +666,9 @@ function setUp(root, s, u) {
   // A search or a check is of the form as it was: once the form changes its answer is not waited for, and its button is as it was
   let drop = () => {};
   const answered = asking => Promise.race([asking.catch(e => e), new Promise(done => { drop = () => done(LATE); })]);
+  const origUrls = new Map(initSources.map(x => [x.service, x.title]));
+  const origUrl = tag => origUrls.get(tag) || '';
+  const dropMap = x => Object.fromEntries(Object.entries(x).filter(([k]) => k !== 'season_map'));
   // Another page or service: the old one's season map is not its, in a check as in a save (a check suggests the new one's)
   const moved = () => (st.service !== u?.service || st.title.trim() !== u?.title) && { season_map: {} };
   const idle = () => !root.querySelector('[aria-busy="true"]');  // one at a time: a check and a search would answer over each other
@@ -869,8 +872,9 @@ function setUp(root, s, u) {
     if (t?.dataset.spRm) removeSource(t.dataset.spRm);
     if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
       unoops(t.parentElement);
+      const probeSrcs = st.sources.map(x => x.title !== origUrl(x.service) ? dropMap(x) : x);
       const show = { ...u, service: st.service, title: st.title.trim(), ...moved(),
-        ...(multi() ? { sources: st.sources, service_priority: st.priority, ...(hadFallback && st.srcDirty ? { fallback: null } : {}) } : {}) };
+        ...(multi() ? { sources: probeSrcs, service_priority: st.priority, ...(hadFallback && st.srcDirty ? { fallback: null } : {}) } : {}) };
       const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages(show).map(p => p.service), 'Listing episodes');
       const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, savedTvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }))
         .finally(stop);
@@ -895,8 +899,10 @@ function setUp(root, s, u) {
       }
       const ordered = effectiveOrder(st.sources, st.priority), primary = ordered[0] || { service: st.service, title: st.title.trim() };
       const hour = primary.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
-      const num = st.probe && (st.numbering === 'suggested' || st.numbering === 'edit') ? numbered() : st.probe && !st.sources.length ? moved() : {};
-      const surv = num.season_map ? { ...primary, season_map: num.season_map } : primary;
+      const survMoved = st.sources.length === 1 && primary.title !== origUrl(primary.service);
+      const num = st.probe && (st.numbering === 'suggested' || st.numbering === 'edit') ? numbered()
+        : st.probe && (!st.sources.length || survMoved) ? { season_map: {} } : {};
+      const surv = num.season_map ? (Object.keys(num.season_map).length ? { ...primary, season_map: num.season_map } : dropMap(primary)) : primary;
       const topOwn = st.sources.length === 1 ? {
         service_options: surv.service_options || {}, season_map: surv.season_map || {}, season_offset: surv.season_offset || 0,
         season_offset_from: surv.season_offset_from || 1, episode_offset: surv.episode_offset || 0, episode_map: surv.episode_map || {},

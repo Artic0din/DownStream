@@ -7034,6 +7034,26 @@ def map_tracks_to_ladder(
         if source_step is not None and source_step.get("max_kbps"):
             eff_req["vbitrate_range"] = f"0-{source_step['max_kbps']}"
         scoped = _filter_parts_for_request(parts, eff_req)
+        picked_scoped: list[dict] = []
+        is_hybrid = eff_req.get("range") == ["HYBRID"]
+        for part in scoped:
+            vids = list(part.get("video") or [])
+            if not vids:
+                picked_scoped.append({**part, "video": []})
+                continue
+            if is_hybrid:
+                chosen: list[dict] = []
+                dv_vids = [t for t in vids if _norm_range_name(t.get("range")) == "DV"]
+                hdr_vids = [t for t in vids if _norm_range_name(t.get("range")) in HDR_BASES]
+                if dv_vids:
+                    chosen.append(max(dv_vids, key=lambda t: (eq_height(t), int(t.get("bitrate") or 0))))
+                if hdr_vids:
+                    chosen.append(max(hdr_vids, key=lambda t: (eq_height(t), int(t.get("bitrate") or 0))))
+                picked_scoped.append({**part, "video": chosen})
+            else:
+                best = max(vids, key=lambda t: (eq_height(t), int(t.get("bitrate") or 0)))
+                picked_scoped.append({**part, "video": [best]})
+        scoped = picked_scoped
     elif source_step is not None:
         scoped = [{**p, "video": [t for t in (p.get("video") or []) if fits(source_step, t)]} for p in parts]
     else:
@@ -8512,24 +8532,13 @@ def sync(
         series = saved_series = config.get("series") or {}
         if numbering is not None:  # this download's own, in place of the series': the file keeps its own
             clean_num = _strip_numbering_scope(numbering)
-            shared_num = {o: v for o, v in clean_num.items() if o not in sources.SOURCE_NUMBERING_KEYS}
             src_num = {o: v for o, v in clean_num.items() if o in sources.SOURCE_NUMBERING_KEYS}
             scoped_num = _is_scoped_numbering(numbering, default_service=service)
             updated_series: dict = {}
             for k, show in series.items():
                 if scoped_num:
-                    # Scoped retry numbering is matched after season_page resolution per episode.
-                    if isinstance(show.get("sources"), (list, tuple)) and show["sources"] and shared_num:
-                        updated_series[k] = {
-                            **{
-                                o: v
-                                for o, v in show.items()
-                                if o not in (set(NUMBERING) - set(sources.SOURCE_NUMBERING_KEYS))
-                            },
-                            **shared_num,
-                        }
-                    else:
-                        updated_series[k] = show
+                    # Scoped retry numbering (including parts) is matched after season_page resolution per episode.
+                    updated_series[k] = show
                 elif isinstance(show.get("sources"), (list, tuple)) and show["sources"]:
                     new_sources = [
                         {

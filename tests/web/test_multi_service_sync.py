@@ -2312,3 +2312,75 @@ def test_download_time_title_matches_does_not_merge_temporary_numbering_into_ser
     after_saved = web.read_json(web.SERVICE_LISTS, {})["349464"]
     assert after_saved == before_saved
     assert after_saved["sources"]["STAN"]["available"]["101"]["service"] == "S01E01"
+
+
+def test_cross_ladder_mapping_does_not_score_passed_over_lower_bitrate_track(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    shared_ladder = {
+        "name": "Capped 1080p",
+        "steps": [
+            {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080, "max_kbps": 4000},
+            {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080},
+        ],
+    }
+    source_step = {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}
+    selected = {"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 6000}
+    parts = [
+        {
+            "video": [
+                {"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 3000},
+                selected,
+            ]
+        }
+    ]
+    mapped = sync.map_tracks_to_ladder(shared_ladder, parts, source_step=source_step, selected_track=selected)
+    assert mapped is not None
+    step, track = mapped
+    assert step == 2
+    assert track["bitrate"] == 6000
+
+
+def test_source_scoped_retry_parts_override_does_not_leak_to_fallback_source(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    config = {
+        "settings": {"service_priority": ["ATVP", "STAN"]},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "sources": [
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                    {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+                ],
+            }
+        },
+    }
+    monkeypatch.setattr(
+        sync,
+        "list_tracks",
+        lambda page, cfg, req, ladder=None, engine=None: [
+            _track_part(height=1080, width=1920, codec="AVC", range_="SDR")
+        ],
+    )
+
+    def fake_dl(req, run, backend=""):
+        if req["service"] == "ATVP":
+            raise sync.JobFailed("ATVP failed", error_code="DOWNLOAD_ERROR")
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "FBI.S01E01.mkv").write_bytes(b"single-file-video")
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    rc = sync.sync(
+        config,
+        {},
+        [_episode(101, 1, 1)],
+        manual=True,
+        kind="retry",
+        numbering={"service": "ATVP", "title": "https://tv.apple.com/show/fbi", "parts": 2},
+    )
+    assert rc == 0
+    cards = _read_run_cards(sync)
+    assert cards and cards[-1]["service"] == "STAN" and cards[-1]["outcome"] == "downloaded"

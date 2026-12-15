@@ -5,7 +5,7 @@ import re
 
 from playwright.sync_api import Page, Route, expect
 
-from beta_harness import NOW, assert_accessible, configured, on_screen, wait_until
+from beta_harness import NOW, PASTED_TITLE, assert_accessible, configured, on_screen, wait_until
 
 MULTI_SERVICES = [
     {
@@ -567,3 +567,20 @@ def test_setup_removing_one_legacy_fallback_member_clears_fallback_and_probes_cu
     screen.get_by_role("button", name="Check Episodes").click()
     expect(screen.get_by_role("heading", name="Review Episodes")).to_be_visible()
     assert probe_payloads[-1]["show"]["sources"] == [{"service": "ATVP", "title": URLS["ATVP"]}]
+
+
+def test_changing_url_of_saved_single_source_clears_old_season_map(downstream, tmp_path, screen):
+    cfg = configured(tmp_path)
+    cfg["series"][900001]["sources"] = [{"service": "ATVP", "title": URLS["ATVP"], "season_map": {1: 2}}]
+    cfg["series"][900001]["season_map"] = {1: 2}
+    server = downstream(cfg)
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/series/900001/setup")
+    screen.get_by_label("Series", exact=True).fill(PASTED_TITLE)
+    screen.get_by_role("button", name="Check Episodes").click()
+    expect(screen.get_by_role("heading", name="Review Episodes")).to_be_visible()
+    screen.get_by_role("button", name="Save").click()
+    wait_until(lambda: (server.config()["series"][900001] or {}).get("title") == PASTED_TITLE)
+    saved_after = server.config()["series"][900001]
+    assert not saved_after.get("season_map")
+    assert not saved_after.get("sources")
