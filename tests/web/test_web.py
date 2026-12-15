@@ -6100,6 +6100,39 @@ def test_a_streaming_site_maps_to_the_code_this_downloader_has_for_it(tmp_path, 
         == "https://10.com.au/fire-country"
     )
     assert (
+        web.series_title("https://10.com.au/show/australian-survivor/sh180829hdu")
+        == "https://10.com.au/show/australian-survivor/sh180829hdu"
+    )
+    assert (
+        web.series_title(
+            "https://10.com.au/show/australian-survivor/season-12-redemption/episodes/video/tpv260414sahym"
+        )
+        == "https://10.com.au/show/australian-survivor"
+    )
+    assert (
+        web.series_title("https://10.com.au/australian-survivor/sh180829hdu/video/tpv260414sahym")
+        == "https://10.com.au/show/australian-survivor/sh180829hdu"
+    )
+    assert (
+        web.series_title("https://10.com.au/movie/big-fish/mv260825lqioh")
+        == "https://10.com.au/movie/big-fish/mv260825lqioh"
+    )
+    assert (
+        web.series_title("https://10.com.au/movie/big-fish/video/tpv260301hbrlg") == "https://10.com.au/movie/big-fish"
+    )
+    assert (
+        web.series_title("https://10.com.au/big-fish/mv260825lqioh/video/tpv260301hbrlg")
+        == "https://10.com.au/movie/big-fish/mv260825lqioh"
+    )
+    assert (
+        web.series_title("https://10.com.au/live/sh100000exa/video/tpv123")
+        == "https://10.com.au/live/sh100000exa/video/tpv123"
+    )
+    assert (
+        web.series_title("https://10.com.au/show/sh100000exa/video/tpv123")
+        == "https://10.com.au/show/sh100000exa/video/tpv123"
+    )
+    assert (
         web.service_for(
             "https://10play.com.au/fire-country/episodes/season-2/episode-6/tpv241203imzjy",
             installed("TEN"),

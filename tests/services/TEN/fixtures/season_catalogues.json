@@ -1,74 +1,173 @@
 {
-  "survivor": {
-    "Episodes": [
+  "survivor_12": {
+    "items": [
       {
-        "contentType": "video",
         "urlCode": "tpv260414sahym",
-        "cardLink": "/australian-survivor/episodes/season-12-redemption/episode-24/tpv260414sahym",
-        "cardTitle": "S12 Ep. 24"
+        "title": "Ep.24",
+        "subTitle": "Tue 14 Apr",
+        "contentType": "video",
+        "link": {
+          "href": "/australian-survivor/sh180829hdu/video/tpv260414sahym",
+          "type": "Internal"
+        }
       },
       {
-        "contentType": "video",
         "urlCode": "tpv260409disko",
-        "cardLink": "/australian-survivor/episodes/season-12-redemption/episode-23/tpv260409disko",
-        "cardTitle": "S12 Ep. 23"
+        "title": "Ep.23",
+        "subTitle": "Thu 09 Apr",
+        "contentType": "video",
+        "link": {
+          "href": "/australian-survivor/sh180829hdu/video/tpv260409disko",
+          "type": "Internal"
+        }
       }
     ],
-    "Jury's Out": [
+    "pagination": {
+      "pageNumber": 1,
+      "pageSize": 100,
+      "hasMore": false,
+      "totalResults": 2,
+      "pageItemCount": 2,
+      "totalPages": 1
+    }
+  },
+  "survivor_13_promo": {
+    "items": [
       {
+        "urlCode": "tpv261120oznqt",
+        "title": "Meet Your Match. Beat Your Match",
+        "subTitle": "Fri 20 Nov",
         "contentType": "video",
-        "urlCode": "tpv260412uezlc",
-        "cardLink": "/australian-survivor/jurys-out/season-12-redemption/australian-survivor-jurys-out-ep-9/tpv260412uezlc",
-        "cardTitle": "Australian Survivor: Jury's Out Ep. 9"
+        "link": {
+          "href": "/australian-survivor/sh180829hdu/video/tpv261120oznqt",
+          "type": "Internal"
+        }
       }
-    ]
+    ],
+    "pagination": {
+      "pageNumber": 1,
+      "pageSize": 100,
+      "hasMore": false,
+      "totalResults": 1,
+      "pageItemCount": 1,
+      "totalPages": 1
+    }
   },
   "big_brother": {
-    "Episodes": [
+    "items": [
       {
-        "contentType": "custom_tile",
         "urlCode": null,
-        "cardLink": "https://10.com.au/big-brother/big-brother-voting",
-        "cardTitle": "Vote Now"
+        "title": "Vote Now",
+        "contentType": "custom_tile",
+        "link": {
+          "href": "https://10.com.au/big-brother/big-brother-voting",
+          "type": "External"
+        }
       },
       {
-        "contentType": "video",
         "urlCode": "tpv261118kiszh",
-        "cardLink": "/big-brother/episodes/season-2026/episode-21/tpv261118kiszh",
-        "cardTitle": "S2026 Ep. 21"
+        "title": "Ep.21",
+        "subTitle": "Wed 18 Nov",
+        "contentType": "video",
+        "link": {
+          "href": "/big-brother/sh251001ntbfa/video/tpv261118kiszh",
+          "type": "Internal"
+        }
       },
       {
-        "contentType": "video",
         "urlCode": "tpv261116xoaeh",
-        "cardLink": "/big-brother/episodes/season-2026/big-brother-2026-ep-19/tpv261116xoaeh",
-        "cardTitle": "S2026 Ep. 19"
-      }
-    ]
-  },
-  "neighbours_42": {
-    "Episodes": [
-      {
+        "title": "Ep.19",
+        "subTitle": "Mon 16 Nov",
         "contentType": "video",
+        "link": {
+          "href": "/big-brother/sh251001ntbfa/video/tpv261116xoaeh",
+          "type": "Internal"
+        }
+      }
+    ],
+    "pagination": {
+      "pageNumber": 1,
+      "pageSize": 100,
+      "hasMore": false,
+      "totalResults": 3,
+      "pageItemCount": 3,
+      "totalPages": 1
+    }
+  },
+  "neighbours_42_p1": {
+    "items": [
+      {
         "urlCode": "tpv251127osyqp",
-        "cardLink": "/neighbours/episodes/season-42/episode-9363/tpv251127osyqp",
-        "cardTitle": "Thu 11 Dec"
+        "title": "Ep.9363",
+        "subTitle": "Thu 11 Dec",
+        "contentType": "video",
+        "link": {
+          "href": "/neighbours/sh190320tgy/video/tpv251127osyqp",
+          "type": "Internal"
+        }
+      }
+    ],
+    "pagination": {
+      "pageNumber": 1,
+      "pageSize": 100,
+      "hasMore": true,
+      "totalResults": 2,
+      "pageItemCount": 1,
+      "totalPages": 2
+    }
+  },
+  "neighbours_42_p2": {
+    "items": [
+      {
+        "urlCode": "tpv251127zgvmd",
+        "title": "Ep.9362",
+        "subTitle": "Thu 11 Dec",
+        "contentType": "video",
+        "link": {
+          "href": "/neighbours/sh190320tgy/video/tpv251127zgvmd",
+          "type": "Internal"
+        }
+      }
+    ],
+    "pagination": {
+      "pageNumber": 2,
+      "pageSize": 100,
+      "hasMore": false,
+      "totalResults": 2,
+      "pageItemCount": 1,
+      "totalPages": 2
+    }
+  },
+  "ncis_13": {
+    "items": [
+      {
+        "urlCode": "tpv250605bfrec",
+        "title": "Decompressed",
+        "subTitle": "Tue 17 Nov",
+        "contentType": "video",
+        "link": {
+          "href": "/ncis/sh190320osw/video/tpv250605bfrec",
+          "type": "Internal"
+        }
       },
       {
+        "urlCode": "tpv250609mosrh",
+        "title": "React",
+        "subTitle": "Tue 17 Nov",
         "contentType": "video",
-        "urlCode": "tpv251127zgvmd",
-        "cardLink": "/neighbours/episodes/season-42/episode-9362/tpv251127zgvmd",
-        "cardTitle": "Thu 11 Dec"
+        "link": {
+          "href": "/ncis/sh190320osw/video/tpv250609mosrh",
+          "type": "Internal"
+        }
       }
-    ]
-  },
-  "neighbours_41": {
-    "Articles": [
-      {
-        "contentType": "article",
-        "urlCode": "tpa240628nglpi",
-        "cardLink": "/neighbours/articles/neighbours-fan-favourite-ryan-moloney-aka-toadie-to-farewell-ramsay-street/tpa240628nglpi",
-        "cardTitle": "Neighbours Fan Favourite Ryan Moloney, AKA Toadie, To Farewell Ramsay Street"
-      }
-    ]
+    ],
+    "pagination": {
+      "pageNumber": 1,
+      "pageSize": 100,
+      "hasMore": false,
+      "totalResults": 2,
+      "pageItemCount": 2,
+      "totalPages": 1
+    }
   }
 }

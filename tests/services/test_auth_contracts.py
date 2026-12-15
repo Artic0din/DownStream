@@ -324,7 +324,7 @@ SEARCH_PAYLOADS = {
     "HAYU": {"shows": {"items": []}},
     "NINE": {"results": []},
     "SEVEN": [],
-    "TEN": None,
+    "TEN": {"items": []},
 }
 
 
@@ -332,9 +332,7 @@ SEARCH_PAYLOADS = {
 def test_search_with_no_login(tag: str, construct: Construct, monkeypatch: pytest.MonkeyPatch) -> None:
     service = construct(tag, auth_only=False)
     monkeypatch.setattr(service, "authenticate", lambda *_: pytest.fail("search requested login"))
-    if tag == "TEN":
-        monkeypatch.setattr(service, "_page_data", lambda _: {})
-    response = Mock(status_code=200, text='const searchLandingPageData = {"results":[]};')
+    response = Mock(status_code=200, ok=True, text="")
     response.json.return_value = SEARCH_PAYLOADS[tag]
     request = Mock(return_value=response)
     monkeypatch.setattr(service.session, "request", request)

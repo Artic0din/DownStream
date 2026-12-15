@@ -453,28 +453,66 @@ def _stan_respond(request: requests.PreparedRequest) -> requests.Response:
 def _ten_respond(request: requests.PreparedRequest) -> requests.Response:
     url = request.url or ""
     path = urlsplit(url).path
-    if path == "/search":
-        payload = json.dumps(
+    if path == "/api/v3/web/search":
+        return _json_response(
             {
-                "results": [
-                    {"headline": "Valid Show", "link": "/valid-show", "contentType": "Show"},
-                    {"headline": "Bad Route", "link": "/news/live/stream", "contentType": "Live"},
-                ]
-            }
+                "title": "Recommended For You",
+                "items": [
+                    {
+                        "urlCode": "sh190320val",
+                        "title": "Valid Show",
+                        "contentType": "shows",
+                        "link": {"href": "/show/valid-show/sh190320val", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "mv260825val",
+                        "title": "Valid Movie",
+                        "contentType": "movie",
+                        "link": {"href": "/movie/valid-movie/mv260825val", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "nws123",
+                        "title": "Bad Route",
+                        "contentType": "news",
+                        "link": {"href": "/news/live/stream", "type": "Internal"},
+                    },
+                    {
+                        "urlCode": "ch123",
+                        "title": "Live Channel",
+                        "contentType": "channel",
+                        "link": {"href": "/live/moviesphere", "type": "Internal"},
+                    },
+                ],
+                "pagination": {
+                    "pageNumber": 1,
+                    "pageSize": 24,
+                    "hasMore": False,
+                    "totalResults": 4,
+                    "pageItemCount": 4,
+                    "totalPages": 1,
+                },
+            },
+            url=url,
         )
-        return _html_response(f"<script>const searchLandingPageData = {payload};</script>", url=url)
     return _html_response("<html></html>", status=404, url=url)
 
 
 def _ten_punctuation_query_respond(request: requests.PreparedRequest) -> requests.Response:
     url = request.url or ""
-    path = urlsplit(url).path
-    if path == "/search":
-        payload = json.dumps({"results": [{"headline": "Valid Show", "link": "/valid-show", "contentType": "Show"}]})
-        return _html_response(f"<script>const searchLandingPageData = {payload};</script>", url=url)
-    # Even if the homepage carries season metadata, https://10.com.au/ does not match TEN.TITLE_RE.
-    home_data = json.dumps({"seasonList": [{"season": "1"}]})
-    return _html_response(f"<script>const showPageData = {home_data};</script>", url=url)
+    return _json_response(
+        {
+            "title": "Recommended For You",
+            "items": [
+                {
+                    "urlCode": "sh190320val",
+                    "title": "Valid Show",
+                    "contentType": "shows",
+                    "link": {"href": "/show/valid-show/sh190320val", "type": "Internal"},
+                }
+            ],
+        },
+        url=url,
+    )
 
 
 SEARCH_CASES: tuple[SearchContractCase, ...] = (
@@ -523,7 +561,13 @@ SEARCH_CASES: tuple[SearchContractCase, ...] = (
     ),
     SearchContractCase("SEVEN", "valid show", ("https://7plus.com.au/valid-show",), _prepare_noop, _seven_respond),
     SearchContractCase("STAN", "valid show", ("123456",), _prepare_stan, _stan_respond),
-    SearchContractCase("TEN", "valid show", ("https://10.com.au/valid-show",), _prepare_noop, _ten_respond),
+    SearchContractCase(
+        "TEN",
+        "valid show",
+        ("https://10.com.au/show/valid-show/sh190320val", "https://10.com.au/movie/valid-movie/mv260825val"),
+        _prepare_noop,
+        _ten_respond,
+    ),
     SearchContractCase(
         "TEN",
         "!!!",
