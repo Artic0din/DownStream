@@ -1769,6 +1769,98 @@ def test_download_preflight_falls_back_when_adapter_rejects_range_filters(env):
     assert req.service == "AA" and req.runtime_options()["options"]["--quality"] == [2160]
 
 
+def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_download(env):
+    sync, movies, downloads, fake, _ = env
+    on_services(fake, {"AMZN": [video(1080, "SDR", 8000, "AVC")]})
+
+    def amzn_list_tracks(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        opts = options or {}
+        if opts.get("vcodec") and opts["vcodec"] != ["AVC"]:
+            raise EngineError(
+                APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports AVC video only"
+            )
+        if opts.get("range_") and opts["range_"] != ["SDR"]:
+            raise EngineError(
+                APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports SDR video only"
+            )
+        return TrackList(raw=fake.catalogue.tracks[(service, title_id)])
+
+    fake.on_call("catalogue.list_tracks", amzn_list_tracks)
+
+    # 1. Any-range ladder accepting SDR (e.g. Up to 1080p -> range: "")
+    up_to_1080 = {"name": "Up to 1080p", "steps": [{"codec": "", "range": "", "min": 0, "max": 1080}]}
+    set_config(sync, quality_ladders=[up_to_1080], settings={"quality_ladder": "Up to 1080p"})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.best is not None and report.best.service == "AMZN"
+    assert (report.best.ladder_fit, report.best.ladder_step, report.best.track_error) == (True, 1, "")
+    assert (report.best.height, report.best.codec, report.best.video_range) == (1080, "AVC", "SDR")
+    req = movies.movie_request({}, MATRIX, "AMZN", "AMZN-603", sync.read_file(), downloads, fake.sync())
+    dl = req.runtime_options()["options"]
+    assert (dl["--quality"], dl["--vcodec"], dl["--range"]) == ([1080], ["AVC"], ["SDR"])
+
+    # 2. Multi-codec SDR ladder (rejects non-AVC codec list on first ask, falls back unfiltered)
+    multi_codec = {
+        "name": "1080p",
+        "steps": [
+            {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080},
+            {"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080},
+        ],
+    }
+    set_config(sync, quality_ladders=[multi_codec], settings={"quality_ladder": "1080p"})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.best is not None and report.best.ladder_fit is True and report.best.track_error == ""
+    req = movies.movie_request({}, MATRIX, "AMZN", "AMZN-603", sync.read_file(), downloads, fake.sync())
+    assert req.runtime_options()["options"]["--vcodec"] == ["AVC"]
+
+    # 3. Ladder rejecting SDR marks outside-ladder rather than surfacing an INVALID_INPUT error
+    hdr_only = {"name": "4K DV only", "steps": [{"codec": "HEVC", "range": "DV", "min": 2160, "max": 0}]}
+    set_config(sync, quality_ladders=[hdr_only], settings={"quality_ladder": "4K DV only"})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.best is None and len(report.matches) == 1
+    assert report.matches[0].ladder_fit is False
+    assert report.matches[0].track_error == "Outside quality ladder 4K DV only"
+    assert (report.matches[0].height, report.matches[0].codec, report.matches[0].video_range) == (1080, "AVC", "SDR")
+    with pytest.raises(ValueError, match="None of the quality ladder 4K DV only's steps"):
+        movies.movie_request({}, MATRIX, "AMZN", "AMZN-603", sync.read_file(), downloads, fake.sync())
+
+    # 4. No active ladder (ANY_VIDEO fallback during both search and download preflight)
+    set_config(sync, quality_ladders=[up_to_1080], settings={"quality_ladder": ""})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.best is not None and report.best.track_error == ""
+    assert (report.best.height, report.best.codec, report.best.video_range) == (1080, "AVC", "SDR")
+    req = movies.movie_request({}, MATRIX, "AMZN", "AMZN-603", sync.read_file(), downloads, fake.sync())
+    dl = req.runtime_options()["options"]
+    assert (dl["--quality"], dl["--vcodec"], dl["--range"]) == ([1080], ["AVC"], ["SDR"])
+
+
+def test_non_filter_invalid_input_propagates_after_single_unfiltered_retry(env):
+    sync, movies, downloads, fake, _ = env
+    up_to_1080 = {"name": "Up to 1080p", "steps": [{"codec": "", "range": "", "min": 0, "max": 1080}]}
+    set_config(sync, quality_ladders=[up_to_1080], settings={"quality_ladder": "Up to 1080p"})
+    on_services(fake, {"AMZN": [video(1080, "SDR", 8000, "AVC")]})
+
+    seen_options: list[dict] = []
+
+    def always_bad_title(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        seen_options.append(dict(options or {}))
+        raise EngineError(APIErrorCode.INVALID_INPUT, "Invalid input: Prime Video title ID or URL required")
+
+    fake.on_call("catalogue.list_tracks", always_bad_title)
+
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert len(report.matches) == 1
+    assert "Prime Video title ID or URL required" in report.matches[0].track_error
+    assert len(seen_options) == 2
+    assert "range_" in seen_options[0] and "range_" not in seen_options[1]
+
+    seen_options.clear()
+    with pytest.raises(EngineError, match="Prime Video title ID or URL required") as caught:
+        movies.movie_request({}, MATRIX, "AMZN", "bad-id", sync.read_file(), downloads, fake.sync())
+    assert caught.value.code is APIErrorCode.INVALID_INPUT
+    assert len(seen_options) == 2
+    assert "range_" in seen_options[0] and "range_" not in seen_options[1]
+
+
 def test_search_stops_before_list_tracks_when_deadline_already_expired(env, monkeypatch):
     sync, movies, _, fake, _ = env
     on_services(fake, {"AA": [video(2160, "DV")]})
@@ -1788,6 +1880,56 @@ def test_search_stops_before_list_tracks_when_deadline_already_expired(env, monk
     with pytest.raises(TimeoutError, match="No answer within"):
         movies.search_service("AA", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR, deadline=101.0)
     assert fake.recorded("catalogue.search") == []
+
+
+def test_search_invalid_input_retry_rebounds_to_remaining_deadline(env, monkeypatch):
+    import asyncio
+    from downstream.downloader.core.engine.sync_adapter import SyncEngine
+
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"AMZN": [video(1080, "SDR", 8000, "AVC")]})
+
+    now = [100.0]
+    monkeypatch.setattr(movies.time, "monotonic", lambda: now[0])
+
+    recorded_timeouts: list[float | None] = []
+
+    def tracking_runner(coro, timeout):
+        recorded_timeouts.append(timeout)
+        return asyncio.run(coro)
+
+    sync.set_engine(SyncEngine(fake, runner=tracking_runner))
+
+    def slow_reject(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        if options and "range_" in options:
+            now[0] += 6.0
+            raise EngineError(
+                APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports SDR video only"
+            )
+        return TrackList(raw=fake.catalogue.tracks[(service, title_id)])
+
+    fake.on_call("catalogue.list_tracks", slow_reject)
+
+    # First list_tracks gets 10s budget, consumes 6s -> unfiltered retry must get remaining 4s, not another 10s.
+    match = movies.search_service("AMZN", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR, deadline=110.0)
+    assert match is not None and match.track_error == ""
+    assert recorded_timeouts[-2:] == [10.0, 4.0]
+
+    # When the first list_tracks call spends the entire budget, do not start the unfiltered retry at all.
+    now[0] = 200.0
+    retry_calls = []
+
+    def exhaust_budget(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        retry_calls.append(dict(options or {}))
+        now[0] = 212.0
+        raise EngineError(
+            APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports SDR video only"
+        )
+
+    fake.on_call("catalogue.list_tracks", exhaust_budget)
+    with pytest.raises(TimeoutError, match="No answer within"):
+        movies.search_service("AMZN", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR, deadline=210.0)
+    assert len(retry_calls) == 1
 
 
 def test_unreachable_worker_only_service_stays_in_searched_and_reports_failure(env, monkeypatch):
