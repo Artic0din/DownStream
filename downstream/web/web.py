@@ -56,6 +56,7 @@ from downstream.web import (
     movies,
     offsite,
     options,
+    quality,
     radarr,
     servicecheck,
     sonarr,
@@ -1943,7 +1944,7 @@ async def state(request):
             "dl_options": await _run_ui_sync(dl_options),
             "cdm": {str(k): v for k, v in cdm.items()},
             "service_domains": domains,
-            "builtin_ladders": sonarr_sync.BUILTIN_LADDERS,
+            "builtin_ladders": quality.BUILTIN_LADDERS,
             "news": read_json(NEWS_FILE, {}),
             "metadata_language": metadata_language(),
             "backups": backups_info(),
@@ -2635,7 +2636,7 @@ def check_ladders(given, saved=()) -> list[dict]:
     """Quality ladders: each a name and its steps, in order: a codec and a range (empty: any), a height from min to max (0: no limit),
     a highest bitrate in kbps (0: none)."""
     out = []
-    for ladder in given if isinstance(given, list) else sonarr_sync.BUILTIN_LADDERS:
+    for ladder in given if isinstance(given, list) else quality.BUILTIN_LADDERS:
         name = str(ladder.get("name") or "").strip()
         if not name or len(name) > 40 or name == "off":
             raise web.HTTPBadRequest(text="Give each quality ladder a name")
@@ -2647,7 +2648,7 @@ def check_ladders(given, saved=()) -> list[dict]:
         steps = []
         for step in ladder.get("steps") or []:
             codec, dynamic = str(step.get("codec") or ""), str(step.get("range") or "")
-            if (codec and codec not in sonarr_sync.CODECS) or (dynamic and dynamic not in sonarr_sync.RANGES):
+            if (codec and codec not in quality.CODECS) or (dynamic and dynamic not in quality.RANGES):
                 raise web.HTTPBadRequest(text=f"The quality ladder {name}: unknown codec or range")
             try:
                 low, high, kbps = (
@@ -4000,9 +4001,6 @@ async def series_availability(request):
             list_titles_fn=_list_titles_for_probe,
             list_tracks_fn=_list_tracks_for_probe,
             title_key_fn=title_key,
-            eq_height_fn=sonarr_sync.eq_height,
-            climb_fn=sonarr_sync.climb,
-            track_label_fn=sonarr_sync.track_label,
             generate_dv_fn=_generate_dv_for,
             sanitize_error_fn=no_credentials,
             service_name_fn=sonarr_sync.service_name,
@@ -4087,10 +4085,7 @@ async def series_availability(request):
             ladder=ladder,
             show=view_show,
             config=config,
-            eq_height_fn=sonarr_sync.eq_height,
-            climb_fn=sonarr_sync.climb,
             generate_dv_fn=_generate_dv_for,
-            track_label_fn=sonarr_sync.track_label,
         ),
     )
 
@@ -8854,7 +8849,7 @@ def layers(dynamic: str) -> list[str]:
     """every range a file carries: "DV HDR10PLUS" is a DV layer on an HDR10+ base, so both."""
     d = dynamic.upper()
     out = ["DV"] if "DV" in d else []
-    out += ["HDR10P"] if "PLUS" in d else ["HDR10"] if "HDR10" in d or "PQ" in d else []
+    out += ["HDR10P"] if "PLUS" in d else ["HDR10"] if "HDR" in d or "PQ" in d else []
     out += ["HLG"] if "HLG" in d else []
     return out or ["SDR"]
 
@@ -11109,22 +11104,7 @@ async def service_list(request):
     return web.json_response(hit if same_listing(hit, show, config=cfg) else None)
 
 
-EVERY_TRACK = sonarr_sync.EVERY_TRACK
-
-
-def _format_audio_label(best_audio: dict | None) -> str:
-    if not best_audio:
-        return ""
-    return " ".join(
-        filter(
-            None,
-            [
-                best_audio.get("codec_display") or best_audio.get("codec"),
-                str(best_audio["channels"]) if best_audio.get("channels") else "",
-                "Atmos" if best_audio.get("atmos") else "",
-            ],
-        )
-    )
+EVERY_TRACK = quality.EVERY_TRACK
 
 
 def _season_qualities_multi(
@@ -11170,7 +11150,6 @@ def _season_qualities_multi(
             per_source_latest[pair] = (src, src_available, latest)
             all_seasons.update(latest)
 
-    layout = lambda c: tuple(int(n) for n in str(c or 0).split(".") if n.isdigit())
     out: dict[str, dict] = {
         k: v for k, v in (before or {}).items() if seasons is not None and k.isdigit() and int(k) not in seasons
     }
@@ -11211,19 +11190,9 @@ def _season_qualities_multi(
             finally:
                 if gap:
                     time.sleep(gap)
-            video = [t for p in parts for t in p.get("video") or []]
-            audio = [t for p in parts for t in p.get("audio") or []]
-            best_audio = max(
-                audio,
-                key=lambda t: (
-                    layout(t.get("channels")),
-                    bool(t.get("atmos")),
-                    int(t.get("bitrate") or 0),
-                ),
-                default=None,
-            )
+            best_audio = quality.best_audio_track(parts)
             climbed = (
-                sonarr_sync.climb(series_ladder, parts, bool(request.get("generate_dv")))
+                quality.climb(series_ladder, parts, bool(request.get("generate_dv")))
                 if series_ladder is not None
                 else None
             )
@@ -11232,17 +11201,9 @@ def _season_qualities_multi(
                 best_video = climbed[1]
             else:
                 step_num = None
-                best_video = max(
-                    video,
-                    key=lambda t: (
-                        sonarr_sync.eq_height(t),
-                        sources.track_hdr_rank(t),
-                        int(t.get("bitrate") or 0),
-                    ),
-                    default=None,
-                )
-            video_str = sonarr_sync.track_label(best_video) if best_video else ""
-            audio_str = _format_audio_label(best_audio)
+                best_video = quality.best_video_track(parts)
+            video_str = quality.track_label(best_video)
+            audio_str = quality.audio_label(best_audio)
             season_candidates.append(
                 {
                     "service": tag,
@@ -11265,7 +11226,6 @@ def _season_qualities_multi(
             show=show,
             config=config,
             fallback_order=fallback_order,
-            eq_height_fn=sonarr_sync.eq_height,
         )
         by_service: dict[str, dict] = {}
         for cand in ranked:
@@ -11376,7 +11336,7 @@ def season_qualities(
         finally:
             if wait > 0:
                 time.sleep(wait)
-        summary = sonarr_sync.summarize_tracks(parts) or {"video": "", "audio": ""}
+        summary = quality.summarize_tracks(parts) or {"video": "", "audio": ""}
         if outcomes is not None:
             outcomes[str(season)] = "ok"
         if partial is not None:
@@ -13932,13 +13892,13 @@ def upgrade_candidates(
                 current_service = sonarr_sync.file_source_service(file, season_tags)
                 if current_service:
                     track["source_service"] = current_service
-                step = sonarr_sync.step_of(ladder, track)
+                step = quality.step_of(ladder, track)
                 priority_eligible = (
                     prio_upgrade_on
                     and current_service is not None
                     and sources.priority_rank(current_service, show, config, fallback_order=season_tags) > 0
                 )
-                if step > 0 or other_group_possible or priority_eligible:
+                if step != 1 or other_group_possible or priority_eligible:
                     work.append((serie, show, ladder, e, track, step))
                 continue
             page = sonarr_sync.season_page(show, e["seasonNumber"])  # its own page, maybe on another service
@@ -13953,7 +13913,7 @@ def upgrade_candidates(
                     track["group"] = (
                         file.get("releaseGroup") or "no group"
                     )  # not ours: the same step from the service replaces it
-            if (step := sonarr_sync.step_of(ladder, track)) > 0 or track.get("group"):
+            if (step := quality.step_of(ladder, track)) != 1 or track.get("group"):
                 work.append((serie, page, ladder, e, track, step))
     return work
 
@@ -13975,7 +13935,7 @@ def upgrades_seen_file(name: str = "") -> Path:
 
 
 def file_label(track: dict) -> str:
-    return sonarr_sync.track_label(track) + (f" from {track['group']}" if track.get("group") else "")
+    return quality.track_label(track) + (f" from {track['group']}" if track.get("group") else "")
 
 
 def upgrade_item(
@@ -13983,7 +13943,7 @@ def upgrade_item(
     ladder: dict,
     e: dict,
     track: dict,
-    step: int,
+    step: int | None,
     best,
     *,
     service: str | None = None,
@@ -13992,13 +13952,13 @@ def upgrade_item(
 ) -> dict | None:
     """The episode as Upgrades lists it, when the service has it on an earlier step than its file (on the same step
     too, for a file from another release group than ours or a higher-priority service)."""
-    if (
-        not best
-        or best[0] - 1 > step
-        or (best[0] - 1 == step and not track.get("group") and upgrade_reason != "service")
-    ):
+    if not best:
         return None
     number, have = best
+    if step is not None and (
+        number > step or (number == step and not track.get("group") and upgrade_reason != "service")
+    ):
+        return None
     label = file_label(track)
     item = {
         "episodeId": e["id"],
@@ -14009,8 +13969,8 @@ def upgrade_item(
         "title": e.get("title"),
         "file": label,
         "group": track.get("group"),
-        "fileStep": step + 1 if step < len(ladder["steps"]) else None,
-        "better": sonarr_sync.track_label(have),
+        "fileStep": step,
+        "better": quality.track_label(have),
         "betterStep": number,
         "episodeFileId": e.get("episodeFileId"),
     }
@@ -14303,7 +14263,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         e,
                         track,
                         step,
-                        sonarr_sync.climb(ladder, parts, bool(request.get("generate_dv"))),
+                        quality.climb(ladder, parts, bool(request.get("generate_dv"))),
                     )
                     seen[str(e["id"])] = {
                         "checked": now.isoformat(),
@@ -14380,10 +14340,10 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                             continue
                         series_lad = st["work"][2]
                         if entry_ladder is None:
-                            best_track = sonarr_sync._best_video_track(parts, request)
+                            best_track = quality.best_video_track(parts, request)
                             if best_track is None:
                                 continue
-                            mapped = sonarr_sync.map_tracks_to_ladder(
+                            mapped = quality.map_tracks_to_ladder(
                                 series_lad,
                                 parts,
                                 gen_dv,
@@ -14392,31 +14352,31 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                             )
                             if mapped is None:
                                 continue
-                            rank_step_1based, cand_track = mapped
+                            rank_step, cand_track = mapped
                         else:
-                            climbed = sonarr_sync.climb(entry_ladder, parts, gen_dv)
+                            climbed = quality.climb(entry_ladder, parts, gen_dv)
                             if climbed is None:
                                 continue
-                            num_1based, cand_track = climbed
+                            num_step, cand_track = climbed
                             if entry_ladder["name"] != series_lad["name"]:
-                                mapped = sonarr_sync.map_tracks_to_ladder(
+                                mapped = quality.map_tracks_to_ladder(
                                     series_lad,
                                     parts,
                                     gen_dv,
-                                    source_step=entry_ladder["steps"][num_1based - 1],
+                                    source_step=entry_ladder["steps"][num_step - 1],
                                     selected_track=cand_track,
                                     req=request,
                                 )
                                 if mapped is None:
                                     continue
-                                rank_step_1based, cand_track = mapped
+                                rank_step, cand_track = mapped
                             else:
-                                rank_step_1based = num_1based
+                                rank_step = num_step
                         st["candidates"].append(
                             {
                                 "service": entry_page["service"],
                                 "page": entry_page,
-                                "ladder_step": rank_step_1based,
+                                "ladder_step": rank_step,
                                 "track": cand_track,
                             }
                         )
@@ -14427,7 +14387,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             season_tags = [page["service"] for page in season_pages]
             current_service = track.get("source_service")
             item = None
-            best_step_0based: int | None = None
+            best_step: int | None = None
             best_svc = ""
             if st["candidates"]:
                 ranked = sources.rank_candidates(
@@ -14436,11 +14396,9 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     show=multi_show,
                     config=config,
                     fallback_order=season_tags,
-                    eq_height_fn=sonarr_sync.eq_height,
                 )
                 best = ranked[0]
-                best_step_1based = best["ladder_step"]
-                best_step_0based = best_step_1based - 1
+                best_step = best["ladder_step"]
                 best_track = best["track"]
                 best_svc = best["service"]
                 cand_track_info = track
@@ -14461,13 +14419,13 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                 should_up, reason = sources.should_upgrade_candidate(
                     current_step=step,
                     current_service=current_service,
-                    candidate_step=best_step_0based,
+                    candidate_step=best_step,
                     candidate_service=best_svc,
                     show=multi_show,
                     config=config,
                     fallback_order=season_tags,
                 )
-                if not should_up and best_step_0based == step and cand_track_info.get("group"):
+                if not should_up and best_step == step and cand_track_info.get("group"):
                     should_up, reason = True, "quality"
                 if should_up:
                     item = upgrade_item(
@@ -14476,7 +14434,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         e,
                         cand_track_info,
                         step,
-                        (best_step_1based, best_track),
+                        (best_step, best_track),
                         service=best_svc,
                         upgrade_reason=reason,
                         current_service=current_service,
@@ -14488,7 +14446,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             )
             best_is_top = (
                 item is not None
-                and best_step_0based == 0
+                and best_step == 1
                 and sources.priority_rank(best_svc, multi_show, config, fallback_order=season_tags) == 0
             )
             if incomplete and not best_is_top:

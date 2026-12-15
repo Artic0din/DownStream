@@ -675,8 +675,8 @@ class SBS(Service):
         )
         response = self.session.post(
             DAI_STREAM_URL.format(
-                content_source=require_string(provider.get("contentSourceID"), "DAI content source"),
-                video=require_string(provider.get("videoID"), "DAI video ID"),
+                content_source=_PAYLOAD.path_segment(provider.get("contentSourceID"), "DAI content source"),
+                video=_PAYLOAD.path_segment(provider.get("videoID"), "DAI video ID"),
             )
         )
         response.raise_for_status()

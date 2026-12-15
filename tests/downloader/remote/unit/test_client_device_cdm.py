@@ -13,11 +13,24 @@ from pywidevine import DeviceTypes
 from pywidevine.pssh import PSSH
 
 from tests.downloader.remote.sessions import hold_session, launch_session, session_entry
-from downstream.downloader.core.api import handlers, key_policy, server_keys
+from downstream.downloader.core import wire
+from downstream.downloader.core.api import (
+    auth_policy,
+    key_policy,
+    request_cache,
+    server_keys,
+    service_launch,
+    service_options,
+    session_handlers,
+    session_licensing,
+)
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.input_bridge import InputBridge
 from downstream.downloader.core.cdm.client_relay import ClientDeviceCdm, answer_cdm_call
+from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode, LicensingMode, Licensor
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -103,7 +116,7 @@ def test_the_client_refuses_a_challenge_for_the_other_drm_system() -> None:
 
 def test_the_overlay_keeps_only_the_client_identity() -> None:
     server = {"esn": "SERVER", "Kpe": "server-kpe", "esn_map": {7000: "server-template"}, "endpoints": {"a": "b"}}
-    merged, identity = handlers.client_config_overlay(
+    merged, identity = service_launch.client_config_overlay(
         server,
         ("esn", "Kpe", "Kph", "esn_map"),
         {"esn": "CLIENT", "esn_map": {"4464": "client-template"}, "endpoints": {"a": "evil"}},
@@ -118,7 +131,7 @@ def test_the_overlay_keeps_only_the_client_identity() -> None:
 
 def test_the_overlay_keeps_the_server_identity_when_the_client_sends_none() -> None:
     server = {"esn": "SERVER", "Kph": "k", "esn_map": {7000: "t"}, "other": 1}
-    merged, identity = handlers.client_config_overlay(server, ("esn", "Kph", "esn_map"), {"esn_map": {"1": "c"}})
+    merged, identity = service_launch.client_config_overlay(server, ("esn", "Kph", "esn_map"), {"esn_map": {"1": "c"}})
     assert identity is False
     assert merged == {"esn": "SERVER", "Kph": "k", "esn_map": {7000: "t", "1": "c"}, "other": 1}
 
@@ -126,7 +139,7 @@ def test_the_overlay_keeps_the_server_identity_when_the_client_sends_none() -> N
 @pytest.mark.parametrize("supplied", [["esn"], {"esn": ["a"]}, {"esn": {"k": {"nested": 1}}}, {"esn": "x" * 20000}])
 def test_the_overlay_rejects_ill_formed_client_config(supplied: Any) -> None:
     with pytest.raises(APIError):
-        handlers.client_config_overlay({}, ("esn",), supplied)
+        service_launch.client_config_overlay({}, ("esn",), supplied)
 
 
 def test_a_relaying_client_gets_a_stand_in_with_its_device_facts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -137,12 +150,12 @@ def test_a_relaying_client_gets_a_stand_in_with_its_device_facts(monkeypatch: py
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {"esn": "SERVER"})
     monkeypatch.setattr(
-        handlers,
+        service_options,
         "served_context",
         lambda obj, plan, keys: built.update(cdm=obj.cdm, config=obj.config, params={**plan.params, **keys}),
     )
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: Declares)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(Services, "load", lambda tag: Declares)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a, **k: SimpleNamespace())
 
     data = {
         "cdm_type": "widevine",
@@ -175,7 +188,7 @@ def test_a_lent_device_session_never_licenses_live() -> None:
 
 def test_a_vault_only_miss_raises_the_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, service, **_: None)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda *a, **k: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda *a, **k: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda *a, **k: None)
     refusal = server_keys.live_licence_refusal(session_entry(licensing=LicensingMode(Licensor.LENT_DEVICE)), object())
     with pytest.raises(APIError) as caught:
@@ -196,7 +209,7 @@ def test_a_vault_only_hit_needs_no_server_device(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         server_keys, "check_vaults", lambda kids, service, **_: ({SESSION_KID.hex: "k"}, {SESSION_KID.hex: "v"})
     )
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda *a, **k: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda *a, **k: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda *a, **k: None)
     monkeypatch.setattr(
         server_keys, "resolve_device_name", lambda *a, **k: pytest.fail("a vault-only lookup loads no device")
@@ -260,10 +273,10 @@ def test_a_lent_device_gives_the_service_the_server_config_back(monkeypatch: pyt
     monkeypatch.setattr(
         key_policy, "load_service_config", lambda tag: {"esn": "SERVER", "esn_map": {7000: "s"}, "other": 1}
     )
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: server_device)
-    monkeypatch.setattr(handlers, "served_context", lambda obj, *a: built.update(cdm=obj.cdm, config=obj.config))
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: Declares)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: server_device)
+    monkeypatch.setattr(service_options, "served_context", lambda obj, *a: built.update(cdm=obj.cdm, config=obj.config))
+    monkeypatch.setattr(Services, "load", lambda tag: Declares)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a, **k: SimpleNamespace())
 
     data = {"cdm_type": "widevine", "service_config": {"esn": "CLIENT", "esn_map": {"1": "c"}}}
     launch_session("EXAMPLE1", "t", data, licensor=Licensor.CLIENT_DEVICE)
@@ -298,13 +311,13 @@ def test_a_server_device_option_takes_the_first_listed_device_of_a_dual_entry(
 ) -> None:
     built: dict = {}
     devices: list = []
-    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE1": entry}, raising=False)
-    monkeypatch.setattr(handlers, "device_system", lambda name, cfg: {"wv": "widevine", "pr": "playready"}[name])
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE1": entry}, raising=False)
+    monkeypatch.setattr(service_launch, "device_system", lambda name, cfg: {"wv": "widevine", "pr": "playready"}[name])
     monkeypatch.setattr(server_keys, "device_system", lambda name, cfg: {"wv": "widevine", "pr": "playready"}[name])
     monkeypatch.setattr("downstream.downloader.core.cdm.load_cdm", lambda name, **k: devices.append(name))
-    monkeypatch.setattr(handlers, "served_context", lambda obj, *a: built.update(cdm=obj.cdm))
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: ServerSideService)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(service_options, "served_context", lambda obj, *a: built.update(cdm=obj.cdm))
+    monkeypatch.setattr(Services, "load", lambda tag: ServerSideService)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a, **k: SimpleNamespace())
 
     data = {"cdm_type": client_type, "service_params": {"server_side": server_side}}
     launch_session("EXAMPLE1", "t", data, licensor=Licensor.CLIENT_DEVICE if client_device else Licensor.SERVER_CDM)
@@ -320,16 +333,18 @@ def test_a_track_listing_with_a_server_device_option_ignores_the_client_system(
     loaded: list = []
     service = SimpleNamespace(authenticate=lambda cookies, credential: None)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *a: (None, []))
-    monkeypatch.setattr(handlers, "resolve_server_account", lambda *a: None)
-    monkeypatch.setattr(handlers, "server_login_material", lambda *a: (None, None))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda service, profile, cdm_type, cfg: loaded.append(cdm_type))
-    monkeypatch.setattr(handlers, "served_context", lambda *a: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: ServerSideService)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *a: (None, []))
+    monkeypatch.setattr(auth_policy, "resolve_server_account", lambda *a: None)
+    monkeypatch.setattr(service_launch, "server_login_material", lambda *a: (None, None))
+    monkeypatch.setattr(
+        service_launch, "load_full_cdm", lambda service, profile, cdm_type, cfg: loaded.append(cdm_type)
+    )
+    monkeypatch.setattr(service_options, "served_context", lambda *a: None)
+    monkeypatch.setattr(Services, "load", lambda tag: ServerSideService)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a, **k: service)
 
     data = {"cdm_type": "widevine", "service_params": {"server_side": server_side}}
-    handlers.launch_served(handlers.LIST, data, "EXAMPLE1", "t", None)
+    service_launch.launch_served(service_launch.LIST, data, "EXAMPLE1", "t", None)
     assert loaded == [cdm_type]
 
 
@@ -354,26 +369,26 @@ def test_a_lent_device_session_returns_no_cache_at_the_end(monkeypatch: pytest.M
 
     session = lent_device_session()
 
-    async def validated(session_id: str, request: Any, needs_channel: bool = True) -> Any:
+    async def validated(session_id: str, policy: Any, needs_channel: bool = True) -> Any:
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
     monkeypatch.setattr(session_store, "get_session_store", session_store.SessionStore)
-    monkeypatch.setattr(handlers, "collect_cache_files", lambda tag, withhold=(): {"MSL/server-esn": "tokens"})
+    monkeypatch.setattr(request_cache, "collect_cache_files", lambda tag, **kw: {"MSL/server-esn": "tokens"})
 
-    response = asyncio.run(handlers.session_delete_handler("sid", None))
+    cache = asyncio.run(EmbeddedEngine().auth.close_session("sid"))
 
-    assert "cache" not in json.loads(response.body)
+    assert not cache
 
 
 def test_a_lent_device_session_keeps_its_auth_headers_and_track_secrets() -> None:
     session = lent_device_session()
 
-    headers, cookies = handlers.client_session_auth(session)
+    headers, cookies = session_handlers.client_session_auth(session)
 
     assert headers == {"User-Agent": "ua"}
-    assert handlers.cookie_values(cookies) == {"account": "client"}
-    assert handlers.scrub_track_data({"token": "server", "id": 1}, session) == {"id": 1}
+    assert wire.cookie_values(cookies) == {"account": "client"}
+    assert session_handlers.scrub_track_data({"token": "server", "id": 1}, session) == {"id": 1}
 
 
 def test_a_lent_device_without_the_vault_grant_asks_the_server_for_no_key() -> None:
@@ -408,5 +423,7 @@ def test_the_server_licence_route_follows_the_licensing_mode(
 ) -> None:
     """A session that the client's device licenses reaches the server licence route only for the server vault."""
     with pytest.raises(APIError) as caught:
-        handlers.license_response({"mode": "server_cdm", "track_id": "none"}, session_entry(**fields), "sess", None)
+        session_licensing.license_response(
+            {"mode": "server_cdm", "track_id": "none"}, session_entry(**fields), "sess", None
+        )
     assert (caught.value.error_code is APIErrorCode.FORBIDDEN) is forbidden

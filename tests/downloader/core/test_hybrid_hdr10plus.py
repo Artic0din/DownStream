@@ -18,7 +18,7 @@ import downstream.downloader.commands.dl as dl_module
 from tests.downloader.admission import refusal
 from tests.downloader.remote.sessions import launch_session
 from downstream.downloader.core import mux_step, temp
-from downstream.downloader.core.api import download_manager, handlers, key_policy
+from downstream.downloader.core.api import download_manager, key_policy, service_launch, service_options
 from downstream.downloader.core.config import config
 from downstream.downloader.core.mux_step import (
     hybrid_plan,
@@ -801,7 +801,7 @@ def test_a_rest_job_gives_the_flag_to_the_service_ctx_and_to_dl(
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
     params = {"generate_dv": True} if to_dv else {}
 
     with pytest.raises(_Captured) as exc:
@@ -819,9 +819,9 @@ def test_a_remote_session_puts_the_flag_in_the_service_ctx(monkeypatch: pytest.M
         return SimpleNamespace()
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda service: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: None)
-    monkeypatch.setattr(handlers, "instantiate_service", fake_instantiate)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: None)
+    monkeypatch.setattr(Services, "load", lambda service: None)
+    monkeypatch.setattr(service_options, "instantiate_service", fake_instantiate)
     data = {"generate_dv": True} if to_dv else {}
 
     launch_session("EXAMPLE", "title", data)

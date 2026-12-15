@@ -7,10 +7,8 @@ deep provider-local module behind an explicit snapshot and callback seam.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import tempfile
 import threading
 import time
 import uuid
@@ -38,7 +36,13 @@ from downstream.services._common.paired_auth import (
     SavedSessionStatus,
     run_device_pairing,
 )
-from downstream.services._common.payloads import JsonObject, PayloadValidator, jwt_expiry
+from downstream.services._common.payloads import (
+    JsonObject,
+    PayloadValidator,
+    cookie_matches_domain,
+    cookie_value,
+    jwt_expiry,
+)
 from downstream.services._common.provider_http import ProviderUnavailableError, request as provider_request
 from downstream.services._common.session_files import (
     SessionFileBusyError,
@@ -331,7 +335,7 @@ class StanSession:
         def _usable_cookie_present() -> bool:
             if not allow_cookie_defer:
                 return False
-            session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
+            session_value = cookie_value(cookies, "streamco_token", domains=("stan.com.au",)) or ""
             if session_value and locked_info["session_path"] is not None:
                 try:
                     self.cookie_session_value(cookies)
@@ -386,9 +390,10 @@ class StanSession:
         self._lifecycle.ready()
         fallback = CookieJar()
         for cookie in cookies or []:
-            domain = cookie.domain.lstrip(".").lower()
-            if cookie.name in {"streamco_token", "streamco_device_id", "streamco_profileid"} and (
-                domain == "stan.com.au" or domain.endswith(".stan.com.au")
+            if (
+                cookie.name in {"streamco_token", "streamco_device_id", "streamco_profileid"}
+                and cookie_matches_domain(cookie.domain, domains=("stan.com.au",))
+                and not cookie.is_expired()
             ):
                 fallback.set_cookie(copy(cookie))
         with self.lock:
@@ -466,11 +471,12 @@ class StanSession:
 
     @staticmethod
     def cookie_session_value(cookies: CookieJar | None) -> str:
-        session_value = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_token"), "")
+        now = time.time()
+        session_value = cookie_value(cookies, "streamco_token", domains=("stan.com.au",), now=now) or ""
         expiry = _jwt_expiry(session_value)
         if expiry is None:
             raise ValueError("Stan authentication requires current app.stan.com.au cookies in STAN.txt")
-        if expiry <= time.time():
+        if expiry <= now:
             raise ValueError("Stan login session expired; sign in and export STAN.txt again")
         return session_value
 
@@ -485,8 +491,8 @@ class StanSession:
         # Read the identity cookies before touching any state: an unchanged
         # session cookie keeps its streams only when the playback identity it
         # carries is unchanged too.
-        device_id = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_device_id"), "")
-        profile_id = next((cookie.value for cookie in cookies or [] if cookie.name == "streamco_profileid"), "")
+        device_id = cookie_value(cookies, "streamco_device_id", domains=("stan.com.au",)) or ""
+        profile_id = cookie_value(cookies, "streamco_profileid", domains=("stan.com.au",)) or ""
         with self.lock:
             current = self._state
             session_switched = session_value != current.cookie_token
@@ -1538,87 +1544,31 @@ class StanSession:
                 if memory_guard is not None and not memory_guard():
                     return
                 if persisted is None or replace_rejected:
-                    # Publish a complete file: write a same-directory temporary,
-                    # then hard-link it into place — atomic and no-clobber, so a
-                    # reader never sees partial JSON, a crashed write cannot
-                    # leave a truncated file blocking recovery forever, and a
-                    # pairing created by another process is never replaced. The
-                    # session lock only excludes runs that take it; the link also
-                    # refuses a writer that does not.
-                    # A filesystem error warns and continues: the in-memory
-                    # token is already renewed and must keep playing.
-                    published = False
+                    generation_mismatched = False
+
+                    def generation_current() -> bool:
+                        nonlocal generation_mismatched
+                        if expected_generation is not None and self._generation != expected_generation:
+                            generation_mismatched = True
+                            return False
+                        return True
+
                     try:
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        descriptor, temporary_path = tempfile.mkstemp(dir=path.parent)
-                        ownership_taken = False
-                        try:
-                            os.fchmod(descriptor, 0o600)
-                            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-                                ownership_taken = True
-                                json.dump(state, file)
-                                file.flush()
-                                # The link publishes the approval at once, so its
-                                # bytes must be on disk before they are visible.
-                                os.fsync(file.fileno())
-                            with self.lock if expected_generation is not None else nullcontext():
-                                if expected_generation is not None and self._generation != expected_generation:
-                                    return
-                                try:
-                                    os.link(temporary_path, path)
-                                except FileExistsError:
-                                    if replace_rejected and self._session_replacement_allowed():
-                                        # The refused target is the file the read
-                                        # rejected or the dead session the service
-                                        # refused; a valid pairing installed meanwhile
-                                        # still wins this re-check.
-                                        os.replace(temporary_path, path)
-                                        published = True
-                                except OSError:
-                                    # No hard-link support on this filesystem (FAT,
-                                    # some SMB shares). A fresh pairing may replace
-                                    # the file its read rejected or the dead session
-                                    # the service refused (the re-verify guards a
-                                    # pairing another process installed meanwhile)
-                                    # because that replacement is its purpose.
-                                    # Baseline-free recovery is best-effort: it
-                                    # skips instead — os.replace is not no-clobber,
-                                    # and an unverified target may be another
-                                    # process's pairing published in the gap.
-                                    if replace_rejected and self._session_replacement_allowed():
-                                        os.replace(temporary_path, path)
-                                        published = True
-                                else:
-                                    published = True
-                        finally:
-                            if not ownership_taken:
-                                os.close(descriptor)
-                            if os.path.exists(temporary_path):
-                                os.unlink(temporary_path)
-                        if published:
-                            # The link or rename is durable only once its directory entry is.
-                            # The file is already published, so a failed sync only warns:
-                            # the baseline below must still advance.
-                            try:
-                                directory = os.open(path.parent, os.O_RDONLY)
-                                try:
-                                    os.fsync(directory)
-                                finally:
-                                    os.close(directory)
-                            except PermissionError:
-                                pass
-                            except OSError as error:
-                                logging.getLogger("STAN").warning(
-                                    "Stan paired session was stored but its directory could not be synced: %s", error
-                                )
-                    except FileExistsError:
-                        # Another process published first; never replace it.
-                        return
+                        published = self._store().publish(
+                            state,
+                            allow_replace=((lambda: self._session_replacement_allowed()) if replace_rejected else None),
+                            before_publish=generation_current if expected_generation is not None else None,
+                            publish_lock=self.lock if expected_generation is not None else None,
+                        )
+                    except UnsafeSessionFileError:
+                        raise
                     except OSError as error:
                         logging.getLogger("STAN").warning(
                             "Stan paired session could not be stored; the next run restores the previous state or re-pairs: %s",
                             error,
                         )
+                        return
+                    if generation_mismatched:
                         return
                     if not published and not path.exists():
                         return

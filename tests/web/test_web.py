@@ -8090,8 +8090,10 @@ def test_upgrades_find_the_files_a_service_has_on_an_earlier_step(tmp_path, monk
             {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080},
         ],
     }
-    assert sync.step_of(hevc_first, {"height": 1080, "codec": "AVC", "range": "SDR"}) == 1
-    assert sync.step_of(hevc_first, {"height": 720, "codec": "AVC", "range": "SDR"}) == 2  # outside it
+    from downstream.web import quality
+
+    assert quality.step_of(hevc_first, {"height": 1080, "codec": "AVC", "range": "SDR"}) == 2
+    assert quality.step_of(hevc_first, {"height": 720, "codec": "AVC", "range": "SDR"}) is None  # outside it
 
     (tmp_path / "config.yaml").write_text(
         "series:\n  1: {service: X, title: t, ladder: HEVC first}\n  2: {service: X, title: u}\n"
@@ -14947,7 +14949,9 @@ def test_a_ladder_picks_the_video_over_the_bitrate_options(tmp_path, monkeypatch
     assert (
         sync.apply_ladder(show, config, request) == 1 and "vbitrate_range" not in request
     )  # 4K: the options' cap would keep it out
-    assert sync.step_label(ladder["steps"][1]) == "1080p HEVC SDR up to 6000 kbps"
+    from downstream.web import quality
+
+    assert quality.step_label(ladder["steps"][1]) == "1080p HEVC SDR up to 6000 kbps"
 
 
 def test_orig_is_taken_in_the_accepted_audio_only():
@@ -16108,9 +16112,11 @@ def test_a_library_file_over_a_steps_bitrate_cap_does_not_fit_that_step():
         }
     )
     assert track["bitrate"] == 9000
+    from downstream.web import quality
+
     capped = {"codec": "", "range": "", "min": 1080, "max_kbps": 6000}
-    assert not web.sonarr_sync.fits(capped, track)
-    assert web.sonarr_sync.fits({**capped, "max_kbps": 10000}, track)
+    assert not quality.fits(capped, track)
+    assert quality.fits({**capped, "max_kbps": 10000}, track)
     assert (
         web.ladder_track({"resolution": "1920x1080", "videoCodec": "x265"})["bitrate"] == 0
     )  # none known: no cap applies
@@ -16164,15 +16170,15 @@ def test_a_save_lets_a_release_held_for_its_episode_order_be_tried_again(tmp_pat
 
 def test_a_ladder_prefers_an_exact_language_to_an_earlier_base_match():
     # en-US then fr, with en-GB and fr listed: fr matches exactly, as first_language picks for one part
-    from downstream.web import sync
+    from downstream.web import quality
 
     parts = [
         [{"language": "en-GB"}, {"language": "fr"}],
         [{"language": "en-GB"}, {"language": "fr"}],
     ]
-    assert sync.common_language(["en-US", "fr"], parts) == "fr"
-    assert sync.common_language(["en-US"], parts) == "en-US"  # no exact one anywhere: by its base language
-    assert sync.common_language(["de"], parts) is None
+    assert quality.common_language(["en-US", "fr"], parts) == "fr"
+    assert quality.common_language(["en-US"], parts) == "en-US"  # no exact one anywhere: by its base language
+    assert quality.common_language(["de"], parts) is None
 
 
 def test_a_queued_jobs_own_season_map_is_read_back_as_the_sync_reads_it(tmp_path, monkeypatch):
@@ -23824,18 +23830,18 @@ def test_worker_validation_redaction_and_probe_route(tmp_path, monkeypatch):
 
 
 def test_summarize_tracks_picks_best_video_and_audio_and_returns_none_when_empty():
-    import downstream.web.sync as sync
+    from downstream.web import quality
 
-    assert sync.summarize_tracks([]) is None
-    assert sync.summarize_tracks([{"video": [], "audio": []}]) is None
-    assert sync.summarize_tracks([{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}], "audio": []}]) == {
+    assert quality.summarize_tracks([]) is None
+    assert quality.summarize_tracks([{"video": [], "audio": []}]) is None
+    assert quality.summarize_tracks([{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}], "audio": []}]) == {
         "video": "1080p AVC SDR",
         "audio": "",
     }
-    assert sync.summarize_tracks(
+    assert quality.summarize_tracks(
         [{"video": [], "audio": [{"codec_display": "EC3", "channels": "5.1", "atmos": True, "bitrate": 768000}]}]
     ) == {"video": "", "audio": "EC3 5.1 Atmos"}
-    got = sync.summarize_tracks(
+    got = quality.summarize_tracks(
         [
             {
                 "video": [

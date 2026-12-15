@@ -110,7 +110,7 @@ def test_ownerless_job_has_no_archive_scope(monkeypatch):
 
 def test_request_cannot_choose_archive_scope_or_credential_namespace(monkeypatch, tmp_path):
     import downstream.downloader.commands.dl as dl_module
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import service_launch
     from downstream.downloader.core.services import Services
 
     seen = {}
@@ -134,7 +134,7 @@ def test_request_cannot_choose_archive_scope_or_credential_namespace(monkeypatch
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
     monkeypatch.setattr(config.directories, "cache", tmp_path / "cache")
     monkeypatch.setattr(config, "credentials", {})
     scope = "api-" + "c" * 64

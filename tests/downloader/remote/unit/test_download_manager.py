@@ -368,7 +368,7 @@ def test_perform_download_puts_the_lang_selection_in_the_service_ctx(
     import click
 
     import downstream.downloader.commands.dl as dl_module
-    from downstream.downloader.core.api import download_manager, handlers
+    from downstream.downloader.core.api import download_manager
     from downstream.downloader.core.services import Services
 
     class FakeDl:
@@ -379,7 +379,6 @@ def test_perform_download_puts_the_lang_selection_in_the_service_ctx(
 
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
 
     with pytest.raises(_CapturedCtx) as exc:
         download_manager.perform_download("job-1", "EXAMPLE", "t1", dict(params))
@@ -397,7 +396,7 @@ def test_perform_download_gives_dl_the_defaults_for_null_and_empty_values(
     import click
 
     import downstream.downloader.commands.dl as dl_module
-    from downstream.downloader.core.api import download_manager, handlers
+    from downstream.downloader.core.api import download_manager
     from downstream.downloader.core.services import Services
 
     seen: dict[str, dict] = {}
@@ -420,7 +419,6 @@ def test_perform_download_gives_dl_the_defaults_for_null_and_empty_values(
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
 
     params: dict[str, object] = {"quality": None, "vcodec": None, "acodec": None, "lang": None, "output_dir": ""}
     with pytest.raises(RuntimeError, match="stop"):
@@ -435,7 +433,7 @@ def test_perform_download_casts_service_options(tmp_path: Path, monkeypatch: pyt
     import click
 
     import downstream.downloader.commands.dl as dl_module
-    from downstream.downloader.core.api import download_manager, handlers
+    from downstream.downloader.core.api import download_manager
     from downstream.downloader.core.services import Services
 
     class FakeDl:
@@ -457,7 +455,6 @@ def test_perform_download_casts_service_options(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
 
     with pytest.raises(_CapturedCtx) as exc:
         download_manager.perform_download(
@@ -498,7 +495,7 @@ def test_perform_download_keeps_a_safe_system_exit_reason(
     import click
 
     import downstream.downloader.commands.dl as dl_module
-    from downstream.downloader.core.api import download_manager, handlers
+    from downstream.downloader.core.api import download_manager
     from downstream.downloader.core.api.errors import APIError, APIErrorCode
     from downstream.downloader.core.services import Services
 
@@ -519,7 +516,6 @@ def test_perform_download_keeps_a_safe_system_exit_reason(
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda service: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda service: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
 
     with pytest.raises(APIError) as exc_info:
         download_manager.perform_download("job-1", "EXAMPLE", "t1", {})
@@ -955,7 +951,7 @@ async def test_dashboard_job_snapshot_excludes_owner_only_authentication_fields(
 ) -> None:
     import json
 
-    from downstream.downloader.core.api import download_manager, handlers
+    from downstream.downloader.core.api import dashboard_handlers, download_manager
     from downstream.downloader.core.approval import ApprovalNotice
     from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState
 
@@ -964,7 +960,7 @@ async def test_dashboard_job_snapshot_excludes_owner_only_authentication_fields(
     job.approval = ApprovalNotice("Approve this device").to_dict()
     job.authentication = AuthenticationObservation(AuthenticationState.WAITING, method="pairing").to_dict()
 
-    response = await handlers.dashboard_jobs_handler(None)
+    response = await dashboard_handlers.dashboard_jobs_handler(None)
 
     snapshot = json.loads(response.text)[0]
     assert "approval" not in snapshot
@@ -1042,22 +1038,22 @@ async def test_input_handler_rejects_bad_requests(
 ) -> None:
     from downstream.downloader.core.api import download_manager
     from downstream.downloader.core.api.errors import APIError
-    from downstream.downloader.core.api.handlers import download_job_input_handler
+    from downstream.downloader.core.engine import EmbeddedEngine
     from downstream.downloader.core.remote_protocol import APIErrorCode
 
     monkeypatch.setattr(download_manager, "get_download_manager", lambda: manager)
     job = manager.create_job("EXAMPLE", "t")
 
-    async def error_code(data: dict, job_id: str) -> APIErrorCode:
+    async def error_code(response: str | None, job_id: str) -> APIErrorCode:
         with pytest.raises(APIError) as exc_info:
-            await download_job_input_handler(data, job_id)
+            await EmbeddedEngine().jobs.submit_input(job_id, response)
         return exc_info.value.error_code
 
-    assert await error_code({"response": "1"}, "missing") is APIErrorCode.JOB_NOT_FOUND
-    assert await error_code({}, job.job_id) is APIErrorCode.INVALID_INPUT
-    assert await error_code({"response": "1"}, job.job_id) is APIErrorCode.CONFLICT
+    assert await error_code("1", "missing") is APIErrorCode.JOB_NOT_FOUND
+    assert await error_code(None, job.job_id) is APIErrorCode.INVALID_INPUT
+    assert await error_code("1", job.job_id) is APIErrorCode.CONFLICT
     job.owner_key = "another-key"
-    assert await error_code({"response": "1"}, job.job_id) is APIErrorCode.JOB_NOT_FOUND
+    assert await error_code("1", job.job_id) is APIErrorCode.JOB_NOT_FOUND
 
 
 FAKE_FAILING_WORKER = """
@@ -1075,13 +1071,12 @@ sys.exit(download_worker.main(["worker"] + sys.argv[1:]))
 
 
 def test_client_job_view_hides_debug_fields_without_debug_api() -> None:
-    from types import SimpleNamespace
-
-    from downstream.downloader.core.api.handlers import client_job_view
+    from downstream.downloader.core.api.job_handlers import client_job_view
+    from downstream.downloader.core.api.key_policy import KeyPolicy
 
     job = {"job_id": "j", "error_traceback": "tb", "worker_stderr": "err"}
-    off: Any = SimpleNamespace(app={"debug_api": False})
-    on: Any = SimpleNamespace(app={"debug_api": True})
+    off = KeyPolicy(debug_api=False)
+    on = KeyPolicy(debug_api=True)
     assert client_job_view(job, off) == {"job_id": "j"}
     assert client_job_view(job, None) == {"job_id": "j"}
     assert client_job_view(job, on) == job
@@ -1106,7 +1101,7 @@ def test_a_stopped_run_names_its_reason_in_the_job_error(tmp_path: Path, monkeyp
     import click
 
     import downstream.downloader.commands.dl as dl_module
-    from downstream.downloader.core.api import download_manager, handlers
+    from downstream.downloader.core.api import download_manager
     from downstream.downloader.core.api.errors import APIError
     from downstream.downloader.core.run_plan import RunStopped
     from downstream.downloader.core.services import Services
@@ -1126,7 +1121,6 @@ def test_a_stopped_run_names_its_reason_in_the_job_error(tmp_path: Path, monkeyp
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
 
     with pytest.raises(APIError, match=r"^Download failed: Show S01E01: Required audio language\(s\) not found: ko$"):
         download_manager.perform_download("job-1", "EXAMPLE1", "t1", {})
@@ -1252,7 +1246,7 @@ def test_a_download_error_keeps_the_code_its_raiser_named(
     import click
 
     import downstream.downloader.commands.dl as dl_module
-    from downstream.downloader.core.api import download_manager, handlers
+    from downstream.downloader.core.api import download_manager
     from downstream.downloader.core.api.errors import APIError
     from downstream.downloader.core.remote_protocol import APIErrorCode, coded
     from downstream.downloader.core.run_plan import RunOutcome
@@ -1282,7 +1276,6 @@ def test_a_download_error_keeps_the_code_its_raiser_named(
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
 
     with pytest.raises(APIError, match="^download worker failed: no key for the track$") as exc:
         download_manager.perform_download("job-1", "EXAMPLE1", "t1", {})

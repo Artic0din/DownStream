@@ -486,6 +486,8 @@ class TEN(Service):
         video_id = dai.get("videoId")
         if not isinstance(source_id, str) or not source_id or not isinstance(video_id, str) or not video_id:
             raise ValueError("TEN playback response did not include DAI identifiers")
+        source_id = _PAYLOAD.path_segment(source_id, "DAI content source")
+        video_id = _PAYLOAD.path_segment(video_id, "DAI video ID")
 
         dai_auth = response.headers.get("X-DAI-AUTH")
         payload = {"auth-token": dai_auth} if dai_auth else {}
@@ -500,6 +502,7 @@ class TEN(Service):
         manifest_url = stream.get("stream_manifest")
         if not isinstance(manifest_url, str) or not manifest_url:
             raise ValueError("TEN DAI response did not include an HLS manifest")
+        manifest_url = _PAYLOAD.https_url(manifest_url, "HLS manifest")
 
         tracks = load_manifest_tracks(
             HLS, manifest_url, session=self.session, service="10 Play", language=ORIGINAL_LANGUAGE
@@ -683,10 +686,14 @@ class TEN(Service):
             for item in items:
                 if not isinstance(item, dict) or item.get("contentType") != "video":
                     continue
-                video_id = item.get("urlCode")
-                if not isinstance(video_id, str) or not video_id:
+                raw_video_id = item.get("urlCode")
+                if not isinstance(raw_video_id, str) or not raw_video_id:
                     continue
-                page_signature.append(video_id)
+                page_signature.append(raw_video_id)
+                try:
+                    video_id = _PAYLOAD.path_segment(raw_video_id, "video ID")
+                except ValueError:
+                    continue
                 if video_id in episodes:
                     continue
                 episode = self._episode_from_v3_item(
@@ -862,6 +869,7 @@ class TEN(Service):
         return optional_int(normalized, minimum=1888, allow_str=True)
 
     def _video(self, video_id: str) -> dict[str, Any]:
+        video_id = _PAYLOAD.path_segment(video_id, "video ID")
         response = self._request(
             "GET",
             f"{self.config['endpoints']['videos']}/{video_id}",

@@ -16,6 +16,7 @@ from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.engine import FakeEngine
 from downstream.downloader.core.engine.types import EngineConfig
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.web import quality
 
 
 def _reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -2080,9 +2081,9 @@ def test_no_ladder_ranking_honors_exact_vbitrate_option(tmp_path, monkeypatch):
             ]
         }
     ]
-    kept = sync._filter_parts_for_request(hybrid_parts, {"range": ["HYBRID"], "vbitrate": 8000})
+    kept = quality.filter_parts_for_request(hybrid_parts, {"range": ["HYBRID"], "vbitrate": 8000})
     assert {t["range"] for t in kept[0]["video"]} == {"DV", "HDR10"}
-    missed = sync._filter_parts_for_request(hybrid_parts, {"range": ["HYBRID"], "vbitrate": 9000})
+    missed = quality.filter_parts_for_request(hybrid_parts, {"range": ["HYBRID"], "vbitrate": 9000})
     assert missed[0]["video"] == []
 
 
@@ -2395,7 +2396,7 @@ def test_cross_ladder_mapping_does_not_score_passed_over_lower_bitrate_track(tmp
             ]
         }
     ]
-    mapped = sync.map_tracks_to_ladder(shared_ladder, parts, source_step=source_step, selected_track=selected)
+    mapped = quality.map_tracks_to_ladder(shared_ladder, parts, source_step=source_step, selected_track=selected)
     assert mapped is not None
     step, track = mapped
     assert step == 2
@@ -2472,7 +2473,7 @@ def test_ladder_disabled_source_evaluated_by_request_constraints_in_upgrades(tmp
             "upgrade_other_groups": True,
         },
         "series": {349464: show},
-        "quality_ladders": sync.BUILTIN_LADDERS,
+        "quality_ladders": quality.BUILTIN_LADDERS,
     }
     ep1 = _episode(
         101,
@@ -2531,7 +2532,7 @@ def test_secondary_sonarr_instance_config_overrides_per_source_ladder(tmp_path, 
                 ],
             }
         },
-        "quality_ladders": sync.BUILTIN_LADDERS,
+        "quality_ladders": quality.BUILTIN_LADDERS,
     }
     inst = {"name": "4k", "url": "http://sonarr-4k", "quality_ladder": "4K, then 1080p"}
     inst_cfg = sync.instance_config(inst, config)
@@ -2591,18 +2592,18 @@ def test_ladder_stamp_includes_effective_source_ladder_steps(tmp_path, monkeypat
             {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi", "ladder": "CustomStan"},
         ],
     }
-    lad_4k = next(lad for lad in sync.BUILTIN_LADDERS if lad["name"] == "4K, then 1080p")
+    lad_4k = next(lad for lad in quality.BUILTIN_LADDERS if lad["name"] == "4K, then 1080p")
     cfg_before = {
         "settings": {"service_priority": ["ATVP", "STAN"]},
         "quality_ladders": [
-            *sync.BUILTIN_LADDERS,
+            *quality.BUILTIN_LADDERS,
             {"name": "CustomStan", "steps": [{"codec": "", "range": "DV", "min": 2160, "max": 0}]},
         ],
     }
     cfg_after = {
         "settings": {"service_priority": ["ATVP", "STAN"]},
         "quality_ladders": [
-            *sync.BUILTIN_LADDERS,
+            *quality.BUILTIN_LADDERS,
             {"name": "CustomStan", "steps": [{"codec": "", "range": "SDR", "min": 720, "max": 720}]},
         ],
     }
@@ -2649,7 +2650,7 @@ def test_secondary_sonarr_instance_config_preserves_service_options_on_sources(t
                 },
             }
         },
-        "quality_ladders": sync.BUILTIN_LADDERS,
+        "quality_ladders": quality.BUILTIN_LADDERS,
     }
     inst = {"name": "4k", "url": "http://sonarr-4k", "quality_ladder": "4K, then 1080p"}
     inst_cfg = sync.instance_config(inst, config)
@@ -2723,7 +2724,7 @@ def test_multi_source_upgrades_compare_release_group_against_winning_source(tmp_
             "upgrade_other_groups": True,
         },
         "series": {349464: show},
-        "quality_ladders": sync.BUILTIN_LADDERS,
+        "quality_ladders": quality.BUILTIN_LADDERS,
     }
     ep_own = _episode(
         101,

@@ -235,30 +235,58 @@ def ffmpeg_decodes(path: Path, start: float | None = None, seconds: float = 3, v
     return decode(["-t", str(seconds)], keyframes=False) and decode(tail, keyframes=False)
 
 
-def ffprobe(uri: bytes | Path) -> dict:
+FFPROBE_TIMEOUT = 60
+
+
+def _escape_lavfi_path(path: Path) -> str:
+    """Escape a path for FFmpeg's ``lavfi`` ``movie=<path>`` filtergraph input.
+
+    FFmpeg parses ``-f lavfi -i movie=<path>[out+subcc]`` in two stages: first the
+    filtergraph description (specials ``\\``, ``'``, ``,``, ``;``, ``[``, ``]``,
+    and boundary whitespace), then the ``movie`` filter option parser (specials
+    ``\\``, ``:``, ``'``, ``=``, and boundary whitespace).
+    """
+    raw = str(path)
+    if "\x00" in raw:
+        raise ValueError(f"NUL byte in ffprobe path: {raw!r}")
+    option_escaped = "".join(f"\\{ch}" if ch in ("\\", ":", "'", "=") or ch.isspace() else ch for ch in raw)
+    return "".join(f"\\{ch}" if ch in ("\\", "'", ",", ";", "[", "]") or ch.isspace() else ch for ch in option_escaped)
+
+
+def ffprobe(uri: bytes | Path, *, timeout: float = FFPROBE_TIMEOUT) -> dict:
     """Use FFprobe on the provided data to get its track information (``-show_streams``)."""
     if not binaries.FFProbe:
         raise OSError('FFProbe executable "ffprobe" not found but is required.')
 
     args: list[str | Path] = [binaries.FFProbe, "-v", "quiet", "-of", "json", "-show_streams"]
     if isinstance(uri, Path):
-        args.extend(
-            ["-f", "lavfi", "-i", "movie={}[out+subcc]".format(str(uri).replace("\\", "/").replace(":", "\\\\:"))]
-        )
+        args.extend(["-f", "lavfi", "-i", f"movie={_escape_lavfi_path(uri)}[out+subcc]"])
     elif isinstance(uri, bytes):
         args.append("pipe:")
 
     dl = get_debug_logger()
     start = time.monotonic()
     try:
-        ff = subprocess.run(args, input=uri if isinstance(uri, bytes) else None, check=True, capture_output=True)
-    except subprocess.CalledProcessError:
+        ff = subprocess.run(
+            args,
+            input=uri if isinstance(uri, bytes) else None,
+            check=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         if dl:
+            timed_out = isinstance(exc, subprocess.TimeoutExpired)
             dl.log(
-                level="DEBUG",
+                level="WARNING" if timed_out else "DEBUG",
                 operation="tool_run",
-                message="ffprobe failed",
-                context={"tool": "ffprobe", "duration_ms": round((time.monotonic() - start) * 1000, 1)},
+                message="ffprobe timed out" if timed_out else "ffprobe failed",
+                context={
+                    "tool": "ffprobe",
+                    "timed_out": timed_out,
+                    "timeout": timeout if timed_out else None,
+                    "duration_ms": round((time.monotonic() - start) * 1000, 1),
+                },
             )
         return {}
     result = json.loads(ff.stdout.decode("utf-8", errors="replace"))

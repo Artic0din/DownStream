@@ -11,9 +11,8 @@ import pytest
 import yaml
 from aiohttp import web as aio_web
 
-from downstream.web import sources
+from downstream.web import quality, sources
 from downstream.web.config_store import ConfigSnapshot
-from downstream.web.sync import eq_height
 
 
 def _reload_web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -84,7 +83,6 @@ def test_fbi_4k_stan_beats_1080p_higher_priority_services():
         ladder=FOUR_K_LADDER,
         show=FBI_SHOW,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
     )
     assert [c["service"] for c in ranked] == ["STAN", "ATVP", "PMTP", "BINGE"]
 
@@ -117,7 +115,6 @@ def test_fbi_same_1080p_step_orders_by_service_priority_and_falls_back_when_atvp
         ladder=FOUR_K_LADDER,
         show=FBI_SHOW,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
     )
     assert [c["service"] for c in ranked] == ["ATVP", "PMTP", "BINGE", "STAN"]
 
@@ -131,19 +128,18 @@ def test_fbi_same_1080p_step_orders_by_service_priority_and_falls_back_when_atvp
         ladder=FOUR_K_LADDER,
         show=FBI_SHOW,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
     )
     assert [c["service"] for c in ranked_missing] == ["PMTP", "BINGE", "STAN", "ATVP"]
 
 
 def test_no_ladder_ranks_by_resolution_then_hdr_then_service_priority_then_bitrate():
-    assert sources.track_hdr_rank({"layers": ["DV", "HDR10"]}) == 5
-    assert sources.track_hdr_rank({"layers": ["dv", "hdr10p"]}) == 5
-    assert sources.track_hdr_rank({"layers": ["HDR10P", "HDR10"]}) == 3
-    assert sources.track_hdr_rank({"range": "DV"}) == 4
-    assert sources.track_hdr_rank({"range": "HLG"}) == 1
-    assert sources.track_hdr_rank({"range": "SDR"}) == 0
-    assert sources.track_hdr_rank(None) == 0
+    assert quality.track_hdr_rank({"layers": ["DV", "HDR10"]}) == 5
+    assert quality.track_hdr_rank({"layers": ["dv", "hdr10p"]}) == 5
+    assert quality.track_hdr_rank({"layers": ["HDR10P", "HDR10"]}) == 3
+    assert quality.track_hdr_rank({"range": "DV"}) == 4
+    assert quality.track_hdr_rank({"range": "HLG"}) == 1
+    assert quality.track_hdr_rank({"range": "SDR"}) == 0
+    assert quality.track_hdr_rank(None) == 0
 
     candidates = [
         {"service": "ATVP", "ladder_step": None, "track": None},
@@ -178,9 +174,8 @@ def test_no_ladder_ranks_by_resolution_then_hdr_then_service_priority_then_bitra
         ladder=None,
         show=FBI_SHOW,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
     )
-    assert [(c["service"], (c["track"] or {}).get("height"), sources.track_hdr_rank(c["track"])) for c in ranked] == [
+    assert [(c["service"], (c["track"] or {}).get("height"), quality.track_hdr_rank(c["track"])) for c in ranked] == [
         ("BINGE", 2160, 0),
         ("STAN", 1080, 5),
         ("STAN", 1080, 4),
@@ -199,7 +194,6 @@ def test_no_ladder_ranks_by_resolution_then_hdr_then_service_priority_then_bitra
         ladder=None,
         show=FBI_SHOW,
         config=FBI_CONFIG,
-        eq_height_fn=eq_height,
     )
     assert [c["track"]["bitrate"] for c in ranked_tie] == [9000, 4000]
 
@@ -368,19 +362,39 @@ def test_should_upgrade_candidate_quality_and_service_priority_rules():
     # Quality upgrade beats service priority even when service-priority upgrades are off.
     off_cfg = {"settings": {"service_priority": ["ATVP", "STAN"], "upgrade_by_service_priority": False}}
     assert sources.should_upgrade_candidate(
-        current_step=1,
+        current_step=2,
         current_service="ATVP",
-        candidate_step=0,
+        candidate_step=1,
         candidate_service="STAN",
         show=None,
         config=off_cfg,
     ) == (True, "quality")
 
+    # Existing file outside the ladder (None) upgrades to any matched step.
+    assert sources.should_upgrade_candidate(
+        current_step=None,
+        current_service="ATVP",
+        candidate_step=3,
+        candidate_service="STAN",
+        show=None,
+        config=off_cfg,
+    ) == (True, "quality")
+
+    # Unmatched candidate (None) never triggers an upgrade.
+    assert sources.should_upgrade_candidate(
+        current_step=None,
+        current_service="STAN",
+        candidate_step=None,
+        candidate_service="ATVP",
+        show=FBI_SHOW,
+        config=FBI_CONFIG,
+    ) == (False, "")
+
     # Never downgrade quality for a higher-priority service.
     assert sources.should_upgrade_candidate(
-        current_step=0,
+        current_step=1,
         current_service="STAN",
-        candidate_step=1,
+        candidate_step=2,
         candidate_service="ATVP",
         show=FBI_SHOW,
         config=FBI_CONFIG,
@@ -388,9 +402,9 @@ def test_should_upgrade_candidate_quality_and_service_priority_rules():
 
     # Same step upgrades to higher-priority service when enabled (default global True).
     assert sources.should_upgrade_candidate(
-        current_step=1,
+        current_step=2,
         current_service="STAN",
-        candidate_step=1,
+        candidate_step=2,
         candidate_service="ATVP",
         show=FBI_SHOW,
         config=FBI_CONFIG,
@@ -398,17 +412,17 @@ def test_should_upgrade_candidate_quality_and_service_priority_rules():
 
     # Same step with lower-priority or equal-priority service does not upgrade.
     assert sources.should_upgrade_candidate(
-        current_step=1,
+        current_step=2,
         current_service="ATVP",
-        candidate_step=1,
+        candidate_step=2,
         candidate_service="PMTP",
         show=FBI_SHOW,
         config=FBI_CONFIG,
     ) == (False, "")
     assert sources.should_upgrade_candidate(
-        current_step=1,
+        current_step=2,
         current_service="ATVP",
-        candidate_step=1,
+        candidate_step=2,
         candidate_service="ATVP",
         show=FBI_SHOW,
         config=FBI_CONFIG,
@@ -417,9 +431,9 @@ def test_should_upgrade_candidate_quality_and_service_priority_rules():
     # Unknown / empty current_service never triggers a same-step service upgrade.
     for unknown_svc in (None, "", "   "):
         assert sources.should_upgrade_candidate(
-            current_step=1,
+            current_step=2,
             current_service=unknown_svc,
-            candidate_step=1,
+            candidate_step=2,
             candidate_service="ATVP",
             show=FBI_SHOW,
             config=FBI_CONFIG,
@@ -427,17 +441,17 @@ def test_should_upgrade_candidate_quality_and_service_priority_rules():
 
     # Global toggle off disables same-step service upgrade; per-series True re-enables it.
     assert sources.should_upgrade_candidate(
-        current_step=1,
+        current_step=2,
         current_service="STAN",
-        candidate_step=1,
+        candidate_step=2,
         candidate_service="ATVP",
         show={},
         config=off_cfg,
     ) == (False, "")
     assert sources.should_upgrade_candidate(
-        current_step=1,
+        current_step=2,
         current_service="STAN",
-        candidate_step=1,
+        candidate_step=2,
         candidate_service="ATVP",
         show={"upgrade_by_service_priority": True},
         config=off_cfg,
@@ -445,24 +459,25 @@ def test_should_upgrade_candidate_quality_and_service_priority_rules():
 
     # Per-series False overrides global True.
     assert sources.should_upgrade_candidate(
-        current_step=1,
+        current_step=2,
         current_service="STAN",
-        candidate_step=1,
+        candidate_step=2,
         candidate_service="ATVP",
         show={"upgrade_by_service_priority": False},
         config=FBI_CONFIG,
     ) == (False, "")
 
-    # Negative (non-0-indexed) step rejected.
-    with pytest.raises(ValueError):
-        sources.should_upgrade_candidate(
-            current_step=-1,
-            current_service="STAN",
-            candidate_step=0,
-            candidate_service="ATVP",
-            show=None,
-            config=FBI_CONFIG,
-        )
+    # Zero and negative (non-1-indexed) steps rejected.
+    for bad_step in (0, -1):
+        with pytest.raises(ValueError):
+            sources.should_upgrade_candidate(
+                current_step=bad_step,
+                current_service="STAN",
+                candidate_step=1,
+                candidate_service="ATVP",
+                show=None,
+                config=FBI_CONFIG,
+            )
 
 
 # ---- Web config validation, masking, services_in_use, backup/restore & legacy round-trip ----

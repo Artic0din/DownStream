@@ -1329,7 +1329,7 @@ def test_get_chapters_is_empty_for_a_programme_resolved_video() -> None:
 
 
 def test_artwork_is_populated_across_search_show_movie_and_direct_episode() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     search_item = search_show_item("Bluey", "bluey", 153)
     search_item["thumbnails"] = {

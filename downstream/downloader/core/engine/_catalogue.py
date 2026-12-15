@@ -13,7 +13,15 @@ import click
 
 from downstream.downloader.core import config as core_config_module
 from downstream.downloader.core import services as services_module
-from downstream.downloader.core.api import handlers, service_options
+from downstream.downloader.core.api import (
+    auth_policy,
+    http,
+    relay_pool,
+    request_cache as request_cache_mod,
+    service_catalogue as service_catalogue_mod,
+    service_launch,
+    service_options,
+)
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.engine.runtime import EngineRuntime
@@ -30,6 +38,7 @@ from downstream.downloader.core.services import Services
 from downstream.downloader.core.titles import Episode, Song
 from downstream.downloader.core.utils.click_types import SEASON_RANGE
 from downstream.downloader.core.utils.redact import redact_path
+from downstream.downloader.core.wire import serialize_title, serialize_tracks
 
 log = logging.getLogger("downstream.engine")
 
@@ -47,17 +56,15 @@ class EmbeddedCatalogue:
         policy: KeyPolicy | None = None,
     ) -> ServiceCatalogue:
         async def _op(eff_policy: KeyPolicy) -> ServiceCatalogue:
-            from downstream.downloader.core.api.routes import service_catalogue
-
             service_tags = Services.get_tags()
             allowed = eff_policy.services
             if allowed is not None:
                 service_tags = [t for t in service_tags if t in allowed]
             if remote:
-                remote_info = await asyncio.to_thread(handlers.remote_services_info, remote, allowed)
+                remote_info = await asyncio.to_thread(relay_pool.remote_services_info, remote, allowed)
                 return ServiceCatalogue(services=remote_info, load_errors=[])
 
-            catalogue = await asyncio.to_thread(service_catalogue, service_tags)
+            catalogue = await asyncio.to_thread(service_catalogue_mod.service_catalogue, service_tags)
             services_info: list[dict[str, Any]] = []
             for tag in service_tags:
                 service_data: dict[str, Any] = {**catalogue[tag]}
@@ -65,7 +72,7 @@ class EmbeddedCatalogue:
                     service_data["pending_update"] = True
                 if (
                     eff_policy.allows("server_accounts", tag)
-                    and (server_accounts := handlers.server_account_regions(tag)) is not None
+                    and (server_accounts := auth_policy.server_account_regions(tag)) is not None
                 ):
                     service_data["server_accounts"] = server_accounts
                 services_info.append(service_data)
@@ -99,7 +106,7 @@ class EmbeddedCatalogue:
             keep_ttl = 600.0
             for name in names:
                 try:
-                    svcs = await asyncio.to_thread(handlers.remote_services_info, name, allowed)
+                    svcs = await asyncio.to_thread(relay_pool.remote_services_info, name, allowed)
                     servers.append(RelayServices(name=name, services=svcs))
                 except EngineError:
                     keep_ttl = 60.0
@@ -123,7 +130,7 @@ class EmbeddedCatalogue:
             data = self._runtime.resolve_relay_payload(options, remote)
             data["service"] = service
             data["query"] = query
-            handlers.request_locale(data)
+            service_options.request_locale(data)
 
             if not service:
                 raise EngineError(APIErrorCode.INVALID_INPUT, "Missing required 'service' field")
@@ -131,19 +138,21 @@ class EmbeddedCatalogue:
                 raise EngineError(APIErrorCode.INVALID_PARAMETERS, "Missing required 'query' field")
 
             remote_match = (
-                await asyncio.to_thread(handlers.remote_server, data, eff_policy) if data.get("remote") else None
+                await asyncio.to_thread(relay_pool.remote_server, data, eff_policy) if data.get("remote") else None
             )
             if remote_match:
                 data = {**data, "service": remote_match[1]["tag"]}
                 try:
-                    payload = await asyncio.to_thread(handlers.remote_search, data, remote_match[0], query, eff_policy)
+                    payload = await asyncio.to_thread(
+                        relay_pool.remote_search, data, remote_match[0], query, eff_policy
+                    )
                 except SystemExit:
                     if not eff_policy.is_internal:
                         raise
                     raise
                 return SearchResult(results=list(payload["results"]), count=int(payload["count"]))
 
-            normalized_service = handlers.validate_service(service, eff_policy)
+            normalized_service = auth_policy.validate_service(service, eff_policy)
             if not normalized_service:
                 raise EngineError(
                     APIErrorCode.INVALID_SERVICE,
@@ -152,10 +161,10 @@ class EmbeddedCatalogue:
                 )
             ctx_holder["service"] = normalized_service
 
-            request_cache = handlers.RequestCache()
+            request_cache = request_cache_mod.RequestCache()
             try:
                 results = await asyncio.to_thread(
-                    handlers.run_service_search, data, normalized_service, query, eff_policy, request_cache
+                    service_launch.run_service_search, data, normalized_service, query, eff_policy, request_cache
                 )
                 payload = await request_cache.finalize_payload({"results": results, "count": len(results)})
                 return SearchResult(
@@ -187,30 +196,30 @@ class EmbeddedCatalogue:
             data = self._runtime.resolve_relay_payload(options, remote)
             data["service"] = service
             data["title_id"] = title_id
-            handlers.require_fields(data, "service", "title_id")
-            profile = handlers.client_profile(data)
+            http.require_fields(data, "service", "title_id")
+            profile = http.client_profile(data)
 
-            server, info, data = await handlers.relay_target(data, eff_policy)
-            normalized_service = info["tag"] if info else handlers.validate_service(service, eff_policy)
+            server, info, data = await relay_pool.relay_target(data, eff_policy)
+            normalized_service = info["tag"] if info else auth_policy.validate_service(service, eff_policy)
             if not normalized_service:
-                handlers.request_locale(data)
+                service_options.request_locale(data)
                 raise EngineError(
                     APIErrorCode.INVALID_SERVICE,
                     f"Invalid or unavailable service: {service}",
                     details={"service": service},
                 )
-            handlers.request_locale(
+            service_options.request_locale(
                 data,
-                handlers.remote_locale_option_names(info, data)
+                service_options.remote_locale_option_names(info, data)
                 if server and info
-                else handlers.loaded_service_locale_option_names(normalized_service, data),
+                else service_options.loaded_service_locale_option_names(normalized_service, data),
             )
 
-            request_cache = handlers.RequestCache()
+            request_cache = request_cache_mod.RequestCache()
             lease = None
             try:
                 if server and info:
-                    lease, titles = await handlers.leased_titles(
+                    lease, titles = await relay_pool.leased_titles(
                         data,
                         server,
                         info,
@@ -223,8 +232,8 @@ class EmbeddedCatalogue:
                     service_instance = lease.service
                 else:
                     launched = await asyncio.to_thread(
-                        handlers.launch_served,
-                        handlers.LIST_TITLES,
+                        service_launch.launch_served,
+                        service_launch.LIST_TITLES,
                         data,
                         normalized_service,
                         title_id,
@@ -235,12 +244,12 @@ class EmbeddedCatalogue:
                     service_instance = launched.service
                     titles = await asyncio.to_thread(service_instance.get_titles)
 
-                title_list = [handlers.serialize_title(t, service_instance) for t in handlers.listed_titles(titles)]
+                title_list = [serialize_title(t, service_instance) for t in service_options.listed_titles(titles)]
                 payload = await request_cache.finalize_payload({"titles": title_list})
                 return TitlesResult(titles=list(payload["titles"]), cache=payload.get("cache"))
             finally:
                 if lease is not None:
-                    await handlers.release_remote_service(lease)
+                    await relay_pool.release_remote_service(lease)
                 await request_cache.cleanup()
 
         return await self._runtime.run(
@@ -277,30 +286,30 @@ class EmbeddedCatalogue:
                         "Invalid wanted parameter: must be a string or sequence of strings",
                         details={"service": service},
                     )
-            handlers.require_fields(data, "service", "title_id")
-            profile = handlers.client_profile(data)
+            http.require_fields(data, "service", "title_id")
+            profile = http.client_profile(data)
 
-            server, info, data = await handlers.relay_target(data, eff_policy)
-            normalized_service = info["tag"] if info else handlers.validate_service(service, eff_policy)
+            server, info, data = await relay_pool.relay_target(data, eff_policy)
+            normalized_service = info["tag"] if info else auth_policy.validate_service(service, eff_policy)
             if not normalized_service:
-                handlers.request_locale(data)
+                service_options.request_locale(data)
                 raise EngineError(
                     APIErrorCode.INVALID_SERVICE,
                     f"Invalid or unavailable service: {service}",
                     details={"service": service},
                 )
-            handlers.request_locale(
+            service_options.request_locale(
                 data,
-                handlers.remote_locale_option_names(info, data)
+                service_options.remote_locale_option_names(info, data)
                 if server and info
-                else handlers.loaded_service_locale_option_names(normalized_service, data),
+                else service_options.loaded_service_locale_option_names(normalized_service, data),
             )
 
-            request_cache = handlers.RequestCache()
+            request_cache = request_cache_mod.RequestCache()
             lease = None
             try:
                 if server and info:
-                    lease, titles = await handlers.leased_titles(
+                    lease, titles = await relay_pool.leased_titles(
                         data,
                         server,
                         info,
@@ -311,11 +320,11 @@ class EmbeddedCatalogue:
                         relay_stop=self._runtime.relay_stop,
                     )
                     service_instance = lease.service
-                    call: Callable[..., Any] = partial(handlers.remote_call, lease)
+                    call: Callable[..., Any] = partial(relay_pool.remote_call, lease)
                 else:
                     launched = await asyncio.to_thread(
-                        handlers.launch_served,
-                        handlers.LIST,
+                        service_launch.launch_served,
+                        service_launch.LIST,
                         data,
                         normalized_service,
                         title_id,
@@ -373,16 +382,16 @@ class EmbeddedCatalogue:
                             sorted_titles = sorted(matching_titles, key=lambda t: (t.season, t.number, t.part or 0))
                             for title in sorted_titles:
                                 try:
-                                    tracks = await call(handlers.followed_tracks, service_instance, title)
+                                    tracks = await call(service_launch.followed_tracks, service_instance, title)
                                     episodes_data.append(
                                         {
-                                            "title": handlers.serialize_title(title, service_instance),
-                                            **handlers.serialize_tracks(tracks, title),
+                                            "title": serialize_title(title, service_instance),
+                                            **serialize_tracks(tracks, title),
                                         }
                                     )
                                 except (SystemExit, Exception) as exc:
                                     failed_episodes.append(
-                                        f"S{title.season}E{title.number:02d}{handlers.part_key_suffix(title.part)}"
+                                        f"S{title.season}E{title.number:02d}{service_options.part_key_suffix(title.part)}"
                                     )
                                     log.debug("Skipping unavailable episode %sx%s: %s", title.season, title.number, exc)
                                     continue
@@ -407,15 +416,15 @@ class EmbeddedCatalogue:
                 else:
                     first_title = titles
 
-                tracks = await call(handlers.followed_tracks, service_instance, first_title)
+                tracks = await call(service_launch.followed_tracks, service_instance, first_title)
                 response = {
-                    "title": handlers.serialize_title(first_title, service_instance),
-                    **handlers.serialize_tracks(tracks, first_title),
+                    "title": serialize_title(first_title, service_instance),
+                    **serialize_tracks(tracks, first_title),
                 }
                 return TrackList(raw=await request_cache.finalize_payload(response))
             finally:
                 if lease is not None:
-                    await handlers.release_remote_service(lease)
+                    await relay_pool.release_remote_service(lease)
                 await request_cache.cleanup()
 
         return await self._runtime.run(
@@ -432,7 +441,7 @@ class EmbeddedCatalogue:
             from downstream.downloader.core.api.events import publish_refresh_events
             from downstream.downloader.core.services import refresh_and_reload
 
-            handlers.require_admin(eff_policy)
+            auth_policy.require_admin(eff_policy)
             repos = await asyncio.to_thread(refresh_and_reload, busy_services())
             publish_refresh_events(repos)
             self._runtime.invalidate_relay_cache()

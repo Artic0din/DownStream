@@ -8,7 +8,7 @@ import click
 import pytest
 
 import downstream.downloader.commands.dl as dl_module
-from downstream.downloader.core.api import download_manager, download_worker, handlers
+from downstream.downloader.core.api import download_manager, download_worker
 from downstream.downloader.core.api.download_manager import DownloadQueueManager
 from downstream.downloader.core.config import config
 from downstream.downloader.core.services import Services
@@ -90,7 +90,6 @@ def test_perform_download_gives_dl_result_the_job_share(monkeypatch, tmp_path, s
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
 
     with pytest.raises(RuntimeError, match="stop"):
         download_manager.perform_download("job-1", "EXAMPLE", "t1", dict(params), speed_limit=share)

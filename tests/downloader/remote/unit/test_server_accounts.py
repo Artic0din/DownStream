@@ -3,17 +3,20 @@ from types import SimpleNamespace
 import pytest
 
 from tests.downloader.remote.sessions import launch_session
-from downstream.downloader.core.api import handlers, key_policy
+from downstream.downloader.core.api import auth_policy, http, key_policy, service_launch, service_options
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.config import config
+from downstream.downloader.core.remote_protocol import APIErrorCode, Licensor
+from downstream.downloader.core.services import Services
 
 
 @pytest.fixture
 def accounts(monkeypatch):
     monkeypatch.setattr(
-        handlers.config, "credentials", {"EX": {"ca_main": "a:b", "eu_box": "c:d", "shared": "e:f"}, "SINGLE": "u:p"}
+        config, "credentials", {"EX": {"ca_main": "a:b", "eu_box": "c:d", "shared": "e:f"}, "SINGLE": "u:p"}
     )
     monkeypatch.setattr(
-        handlers.config,
+        config,
         "serve",
         {
             "server_accounts": {
@@ -22,55 +25,55 @@ def accounts(monkeypatch):
             }
         },
     )
-    monkeypatch.setattr(handlers.Services, "get_tag", staticmethod(lambda s: s))
-    handlers._account_counters.clear()
+    monkeypatch.setattr(Services, "get_tag", staticmethod(lambda s: s))
+    auth_policy._account_counters.clear()
 
 
 def test_pool_filters_by_region(accounts):
-    assert handlers.server_account_pool("EX", "gb") == ["eu_box", "shared"]
-    assert handlers.server_account_pool("EX", "CA") == ["ca_main", "shared"]
-    assert handlers.server_account_pool("EX", "jp") == ["shared"]
-    assert handlers.server_account_pool("SINGLE", None) == [None]
-    assert handlers.server_account_pool("OTHER", "gb") is None
+    assert auth_policy.server_account_pool("EX", "gb") == ["eu_box", "shared"]
+    assert auth_policy.server_account_pool("EX", "CA") == ["ca_main", "shared"]
+    assert auth_policy.server_account_pool("EX", "jp") == ["shared"]
+    assert auth_policy.server_account_pool("SINGLE", None) == [None]
+    assert auth_policy.server_account_pool("OTHER", "gb") is None
 
 
 def test_round_robin_and_empty_pool(accounts):
-    assert [handlers.next_server_profile("EX", "gb") for _ in range(3)] == ["eu_box", "shared", "eu_box"]
-    handlers.config.serve["server_accounts"]["EX"].pop("shared")
+    assert [auth_policy.next_server_profile("EX", "gb") for _ in range(3)] == ["eu_box", "shared", "eu_box"]
+    config.serve["server_accounts"]["EX"].pop("shared")
     with pytest.raises(APIError):
-        handlers.next_server_profile("EX", "jp")
+        auth_policy.next_server_profile("EX", "jp")
 
 
 def test_advertised_regions(accounts):
-    assert handlers.server_account_regions("EX") == {"regions": ["ca", "de", "fr", "gb"], "global": True}
-    assert handlers.server_account_regions("SINGLE") == {"regions": [], "global": True}
-    assert handlers.server_account_regions("OTHER") is None
+    assert auth_policy.server_account_regions("EX") == {"regions": ["ca", "de", "fr", "gb"], "global": True}
+    assert auth_policy.server_account_regions("SINGLE") == {"regions": [], "global": True}
+    assert auth_policy.server_account_regions("OTHER") is None
 
 
 def test_falsy_or_malformed_spec_is_off(accounts):
-    handlers.config.serve["server_accounts"]["EX"] = False
-    assert handlers.server_account_spec("EX") is None
-    handlers.config.serve["server_accounts"]["EX"] = "ca"
-    assert handlers.server_account_spec("EX") is None
-    assert handlers.server_account_regions("EX") is None
+    config.serve["server_accounts"]["EX"] = False
+    assert auth_policy.server_account_spec("EX") is None
+    config.serve["server_accounts"]["EX"] = "ca"
+    assert auth_policy.server_account_spec("EX") is None
+    assert auth_policy.server_account_regions("EX") is None
     with pytest.raises(ValueError):
-        handlers.validate_server_accounts()
+        auth_policy.validate_server_accounts()
 
 
 def test_validate_rejects_unknown_profile(accounts, tmp_path, monkeypatch):
-    monkeypatch.setattr(handlers.config.directories, "cookies", tmp_path)
-    handlers.config.serve["server_accounts"]["EX"]["typo"] = "ca"
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    config.serve["server_accounts"]["EX"]["typo"] = "ca"
     with pytest.raises(ValueError, match="typo"):
-        handlers.validate_server_accounts()
+        auth_policy.validate_server_accounts()
     (tmp_path / "EX").mkdir()
     (tmp_path / "EX" / "typo.txt").write_text("# Netscape HTTP Cookie File\n")
-    handlers.validate_server_accounts()
+    auth_policy.validate_server_accounts()
 
 
 def test_single_account_always_same(accounts):
-    handlers.config.serve["server_accounts"]["EX"].pop("shared")
-    assert [handlers.next_server_profile("EX", "ca") for _ in range(3)] == ["ca_main"] * 3
-    assert handlers.next_server_profile("SINGLE", None) is None
+    config.serve["server_accounts"]["EX"].pop("shared")
+    assert [auth_policy.next_server_profile("EX", "ca") for _ in range(3)] == ["ca_main"] * 3
+    assert auth_policy.next_server_profile("SINGLE", None) is None
 
 
 def test_per_key_gate(accounts, monkeypatch):
@@ -78,19 +81,19 @@ def test_per_key_gate(accounts, monkeypatch):
         def __init__(self, key):
             self.headers = {"X-Secret-Key": key}
 
-    monkeypatch.setattr(handlers, "request_secret_key", lambda r: r.headers["X-Secret-Key"])
-    handlers.config.serve["users"] = {"k1": {}, "k2": {"server_accounts": True}, "k3": {"server_accounts": ["EX"]}}
-    assert handlers.server_account_for(handlers.request_policy(Req("k1")), "EX") is False
-    assert handlers.server_account_for(handlers.request_policy(Req("k2")), "EX") is True
-    assert handlers.server_account_for(handlers.request_policy(Req("k2")), "OTHER") is False
+    monkeypatch.setattr(http, "request_secret_key", lambda r: r.headers["X-Secret-Key"])
+    config.serve["users"] = {"k1": {}, "k2": {"server_accounts": True}, "k3": {"server_accounts": ["EX"]}}
+    assert auth_policy.server_account_for(auth_policy.request_policy(Req("k1")), "EX") is False
+    assert auth_policy.server_account_for(auth_policy.request_policy(Req("k2")), "EX") is True
+    assert auth_policy.server_account_for(auth_policy.request_policy(Req("k2")), "OTHER") is False
 
 
 def test_server_account_ignores_client_credentials(monkeypatch, accounts):
     monkeypatch.setattr(key_policy, "load_service_config", lambda s: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
-    monkeypatch.setattr(handlers.Services, "load", staticmethod(lambda s: object()))
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a: SimpleNamespace())
-    monkeypatch.setattr(handlers, "server_account_cookies", lambda s, p: "server-jar")
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(Services, "load", staticmethod(lambda s: object()))
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a: SimpleNamespace())
+    monkeypatch.setattr(auth_policy, "server_account_cookies", lambda s, p: "server-jar")
     data = {"credentials": {"username": "old", "password": "client"}, "cookies": "AAAA", "cache": {"x": "y"}}
     _, cookies, cred, _ = launch_session("EX", "t", data, "ca_main", server_account=True)
     assert cookies == "server-jar"
@@ -98,12 +101,12 @@ def test_server_account_ignores_client_credentials(monkeypatch, accounts):
 
 
 def test_validate_rejects_bad_region_values(accounts):
-    handlers.config.serve["server_accounts"]["EX"]["ca_main"] = ["gb", False]
+    config.serve["server_accounts"]["EX"]["ca_main"] = ["gb", False]
     with pytest.raises(ValueError, match="quote"):
-        handlers.validate_server_accounts()
-    handlers.config.serve["server_accounts"]["EX"]["ca_main"] = "canada"
+        auth_policy.validate_server_accounts()
+    config.serve["server_accounts"]["EX"]["ca_main"] = "canada"
     with pytest.raises(ValueError):
-        handlers.validate_server_accounts()
+        auth_policy.validate_server_accounts()
 
 
 def test_server_cdm_ignores_client_cdm_type(monkeypatch):
@@ -111,11 +114,11 @@ def test_server_cdm_ignores_client_cdm_type(monkeypatch):
     not swap it for a stub of the other DRM system."""
     seen = []
     monkeypatch.setattr(key_policy, "load_service_config", lambda s: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda s, p, t=None, app_config=None: seen.append(t))
-    monkeypatch.setattr(handlers.Services, "load", staticmethod(lambda s: object()))
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a: SimpleNamespace())
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda s, p, t=None, app_config=None: seen.append(t))
+    monkeypatch.setattr(Services, "load", staticmethod(lambda s: object()))
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a: SimpleNamespace())
     data = {"cdm_type": "playready"}
-    launch_session("OTHER", "t", data, licensor=handlers.Licensor.SERVER_CDM)
+    launch_session("OTHER", "t", data, licensor=Licensor.SERVER_CDM)
     launch_session("OTHER", "t", data)
     assert seen == [None, "playready"]
 
@@ -141,8 +144,8 @@ def _lang_option_module():
 
 def _create_with_real_ctx(monkeypatch, data):
     monkeypatch.setattr(key_policy, "load_service_config", lambda s: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
-    monkeypatch.setattr(handlers.Services, "load", staticmethod(lambda s: _lang_option_module()))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(Services, "load", staticmethod(lambda s: _lang_option_module()))
     return launch_session("OTHER", "t", data).service
 
 
@@ -185,7 +188,7 @@ def test_a_service_lang_option_never_gets_the_dl_lang(monkeypatch):
     svc = _create_with_real_ctx(monkeypatch, {"dl_params": {"lang": ["en"]}})
     assert svc.lang is None
     assert svc.parent_params["lang"] == ["en"]
-    assert "dl_params" in handlers.SESSION_TRANSPORT_KEYS
+    assert "dl_params" in service_options.SESSION_TRANSPORT_KEYS
 
 
 def test_dl_params_that_are_not_an_object_are_ignored(monkeypatch):
@@ -198,15 +201,15 @@ def test_dl_params_that_are_not_an_object_are_ignored(monkeypatch):
     "dl_params", [{"a_lang": {"x": 1}}, {"acodec": ["EC3", "NOPE"]}, {"acodec": [3]}, {"forced_subs": "maybe"}]
 )
 def test_a_malformed_dl_param_is_refused(monkeypatch, dl_params):
-    with pytest.raises(handlers.APIError) as exc:
+    with pytest.raises(APIError) as exc:
         _create_with_real_ctx(monkeypatch, {"dl_params": dl_params})
-    assert exc.value.error_code is handlers.APIErrorCode.INVALID_PARAMETERS
+    assert exc.value.error_code is APIErrorCode.INVALID_PARAMETERS
 
 
 def test_profile_reaches_the_parent_ctx_params(monkeypatch):
     monkeypatch.setattr(key_policy, "load_service_config", lambda s: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
-    monkeypatch.setattr(handlers.Services, "load", staticmethod(lambda s: _lang_option_module()))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(Services, "load", staticmethod(lambda s: _lang_option_module()))
     svc = launch_session("OTHER", "t", {}, "work").service
     assert svc.parent_params["profile"] == "work"
 
@@ -594,8 +597,8 @@ def test_validate_server_accounts_ast_order_empty_base_loaded_local_and_symlink_
     (old_clone / "STREAMER" / "__init__.py").write_text(
         "class STREAMER:\n    ALIASES = ('stream',)\n", encoding="utf-8"
     )
-    monkeypatch.setattr(handlers.config.directories, "services", [reloc_spec])
-    monkeypatch.setattr(handlers.config.directories, "data", old_data_dir)
+    monkeypatch.setattr(config.directories, "services", [reloc_spec])
+    monkeypatch.setattr(config.directories, "data", old_data_dir)
     first_local_dir = tmp_path / "first_local_services"
     first_local_dir.mkdir()
     validate_server_accounts(

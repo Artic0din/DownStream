@@ -501,6 +501,49 @@ class JobOperations(Protocol):
         policy: KeyPolicy | None = None,
     ) -> JobStarted: ...
 
+    async def prioritize(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def get_speed_limits(
+        self,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, float | None]: ...
+
+    async def set_speed_limit(
+        self,
+        data: Mapping[str, Any],
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, float | None]: ...
+
+    async def set_job_speed_limit(
+        self,
+        job_id: str,
+        data: Mapping[str, Any],
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def list_history(
+        self,
+        *,
+        limit: Any = None,
+        service: str | None = None,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def delete_history(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> None: ...
+
 
 class AuthOperations(Protocol):
     async def list_profiles(

@@ -39,7 +39,7 @@ import requests
 
 from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
-from downstream.web import eligibility, jobs, options, radarr
+from downstream.web import eligibility, jobs, options, quality, radarr
 from downstream.web import sync as sonarr_sync
 from downstream.web.files import file_stamp, no_credentials, read_json, write_atomic
 
@@ -50,7 +50,6 @@ YEAR_SLACK = (
 SEARCH_LOOKS = 3  # search results listed when looking for the film: each is one listing on the service
 SEARCH_TIMEOUT = 45  # seconds a service has to find the film and list its tracks
 SEARCHES_AT_ONCE = 8
-RANGE_RANK = {"HYBRID": 6, "DV": 5, "HDR10P": 4, "HDR10": 3, "HLG": 2, "SDR": 1, "": 0}
 ANY_VIDEO = {"name": "", "steps": [{"codec": "", "range": "", "min": 0, "max": 0}]}  # lists HDR and 4K tracks too
 CREDENTIAL_URL = re.compile(r"://[^/\s@]+@")
 SECRET_QUERY = re.compile(
@@ -350,44 +349,27 @@ class MovieCandidate:
         rate = f"{self.bitrate / 1000:.1f} Mbps" if self.bitrate >= 1000 else f"{self.bitrate} kbps"
         return " · ".join(filter(None, (picture, rate if self.bitrate else "")))
 
-    @property
-    def rank(self) -> tuple:
-        """Best first: the ladder's highest step, then the better picture."""
-        return (
-            not self.ladder_fit,
-            9999 if self.ladder_step is None else self.ladder_step,
-            bool(self.track_error),
-            -self.height,
-            -RANGE_RANK.get(self.video_range, 0),
-            -self.bitrate,
-            self.service,
-        )
+    def _rank_track(self) -> dict[str, object] | None:
+        if not any((self.height, self.raw_height, self.codec, self.video_range, self.bitrate)):
+            return None
+        return {
+            "height": self.height or self.raw_height,
+            "codec": self.codec,
+            "range": self.video_range,
+            "bitrate": self.bitrate,
+        }
 
-    def rank_for(self, priority: dict[str, int], *, has_ladder: bool) -> tuple:
+    def rank_for(self, priority: dict[str, int], *, has_ladder: bool) -> tuple[int | str, ...]:
         """Best first: ladder step, then settings.service_priority at the same step, then picture."""
-        if not priority:
-            return self.rank
-        prio = priority.get(self.service, len(priority))
-        if has_ladder:
-            return (
-                not self.ladder_fit,
-                9999 if self.ladder_step is None else self.ladder_step,
-                bool(self.track_error),
-                prio,
-                -self.height,
-                -RANGE_RANK.get(self.video_range, 0),
-                -self.bitrate,
-                self.service,
-            )
-        return (
-            not self.ladder_fit,
-            9999,
-            bool(self.track_error),
-            -self.height,
-            -RANGE_RANK.get(self.video_range, 0),
-            -self.bitrate,
-            prio,
-            self.service,
+        prio = priority.get(self.service, len(priority)) if priority else 0
+        return quality.candidate_rank_key(
+            ladder_step=self.ladder_step,
+            has_ladder=has_ladder,
+            track=self._rank_track(),
+            priority=prio,
+            has_error=bool(self.track_error),
+            tie_breaker=self.service,
+            priority_before_bitrate=False,
         )
 
     def to_public(self) -> dict:
@@ -434,32 +416,21 @@ class MovieSearchReport:
         }
 
 
-def best_video(parts: list[dict]) -> dict | None:
-    """Highest-ranked video track across `parts`: height, dynamic range, then bitrate."""
-    videos = [t for part in parts for t in part.get("video") or []]
-    if not videos:
-        return None
-    return max(
-        videos,
-        key=lambda t: (sonarr_sync.eq_height(t), RANGE_RANK.get(t.get("range") or "", 0), int(t.get("bitrate") or 0)),
-    )
-
-
 def judged(film: MovieCandidate, ladder: dict | None, parts: list[dict], generate_dv: bool) -> MovieCandidate:
     """The film with the picture its ladder would take there, or the service's best when there is none to take."""
-    video = best_video(parts)
+    video = quality.best_video_track(parts)
     if video is None:
         return replace(film, ladder_fit=not ladder, track_error="The service listed no video")
     number, step, label, error = None, {}, "", ""
     if ladder:
-        climbed = sonarr_sync.climb(ladder, parts, generate_dv)
+        climbed = quality.climb(ladder, parts, generate_dv)
         if climbed:
             number, video = climbed
             step = ladder["steps"][number - 1]
-            label = sonarr_sync.step_label(step)
-        if blind := sonarr_sync.blind_step(ladder, parts, climbed):
+            label = quality.step_label(step)
+        if blind := quality.blind_step(ladder, parts, climbed):
             number = blind[0]  # its picture is unknown until downloaded: the one shown stays the listed one
-            label = f"{sonarr_sync.step_label(blind[1])}, not listed but tried"
+            label = f"{quality.step_label(blind[1])}, not listed but tried"
         if number is None:
             error = f"Outside quality ladder {ladder['name']}"
     languages = {
@@ -479,7 +450,7 @@ def judged(film: MovieCandidate, ladder: dict | None, parts: list[dict], generat
         ladder_fit=not error,
         step_label=label,
         track_error=error,
-        height=sonarr_sync.eq_height(video),
+        height=quality.eq_height(video),
         raw_height=int(video.get("height") or 0),
         codec=str(video.get("codec") or ""),
         video_range="HYBRID" if step.get("range") == "HYBRID" else str(video.get("range") or ""),
@@ -655,9 +626,9 @@ def movie_request(
         }
         with contextlib.suppress(EngineError):
             if (tracks := sonarr_sync.list_tracks(show, config, asked, ANY_VIDEO, engine)) and (
-                chosen := best_video(tracks)
+                chosen := quality.best_video_track(tracks)
             ):
-                if height := int(chosen.get("height") or 0) or sonarr_sync.eq_height(chosen):
+                if height := int(chosen.get("height") or 0) or quality.eq_height(chosen):
                     params["quality"] = [height]
                 if codec := chosen.get("codec"):
                     params["vcodec"] = [codec]

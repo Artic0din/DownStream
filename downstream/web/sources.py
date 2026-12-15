@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from . import options
+from . import options, quality
 
 SERVICE_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
@@ -75,16 +75,6 @@ _FALLBACK_EXCLUDED_KEYS: frozenset[str] = frozenset(
         *SOURCE_NUMBERING_KEYS,
     )
 )
-
-HDR_RANK: dict[str, int] = {
-    "HYBRID": 5,
-    "DV": 4,
-    "HDR10P": 3,
-    "HDR10": 2,
-    "HLG": 1,
-    "SDR": 0,
-    "": 0,
-}
 
 
 def _thaw(value: Any) -> Any:
@@ -394,20 +384,6 @@ def upgrade_by_service_priority_enabled(
     return True
 
 
-def track_hdr_rank(track: Mapping[str, Any] | None) -> int:
-    """Numeric HDR rank for a video track (HYBRID=5 > DV=4 > HDR10P=3 > HDR10=2 > HLG=1 > SDR=0)."""
-    if not isinstance(track, Mapping):
-        return 0
-    layers = track.get("layers")
-    if isinstance(layers, (list, tuple, set, frozenset)) and layers:
-        norm_layers = {str(layer).strip().upper() for layer in layers if layer}
-        if "DV" in norm_layers and ("HDR10" in norm_layers or "HDR10P" in norm_layers):
-            return HDR_RANK["HYBRID"]
-        if norm_layers:
-            return max(HDR_RANK.get(layer, 0) for layer in norm_layers)
-    return HDR_RANK.get(str(track.get("range") or "").strip().upper(), 0)
-
-
 def candidate_rank_key(
     service: str,
     *,
@@ -417,28 +393,18 @@ def candidate_rank_key(
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,
     fallback_order: Sequence[str] = (),
-    eq_height_fn: Callable[[dict[str, Any]], int],
-) -> tuple[int, ...]:
+) -> tuple[int | str, ...]:
     """Quality-first, then service-priority sort key (smaller tuple is better).
 
-    ``ladder_step`` is 1-indexed (matching ``sync.climb``: ``1..len(steps)``), or ``None`` when no
-    step matched.
+    ``ladder_step`` is 1-indexed (``1..len(steps)``), or ``None`` when no step matched.
     """
     prio = priority_rank(service, show, config, fallback_order=fallback_order)
-    height = eq_height_fn(dict(track)) if track else 0
-    hdr = track_hdr_rank(track)
-    bitrate = int((track or {}).get("bitrate") or 0)
-    if ladder is not None:
-        missing_step = len(ladder.get("steps") or ()) + 1
-        if ladder_step is not None and ladder_step > 0:
-            step = ladder_step
-            unknown = 0
-        else:
-            step = missing_step
-            unknown = 0 if track is not None else 1
-        return (unknown, step, prio, -height, -hdr, -bitrate)
-    unknown = 0 if track is not None else 1
-    return (unknown, -height, -hdr, prio, -bitrate)
+    return quality.candidate_rank_key(
+        ladder_step=ladder_step,
+        ladder=ladder,
+        track=track,
+        priority=prio,
+    )
 
 
 def rank_candidates(
@@ -448,34 +414,20 @@ def rank_candidates(
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,
     fallback_order: Sequence[str] = (),
-    eq_height_fn: Callable[[dict[str, Any]], int],
 ) -> list[dict[str, Any]]:
     """Return copies of ``candidates`` ordered best-first by quality, then service priority."""
-
-    def _key(cand: Mapping[str, Any]) -> tuple[int, ...]:
-        raw_show = cand.get("show")
-        service = str(cand.get("service") or (raw_show.get("service") if isinstance(raw_show, Mapping) else "") or "")
-        step = cand["ladder_step"] if "ladder_step" in cand else cand.get("step")
-        track = cand.get("track")
-        return candidate_rank_key(
-            service,
-            ladder_step=step,
-            ladder=ladder,
-            track=track if isinstance(track, Mapping) else None,
-            show=show,
-            config=config,
-            fallback_order=fallback_order,
-            eq_height_fn=eq_height_fn,
-        )
-
-    return [dict(cand) for cand in sorted(candidates, key=_key)]
+    return quality.rank_candidates(
+        candidates,
+        ladder=ladder,
+        priority_fn=lambda svc: priority_rank(svc, show, config, fallback_order=fallback_order),
+    )
 
 
 def should_upgrade_candidate(
     *,
-    current_step: int,
+    current_step: int | None,
     current_service: str | None,
-    candidate_step: int,
+    candidate_step: int | None,
     candidate_service: str,
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,
@@ -483,23 +435,17 @@ def should_upgrade_candidate(
 ) -> tuple[bool, str]:
     """Decide whether a candidate should replace an existing file.
 
-    ``current_step`` and ``candidate_step`` are 0-indexed (``0`` is the best ladder step, matching
-    ``sync.step_of`` and ``web.upgrade_item`` where ``sync.climb`` numbers map via ``number - 1``;
-    ``len(steps)`` represents a file matching no step).
+    ``current_step`` and ``candidate_step`` are 1-indexed (``1`` is the best ladder step; ``None``
+    represents a file or candidate matching no step).
     """
-    if current_step < 0 or candidate_step < 0:
-        raise ValueError("Ladder steps must be 0-indexed non-negative integers")
-    if candidate_step < current_step:
-        return True, "quality"
     cur_svc = current_service.strip() if isinstance(current_service, str) else ""
     cand_svc = candidate_service.strip() if isinstance(candidate_service, str) else ""
-    if (
-        candidate_step == current_step
-        and upgrade_by_service_priority_enabled(show, config)
-        and cur_svc
-        and cand_svc
-        and priority_rank(cand_svc, show, config, fallback_order=fallback_order)
-        < priority_rank(cur_svc, show, config, fallback_order=fallback_order)
-    ):
-        return True, "service"
-    return False, ""
+    cur_prio = priority_rank(cur_svc, show, config, fallback_order=fallback_order) if cur_svc else None
+    cand_prio = priority_rank(cand_svc, show, config, fallback_order=fallback_order) if cand_svc else None
+    return quality.should_upgrade_candidate(
+        current_step=current_step,
+        candidate_step=candidate_step,
+        current_priority=cur_prio,
+        candidate_priority=cand_prio,
+        allow_service_priority_upgrade=upgrade_by_service_priority_enabled(show, config),
+    )

@@ -1,4 +1,4 @@
-"""Relay target lookup, pooled RemoteService leasing, interactive Relay logins, and HTTP adapters."""
+"""Relay target lookup, pooled RemoteService leasing, and interactive Relay login state."""
 
 from __future__ import annotations
 
@@ -12,14 +12,15 @@ from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
-from aiohttp import web
+
+if TYPE_CHECKING:
+    from aiohttp import web
 
 from downstream.downloader.core.api import api_proxy, auth_policy, http, service_options
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.http import api_handler, json_body, request_engine
 from downstream.downloader.core.api.input_bridge import InputBridge, NoUserBridge
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.sanitize import sanitize_log
@@ -51,9 +52,7 @@ def remote_list(name: Any) -> list[dict[str, Any]]:
     return services
 
 
-def remote_server(
-    data: dict[str, Any], request: KeyPolicy | web.Request | None = None
-) -> tuple[str, dict[str, Any]] | None:
+def remote_server(data: dict[str, Any], policy: KeyPolicy | None = None) -> tuple[str, dict[str, Any]] | None:
     """The ``remote_services`` server and service a request names in ``remote``; None for a local service."""
     from downstream.downloader.core.remote_service import find_remote_service
 
@@ -62,7 +61,8 @@ def remote_server(
         return None
     service = data.get("service")
     info = find_remote_service(remote_list(name), str(service or ""))
-    allowed = auth_policy.request_policy(request).services
+    eff = policy if policy is not None else KeyPolicy.of(None)
+    allowed = eff.services
     if info is None or (allowed is not None and info["tag"] not in allowed):
         raise APIError(
             APIErrorCode.INVALID_SERVICE,
@@ -73,16 +73,16 @@ def remote_server(
 
 
 async def relay_target(
-    data: dict[str, Any], request: KeyPolicy | web.Request | None = None
+    data: dict[str, Any], policy: KeyPolicy | None = None
 ) -> tuple[str | None, dict[str, Any] | None, dict[str, Any]]:
     """``(server, info, data)`` for a request naming ``remote``, with resolved tag and any geofence proxy."""
     if not data.get("remote"):
         return None, None, data
-    relay = await asyncio.to_thread(remote_server, data, request)
+    relay = await asyncio.to_thread(remote_server, data, policy)
     if relay is None:
         return None, None, data
     server, info = relay
-    fence = api_proxy.geofence_proxy(auth_policy.proxy_grant(request), data, info)
+    fence = api_proxy.geofence_proxy(auth_policy.proxy_grant(policy), data, info)
     return server, info, {**data, "service": info["tag"], **fence}
 
 
@@ -96,13 +96,13 @@ def relay_service(
     server: str,
     profile: str | None,
     title_id: str,
-    request: KeyPolicy | web.Request | None = None,
+    policy: KeyPolicy | None = None,
     skip_locale: AbstractSet[str] = frozenset(),
 ) -> Any:
     """A RemoteService for ``data["service"]`` on a ``remote_services`` server, with this server's login files."""
     from downstream.downloader.core.remote_service import make_remote_service
 
-    proxy_param, providers = auth_policy.resolve_handler_proxy(data, data["service"], request)
+    proxy_param, providers = auth_policy.resolve_handler_proxy(data, data["service"], policy)
     parent_ctx = service_options.served_parent(
         ContextData(config={}, cdm=None, proxy_providers=providers, profile=profile),
         data,
@@ -129,19 +129,9 @@ class RelayStop:
             self.ends[-1].start()
 
 
-def refuse_stopped_relay(
-    request: web.Request | RelayStop | None,
-    relay_stop: RelayStop | None = None,
-) -> None:
+def refuse_stopped_relay(relay_stop: RelayStop | None = None) -> None:
     """Raise SERVER_DRAINING for a remote login once the server stops."""
-    stop = relay_stop
-    if stop is None and isinstance(request, RelayStop):
-        stop = request
-    elif stop is None and request is not None and not isinstance(request, KeyPolicy):
-        app = getattr(request, "app", None)
-        if isinstance(app, Mapping):
-            stop = app.get("relay_stop")
-    if stop is not None and stop.started:
+    if relay_stop is not None and relay_stop.started:
         raise APIError(
             APIErrorCode.SERVER_DRAINING, "This server is stopping and opens no remote session", retryable=True
         )
@@ -181,20 +171,20 @@ def setup_remote_service(
     server: str,
     profile: str | None,
     title_id: str,
-    request: KeyPolicy | web.Request | None = None,
+    policy: KeyPolicy | None = None,
     skip_locale: AbstractSet[str] = frozenset(),
     relay_stop: RelayStop | None = None,
 ) -> Any:
     """Open and authenticate a remote session and fetch its titles; the caller must close() it."""
     from downstream.downloader.core.remote_service import RemoteError
 
-    refuse_stopped_relay(None if isinstance(request, KeyPolicy) else request, relay_stop=relay_stop)
-    service_instance = relay_service(data, server, profile, title_id, request, skip_locale)
-    login = RemoteLogin(auth_policy.caller_key(request), server, data["service"], title_id, service_instance)
+    refuse_stopped_relay(relay_stop)
+    service_instance = relay_service(data, server, profile, title_id, policy, skip_locale)
+    login = RemoteLogin(auth_policy.caller_key(policy), server, data["service"], title_id, service_instance)
     service_instance._input_bridge = login.bridge
     _remote_logins[login.id] = login
     try:
-        refuse_stopped_relay(None if isinstance(request, KeyPolicy) else request, relay_stop=relay_stop)
+        refuse_stopped_relay(relay_stop)
         service_instance.authenticate()
         login.done = True
         service_instance.get_titles()
@@ -202,7 +192,7 @@ def setup_remote_service(
         cut = login.bridge.cut or service_instance.lifetime.ended
         service_instance.close()
         if cut:
-            refuse_stopped_relay(None if isinstance(request, KeyPolicy) else request, relay_stop=relay_stop)
+            refuse_stopped_relay(relay_stop)
         if isinstance(exc, RemoteError):
             raise relay_error(exc, data["service"]) from None
         raise
@@ -210,69 +200,6 @@ def setup_remote_service(
         _remote_logins.pop(login.id, None)
         service_instance._input_bridge = NoUserBridge()
     return service_instance
-
-
-async def remote_logins_handler(request: web.Request) -> web.Response:
-    """Answer the caller's remote logins in progress, with each prompt, notice, QR code, approval and auth state."""
-    owner, admin = auth_policy.caller_key(request), auth_policy.request_policy(request).admin
-    logins = []
-    for entry in list(_remote_logins.values()):
-        if not (admin or entry.owner == owner):
-            continue
-        ask = entry.bridge.get_pending_ask()
-        logins.append(
-            {
-                "id": entry.id,
-                "remote": entry.remote,
-                "service": entry.service,
-                "title_id": entry.title_id,
-                "prompt": ask.prompt if ask else None,
-                "notice": entry.instance.auth_notice,
-                "qr": ask.qr if ask else entry.instance.auth_qr,
-                "approval": serialize_approval(entry.bridge.get_pending_approval()),
-                "authentication": (
-                    observation.to_dict()
-                    if (observation := entry.bridge.get_authentication_observation()) is not None
-                    else None
-                ),
-            }
-        )
-    return web.json_response({"logins": logins})
-
-
-async def remote_login_input_handler(login_id: str, data: dict[str, Any], request: web.Request) -> web.Response:
-    """Answer the prompt (an OTP, a PIN) a remote login a list call waits on is asking."""
-    login = _remote_logins.get(login_id)
-    if login is None or not (
-        auth_policy.request_policy(request).admin or login.owner == auth_policy.caller_key(request)
-    ):
-        raise APIError(APIErrorCode.NOT_FOUND, "Remote login not found", details={"login_id": login_id})
-    response = data.get("response")
-    if response is None:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
-    if not login.bridge.submit_response(str(response)):
-        raise APIError(APIErrorCode.CONFLICT, "This remote login is not asking anything")
-    return web.json_response({"status": "accepted"})
-
-
-@api_handler
-async def remote_logins(request: web.Request) -> web.Response:
-    """HTTP adapter for ``GET /api/remote/logins``."""
-    logins = await request_engine(request).auth.list_relay_logins(policy=auth_policy.request_policy(request))
-    return web.json_response({"logins": [item.to_dict() for item in logins]})
-
-
-@api_handler
-async def remote_login_input(request: web.Request) -> web.Response:
-    """HTTP adapter for ``POST /api/remote/logins/{login_id}/input``."""
-    data = await json_body(request)
-    raw_response = data.get("response")
-    await request_engine(request).auth.submit_relay_login_input(
-        request.match_info["login_id"],
-        None if raw_response is None else str(raw_response),
-        policy=auth_policy.request_policy(request),
-    )
-    return web.json_response({"status": "accepted"})
 
 
 @dataclass
@@ -299,7 +226,7 @@ def remote_pool_key(
     info: dict[str, Any],
     profile: str | None,
     title_id: str,
-    request: KeyPolicy | web.Request | None,
+    policy: KeyPolicy | None,
 ) -> tuple[Any, ...]:
     """What opens a remote session for one API key; requests that differ only in episode selection share one."""
     from downstream.downloader.core.remote_service import remote_service_params
@@ -316,7 +243,7 @@ def remote_pool_key(
     )
     locale = service_options.request_locale(data, service_options.remote_locale_option_names(info, data))
     return (
-        auth_policy.caller_key(request),
+        auth_policy.caller_key(policy),
         server,
         data["service"],
         title_id,
@@ -401,7 +328,7 @@ async def lease_remote_service(
     info: dict[str, Any],
     profile: str | None,
     title_id: str,
-    request: KeyPolicy | web.Request | None = None,
+    policy: KeyPolicy | None = None,
     fresh_titles: bool = False,
     relay_stop: RelayStop | None = None,
 ) -> RemoteLease:
@@ -409,7 +336,7 @@ async def lease_remote_service(
     global _remote_sweeper
     if _remote_sweeper is None or _remote_sweeper.done():
         _remote_sweeper = asyncio.get_running_loop().create_task(sweep_remote_pool())
-    key = remote_pool_key(data, server, info, profile, title_id, request)
+    key = remote_pool_key(data, server, info, profile, title_id, policy)
     lease = _remote_pool.setdefault(key, RemoteLease(key))
     lease.busy += 1
     try:
@@ -426,7 +353,7 @@ async def lease_remote_service(
                         kwargs["relay_stop"] = relay_stop
                     setup = partial(setup_remote_service, **kwargs) if kwargs else setup_remote_service
                     lease.setup_task = asyncio.ensure_future(
-                        asyncio.to_thread(setup, data, server, profile, title_id, request)
+                        asyncio.to_thread(setup, data, server, profile, title_id, policy)
                     )
 
                     def _finalize_setup(done: asyncio.Future[Any], _lease: RemoteLease = lease) -> None:
@@ -489,14 +416,14 @@ async def leased_titles(
     info: dict[str, Any],
     profile: str | None,
     title_id: str,
-    request: KeyPolicy | web.Request | None,
-    fresh_titles: bool,
+    policy: KeyPolicy | None,
+    fresh_titles: bool = False,
     relay_stop: RelayStop | None = None,
 ) -> tuple[RemoteLease, Any]:
     """Lease a remote session and get its titles, once more on a new session when the pooled one broke."""
     for attempt in (1, 2):
         lease = await lease_remote_service(
-            data, server, info, profile, title_id, request, fresh_titles, relay_stop=relay_stop
+            data, server, info, profile, title_id, policy, fresh_titles, relay_stop=relay_stop
         )
         try:
             return lease, await remote_call(lease, lease.service.get_titles)
@@ -512,13 +439,11 @@ def remote_services_info(name: str, allowed: list[str] | None) -> list[dict[str,
     return [{**svc, "remote": name} for svc in remote_list(name) if allowed is None or svc.get("tag") in allowed]
 
 
-def remote_search(
-    data: dict[str, Any], server: str, query: str, request: KeyPolicy | web.Request | None = None
-) -> dict[str, Any]:
+def remote_search(data: dict[str, Any], server: str, query: str, policy: KeyPolicy | None = None) -> dict[str, Any]:
     """Run a search on a ``remote_services`` server, sending this server's login files as ``search --remote`` does."""
     from downstream.downloader.core.remote_service import RemoteError
 
-    service_instance = relay_service(data, server, http.client_profile(data), query, request)
+    service_instance = relay_service(data, server, http.client_profile(data), query, policy)
     try:
         results = [result.to_dict() for result in service_instance.search()]
     except RemoteError as exc:

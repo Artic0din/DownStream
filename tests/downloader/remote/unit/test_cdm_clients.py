@@ -16,13 +16,23 @@ import requests
 from tests.downloader.remote.key_source import remote_keys
 from tests.downloader.remote.sessions import launch_session, stub_service_build
 from tests.downloader.remote.unit.test_session_plugins import sent_create
-from downstream.downloader.core.api import handlers, key_policy, server_keys
+from downstream.downloader.core.api import (
+    auth_policy,
+    key_policy,
+    server_keys,
+    service_launch,
+    service_options,
+    session_handlers,
+)
 from downstream.downloader.core.api import session_store as store_mod
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.cdm.choice import choose_cdm, reported_client
+from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode, LicensingMode, Licensor
 from downstream.downloader.core.service import Service
+from downstream.downloader.core.services import Services
 from downstream.downloader.core.tracks import Audio, Tracks
 from downstream.downloader.core.utils.click_types import ContextData
 
@@ -64,16 +74,16 @@ def test_the_service_has_its_client_kinds_before_its_init_runs() -> None:
 def launched_kinds(monkeypatch: pytest.MonkeyPatch, licensor: Licensor, sent: tuple[str, ...] | None) -> Any:
     """The client kinds that the service of a remote session reads, on a server whose API key maps EXAMPLE by kind."""
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a, **k: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a, **k: None)
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
 
     def instantiate(parent_ctx: click.Context, *rest: Any) -> Any:
         seen["kinds"] = parent_ctx.obj.cdm_clients
         return SimpleNamespace()
 
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
     policy = KeyPolicy({"cdm": KEY_CDM})
     launch_session("EXAMPLE", "t", {"cdm_type": "widevine"}, licensor=licensor, policy=policy, cdm_clients=sent)
     return seen["kinds"]
@@ -100,7 +110,7 @@ def test_the_create_body_carries_the_client_kinds_and_the_server_reads_them_back
     body = json.loads(json.dumps(sent_create(lambda system, quality=None: None, kinds=("tv", "web"))))
 
     assert body["cdm_clients"] == ["tv", "web"]
-    assert handlers.client_kinds(body["cdm_clients"]) == ("tv", "web")
+    assert service_launch.client_kinds(body["cdm_clients"]) == ("tv", "web")
 
 
 def test_the_create_route_reads_the_kinds_of_a_literal_body(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -118,21 +128,19 @@ def test_the_create_route_reads_the_kinds_of_a_literal_body(monkeypatch: pytest.
         seen["kinds"] = parent_ctx.obj.cdm_clients
         return Built()
 
-    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: Built)
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args: (None, []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(Services, "load", lambda service: Built)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a, **k: None)
-    monkeypatch.setattr(handlers, "client_device_cdm", lambda *a: None)
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a, **k: None)
+    monkeypatch.setattr(service_launch, "client_device_cdm", lambda *a: None)
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
     monkeypatch.setattr(
-        handlers, "follow_served_client", lambda service: seen.setdefault("follows", []).append(service)
+        service_launch, "follow_served_client", lambda service: seen.setdefault("follows", []).append(service)
     )
-    body = {
-        "service": "EXAMPLE",
-        "title_id": "t",
+    options = {
         "session_id": "0b7c1f4e-2a4d-4e8b-9c51-3f6a2d9e8b10",
         "server_cdm": False,
         "cdm_type": "widevine",
@@ -140,10 +148,10 @@ def test_the_create_route_reads_the_kinds_of_a_literal_body(monkeypatch: pytest.
     }
 
     async def run() -> None:
-        resp = await handlers.session_create_handler(body)
+        created = await EmbeddedEngine().auth.create_session("EXAMPLE", title_id="t", options=options)
         store = store_mod.get_session_store()
         await asyncio.gather(*store._logins)
-        await store.delete(json.loads(resp.body)["session_id"])
+        await store.delete(created.session_id)
 
     asyncio.run(run())
     assert seen["kinds"] == ("tv", "web")
@@ -151,13 +159,13 @@ def test_the_create_route_reads_the_kinds_of_a_literal_body(monkeypatch: pytest.
 
 
 def test_the_server_keeps_no_quality_key_or_default_of_the_sent_kinds() -> None:
-    assert handlers.client_kinds(["TV", "default", ">=1080", "2160", "web"]) == ("tv", "web")
+    assert service_launch.client_kinds(["TV", "default", ">=1080", "2160", "web"]) == ("tv", "web")
 
 
 @pytest.mark.parametrize("sent", ["tv", [1], [""], ["x" * 65], ["tv"] * 33])
 def test_a_malformed_kind_list_is_refused(sent: Any) -> None:
     with pytest.raises(APIError) as e:
-        handlers.client_kinds(sent)
+        service_launch.client_kinds(sent)
     assert e.value.error_code == APIErrorCode.INVALID_INPUT
 
 
@@ -180,7 +188,7 @@ def tracks_reply(service_kind: Any, policy: KeyPolicy | None = None) -> dict:
         entry.presence.attached()
         entry.title_map = {"t1": "Title"}
         try:
-            return json.loads((await handlers.session_tracks_handler({"title_id": "t1"}, "kind")).body)
+            return json.loads((await session_handlers.session_tracks_handler({"title_id": "t1"}, "kind")).body)
         finally:
             await store.delete("kind")
 
@@ -220,7 +228,7 @@ def test_the_client_reads_the_kind_of_a_literal_tracks_reply() -> None:
 
 
 def test_a_kind_with_no_device_names_the_service_and_the_kind(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     policy = KeyPolicy({"cdm": {"EXAMPLE": {"web": "wv_web"}}})
 
     with pytest.raises(APIError) as e:
@@ -233,7 +241,7 @@ def test_the_tracks_reply_names_the_drm_system_of_the_device_of_the_kind(
     monkeypatch: pytest.MonkeyPatch, kind: str, system: str
 ) -> None:
     monkeypatch.setattr(store_mod.bus, "publish", lambda topic, data: None)
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     monkeypatch.setattr(server_keys, "device_system", lambda name, _: {"wv": "widevine", "pr": "playready"}[name[:2]])
     policy = KeyPolicy({"cdm": {"EXAMPLE": {"tv": "pr_tv", "web": "wv_web"}}})
 
@@ -249,10 +257,10 @@ def relayed_device(call: dict[str, Any]) -> dict[str, Any]:
 def followed_devices(monkeypatch: pytest.MonkeyPatch, licensor: Licensor) -> tuple[list[Any], int]:
     """A remote session whose service sets ``cdm_client`` to tv in ``__init__``: the device it reads at each step, and the loads."""
     loads: list[str | None] = []
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "client_device_cdm", lambda data, *a: data.get("cdm_device_type", "stand_in"))
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(service_launch, "client_device_cdm", lambda data, *a: data.get("cdm_device_type", "stand_in"))
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
 
     def load(service: str, profile: Any, cdm_type: Any, cfg: Any, cdm_client: str | None = None) -> Any:
         loads.append(cdm_client)
@@ -261,15 +269,15 @@ def followed_devices(monkeypatch: pytest.MonkeyPatch, licensor: Licensor) -> tup
     def instantiate(parent_ctx: click.Context, *rest: Any) -> Any:
         return SimpleNamespace(cdm_client="tv", cdm_clients=("tv", "web"), ctx=SimpleNamespace(obj=parent_ctx.obj))
 
-    monkeypatch.setattr(handlers, "load_full_cdm", load)
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
+    monkeypatch.setattr(service_launch, "load_full_cdm", load)
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
     policy = KeyPolicy({"cdm": {"EXAMPLE": {"tv": "pr_tv", "web": "wv_web", "default": "wv_def"}}})
     bridge = SimpleNamespace(request_cdm=relayed_device)
     service = launch_session("EXAMPLE", "t", {}, licensor=licensor, policy=policy, input_bridge=bridge).service
     seen = [service.ctx.obj.cdm]
     for kind in ("web", "WEB", "alice", None):
         service.cdm_client = kind
-        handlers.follow_served_client(service)
+        service_launch.follow_served_client(service)
         seen.append(service.ctx.obj.cdm)
     return seen, len(loads)
 
@@ -301,13 +309,13 @@ def test_a_client_that_cannot_follow_keeps_its_stand_in_and_is_asked_once_per_ki
         asked.append(call["client"])
         raise RuntimeError("The client's CDM refused the call: unknown CDM call 'follow'")
 
-    monkeypatch.setattr(handlers, "client_device_cdm", lambda data, *a: "stand_in")
+    monkeypatch.setattr(service_launch, "client_device_cdm", lambda data, *a: "stand_in")
     service = served_follow(
         monkeypatch, lambda *a, **k: None, Licensor.CLIENT_DEVICE, {}, SimpleNamespace(request_cdm=refuse)
     )
     for kind in ("tv", "tv", None):
         service.cdm_client = kind
-        handlers.follow_served_client(service)
+        service_launch.follow_served_client(service)
 
     assert asked == ["tv", None]
     assert service.ctx.obj.cdm == "stand_in"
@@ -352,7 +360,7 @@ def test_a_client_with_no_way_to_follow_refuses_the_relayed_kind() -> None:
 def test_the_tracks_route_follows_the_kind_after_get_tracks(monkeypatch: pytest.MonkeyPatch) -> None:
     followed: list[Any] = []
     monkeypatch.setattr(store_mod.bus, "publish", lambda topic, data: None)
-    monkeypatch.setattr(handlers, "follow_served_client", lambda service: followed.append(service.cdm_client))
+    monkeypatch.setattr(service_launch, "follow_served_client", lambda service: followed.append(service.cdm_client))
     tracks_reply("tv")
 
     assert followed == ["tv"]
@@ -385,10 +393,10 @@ def test_a_list_follows_the_kind_after_authenticate(monkeypatch: pytest.MonkeyPa
         def authenticate(self, cookies: Any, credential: Any) -> None:
             self.cdm_client = "tv"
 
-    monkeypatch.setattr(handlers, "follow_served_client", lambda service: followed.append(service.cdm_client))
+    monkeypatch.setattr(service_launch, "follow_served_client", lambda service: followed.append(service.cdm_client))
     stub_service_build(monkeypatch, Built)
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: Built)
-    handlers.launch_served("list", {}, "EXAMPLE", "t", None)
+    monkeypatch.setattr(Services, "load", lambda tag: Built)
+    service_launch.launch_served("list", {}, "EXAMPLE", "t", None)
 
     assert followed == [None, "tv"]
 
@@ -418,17 +426,17 @@ class TvAuthService(Service):
 def test_a_served_service_that_sets_its_kind_in_init_reads_that_device_in_authenticate(
     monkeypatch: pytest.MonkeyPatch, licensor: Licensor, seen: str
 ) -> None:
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "client_device_cdm", lambda *a: "stand_in")
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: TvAuthService)
+    monkeypatch.setattr(service_launch, "client_device_cdm", lambda *a: "stand_in")
+    monkeypatch.setattr(Services, "load", lambda tag: TvAuthService)
     monkeypatch.setattr(
-        handlers,
+        service_launch,
         "load_full_cdm",
         lambda service, profile, cdm_type, cfg, cdm_client=None: choose_cdm(cfg.cdm, service, client=cdm_client).name,
     )
     monkeypatch.setattr(
-        handlers, "instantiate_service", lambda parent_ctx, cls, *rest: cls(SimpleNamespace(obj=parent_ctx.obj))
+        service_options, "instantiate_service", lambda parent_ctx, cls, *rest: cls(SimpleNamespace(obj=parent_ctx.obj))
     )
     policy = KeyPolicy({"cdm": {"EXAMPLE": {"tv": "pr_tv", "default": "wv_def"}}})
 
@@ -442,12 +450,12 @@ def served_follow(
     monkeypatch: pytest.MonkeyPatch, load: Any, licensor: Licensor, data: dict, input_bridge: Any = None
 ) -> Any:
     """A launched session service with no kind yet, on an API key whose EXAMPLE entry maps tv, with ``load`` as load_full_cdm."""
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
-    monkeypatch.setattr(handlers, "load_full_cdm", load)
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(service_launch, "load_full_cdm", load)
     monkeypatch.setattr(
-        handlers,
+        service_options,
         "instantiate_service",
         lambda parent_ctx, *rest: SimpleNamespace(
             cdm_client=None, cdm_clients=("tv",), ctx=SimpleNamespace(obj=parent_ctx.obj)
@@ -470,8 +478,8 @@ def test_a_failed_load_leaves_the_kind_to_follow_again(monkeypatch: pytest.Monke
     service = served_follow(monkeypatch, load, Licensor.SERVER_CDM, {})
     service.cdm_client = "tv"
     with pytest.raises(ValueError):
-        handlers.follow_served_client(service)
-    handlers.follow_served_client(service)
+        service_launch.follow_served_client(service)
+    service_launch.follow_served_client(service)
 
     assert service.ctx.obj.cdm == "pr_tv"
 
@@ -491,7 +499,7 @@ def test_title_cdm_client_is_captured_under_work_and_survives_other_title_tracks
     import downstream.downloader.core.cdm as cdm_mod
 
     monkeypatch.setattr(store_mod.bus, "publish", lambda topic, data: None)
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     monkeypatch.setattr(server_keys, "device_system", lambda name, _: {"wv": "widevine", "pr": "playready"}[name[:2]])
     monkeypatch.setattr(cdm_mod, "load_cdm", lambda *a, **k: pytest.fail("Should not load CDM"))
     policy = KeyPolicy(
@@ -529,8 +537,8 @@ def test_title_cdm_client_is_captured_under_work_and_survives_other_title_tracks
         entry.presence.attached()
         entry.title_map = {"t1": "t1", "t2": "t2"}
         try:
-            r1 = await handlers.session_tracks_handler({"title_id": "t1"}, "multi")
-            r2 = await handlers.session_tracks_handler({"title_id": "t2"}, "multi")
+            r1 = await session_handlers.session_tracks_handler({"title_id": "t1"}, "multi")
+            r2 = await session_handlers.session_tracks_handler({"title_id": "t2"}, "multi")
             assert r1.status == 200 and json.loads(r1.body)["cdm_client"] == "tv"
             assert r2.status == 200 and json.loads(r2.body)["cdm_client"] == "web"
             assert entry.title_cdm_clients == {"t1": "tv", "t2": "web"}
@@ -596,10 +604,10 @@ def test_an_entry_keyed_only_by_client_kind_relays_the_device_of_the_kind_the_se
 
     kinds = service_clients({tag: entry}, tag, {})
     assert choose_cdm({tag: entry}, tag).device is None
-    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE": entry}, raising=False)
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE": entry}, raising=False)
     body = json.loads(json.dumps(sent_create(lambda system, quality=None: None, local_cdm=None, kinds=kinds)))
     policy = KeyPolicy({"server_cdm": server_cdm})
-    licensing = handlers.session_licensing(policy, tag, body)
+    licensing = service_launch.session_licensing(policy, tag, body)
 
     assert "cdm_type" not in body and body["cdm_clients"] == list(kinds) and body["server_cdm"] is False
     assert licensing.licensor is Licensor.CLIENT_DEVICE
@@ -618,12 +626,12 @@ def test_an_entry_keyed_only_by_client_kind_relays_the_device_of_the_kind_the_se
             raise RuntimeError(answer["error"])
         return answer
 
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SignInService)
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a, **k: pytest.fail("the client's device licenses"))
+    monkeypatch.setattr(Services, "load", lambda tag: SignInService)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a, **k: pytest.fail("the client's device licenses"))
     monkeypatch.setattr(
-        handlers, "instantiate_service", lambda parent_ctx, cls, *rest: cls(SimpleNamespace(obj=parent_ctx.obj))
+        service_options, "instantiate_service", lambda parent_ctx, cls, *rest: cls(SimpleNamespace(obj=parent_ctx.obj))
     )
     served = launch_session(
         tag,
@@ -632,7 +640,7 @@ def test_an_entry_keyed_only_by_client_kind_relays_the_device_of_the_kind_the_se
         licensing=licensing,
         policy=policy,
         input_bridge=SimpleNamespace(request_cdm=relay),
-        cdm_clients=handlers.client_kinds(body["cdm_clients"]),
+        cdm_clients=service_launch.client_kinds(body["cdm_clients"]),
     ).service
     served.authenticate()
 
@@ -644,9 +652,7 @@ def test_an_entry_keyed_only_by_client_kind_relays_the_device_of_the_kind_the_se
 def test_a_default_entry_keyed_only_by_client_kind_sends_its_kinds_and_leaves_the_licensor_to_the_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        handlers.config, "cdm", {"default": {"tv": "android_tv_l3", "web": "chromecdm_l3"}}, raising=False
-    )
+    monkeypatch.setattr(config, "cdm", {"default": {"tv": "android_tv_l3", "web": "chromecdm_l3"}}, raising=False)
     body = sent_create(lambda system, quality=None: None, local_cdm=None, kinds=("tv", "web"))
 
     assert body["cdm_clients"] == ["tv", "web"] and "server_cdm" not in body

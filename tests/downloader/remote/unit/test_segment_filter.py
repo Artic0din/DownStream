@@ -11,7 +11,7 @@ import pytest
 import responses
 
 from tests.downloader.remote.sessions import hold_session, session_entry
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import session_handlers
 from downstream.downloader.core.remote_service import RemoteClient, RemoteService
 from downstream.downloader.core.tracks.track import Track
 
@@ -37,10 +37,10 @@ def make_session(monkeypatch, track):
         service_instance=SimpleNamespace(session=SimpleNamespace(get=lambda url: SimpleNamespace(text=PLAYLIST))),
     )
 
-    async def get_validated_session(session_id, request):
+    async def get_validated_session(session_id, policy):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", get_validated_session)
+    monkeypatch.setattr(session_handlers, "get_validated_session", get_validated_session)
     return session
 
 
@@ -51,7 +51,7 @@ async def test_handler_returns_unwanted_absolute_uris(monkeypatch):
     track.playlist_text = partial(Track.playlist_text, track)
     make_session(monkeypatch, track)
 
-    response = await handlers.session_segment_filter_handler({"track_id": "t1"}, "s1")
+    response = await session_handlers.session_segment_filter_handler({"track_id": "t1"}, "s1")
 
     assert json.loads(response.body) == {"unwanted": ["https://cdn.test/hls/ad1.ts"]}
 

@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from downstream.downloader.core import config as core_config_module
 from downstream.downloader.core.api.errors import EngineError, categorize_exception
-from downstream.downloader.core.api.handlers import RelayStop
 from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.api.relay_pool import RelayStop
 from downstream.downloader.core.engine.types import RelayServices
 from downstream.downloader.core.remote_protocol import APIErrorCode
 

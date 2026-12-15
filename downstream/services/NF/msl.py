@@ -7,6 +7,7 @@ import hmac
 import json
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from typing import Protocol
@@ -117,6 +118,7 @@ class MslClient:
         self.sender = sender
         self.keys = keys
         self.message_id = message_id
+        self._lock = threading.RLock()
         # The cadmium v4 flow returns session state (cadToken) in a "common" key
         # alongside the result body; surfaced here for the playback adapter.
         self.last_common: JsonObject | None = None
@@ -249,6 +251,12 @@ class MslClient:
         key = require_object(json.loads(cipher.decrypt(encrypted)), label)
         return decode_urlsafe(require_string(key.get("k"), label))
 
+    def _get_lock(self) -> threading.RLock:
+        lock = self.__dict__.get("_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_lock", threading.RLock())
+        return lock
+
     def request(
         self,
         endpoint: str,
@@ -262,6 +270,24 @@ class MslClient:
             endpoint, params=params, application_data=application_data, user_auth=user_auth, headers=headers
         )[1]
 
+    def request_with_common(
+        self,
+        endpoint: str,
+        *,
+        params: dict[str, object],
+        application_data: JsonObject,
+        user_auth: JsonObject | None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[JsonObject | None, object]:
+        _, common, result = self._send_and_parse(
+            endpoint,
+            params=params,
+            application_data=application_data,
+            user_auth=user_auth,
+            headers=headers,
+        )
+        return common, result
+
     def request_with_header(
         self,
         endpoint: str,
@@ -271,6 +297,24 @@ class MslClient:
         user_auth: JsonObject | None,
         headers: dict[str, str] | None = None,
     ) -> tuple[JsonObject, object]:
+        header, _, result = self._send_and_parse(
+            endpoint,
+            params=params,
+            application_data=application_data,
+            user_auth=user_auth,
+            headers=headers,
+        )
+        return header, result
+
+    def _send_and_parse(
+        self,
+        endpoint: str,
+        *,
+        params: dict[str, object],
+        application_data: JsonObject,
+        user_auth: JsonObject | None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[JsonObject, JsonObject | None, object]:
         message = self._create_message(application_data, user_auth)
         # VerifyLogin puts account credentials in the query string. Nothing that
         # leaves this method — transport errors, HTTP errors, or their attached
@@ -294,26 +338,29 @@ class MslClient:
             redacted = redact_url_queries(url) if isinstance(url, str) and url else endpoint
             label = f"{status} Error" if status is not None else "HTTP error"
             raise requests.HTTPError(f"{label} for url: {redacted}") from None
-        return self.parse_response_with_header(response.text)
+        return self._parse_response_parts(response.text)
 
-    def _create_message(self, application_data: JsonObject, user_auth: JsonObject) -> str:
-        self.message_id += 1
-        header_envelope = self._encrypt(
-            compact_json(self._header_data(self.message_id, self.sender, user_auth=user_auth))
-        )
-        header = {
-            "headerdata": base64.b64encode(header_envelope.encode()).decode(),
-            "signature": self._sign(header_envelope),
-            "mastertoken": self.keys.master_token,
-        }
-        return compact_json(header) + "".join(self._payload_segments(application_data))
+    def _create_message(self, application_data: JsonObject, user_auth: JsonObject | None) -> str:
+        with self._get_lock():
+            self.message_id += 1
+            message_id = self.message_id
+            header_envelope = self._encrypt(
+                compact_json(self._header_data(message_id, self.sender, user_auth=user_auth))
+            )
+            header = {
+                "headerdata": base64.b64encode(header_envelope.encode()).decode(),
+                "signature": self._sign(header_envelope),
+                "mastertoken": self.keys.master_token,
+            }
+            return compact_json(header) + "".join(self._payload_segments(application_data, message_id))
 
-    def _payload_segments(self, application_data: JsonObject) -> list[str]:
+    def _payload_segments(self, application_data: JsonObject, message_id: int | None = None) -> list[str]:
+        target_message_id = self.message_id if message_id is None else message_id
         compressed = base64.b64encode(gzip.compress(compact_json(application_data).encode())).decode()
         payload_envelope = self._encrypt(
             compact_json(
                 {
-                    "messageid": self.message_id,
+                    "messageid": target_message_id,
                     "data": compressed,
                     "compressionalgo": "GZIP",
                     "sequencenumber": 1,
@@ -331,7 +378,12 @@ class MslClient:
         ]
 
     def parse_response_with_header(self, message: str) -> tuple[JsonObject, object]:
-        self.last_common = None
+        header, _, result = self._parse_response_parts(message)
+        return header, result
+
+    def _parse_response_parts(self, message: str) -> tuple[JsonObject, JsonObject | None, object]:
+        with self._get_lock():
+            self.last_common = None
         objects = decode_objects(message)
         if not objects:
             raise ValueError("Netflix MSL returned an empty response")
@@ -339,7 +391,7 @@ class MslClient:
         header = objects[0]
         self._verify_header_signature(header)
         if len(objects) == 1:
-            return header, {}
+            return header, None, {}
         chunks: list[bytes] = []
         for payload in objects[1:]:
             envelope = base64.b64decode(require_string(payload.get("payload"), "payload")).decode()
@@ -363,19 +415,21 @@ class MslClient:
                 data = gzip.decompress(data)
             chunks.append(data)
         if not chunks:
-            return header, {}
+            return header, None, {}
         body = require_object(json.loads(b"".join(chunks).decode()), "response body")
         error = body.get("error")
         if error is not None:
             raise ValueError(f"Netflix MSL request failed: {error}")
-        common = body.get("common")
-        if isinstance(common, dict):
-            self.last_common = common
+        raw_common = body.get("common")
+        common = raw_common if isinstance(raw_common, dict) else None
+        if common is not None:
+            with self._get_lock():
+                self.last_common = common
         # Android-app endpoints (e.g. VerifyLogin) return their payload
         # unwrapped; web/cadmium endpoints wrap it in a "result" key.
         if "result" not in body:
-            return header, body
-        return header, body["result"]
+            return header, common, body
+        return header, common, body["result"]
 
     @staticmethod
     def _header_data(

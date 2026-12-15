@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from downstream.web import eligibility, sources
+from downstream.web import eligibility, quality, sources
 
 TITLE_QUALIFIER = re.compile(r"\s*\((?:\d{4}|[A-Z]{2})\)\s*$")
 ACCESSIBLE_EDITION = re.compile(r"(?:^|[/_-])(?:auslan|audio[_-]descri(?:ption|bed))(?=[/._-]|$)")
@@ -622,128 +622,14 @@ def match_search_results(
     return best_match, top_candidates
 
 
-def _audio_layout(channels: object) -> tuple[int, ...]:
-    return tuple(int(part) for part in str(channels or 0).split(".") if part.isdigit())
-
-
-def _compact_video_track(track: Mapping[str, Any]) -> dict[str, Any]:
-    raw_layers = track.get("layers")
-    layers = [str(layer) for layer in raw_layers if layer] if isinstance(raw_layers, (list, tuple)) else []
-    compact: dict[str, Any] = {
-        "height": int(track.get("height") or 0),
-        "width": int(track.get("width") or 0),
-        "codec": str(track.get("codec") or ""),
-        "range": str(track.get("range") or ""),
-        "bitrate": int(track.get("bitrate") or 0),
-    }
-    if layers:
-        compact["layers"] = layers
-    return compact
-
-
-def _format_audio_label(audio_track: Mapping[str, Any] | None) -> str:
-    if not audio_track:
-        return ""
-    codec = str(audio_track.get("codec_display") or audio_track.get("codec") or "")
-    channels = str(audio_track["channels"]) if audio_track.get("channels") else ""
-    atmos = "Atmos" if audio_track.get("atmos") else ""
-    return " ".join(part for part in (codec, channels, atmos) if part)
-
-
-def _format_track_label(
-    track: Mapping[str, Any] | None,
-    eq_height_fn: Callable[[dict[str, Any]], int],
-    track_label_fn: Callable[[dict[str, Any]], str] | None = None,
-) -> str:
-    if not isinstance(track, Mapping):
-        return ""
-    track_dict = dict(track)
-    if track_label_fn is not None:
-        return track_label_fn(track_dict)
-    layers = track_dict.get("layers") or []
-    range_text = " + ".join(str(layer) for layer in layers) if len(layers) > 1 else str(track_dict.get("range") or "?")
-    return f"{eq_height_fn(track_dict) or '?'}p {track_dict.get('codec') or '?'} {range_text}"
-
-
 def extract_season_quality(
     parts: Sequence[Mapping[str, Any]],
     *,
     ladder: Mapping[str, Any] | None,
-    generate_dv: bool,
-    eq_height_fn: Callable[[dict[str, Any]], int],
-    climb_fn: Callable[[dict[str, Any], list[dict[str, Any]], bool], tuple[int, dict[str, Any]] | None],
-    track_label_fn: Callable[[dict[str, Any]], str],
+    generate_dv: bool = False,
 ) -> dict[str, Any]:
     """Summarize best video/audio quality, matched ladder step, and compact video tracks for a season."""
-    video_tracks: list[dict[str, Any]] = [
-        dict(t)
-        for part in parts
-        if isinstance(part, Mapping)
-        for t in part.get("video") or ()
-        if isinstance(t, Mapping)
-    ]
-    audio_tracks: list[dict[str, Any]] = [
-        dict(t)
-        for part in parts
-        if isinstance(part, Mapping)
-        for t in part.get("audio") or ()
-        if isinstance(t, Mapping)
-    ]
-
-    best_audio = max(
-        audio_tracks,
-        key=lambda t: (_audio_layout(t.get("channels")), bool(t.get("atmos")), int(t.get("bitrate") or 0)),
-        default=None,
-    )
-    best_video = max(
-        video_tracks,
-        key=lambda t: (eq_height_fn(t), sources.track_hdr_rank(t), int(t.get("bitrate") or 0)),
-        default=None,
-    )
-
-    seen_tracks: set[tuple[int, str, str, tuple[str, ...], int]] = set()
-    compact_tracks: list[dict[str, Any]] = []
-    for track in sorted(
-        video_tracks,
-        key=lambda t: (-eq_height_fn(t), -sources.track_hdr_rank(t), -int(t.get("bitrate") or 0)),
-    ):
-        compact = _compact_video_track(track)
-        key = (
-            eq_height_fn(compact),
-            compact["codec"],
-            compact["range"],
-            tuple(compact.get("layers") or ()),
-            compact["bitrate"],
-        )
-        if key not in seen_tracks:
-            seen_tracks.add(key)
-            compact_tracks.append(compact)
-
-    step: int | None = None
-    matched_compact: dict[str, Any] | None = None
-    matched_video = ""
-    if isinstance(ladder, Mapping) and ladder.get("steps"):
-        climbed = climb_fn(dict(ladder), [dict(p) for p in parts if isinstance(p, Mapping)], bool(generate_dv))
-        if climbed is not None:
-            step = int(climbed[0])
-            matched_compact = _compact_video_track(climbed[1])
-            matched_video = track_label_fn(dict(climbed[1]))
-
-    best_compact = _compact_video_track(best_video) if best_video is not None else None
-    return {
-        "video": track_label_fn(best_video) if best_video is not None else "",
-        "audio": _format_audio_label(best_audio),
-        "height": best_compact["height"] if best_compact is not None else 0,
-        "width": best_compact["width"] if best_compact is not None else 0,
-        "codec": best_compact["codec"] if best_compact is not None else "",
-        "range": best_compact["range"] if best_compact is not None else "",
-        "layers": list(best_compact.get("layers") or []) if best_compact is not None else [],
-        "bitrate": best_compact["bitrate"] if best_compact is not None else 0,
-        "step": step,
-        "matched_track": matched_compact,
-        "matched_video": matched_video,
-        "tracks": compact_tracks,
-    }
+    return quality.extract_season_quality(parts, ladder=ladder, generate_dv=generate_dv)
 
 
 def _is_auth_error(err: Exception) -> bool:
@@ -805,9 +691,6 @@ def probe_service_availability(
     list_titles_fn: Callable[[dict[str, Any]], Sequence[Mapping[str, Any]]],
     list_tracks_fn: Callable[[dict[str, Any], str], Sequence[Mapping[str, Any]]],
     title_key_fn: Callable[[str], str],
-    eq_height_fn: Callable[[dict[str, Any]], int],
-    climb_fn: Callable[[dict[str, Any], list[dict[str, Any]], bool], tuple[int, dict[str, Any]] | None],
-    track_label_fn: Callable[[dict[str, Any]], str],
     sanitize_error_fn: Callable[[Exception], str] | None = None,
     service_name_fn: Callable[[Mapping[str, Any]], str] | None = None,
     cached_row: Mapping[str, Any] | None = None,
@@ -1057,29 +940,26 @@ def probe_service_availability(
             }
             continue
 
-        quality: dict[str, Any] | None = None
+        season_quality: dict[str, Any] | None = None
         quality_ts = probed_at_iso
         quality_stale = False
         if not auth_error:
             try:
                 parts = list_tracks_fn(probe_show, rep_key)
                 if parts:
-                    quality = extract_season_quality(
+                    season_quality = extract_season_quality(
                         parts,
                         ladder=ladder,
                         generate_dv=generate_dv,
-                        eq_height_fn=eq_height_fn,
-                        climb_fn=climb_fn,
-                        track_label_fn=track_label_fn,
                     )
             except Exception as err:
                 if _is_auth_error(err):
                     auth_error = _sanitize_error(err, sanitize_error_fn)
-                    quality = None
+                    season_quality = None
                 else:
                     prev_s = prev_seasons.get(season_key) if prev_seasons is not None else None
                     if isinstance(prev_s, Mapping) and isinstance(prev_s.get("quality"), Mapping):
-                        quality = dict(prev_s["quality"])
+                        season_quality = dict(prev_s["quality"])
                         prev_q_ts = _effective_timestamp(
                             prev_s.get("quality_probed_at"),
                             cached_probed_at,
@@ -1088,13 +968,13 @@ def probe_service_availability(
                         quality_ts = prev_q_ts.isoformat() if prev_q_ts is not None else ""
                         quality_stale = True
                     else:
-                        quality = None
+                        season_quality = None
         season_entry: dict[str, Any] = {
             "episodes": len(eps),
             "sample_episode": rep_key,
-            "quality": quality,
+            "quality": season_quality,
         }
-        if quality is not None and quality_ts:
+        if season_quality is not None and quality_ts:
             season_entry["quality_probed_at"] = quality_ts
         if quality_stale:
             season_entry["quality_stale"] = True
@@ -1118,88 +998,6 @@ def probe_service_availability(
     }
 
 
-def _best_track_from_quality(
-    quality: Mapping[str, Any] | None,
-    eq_height_fn: Callable[[dict[str, Any]], int],
-) -> dict[str, Any] | None:
-    if not isinstance(quality, Mapping):
-        return None
-    raw_tracks = quality.get("tracks")
-    if isinstance(raw_tracks, Sequence) and not isinstance(raw_tracks, (str, bytes)):
-        valid = [dict(t) for t in raw_tracks if isinstance(t, Mapping)]
-        if valid:
-            return max(
-                valid,
-                key=lambda t: (eq_height_fn(t), sources.track_hdr_rank(t), int(t.get("bitrate") or 0)),
-            )
-    height = int(quality.get("height") or 0)
-    width = int(quality.get("width") or 0)
-    codec = str(quality.get("codec") or "")
-    range_name = str(quality.get("range") or "")
-    bitrate = int(quality.get("bitrate") or 0)
-    raw_layers = quality.get("layers")
-    layers = [str(layer) for layer in raw_layers if layer] if isinstance(raw_layers, (list, tuple)) else []
-    if not any((height, width, codec, range_name, layers)):
-        return None
-    track: dict[str, Any] = {
-        "height": height,
-        "width": width,
-        "codec": codec,
-        "range": range_name,
-        "bitrate": bitrate,
-    }
-    if layers:
-        track["layers"] = layers
-    return track
-
-
-def _ladder_uses_hybrid(ladder: Mapping[str, Any] | None) -> bool:
-    if not isinstance(ladder, Mapping):
-        return False
-    return any(isinstance(step, Mapping) and step.get("range") == "HYBRID" for step in ladder.get("steps") or ())
-
-
-def _evaluate_season_quality(
-    quality: Mapping[str, Any] | None,
-    *,
-    ladder: Mapping[str, Any] | None,
-    generate_dv: bool,
-    eq_height_fn: Callable[[dict[str, Any]], int],
-    climb_fn: Callable[[dict[str, Any], list[dict[str, Any]], bool], tuple[int, dict[str, Any]] | None],
-    track_label_fn: Callable[[dict[str, Any]], str] | None = None,
-) -> tuple[int | None, dict[str, Any] | None, str]:
-    if not isinstance(quality, Mapping):
-        return None, None, ""
-    if isinstance(ladder, Mapping) and ladder.get("steps"):
-        raw_tracks = quality.get("tracks")
-        if isinstance(raw_tracks, Sequence) and not isinstance(raw_tracks, (str, bytes)) and raw_tracks:
-            tracks = [dict(t) for t in raw_tracks if isinstance(t, Mapping)]
-            climbed = climb_fn(dict(ladder), [{"video": tracks}], generate_dv)
-            if climbed is not None:
-                step = int(climbed[0])
-                track = dict(climbed[1])
-                return step, track, _format_track_label(track, eq_height_fn, track_label_fn)
-            best = _best_track_from_quality(quality, eq_height_fn)
-            label = str(quality.get("video") or "") or _format_track_label(best, eq_height_fn, track_label_fn)
-            return None, best, label
-        cached_step = quality.get("step")
-        fallback_step = int(cached_step) if isinstance(cached_step, int) and cached_step > 0 else None
-        matched_raw = quality.get("matched_track")
-        fallback_track = (
-            dict(matched_raw) if isinstance(matched_raw, Mapping) else _best_track_from_quality(quality, eq_height_fn)
-        )
-        label = (
-            str(quality.get("matched_video") or "")
-            if fallback_step is not None and quality.get("matched_video")
-            else str(quality.get("video") or "") or _format_track_label(fallback_track, eq_height_fn, track_label_fn)
-        )
-        return fallback_step, fallback_track, label
-
-    best = _best_track_from_quality(quality, eq_height_fn)
-    label = str(quality.get("video") or "") or _format_track_label(best, eq_height_fn, track_label_fn)
-    return None, best, label
-
-
 def _season_sort_key(season_key: str) -> tuple[int, str]:
     return (int(season_key), season_key) if season_key.isdigit() else (999_999, season_key)
 
@@ -1210,11 +1008,8 @@ def compute_season_winners(
     ladder: Mapping[str, Any] | None,
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,
-    eq_height_fn: Callable[[dict[str, Any]], int],
-    climb_fn: Callable[[dict[str, Any], list[dict[str, Any]], bool], tuple[int, dict[str, Any]] | None],
     generate_dv_fn: Callable[[str], bool] | None = None,
     only_services: Iterable[str] | None = None,
-    track_label_fn: Callable[[dict[str, Any]], str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute the winning service per season using quality-first, then priority ranking."""
     allowed = (
@@ -1231,7 +1026,7 @@ def compute_season_winners(
         and (allowed is None or str(row.get("service") or "") in allowed)
     ]
 
-    needs_hybrid_dv = _ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
+    needs_hybrid_dv = quality.ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
     dv_cache: dict[str, bool] = {}
 
     def _gen_dv(tag: str) -> bool:
@@ -1260,16 +1055,13 @@ def compute_season_winners(
             if not isinstance(season_info, Mapping):
                 continue
             tag = str(row.get("service") or "")
-            quality = season_info.get("quality")
-            step, track, video_label = _evaluate_season_quality(
-                quality if isinstance(quality, Mapping) else None,
+            season_quality = season_info.get("quality")
+            step, track, video_label = quality.evaluate_season_quality(
+                season_quality if isinstance(season_quality, Mapping) else None,
                 ladder=ladder,
                 generate_dv=_gen_dv(tag),
-                eq_height_fn=eq_height_fn,
-                climb_fn=climb_fn,
-                track_label_fn=track_label_fn,
             )
-            audio_label = str(quality.get("audio") or "") if isinstance(quality, Mapping) else ""
+            audio_label = str(season_quality.get("audio") or "") if isinstance(season_quality, Mapping) else ""
             candidates.append(
                 {
                     "service": tag,
@@ -1291,7 +1083,6 @@ def compute_season_winners(
             ladder=ladder,
             show=show,
             config=config,
-            eq_height_fn=eq_height_fn,
         )
         winner = ranked[0]
         if len(ranked) == 1:
@@ -1358,14 +1149,11 @@ def recompute_availability_view(
     ladder: Mapping[str, Any] | None,
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,
-    eq_height_fn: Callable[[dict[str, Any]], int],
-    climb_fn: Callable[[dict[str, Any], list[dict[str, Any]], bool], tuple[int, dict[str, Any]] | None],
     generate_dv_fn: Callable[[str], bool] | None = None,
-    track_label_fn: Callable[[dict[str, Any]], str] | None = None,
 ) -> dict[str, Any]:
     """Recompute sorted service rows, active ladder steps, winners, and configured winners without probing."""
     attached_tags = {str(src["service"]) for src in sources.series_sources(show) if src.get("service")}
-    needs_hybrid_dv = _ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
+    needs_hybrid_dv = quality.ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
     dv_cache: dict[str, bool] = {}
 
     def _gen_dv(tag: str) -> bool:
@@ -1392,23 +1180,20 @@ def recompute_availability_view(
                 if not isinstance(season_info, Mapping):
                     rebuilt_seasons[str(season_key)] = season_info
                     continue
-                quality = season_info.get("quality")
-                if isinstance(quality, Mapping):
-                    step, matched_track, _ = _evaluate_season_quality(
-                        quality,
+                season_quality = season_info.get("quality")
+                if isinstance(season_quality, Mapping):
+                    step, matched_track, _ = quality.evaluate_season_quality(
+                        season_quality,
                         ladder=ladder,
                         generate_dv=_gen_dv(tag),
-                        eq_height_fn=eq_height_fn,
-                        climb_fn=climb_fn,
-                        track_label_fn=track_label_fn,
                     )
                     updated_quality = {
-                        **dict(quality),
+                        **dict(season_quality),
                         "step": step,
-                        "matched_track": _compact_video_track(matched_track)
+                        "matched_track": quality.compact_video_track(matched_track)
                         if step is not None and matched_track is not None
                         else None,
-                        "matched_video": _format_track_label(matched_track, eq_height_fn, track_label_fn)
+                        "matched_video": quality.track_label(matched_track)
                         if step is not None and matched_track is not None
                         else "",
                     }
@@ -1424,10 +1209,7 @@ def recompute_availability_view(
         ladder=ladder,
         show=show,
         config=config,
-        eq_height_fn=eq_height_fn,
-        climb_fn=climb_fn,
         generate_dv_fn=generate_dv_fn,
-        track_label_fn=track_label_fn,
     )
     configured_winners = (
         compute_season_winners(
@@ -1435,11 +1217,8 @@ def recompute_availability_view(
             ladder=ladder,
             show=show,
             config=config,
-            eq_height_fn=eq_height_fn,
-            climb_fn=climb_fn,
             generate_dv_fn=generate_dv_fn,
             only_services=attached_tags,
-            track_label_fn=track_label_fn,
         )
         if attached_tags
         else {}
@@ -1464,9 +1243,6 @@ def probe_series_availability(
     list_titles_fn: Callable[[dict[str, Any]], Sequence[Mapping[str, Any]]],
     list_tracks_fn: Callable[[dict[str, Any], str], Sequence[Mapping[str, Any]]],
     title_key_fn: Callable[[str], str],
-    eq_height_fn: Callable[[dict[str, Any]], int],
-    climb_fn: Callable[[dict[str, Any], list[dict[str, Any]], bool], tuple[int, dict[str, Any]] | None],
-    track_label_fn: Callable[[dict[str, Any]], str],
     generate_dv_fn: Callable[[str], bool] | None = None,
     sanitize_error_fn: Callable[[Exception], str] | None = None,
     service_name_fn: Callable[[Mapping[str, Any]], str] | None = None,
@@ -1481,7 +1257,7 @@ def probe_series_availability(
 ) -> dict[str, Any]:
     """Probe configured services in parallel and compute sorted rows plus per-season winners."""
     existing_by_tag = attached_source_by_service(sources.series_sources(show))
-    needs_hybrid_dv = _ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
+    needs_hybrid_dv = quality.ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
     probe_now = _coerce_utc(now)
 
     def _probe_one(svc: Mapping[str, Any]) -> dict[str, Any]:
@@ -1507,9 +1283,6 @@ def probe_series_availability(
                 list_titles_fn=list_titles_fn,
                 list_tracks_fn=list_tracks_fn,
                 title_key_fn=title_key_fn,
-                eq_height_fn=eq_height_fn,
-                climb_fn=climb_fn,
-                track_label_fn=track_label_fn,
                 sanitize_error_fn=sanitize_error_fn,
                 service_name_fn=service_name_fn,
                 cached_row=cached_rows.get(tag) if cached_rows else None,
@@ -1534,10 +1307,7 @@ def probe_series_availability(
         ladder=ladder,
         show=show,
         config=config,
-        eq_height_fn=eq_height_fn,
-        climb_fn=climb_fn,
         generate_dv_fn=generate_dv_fn,
-        track_label_fn=track_label_fn,
     )
     return {
         "tvdb_id": serie.get("tvdbId"),

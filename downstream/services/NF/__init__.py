@@ -35,6 +35,7 @@ from downstream.services._common import retry_log_filter  # noqa: F401
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
+    cookie_dict,
     optional_https_url,
     service_default,
     optional_string,
@@ -62,6 +63,8 @@ Number = int | float
 GRAPHQL_PERSISTED_QUERY_ID = "a55510de-dd9d-4698-929b-05d6579e6496"
 GRAPHQL_PERSISTED_QUERY_VERSION = 102
 GRAPHQL_QUERY_ID_CACHE_KEY = "graphql_search_query_id"
+NETFLIX_COOKIE_DOMAINS = ("netflix.com",)
+AKIRA_BUNDLE_DOMAINS = ("nflxext.com", "netflix.com")
 SEARCH_VIDEO_ENTITY_KINDS = ["MOVIE", "SHOW", "EPISODE", "SEASON", "SUPPLEMENTAL", "SPORT_EVENT"]
 SEARCH_ARTWORK_PARAMS: JsonObject = {
     "artworkType": "SDP",
@@ -346,7 +349,7 @@ class NF(Service):
         self.observe_authentication(
             AuthenticationObservation(AuthenticationState.READY, available_methods=self.AUTH_METHODS)
         )
-        cookie_values = self.session.cookies.get_dict()
+        cookie_values = cookie_dict(self.session.cookies, domains=NETFLIX_COOKIE_DOMAINS)
         netflix_id = cookie_values.get("NetflixId")
         secure_netflix_id = cookie_values.get("SecureNetflixId")
         has_cookies = bool(netflix_id and secure_netflix_id)
@@ -552,7 +555,7 @@ class NF(Service):
         # return Netflix's own related rows — exactly what the website shows for that query.
         # Only the first gallery page (48 titles) is read; deeper pages are client-side
         # fetch-more calls and add nothing for an exact-title auto-match.
-        cookie_names = {cookie.name for cookie in self.session.cookies}
+        cookie_names = set(cookie_dict(self.session.cookies, domains=NETFLIX_COOKIE_DOMAINS))
         if isinstance(self._playback, AndroidPlayback) or not {"NetflixId", "SecureNetflixId"} <= cookie_names:
             # The member GraphQL gateway needs both web cookies and does not accept the
             # Android session, whose login can leave cookies behind — fail loudly instead
@@ -662,10 +665,20 @@ class NF(Service):
         """Recover the live SearchPageQueryResults ID from the deployed web bundle."""
         browse = endpoint_url(self.config, "browse")
         html = self._fetch_text(browse)
-        bundle_match = re.search(r"https://[^\"\s]+/akiraClient\.[a-f0-9]+\.js", html)
-        if not bundle_match:
+        matches = list(re.finditer(r"https://[^\"\s]+/akiraClient\.[a-f0-9]+\.js", html))
+        if not matches:
             raise ValueError("Netflix browse page did not reference the web client bundle")
-        bundle = self._fetch_text(bundle_match.group(0))
+        bundle_url = next(
+            (
+                match.group(0)
+                for match in matches
+                if parse_secure_url(match.group(0), domains=AKIRA_BUNDLE_DOMAINS) is not None
+            ),
+            None,
+        )
+        if bundle_url is None:
+            raise ValueError("Netflix browse page referenced an untrusted web client bundle host")
+        bundle = self._fetch_text(bundle_url, allow_redirects=False, allowed_domains=AKIRA_BUNDLE_DOMAINS)
         id_match = re.search(r'SearchPageQueryResultsDocument\s*=\s*\{__meta__:\{q:"([0-9a-f-]{36})"\}', bundle)
         if not id_match:
             raise ValueError("Netflix web client bundle did not contain the search query ID")
@@ -677,8 +690,25 @@ class NF(Service):
             cache.get(GRAPHQL_QUERY_ID_CACHE_KEY).set(query_id, expiration=7 * 24 * 60 * 60)
         return query_id
 
-    def _fetch_text(self, url: str) -> str:
-        response = self.session.get(url)
+    def _fetch_text(
+        self,
+        url: str,
+        *,
+        allow_redirects: bool = True,
+        allowed_domains: tuple[str, ...] | None = None,
+    ) -> str:
+        kwargs: dict[str, object] = {} if allow_redirects else {"allow_redirects": False}
+        response = self.session.get(url, **kwargs)
+        if not allow_redirects and 300 <= getattr(response, "status_code", 200) < 400:
+            raise ValueError(f"Netflix refused redirect while fetching web client bundle (HTTP {response.status_code})")
+        final_url = getattr(response, "url", None)
+        if (
+            allowed_domains is not None
+            and isinstance(final_url, str)
+            and final_url
+            and parse_secure_url(final_url, domains=allowed_domains) is None
+        ):
+            raise ValueError("Netflix web client bundle resolved to an untrusted host")
         response.raise_for_status()
         return response.text
 
@@ -758,8 +788,12 @@ class NF(Service):
         links = require_object(manifest.get("links"), "manifest links")
         license_link = require_object(links.get("license"), "licence link")
         license_url = require_string(license_link.get("href"), "licence URL")
-        self._add_video_tracks(tracks, manifest, original_language, license_url)
-        self._add_audio_tracks(tracks, manifest, original_language, license_url)
+        v4_xid = optional_string(manifest.get("_v4_xid"))
+        license_data: JsonObject = {"license_url": license_url}
+        if v4_xid is not None:
+            license_data["v4_xid"] = v4_xid
+        self._add_video_tracks(tracks, manifest, original_language, license_data)
+        self._add_audio_tracks(tracks, manifest, original_language, license_data)
         self._add_subtitle_tracks(tracks, manifest, original_language)
         return tracks
 
@@ -768,7 +802,7 @@ class NF(Service):
         tracks: Tracks,
         manifest: JsonObject,
         original_language: Language,
-        license_url: str,
+        license_data: JsonObject,
     ) -> None:
         video_groups = require_list(manifest.get("video_tracks"), "video tracks")
         if not video_groups:
@@ -812,7 +846,7 @@ class NF(Service):
                             if playready_pssh is not None
                             else [Widevine(pssh=pssh, kid=require_string(stream.get("drmHeaderId"), "DRM key ID"))]
                         ),
-                        data={"license_url": license_url},
+                        data=dict(license_data),
                         needs_repack=True,
                         session=self.session,
                     )
@@ -823,7 +857,7 @@ class NF(Service):
         tracks: Tracks,
         manifest: JsonObject,
         original_language: Language,
-        license_url: str,
+        license_data: JsonObject,
     ) -> None:
         for audio_value in require_list(manifest.get("audio_tracks"), "audio tracks"):
             audio = require_object(audio_value, "audio track")
@@ -846,7 +880,7 @@ class NF(Service):
                         descriptive=str(audio.get("rawTrackType", "")).lower() == "assistive",
                         name="Original" if language.language == original_language.language else None,
                         joc=6 if "atmos" in profile else None,
-                        data={"license_url": license_url},
+                        data=dict(license_data),
                         needs_repack=True,
                         session=self.session,
                     )
@@ -938,18 +972,27 @@ class NF(Service):
         certificate = self.config.get("certificate")
         return certificate if isinstance(certificate, str) and certificate else None
 
-    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> str:
-        del title
+    def _request_track_license(self, *, challenge: bytes, track: AnyTrack) -> str:
         track_data = require_object(track.data, "track data")
         license_url = require_string(track_data.get("license_url"), "licence URL")
-        result = self._playback_client().request_license(challenge=challenge, license_url=license_url)
+        playback = self._playback_client()
+        v4_xid = optional_string(track_data.get("v4_xid"))
+        if isinstance(playback, WebPlayback) and v4_xid is not None:
+            result = playback.request_license(
+                challenge=challenge,
+                license_url=license_url,
+                xid=v4_xid,
+            )
+        else:
+            result = playback.request_license(challenge=challenge, license_url=license_url)
         return extract_license_response(result)
+
+    def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> str:
+        del title
+        return self._request_track_license(challenge=challenge, track=track)
 
     def get_playready_license(self, *, challenge: bytes | str, title: Title_T, track: AnyTrack) -> str:
         del title
-        track_data = require_object(track.data, "track data")
-        license_url = require_string(track_data.get("license_url"), "licence URL")
         # pyplayready hands back a str challenge; MSL only accepts bytes.
         challenge_bytes = challenge.encode() if isinstance(challenge, str) else challenge
-        result = self._playback_client().request_license(challenge=challenge_bytes, license_url=license_url)
-        return extract_license_response(result)
+        return self._request_track_license(challenge=challenge_bytes, track=track)

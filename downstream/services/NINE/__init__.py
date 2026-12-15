@@ -29,6 +29,7 @@ from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
     optional_https_url,
+    parse_secure_url,
     make_search_result,
     with_artwork,
 )
@@ -90,6 +91,7 @@ class NINE(Service):
         self.title = title
         self._chapters: dict[str, Chapters] = {}
         self._license_urls: dict[str, str] = {}
+        self._title_license_urls: dict[str, dict[str, str]] = {}
         self._policy_key: str | None = None
         self._access_token: str | None = None
         super().__init__(ctx)
@@ -219,12 +221,13 @@ class NINE(Service):
         parsed_url = urlsplit(url)
         authenticated_request = (
             bool(access_token)
+            and parsed_url.scheme == "https"
             and parsed_url.hostname == "tv-api.9now.com.au"
             and parsed_url.path.rstrip("/") != "/v2/pages/search"
         )
         base_headers: dict[str, object] | None = None
         if access_token:
-            if parsed_url.hostname not in {"www.9now.com.au", "tv-api.9now.com.au"}:
+            if parse_secure_url(url, hosts=("www.9now.com.au", "tv-api.9now.com.au")) is None:
                 raise ValueError("Refusing to send 9Now authentication to an untrusted host")
             supplied_headers = kwargs.pop("headers", {})
             if not isinstance(supplied_headers, dict):
@@ -324,8 +327,8 @@ class NINE(Service):
     def _brightcove_config(self) -> tuple[str, str, dict[str, Any]]:
         brightcove = self._mapping(self.config.get("brightcove"), "Brightcove configuration")
         endpoints = self._mapping(self.config.get("endpoints"), "endpoint configuration")
-        account_id = self._text(brightcove.get("account_id"), "Brightcove account ID")
-        player_id = self._text(brightcove.get("player_id"), "Brightcove player ID")
+        account_id = _PAYLOAD.path_segment(brightcove.get("account_id"), "Brightcove account ID")
+        player_id = _PAYLOAD.path_segment(brightcove.get("player_id"), "Brightcove player ID")
         return account_id, player_id, endpoints
 
     def search(self) -> Generator[SearchResult, None, None]:
@@ -402,16 +405,21 @@ class NINE(Service):
         if show_match:
             return Series(self._show_episodes(show_match.group("show"), endpoints))
 
+        episode_path = "/".join(
+            _PAYLOAD.path_segment(segment, "episode path") for segment in episode_match.group("path").split("/")
+        )
         page_template = self._text(endpoints.get("page"), "page endpoint")
-        page_url = page_template.format(path=episode_match.group("path"))
+        page_url = self._https_url(page_template.format(path=episode_path), "page")
         response = self._provider_get(page_url)
         response.raise_for_status()
         return Series(self._season_episodes(self._extract_payload(response.text)))
 
     def _show_episodes(self, show: str, endpoints: dict[str, Any]) -> list[Episode]:
+        show = _PAYLOAD.path_segment(show, "show slug")
         show_template = self._text(endpoints.get("show"), "show endpoint")
         season_template = self._text(endpoints.get("season_episodes"), "season episodes endpoint")
-        response = self._provider_get(show_template.format(show=show))
+        show_url = self._https_url(show_template.format(show=show), "show")
+        response = self._provider_get(show_url)
         if response.status_code == 404:
             raise ValueError(f"9Now show not found: {show}")
         response.raise_for_status()
@@ -428,10 +436,11 @@ class NINE(Service):
             season = self._mapping(raw_season, "season data")
             if season.get("episodeCount") == 0:
                 continue
-            season_slug = self._text(season.get("slug"), "season slug")
+            season_slug = _PAYLOAD.path_segment(season.get("slug"), "season slug")
             # shortcut: reads one page of 500 episodes per season (the API cap; largest seen is 68),
             # paginate with `skip` if a season ever exceeds it.
-            season_response = self._provider_get(season_template.format(show=show, season=season_slug))
+            season_url = self._https_url(season_template.format(show=show, season=season_slug), "season episodes")
+            season_response = self._provider_get(season_url)
             season_response.raise_for_status()
             titles += self._season_episodes(
                 self._mapping(season_response.json(), "season episodes"),
@@ -531,7 +540,10 @@ class NINE(Service):
             # The policy key is account/player-scoped, not per video: fetch it
             # once and reuse it for every episode in the run.
             player_template = self._text(endpoints.get("player_config"), "player configuration endpoint")
-            player_url = player_template.format(account_id=account_id, player_id=player_id)
+            player_url = self._https_url(
+                player_template.format(account_id=account_id, player_id=player_id),
+                "player configuration",
+            )
             player_response = self.session.get(player_url)
             player_response.raise_for_status()
             player_config = self._mapping(player_response.json(), "player configuration")
@@ -540,9 +552,12 @@ class NINE(Service):
             self._policy_key = policy_key
 
         title_data = self._mapping(title.data, "title data")
-        video_id = self._text(title_data.get("brightcove_id"), "Brightcove video ID")
+        video_id = _PAYLOAD.path_segment(title_data.get("brightcove_id"), "Brightcove video ID")
         playback_template = self._text(endpoints.get("playback"), "playback endpoint")
-        playback_url = playback_template.format(account_id=account_id, video_id=video_id)
+        playback_url = self._https_url(
+            playback_template.format(account_id=account_id, video_id=video_id),
+            "playback",
+        )
         playback_response = self.session.get(
             playback_url,
             headers={"Accept": f"application/json;pk={policy_key}"},
@@ -568,12 +583,12 @@ class NINE(Service):
         )
         manifest_url = self._https_url(source.get("src"), "manifest")
 
-        self._license_urls = {}
+        license_urls: dict[str, str] = {}
         key_systems = source.get("key_systems")
         if key_systems is not None:
             for system, raw_details in self._mapping(key_systems, "DRM key systems").items():
                 details = self._mapping(raw_details, f"{system} DRM data")
-                self._license_urls[system] = self._https_url(details.get("license_url"), f"{system} licence")
+                license_urls[system] = self._https_url(details.get("license_url"), f"{system} licence")
 
         tracks = load_manifest_tracks(DASH, manifest_url, session=self.session, service="9Now", language=title.language)
         text_tracks = playback.get("text_tracks", [])
@@ -620,10 +635,32 @@ class NINE(Service):
                 warn_only=True,
             )
         self._chapters[video_id] = chapters
+        title_license_urls = self.__dict__.setdefault("_title_license_urls", {})
+        title_license_urls[video_id] = dict(license_urls)
+        self._license_urls = dict(license_urls)
         return tracks
 
-    def _request_license(self, system: str, challenge: bytes, content_type: str) -> bytes:
-        license_url = self._license_urls.get(system)
+    def _resolve_license_urls(self, title: Title_T | None) -> dict[str, str]:
+        if title is None:
+            return self._license_urls
+        title_data = getattr(title, "data", None)
+        if isinstance(title_data, dict):
+            video_id = title_data.get("brightcove_id")
+            if isinstance(video_id, str):
+                title_license_urls = self.__dict__.get("_title_license_urls")
+                if isinstance(title_license_urls, dict) and video_id in title_license_urls:
+                    return title_license_urls[video_id]
+        return {}
+
+    def _request_license(
+        self,
+        system: str,
+        challenge: bytes,
+        content_type: str,
+        *,
+        title: Title_T | None = None,
+    ) -> bytes:
+        license_url = self._resolve_license_urls(title).get(system)
         if not license_url:
             raise RuntimeError(f"9Now did not provide a {system} licence URL")
         response = self.session.post(
@@ -635,10 +672,22 @@ class NINE(Service):
         return response.content
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        return self._request_license("com.widevine.alpha", challenge, "application/octet-stream")
+        del track
+        return self._request_license(
+            "com.widevine.alpha",
+            challenge,
+            "application/octet-stream",
+            title=title,
+        )
 
     def get_playready_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
-        return self._request_license("com.microsoft.playready", challenge, "text/xml; charset=utf-8")
+        del track
+        return self._request_license(
+            "com.microsoft.playready",
+            challenge,
+            "text/xml; charset=utf-8",
+            title=title,
+        )
 
     def get_chapters(self, title: Title_T) -> Chapters:
         title_data = getattr(title, "data", None)

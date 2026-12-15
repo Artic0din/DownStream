@@ -66,7 +66,7 @@ class DevicePairing:
             # raise_for_status() puts the request URL in its message.
             raise HTTPError(f"Hayu pairing registration failed with HTTP {response.status_code}")
         payload = _object(response.json(), "pairing registration")
-        self.did = _string(payload.get("did"), "pairing device id")
+        self.did = _PAYLOAD.path_segment(payload.get("did"), "pairing device id")
         self.pin = _string(payload.get("pin"), "pairing code")
         now = time.time()
         self.clock_offset = _provider_clock_offset(response.headers.get("Date"), now)
@@ -87,10 +87,11 @@ class DevicePairing:
         remaining = self.remaining()
         if remaining <= 0:
             return None
+        did = _PAYLOAD.path_segment(self.did, "pairing device id")
         response = poll_request(
             self.session,
             "GET",
-            self.poll_url.format(did=self.did),
+            self.poll_url.format(did=did),
             service="Hayu",
             operation="pairing status",
             allow_redirects=False,

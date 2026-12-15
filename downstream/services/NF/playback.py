@@ -8,6 +8,7 @@ import math
 import re
 import secrets
 import struct
+import threading
 import time
 from dataclasses import dataclass, field
 from itertools import chain
@@ -390,6 +391,18 @@ class WebPlayback:
     # v4 cadmium flow state: issued by the manifest bootstrap, spent on the license call.
     cad_token: str | None = None
     xid: str | None = None
+    _v4_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _v4_sessions: dict[str, tuple[str, str]] = field(default_factory=dict, init=False, repr=False)
+    _v4_sessions_by_xid: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _last_v4_xid: int = field(default=0, init=False, repr=False)
+
+    def _next_v4_xid(self) -> str:
+        candidate = int(str(time.time_ns())[:18])
+        with self._v4_lock:
+            if candidate <= self._last_v4_xid:
+                candidate = self._last_v4_xid + 1
+            self._last_v4_xid = candidate
+        return str(candidate)
 
     @classmethod
     def create(
@@ -504,7 +517,7 @@ class WebPlayback:
         web flow (December 2026); the cadToken binds the session to the CDM's genuine cert,
         which is what lifts the 540p cap.
         """
-        self.xid = str(time.time_ns())[:18]
+        xid = self._next_v4_xid()
         parameters: JsonObject = {
             "type": "standard",
             "manifestVersion": "v4",
@@ -545,7 +558,7 @@ class WebPlayback:
                 }
             ],
             "showAllSubDubTracks": True,
-            "xid": self.xid,
+            "xid": xid,
         }
         application_data: JsonObject = {
             "version": 2,
@@ -557,17 +570,26 @@ class WebPlayback:
             "params": parameters,
             "common": {"drmType": "playready", "challenge": self.playready_challenge},
         }
-        self.msl.request(
-            endpoint_url(self.config, "manifest_bootstrap"),
-            params={"reqAttempt": 1, "reqName": "manifest"},
-            application_data=application_data,
-            user_auth=self.user_auth,
-        )
-        common = self.msl.last_common or {}
+        request_with_common = getattr(self.msl, "request_with_common", None)
+        if callable(request_with_common):
+            common_raw, _ = request_with_common(
+                endpoint_url(self.config, "manifest_bootstrap"),
+                params={"reqAttempt": 1, "reqName": "manifest"},
+                application_data=application_data,
+                user_auth=self.user_auth,
+            )
+            common = common_raw or {}
+        else:
+            self.msl.request(
+                endpoint_url(self.config, "manifest_bootstrap"),
+                params={"reqAttempt": 1, "reqName": "manifest"},
+                application_data=application_data,
+                user_auth=self.user_auth,
+            )
+            common = self.msl.last_common or {}
         cad_token = common.get("cadToken")
         if not isinstance(cad_token, str) or not cad_token:
             raise ValueError("Netflix did not issue a cadToken for the PlayReady manifest bootstrap")
-        self.cad_token = cad_token
         licensed_parameters: JsonObject = {
             **parameters,
             "challenges": {
@@ -596,11 +618,38 @@ class WebPlayback:
             "manifest",
         )
         translated = _v2_manifest(manifest)
+        translated["_v4_xid"] = xid
+        links = translated.get("links")
+        license_link = links.get("license") if isinstance(links, dict) else None
+        license_href = license_link.get("href") if isinstance(license_link, dict) else None
+        with self._v4_lock:
+            self._v4_sessions_by_xid[xid] = cad_token
+            if isinstance(license_href, str) and license_href:
+                self._v4_sessions[license_href] = (cad_token, xid)
+            self.cad_token = cad_token
+            self.xid = xid
         self.log.info(_format_manifest_summary(translated, requested_profiles=len(profiles)))
         return translated
 
-    def request_license(self, *, challenge: bytes, license_url: str) -> object:
-        if self.playready_challenge is not None and self.cad_token is not None and self.xid is not None:
+    def request_license(
+        self,
+        *,
+        challenge: bytes,
+        license_url: str,
+        xid: str | None = None,
+    ) -> object:
+        resolved_cad: str | None = None
+        resolved_xid: str | None = None
+        with self._v4_lock:
+            if xid is not None and xid in self._v4_sessions_by_xid:
+                resolved_cad = self._v4_sessions_by_xid[xid]
+                resolved_xid = xid
+            elif license_url in self._v4_sessions:
+                resolved_cad, resolved_xid = self._v4_sessions[license_url]
+            else:
+                resolved_cad = self.cad_token
+                resolved_xid = self.xid
+        if self.playready_challenge is not None and resolved_cad is not None and resolved_xid is not None:
             return self.msl.request(
                 endpoint_url(self.config, "license"),
                 params={"reqAttempt": 1, "reqName": "license"},
@@ -616,11 +665,11 @@ class WebPlayback:
                             "drmSessionId": "session",
                             "clientTime": int(time.time()),
                             "challengeBase64": base64.b64encode(challenge).decode(),
-                            "xid": self.xid,
+                            "xid": resolved_xid,
                         }
                     ],
                     "echo": "drmSessionId",
-                    "common": {"cadToken": self.cad_token},
+                    "common": {"cadToken": resolved_cad},
                 },
                 user_auth=self.user_auth,
             )
