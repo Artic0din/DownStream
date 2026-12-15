@@ -13404,6 +13404,66 @@ def test_sonarr_resumed_attempt_clears_stale_probe_metadata_when_omitted(tmp_pat
     assert state.expected_parts == 2
 
 
+def test_follow_job_and_reconcile_conflict_keep_reported_metadata_accurate(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    ep = episode(111, 2, 5)
+    show = {"service": "RTLP", "title": "show-1", "parts": 2}
+    run = sync.EpisodeRun(ep, show, "manual")
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="fresh-1", status="queued", created_time=""))
+    fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "service": "DSNP",
+            "parameters": {"wanted": ["S02E05"]},
+            "output_files": [],
+        },
+    )
+    sync.follow_job(fake.sync(), {"service": "DSNP", "title_id": "t1"}, run, 0)
+    assert run.card["reported_service"] == "DSNP"
+    assert run.card["reported_wanted"] == ["S02E05"]
+
+    # Starting a new attempt clears prior reported metadata so a non-terminal exit never retains stale data.
+    error_fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    error_fake.on_call("jobs.start", lambda *a, **kw: JobStarted(job_id="fresh-2", status="queued", created_time=""))
+    error_fake.fail_next("jobs.get", EngineError(APIErrorCode.NOT_FOUND, "gone"))
+    with pytest.raises(EngineError):
+        sync.follow_job(error_fake.sync(), {"service": "RTLP", "title_id": "t1"}, run, 0)
+    assert "reported_service" not in run.card
+    assert "reported_wanted" not in run.card
+
+    # AttemptConflict on a superseded attempt must not overwrite or clear the current run card metadata.
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    child = store.start_child_attempt(batch, item.id, "attempt-1").children[0]
+    conflict_run = sync.EpisodeRun(ep, show, "manual", batch=batch)
+    conflict_run.card["reported_service"] = "RTLP"
+    conflict_run.card["reported_wanted"] = ["S02E05"]
+
+    conflict_fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    conflict_fake.on_call(
+        "jobs.get",
+        lambda job_id, **kw: {
+            "status": "completed",
+            "service": "DSNP",
+            "parameters": {"wanted": ["S02E05.1"]},
+            "output_files": [],
+        },
+    )
+    sync.set_engine(conflict_fake.sync())
+    store.clear_child_attempt(batch, item.id, "attempt-1")
+    store.start_child_attempt(batch, item.id, "attempt-2")
+    with pytest.raises(jobs.AttemptConflict):
+        sync.resume_durable_attempt(conflict_run, batch, child, "")
+    assert conflict_run.card["reported_service"] == "RTLP"
+    assert conflict_run.card["reported_wanted"] == ["S02E05"]
+
+
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
     from downstream.web import jobs
 

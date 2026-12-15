@@ -276,6 +276,13 @@ def test_fake_engine_retry_enforces_and_assigns_caller_ownership():
             assert (await client.get(f"/api/download/jobs/{job_id}", headers=headers_b)).status == 404
             assert (await client.delete(f"/api/download/jobs/{job_id}", headers=headers_b)).status == 404
 
+            from downstream.downloader.core.api.errors import EngineError
+            from downstream.downloader.core.api.key_policy import KeyPolicy
+
+            with pytest.raises(EngineError) as unowned_input:
+                await fake.jobs.submit_input(job_id, "yes", policy=KeyPolicy.of("owner-b"))
+            assert unowned_input.value.code is APIErrorCode.JOB_NOT_FOUND
+
             cancelled = await client.delete(f"/api/download/jobs/{job_id}", headers=headers_a)
             assert cancelled.status == 200
 

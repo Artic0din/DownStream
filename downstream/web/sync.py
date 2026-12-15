@@ -3703,6 +3703,9 @@ def follow_job(
         trace(f"engine took it as job {job_id}")
     if run:  # what Activity's Stop button cancels; the figures, this job's from now (an ended try's: not cancelled)
         run.card["job_id"], run.card["live"] = job_id, {}
+        if not followed:
+            run.card.pop("reported_wanted", None)
+            run.card.pop("reported_service", None)
         run.save()
     last_status, line, saved = None, "", ""
     seen: dict[str, float] = {}  # serve lists only the tracks downloading now: keep the others
@@ -8102,6 +8105,8 @@ def resume_durable_attempt(
     if observed is None:
         run.finish("stopped")
         return "finished"
+    store = _coord_job_store(coord)
+    updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
     if observed.wanted:
         run.card["reported_wanted"] = list(observed.wanted)
     else:
@@ -8110,8 +8115,6 @@ def resume_durable_attempt(
         run.card["reported_service"] = observed.service
     else:
         run.card.pop("reported_service", None)
-    store = _coord_job_store(coord)
-    updated = store.reconcile_child_attempt(batch, child.id, child.attempt_job_id, observed)
     current_child = next(item for item in updated.children if item.id == child.id)
     run.attempt_generation = current_child.attempt_generation
     if current_child.attempt_generation:
