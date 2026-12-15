@@ -874,6 +874,18 @@ def test_a_download_that_failed_before_any_video_shows_failed_with_its_cause_and
 
 
 @responses.activate
+def test_an_import_radarr_may_still_be_doing_outranks_an_older_failed_download(env):
+    sync, movies, downloads, fake, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    failed_job(sync, movies, downloads, fake, cause="Licence refused")
+    movies.change_state(coord, 603, pending={"old": None, "at": time.time(), "url": URL})
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
+    movies.change_state(coord, 603, pending=None)  # Radarr refused the scan: the failure shows, with its Retry
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", "Licence refused")]
+
+
+@responses.activate
 def test_a_failed_download_is_compared_with_the_newest_thing_told_not_the_first_kind(env):
     sync, movies, downloads, fake, _ = env
     coord = sync.COORDINATOR
@@ -913,6 +925,56 @@ def test_a_failed_download_without_its_cause_still_shows_failed_until_imported_o
     for f in downloads.rglob("*.mkv"):
         f.unlink()
     assert isinstance(sync.job_store().admit(job.request), jobs.Added)  # a newer download of it runs
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
+
+
+@responses.activate
+def test_an_import_whose_poll_lost_radarr_after_it_started_shows_downloading_until_it_settles(env):
+    sync, movies, downloads, _, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    waiting_file(downloads)
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    responses.post(f"{URL}/api/v3/command", json={"id": 9}, status=201)
+    polls = {"n": 0}
+
+    def command(request):  # Radarr starts the import, then is out of reach for the next poll
+        polls["n"] += 1
+        if polls["n"] == 1:
+            return 200, {}, json.dumps({"id": 9, "status": "started"})
+        raise requests.ConnectionError("refused")
+
+    responses.add_callback(responses.GET, f"{URL}/api/v3/command/9", callback=command)
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, coord) is True
+    state = movies.read_state(coord)["603"]
+    assert state["pending"] and state["failed"]["why"]
+    # Radarr may still be importing it: downloading, not a failure to Retry
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
+
+    # past the import wait without a file: the failure stands, with its Retry
+    movies.change_state(coord, 603, pending={**state["pending"], "at": 1})
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", state["failed"]["why"])]
+
+
+@responses.activate
+def test_a_scan_radarr_refused_or_may_have_queued_shows_failed_or_downloading(env):
+    sync, movies, downloads, _, _ = env
+    coord = sync.COORDINATOR
+    radarr_list([{**MATRIX, "hasFile": False}])
+    waiting_file(downloads)
+    responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
+    refused = responses.post(f"{URL}/api/v3/command", json={"message": "Path is invalid"}, status=400)
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, coord) is True
+    state = movies.read_state(coord)["603"]
+    # Radarr queued nothing: no scan to check, the failure shown with its Retry
+    assert not state.get("pending")
+    assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("missing", state["failed"]["why"])]
+
+    responses.remove(refused)
+    responses.post(f"{URL}/api/v3/command", body=requests.Timeout("read timed out"))
+    assert movies.import_and_tell(MATRIX, entry_of(sync), downloads, URL, KEY, coord) is True
+    # Radarr may have queued the scan before the reply was lost: checked, never sent twice
+    assert movies.read_state(coord)["603"]["pending"]
     assert [(m["status"], m["why"]) for m in movies.listing(URL, KEY, coord)] == [("downloading", "")]
 
 
