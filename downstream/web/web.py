@@ -3101,6 +3101,8 @@ def check_settings(body: dict, previous: dict) -> dict:
         )
     if name and name in {i["name"] for i in settings["sonarrs"]}:
         raise web.HTTPBadRequest(text=f"Two Sonarr instances are named {name}")
+    if "service_priority" in previous:
+        settings["service_priority"] = copy.deepcopy(previous["service_priority"])
     return settings
 
 
@@ -3126,7 +3128,7 @@ async def hide_series(request):
 
 
 async def movie_list(request):
-    """Radarr's movies, with where each stands and its setup here; radarr false when no Radarr is set up (#132)."""
+    """Radarr's movies, with where each stands, its preferences and its last search; radarr false when no Radarr is set up (#132)."""
     coord = _coordinator(request)
     url, key = movies.radarr_setup(coord)
     if not url:
@@ -3134,7 +3136,7 @@ async def movie_list(request):
     # ended: read before Radarr is asked, so an import that ends while it answers still differs from the stream (#257)
     ended = movies.imports_ended
     try:
-        found = await _run_ui_sync(movies.listing, url, key, coord)
+        found = await asyncio.to_thread(movies.listing, url, key, coord)
     except (requests.RequestException, ValueError) as e:
         raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
     return web.json_response({"radarr": True, "movies": found, "ended": ended})
@@ -3154,15 +3156,10 @@ def movie_language(code) -> bool:
     return bool(MOVIE_LANGUAGE.fullmatch(tag)) and langcodes.tag_is_valid(tag) and not tag.lower().startswith("und")
 
 
-def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int) -> dict:
-    """A movie's setup from the page, each value checked (400 on the first bad one)."""
+def checked_movie(body: dict, ladders: list[dict], tmdb: int) -> dict:
+    """A movie's preferences from the page, each value checked (400 on the first bad one)."""
     where = f"movie {tmdb}"
-    service, title = str(body.get("service") or "").strip(), str(body.get("title") or "").strip()
-    if service:
-        check_service(service, known, where)
-    if title.startswith("-"):
-        raise web.HTTPBadRequest(text=f"The URL of {where} cannot start with '-'")
-    setup: dict = {"service": service, "title": title, "ladder": check_ladder_name(body.get("ladder"), ladders, where)}
+    setup: dict = {"ladder": check_ladder_name(body.get("ladder"), ladders, where)}
     for name in ("audio", "subtitles"):
         given = body.get(name) or []
         codes = [c for c in re.split(r"[,\s]+", given) if c] if isinstance(given, str) else given
@@ -3171,22 +3168,19 @@ def checked_movie(body: dict, known: dict | None, ladders: list[dict], tmdb: int
                 text=f"The {name} languages of {where} must be codes like en, fr (-es leaves one out)"
             )
         setup[name] = list(dict.fromkeys(codes))
-    setup.update({flag: True for flag in ("hold", "skip") if body.get(flag) is True})
     return movies.setup_of(setup)
 
 
 async def save_movie(request):
-    """A movie's service, page, ladder, languages, hold and skip: saved at once; its options stay as config.yaml has
-    them."""
+    """A movie's ladder and languages: saved at once; its options stay as config.yaml has them."""
     if not (tmdb := int(request.match_info["tmdb"])):
         raise web.HTTPBadRequest(text="A movie's TMDB id is a number above 0")
     body, coord = await json_object(request), _coordinator(request)
-    known = await _run_ui_sync(_known_services_for_coord, coord)
 
     def _apply() -> dict:
         with _coord_config_lock(coord):  # not between a Save's read and its write
             config = _coord_read_config(coord)
-            setup = checked_movie(body, known, config.get("quality_ladders") or [], tmdb)
+            setup = checked_movie(body, config.get("quality_ladders") or [], tmdb)
             films, kept = dict(config.get("movies") or {}), {}  # a key that is no TMDB id stays as it is
             for same in [k for k in films if str(k) == str(tmdb)]:  # 603 and '603' are one film: merged, none lost
                 if isinstance(old := films.pop(same), dict):
@@ -3200,49 +3194,48 @@ async def save_movie(request):
     return web.json_response(await asyncio.to_thread(_apply))
 
 
-async def download_movie(request):
-    """A movie downloaded now, or retried: matched again, a stop or a miss forgotten."""
+async def _movie_call(work: Callable[..., object], *args: object, **kwargs: object):
+    """A movie's search or download run off the event loop, what stopped it told as the page shows it."""
     try:
-        await _run_ui_sync(movies.download_now, int(request.match_info["tmdb"]), _coordinator(request))
+        return await _run_ui_sync(work, *args, **kwargs)
     except movies.NotNow as e:
         raise web.HTTPConflict(text=str(e))
     except sonarr_sync.Unmatched as e:
-        raise web.HTTPBadRequest(text=str(e))
-    except (requests.RequestException, ValueError) as e:
+        raise web.HTTPBadRequest(text=no_credentials(e))
+    except (requests.RequestException, radarr.RadarrProtocolError, radarr.RadarrKeyError) as e:
         raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
+    except ValueError as e:  # no step of the ladder fits any more, or an option of config.yaml is wrong: not Radarr's
+        raise web.HTTPBadRequest(text=no_credentials(e))
     except (EngineError, sonarr_sync.JobFailed, jobs.JobStoreError, OSError) as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
+
+
+async def search_movie(request):
+    """A movie looked for now on every service set up: the matches, best first, and the services that failed."""
+    report = await _movie_call(movies.search_movie, int(request.match_info["tmdb"]), _coordinator(request))
+    return web.json_response(report.to_public())
+
+
+async def download_movie(request):
+    """A movie downloaded now: from the {service, title} picked, else from its best match. A file that waits for
+    Radarr's import is handed to it again instead."""
+    body = await json_object(request) if request.can_read_body else {}
+    tmdb, coord = int(request.match_info["tmdb"]), _coordinator(request)
+    service, title = (str(body.get(k) or "").strip() for k in ("service", "title"))
+    if service:
+        known = await _run_ui_sync(_known_services_for_coord, coord)
+        if known is not None and service not in known:
+            with sonarr_sync.on_coordinator(coord):
+                cfg = _coord_read_config(coord)
+                if sonarr_sync.configured_worker_for_service(service, cfg, coordinator=coord):
+                    known = None
+        check_service(service, known, f"movie {tmdb}")
+    if title and not movies.safe_locator(title):
+        raise web.HTTPBadRequest(text=f"The title of movie {tmdb} is not valid")
+    if title and not service:
+        raise web.HTTPBadRequest(text="Pick the service this title is on")
+    await _movie_call(movies.download_now, tmdb, coord, service=service or None, title=title or None)
     return web.json_response({"queued": True})
-
-
-async def movie_quality(request):
-    """Best video and audio available on the movie's service, cached 7 days per setup."""
-    raw = await request.read()
-    if raw.strip():
-        try:
-            body = json.loads(raw)
-        except ValueError:
-            body = None
-        if not isinstance(body, dict):
-            raise web.HTTPBadRequest(text="Send a JSON object")
-    else:
-        body = {}
-    try:
-        result = await _run_ui_sync(
-            movies.probe_quality,
-            int(request.match_info["tmdb"]),
-            _coordinator(request),
-            refresh=bool(body.get("refresh")),
-        )
-    except movies.NotNow as e:
-        raise web.HTTPConflict(text=str(e))
-    except sonarr_sync.Unmatched as e:
-        raise web.HTTPBadRequest(text=str(e))
-    except (requests.RequestException, ValueError) as e:
-        raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
-    except (EngineError, sonarr_sync.JobFailed, OSError) as e:
-        raise web.HTTPBadGateway(text=no_credentials(e))
-    return web.json_response(result)
 
 
 async def test_notification(request):
@@ -9575,6 +9568,7 @@ def keep_service_list(
     expected_checked: str | None = None,
     qualities_patch: dict | None = None,
     qualities_started: int = 0,
+    advance_checked: bool = True,
 ) -> str | None:
     """The listing, each season's best quality there (season_qualities) and the seasons found on other services
     (seasons_elsewhere): a listing without them keeps the last ones for the same service and URL."""
@@ -9605,10 +9599,11 @@ def keep_service_list(
                 applied = True
             if not applied:
                 return was.get("checked")
+            checked_at = now if (advance_checked or not was.get("qualities_checked")) else was["qualities_checked"]
             lists[str(tvdb)] = {
                 **was,
                 "qualities": merged_q,
-                "qualities_checked": now,
+                "qualities_checked": checked_at,
                 **({"qualities_at": q_at} if q_at else {}),
             }
             write_atomic(lists_path, json.dumps(lists))
@@ -9650,6 +9645,7 @@ def keep_service_list(
                         prev_t = q_at.get(k, 0)
                         if not (isinstance(prev_t, int) and qualities_started < prev_t <= now_ns):
                             merged_q.pop(k, None)
+                            q_at[k] = qualities_started
                 kept.update(qualities=merged_q, qualities_checked=now, **({"qualities_at": q_at} if q_at else {}))
             else:
                 kept.update(qualities=qualities, qualities_checked=now)
@@ -9776,6 +9772,7 @@ def season_qualities(
     seasons: set[int] | None = None,
     pause: float | None = None,
     outcomes: dict[str, str] | None = None,
+    partial: dict[str, dict] | None = None,
 ) -> dict | None:
     """Each season's best video and audio on the service, {season: {"video", "audio"}}: the tracks of its latest
     episode the listing found, one list-tracks a season (a login each), as a service has a season in one quality.
@@ -9803,19 +9800,22 @@ def season_qualities(
     for season, e in sorted(latest.items()):
         page = sonarr_sync.season_page(show, season)
         try:
+            worker_name, worker_engine = sonarr_sync.resolve_worker(str(page["service"]), config)
+            dl_kwargs = {"engine": worker_engine} if worker_name else {}
             request = sonarr_sync.download_request(
                 page,
                 config,
                 available[str(e["id"])]["service"],
                 sonarr_sync.episode_folder({**e, "series": serie}),
+                **dl_kwargs,
             )
             if request.get("remote"):
                 if outcomes is not None:
                     outcomes[str(season)] = "remote"
                 continue  # a --remote download lists no tracks
             asked += 1
-            parts = sonarr_sync.list_tracks(page, config, request, EVERY_TRACK)
-        except (EngineError, ValueError) as err:
+            parts = sonarr_sync.list_tracks(page, config, request, EVERY_TRACK, **dl_kwargs)
+        except (EngineError, ValueError, sonarr_sync.JobFailed) as err:
             if getattr(err, "retry_after", 0):
                 raise  # serve's limit: the pass stops (refresh_service_lists)
             print(
@@ -9831,9 +9831,12 @@ def season_qualities(
         finally:
             if wait > 0:
                 time.sleep(wait)
+        summary = sonarr_sync.summarize_tracks(parts) or {"video": "", "audio": ""}
         if outcomes is not None:
             outcomes[str(season)] = "ok"
-        out[str(season)] = sonarr_sync.summarize_tracks(parts) or {"video": "", "audio": ""}
+        if partial is not None:
+            partial[str(season)] = summary
+        out[str(season)] = summary
     return None if asked and failed == asked else out
 
 
@@ -10259,41 +10262,63 @@ async def probe_qualities(request):
         if to_probe:
             qualities_started = time.time_ns()
             outcomes: dict[str, str] = {}
-            probed = season_qualities(
-                show,
-                {"id": series_id, "tvdbId": tvdb or 0, "title": title},
-                found,
-                before=None,
-                seasons=to_probe,
-                pause=0.0,
-                outcomes=outcomes,
-            )
-            patch: dict[str, dict | None] = {}
-            for season_key, state in outcomes.items():
-                if state == "ok" and probed is not None and season_key in probed:
-                    patch[season_key] = probed[season_key]
-                elif state == "remote":
-                    patch[season_key] = None
+            partial: dict[str, dict] = {}
+            full_refresh = refresh and requested_seasons is None and to_probe >= listed_seasons
+
+            def _build_patch() -> dict[str, dict | None]:
+                p: dict[str, dict | None] = {}
+                for season_key, state in outcomes.items():
+                    if state == "ok" and season_key in partial:
+                        p[season_key] = partial[season_key]
+                    elif state == "remote":
+                        p[season_key] = None
+                return p
+
+            try:
+                season_qualities(
+                    show,
+                    {"id": series_id, "tvdbId": tvdb or 0, "title": title},
+                    found,
+                    before=None,
+                    seasons=to_probe,
+                    pause=0.0,
+                    outcomes=outcomes,
+                    partial=partial,
+                )
+            except EngineError:
+                if persistable and tvdb and not inst and (done_patch := _build_patch()):
+                    keep_service_list(
+                        tvdb,
+                        show,
+                        found,
+                        qualities_patch=done_patch,
+                        qualities_started=qualities_started,
+                        advance_checked=False,
+                    )
+                raise
+            patch = _build_patch()
             if patch:
                 for k, v in patch.items():
                     if v is None:
                         merged.pop(k, None)
                     else:
                         merged[k] = v
-                qualities_checked = datetime.now(timezone.utc).isoformat()
+                if full_refresh or not qualities_checked:
+                    qualities_checked = datetime.now(timezone.utc).isoformat()
                 if persistable and tvdb and not inst:
-                    written = keep_service_list(
+                    keep_service_list(
                         tvdb,
                         show,
                         found,
                         qualities_patch=patch,
                         qualities_started=qualities_started,
+                        advance_checked=full_refresh,
                     )
-                    if written is not None:
-                        latest_hit = read_json(lists_path, {}).get(str(tvdb)) or {}
-                        if same_listing(latest_hit, show):
-                            merged = dict(latest_hit.get("qualities") or {})
-                            qualities_checked = latest_hit.get("qualities_checked") or qualities_checked
+            if persistable and tvdb and not inst:
+                latest_hit = read_json(lists_path, {}).get(str(tvdb)) or {}
+                if same_listing(latest_hit, show):
+                    merged = dict(latest_hit.get("qualities") or {})
+                    qualities_checked = latest_hit.get("qualities_checked") or qualities_checked
         return {
             "qualities": merged,
             "qualities_checked": qualities_checked,
@@ -15302,8 +15327,8 @@ UI_ROUTES = [
     web.post("/api/hidden", hide_series),
     web.get("/api/movies", movie_list),
     web.put(r"/api/movies/{tmdb:\d{1,9}}", save_movie),
+    web.post(r"/api/movies/{tmdb:\d{1,9}}/search", search_movie),
     web.post(r"/api/movies/{tmdb:\d{1,9}}/download", download_movie),
-    web.post(r"/api/movies/{tmdb:\d{1,9}}/quality", movie_quality),
     web.post("/api/notifications/test", test_notification),
     web.get("/api/notifications/sent", sent_notifications),
     web.post("/api/sync", start_sync),

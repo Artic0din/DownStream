@@ -23954,3 +23954,89 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
         "3": {"video": "720p AVC SDR", "audio": ""},
     }
     assert after_older["2"] == {"video": "2160p HEVC DV", "audio": ""}
+
+
+def test_season_qualities_uses_configured_worker_and_preserves_partial_results_on_rate_limit(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+    from downstream.downloader.core.engine import TrackList
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    show = {"service": "ATVP", "title": "show-w"}
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("pw"), "secret": "s"},
+            "series": {11: show},
+        }
+    )
+    eps = [
+        {"id": 111, "seasonNumber": 1, "episodeNumber": 1, "title": "E1"},
+        {"id": 112, "seasonNumber": 2, "episodeNumber": 1, "title": "E2"},
+    ]
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **q: eps if path == "episode" else {})
+    monkeypatch.setattr(sync, "sonarr_series", lambda ids=None: {11: {"id": 9, "tvdbId": 11, "title": "ShowW"}})
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+
+    worker_calls: list[object] = []
+    worker_fake = FakeEngine(services=[{"tag": "ATVP", "cli_params": []}])
+
+    def _worker_tracks(service, title_id, *, wanted=None, **kw):
+        worker_calls.append(wanted)
+        if wanted == ["S02E01"]:
+            err = _engine_error("limited")
+            err.retry_after = 30
+            raise err
+        return TrackList(
+            raw={
+                "episodes": [
+                    {
+                        "video": [{"height": 2160, "codec": "HEVC", "range": "DV", "bitrate": 15_000_000}],
+                        "audio": [{"codec_display": "EC3", "channels": "5.1", "atmos": True}],
+                    }
+                ]
+            }
+        )
+
+    worker_fake.on_call("catalogue.list_tracks", _worker_tracks)
+    worker_eng = worker_fake.sync()
+    monkeypatch.setattr(sync, "resolve_worker", lambda service, config=None, **kw: ("remote-w", worker_eng))
+
+    web.keep_service_list(
+        11,
+        show,
+        {
+            "available": {"111": {"service": "S01E01"}, "112": {"service": "S02E01"}},
+            "titles": [{"key": "S01E01"}, {"key": "S02E01"}],
+        },
+        qualities={"9": {"video": "720p AVC SDR", "audio": ""}},
+    )
+    orig_checked = json.loads(web.SERVICE_LISTS.read_text())["11"]["qualities_checked"]
+
+    async def go():
+        h = {"X-DownStream": "1"}
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "pw"}, headers=h)
+            r = await client.post(
+                "/api/probe/qualities", json={"tvdbId": 11, "seriesId": 9, "title": "ShowW"}, headers=h
+            )
+            return r.status
+
+    st = asyncio.run(go())
+    assert st == 502
+    assert worker_calls == [["S01E01"], ["S02E01"]]
+    saved = json.loads(web.SERVICE_LISTS.read_text())["11"]
+    assert saved["qualities"]["1"] == {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}
+    assert saved["qualities_checked"] == orig_checked
+
+    # Refresh removal stamps qualities_at so an older patch cannot restore the removed season.
+    remove_t = web.time.time_ns() + 1000
+    web.keep_service_list(11, show, {"available": {}, "titles": []}, qualities={}, qualities_started=remove_t)
+    web.keep_service_list(
+        11,
+        show,
+        {"available": {}, "titles": []},
+        qualities_patch={"1": {"video": "480p AVC SDR", "audio": ""}},
+        qualities_started=remove_t - 500,
+    )
+    assert "1" not in json.loads(web.SERVICE_LISTS.read_text())["11"]["qualities"]
