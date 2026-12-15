@@ -68,12 +68,10 @@ export function parseRangeExpr(text, selectableEps) {
     tokens.push({ exclude, match });
   }
   const eps = selectableEps || [];
-  const res = tokens.every(t => t.exclude) ? new Set(eps.map(e => e.id)) : new Set();
-  for (const { exclude, match } of tokens) {
-    for (const e of eps) {
-      if (match(e)) exclude ? res.delete(e.id) : res.add(e.id);
-    }
-  }
+  const inc = tokens.filter(t => !t.exclude), exc = tokens.filter(t => t.exclude);
+  const res = inc.length ? new Set() : new Set(eps.map(e => e.id));
+  for (const { match } of inc) for (const e of eps) if (match(e)) res.add(e.id);
+  for (const { match } of exc) for (const e of eps) if (match(e)) res.delete(e.id);
   return res;
 }
 
@@ -99,16 +97,32 @@ export function buildTrackOptions(sel, data, { bulk = false } = {}) {
   } else {
     const v = videos.find(t => t.id === sel.video);
     if (v) {
-      if (v.height > 0) opts['--quality'] = String(v.height);
+      const normH = t => bulk ? (t.eq_height || t.height || 0) : (t.height || t.eq_height || 0);
+      const qH = normH(v);
+      if (qH > 0) opts['--quality'] = String(qH);
       if (v.codec) opts['--vcodec'] = v.codec;
       const isHybrid = sel.video === data?.defaults?.video && data?.defaults?.video_range === 'HYBRID';
       if (isHybrid) opts['--range'] = 'HYBRID';
       else if (v.range) opts['--range'] = v.range === 'HDR10P' ? 'HDR10+' : v.range;
       const peers = videos.filter(
-        t => (t.height || 0) === (v.height || 0) && (t.codec || '') === (v.codec || '') && (t.range || '') === (v.range || ''),
+        t => normH(t) === qH && (t.codec || '') === (v.codec || '') && (t.range || '') === (v.range || ''),
       );
-      if (v.bitrate > 0 && peers.some(p => (p.bitrate || 0) > v.bitrate)) {
-        if (bulk || isHybrid) opts['--vbitrate-range'] = `0-${Math.ceil(v.bitrate * 1.05)}`;
+      if (isHybrid) {
+        const hybridMax = Number(data?.defaults?.video_max_kbps) || 0;
+        if (hybridMax > 0) {
+          opts['--vbitrate-range'] = `0-${Math.round(hybridMax)}`;
+        } else if (v.bitrate > 0 && peers.some(p => (p.bitrate || 0) > v.bitrate)) {
+          const isDv = (v.range || '').toUpperCase() === 'DV';
+          const hdrSet = new Set(['HDR10', 'HDR10P', 'HDR10+', 'HLG']);
+          const comps = videos.filter(t => normH(t) === qH && (t.codec || '') === (v.codec || '')
+            && (isDv ? hdrSet.has((t.range || '').toUpperCase()) : (t.range || '').toUpperCase() === 'DV'));
+          const compBrs = comps.map(t => Number(t.bitrate) || 0).filter(b => b > 0);
+          let cap = Math.ceil(v.bitrate * 1.05);
+          if (compBrs.length && !compBrs.some(b => b <= cap)) cap = Math.ceil(Math.min(...compBrs) * 1.05);
+          if (peers.some(p => (p.bitrate || 0) > cap)) opts['--vbitrate-range'] = `0-${cap}`;
+        }
+      } else if (v.bitrate > 0 && peers.some(p => (p.bitrate || 0) > v.bitrate)) {
+        if (bulk) opts['--vbitrate-range'] = `0-${Math.ceil(v.bitrate * 1.05)}`;
         else opts['--vbitrate'] = Math.round(v.bitrate);
       }
     }
@@ -206,6 +220,8 @@ const defaultSel = d => ({
   subtitles: new Set(d?.defaults?.subtitles || []),
   chapters: Boolean(d?.defaults?.chapters),
 });
+
+const audioGroupKey = t => `${t.language || ''}|${t.codec || ''}|${t.descriptive ? '1' : '0'}`;
 
 const hasMedia = st => Boolean(st.sel.video) || st.sel.audio.size > 0 || st.sel.subtitles.size > 0;
 
@@ -471,8 +487,18 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
     }
     if (t.dataset.trkKind) {
       const kind = t.dataset.trkKind, id = t.value;
-      if (kind === 'video') st.sel.video = t.checked ? id : null;
-      else t.checked ? st.sel[kind].add(id) : st.sel[kind].delete(id);
+      if (kind === 'video') {
+        st.sel.video = t.checked ? id : null;
+      } else if (kind === 'audio' && t.checked) {
+        const list = st.data?.audio || [], picked = list.find(a => a.id === id);
+        if (picked) {
+          const gk = audioGroupKey(picked);
+          list.forEach(a => { if (a.id !== id && audioGroupKey(a) === gk) st.sel.audio.delete(a.id); });
+        }
+        st.sel.audio.add(id);
+      } else {
+        t.checked ? st.sel[kind].add(id) : st.sel[kind].delete(id);
+      }
       paint();
     }
   });
@@ -515,7 +541,13 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
     }
     if (b.matches('[data-trk-retry]')) return void probeSeasons([activeSeason], st.service, '[data-trk-retry], #trk-mt-video, #trk-t');
     if (b.matches('[data-trk-all]')) {
-      const pickAudio = () => filtered(st, 'audio').forEach(t => st.sel.audio.add(t.id));
+      const pickAudio = () => {
+        const used = new Set((st.data?.audio || []).filter(a => st.sel.audio.has(a.id)).map(audioGroupKey));
+        filtered(st, 'audio').forEach(t => {
+          const gk = audioGroupKey(t);
+          if (!used.has(gk)) { used.add(gk); st.sel.audio.add(t.id); }
+        });
+      };
       const pickSubs = () => filtered(st, 'subtitles').forEach(t => st.sel.subtitles.add(t.id));
       const pickVideo = () => { const v = filtered(st, 'video')[0]; if (v) st.sel.video = v.id; };
       if (activeTab === 'video') pickVideo();

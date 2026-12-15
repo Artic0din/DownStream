@@ -271,9 +271,10 @@ def test_text_search_and_status_filters_preserve_hidden_selection(downstream, tm
     expect(bar.get_by_role("status")).to_have_text("1 Selected")
     expect(bar.locator("[data-spans]")).to_have_text("S01E01")
 
-    # Bare number stays plain text search (never triggers range button).
+    # Bare number stays plain text search (never triggers range button) and hides non-matching episodes.
     search.fill("3")
     expect(page.locator("[data-apply-range]")).to_be_hidden()
+    expect(page.locator('[data-ep="1001"]')).to_be_hidden()
     expect(page.locator('[data-ep="1003"]')).to_be_visible()
     search.fill("")
 
@@ -828,7 +829,7 @@ def test_choose_tracks_capped_hybrid_single_episode_uses_vbitrate_range(downstre
     assert len(dl_requests) == 1
     assert dl_requests[0]["options"]["--range"] == "HYBRID"
     assert "--vbitrate" not in dl_requests[0]["options"]
-    assert dl_requests[0]["options"]["--vbitrate-range"] in ("0-12600", "0-14700")
+    assert dl_requests[0]["options"]["--vbitrate-range"] == "0-15000"
 
 
 def test_choose_tracks_merges_multi_season_plans_with_identical_options(downstream, tmp_path, page: Page):
@@ -863,3 +864,89 @@ def test_choose_tracks_merges_multi_season_plans_with_identical_options(downstre
     assert dl_requests[0]["episodeIds"] == [1003, 1004, 2002, 2003]
     assert dl_requests[0]["service"] == "ATVP"
     assert dl_requests[0]["bypass_ladder"] is True
+
+
+def test_review_fixes_range_exclusion_order_cropped_bulk_quality_audio_radio_and_empty_refresh(
+    downstream, tmp_path, page: Page
+):
+    server = open_episodes(downstream, tmp_path, page)
+    server.downloader.tracks_payload_by_source[("ATVP", ATVP_URL)] = {
+        "video": [
+            {"id": "v-crop-1080", "height": 960, "width": 1920, "codec": "HEVC", "range": "SDR", "bitrate": 7000},
+        ],
+        "audio": [
+            {
+                "id": "a-en-51",
+                "language": "en-US",
+                "codec": "EC3",
+                "channels": "5.1",
+                "bitrate": 640,
+                "is_original": True,
+            },
+            {
+                "id": "a-en-20",
+                "language": "en-US",
+                "codec": "EC3",
+                "channels": "2.0",
+                "bitrate": 256,
+                "is_original": True,
+            },
+            {
+                "id": "a-en-aac",
+                "language": "en-US",
+                "codec": "AAC",
+                "channels": "2.0",
+                "bitrate": 192,
+                "is_original": True,
+            },
+        ],
+        "subtitles": [{"id": "s-en", "language": "en-US", "codec": "VTT"}],
+        "chapters": [],
+    }
+
+    # 1. Exclusion placed before overlapping inclusion still excludes S01E03 (-S01E03,S01).
+    search = page.get_by_role("searchbox", name="Filter episodes or enter range")
+    search.fill("-S01E03,S01")
+    apply_btn = page.locator("[data-apply-range]")
+    expect(apply_btn).to_have_text("Select 3 matching")
+    apply_btn.click()
+    expect(page.locator('.tick[value="1003"]')).not_to_be_checked()
+    expect(page.locator('.tick[value="1004"]')).to_be_checked()
+
+    # 2. Bulk Choose Tracks uses eq_height (1080) for cropped 1920x960 and enforces single-select per audio (lang, codec, AD).
+    dl_requests: list[dict] = []
+    page.on("request", lambda r: r.url.endswith("/api/ui/download") and dl_requests.append(r.post_data_json))
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Choose Tracks").click()
+    dlg = page.get_by_role("dialog", name="Choose Tracks")
+    expect(dlg.get_by_role("tablist", name="Track type")).to_be_visible()
+    dlg.get_by_role("tab", name=re.compile(r"^Audio\b")).click()
+    expect(dlg.locator('.trk-row input[value="a-en-51"]')).to_be_checked()
+    # Checking 2.0 EC3 replaces 5.1 EC3 (same language/codec/descriptive group), while AAC stays multi-selectable.
+    dlg.locator('.trk-row input[value="a-en-20"]').check()
+    expect(dlg.locator('.trk-row input[value="a-en-20"]')).to_be_checked()
+    expect(dlg.locator('.trk-row input[value="a-en-51"]')).not_to_be_checked()
+    dlg.locator('.trk-row input[value="a-en-aac"]').check()
+    expect(dlg.locator('.trk-row input[value="a-en-20"]')).to_be_checked()
+    expect(dlg.locator('.trk-row input[value="a-en-aac"]')).to_be_checked()
+
+    dlg.get_by_role("button", name="Start Download (3)").click()
+    confirm = page.get_by_role("alertdialog")
+    expect(confirm).to_be_visible()
+    confirm.get_by_role("button", name="Download").click()
+    expect(page.locator("#live")).to_have_text("3 episodes queued")
+    assert len(dl_requests) == 2
+    for req in dl_requests:
+        assert req["options"]["--quality"] == "1080"
+        assert req["options"]["--acodec"] == "EC3,AAC"
+        assert req["options"]["--channels"] == 2
+
+    # 3. Refreshing to an empty episode list (triggered when an active run finishes) clears old rows and selection state.
+    page.locator('.tick[value="1003"]').check()
+    expect(page.get_by_role("toolbar", name="Selection").get_by_role("status")).to_have_text("1 Selected")
+    page.route(re.compile(r"/api/series/1/episodes$"), lambda route: route.fulfill(status=200, json=[]))
+    for job_id in list(server.downloader.jobs):
+        server.downloader._cancel_job(job_id)
+    expect(page.get_by_text("No Episodes in Sonarr")).to_be_visible()
+    expect(page.locator('[data-ep="1003"]')).to_have_count(0)
+    expect(page.get_by_role("toolbar", name="Selection").get_by_role("status")).to_have_text("Select Episodes")
+    expect(page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Download")).to_be_disabled()

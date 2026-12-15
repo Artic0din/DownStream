@@ -4242,11 +4242,16 @@ async def series_tracks(request):
             season_eps = [e for e in eps_list if e.get("seasonNumber") == season]
             ep = tracks.pick_representative_episode(season_eps, episode_ids_by_season.get(season), svc_available, now)
             if ep is None:
+                err_msg = (
+                    f"Requested episode IDs were not found in season {season}"
+                    if episode_ids_by_season.get(season) is not None
+                    else f"No episodes found in Sonarr for season {season}"
+                )
                 seasons_out[str(season)] = {
                     "season": season,
                     "service": svc_tag,
                     **tracks.empty_tracks_payload(),
-                    "error": f"No episodes found in Sonarr for season {season}",
+                    "error": err_msg,
                 }
                 continue
 
@@ -4326,7 +4331,14 @@ async def series_tracks(request):
                     }
                     continue
                 parts = sonarr_sync.list_tracks(page, config, req, EVERY_TRACK, **dl_kwargs)
-            except (EngineError, ValueError, KeyError, sonarr_sync.Unmatched, sonarr_sync.JobFailed) as err:
+            except (
+                EngineError,
+                ValueError,
+                KeyError,
+                sonarr_sync.Unmatched,
+                sonarr_sync.JobFailed,
+                requests.RequestException,
+            ) as err:
                 seasons_out[str(season)] = {
                     **base_meta,
                     **tracks.empty_tracks_payload(),

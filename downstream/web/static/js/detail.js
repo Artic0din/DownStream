@@ -1231,8 +1231,8 @@ function episodes(root, s, u, watch) {
       `<button class="btn sm ep-pill-btn" type="button" data-ep-filter="${k}" aria-pressed="${k === statusFilter}">${lbl} <span class="ep-fc num">0</span></button>`).join('')}
     </div></div>`;
   const refresh = () => {
-    if (!eps?.length) return syncControls();
     pruneSelected();
+    if (!eps?.length) return syncControls();
     const hasRange = currentRange() !== null;
     let totalShown = 0;
     for (const secEl of root.querySelectorAll('.ep-sec')) {
@@ -1270,15 +1270,18 @@ function episodes(root, s, u, watch) {
     eps = answer;
     if (!root.isConnected) return;
     const sig = eps.map(e => e.id).join(',');
-    if (!again) {
+    if (!eps.length) {
+      selected.clear();
+      if (!again || sig !== epSig) {
+        epSig = '';
+        paint(root, epPage(s.tvdbId, s.title, empty('series', 'No Episodes in Sonarr', 'Sonarr hasn’t listed any episodes for this series yet.')));
+      }
+    } else if (!again || !root.querySelector('.eplist')) {
       epSig = sig;
-      paint(root, epPage(s.tvdbId, s.title, !eps.length
-        ? empty('series', 'No Episodes in Sonarr', 'Sonarr hasn’t listed any episodes for this series yet.')
-        : `${barMarkup()}<div class="eplist">${buildListMarkup()}</div>`));
-    } else if (sig !== epSig && eps.length) {
+      paint(root, epPage(s.tvdbId, s.title, `${barMarkup()}<div class="eplist">${buildListMarkup()}</div>`));
+    } else if (sig !== epSig) {
       epSig = sig;
-      const listHost = root.querySelector('.eplist');
-      if (listHost) listHost.innerHTML = buildListMarkup();
+      root.querySelector('.eplist').innerHTML = buildListMarkup();
     }
     refresh();
     qt.auto();

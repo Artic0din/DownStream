@@ -906,7 +906,8 @@ def test_with_options_bypass_ladder_disables_ladder_and_accept_without_mutating_
     }
     snapshot = copy.deepcopy(saved_show)
 
-    # 1. Explicit audio + subtitle flags bypass ladder AND both language accept policies across all sources.
+    # 1. Explicit target service + bypass_ladder applies manual options only to that source,
+    #    disabling ladder and both accept policies without leaking onto other sources.
     merged = sonarr_sync.with_options(
         saved_show,
         {
@@ -917,46 +918,51 @@ def test_with_options_bypass_ladder_disables_ladder_and_accept_without_mutating_
         },
     )
     assert saved_show == snapshot
-    assert merged["ladder"] == "off"
-    assert merged["_bypass_audio_accept"] is True
-    assert merged["_bypass_subs_accept"] is True
-    assert sonarr_sync.ladder_of(merged, config) is None
-    assert sonarr_sync.series_ladder_of(merged, config) is None
-    assert sonarr_sync.accepted_audio(merged, config) == []
-    assert sonarr_sync.accepted_subs(merged, config) == []
-    for src in sources.ordered_sources(merged, config):
-        assert src["ladder"] == "off"
-        assert sonarr_sync.ladder_of(src, config) is None
-        assert sonarr_sync.accepted_audio(src, config) == []
-        assert sonarr_sync.accepted_subs(src, config) == []
+    assert merged["_strict_target_service"] == "ATVP"
+    by_svc = {src["service"]: src for src in sources.ordered_sources(merged, config)}
+    assert by_svc["ATVP"]["ladder"] == "off"
+    assert by_svc["ATVP"]["_bypass_audio_accept"] is True
+    assert by_svc["ATVP"]["_bypass_subs_accept"] is True
+    assert sonarr_sync.ladder_of(by_svc["ATVP"], config) is None
+    assert sonarr_sync.accepted_audio(by_svc["ATVP"], config) == []
+    assert sonarr_sync.accepted_subs(by_svc["ATVP"], config) == []
+    assert by_svc["ATVP"]["options"].get("--a-lang") == "ja"
+    # Non-target source (STAN) is not mutated with ATVP's manual track options or bypass flags.
+    assert by_svc["STAN"]["ladder"] == "1080p-AVC"
+    assert "--quality" not in (by_svc["STAN"].get("options") or {})
+    assert by_svc["STAN"]["options"].get("--a-lang") == "en"
+    assert "_bypass_track_defaults" not in by_svc["STAN"]
 
-    # 2. Video-only override with bypass_ladder disables ladder but preserves audio_accept and subs_accept.
-    video_only = sonarr_sync.with_options(
+    # 2. Language-less manual track pick with bypass_ladder still bypasses saved audio/subs accept policies.
+    langless = sonarr_sync.with_options(
         saved_show,
         {
             "options": {"--quality": "720", "--vcodec": "AVC"},
             "bypass_ladder": True,
         },
     )
-    assert video_only["ladder"] == "off"
-    assert "_bypass_audio_accept" not in video_only
-    assert "_bypass_subs_accept" not in video_only
-    assert sonarr_sync.ladder_of(video_only, config) is None
-    assert sonarr_sync.accepted_audio(video_only, config) == ["en"]
-    assert sonarr_sync.accepted_subs(video_only, config) == ["en"]
+    assert langless["ladder"] == "off"
+    assert langless["_bypass_audio_accept"] is True
+    assert langless["_bypass_subs_accept"] is True
+    assert sonarr_sync.ladder_of(langless, config) is None
+    assert sonarr_sync.accepted_audio(langless, config) == []
+    assert sonarr_sync.accepted_subs(langless, config) == []
+    for src in sources.ordered_sources(langless, config):
+        assert src["ladder"] == "off"
+        assert sonarr_sync.accepted_audio(src, config) == []
+        assert sonarr_sync.accepted_subs(src, config) == []
 
-    # 3. False/empty audio or subtitle flags do not bypass accept policies.
-    cleared = sonarr_sync.with_options(
+    # 3. Normal with_options without bypass_ladder preserves saved accept policies.
+    normal = sonarr_sync.with_options(
         saved_show,
         {
-            "options": {"--quality": "1080", "--no-audio": False, "--no-subs": False},
-            "bypass_ladder": True,
+            "options": {"--quality": "1080"},
         },
     )
-    assert "_bypass_audio_accept" not in cleared
-    assert "_bypass_subs_accept" not in cleared
-    assert sonarr_sync.accepted_audio(cleared, config) == ["en"]
-    assert sonarr_sync.accepted_subs(cleared, config) == ["en"]
+    assert "_bypass_audio_accept" not in normal
+    assert "_bypass_subs_accept" not in normal
+    assert sonarr_sync.accepted_audio(normal, config) == ["en"]
+    assert sonarr_sync.accepted_subs(normal, config) == ["en"]
 
 
 async def test_ui_download_bypass_ladder_validation_and_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1658,3 +1664,398 @@ async def test_plain_retry_preserves_manual_track_extra_and_service(tmp_path: Pa
         assert override_call["service"] == "ATVP"
         assert override_call["extra"]["options"] == {"--quality": "720"}
         assert "bypass_ladder" not in override_call["extra"]
+
+
+def test_review_fixes_eq_height_hybrid_cap_ladder_miss_and_selection():
+    from downstream.downloader.core.titles import Episode
+    from downstream.downloader.core.tracks import Audio, Tracks, Video
+    from downstream.downloader.core.tracks.selection import Kept, TrackSelection
+
+    # 1. Cropped 1920x960 track exposes eq_height=1080 alongside literal height=960.
+    cropped_parts = [
+        {
+            "video": [{"id": "v-crop", "height": 960, "width": 1920, "codec": "HEVC", "range": "SDR", "bitrate": 7000}],
+            "audio": [{"id": "a-en", "language": "en", "codec": "EC3", "channels": "5.1", "bitrate": 640}],
+            "subtitles": [],
+            "chapters": [],
+        }
+    ]
+    cropped = tracks.build_season_tracks(cropped_parts)
+    assert cropped["video"][0]["height"] == 960
+    assert cropped["video"][0]["eq_height"] == 1080
+
+    # 2. Capped HYBRID ladder exposes video_max_kbps=15000 and real TrackSelection keeps BOTH DV and HDR10 ingredients.
+    capped_ladder = {
+        "name": "Capped-Hybrid",
+        "steps": [{"min": 2160, "max": 2160, "codec": "HEVC", "range": "HYBRID", "max_kbps": 15000}],
+    }
+    hybrid_parts = [
+        {
+            "video": [
+                {"id": "v-dv-hi", "height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 24000},
+                {"id": "v-dv-lo", "height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 12000},
+                {"id": "v-hdr-hi", "height": 2160, "width": 3840, "codec": "HEVC", "range": "HDR10", "bitrate": 22000},
+                {"id": "v-hdr-lo", "height": 2160, "width": 3840, "codec": "HEVC", "range": "HDR10", "bitrate": 14000},
+            ],
+            "audio": [{"id": "a-en", "language": "en", "codec": "EC3", "channels": "5.1", "bitrate": 640}],
+            "subtitles": [],
+            "chapters": [],
+        }
+    ]
+    hyb = tracks.build_season_tracks(
+        hybrid_parts,
+        show={"service": "ATVP", "title": "show-1", "ladder": "Capped-Hybrid"},
+        config={"quality_ladders": [capped_ladder], "settings": {}},
+        request={},
+    )
+    assert hyb["defaults"]["video"] in ("v-dv-lo", "v-hdr-lo")
+    assert hyb["defaults"]["video_range"] == "HYBRID"
+    assert hyb["defaults"]["video_max_kbps"] == 15000
+
+    ep_title = Episode(
+        id_="ep-0001",
+        service=object,  # type: ignore[arg-type]
+        title="Show",
+        season=1,
+        number=1,
+        name="Pilot",
+        language="en",
+    )
+    ep_title.tracks = Tracks(
+        [
+            Video(
+                id_="v-dv-hi",
+                url="u1",
+                codec=Video.Codec.HEVC,
+                range_=Video.Range.DV,
+                bitrate=24_000_000,
+                width=3840,
+                height=2160,
+                language="en",
+            ),
+            Video(
+                id_="v-dv-lo",
+                url="u2",
+                codec=Video.Codec.HEVC,
+                range_=Video.Range.DV,
+                bitrate=12_000_000,
+                width=3840,
+                height=2160,
+                language="en",
+            ),
+            Video(
+                id_="v-hdr-hi",
+                url="u3",
+                codec=Video.Codec.HEVC,
+                range_=Video.Range.HDR10,
+                bitrate=22_000_000,
+                width=3840,
+                height=2160,
+                language="en",
+            ),
+            Video(
+                id_="v-hdr-lo",
+                url="u4",
+                codec=Video.Codec.HEVC,
+                range_=Video.Range.HDR10,
+                bitrate=14_000_000,
+                width=3840,
+                height=2160,
+                language="en",
+            ),
+            Audio(id_="a-en", url="a1", codec=Audio.Codec.EC3, bitrate=640_000, channels=6, language="en"),
+        ]
+    )
+    sel = TrackSelection(
+        quality=[2160],
+        vcodec=[Video.Codec.HEVC],
+        acodec=[],
+        vbitrate=None,
+        abitrate=None,
+        vbitrate_min=0,
+        vbitrate_max=hyb["defaults"]["video_max_kbps"],
+        abitrate_min=None,
+        abitrate_max=None,
+        range_=[Video.Range.HYBRID],
+        generated_dv_bases=[],
+        channels=None,
+        no_atmos=False,
+        lang=["orig"],
+        v_lang=None,
+        a_lang=["en"],
+        s_lang=None,
+        video_excl=[],
+        audio_excl=[],
+        s_lang_excl=[],
+        fsl_excl=[],
+        forced_s_lang=[],
+        require_audio=[],
+        require_video=[],
+        require_subs=[],
+        forced_subs=False,
+        forced_subs_only=False,
+        sdh_mode="in_addition",
+        exact_lang=False,
+        video_only=False,
+        audio_only=False,
+        subs_only=False,
+        chapters_only=False,
+        no_subs=True,
+        no_audio=False,
+        no_chapters=False,
+        no_video=False,
+        no_attachments=False,
+        audio_description=False,
+        audio_description_only=False,
+        worst=False,
+        best_available=False,
+        generate_dv=False,
+    )
+    outcome = sel.select(ep_title, subtitles_unsupported=False)
+    assert isinstance(outcome, Kept)
+    assert {v.id for v in outcome.tracks.videos} == {"v-dv-lo", "v-hdr-lo"}
+
+    # 3. Ladder miss or strict no-ladder miss does not fall back to unconstrained video[0].
+    four_k_only = {"name": "4K-Only", "steps": [{"min": 2160, "max": 2160, "codec": "HEVC", "range": "DV"}]}
+    miss_ladder = tracks.build_season_tracks(
+        cropped_parts,
+        show={"service": "ATVP", "title": "show-1", "ladder": "4K-Only"},
+        config={"quality_ladders": [four_k_only], "settings": {}},
+        request={},
+    )
+    assert miss_ladder["defaults"]["video"] is None
+    miss_req = tracks.build_season_tracks(
+        cropped_parts,
+        show={"service": "ATVP", "title": "show-1", "ladder": "off"},
+        config={"quality_ladders": [], "settings": {}},
+        request={"quality": [2160]},
+    )
+    assert miss_req["defaults"]["video"] is None
+    best_avail_req = tracks.build_season_tracks(
+        cropped_parts,
+        show={"service": "ATVP", "title": "show-1", "ladder": "off"},
+        config={"quality_ladders": [], "settings": {}},
+        request={"quality": [2160], "best_available": True},
+    )
+    assert best_avail_req["defaults"]["video"] == "v-crop"
+
+
+async def test_series_tracks_rejects_unpaged_season_service_invalid_ep_ids_and_isolates_request_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import requests as req_lib
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    fake = _seed_tracks_engine()
+    fake._catalogue.tracks[("STAN", "https://www.stan.com.au/watch/demo-s2")] = fake._catalogue.tracks[
+        ("STAN", "https://www.stan.com.au/watch/demo")
+    ]
+    web_mod.sonarr_sync.set_engine(fake)
+
+    password = secrets.token_hex(12)
+    cfg = web_mod.read_config()
+    cfg["auth"] = {"password": web_mod.hash_password(password), "secret": "review-tracks-secret"}
+    cfg["series"] = {
+        55555: {
+            "service": "ATVP",
+            "title": "https://tv.apple.com/show/demo",
+            "season_pages": {
+                2: {"service": "STAN", "url": "https://www.stan.com.au/watch/demo-s2", "season": 1},
+            },
+            "options": {},
+            "service_options": {},
+        },
+        77777: {
+            "service": "ATVP",
+            "title": "https://tv.apple.com/show/demo",
+            "options": {},
+            "service_options": {},
+        },
+    }
+    web_mod.write_config(cfg)
+
+    now = datetime.now(timezone.utc)
+    past = (now - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    eps_by_series = {
+        55: [
+            {"id": 501, "seasonNumber": 1, "episodeNumber": 1, "title": "S1E1", "airDateUtc": past, "runtime": 42},
+            {"id": 502, "seasonNumber": 2, "episodeNumber": 1, "title": "S2E1", "airDateUtc": past, "runtime": 42},
+        ],
+        77: [
+            {"id": 701, "seasonNumber": 1, "episodeNumber": 1, "title": "S1E1", "airDateUtc": past, "runtime": 42},
+            {"id": 702, "seasonNumber": 2, "episodeNumber": 1, "title": "S2E1", "airDateUtc": past, "runtime": 42},
+        ],
+    }
+    monkeypatch.setattr(
+        web_mod.sonarr_sync,
+        "sonarr_series",
+        lambda wanted, keep=3600: {
+            55555: {"id": 55, "tvdbId": 55555, "title": "Paged Show", "runtime": 42},
+            77777: {"id": 77, "tvdbId": 77777, "title": "NetErr Show", "runtime": 42},
+        },
+    )
+    monkeypatch.setattr(
+        web_mod.sonarr_sync,
+        "sonarr_get",
+        lambda path, **kw: eps_by_series.get(kw.get("seriesId"), []) if path == "episode" else [],
+    )
+
+    def _net_err_s1(service: str, title_id: str, *, wanted=None, options=None, remote=None, policy=None):
+        if title_id == "https://tv.apple.com/show/demo" and wanted == ["S01E01"] and service == "ATVP":
+            raise req_lib.ConnectionError("upstream reset")
+        return TrackList(raw={"episodes": _sample_parts()})
+
+    app = web_mod.build_app(
+        engine=fake,
+        register_loops=False,
+        serve_cfg={"api_secret": "review-tracks-dl"},
+        enable_docs=False,
+        enable_dashboard=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+
+    hdr = {"X-DownStream": "1"}
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.post("/api/login", json={"password": password}, headers=hdr)).status == 200
+
+        # 1. Switching Season 2 back to ATVP is rejected because Season 2 executes STAN's season_page.
+        r_paged = await client.post("/api/series/55555/tracks", json={"seasons": [2], "service": "ATVP"}, headers=hdr)
+        assert r_paged.status == 200
+        s2_err = (await r_paged.json())["seasons"]["2"]
+        assert "not configured on ATVP" in s2_err["error"]
+        assert s2_err["video"] == []
+
+        # 2. Invalid/wrong-season episodeIds return a per-season error instead of falling back to another episode.
+        r_bad_ep = await client.post(
+            "/api/series/55555/tracks", json={"seasons": [1], "episodeIds": {"1": [99999]}}, headers=hdr
+        )
+        assert r_bad_ep.status == 200
+        bad_ep_body = (await r_bad_ep.json())["seasons"]["1"]
+        assert "not found in season 1" in bad_ep_body["error"]
+        assert bad_ep_body["video"] == []
+
+        # 3. requests.RequestException on Season 1 is isolated per-season; Season 2 still returns tracks.
+        fake.on_call("catalogue.list_tracks", _net_err_s1)
+        r_net = await client.post("/api/series/77777/tracks", json={"seasons": [1, 2]}, headers=hdr)
+        assert r_net.status == 200
+        net_body = await r_net.json()
+        assert "upstream reset" in net_body["seasons"]["1"]["error"]
+        assert "error" not in net_body["seasons"]["2"]
+        assert len(net_body["seasons"]["2"]["video"]) == 3
+
+
+def test_bypass_ladder_strips_generate_dv_for_non_hybrid_and_pins_target_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    sync_mod = web_mod.sonarr_sync
+    fake = _seed_tracks_engine()
+    fake._system.config_data.dl.update({"generate_dv": True})
+    sync_mod.set_engine(fake.sync())
+    monkeypatch.setattr(sync_mod, "no_cdm", lambda tag, config=None, engine=None: "")
+    monkeypatch.setattr(sync_mod, "notify", lambda *a, **k: None)
+
+    captured_requests: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        sync_mod,
+        "run_job_retrying",
+        lambda payload, run=None, **kw: captured_requests.append(dict(payload)),
+    )
+
+    config = sync_mod.read_file()
+    config["series"] = {
+        655: {
+            "service": "ATVP",
+            "title": "https://tv.apple.com/show/demo",
+            "options": {"--generate-dv": True},
+            "service_options": {},
+            "sources": [
+                {"service": "ATVP", "title": "https://tv.apple.com/show/demo", "options": {"--generate-dv": True}},
+                {"service": "STAN", "title": "https://www.stan.com.au/watch/demo"},
+            ],
+        }
+    }
+    ep = {
+        "id": 955,
+        "seriesId": 66,
+        "seasonNumber": 1,
+        "episodeNumber": 1,
+        "title": "Pilot",
+        "hasFile": False,
+        "monitored": True,
+        "series": {"id": 66, "tvdbId": 655, "title": "GenDV Pin Show"},
+    }
+
+    # 1. Explicit HDR10+ pick strips inherited generate_dv so it does not convert to HYBRID.
+    sync_mod.sync(
+        config,
+        {},
+        [ep],
+        manual=True,
+        kind="manual",
+        service="ATVP",
+        extra={
+            "service": "ATVP",
+            "options": {
+                "--quality": "2160",
+                "--vcodec": "HEVC",
+                "--range": "HDR10+",
+                "--a-lang": "en",
+                "--no-subs": True,
+            },
+            "service_options": {},
+            "bypass_ladder": True,
+        },
+    )
+    assert len(captured_requests) == 1
+    assert captured_requests[0]["range"] == ["HDR10+"]
+    assert "generate_dv" not in captured_requests[0]
+
+    # 2. Explicit HYBRID pick preserves inherited generate_dv.
+    sync_mod.sync(
+        config,
+        {},
+        [ep],
+        manual=True,
+        kind="manual",
+        service="ATVP",
+        extra={
+            "service": "ATVP",
+            "options": {
+                "--quality": "2160",
+                "--vcodec": "HEVC",
+                "--range": "HYBRID",
+                "--a-lang": "en",
+                "--no-subs": True,
+            },
+            "service_options": {},
+            "bypass_ladder": True,
+        },
+    )
+    assert len(captured_requests) == 2
+    assert captured_requests[1]["range"] == ["HYBRID"]
+    assert captured_requests[1].get("generate_dv") is True
+
+    # 3. When target_service (ATVP) fails on a manual bypass_ladder download, sync does NOT fall back to STAN.
+    def _fail_atvp_only(service: str, title_id: str, *, wanted=None, options=None, remote=None, policy=None):
+        if service == "ATVP":
+            raise EngineError(APIErrorCode.TRACK_NOT_FOUND, "S01E01 missing on ATVP")
+        return TrackList(raw={"episodes": _sample_parts()})
+
+    fake.on_call("catalogue.list_tracks", _fail_atvp_only)
+    sync_mod.sync(
+        config,
+        {},
+        [ep],
+        manual=True,
+        kind="manual",
+        service="ATVP",
+        extra={
+            "service": "ATVP",
+            "options": {"--quality": "1080", "--vcodec": "AVC", "--a-lang": "en", "--no-subs": True},
+            "service_options": {},
+            "bypass_ladder": True,
+        },
+    )
+    assert len(captured_requests) == 2

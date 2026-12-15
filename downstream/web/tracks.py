@@ -264,6 +264,7 @@ def _normalize_video_track(
     return {
         "id": track_id,
         "height": height,
+        "eq_height": sonarr_sync.eq_height(dict(raw)) or height,
         "width": width,
         "resolution": resolution,
         "label": _video_label(height, width),
@@ -458,15 +459,15 @@ def _default_video_id(
     ladder: Mapping[str, Any] | None,
     request: Mapping[str, Any],
     parts: Sequence[Mapping[str, Any]],
-) -> tuple[str | None, str]:
+) -> tuple[str | None, str, int | None]:
     if request.get("no_video"):
-        return None, ""
+        return None, "", None
     if (request.get("audio_only") or request.get("subs_only") or request.get("chapters_only")) and not request.get(
         "video_only"
     ):
-        return None, ""
+        return None, "", None
     if not video:
-        return None, ""
+        return None, "", None
     raw_parts = [dict(p) for p in parts if isinstance(p, Mapping)]
     if isinstance(ladder, Mapping) and ladder.get("steps") and raw_parts:
         climbed = sonarr_sync.climb(dict(ladder), raw_parts, bool(request.get("generate_dv")))
@@ -474,9 +475,17 @@ def _default_video_id(
             matched_id = _match_climbed_video_id(climbed[1], video)
             if matched_id is not None:
                 step = ladder["steps"][climbed[0] - 1]
-                video_range = "HYBRID" if str(step.get("range") or "").strip().upper() == "HYBRID" else ""
-                return matched_id, video_range
-    elif raw_parts:
+                is_hybrid = str(step.get("range") or "").strip().upper() == "HYBRID"
+                video_range = "HYBRID" if is_hybrid else ""
+                raw_cap = step.get("max_kbps") if is_hybrid else None
+                cap = (
+                    int(raw_cap)
+                    if isinstance(raw_cap, (int, float)) and not isinstance(raw_cap, bool) and raw_cap > 0
+                    else None
+                )
+                return matched_id, video_range, cap
+        return None, "", None
+    if raw_parts:
         filtered = sonarr_sync._filter_parts_for_request(list(raw_parts), request)
         matched_ids = {
             mid
@@ -502,12 +511,20 @@ def _default_video_id(
                     ):
                         hybrid_ok = True
                         break
+            req_max_kbps: int | None = None
+            raw_vbr = request.get("vbitrate_range")
+            if isinstance(raw_vbr, str) and "-" in raw_vbr:
+                _, _, hi_s = raw_vbr.partition("-")
+                if hi_s.strip().isdigit() and int(hi_s.strip()) > 0:
+                    req_max_kbps = int(hi_s.strip())
             for item in video:
                 if str(item["id"]) in matched_ids:
                     item_r = sonarr_sync._norm_range_name(item.get("range"))
                     video_range = "HYBRID" if (hybrid_ok and item_r in ("DV", *sonarr_sync.HDR_BASES)) else ""
-                    return str(item["id"]), video_range
-    return str(video[0]["id"]), ""
+                    return str(item["id"]), video_range, (req_max_kbps if video_range == "HYBRID" else None)
+        if not request.get("best_available"):
+            return None, "", None
+    return str(video[0]["id"]), "", None
 
 
 def _default_audio_ids(
@@ -797,7 +814,7 @@ def compute_default_selection(
     chapters_only_blocked = bool(
         req.get("video_only") or req.get("audio_only") or req.get("subs_only")
     ) and not req.get("chapters_only")
-    default_video, video_range = _default_video_id(video, ladder, req, raw_parts)
+    default_video, video_range, video_max_kbps = _default_video_id(video, ladder, req, raw_parts)
     defaults: dict[str, Any] = {
         "video": default_video,
         "audio": _default_audio_ids(audio, ladder, req, raw_parts),
@@ -806,6 +823,8 @@ def compute_default_selection(
     }
     if video_range:
         defaults["video_range"] = video_range
+    if video_max_kbps:
+        defaults["video_max_kbps"] = video_max_kbps
     return defaults
 
 
@@ -946,9 +965,6 @@ def resolve_season_page(
             paged = sonarr_sync.season_page(src, season)
             if str(paged.get("service") or "").strip() == svc_tag:
                 return paged, src
-        for src in ordered:
-            if str(src.get("service") or "").strip() == svc_tag:
-                return dict(src), src
         paged_show = sonarr_sync.season_page(dict(show), season)
         if str(paged_show.get("service") or "").strip() == svc_tag:
             return paged_show, dict(show)
@@ -1000,13 +1016,13 @@ def pick_representative_episode(
         return None
     pool: Sequence[Mapping[str, Any]] = season_eps
     if isinstance(requested_ep_id, int) and not isinstance(requested_ep_id, bool):
-        matched = next((e for e in season_eps if e.get("id") == requested_ep_id), None)
-        if matched is not None:
-            return matched
-    elif isinstance(requested_ep_id, Sequence) and not isinstance(requested_ep_id, (str, bytes)):
+        return next((e for e in season_eps if e.get("id") == requested_ep_id), None)
+    if isinstance(requested_ep_id, Sequence) and not isinstance(requested_ep_id, (str, bytes)):
         wanted = {ep_id for ep_id in requested_ep_id if isinstance(ep_id, int) and not isinstance(ep_id, bool)}
-        selected = [e for e in season_eps if e.get("id") in wanted]
-        if selected:
+        if wanted:
+            selected = [e for e in season_eps if e.get("id") in wanted]
+            if not selected:
+                return None
             pool = selected
     aired = [e for e in pool if _episode_is_aired(e, now)]
     aired_avail = [e for e in aired if str(e.get("id")) in available]
