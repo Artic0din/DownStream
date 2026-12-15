@@ -14,7 +14,7 @@ Start the server with [`downstream-dl serve`](../../guide/cli-reference.md). By 
 
 - **Authentication.** Every request, `GET /api/health` included, requires the `X-Secret-Key` header when you configure an API key. `--no-key` disables the check entirely. See [Authentication](authentication.md).
 - **Content type.** Request bodies are JSON (`Content-Type: application/json`). All success responses are JSON unless this page documents a `204 No Content`.
-- **CORS.** Every response carries permissive CORS headers, and the server answers `OPTIONS` preflight requests automatically.
+- **CORS.** Responses emit origin-restricted CORS headers (allowing same-origin and loopback origins by default, or explicit `serve.cors_origins`), and the server answers `OPTIONS` preflight requests automatically.
 - **Compression.** JSON responses of 256 bytes or more are gzip-compressed when the client sends `Accept-Encoding: gzip`. A [slow response](remote-sessions.md#slow-responses) is not compressed.
 - **Service allowlist.** The effective allowlist for your API key filters the service-facing endpoints (the intersection of the global `serve.services` list and your per-key list). The server treats services you cannot use as unknown.
 - **Remote services.** A full-mode server can run a service through one of its own `remote_services` servers. See [Remote services relay](#remote-services-relay).

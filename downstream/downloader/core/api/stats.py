@@ -18,7 +18,7 @@ from downstream.downloader.core import __code_hash__, __version__
 from downstream.downloader.core.api.events import bus
 from downstream.downloader.core.api.key_policy import KeyPolicy, api_keys
 from downstream.downloader.core.config import config
-from downstream.downloader.core.utils.redact import redact_secrets
+from downstream.downloader.core.utils.redact import redact_query_params, redact_secrets
 
 RATE_LIMIT_WINDOW = 3600.0
 CDM_OPS = frozenset(
@@ -191,7 +191,7 @@ async def stats_middleware(request: web.Request, handler: Any) -> web.StreamResp
                 "ts": time.time(),
                 "method": request.method,
                 "action": request.path.split(f"/{session_id}", 1)[-1].strip("/") or "info",
-                "query": dict(request.query),
+                "query": redact_query_params(request.query),
                 "status": status,
                 "ms": round((time.perf_counter() - started) * 1000, 1),
                 "bytes_in": request.content_length or 0,

@@ -183,14 +183,38 @@ async def test_error_is_counted_by_service_and_logged_with_its_ref(
     assert f"Error ref {body['ref']}: SERVICE_ERROR 422 POST /fail service={counted_as}" in caplog.text
 
 
-async def test_cors_preflight_returns_headers(make_app, aiohttp_client) -> None:
+async def test_cors_preflight_returns_headers(make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    from downstream.downloader.core.config import config
+
     app = make_app(remote_only=True)
     client = await aiohttp_client(app)
-    resp = await client.options("/api/health")
-    assert resp.status == 200
-    assert resp.headers["Access-Control-Allow-Origin"] == "*"
-    assert "GET" in resp.headers["Access-Control-Allow-Methods"]
-    assert "X-Secret-Key" in resp.headers["Access-Control-Allow-Headers"]
+
+    # Disallowed cross-site origin must NOT receive Access-Control-Allow-Origin.
+    evil = await client.options("/api/health", headers={"Origin": "https://evil.example"})
+    assert evil.status == 200
+    assert "Access-Control-Allow-Origin" not in evil.headers
+    assert evil.headers.get("Vary") == "Origin"
+    assert "GET" in evil.headers["Access-Control-Allow-Methods"]
+    assert "X-Secret-Key" in evil.headers["Access-Control-Allow-Headers"]
+
+    # Requests without an Origin header still carry Vary: Origin so shared caches do not poison cross-origin calls.
+    no_origin = await client.options("/api/health")
+    assert no_origin.status == 200
+    assert "Access-Control-Allow-Origin" not in no_origin.headers
+    assert no_origin.headers.get("Vary") == "Origin"
+
+    # Localhost origin is allowed by default.
+    local = await client.options("/api/health", headers={"Origin": "http://localhost:3000"})
+    assert local.status == 200
+    assert local.headers["Access-Control-Allow-Origin"] == "http://localhost:3000"
+    assert local.headers.get("Vary") == "Origin"
+
+    # Explicit serve.cors_origins allowlist restricts origins to configured values.
+    monkeypatch.setitem(config.serve, "cors_origins", ["https://dash.example"])
+    allowed = await client.options("/api/health", headers={"Origin": "https://dash.example"})
+    assert allowed.headers["Access-Control-Allow-Origin"] == "https://dash.example"
+    blocked_local = await client.options("/api/health", headers={"Origin": "http://localhost:3000"})
+    assert "Access-Control-Allow-Origin" not in blocked_local.headers
 
 
 async def test_every_response_carries_a_generic_server_header(make_app, aiohttp_client) -> None:

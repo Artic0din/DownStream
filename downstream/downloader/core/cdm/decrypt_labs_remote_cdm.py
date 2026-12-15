@@ -92,7 +92,10 @@ class DecryptLabsRemoteCDM(HttpCdm):
                 return b""
 
             response = self._http_session.post(
-                f"{self.host}/get-request", json={**request_data, "get_cached_keys_if_exists": False}, timeout=30
+                f"{self.host}/get-request",
+                json={**request_data, "get_cached_keys_if_exists": False},
+                timeout=30,
+                allow_redirects=False,
             )
             if response.status_code == 200:
                 data = response.json()

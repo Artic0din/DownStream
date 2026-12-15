@@ -610,3 +610,80 @@ async def test_dashboard_services_carry_the_catalogue(aiohttp_client, dashboard_
     assert rows["BBB"]["state"] == "failed"
     assert rows["DDD"]["state"] == "staged" and rows["DDD"]["help"] == "How to use DDD."
     assert rows["DDD"]["geofence"] == []
+
+
+async def test_dashboard_auth_rate_limits_invalid_keys_and_respects_trusted_proxies(
+    aiohttp_client, dashboard_cfg, monkeypatch
+) -> None:
+    from downstream.downloader.core.server_runtime import make_dashboard_auth_middleware
+
+    # 1. Legacy dashboard_authentication middleware rate-limits repeated invalid keys (including non-ASCII)
+    # and ignores spoofed X-Real-IP from untrusted peers.
+    client = await aiohttp_client(make_app())
+    for i in range(5):
+        key_guess = "bad-café" if i == 0 else f"bad-{i}"
+        resp = await client.get(
+            "/api/dashboard/status",
+            headers={"X-Secret-Key": key_guess, "X-Real-IP": f"203.0.113.{i + 1}"},
+        )
+        assert resp.status == 401
+    limited = await client.get("/api/dashboard/status", headers={"X-Secret-Key": "dash-secret"})
+    assert limited.status == 429
+    assert "Retry-After" in limited.headers
+
+    # 2. Unified make_dashboard_auth_middleware scopes throttling per X-Real-IP behind configured trusted_proxies
+    # (and ignores malformed CIDR entries without discarding valid ones).
+    serve_cfg = {"dashboard": {"key": "dash-secret"}, "trusted_proxies": ["not-a-cidr", "127.0.0.1/32"]}
+    unified_app = web.Application(middlewares=[make_dashboard_auth_middleware(serve_cfg, prefix_only=True)])
+    unified_app["config"] = {"users": {}}
+    setup_routes(unified_app, remote_only=True, dashboard=True)
+    client2 = await aiohttp_client(unified_app)
+    for i in range(5):
+        resp = await client2.get(
+            "/api/dashboard/status",
+            headers={"X-Secret-Key": f"wrong-{i}", "X-Real-IP": "203.0.113.9"},
+        )
+        assert resp.status == 401
+    assert (
+        await client2.get(
+            "/api/dashboard/status",
+            headers={"X-Secret-Key": "dash-secret", "X-Real-IP": "203.0.113.9"},
+        )
+    ).status == 429
+    # Owner on another client IP behind the same reverse proxy is NOT locked out.
+    owner = await client2.get(
+        "/api/dashboard/status",
+        headers={"X-Secret-Key": "dash-secret", "X-Real-IP": "203.0.113.2"},
+    )
+    assert owner.status == 200
+
+
+async def test_stats_middleware_redacts_sensitive_query_params_in_session_actions(
+    aiohttp_client, dashboard_cfg
+) -> None:
+    from downstream.downloader.core.api.session_store import get_session_store
+
+    store = get_session_store()
+    entry = await store.create("EXAMPLE", object())
+    try:
+        app = web.Application(middlewares=[stats_middleware])
+
+        async def action(request: web.Request) -> web.Response:
+            return web.json_response({"ok": True})
+
+        app.router.add_get("/api/sessions/{session_id}/search", action)
+        client = await aiohttp_client(app)
+        resp = await client.get(
+            f"/api/sessions/{entry.session_id}/search"
+            "?token=supersecret&api_key=k123&hmac=h99&Signature=s88&sig=sg7&key=ky6&jwt=j5&session=ss4"
+            "&X-Amz-Signature=amz3&page=2&cb=https://u:pw@ex.test/a"
+        )
+        assert resp.status == 200
+        recorded = entry.actions[-1]["query"]
+        for sensitive in ("token", "api_key", "hmac", "Signature", "sig", "key", "jwt", "session", "X-Amz-Signature"):
+            assert recorded[sensitive] == "***", sensitive
+        assert recorded["page"] == "2"
+        for leaked in ("supersecret", "k123", "h99", "s88", "sg7", "ky6", "j5", "ss4", "amz3", "pw"):
+            assert leaked not in str(recorded)
+    finally:
+        await store.delete(entry.session_id)

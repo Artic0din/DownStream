@@ -424,10 +424,32 @@ def allowed_addresses(host: str, resolved: list[str]) -> list[str]:
     raise PermissionError(f"{host} resolves only to local addresses ({', '.join(resolved)})")
 
 
+INTERNAL_HOST_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".localdomain",
+    ".internal",
+    ".home.arpa",
+    ".arpa",
+    ".lan",
+    ".home",
+    ".corp",
+    ".intranet",
+    ".private",
+    ".svc",
+    ".test",
+    ".invalid",
+)
+
+
+def _is_internal_hostname(name: str) -> bool:
+    """True for single-label names and reserved/internal suffixes that must never pass unresolved to an exit proxy."""
+    return "." not in name or name.endswith(INTERNAL_HOST_SUFFIXES)
+
+
 async def check_proxied_target(host: str, port: int) -> None:
     """Refuse a target the exit proxy must not reach for the server: a malformed name, a non-public IP address,
-    or a name that resolves here only to local addresses. The proxy resolves the name itself, so a name this
-    machine cannot resolve passes."""
+    an unresolvable internal hostname, or a name that resolves here only to local addresses."""
     if not (HOSTNAME.fullmatch(host) or parse_ip(host)):
         raise PermissionError("a malformed host name")
     name = host.lower().rstrip(".")
@@ -438,6 +460,8 @@ async def check_proxied_target(host: str, port: int) -> None:
     except (OSError, UnicodeError):
         if is_ip_literal(host):
             raise PermissionError(f"{host} is not a public address") from None
+        if _is_internal_hostname(name):
+            raise PermissionError(f"{host} is an unresolvable internal host name") from None
         return
     allowed_addresses(host, [str(info[4][0]) for info in infos])
 

@@ -81,6 +81,8 @@ def host_refusal(proxy: str, resolver: Resolver = system_resolver) -> str | None
             addresses = set(resolver(host))
         except (socket.gaierror, UnicodeError):
             return f"Proxy host {sanitize_log(host)} does not resolve"
+        if not addresses:
+            return f"Proxy host {sanitize_log(host)} does not resolve"
         # shortcut: the HTTP client resolves the name again when it connects, so a name whose answer changes after
         # this check still reaches a local address; pin the checked IP into http and socks URIs (an https proxy needs
         # its name for TLS) when a client that controls its own DNS is in scope.
@@ -244,6 +246,10 @@ def admit(
     for value in (proxy, download):
         refuse_server_account_uri(service, value, server_account)
     if grant.server_proxy:
+        if not grant.local_proxy:
+            for value in (proxy, download):
+                if isinstance(value, str) and (refusal := host_refusal(value, resolver)):
+                    raise APIError(APIErrorCode.INVALID_PROXY, refusal, details={"service": service})
         return
     decide(grant, service, proxy, params.get("client_region"), no_proxy, resolver, server_account)
     if download:

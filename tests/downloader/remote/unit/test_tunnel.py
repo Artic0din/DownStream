@@ -618,6 +618,30 @@ def test_the_exit_proxy_never_carries_a_local_or_malformed_target(
     assert exit_proxy.seen == []
 
 
+@pytest.mark.parametrize(
+    "host",
+    [
+        "metadata",
+        "router.local",
+        "nas.lan",
+        "metadata.google.internal",
+        "printer.home.arpa",
+        "api.svc",
+        "service.localdomain",
+    ],
+)
+def test_the_exit_proxy_refuses_unresolvable_internal_hostnames(
+    monkeypatch: pytest.MonkeyPatch, exit_proxy: ExitServer, host: str
+) -> None:
+    async def no_resolve(self: object, h: str, port: int, **_: object) -> list:
+        raise socket.gaierror("name not resolved locally")
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", no_resolve)
+    with pytest.raises(PermissionError):
+        asyncio.run(connect_proxied(f"http://127.0.0.1:{exit_proxy.server_address[1]}", host, 80))
+    assert exit_proxy.seen == []
+
+
 def test_a_refused_connect_fails_and_never_dials_direct(
     server: str, target: int, exit_proxy: ExitServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

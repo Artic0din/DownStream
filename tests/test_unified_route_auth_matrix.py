@@ -330,8 +330,9 @@ async def test_cross_family_auth_cors_csrf_and_5xx_isolation(tmp_path: Path, mon
         )
         assert r_dl_post.status != 403
 
-        # D. CORS absent on UI and /api/v1/*, present on Downloader REST.
+        # D. CORS absent on UI and /api/v1/*, restricted on Downloader REST (no wildcard for evil origins).
         origin = {"Origin": "https://evil.example"}
+        local_origin = {"Origin": "http://localhost:3000"}
         r_ui_home = await browser.get("/", headers=origin)
         assert "Access-Control-Allow-Origin" not in r_ui_home.headers
         assert r_ui_home.headers.get("X-Frame-Options") == "DENY"
@@ -343,9 +344,13 @@ async def test_cross_family_auth_cors_csrf_and_5xx_isolation(tmp_path: Path, mon
         assert "Access-Control-Allow-Origin" not in r_v1.headers
         assert r_v1.headers.get("X-Frame-Options") == "DENY"
 
-        r_dl = await api_client.get("/api/health", headers={"X-Secret-Key": dl_secret, **origin})
-        assert r_dl.status == 200
-        assert "Access-Control-Allow-Origin" in r_dl.headers
+        r_dl_evil = await api_client.get("/api/health", headers={"X-Secret-Key": dl_secret, **origin})
+        assert r_dl_evil.status == 200
+        assert "Access-Control-Allow-Origin" not in r_dl_evil.headers
+
+        r_dl_local = await api_client.get("/api/health", headers={"X-Secret-Key": dl_secret, **local_origin})
+        assert r_dl_local.status == 200
+        assert r_dl_local.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
 
         # E. 5xx preserved on UI routes; no_5xx_middleware rewrites 5xx -> 422 on Downloader REST.
         r_ui_500 = await browser.get("/api/ui/_boom_test")

@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Literal, overload
@@ -103,6 +103,15 @@ PRIVATE_QUERY_KEY = re.compile(
     r"[?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|key|auth|secret|password|passwd|"
     r"sig|signature|session|jwt|credential|device[_-]?(?:code|id|secret))(?:=|[&#]|$)",
     re.I,
+)
+PRIVATE_PARAM_NAME_RE = re.compile(
+    r"(?i)(?:password|passwd|pwd|token|api[_-]?key|access[_-]?key|auth[_-]?key|secret|signature|hmac|credential|"
+    r"session[_-]?id|^(?:key|sig|jwt|session|auth(?:orization)?|device[_-]?(?:code|id|secret))$)"
+)
+_PRIVATE_EMBEDDED_KV_RE = re.compile(
+    r"(?i)((?:^|[~;,?&]|%3[Ff]|%26)(?:[\w-]*(?:password|passwd|pwd|token|api[_-]?key|access[_-]?key|auth[_-]?key|"
+    r"secret|signature|hmac|credential|session[_-]?id)[\w-]*|key|sig|jwt|session|auth(?:orization)?)"
+    r"(?:=|%3[Dd]))(?:(?!%26|%3[Ff]|%3[Bb]|%23)[^~;,&#\s\"])+"
 )
 
 
@@ -319,6 +328,34 @@ def redact_text(text: str | None, secrets: Iterable[str] = ()) -> str | None:
 def mask_credentials(text: object) -> str:
     """Credentials in URLs, headers, and sensitive params masked; non-secret queries preserved."""
     return redact(str(text), preset=RedactionPreset.LOG, redact_paths=False)
+
+
+def _redact_embedded_params(value: str) -> str:
+    return _PRIVATE_EMBEDDED_KV_RE.sub(rf"\1{REDACTED}", mask_credentials(value))
+
+
+def redact_query_params(query: Mapping[str, object]) -> dict[str, str]:
+    """Redact sensitive query-parameter values while preserving non-secret parameters."""
+    return {
+        str(k): (REDACTED if PRIVATE_PARAM_NAME_RE.search(str(k)) else _redact_embedded_params(str(v)))
+        for k, v in query.items()
+    }
+
+
+def redact_query_string(query: str) -> str:
+    """Redact sensitive parameters in a raw URL query string while preserving non-secret params."""
+    if not query:
+        return query
+    parts: list[str] = []
+    for item in query.split("&"):
+        key, sep, val = item.partition("=")
+        if sep and PRIVATE_PARAM_NAME_RE.search(unquote(key)):
+            parts.append(f"{key}={REDACTED}")
+        elif sep:
+            parts.append(f"{key}={_redact_embedded_params(val)}")
+        else:
+            parts.append(_redact_embedded_params(item))
+    return "&".join(parts)
 
 
 def no_credentials(text: object) -> str:

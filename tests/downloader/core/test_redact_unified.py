@@ -185,3 +185,24 @@ def test_parameter_redaction_is_linear_and_handles_angle_brackets_and_comma_api_
     assert json.loads(cleaned_json) == {"X-Api-Key": REDACTED, "ok": 1}
     assert redact_text("{\"X-Api-Key\": 'part1,part2', 'ok': 1}") == f"{{\"X-Api-Key\": '{REDACTED}', 'ok': 1}}"
     assert redact_text("{'Cookie': \"sid=secret\"}") == f"{{'Cookie': \"{REDACTED}\"}}"
+
+
+def test_gluetun_env_redaction_is_case_insensitive_and_masks_values() -> None:
+    from downstream.downloader.core.proxies.gluetun import _redact_env_vars
+
+    safe = _redact_env_vars(
+        {
+            "WIREGUARD_PRIVATE_KEY": "priv1",
+            "api_token": "tok2",
+            "custom_password": "pw3",
+            "AUTH_HEADER": "hdr4",
+            "HTTP_PROXY": "http://alice:hunter2@proxy.example:8080",
+            "SERVER_COUNTRIES": "Australia",
+        }
+    )
+    assert safe["WIREGUARD_PRIVATE_KEY"] == "***"
+    assert safe["api_token"] == "***"
+    assert safe["custom_password"] == "***"
+    assert safe["AUTH_HEADER"] == "***"
+    assert "hunter2" not in safe["HTTP_PROXY"]
+    assert safe["SERVER_COUNTRIES"] == "Australia"

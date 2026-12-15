@@ -43,6 +43,16 @@ def decrypt(text: str, passphrase: str) -> str:
         raise ValueError("Wrong passphrase, or the file is damaged") from None
 
 
+def _check_put_redirect(r: requests.Response, target: str, server_name: str) -> None:
+    if 300 <= r.status_code < 400:
+        host = urlsplit(urljoin(target, r.headers.get("Location", ""))).hostname or "another address"
+        raise requests.HTTPError(
+            f"The {server_name} server redirected the backup to {host}: nothing was stored. "
+            "Use the address it leads to, or let DownStream past the login proxy",
+            response=r,
+        )
+
+
 def webdav_put(url: str, user: str, password: str, name: str, body: bytes) -> None:
     target = f"{url.rstrip('/')}/{quote(name)}"
     # not followed: behind a forward-auth proxy, the login page it leads to answers 200 with nothing stored
@@ -53,13 +63,7 @@ def webdav_put(url: str, user: str, password: str, name: str, body: bytes) -> No
         timeout=TIMEOUT,
         allow_redirects=False,
     )
-    if 300 <= r.status_code < 400:
-        host = urlsplit(urljoin(target, r.headers.get("Location", ""))).hostname or "another address"
-        raise requests.HTTPError(
-            f"The WebDAV server redirected the backup to {host}: nothing was stored. "
-            "Use the address it leads to, or let DownStream past the login proxy",
-            response=r,
-        )
+    _check_put_redirect(r, target, "WebDAV")
     if r.status_code in (404, 409):
         raise requests.HTTPError(
             "The folder does not exist on the WebDAV server: create it first",
@@ -120,6 +124,7 @@ def s3_put(
         f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, "
         f"Signature={hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()}"
     )
+    # not followed: a redirect would carry the signed request elsewhere or land on a 200 login page with nothing stored
     r = requests.put(
         url,
         data=body,
@@ -129,7 +134,9 @@ def s3_put(
             "x-amz-date": stamp,
             "Authorization": auth,
         },
+        allow_redirects=False,
     )
+    _check_put_redirect(r, url, "S3")
     if r.status_code in (401, 403):
         raise requests.HTTPError(
             "The S3 service refused the access key or secret key, or the bucket is not theirs",

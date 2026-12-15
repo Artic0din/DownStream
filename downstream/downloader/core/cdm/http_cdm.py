@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import secrets
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 from uuid import UUID
 
@@ -19,9 +19,38 @@ from pyplayready.system.wrmheader import WRMHeader
 from pywidevine.cdm import Cdm as WidevineCdm
 from pywidevine.device import DeviceTypes
 from pywidevine.key import Key
-from requests import RequestException, Session
+from requests import PreparedRequest, RequestException, Response, Session
 
 from downstream.downloader.core.cdm.loader import system_of
+
+_NON_SECRET_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "connection",
+        "content-type",
+        "user-agent",
+    }
+)
+
+
+class SecretSession(Session):
+    """Drop configured secret headers on a redirect where requests would drop ``Authorization``."""
+
+    def __init__(self, secret_headers: Iterable[str] = ("X-Secret-Key",)) -> None:
+        super().__init__()
+        self._secret_headers: set[str] = {h for h in secret_headers if h}
+
+    def add_secret_header(self, name: str) -> None:
+        if name:
+            self._secret_headers.add(name)
+
+    def rebuild_auth(self, prepared_request: PreparedRequest, response: Response) -> None:
+        super().rebuild_auth(prepared_request, response)
+        if response.request is not None and self.should_strip_auth(response.request.url, prepared_request.url):
+            for header in self._secret_headers:
+                prepared_request.headers.pop(header, None)
 
 
 def kid_uuid(kid: str | UUID) -> UUID:
@@ -109,7 +138,13 @@ class HttpCdm(ABC):
         if device_type:
             self.device_type = self.get_device_type_enum(device_type)
         self._sessions: dict[bytes, dict[str, Any]] = {}
-        self._http_session = Session()
+        secret_headers = {
+            "X-Secret-Key",
+            "X-Api-Key",
+            "decrypt-labs-api-key",
+            *(k for k in headers if k.lower() not in _NON_SECRET_HEADERS),
+        }
+        self._http_session: SecretSession = SecretSession(secret_headers=secret_headers)
         self._http_session.headers.update({"Content-Type": "application/json", **headers})
 
     def get_device_type_enum(self, device_type: str) -> DeviceTypes:
@@ -265,7 +300,7 @@ class HttpCdm(ABC):
 
     def _post(self, path: str, body: dict[str, Any], failure: str, timeout: float = 30) -> dict[str, Any]:
         """POST ``body`` to ``path`` on the host and return the JSON answer; raises on a status other than 200."""
-        response = self._http_session.post(f"{self.host}{path}", json=body, timeout=timeout)
+        response = self._http_session.post(f"{self.host}{path}", json=body, timeout=timeout, allow_redirects=False)
         if response.status_code != 200:
             raise RequestException(f"{failure}: {response.status_code} {response.text}")
         return response.json()

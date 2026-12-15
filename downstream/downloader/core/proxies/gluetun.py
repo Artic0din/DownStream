@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import requests
@@ -17,6 +18,29 @@ from downstream.downloader.core.remote_protocol import APIErrorCode, coded
 from downstream.downloader.core.utilities import get_country_code, get_country_name, get_debug_logger, log_event
 from downstream.downloader.core.utils import run_proxy
 from downstream.downloader.core.utils.ip_info import get_ip_info
+from downstream.downloader.core.utils.redact import REDACTED, mask_credentials
+
+_ENV_REDACT_MARKERS = (
+    "KEY",
+    "PASSWORD",
+    "PASS",
+    "TOKEN",
+    "SECRET",
+    "USER",
+    "AUTH",
+    "CRED",
+    "COOKIE",
+    "CERT",
+    "PRIVATE",
+)
+
+
+def _redact_env_vars(env_vars: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        k: (REDACTED if any(m in k.upper() for m in _ENV_REDACT_MARKERS) else mask_credentials(v))
+        for k, v in env_vars.items()
+    }
+
 
 gluetun_instances: list["Gluetun"] = []
 cleanup_lock = threading.Lock()
@@ -695,8 +719,7 @@ class Gluetun(Proxy):
         env_vars.update(extra_env)
 
         if debug_logger := get_debug_logger():
-            redact_markers = ("KEY", "PASSWORD", "PASS", "TOKEN", "SECRET", "USER")
-            safe_env = {k: ("***" if any(m in k for m in redact_markers) else v) for k, v in env_vars.items()}
+            safe_env = _redact_env_vars(env_vars)
             debug_logger.log(
                 level="DEBUG",
                 operation="gluetun_env_vars",
