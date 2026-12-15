@@ -540,16 +540,6 @@ def _engine_within(engine: SyncEngine, deadline: float | None) -> SyncEngine:
     return engine.with_timeout(remaining) if hasattr(engine, "with_timeout") else engine
 
 
-def _list_movie_tracks(show: dict, config: dict, request: dict, ladder: dict | None, engine: SyncEngine) -> list[dict]:
-    """List a movie's tracks, falling back to unfiltered listing when an adapter refuses multi-range filters."""
-    try:
-        return sonarr_sync.list_tracks(show, config, request, ladder, engine)
-    except EngineError as e:
-        if ladder is not None and e.code is APIErrorCode.INVALID_PARAMETERS:
-            return sonarr_sync.list_tracks(show, config, request, None, engine)
-        raise
-
-
 def search_service(
     service: str, entry: dict, movie: dict, config: dict, ladder: dict | None, coord, *, deadline: float | None = None
 ) -> MovieCandidate | None:
@@ -574,7 +564,14 @@ def search_service(
         film = MovieCandidate(service, found["title"], str(found["name"] or ""), found["year"], found["how"])
         request = {**params, "service": service, "title_id": film.title_id, "wanted": None}
         try:
-            parts = _list_movie_tracks(show, config, request, ladder or ANY_VIDEO, bounded)
+            parts = sonarr_sync.list_tracks(
+                show,
+                config,
+                request,
+                ladder or ANY_VIDEO,
+                bounded,
+                deadline=deadline if deadline is not None else time.monotonic() + SEARCH_TIMEOUT,
+            )
         except EngineError as e:
             return replace(film, ladder_fit=not ladder, track_error=no_credentials(e))
         dv = bool(ladder) and sonarr_sync.generate_dv_of(show, config, engine=_engine_within(engine, deadline))
@@ -692,7 +689,7 @@ def movie_request(
             "title_id": title_id,
             "wanted": None,
         }
-        tracks = _list_movie_tracks(show, config, asked, ladder, engine)
+        tracks = sonarr_sync.list_tracks(show, config, asked, ladder, engine)
         if not tracks:
             raise ValueError(f"No tracks listed on {service} to check against quality ladder {ladder['name']}")
         sonarr_sync.apply_ladder_tracks(show, asked, ladder, tracks)
@@ -706,7 +703,7 @@ def movie_request(
             "wanted": None,
         }
         with contextlib.suppress(EngineError):
-            if (tracks := _list_movie_tracks(show, config, asked, ANY_VIDEO, engine)) and (
+            if (tracks := sonarr_sync.list_tracks(show, config, asked, ANY_VIDEO, engine)) and (
                 chosen := best_video(tracks)
             ):
                 if height := int(chosen.get("height") or 0) or sonarr_sync.eq_height(chosen):
