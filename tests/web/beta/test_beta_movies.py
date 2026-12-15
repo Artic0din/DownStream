@@ -1,7 +1,8 @@
-"""The Movies screens (#132): Radarr's movies on a shelf, one movie's setup, and its download seen in Downloads.
+"""The Movies screens (#132, #273): Radarr's movies on a shelf, one movie searched on every service, its preferences,
+and its download seen in Downloads.
 
-Against the real server and its fakes: Radarr lists The Long Harbor (its page pasted, no service yet), Night Ferry (on
-disk) and Quiet Coast (not set up); the fake Downloader lists The Long Harbor's page as one film.
+Against the real server and its fakes: Radarr lists The Long Harbor, Night Ferry (on disk) and Quiet Coast; the fake
+Downloader has The Long Harbor on Apple TV+ (2160p DV) and on Disney+ (1080p SDR), and Quiet Coast nowhere.
 """
 
 import json
@@ -11,10 +12,11 @@ import pytest
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import FILM, FILM_URL, assert_accessible, configured, on_screen, wait_until, with_radarr
+from beta_harness import FILM, FILM_PAGES, assert_accessible, configured, wait_until, with_radarr
 
 ON_DISK = {"id": 2, "tmdbId": 700002, "title": "Night Ferry", "year": 2019, "monitored": True, "hasFile": True}
-NOT_SET_UP = {"id": 3, "tmdbId": 700003, "title": "Quiet Coast", "year": 2024, "monitored": True, "hasFile": False}
+NOWHERE = {"id": 3, "tmdbId": 700003, "title": "Quiet Coast", "year": 2024, "monitored": True, "hasFile": False}
+LADDER = {"name": "1080p", "steps": [{"codec": "", "range": "", "min": 1080, "max": 1080}]}
 
 
 def movies_link(page: Page):
@@ -23,10 +25,28 @@ def movies_link(page: Page):
 
 def shelf(downstream, tmp_path, page: Page):
     server = downstream(with_radarr(tmp_path))
-    server.sonarr.radarr = [FILM, ON_DISK, NOT_SET_UP]
+    server.sonarr.radarr = [FILM, ON_DISK, NOWHERE]
     server.log_in(page)
     page.goto(server.url)
     return server
+
+
+def movie_page(server, page: Page, film: dict = FILM):
+    page.goto(f"{server.url}/#/movies/{film['tmdbId']}")
+    expect(page.get_by_role("heading", name=film["title"], level=1)).to_be_visible()
+
+
+def search_services(page: Page):
+    """The Available On section, the search asked for and answered."""
+    page.get_by_role("button", name="Search Services").click()
+    found = page.get_by_role("region", name="Available On")
+    expect(found).to_be_visible()
+    return found
+
+
+def started(server) -> list[str]:
+    """The service of each download the fake Downloader was asked for."""
+    return [job["service"] for job in server.downloader.jobs.values()]
 
 
 def test_without_radarr_movies_stays_out_of_the_navigation_and_points_to_its_setup(downstream, tmp_path, screen):
@@ -45,10 +65,11 @@ def test_the_shelf_lists_radarrs_movies_searched_and_filtered_by_status(downstre
     shelf(downstream, tmp_path, screen)
     movies_link(screen).click()
     main = screen.get_by_role("main")
-    expect(main.get_by_role("heading", name=re.compile("^Managed"))).to_have_count(0)  # no service yet: none managed
-    expect(main.get_by_role("heading", name=re.compile("^Available to Manage"))).to_be_visible()
     for name in ("The Long Harbor, 2021, Missing", "Night Ferry, 2019, On Disk", "Quiet Coast, 2024, Missing"):
-        expect(main.get_by_role("link", name=name)).to_be_visible()
+        expect(main.get_by_role("link", name=name, exact=True)).to_be_visible()
+    expect(main.get_by_role("heading")).to_have_text(["Movies"])  # one shelf: no movie is managed or not
+    shown = main.get_by_role("combobox", name="Show").get_by_role("option")
+    expect(shown).to_have_text(["All", "Missing", "Downloading", "On Disk"])
     assert_accessible(screen)
 
     main.get_by_role("searchbox", name="Search Movies").fill("harbor")
@@ -67,81 +88,189 @@ def test_the_shelf_lists_radarrs_movies_searched_and_filtered_by_status(downstre
     expect(screen.get_by_role("heading", name="Quiet Coast", level=1)).to_be_visible()
 
 
-def test_a_movies_setup_is_saved_then_its_download_starts_and_shows_in_downloads(downstream, tmp_path, page: Page):
-    server = shelf(downstream, tmp_path, page)
-    page.set_viewport_size({"width": 1280, "height": 800})
-    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
-    expect(page.get_by_role("heading", name="The Long Harbor", level=1)).to_be_visible()
-    expect(page.get_by_label("Movie URL")).to_have_value(FILM_URL)
-    expect(page.get_by_role("button", name="Download")).to_have_count(0)  # no service to download from yet
-    assert_accessible(page)
+def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_names_the_best(
+    downstream, tmp_path, screen
+):
+    server = shelf(downstream, tmp_path, screen)
+    movie_page(server, screen)
+    expect(screen.get_by_role("region", name="Available On")).to_have_count(0)  # not searched yet
+    expect(screen.get_by_role("button", name=re.compile("^Download"))).to_have_count(0)
+    assert_accessible(screen)
 
-    page.get_by_label("Service", exact=True).select_option("ATVP")
-    page.get_by_label("Audio Languages").fill("en, fr")
+    found = search_services(screen)
+    expect(screen.locator("#live")).to_have_text("Found on 2 services")
+    rows = found.get_by_role("listitem")
+    expect(rows).to_have_count(2)
+    expect(rows.nth(0)).to_contain_text(re.compile(r"Apple TV\+.*2160p HEVC DV · 15\.2 Mbps.*Audio: English, French"))
+    expect(rows.nth(0)).to_contain_text("Subtitles: English")
+    expect(rows.nth(1)).to_contain_text(re.compile(r"Disney\+.*1080p AVC SDR · 6\.4 Mbps"))
+    expect(found).to_contain_text(re.compile(r"Searched 2 services · \d\d:\d\d"))
+    expect(screen.get_by_role("button", name="Download Best")).to_be_enabled()
+    expect(screen.get_by_role("button", name="Search Again")).to_be_enabled()
+    expect(screen.get_by_role("button", name="Search Services")).to_have_count(0)
+    assert not server.downloader.jobs  # a search alone downloads nothing
+    assert_accessible(screen)
+    assert (
+        found.locator(".fnote").first.bounding_box()["y"]
+        > found.locator(".group").bounding_box()["y"] + found.locator(".group").bounding_box()["height"]
+    )
+    assert (
+        screen.locator("[data-setup] .stack").bounding_box()["y"]
+        > screen.locator("[data-setup] .group").bounding_box()["y"]
+        + screen.locator("[data-setup] .group").bounding_box()["height"]
+    )
+
+    screen.goto(f"{server.url}/#/movies")
+    best = screen.get_by_role("main").get_by_role("link", name="The Long Harbor, 2021, Missing · Apple TV+ · 2160p")
+    expect(best).to_be_visible()
+
+
+def test_the_movies_ladder_decides_the_best_and_a_match_outside_it_cannot_be_downloaded(
+    downstream, tmp_path, page: Page
+):
+    server = downstream({**with_radarr(tmp_path), "quality_ladders": [LADDER]})
+    server.sonarr.radarr = [FILM]
+    server.log_in(page)
+    movie_page(server, page)
+    search_services(page)
+    page.get_by_label("Quality").select_option("1080p")
     page.get_by_role("button", name="Save").click()
     expect(page.locator("#live")).to_have_text("Saved")
-    saved = server.config()["movies"][FILM["tmdbId"]]
-    assert saved == {
-        "service": "ATVP",
-        "title": FILM_URL,
-        "audio": ["en", "fr"],
-        "options": {"--proxy": "http://user:hunter2@proxy:3128"},
-    }
-    assert "hunter2" not in page.content()  # its options never reach the page
-    answer = page.evaluate("() => fetch('/api/movies', { headers: { 'X-DownStream': '1' } }).then(r => r.text())")
-    assert "The Long Harbor" in answer
-    assert not [w for w in ("hunter2", '"options"', '"service_options"') if w in answer]  # nor its API answer
-
-    page.get_by_role("button", name="Download").click()
+    expect(page.get_by_role("region", name="Available On")).to_have_count(0)  # ranked by another ladder: asked again
+    rows = search_services(page).get_by_role("listitem")
+    expect(rows.nth(0)).to_contain_text(re.compile(r"Disney\+.*Step 1: 1080p"))
+    expect(rows.nth(1)).to_contain_text(re.compile(r"Apple TV\+.*Outside quality ladder 1080p"))
+    expect(page.get_by_role("button", name="Download from Apple TV+")).to_be_disabled()
+    assert_accessible(page)
+    page.get_by_role("button", name="Download Best").click()
     expect(page.locator("#live")).to_have_text("The Long Harbor queued")
-    wait_until(lambda: server.downloader.jobs)
+    wait_until(lambda: started(server) == ["DSNP"])
+
+
+def test_the_match_picked_is_the_one_downloaded_and_it_shows_in_downloads(downstream, tmp_path, page: Page):
+    server = shelf(downstream, tmp_path, page)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    movie_page(server, page)
+    search_services(page)
+    page.get_by_label("Audio Languages").fill("de")  # typed, not saved: a download keeps it
+    with page.expect_request("**/download") as asked:
+        page.get_by_role("button", name="Download from Disney+").click()
+    assert asked.value.post_data_json == {"service": "DSNP", "title": FILM_PAGES["DSNP"]}
+    expect(page.locator("#live")).to_have_text("The Long Harbor queued")
+    wait_until(lambda: started(server) == ["DSNP"])
     expect(page.locator(".hero .meta")).to_contain_text("Downloading")
+    expect(page.get_by_label("Audio Languages")).to_have_value("de")
+    for name in ("Download from Apple TV+", "Download from Disney+"):  # one at a time
+        expect(page.get_by_role("button", name=name)).to_be_disabled()
     page.get_by_role("link", name="Open Downloads").click()
     job = page.get_by_role("main").get_by_role(
         "region", name=re.compile("6-digit code")
     )  # the fake film's job asks one
-    expect(job).to_contain_text("The Long Harbor (2021) · Apple TV+")  # no SxxEyy, no empty part between dots
+    expect(job).to_contain_text("The Long Harbor (2021) · Disney+")  # no SxxEyy, no empty part between dots
     expect(job).not_to_contain_text(re.compile(r"S\d\dE\d\d|· ·|undefined|null"))
     expect(job.get_by_role("button", name="Stop The Long Harbor (2021)", exact=True)).to_be_visible()
 
 
+def test_a_movie_found_nowhere_says_so_with_the_services_that_failed(downstream, tmp_path, screen, monkeypatch):
+    server = shelf(downstream, tmp_path, screen)
+    real = server.web.movies.search_service
+
+    def search_service(service, *a, **kw):
+        if service == "DSNP":
+            raise RuntimeError("Login refused at https://me:hunter2@disneyplus.com/login")
+        return real(service, *a, **kw)
+
+    monkeypatch.setattr(server.web.movies, "search_service", search_service)
+    movie_page(server, screen, NOWHERE)
+    found = search_services(screen)
+    expect(found.get_by_role("heading", name="Not Found on Configured Services")).to_be_visible()
+    expect(found).to_contain_text("Searched 2 services")
+    expect(found).to_contain_text("Disney+: Login refused")
+    assert "hunter2" not in screen.content()
+    expect(screen.get_by_role("button", name="Search Again")).to_be_enabled()
+    expect(screen.get_by_role("button", name=re.compile("^Download"))).to_have_count(0)
+    assert_accessible(screen)
+
+
+def test_a_movies_preferences_are_saved_and_its_options_never_reach_the_page(downstream, tmp_path, page: Page):
+    server = shelf(downstream, tmp_path, page)
+    movie_page(server, page)
+    preferences = page.get_by_role("group", name="Preferences")
+    expect(preferences.locator("label")).to_have_text(["Quality", "Audio Languages", "Subtitle Languages"])
+    page.get_by_label("Audio Languages").fill("en, fr, en")
+    page.get_by_label("Quality").select_option("off")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#live")).to_have_text("Saved")
+    expect(page.get_by_label("Audio Languages")).to_have_value("en, fr")  # as the server has it
+    assert server.config()["movies"][FILM["tmdbId"]] == {
+        "ladder": "off",
+        "audio": ["en", "fr"],
+        "options": {"--proxy": "http://user:hunter2@proxy:3128"},
+    }
+    search_services(page)
+    assert "hunter2" not in page.content()
+    answer = page.evaluate("() => fetch('/api/movies', { headers: { 'X-DownStream': '1' } }).then(r => r.text())")
+    assert "The Long Harbor" in answer and FILM_PAGES["DSNP"] in answer
+    assert not [w for w in ("hunter2", '"options"', '"service_options"') if w in answer]  # nor its API answer
+
+
 def test_a_download_refused_is_said_where_it_was_asked(downstream, tmp_path, page: Page):
     server = shelf(downstream, tmp_path, page)
-    config = with_radarr(tmp_path)
-    config["movies"][FILM["tmdbId"]]["service"] = "ATVP"
-    config["movies"][FILM["tmdbId"]]["title"] = "https://tv.apple.com/movie/another-film/umc.cmc.other"  # lists no film
-    server.web.write_config({**server.web.read_config(), "movies": config["movies"]})
-    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
-    page.get_by_role("button", name="Download").click()
-    expect(on_screen(page, re.compile("no such title|lists 0 films"))).to_be_visible()
-    expect(page.get_by_role("button", name="Download")).to_be_enabled()
+    movie_page(server, page)
+    search_services(page)
+    server.sonarr.radarr = [{**FILM, "hasFile": True}]  # Radarr got it by itself since the page was drawn
+    for name in ("Download from Disney+", "Download Best"):
+        page.get_by_role("button", name=name).click()
+        expect(page.get_by_role("alert")).to_have_text("Radarr already has The Long Harbor (2021)")
+        expect(page.get_by_role("button", name=name)).to_be_enabled()
+    assert not server.downloader.jobs
 
 
 def test_a_failed_import_whose_file_waits_offers_a_retry_and_a_language_alone_shows(downstream, tmp_path, page: Page):
     config = with_radarr(tmp_path)
-    config["movies"][FILM["tmdbId"]].update({"service": "ATVP", "subtitles": "en"})  # a language alone, as YAML may
+    config["movies"][FILM["tmdbId"]].update({"subtitles": "en"})  # a language alone, as YAML may
     server = downstream(config)
-    server.sonarr.radarr = [FILM]
+    server.sonarr.radarr = [{**FILM}]
+    server.sonarr.radarr_import_error = "Permission denied"
     folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
     folder.mkdir(parents=True)
     (folder / "film.mkv").write_bytes(b"film")  # what the import failed on, still waiting
     failed = {"why": "Radarr's import failed: Permission denied", "at": 1}
-    (server.data / "movies.json").write_text(json.dumps({str(FILM["tmdbId"]): {"failed": failed}}))
+    cached = {
+        "searched": ["ATVP"],
+        "matches": [{"service": "ATVP", "title": FILM_PAGES["ATVP"], "ladder_fit": True, "audio": [], "subtitles": []}],
+        "failures": [],
+        "ladder_name": "",
+        "searched_at": 1,
+    }
+    (server.data / "movies.json").write_text(json.dumps({str(FILM["tmdbId"]): {"failed": failed, "search": cached}}))
     server.log_in(page)
     page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
     expect(page.get_by_label("Subtitle Languages")).to_have_value("en")
     expect(page.get_by_role("alert")).to_contain_text("Permission denied")
+    assert (
+        page.locator(".callout").bounding_box()["y"]
+        > page.locator(".hero").bounding_box()["y"] + page.locator(".hero").bounding_box()["height"]
+    )
     expect(page.get_by_role("link", name="Open Downloads")).to_have_count(0)  # nothing downloads: a Retry is offered
-    page.get_by_role("button", name="Retry").click()
-    expect(page.locator("#live")).to_have_text("The Long Harbor queued")  # handed to Radarr again, not downloaded
+    expect(page.locator(".hero").get_by_role("button", name=re.compile("Search|Download"))).to_have_count(0)
+    expect(page.get_by_role("button", name="Download from Apple TV+")).to_be_disabled()  # its file is here
+    # Refused retry surfaces the error instead of announcing success
+    with page.expect_request("**/download") as asked:
+        page.get_by_role("button", name="Retry Import").click()
+    assert asked.value.post_data_json == {}  # hands the waiting file to Radarr, never re-validating a cached service
+    expect(page.locator("[data-err]")).to_contain_text("Radarr answered with an error")
+    # Accepted retry hands the file to Radarr and moves the movie to On Disk
+    server.sonarr.radarr_import_error = ""
+    page.get_by_role("button", name="Retry Import").click()
+    expect(page.locator("#live")).to_have_text("The Long Harbor handed to Radarr")
+    expect(page.locator(".hero .meta")).to_contain_text("On Disk")
     assert not server.downloader.jobs
 
 
 def waiting_on_radarr(downstream, tmp_path, page: Page):
     """The Long Harbor downloaded and waiting for Radarr's import: Downloading, until the import ends."""
-    config = with_radarr(tmp_path)
-    config["movies"][FILM["tmdbId"]]["service"] = "ATVP"
-    server = downstream(config)
+    server = downstream(with_radarr(tmp_path))
     server.sonarr.radarr = [{**FILM}, ON_DISK]
     folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
     folder.mkdir(parents=True)
@@ -162,8 +291,7 @@ def import_ends(server, monkeypatch, refused: str = ""):
 
     monkeypatch.setattr(movies, "import_movie", import_movie)
     sync = server.web.sonarr_sync
-    entry = server.config()["movies"][FILM["tmdbId"]]
-    movies.import_and_tell(film, entry, sync._coord_downloads(sync.COORDINATOR), "", "", sync.COORDINATOR)
+    movies.import_and_tell(film, sync._coord_downloads(sync.COORDINATOR), "", "", sync.COORDINATOR)
 
 
 def test_an_import_that_ends_while_the_shelf_is_open_shows_on_it_at_once(downstream, tmp_path, page: Page, monkeypatch):
@@ -188,23 +316,22 @@ def test_an_import_that_fails_while_the_movie_is_open_shows_with_its_retry(
     import_ends(server, monkeypatch, "Radarr's import failed: Permission denied")
     expect(page.locator(".hero .meta")).to_contain_text("Failed")
     expect(page.get_by_role("alert")).to_contain_text("Permission denied")
-    expect(page.get_by_role("button", name="Retry")).to_be_visible()
+    expect(page.get_by_role("button", name="Retry Import")).to_be_visible()
     expect(page.get_by_label("Audio Languages")).to_have_value("de")
     assert page.evaluate("window.kept") == 1
 
 
-def test_a_download_that_fails_while_the_movie_is_open_shows_failed_with_its_retry(
+def test_a_download_that_fails_while_the_movie_is_open_shows_failed_and_can_start_again(
     downstream, tmp_path, page: Page, monkeypatch
 ):
-    config = with_radarr(tmp_path)
-    config["movies"][FILM["tmdbId"]]["service"] = "ATVP"
-    server = downstream(config)
+    server = downstream(with_radarr(tmp_path))
     # the worker fails before any video and never reaches Radarr: no import's end moves the screen, the run's end must
     monkeypatch.setattr(server.web.movies, "import_and_tell", lambda *a: False)
     server.sonarr.radarr = [FILM]
     server.log_in(page)
-    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
-    page.get_by_role("button", name="Download").click()
+    movie_page(server, page)
+    search_services(page)
+    page.get_by_role("button", name="Download Best").click()
     expect(page.locator("#live")).to_have_text("The Long Harbor queued")
     wait_until(lambda: server.downloader.jobs, 10)
     expect(page.locator(".hero .meta")).to_contain_text("Downloading")
@@ -215,7 +342,7 @@ def test_a_download_that_fails_while_the_movie_is_open_shows_failed_with_its_ret
         job.update(input_prompt=None, status="failed", error_message=f"Licence refused by {key}")
     expect(page.locator(".hero .meta")).to_contain_text("Failed", timeout=15_000)
     expect(page.get_by_role("alert")).to_contain_text("Licence refused by •••")
-    expect(page.get_by_role("button", name="Retry")).to_be_visible()
+    expect(page.get_by_role("button", name="Download Best")).to_be_enabled()  # nothing waits: downloaded again
     expect(page.get_by_label("Audio Languages")).to_have_value("de")
     assert key not in page.content() and page.evaluate("window.kept") == 1
 
