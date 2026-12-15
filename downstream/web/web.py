@@ -48,6 +48,7 @@ from downstream.web import (
     availability,
     cdm,
     cookies,
+    eligibility,
     files,
     i18n,
     jobs,
@@ -3868,6 +3869,11 @@ async def series_availability(request):
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e)) from None
 
+    try:
+        auth_profiles = await _engine(request).auth.list_profiles()
+    except EngineError:
+        auth_profiles = {}
+
     def _gather_service_context() -> tuple[dict, list[str], dict[str, dict]]:
         with sonarr_sync.on_coordinator(None if is_default else coord):
             if is_default:
@@ -3879,19 +3885,8 @@ async def series_availability(request):
                     c_files = {}
                     used = services_in_use()
             else:
-                try:
-                    c_files = cookies.list_all(_coord_engine(coord).system.paths().cookies)
-                except (EngineError, cdm.CdmError, OSError):
-                    c_files = {}
-                used = sorted(
-                    {
-                        src["service"]
-                        for item in (config.get("series") or {}).values()
-                        if isinstance(item, Mapping)
-                        for src in sources.series_sources(item)
-                        if src.get("service")
-                    }
-                )
+                c_files = eligibility.read_cookie_files(_coord_engine(coord), _coord_settings(coord).get("cookies_dir"))
+                used = eligibility.series_used_services(config)
             runs_dir = _coord_runs_dir(coord)
             cards = (run_cards() if is_default else run_cards(coordinator=coord)) if runs_dir.exists() else []
             auth = authentication_status(cards, service_entries, service_entries)
@@ -3908,6 +3903,7 @@ async def series_availability(request):
         service_entries,
         config=config,
         cookie_files=cookie_files,
+        auth_profiles=auth_profiles,
         auth_status=auth_status,
         used_services=used_services,
         country=country,
@@ -5993,26 +5989,7 @@ def cookies_folder() -> Path:
 
 def services_in_use() -> list[str]:
     """Each service a managed series downloads from: its own, its sources', its season pages' and its fallback's."""
-    series = read_config()["series"].values()
-    return sorted(
-        {c["service"] for c in series if c.get("service")}
-        | {p["service"] for c in series for p in (c.get("season_pages") or {}).values() if p.get("service")}
-        | {f["service"] for c in series if (f := sonarr_sync.fallback_show(c))}
-        | {
-            s["service"]
-            for c in series
-            for s in (c.get("sources") or [])
-            if isinstance(s, dict) and s.get("service") and s.get("title")
-        }
-        | {
-            p["service"]
-            for c in series
-            for s in (c.get("sources") or [])
-            if isinstance(s, dict)
-            for p in (s.get("season_pages") or {}).values()
-            if isinstance(p, dict) and p.get("service")
-        }
-    )
+    return eligibility.series_used_services(read_config())
 
 
 def cookie_state() -> dict:
