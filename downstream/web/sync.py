@@ -7137,6 +7137,7 @@ def _probe_and_rank_episode_sources(
     strict_target: bool = False,
     numbering: Mapping[str, object] | None = None,
     run: EpisodeRun | None = None,
+    manual: bool = False,
     coordinator: JobCoordinator | None = None,
 ) -> tuple[list[dict], list[tuple[dict, Exception]], list[str], bool]:
     """Probe each attached source for ``ep``.
@@ -7165,11 +7166,22 @@ def _probe_and_rank_episode_sources(
     transient_probe_error = False
 
     for page in ordered_pages:
-        ep_code = (
-            f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
-            if page.get("programmes")
-            else service_episode(page, ep["seasonNumber"], ep["episodeNumber"])
-        )
+        if page.get("programmes"):
+            try:
+                prog_match = programme_for(page, ep, config, manual)
+            except Unmatched:
+                absent_services.append(page["service"])
+                continue
+            except (EngineError, JobFailed, ValueError, requests.RequestException) as err:
+                if isinstance(err, JobFailed) and err.status == "cancelled":
+                    raise
+                transient_probe_error = True
+                probe_errors.append((page, err))
+                continue
+            page = {**page, "title": prog_match["title"]}
+            ep_code: str | None = prog_match["code"]
+        else:
+            ep_code = service_episode(page, ep["seasonNumber"], ep["episodeNumber"])
         if not ep_code:
             continue
         orig_ep_code = ep_code
@@ -8391,9 +8403,15 @@ def instance_config(inst: dict, config: dict) -> dict:
         v: dict,
     ) -> dict:  # options (dl and the service's) the series adds for that Sonarr's copies only
         per = (v.get("sonarrs") or {}).get(inst["name"]) or {}
+        inst_sources = None
+        if isinstance(v.get("sources"), (list, tuple)) and "ladder" in own:
+            inst_sources = [
+                {**dict(src), "ladder": own["ladder"]} if isinstance(src, Mapping) else src for src in v["sources"]
+            ]
         return {
             **v,
             **own,
+            **({"sources": inst_sources} if inst_sources is not None else {}),
             **{
                 level: (
                     {
@@ -10514,7 +10532,7 @@ def _run_episodes_in_context(
                 ):
                     run.finish("stopped")
                     continue
-                if show.get(
+                if not multi and show.get(
                     "programmes"
                 ):  # each episode its own programme: found by its title, or its pasted URL (#17)
                     run.card["backend"] = ""
@@ -10865,6 +10883,7 @@ def _run_episodes_in_context(
                                 strict_target=strict_upgrade,
                                 numbering=numbering,
                                 run=run,
+                                manual=manual,
                                 coordinator=coord,
                             )
                         else:

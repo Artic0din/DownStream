@@ -1020,8 +1020,9 @@ function setUp(root, s, u) {
         season_pages: surv.season_pages || {}, programmes: !!surv.programmes, programme_map: surv.programme_map || {},
         fallback_profiles: surv.fallback_profiles || '', ...(surv.ladder ? { ladder: surv.ladder } : {}),
       } : {};
-      const hasOwn = st.sources.length === 1 && Object.keys(surv).some(k => k !== 'service' && k !== 'title');
-      const saveSources = st.sources.length > 1 ? st.sources : st.sources.length === 1 && hasOwn ? [surv] : [];
+      const cleanSrcs = st.sources.map(x => x.title !== origUrl(x.service) ? dropMap(x) : x);
+      const hasOwn = cleanSrcs.length === 1 && Object.keys(surv).some(k => k !== 'service' && k !== 'title');
+      const saveSources = cleanSrcs.length > 1 ? cleanSrcs : cleanSrcs.length === 1 && hasOwn ? [surv] : [];
       const edits = { service: surv.service, title: surv.title, ...topOwn, sources: saveSources, service_priority: st.priority,
         ...(hadFallback && st.srcDirty ? { fallback: null } : {}), ...num, ...hour };
       saved(t, s.tvdbId, edits, u ? 'Saved' : `Managing ${s.title}`, `#/series/${s.tvdbId}`, true);

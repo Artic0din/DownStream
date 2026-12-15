@@ -13538,7 +13538,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         "any_generate_dv": False,
                     }
                     for page, ep_code in src_numbers:
-                        src_ladder = sonarr_sync.ladder_of(page, config) or w[2]
+                        src_ladder = sonarr_sync.ladder_of(page, config)
                         multi_ask.setdefault((w[0]["id"], page["service"], str(page.get("title"))), []).append(
                             (e["id"], page, src_ladder, ep_code)
                         )
@@ -13696,7 +13696,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         continue
                     request["wanted"] = list(wanted_map)
                     asked = True
-                    listed = sonarr_sync.list_tracks(page, config, request, src_ladder) or []
+                    listed = sonarr_sync.list_tracks(page, config, request, src_ladder or EVERY_TRACK) or []
                 except (EngineError, ValueError) as err:
                     upgrade_scan["errors"] += 1
                     for ep_id, _, _, _ in chunk:
@@ -13726,25 +13726,40 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                             st["any_generate_dv"] = True
                         if not parts:
                             continue
-                        climbed = sonarr_sync.climb(entry_ladder, parts, gen_dv)
-                        if climbed is None:
-                            continue
-                        num_1based, cand_track = climbed
                         series_lad = st["work"][2]
-                        if entry_ladder["name"] != series_lad["name"]:
+                        if entry_ladder is None:
+                            best_track = sonarr_sync._best_video_track(parts, request)
+                            if best_track is None:
+                                continue
                             mapped = sonarr_sync.map_tracks_to_ladder(
                                 series_lad,
                                 parts,
                                 gen_dv,
-                                source_step=entry_ladder["steps"][num_1based - 1],
-                                selected_track=cand_track,
+                                selected_track=best_track,
                                 req=request,
                             )
                             if mapped is None:
                                 continue
                             rank_step_1based, cand_track = mapped
                         else:
-                            rank_step_1based = num_1based
+                            climbed = sonarr_sync.climb(entry_ladder, parts, gen_dv)
+                            if climbed is None:
+                                continue
+                            num_1based, cand_track = climbed
+                            if entry_ladder["name"] != series_lad["name"]:
+                                mapped = sonarr_sync.map_tracks_to_ladder(
+                                    series_lad,
+                                    parts,
+                                    gen_dv,
+                                    source_step=entry_ladder["steps"][num_1based - 1],
+                                    selected_track=cand_track,
+                                    req=request,
+                                )
+                                if mapped is None:
+                                    continue
+                                rank_step_1based, cand_track = mapped
+                            else:
+                                rank_step_1based = num_1based
                         st["candidates"].append(
                             {
                                 "service": entry_page["service"],

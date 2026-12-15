@@ -584,3 +584,21 @@ def test_changing_url_of_saved_single_source_clears_old_season_map(downstream, t
     saved_after = server.config()["series"][900001]
     assert not saved_after.get("season_map")
     assert not saved_after.get("sources")
+
+
+def test_changing_url_in_multi_source_series_clears_obsolete_source_season_map(downstream, tmp_path, screen):
+    cfg = configured(tmp_path)
+    cfg["series"][900001]["sources"] = [
+        {"service": "ATVP", "title": URLS["ATVP"], "season_map": {1: 2}},
+        {"service": "DSNP", "title": "https://www.disneyplus.com/series/harbor-lights", "season_map": {1: 3}},
+    ]
+    server = downstream(cfg)
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/series/900001/setup")
+    screen.get_by_label("Series", exact=True).fill(PASTED_TITLE)
+    screen.get_by_role("button", name="Save").click()
+    wait_until(lambda: (server.config()["series"][900001] or {}).get("title") == PASTED_TITLE)
+    saved_srcs = {s["service"]: s for s in server.config()["series"][900001].get("sources") or []}
+    assert saved_srcs["ATVP"]["title"] == PASTED_TITLE
+    assert not saved_srcs["ATVP"].get("season_map")
+    assert saved_srcs["DSNP"].get("season_map") == {1: 3}
