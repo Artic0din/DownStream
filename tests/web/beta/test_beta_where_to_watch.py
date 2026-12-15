@@ -167,7 +167,7 @@ def test_availability_loads_lists_services_refreshes_and_recovers_from_errors(do
     assert_accessible(screen)
 
     with screen.expect_request(re.compile(r"/api/series/900002/availability\?refresh=1")):
-        avail.get_by_role("button", name="Refresh").click()
+        avail.get_by_role("button", name="Refresh", exact=True).click()
     expect(avail.get_by_role("button", name="Add Stan")).to_be_visible()
 
 
@@ -215,7 +215,7 @@ def test_availability_shows_needs_auth_error_and_empty_states(downstream, tmp_pa
 
     # Empty state when no services match
     payload["services"] = []
-    avail.get_by_role("button", name="Refresh").click()
+    avail.get_by_role("button", name="Refresh", exact=True).click()
     expect(avail.get_by_text("No Configured Services Found")).to_be_visible()
     assert_accessible(screen)
 
@@ -602,3 +602,402 @@ def test_changing_url_in_multi_source_series_clears_obsolete_source_season_map(d
     assert saved_srcs["ATVP"]["title"] == PASTED_TITLE
     assert not saved_srcs["ATVP"].get("season_map")
     assert saved_srcs["DSNP"].get("season_map") == {1: 3}
+
+
+def test_availability_single_service_retry_and_refresh_updates_row_and_plan(downstream, tmp_path, screen):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+
+    atvp_found = {
+        "service": "ATVP",
+        "name": "Apple TV+",
+        "status": "found",
+        "configured": False,
+        "url": URLS["ATVP"],
+        "error": "",
+        "seasons": {
+            "1": {
+                "episodes": 2,
+                "sample_episode": "S01E02",
+                "quality": {"video": "1080p AVC SDR", "audio": "DD+ 5.1", "height": 1080, "step": 2},
+            }
+        },
+    }
+    stan_found = {
+        "service": "STAN",
+        "name": "Stan",
+        "status": "found",
+        "configured": False,
+        "url": URLS["STAN"],
+        "error": "",
+        "seasons": {
+            "1": {
+                "episodes": 2,
+                "sample_episode": "S01E02",
+                "quality": {"video": "2160p HEVC DV", "audio": "DD+ 5.1", "height": 2160, "step": 1},
+            }
+        },
+    }
+    pmtp_found = {
+        "service": "PMTP",
+        "name": "Paramount+",
+        "status": "found",
+        "configured": False,
+        "url": URLS["PMTP"],
+        "error": "",
+        "seasons": {
+            "2": {
+                "episodes": 2,
+                "sample_episode": "S02E02",
+                "quality": {"video": "1080p AVC SDR", "audio": "DD+ 5.1", "height": 1080, "step": 2},
+            }
+        },
+    }
+
+    initial_payload = {
+        "tvdb_id": 900002,
+        "title": "The Long Field",
+        "checked": NOW.isoformat(),
+        "cached": False,
+        "configured_services": ["ATVP", "PMTP", "STAN"],
+        "services": [
+            atvp_found,
+            {
+                "service": "PMTP",
+                "name": "Paramount+",
+                "status": "needs_auth",
+                "configured": False,
+                "url": "",
+                "error": "Sign in required",
+                "seasons": {},
+            },
+            {
+                "service": "STAN",
+                "name": "Stan",
+                "status": "error",
+                "configured": False,
+                "url": "",
+                "error": "Upstream returned 503",
+                "seasons": {},
+            },
+        ],
+        "winners": {
+            "1": {
+                "service": "ATVP",
+                "name": "Apple TV+",
+                "url": URLS["ATVP"],
+                "episodes": 2,
+                "video": "1080p AVC SDR",
+                "audio": "DD+ 5.1",
+                "step": 2,
+                "reason": "Only available source",
+                "alternatives": [],
+            }
+        },
+        "configured_winners": {},
+    }
+    after_retry_stan = {
+        **initial_payload,
+        "services": [atvp_found, stan_found, initial_payload["services"][1]],
+        "winners": {
+            "1": {
+                "service": "STAN",
+                "name": "Stan",
+                "url": URLS["STAN"],
+                "episodes": 2,
+                "video": "2160p HEVC DV",
+                "audio": "DD+ 5.1",
+                "step": 1,
+                "reason": "Higher quality (2160p HEVC DV)",
+                "alternatives": [
+                    {
+                        "service": "ATVP",
+                        "name": "Apple TV+",
+                        "url": URLS["ATVP"],
+                        "episodes": 2,
+                        "video": "1080p AVC SDR",
+                        "audio": "DD+ 5.1",
+                        "step": 2,
+                    }
+                ],
+            }
+        },
+    }
+    after_refresh_pmtp = {
+        **after_retry_stan,
+        "services": [atvp_found, pmtp_found, stan_found],
+        "winners": {
+            **after_retry_stan["winners"],
+            "2": {
+                "service": "PMTP",
+                "name": "Paramount+",
+                "url": URLS["PMTP"],
+                "episodes": 2,
+                "video": "1080p AVC SDR",
+                "audio": "DD+ 5.1",
+                "step": 2,
+                "reason": "Only available source",
+                "alternatives": [],
+            },
+        },
+    }
+    atvp_refreshed = {
+        **atvp_found,
+        "seasons": {
+            "1": atvp_found["seasons"]["1"],
+            "2": {
+                "episodes": 2,
+                "sample_episode": "S02E02",
+                "quality": {"video": "1080p AVC SDR", "audio": "DD+ 5.1", "height": 1080, "step": 2},
+            },
+        },
+    }
+    after_refresh_atvp = {
+        **after_refresh_pmtp,
+        "services": [atvp_refreshed, pmtp_found, stan_found],
+        "winners": {
+            **after_refresh_pmtp["winners"],
+            "2": {
+                "service": "ATVP",
+                "name": "Apple TV+",
+                "url": URLS["ATVP"],
+                "episodes": 2,
+                "video": "1080p AVC SDR",
+                "audio": "DD+ 5.1",
+                "step": 2,
+                "reason": "Higher priority",
+                "alternatives": [],
+            },
+        },
+    }
+
+    held_stan: list[Route] = []
+    seen_urls: list[str] = []
+
+    def handle_avail(route: Route):
+        seen_urls.append(route.request.url)
+        if "service=STAN" in route.request.url:
+            held_stan.append(route)
+            return
+        if "service=PMTP" in route.request.url:
+            route.fulfill(json=after_refresh_pmtp)
+            return
+        if "service=ATVP" in route.request.url:
+            route.fulfill(json=after_refresh_atvp)
+            return
+        route.fulfill(json=initial_payload)
+
+    screen.route(re.compile(r"/api/series/900002/availability"), handle_avail)
+    screen.goto(f"{server.url}/#/series/900002")
+
+    avail = avail_region(screen)
+    retry_stan = avail.get_by_role("button", name="Retry Stan")
+    expect(retry_stan).to_be_visible()
+    expect(avail.get_by_role("button", name="Refresh Paramount+")).to_be_visible()
+    expect(avail.get_by_role("button", name="Refresh Apple TV+")).to_be_visible()
+    assert_accessible(screen)
+
+    # 1. Retry on error row keeps existing rows visible, marks Retry busy/disabled while in flight, then updates row + Season Plan.
+    retry_stan.click()
+    wait_until(lambda: held_stan, 5)
+    expect(avail.get_by_role("button", name="Retry Stan")).to_be_disabled()
+    expect(avail.get_by_role("button", name="Retry Stan")).to_have_attribute("aria-busy", "true")
+    expect(avail.get_by_role("button", name="Add Apple TV+")).to_be_visible()
+    held_stan[0].fulfill(json=after_retry_stan)
+
+    expect(avail.get_by_role("button", name="Add Stan")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    expect(plan_region(screen).get_by_text("Season 1: Stan · 2160p HEVC DV")).to_be_visible()
+    assert_accessible(screen)
+
+    # 2. Refresh on needs_auth row sends ?service=PMTP and promotes row to found + updates Season Plan.
+    with screen.expect_request(re.compile(r"/api/series/900002/availability\?service=PMTP$")):
+        avail.get_by_role("button", name="Refresh Paramount+").click()
+    expect(avail.get_by_role("button", name="Add Paramount+")).to_be_visible()
+    expect(plan_region(screen).get_by_text("Season 2: Paramount+ · 1080p AVC SDR")).to_be_visible()
+    assert_accessible(screen)
+
+    # 3. Refresh on found row sends ?service=ATVP and updates row + Season Plan cleanly.
+    with screen.expect_request(re.compile(r"/api/series/900002/availability\?service=ATVP$")):
+        avail.get_by_role("button", name="Refresh Apple TV+").click()
+    expect(avail.get_by_text("Seasons 1–2 · 1080p AVC SDR")).to_be_visible()
+    expect(plan_region(screen).get_by_text("Season 2: Apple TV+ · 1080p AVC SDR")).to_be_visible()
+    assert_accessible(screen)
+
+    assert any(url.endswith("/api/series/900002/availability?service=STAN") for url in seen_urls)
+
+
+def test_availability_row_refresh_serializes_concurrent_clicks_and_surfaces_inline_error(downstream, tmp_path, screen):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+
+    atvp_v1 = {
+        "service": "ATVP",
+        "name": "Apple TV+",
+        "status": "found",
+        "configured": False,
+        "url": URLS["ATVP"],
+        "error": "",
+        "seasons": {
+            "1": {
+                "episodes": 2,
+                "sample_episode": "S01E02",
+                "quality": {"video": "1080p AVC SDR", "audio": "DD+ 5.1", "height": 1080, "step": 2},
+            }
+        },
+    }
+    stan_v1 = {
+        "service": "STAN",
+        "name": "Stan",
+        "status": "found",
+        "configured": False,
+        "url": URLS["STAN"],
+        "error": "",
+        "seasons": {
+            "1": {
+                "episodes": 2,
+                "sample_episode": "S01E02",
+                "quality": {"video": "1080p AVC SDR", "audio": "DD+ 5.1", "height": 1080, "step": 2},
+            }
+        },
+    }
+    stan_v2 = {
+        **stan_v1,
+        "seasons": {
+            "1": {
+                "episodes": 2,
+                "sample_episode": "S01E02",
+                "quality": {"video": "2160p HEVC DV", "audio": "DD+ 5.1", "height": 2160, "step": 1},
+            }
+        },
+    }
+    atvp_v2 = {
+        **atvp_v1,
+        "seasons": {
+            "1": atvp_v1["seasons"]["1"],
+            "2": {
+                "episodes": 2,
+                "sample_episode": "S02E02",
+                "quality": {"video": "1080p AVC SDR", "audio": "DD+ 5.1", "height": 1080, "step": 2},
+            },
+        },
+    }
+
+    base_payload = {
+        "tvdb_id": 900002,
+        "title": "The Long Field",
+        "checked": NOW.isoformat(),
+        "cached": True,
+        "configured_services": ["ATVP", "STAN"],
+        "services": [atvp_v1, stan_v1],
+        "winners": {},
+        "configured_winners": {},
+    }
+    after_stan = {**base_payload, "services": [atvp_v1, stan_v2]}
+    after_both = {**base_payload, "services": [atvp_v2, stan_v2]}
+
+    held_stan: list[Route] = []
+    held_atvp: list[Route] = []
+    fail_stan = {"mode": ""}
+
+    def handle_avail(route: Route):
+        url = route.request.url
+        if "service=STAN" in url:
+            if fail_stan["mode"] == "http502":
+                route.fulfill(status=502, content_type="text/plain", body="Stan probe timed out")
+                return
+            if fail_stan["mode"] == "row_error":
+                route.fulfill(
+                    json={
+                        **after_both,
+                        "services": [
+                            atvp_v2,
+                            {
+                                "service": "STAN",
+                                "name": "Stan",
+                                "status": "error",
+                                "configured": False,
+                                "url": URLS["STAN"],
+                                "error": "Provider 503 on Stan",
+                                "seasons": {},
+                            },
+                        ],
+                    }
+                )
+                return
+            held_stan.append(route)
+            return
+        if "service=ATVP" in url:
+            held_atvp.append(route)
+            return
+        if "priority=" in url:
+            route.fulfill(json=after_both)
+            return
+        route.fulfill(json=base_payload)
+
+    screen.route(re.compile(r"/api/series/900002/availability"), handle_avail)
+    screen.goto(f"{server.url}/#/series/900002")
+
+    avail = avail_region(screen)
+    expect(avail.get_by_role("button", name="Refresh Stan")).to_be_visible()
+    expect(avail.get_by_role("button", name="Refresh Apple TV+")).to_be_visible()
+
+    # Clicking Stan then Apple TV+ queues Apple TV+ until Stan completes, and Search stays usable while refreshing.
+    avail.get_by_role("button", name="Refresh Stan").click()
+    wait_until(lambda: len(held_stan) == 1, 5)
+    avail.get_by_role("button", name="Refresh Apple TV+").click()
+    expect(avail.get_by_role("button", name="Refresh Apple TV+")).to_be_disabled()
+    assert len(held_atvp) == 0
+
+    # Verify Match Series -> Search is NOT blocked by active availability row refresh.
+    avail.get_by_role("button", name="Add Apple TV+").click()
+    avail.get_by_role("button", name="Add Stan").click()
+    screen.get_by_label("Series", exact=True).fill("The Long Field")
+    with screen.expect_request(re.compile(r"/api/series/search$")):
+        screen.get_by_role("button", name="Search", exact=True).click()
+
+    # Priority reorder during an in-flight row refresh defers the preview until the refresh queue drains.
+    prio_region(screen).get_by_role("button", name="Move Stan Up").click()
+
+    with screen.expect_request(re.compile(r"/api/series/900002/availability\?service=ATVP")):
+        held_stan[0].fulfill(json=after_stan)
+    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    assert len(held_atvp) == 1
+    with screen.expect_request(re.compile(r"/api/series/900002/availability\?priority=STAN%2CATVP$")):
+        held_atvp[0].fulfill(json=after_both)
+
+    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_text("Seasons 1–2 · 1080p AVC SDR")).to_be_visible()
+    assert_accessible(screen)
+
+    # A failed row refresh (HTTP 502) displays the error inline on the retained row and keeps Refresh enabled.
+    fail_stan["mode"] = "http502"
+    avail.get_by_role("button", name="Refresh Stan").click()
+    expect(avail.get_by_text("Stan probe timed out")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_role("button", name="Refresh Stan")).to_be_enabled()
+    assert_accessible(screen)
+
+    # A provider timeout returned as HTTP 200 with status="error" also preserves the last successful row and shows inline error.
+    fail_stan["mode"] = "row_error"
+    avail.get_by_role("button", name="Refresh Stan").click()
+    expect(avail.get_by_text("Provider 503 on Stan")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_role("button", name="Refresh Stan")).to_be_enabled()
+    assert_accessible(screen)
+
+    # Full Refresh returning a retained found row with inline r.error also displays the error inline.
+    screen.unroute(re.compile(r"/api/series/900002/availability"))
+    screen.route(
+        re.compile(r"/api/series/900002/availability"),
+        lambda route: route.fulfill(
+            json={
+                **after_both,
+                "services": [atvp_v2, {**stan_v2, "error": "Full refresh timeout on Stan"}],
+            }
+        ),
+    )
+    avail.get_by_role("button", name="Refresh", exact=True).click()
+    expect(avail.get_by_text("Full refresh timeout on Stan")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    assert_accessible(screen)

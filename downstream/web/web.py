@@ -3601,6 +3601,16 @@ async def suggest(request):
 AVAILABILITY_CACHE = sonarr_sync.DATA / "availability_cache.json"
 AVAILABILITY_CACHE_LOCK = threading.Lock()
 AVAILABILITY_CACHE_HOURS = 24
+AVAILABILITY_QUALITY_TTL_DAYS = 7
+_AVAILABILITY_MEMBERSHIP_SEEN: dict[tuple[Path, str], tuple[int, list[str]]] = {}
+
+
+def _record_availability_membership(path: Path, tvdb_key: str, started_ns: int, current_tags: Sequence[str]) -> None:
+    tags = sorted({str(t).strip() for t in current_tags if isinstance(t, str) and t.strip()})
+    with AVAILABILITY_CACHE_LOCK:
+        prev = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, tvdb_key))
+        if prev is None or started_ns >= prev[0]:
+            _AVAILABILITY_MEMBERSHIP_SEEN[(path, tvdb_key)] = (started_ns, tags)
 
 
 def _series_ladder(show: Mapping[str, object] | None, config: Mapping[str, object]) -> dict | None:
@@ -3617,7 +3627,7 @@ def _series_ladder(show: Mapping[str, object] | None, config: Mapping[str, objec
     return next((lad for lad in sonarr_sync.ladders(dict(config)) if lad.get("name") == name), None)
 
 
-def _availability_probe_signature(
+def _availability_service_signatures(
     target_services: Sequence[Mapping[str, object]],
     serie: Mapping[str, object],
     show: Mapping[str, object],
@@ -3626,10 +3636,14 @@ def _availability_probe_signature(
     auth_status: Mapping[str, Mapping[str, object]],
     *,
     coordinator: JobCoordinator | None = None,
-) -> str:
-    """Deterministic SHA-256 signature of effective per-service availability probe inputs."""
+) -> tuple[str, dict[str, str], str]:
+    """Deterministic SHA-256 signatures for the full probe, each service, and pre-#283 legacy caches."""
     attached_by_tag = availability.attached_source_by_service(sources.series_sources(show))
+    serie_title = str(serie.get("title") or "")
+    serie_year = serie.get("year")
     per_service = []
+    legacy_per_service = []
+    per_service_sigs: dict[str, str] = {}
     for svc in sorted(target_services, key=lambda s: str(s.get("tag") or "")):
         tag = str(svc.get("tag") or "")
         src = attached_by_tag.get(tag)
@@ -3665,67 +3679,128 @@ def _availability_probe_signature(
         )
         raw_auth = auth_status.get(tag)
         auth_info = raw_auth if isinstance(raw_auth, Mapping) else {}
-        per_service.append(
-            {
-                "tag": tag,
-                "title": str(src.get("title") or "") if src is not None else "",
-                "options_hash": opt_hash,
-                "worker": worker_backend,
-                "cookies": c_entries,
-                "auth_state": str(auth_info.get("state") or ""),
-                "auth_needs_action": bool(auth_info.get("needs_user_action")),
-                "auth_validated_at": str(auth_info.get("validated_at") or ""),
-            }
-        )
+        svc_payload = {
+            "tag": tag,
+            "title": str(src.get("title") or "") if src is not None else "",
+            "options_hash": opt_hash,
+            "worker": worker_backend,
+            "cookies": c_entries,
+            "auth_state": str(auth_info.get("state") or ""),
+            "auth_needs_action": bool(auth_info.get("needs_user_action")),
+        }
+        per_service.append(svc_payload)
+        legacy_per_service.append({**svc_payload, "auth_validated_at": str(auth_info.get("validated_at") or "")})
+        per_service_sigs[tag] = hashlib.sha256(
+            json.dumps(
+                {"series_title": serie_title, "series_year": serie_year, **svc_payload},
+                sort_keys=True,
+                default=str,
+            ).encode()
+        ).hexdigest()
     payload = {
-        "title": str(serie.get("title") or ""),
-        "year": serie.get("year"),
+        "title": serie_title,
+        "year": serie_year,
         "services": per_service,
     }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+    legacy_payload = {
+        "title": serie_title,
+        "year": serie_year,
+        "services": legacy_per_service,
+    }
+    full_sig = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+    legacy_sig = hashlib.sha256(json.dumps(legacy_payload, sort_keys=True, default=str).encode()).hexdigest()
+    return full_sig, per_service_sigs, legacy_sig
 
 
-def _availability_stale(
-    entry: Mapping[str, object] | None,
-    current_tags: list[str],
-    auth_status: Mapping[str, Mapping[str, object]] | None = None,
-    probe_signature: str | None = None,
-) -> bool:
-    if not isinstance(entry, Mapping):
-        return True
-    if entry.get("configured_services") != current_tags:
-        return True
-    if probe_signature is not None and entry.get("probe_signature") != probe_signature:
-        return True
-    raw_services = entry.get("services")
-    if not isinstance(raw_services, list):
-        return True
-    checked = str(entry.get("checked") or "")
-    try:
-        age = datetime.now(timezone.utc) - datetime.fromisoformat(checked)
-    except (TypeError, ValueError):
-        return True
-    if age >= timedelta(hours=AVAILABILITY_CACHE_HOURS):
-        return True
-    if isinstance(auth_status, Mapping):
-        for row in raw_services:
-            if not isinstance(row, Mapping) or row.get("status") != "needs_auth":
-                continue
-            info = auth_status.get(str(row.get("service") or ""))
-            validated_at = str(info.get("validated_at") or "") if isinstance(info, Mapping) else ""
-            if validated_at and validated_at > checked:
-                return True
-    return False
+def _availability_probe_signature(
+    target_services: Sequence[Mapping[str, object]],
+    serie: Mapping[str, object],
+    show: Mapping[str, object],
+    config: Mapping[str, object],
+    cookie_files: Mapping[str, Sequence[Mapping[str, object]]],
+    auth_status: Mapping[str, Mapping[str, object]],
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> str:
+    """Deterministic SHA-256 signature of effective per-service availability probe inputs."""
+    full_sig, _, _ = _availability_service_signatures(
+        target_services,
+        serie,
+        show,
+        config,
+        cookie_files,
+        auth_status,
+        coordinator=coordinator,
+    )
+    return full_sig
 
 
-def _allow_newer_availability_probe(existing: object, incoming: object) -> bool:
-    """Prevent an older-started concurrent availability probe from overwriting a newer-started result."""
-    if not isinstance(existing, Mapping) or not isinstance(incoming, Mapping):
-        return True
-    prev_started = int(existing.get("probe_started") or 0)
-    new_started = int(incoming.get("probe_started") or 0)
-    now_ns = time.time_ns()
-    return not (new_started and new_started < prev_started <= now_ns)
+def _merge_availability_cache(
+    path: Path,
+    tvdb_key: str,
+    *,
+    probed_rows: Sequence[Mapping[str, object]],
+    kept_rows: Mapping[str, Mapping[str, object]] | None,
+    current_tags: Sequence[str],
+    service_signatures: Mapping[str, str],
+    full_probe_signature: str,
+    probe_started: int,
+    checked: str,
+    membership_started: int | None = None,
+    legacy_probe_signature: str | None = None,
+) -> dict[str, object]:
+    """Atomically merge per-service availability updates under AVAILABILITY_CACHE_LOCK."""
+    with AVAILABILITY_CACHE_LOCK:
+        observed = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, tvdb_key))
+        try:
+            current = read_json(path, {}, strict=True, invalid_raises=True)
+        except OSError as error:
+            print(
+                f"Could not read {path.name} for cache update: {type(error).__name__}",
+                flush=True,
+            )
+            return availability.merge_availability_cache_entry(
+                None,
+                probed_rows=probed_rows,
+                kept_rows=kept_rows,
+                current_tags=current_tags,
+                service_signatures=service_signatures,
+                full_probe_signature=full_probe_signature,
+                probe_started=probe_started,
+                checked=checked,
+                membership_started=membership_started,
+                legacy_probe_signature=legacy_probe_signature,
+                observed_membership=observed,
+            )
+        if not isinstance(current, dict):
+            current = {}
+        existing_raw = current.get(tvdb_key)
+        existing = existing_raw if isinstance(existing_raw, Mapping) else None
+        merged = availability.merge_availability_cache_entry(
+            existing,
+            probed_rows=probed_rows,
+            kept_rows=kept_rows,
+            current_tags=current_tags,
+            service_signatures=service_signatures,
+            full_probe_signature=full_probe_signature,
+            probe_started=probe_started,
+            checked=checked,
+            membership_started=membership_started,
+            legacy_probe_signature=legacy_probe_signature,
+            observed_membership=observed,
+        )
+        merged_mem_started = int(merged.get("membership_started") or 0)
+        if observed is None or merged_mem_started >= observed[0]:
+            _AVAILABILITY_MEMBERSHIP_SEEN[(path, tvdb_key)] = (
+                merged_mem_started,
+                list(merged.get("configured_services") or []),
+            )
+        if existing is None or merged != dict(existing):
+            current[tvdb_key] = merged
+            write_atomic(path, json.dumps(current))
+            with _json_cache_lock:
+                _json_cache.pop(path, None)
+        return merged
 
 
 async def series_availability(request):
@@ -3742,9 +3817,27 @@ async def series_availability(request):
         if any(not sources.SERVICE_TAG_RE.fullmatch(tag) for tag in preview_priority):
             raise web.HTTPBadRequest(text="Invalid service tag in priority parameter")
 
-    raw_refresh = request.query.get("refresh")
-    force_refresh = bool(raw_refresh) and raw_refresh.strip().lower() not in ("0", "false", "no")
+    requested_services: list[str] | None = None
+    if "service" in request.query:
+        raw_tokens = [
+            part.strip() for raw_val in request.query.getall("service") for part in raw_val.split(",") if part.strip()
+        ]
+        if not raw_tokens or any(not sources.SERVICE_TAG_RE.fullmatch(tag) for tag in raw_tokens):
+            raise web.HTTPBadRequest(text="Invalid service tag in service parameter")
+        requested_services = raw_tokens
 
+    raw_refresh = request.query.get("refresh")
+    force_refresh = False
+    if raw_refresh is not None:
+        norm_refresh = raw_refresh.strip().lower()
+        if norm_refresh in ("1", "true", "yes", "on"):
+            force_refresh = True
+        elif norm_refresh in ("0", "false", "no", "off"):
+            force_refresh = False
+        else:
+            raise web.HTTPBadRequest(text="Invalid refresh parameter")
+
+    snapshot_started = time.time_ns()
     config = await asyncio.to_thread(read_config if is_default else functools.partial(read_config, coord))
     show = (config.get("series") or {}).get(tvdb) or {}
 
@@ -3821,7 +3914,22 @@ async def series_availability(request):
         service_name_fn=sonarr_sync.service_name,
     )
     current_tags = sorted(str(s["tag"]) for s in target_services)
-    probe_signature = _availability_probe_signature(
+    only_services: list[str] | None = None
+    if requested_services is not None:
+        exact_tags = {str(s["tag"]) for s in target_services}
+        lower_tags = {str(s["tag"]).casefold(): str(s["tag"]) for s in target_services}
+        resolved_services: list[str] = []
+        seen_resolved: set[str] = set()
+        for raw_tag in requested_services:
+            matched_tag = raw_tag if raw_tag in exact_tags else lower_tags.get(raw_tag.casefold())
+            if matched_tag is None:
+                raise web.HTTPBadRequest(text=f"Service {raw_tag} is not configured for availability checks")
+            if matched_tag not in seen_resolved:
+                seen_resolved.add(matched_tag)
+                resolved_services.append(matched_tag)
+        only_services = resolved_services
+
+    full_probe_signature, service_signatures, legacy_probe_signature = _availability_service_signatures(
         target_services,
         serie,
         show,
@@ -3833,9 +3941,21 @@ async def series_availability(request):
 
     cache_path = AVAILABILITY_CACHE if is_default else coord.data_dir() / "availability_cache.json"
     cache = await asyncio.to_thread(read_json_cached, cache_path, {})
-    hit = cache.get(tvdb_str)
-    is_cache_hit = not force_refresh and not _availability_stale(
-        hit, current_tags, auth_status, probe_signature=probe_signature
+    raw_hit = cache.get(tvdb_str)
+    cached_entry = raw_hit if isinstance(raw_hit, Mapping) else None
+
+    plan_now = datetime.now(timezone.utc)
+    plan = availability.plan_availability_refresh(
+        target_services,
+        service_signatures,
+        cached_entry,
+        auth_status=auth_status,
+        force_refresh=force_refresh,
+        only_services=only_services,
+        now=plan_now,
+        service_ttl=timedelta(hours=AVAILABILITY_CACHE_HOURS),
+        probe_signature=full_probe_signature,
+        legacy_probe_signature=legacy_probe_signature,
     )
 
     ladder = _series_ladder(show, config)
@@ -3849,8 +3969,9 @@ async def series_availability(request):
         probe_show = src if src is not None else {"service": service_tag}
         return sonarr_sync.generate_dv_of(probe_show, config)
 
-    if not is_cache_hit:
-        probe_started = time.time_ns()
+    if plan.to_probe:
+        is_cache_hit = False
+        probe_started = snapshot_started
 
         def _search_service(tag: str, query: str) -> list[dict]:
             _, eng = sonarr_sync.resolve_worker(tag, config, coordinator=coord, require_service=False)
@@ -3875,7 +3996,7 @@ async def series_availability(request):
 
         probed = await _run_ui_sync(
             availability.probe_series_availability,
-            target_services,
+            list(plan.to_probe),
             serie,
             show=show,
             config=config,
@@ -3891,21 +4012,69 @@ async def series_availability(request):
             sanitize_error_fn=no_credentials,
             service_name_fn=sonarr_sync.service_name,
             run_in_context=_run_in_context,
+            cached_rows=plan.cached_rows_for_delta,
+            cached_checked=str(cached_entry.get("checked") or "") if cached_entry is not None else None,
+            force_tracks=False,
+            force_tracks_by_service=plan.force_tracks_by_service,
+            quality_ttl=timedelta(days=AVAILABILITY_QUALITY_TTL_DAYS),
         )
-        hit = {
-            "checked": datetime.now(timezone.utc).isoformat(),
-            "probe_started": probe_started,
-            "probe_signature": probe_signature,
-            "configured_services": current_tags,
-            "services": probed["services"],
-        }
-        await asyncio.to_thread(
-            _merge_json_cache,
+        hit = await asyncio.to_thread(
+            _merge_availability_cache,
             cache_path,
-            AVAILABILITY_CACHE_LOCK,
-            {tvdb_str: hit},
-            allow_overwrite=_allow_newer_availability_probe,
+            tvdb_str,
+            probed_rows=probed["services"],
+            kept_rows=plan.kept_rows,
+            current_tags=current_tags,
+            service_signatures=service_signatures,
+            full_probe_signature=full_probe_signature,
+            probe_started=probe_started,
+            checked=datetime.now(timezone.utc).isoformat(),
+            membership_started=snapshot_started,
+            legacy_probe_signature=legacy_probe_signature,
         )
+        raw_merged_started = hit.get("service_probe_started")
+        merged_started_map = raw_merged_started if isinstance(raw_merged_started, Mapping) else {}
+        transient_errors = {
+            str(row.get("service") or ""): str(row.get("error") or "Check failed")
+            for row in probed["services"]
+            if isinstance(row, Mapping)
+            and row.get("status") == "error"
+            and row.get("service")
+            and probe_started >= int(merged_started_map.get(str(row.get("service") or "")) or 0)
+        }
+        if transient_errors:
+            hit = {
+                **hit,
+                "services": [
+                    {**dict(row), "error": transient_errors[str(row.get("service") or "")]}
+                    if isinstance(row, Mapping)
+                    and row.get("status") == "found"
+                    and str(row.get("service") or "") in transient_errors
+                    else row
+                    for row in (hit.get("services") or ())
+                ],
+            }
+    elif plan.removed_tags:
+        is_cache_hit = True
+        existing_checked = str(cached_entry.get("checked") or "") if cached_entry is not None else ""
+        hit = await asyncio.to_thread(
+            _merge_availability_cache,
+            cache_path,
+            tvdb_str,
+            probed_rows=(),
+            kept_rows=plan.kept_rows,
+            current_tags=current_tags,
+            service_signatures=service_signatures,
+            full_probe_signature=full_probe_signature,
+            probe_started=0,
+            checked=existing_checked or plan_now.isoformat(),
+            membership_started=snapshot_started,
+            legacy_probe_signature=legacy_probe_signature,
+        )
+    else:
+        is_cache_hit = True
+        _record_availability_membership(cache_path, tvdb_str, snapshot_started, current_tags)
+        hit = dict(cached_entry) if cached_entry is not None else {"checked": plan_now.isoformat(), "services": []}
 
     if raw_priority is not None:
         view_show = (
@@ -3919,7 +4088,7 @@ async def series_availability(request):
     view = await _run_ui_sync(
         _run_in_context,
         lambda: availability.recompute_availability_view(
-            hit["services"],
+            hit.get("services") or [],
             ladder=ladder,
             show=view_show,
             config=config,
@@ -3935,7 +4104,7 @@ async def series_availability(request):
             "tvdb_id": tvdb,
             "title": str(serie.get("title") or ""),
             "year": serie.get("year"),
-            "checked": hit["checked"],
+            "checked": hit.get("checked") or plan_now.isoformat(),
             "cached": is_cache_hit,
             "configured_services": current_tags,
             **view,

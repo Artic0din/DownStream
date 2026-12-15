@@ -953,24 +953,27 @@ async def test_availability_cache_invalidates_on_url_options_cookies_auth_and_re
         assert r5.status == 200 and (await r5.json())["cached"] is False
 
         # 6. Older-started concurrent probe cannot overwrite a newer-started cached entry.
-        newer_ts = int(json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]["probe_started"])
-        stale_entry = {
-            "checked": datetime.now(timezone.utc).isoformat(),
-            "probe_started": newer_ts - 10_000,
-            "probe_signature": "stale-sig",
-            "configured_services": ["STAN"],
-            "services": [],
-        }
-        wrote = web_mod._merge_json_cache(
+        before = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        newer_ts = int(before["probe_started"])
+        older_ts = min(newer_ts, int(before["membership_started"])) - 10_000
+        web_mod._merge_availability_cache(
             web_mod.AVAILABILITY_CACHE,
-            web_mod.AVAILABILITY_CACHE_LOCK,
-            {"349422": stale_entry},
-            allow_overwrite=web_mod._allow_newer_availability_probe,
+            "349422",
+            probed_rows=[{"service": "STAN", "status": "error", "error": "stale", "seasons": {}}],
+            kept_rows={},
+            current_tags=["STAN"],
+            service_signatures={"STAN": "stale-sig"},
+            full_probe_signature="stale-sig",
+            probe_started=older_ts,
+            checked=datetime.now(timezone.utc).isoformat(),
+            membership_started=older_ts,
         )
-        assert wrote is False
         after = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
         assert after["probe_started"] == newer_ts
-        assert after["probe_signature"] != "stale-sig"
+        assert after["probe_signature"] == before["probe_signature"]
+        assert after["configured_services"] == before["configured_services"]
+        stan_after = next(row for row in after["services"] if row["service"] == "STAN")
+        assert stan_after["status"] == "found"
 
 
 async def test_availability_endpoint_routes_list_titles_to_configured_worker(
@@ -1134,3 +1137,1084 @@ def test_availability_signature_and_probe_select_same_first_attached_url(
     )
     assert sig_base == sig_second_changed
     assert sig_base != sig_first_changed
+
+
+# ---- Issue #283: Per-service and per-season delta availability refresh ----
+
+
+def _calls_for_service(fake: FakeEngine, tag: str) -> list[tuple[Any, ...]]:
+    return [
+        call
+        for call in fake.calls
+        if call[0] in ("catalogue.search", "catalogue.list_titles", "catalogue.list_tracks")
+        and call[1]
+        and call[1][0] == tag
+    ]
+
+
+def _setup_delta_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    show_cfg: dict[str, Any] | None = None,
+) -> tuple[Any, FakeEngine, str, Any]:
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    fake = _seed_fbi_fake_engine(tmp_path)
+    web_mod.sonarr_sync.set_engine(fake)
+
+    password = secrets.token_hex(12)
+    cfg = web_mod.read_config()
+    cfg["auth"] = {"password": web_mod.hash_password(password), "secret": "delta-avail-secret"}
+    cfg["settings"]["country"] = "AU"
+    cfg["settings"]["quality_ladder"] = "4K-1080p"
+    cfg["settings"]["service_priority"] = ["ATVP", "PMTP", "BINGE", "STAN"]
+    cfg["quality_ladders"] = [FOUR_K_LADDER, TEN_EIGHTY_LADDER]
+    if show_cfg is not None:
+        cfg["series"] = {349422: show_cfg}
+    web_mod.write_config(cfg)
+
+    monkeypatch.setattr(
+        web_mod,
+        "sonarr_series",
+        lambda: [{"id": 10, "tvdbId": 349422, "title": "FBI", "year": 2018}],
+    )
+    app = web_mod.build_app(
+        engine=fake,
+        register_loops=False,
+        serve_cfg={"api_secret": "delta-dl-secret"},
+        enable_docs=False,
+        enable_dashboard=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+    return web_mod, fake, password, app
+
+
+def test_probe_service_records_probed_at_and_source_url_for_all_statuses():
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    serie = {"tvdbId": 349422, "title": "FBI", "year": 2018}
+    common = dict(
+        ladder=FOUR_K_LADDER,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        now=fixed_now,
+    )
+
+    # 1. Pre-auth needs_auth (attached)
+    row_preauth = availability.probe_service_availability(
+        {"tag": "STAN", "name": "Stan", "_needs_auth": True},
+        serie,
+        existing_source={"service": "STAN", "title": "https://stan/fbi"},
+        search_fn=lambda t, q: [],
+        list_titles_fn=lambda ps: [],
+        list_tracks_fn=lambda ps, ep: [],
+        **common,
+    )
+    assert row_preauth["status"] == "needs_auth"
+    assert row_preauth["probed_at"] == fixed_now.isoformat()
+    assert row_preauth["source_url"] == "https://stan/fbi"
+
+    # 2. not_found (unattached)
+    row_not_found = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        search_fn=lambda t, q: [],
+        list_titles_fn=lambda ps: [],
+        list_tracks_fn=lambda ps, ep: [],
+        **common,
+    )
+    assert row_not_found["status"] == "not_found"
+    assert row_not_found["probed_at"] == fixed_now.isoformat()
+    assert row_not_found["source_url"] == ""
+
+    # 3. error (attached)
+    row_error = availability.probe_service_availability(
+        {"tag": "PMTP", "name": "Paramount+"},
+        serie,
+        existing_source={"service": "PMTP", "title": "https://pmtp/fbi"},
+        search_fn=lambda t, q: [],
+        list_titles_fn=lambda ps: (_ for _ in ()).throw(RuntimeError("Upstream 503")),
+        list_tracks_fn=lambda ps, ep: [],
+        **common,
+    )
+    assert row_error["status"] == "error"
+    assert row_error["probed_at"] == fixed_now.isoformat()
+    assert row_error["source_url"] == "https://pmtp/fbi"
+
+    # 4. empty (unattached)
+    row_empty = availability.probe_service_availability(
+        {"tag": "BINGE", "name": "Binge"},
+        serie,
+        search_fn=lambda t, q: [{"id": "b1", "title": "FBI", "url": "https://binge/fbi"}],
+        list_titles_fn=lambda ps: [],
+        list_tracks_fn=lambda ps, ep: [],
+        **common,
+    )
+    assert row_empty["status"] == "empty"
+    assert row_empty["probed_at"] == fixed_now.isoformat()
+    assert row_empty["source_url"] == ""
+
+    # 5. found (attached)
+    row_found = availability.probe_service_availability(
+        {"tag": "STAN", "name": "Stan"},
+        serie,
+        existing_source={"service": "STAN", "title": "https://stan/fbi"},
+        search_fn=lambda t, q: [],
+        list_titles_fn=lambda ps: _episode_list({1: 4}),
+        list_tracks_fn=lambda ps, ep: _parts(
+            [{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000}]
+        ),
+        **common,
+    )
+    assert row_found["status"] == "found"
+    assert row_found["probed_at"] == fixed_now.isoformat()
+    assert row_found["source_url"] == "https://stan/fbi"
+    assert row_found["seasons"]["1"]["quality_probed_at"] == fixed_now.isoformat()
+
+
+def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
+    t0 = datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc)
+    t_3d = t0 + timedelta(days=3)
+    t_8d = t0 + timedelta(days=8)
+    serie = {"tvdbId": 349422, "title": "FBI", "year": 2018}
+
+    q_4k = availability.extract_season_quality(
+        _parts([{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000}]),
+        ladder=FOUR_K_LADDER,
+        generate_dv=False,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+    )
+    q_1080 = availability.extract_season_quality(
+        _parts([{"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 8500}]),
+        ladder=FOUR_K_LADDER,
+        generate_dv=False,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+    )
+
+    cached_row = {
+        "service": "ATVP",
+        "name": "Apple TV+",
+        "status": "found",
+        "configured": False,
+        "url": "https://tv.apple.com/show/fbi",
+        "source_url": "",
+        "probed_at": t0.isoformat(),
+        "title": "FBI",
+        "entitlement": "Episodes available",
+        "label": "2018 · Purchase",
+        "channel": "",
+        "error": "",
+        "candidates": [{"id": "atvp-1", "title": "FBI", "url": "https://tv.apple.com/show/fbi"}],
+        "seasons": {
+            # Unchanged -> should reuse quality & keep t0 quality_probed_at
+            "1": {"episodes": 5, "sample_episode": "S01E05", "quality": q_4k, "quality_probed_at": t0.isoformat()},
+            # Episode count changes (5 -> 6) -> must re-probe tracks
+            "2": {"episodes": 5, "sample_episode": "S02E05", "quality": q_1080, "quality_probed_at": t0.isoformat()},
+            # Same count (3) but representative episode changes (S03E03 -> S03E04) -> must re-probe tracks
+            "3": {"episodes": 3, "sample_episode": "S03E03", "quality": q_1080, "quality_probed_at": t0.isoformat()},
+            # Previously null quality -> must re-probe tracks
+            "4": {"episodes": 2, "sample_episode": "S04E02", "quality": None},
+            # Quality older than 7d (stamped 6 days before t0 -> 9d old at t_3d) -> must re-probe tracks
+            "5": {
+                "episodes": 2,
+                "sample_episode": "S05E02",
+                "quality": q_1080,
+                "quality_probed_at": (t0 - timedelta(days=6)).isoformat(),
+            },
+            # Episode count changes (2 -> 3) while representative episode stays identical (S07E05) -> must re-probe tracks
+            "7": {"episodes": 2, "sample_episode": "S07E05", "quality": q_1080, "quality_probed_at": t0.isoformat()},
+        },
+    }
+
+    search_calls: list[tuple[str, str]] = []
+    track_calls: list[str] = []
+
+    def search_fn(tag: str, q: str) -> list[dict[str, Any]]:
+        search_calls.append((tag, q))
+        return [{"id": "atvp-1", "title": "FBI", "url": "https://tv.apple.com/show/fbi", "label": "2018 · Purchase"}]
+
+    def list_titles_fn(ps: dict[str, Any]) -> list[dict[str, Any]]:
+        assert ps["title"] == "https://tv.apple.com/show/fbi"
+        return [
+            *_episode_list({1: 5, 2: 6, 4: 2, 5: 2, 6: 1}),  # S6 is brand new
+            {"type": "episode", "season": 3, "number": 1},
+            {"type": "episode", "season": 3, "number": 2},
+            {"type": "episode", "season": 3, "number": 4},  # 3 episodes, max is E04
+            {"type": "episode", "season": 7, "number": 1},
+            {"type": "episode", "season": 7, "number": 2},
+            {"type": "episode", "season": 7, "number": 5},  # 3 episodes, max still E05
+        ]
+
+    def list_tracks_fn(ps: dict[str, Any], rep_key: str) -> list[dict[str, Any]]:
+        track_calls.append(rep_key)
+        return _parts([{"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 9000}])
+
+    # 1. Delta probe at t_3d skips search_fn and skips list_tracks for S1 only.
+    row = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=search_fn,
+        list_titles_fn=list_titles_fn,
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=cached_row,
+        cached_checked=t0.isoformat(),
+        force_tracks=False,
+        now=t_3d,
+    )
+    assert search_calls == []
+    assert track_calls == ["S02E06", "S03E04", "S04E02", "S05E02", "S06E01", "S07E05"]
+    assert row["label"] == "2018 · Purchase"
+    assert row["entitlement"] == "Episodes available"
+    assert row["seasons"]["1"]["quality"]["video"] == "2160p HEVC DV"
+    assert row["seasons"]["1"]["quality_probed_at"] == t0.isoformat()
+    assert row["seasons"]["6"]["quality_probed_at"] == t_3d.isoformat()
+
+    # 2. At t_8d (>7d past t0), S1's quality TTL expires and list_tracks runs for S1 too.
+    track_calls.clear()
+    row_expired = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=search_fn,
+        list_titles_fn=lambda ps: _episode_list({1: 5}),
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=row,
+        cached_checked=t_3d.isoformat(),
+        force_tracks=False,
+        now=t_8d,
+    )
+    assert track_calls == ["S01E05"]
+    assert row_expired["seasons"]["1"]["quality_probed_at"] == t_8d.isoformat()
+
+    # 3. Cached URL returning non-auth error or empty falls back to search_fn + list_titles_fn.
+    fallback_searches: list[str] = []
+    fallback_urls: list[str] = []
+
+    def fallback_search(tag: str, q: str) -> list[dict[str, Any]]:
+        fallback_searches.append(q)
+        return [{"id": "atvp-new", "title": "FBI", "url": "https://tv.apple.com/show/fbi-new"}]
+
+    def fallback_titles(ps: dict[str, Any]) -> list[dict[str, Any]]:
+        fallback_urls.append(ps["title"])
+        if ps["title"] == "https://tv.apple.com/show/fbi":
+            raise RuntimeError("404 moved")
+        return _episode_list({1: 5})
+
+    track_calls.clear()
+    row_fb = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=fallback_search,
+        list_titles_fn=fallback_titles,
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=cached_row,
+        cached_checked=t0.isoformat(),
+        force_tracks=False,
+        now=t_3d,
+    )
+    assert fallback_searches == ["FBI"]
+    assert fallback_urls == ["https://tv.apple.com/show/fbi", "https://tv.apple.com/show/fbi-new"]
+    assert row_fb["url"] == "https://tv.apple.com/show/fbi-new"
+    # URL changed, so cached S1 quality is NOT reused even though episode count matches.
+    assert track_calls == ["S01E05"]
+
+    # 4. Cached URL returning empty list also falls back to search_fn.
+    fallback_searches.clear()
+    fallback_urls.clear()
+    row_empty_fb = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=fallback_search,
+        list_titles_fn=lambda ps: (
+            fallback_urls.append(ps["title"])
+            or ([] if ps["title"] == "https://tv.apple.com/show/fbi" else _episode_list({1: 5}))
+        ),
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=cached_row,
+        cached_checked=t0.isoformat(),
+        force_tracks=False,
+        now=t_3d,
+    )
+    assert fallback_searches == ["FBI"]
+    assert row_empty_fb["url"] == "https://tv.apple.com/show/fbi-new"
+
+    # 5. Cached URL raising an auth error immediately returns needs_auth without calling search_fn.
+    fallback_searches.clear()
+    row_auth_fail = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=fallback_search,
+        list_titles_fn=lambda ps: (_ for _ in ()).throw(EngineError(APIErrorCode.AUTH_FAILED, "Cookies expired")),
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=cached_row,
+        cached_checked=t0.isoformat(),
+        force_tracks=False,
+        now=t_3d,
+    )
+    assert row_auth_fail["status"] == "needs_auth"
+    assert fallback_searches == []
+
+    # 6. Cached URL raising non-auth error + fallback search finding no match returns status="error" (not "not_found").
+    row_transient_no_match = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=lambda tag, q: [],
+        list_titles_fn=lambda ps: (_ for _ in ()).throw(RuntimeError("Upstream 503")),
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=cached_row,
+        cached_checked=t0.isoformat(),
+        force_tracks=False,
+        now=t_3d,
+    )
+    assert row_transient_no_match["status"] == "error"
+    assert "Upstream 503" in row_transient_no_match["error"]
+
+    # 7. Non-auth list_tracks error on a changed sample preserves prior quality for display but keeps it eligible for retry.
+    row_track_err = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=search_fn,
+        list_titles_fn=lambda ps: _episode_list({1: 6}),
+        list_tracks_fn=lambda ps, ep: (_ for _ in ()).throw(RuntimeError("Manifest timeout")),
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=row,
+        cached_checked=t_3d.isoformat(),
+        force_tracks=False,
+        now=t_3d + timedelta(days=1),
+    )
+    assert row_track_err["status"] == "found"
+    assert row_track_err["seasons"]["1"]["episodes"] == 6
+    assert row_track_err["seasons"]["1"]["sample_episode"] == "S01E06"
+    assert row_track_err["seasons"]["1"]["quality"]["video"] == "2160p HEVC DV"
+    assert row_track_err["seasons"]["1"]["quality_stale"] is True
+
+    # Next delta refresh (still within 7d TTL and same S01E06) MUST retry list_tracks and clear quality_stale.
+    track_calls.clear()
+    row_track_recovered = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=search_fn,
+        list_titles_fn=lambda ps: _episode_list({1: 6}),
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=row_track_err,
+        cached_checked=(t_3d + timedelta(days=1)).isoformat(),
+        force_tracks=False,
+        now=t_3d + timedelta(days=2),
+    )
+    assert track_calls == ["S01E06"]
+    assert row_track_recovered["seasons"]["1"]["quality"]["video"] == "1080p AVC SDR"
+    assert "quality_stale" not in row_track_recovered["seasons"]["1"]
+
+
+def test_merge_availability_cache_entry_concurrent_disjoint_and_stale_rejection():
+    t1 = 1_000_000
+    t2 = 2_000_000
+    t3 = 3_000_000
+    now_ns = 4_000_000
+    c1 = "2026-06-01T10:00:00+00:00"
+    c2 = "2026-06-01T11:00:00+00:00"
+    c3 = "2026-06-01T12:00:00+00:00"
+
+    base = availability.merge_availability_cache_entry(
+        None,
+        probed_rows=[
+            {"service": "ATVP", "status": "found", "probed_at": c1, "seasons": {"1": {"episodes": 5}}},
+            {"service": "STAN", "status": "found", "probed_at": c1, "seasons": {"1": {"episodes": 5}}},
+        ],
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t1,
+        checked=c1,
+        now_ns=now_ns,
+    )
+    assert base["probe_signature"] == "full-1"
+    assert base["service_probe_started"] == {"ATVP": t1, "STAN": t1}
+
+    # Probe B (started t3) finishes first and updates ATVP.
+    after_b = availability.merge_availability_cache_entry(
+        base,
+        probed_rows=[{"service": "ATVP", "status": "found", "probed_at": c3, "seasons": {"1": {"episodes": 8}}}],
+        kept_rows={"STAN": base["services"][1]},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t3,
+        checked=c3,
+        now_ns=now_ns,
+    )
+
+    # Probe A (started earlier at t2) finishes second for disjoint service STAN: must keep ATVP@t3 AND accept STAN@t2.
+    after_a = availability.merge_availability_cache_entry(
+        after_b,
+        probed_rows=[{"service": "STAN", "status": "found", "probed_at": c2, "seasons": {"1": {"episodes": 9}}}],
+        kept_rows={"ATVP": base["services"][0]},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t2,
+        checked=c2,
+        now_ns=now_ns,
+    )
+    by_svc = {row["service"]: row for row in after_a["services"]}
+    assert by_svc["ATVP"]["seasons"]["1"]["episodes"] == 8
+    assert by_svc["STAN"]["seasons"]["1"]["episodes"] == 9
+    assert after_a["service_probe_started"] == {"ATVP": t3, "STAN": t2}
+    assert after_a["probe_signature"] == "full-1"
+
+    # Older-started probe (t2) for ATVP cannot overwrite ATVP@t3.
+    after_stale = availability.merge_availability_cache_entry(
+        after_a,
+        probed_rows=[{"service": "ATVP", "status": "found", "probed_at": c2, "seasons": {"1": {"episodes": 1}}}],
+        kept_rows={},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t2,
+        checked=c2,
+        now_ns=now_ns,
+    )
+    by_svc_after_stale = {row["service"]: row for row in after_stale["services"]}
+    assert by_svc_after_stale["ATVP"]["seasons"]["1"]["episodes"] == 8
+    assert after_stale["service_probe_started"]["ATVP"] == t3
+
+    # Removing STAN drops STAN from services, service_signatures, and service_probe_started.
+    pruned = availability.merge_availability_cache_entry(
+        after_a,
+        probed_rows=[],
+        kept_rows={"ATVP": by_svc["ATVP"]},
+        current_tags=["ATVP"],
+        service_signatures={"ATVP": "sigA1"},
+        full_probe_signature="full-atvp-only",
+        probe_started=0,
+        checked=c3,
+        now_ns=now_ns,
+    )
+    assert pruned["configured_services"] == ["ATVP"]
+    assert [row["service"] for row in pruned["services"]] == ["ATVP"]
+    assert pruned["service_signatures"] == {"ATVP": "sigA1"}
+    assert pruned["service_probe_started"] == {"ATVP": t3}
+    assert pruned["probe_signature"] == "full-atvp-only"
+
+    # Legacy entry without service_probe_started falls back to top-level probe_started when rejecting older probes.
+    legacy_existing = {
+        "checked": c3,
+        "probe_started": t3,
+        "probe_signature": "full-1",
+        "configured_services": ["ATVP"],
+        "services": [{"service": "ATVP", "status": "found", "seasons": {"1": {"episodes": 8}}}],
+    }
+    legacy_rejected = availability.merge_availability_cache_entry(
+        legacy_existing,
+        probed_rows=[{"service": "ATVP", "status": "found", "probed_at": c2, "seasons": {"1": {"episodes": 1}}}],
+        kept_rows={},
+        current_tags=["ATVP"],
+        service_signatures={"ATVP": "sigA1"},
+        full_probe_signature="full-1",
+        probe_started=t2,
+        checked=c2,
+        now_ns=now_ns,
+    )
+    assert legacy_rejected["services"][0]["seasons"]["1"]["episodes"] == 8
+    assert legacy_rejected["services"][0]["probed_at"] == c3
+
+    # Older request (t2) cannot delete NF added by a newer request (t3), nor resurrect removed STAN.
+    with_nf = availability.merge_availability_cache_entry(
+        after_a,
+        probed_rows=[{"service": "NF", "status": "found", "probed_at": c3, "seasons": {"1": {"episodes": 4}}}],
+        kept_rows={"ATVP": by_svc["ATVP"], "STAN": by_svc["STAN"]},
+        current_tags=["ATVP", "NF", "STAN"],
+        service_signatures={"ATVP": "sigA1", "NF": "sigN1", "STAN": "sigS1"},
+        full_probe_signature="full-with-nf",
+        probe_started=t3,
+        checked=c3,
+        membership_started=t3,
+        now_ns=now_ns,
+    )
+    older_without_nf = availability.merge_availability_cache_entry(
+        with_nf,
+        probed_rows=[{"service": "STAN", "status": "found", "probed_at": c2, "seasons": {"1": {"episodes": 12}}}],
+        kept_rows={"ATVP": by_svc["ATVP"]},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t2 + 100,
+        checked=c2,
+        membership_started=t2 + 100,
+        now_ns=now_ns,
+    )
+    assert older_without_nf["configured_services"] == ["ATVP", "NF", "STAN"]
+    older_by_svc = {row["service"]: row for row in older_without_nf["services"]}
+    assert older_by_svc["NF"]["seasons"]["1"]["episodes"] == 4
+    assert older_by_svc["STAN"]["seasons"]["1"]["episodes"] == 12
+
+    pruned_newer = availability.merge_availability_cache_entry(
+        with_nf,
+        probed_rows=[],
+        kept_rows={"ATVP": by_svc["ATVP"]},
+        current_tags=["ATVP"],
+        service_signatures={"ATVP": "sigA1"},
+        full_probe_signature="full-atvp-only",
+        probe_started=0,
+        checked=c3,
+        membership_started=t3 + 100,
+        now_ns=now_ns,
+    )
+    older_trying_to_resurrect = availability.merge_availability_cache_entry(
+        pruned_newer,
+        probed_rows=[{"service": "STAN", "status": "found", "probed_at": c2, "seasons": {"1": {"episodes": 15}}}],
+        kept_rows={"ATVP": by_svc["ATVP"]},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t3,
+        checked=c2,
+        membership_started=t3,
+        now_ns=now_ns,
+    )
+    assert older_trying_to_resurrect["configured_services"] == ["ATVP"]
+    assert [row["service"] for row in older_trying_to_resurrect["services"]] == ["ATVP"]
+
+    # Cold-cache concurrent targeted refreshes: ATVP finishes first (t3), earlier STAN (t2) finishes second -> both kept!
+    cold_atvp = availability.merge_availability_cache_entry(
+        None,
+        probed_rows=[{"service": "ATVP", "status": "found", "probed_at": c3, "seasons": {"1": {"episodes": 6}}}],
+        kept_rows={},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t3,
+        checked=c3,
+        membership_started=t3,
+        now_ns=now_ns,
+    )
+    assert cold_atvp["configured_services"] == ["ATVP", "STAN"]
+    cold_both = availability.merge_availability_cache_entry(
+        cold_atvp,
+        probed_rows=[{"service": "STAN", "status": "found", "probed_at": c2, "seasons": {"1": {"episodes": 7}}}],
+        kept_rows={},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t2,
+        checked=c2,
+        membership_started=t2,
+        now_ns=now_ns,
+    )
+    cold_by_svc = {row["service"]: row for row in cold_both["services"]}
+    assert set(cold_by_svc) == {"ATVP", "STAN"}
+    assert cold_by_svc["ATVP"]["seasons"]["1"]["episodes"] == 6
+    assert cold_by_svc["STAN"]["seasons"]["1"]["episodes"] == 7
+
+    # Newer observed_membership from a cache hit prevents an older probe from resurrecting a removed service.
+    after_cache_hit_obs = availability.merge_availability_cache_entry(
+        None,
+        probed_rows=[{"service": "STAN", "status": "found", "probed_at": c2, "seasons": {"1": {"episodes": 5}}}],
+        kept_rows={"ATVP": by_svc["ATVP"]},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t2,
+        checked=c2,
+        membership_started=t2,
+        observed_membership=(t3, ["ATVP"]),
+        now_ns=now_ns,
+    )
+    assert after_cache_hit_obs["configured_services"] == ["ATVP"]
+    assert [row["service"] for row in after_cache_hit_obs["services"]] == ["ATVP"]
+
+    # Transient provider error on a previously found service with the same signature preserves cached found data.
+    after_transient_err = availability.merge_availability_cache_entry(
+        after_a,
+        probed_rows=[{"service": "STAN", "status": "error", "error": "Upstream 503", "probed_at": c3, "seasons": {}}],
+        kept_rows={"ATVP": by_svc["ATVP"]},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t3 + 100,
+        checked=c3,
+        membership_started=t3 + 100,
+        now_ns=now_ns,
+    )
+    err_by_svc = {row["service"]: row for row in after_transient_err["services"]}
+    assert err_by_svc["STAN"]["status"] == "found"
+    assert err_by_svc["STAN"]["seasons"]["1"]["episodes"] == 9
+
+    # Backdated entry.checked: refreshing STAN preserves ATVP's older effective age before advancing checked.
+    backdated_existing = {
+        **after_a,
+        "checked": "2026-05-30T10:00:00+00:00",
+    }
+    after_backdated_stan = availability.merge_availability_cache_entry(
+        backdated_existing,
+        probed_rows=[{"service": "STAN", "status": "found", "probed_at": c3, "seasons": {"1": {"episodes": 10}}}],
+        kept_rows={"ATVP": by_svc["ATVP"]},
+        current_tags=["ATVP", "STAN"],
+        service_signatures={"ATVP": "sigA1", "STAN": "sigS1"},
+        full_probe_signature="full-1",
+        probe_started=t3 + 50,
+        checked=c3,
+        membership_started=t3 + 50,
+        now_ns=now_ns,
+    )
+    backdated_by_svc = {row["service"]: row for row in after_backdated_stan["services"]}
+    assert after_backdated_stan["checked"] == c3
+    assert backdated_by_svc["STAN"]["probed_at"] == c3
+    assert backdated_by_svc["ATVP"]["probed_at"] == "2026-05-30T10:00:00+00:00"
+
+
+def test_plan_availability_refresh_handles_needs_auth_revalidation_and_timestamps():
+    now = datetime(2026, 6, 2, 12, 0, 0, tzinfo=timezone.utc)
+    # Z suffix and naive ISO timestamps are both parsed as UTC, and effective timestamp picks min.
+    assert availability._parse_utc_timestamp("2026-06-02T10:00:00Z") == datetime(2026, 6, 2, 10, 0, tzinfo=timezone.utc)
+    assert availability._parse_utc_timestamp("2026-06-02T10:00:00") == datetime(2026, 6, 2, 10, 0, tzinfo=timezone.utc)
+    assert availability._effective_timestamp("2026-06-02T11:00:00Z", "2026-06-01T10:00:00+00:00") == datetime(
+        2026, 6, 1, 10, 0, tzinfo=timezone.utc
+    )
+
+    cached_entry = {
+        "checked": "2026-06-02T10:00:00Z",
+        "service_signatures": {"ATVP": "sigA", "STAN": "sigS"},
+        "services": [
+            {"service": "ATVP", "status": "needs_auth", "probed_at": "2026-06-02T10:00:00Z"},
+            {"service": "STAN", "status": "found", "probed_at": "2026-06-02T10:00:00Z"},
+        ],
+    }
+    plan = availability.plan_availability_refresh(
+        [{"tag": "ATVP"}, {"tag": "STAN"}],
+        {"ATVP": "sigA", "STAN": "sigS"},
+        cached_entry,
+        auth_status={"ATVP": {"state": "validated", "validated_at": "2026-06-02T11:00:00Z"}},
+        now=now,
+    )
+    assert [s["tag"] for s in plan.to_probe] == ["ATVP"]
+    assert plan.force_tracks_by_service == {"ATVP": True}
+    assert set(plan.kept_rows) == {"STAN"}
+    assert plan.is_cache_hit is False
+
+    # Legacy cache with a fresh checked timestamp but a non-matching probe_signature forces full re-probe of all services.
+    stale_legacy_plan = availability.plan_availability_refresh(
+        [{"tag": "ATVP"}, {"tag": "STAN"}],
+        {"ATVP": "sigA", "STAN": "sigS"},
+        {
+            "checked": now.isoformat(),
+            "probe_signature": "stale-legacy-sig",
+            "services": [
+                {"service": "ATVP", "status": "found"},
+                {"service": "STAN", "status": "found"},
+            ],
+        },
+        now=now,
+        probe_signature="full-current",
+        legacy_probe_signature="full-legacy",
+    )
+    assert [s["tag"] for s in stale_legacy_plan.to_probe] == ["ATVP", "STAN"]
+    assert stale_legacy_plan.force_tracks_by_service == {"ATVP": True, "STAN": True}
+    assert stale_legacy_plan.kept_rows == {}
+
+
+async def test_availability_delta_merge_add_change_remove_and_targeted_service_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod, fake, password, app = _setup_delta_app(
+        tmp_path,
+        monkeypatch,
+        show_cfg={
+            "service": "STAN",
+            "title": "https://www.stan.com.au/watch/fbi",
+            "sources": [
+                {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+                {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+            ],
+        },
+    )
+
+    async with TestClient(TestServer(app)) as client:
+        assert (
+            await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        ).status == 200
+
+        # 1. Cold probe populates all 4 services with per-service signatures & timestamps.
+        r1 = await client.get("/api/series/349422/availability")
+        assert r1.status == 200 and (await r1.json())["cached"] is False
+        cache_entry = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        assert set(cache_entry["service_signatures"]) == {"ATVP", "BINGE", "PMTP", "STAN"}
+        assert set(cache_entry["service_probe_started"]) == {"ATVP", "BINGE", "PMTP", "STAN"}
+
+        # 2. Adding newly configured service NF probes ONLY NF (0 calls to ATVP/PMTP/BINGE/STAN).
+        fake.calls.clear()
+        fake._catalogue.services.append(
+            {"tag": "NF", "url": "https://www.netflix.com", "has_search": True, "auth_methods": ["cookies"]}
+        )
+        fake._catalogue.search_results[("NF", "FBI")] = [
+            {"id": "nf-fbi", "title": "FBI", "url": "https://www.netflix.com/title/fbi"}
+        ]
+        fake._catalogue.titles[("NF", "https://www.netflix.com/title/fbi")] = _episode_list({1: 10})
+        fake._catalogue.tracks[("NF", "https://www.netflix.com/title/fbi")] = {
+            "episodes": _parts([{"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 7500}])
+        }
+        (tmp_path / "cookies" / "NF.txt").write_text(
+            "# Netscape HTTP Cookie File\n.netflix.com\tTRUE\t/\tTRUE\t0\tsession\tok\n",
+            encoding="utf-8",
+        )
+        r_add = await client.get("/api/series/349422/availability")
+        assert r_add.status == 200
+        d_add = await r_add.json()
+        assert d_add["cached"] is False
+        assert "NF" in d_add["configured_services"]
+        nf_row = next(row for row in d_add["services"] if row["service"] == "NF")
+        assert nf_row["seasons"]["1"]["quality"]["video"] == "1080p AVC SDR"
+        assert len(_calls_for_service(fake, "NF")) > 0
+        for unchanged in ("ATVP", "PMTP", "BINGE", "STAN"):
+            assert _calls_for_service(fake, unchanged) == []
+
+        # 3. Changing STAN's attached URL probes ONLY STAN (0 calls to ATVP/PMTP/BINGE/NF).
+        fake.calls.clear()
+        fake._catalogue.titles[("STAN", "https://www.stan.com.au/watch/fbi-v2")] = _episode_list({1: 22})
+        fake._catalogue.tracks[("STAN", "https://www.stan.com.au/watch/fbi-v2")] = {
+            "episodes": _parts([{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000}])
+        }
+        cfg = web_mod.read_config()
+        cfg["series"][349422]["title"] = "https://www.stan.com.au/watch/fbi-v2"
+        cfg["series"][349422]["sources"][0]["title"] = "https://www.stan.com.au/watch/fbi-v2"
+        web_mod.write_config(cfg)
+        r_url = await client.get("/api/series/349422/availability")
+        assert r_url.status == 200
+        d_url = await r_url.json()
+        assert d_url["cached"] is False
+        stan_url_row = next(row for row in d_url["services"] if row["service"] == "STAN")
+        assert stan_url_row["seasons"]["1"]["quality"]["video"] == "2160p HEVC DV"
+        assert len(_calls_for_service(fake, "STAN")) > 0
+        for unchanged in ("ATVP", "PMTP", "BINGE", "NF"):
+            assert _calls_for_service(fake, unchanged) == []
+
+        # 4. Changing STAN's options probes ONLY STAN.
+        fake.calls.clear()
+        cfg = web_mod.read_config()
+        cfg["series"][349422]["sources"][0]["service_options"] = {"--quality": "uhd"}
+        web_mod.write_config(cfg)
+        r_opts = await client.get("/api/series/349422/availability")
+        assert r_opts.status == 200 and (await r_opts.json())["cached"] is False
+        assert len(_calls_for_service(fake, "STAN")) > 0
+        for unchanged in ("ATVP", "PMTP", "BINGE", "NF"):
+            assert _calls_for_service(fake, unchanged) == []
+
+        # 5. Updating PMTP's cookies probes ONLY PMTP.
+        fake.calls.clear()
+        (tmp_path / "cookies" / "PMTP.txt").write_text(
+            "# Netscape HTTP Cookie File\n.paramountplus.com\tTRUE\t/\tTRUE\t0\tsession\tv2\n"
+            ".paramountplus.com\tTRUE\t/\tTRUE\t0\textra\t1\n",
+            encoding="utf-8",
+        )
+        r_ck = await client.get("/api/series/349422/availability")
+        assert r_ck.status == 200 and (await r_ck.json())["cached"] is False
+        assert len(_calls_for_service(fake, "PMTP")) > 0
+        for unchanged in ("ATVP", "BINGE", "STAN", "NF"):
+            assert _calls_for_service(fake, unchanged) == []
+
+        # 6. Removing NF prunes cache with 0 network calls and cached=True.
+        fake.calls.clear()
+        (tmp_path / "cookies" / "NF.txt").unlink()
+        r_rm = await client.get("/api/series/349422/availability")
+        assert r_rm.status == 200
+        d_rm = await r_rm.json()
+        assert d_rm["cached"] is True
+        assert "NF" not in d_rm["configured_services"]
+        assert all(row["service"] != "NF" for row in d_rm["services"])
+        assert _probe_call_count(fake) == 0
+        pruned_cache = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        assert "NF" not in pruned_cache["configured_services"]
+        assert "NF" not in pruned_cache["service_signatures"]
+
+        # 7. Targeted ?service=stan (case-insensitive) probes ONLY STAN in delta mode (reuses tracks, skips list_tracks).
+        fake.calls.clear()
+        r_one = await client.get("/api/series/349422/availability?service=stan")
+        assert r_one.status == 200
+        d_one = await r_one.json()
+        assert d_one["cached"] is False
+        stan_calls = _calls_for_service(fake, "STAN")
+        assert [c[0] for c in stan_calls] == ["catalogue.list_titles"]
+        for untouched in ("ATVP", "PMTP", "BINGE"):
+            assert _calls_for_service(fake, untouched) == []
+
+        # 8. Targeted ?service=STAN&refresh=1 forces list_tracks on STAN ONLY.
+        fake.calls.clear()
+        r_one_force = await client.get("/api/series/349422/availability?service=STAN&refresh=1")
+        assert r_one_force.status == 200 and (await r_one_force.json())["cached"] is False
+        stan_force_calls = _calls_for_service(fake, "STAN")
+        assert "catalogue.list_titles" in [c[0] for c in stan_force_calls]
+        assert "catalogue.list_tracks" in [c[0] for c in stan_force_calls]
+        for untouched in ("ATVP", "PMTP", "BINGE"):
+            assert _calls_for_service(fake, untouched) == []
+
+        # 9. ?refresh=1 forces full re-probe (titles + tracks) of ALL services.
+        fake.calls.clear()
+        r_all_force = await client.get("/api/series/349422/availability?refresh=1")
+        assert r_all_force.status == 200 and (await r_all_force.json())["cached"] is False
+        for tag in ("ATVP", "PMTP", "BINGE", "STAN"):
+            kinds = [c[0] for c in _calls_for_service(fake, tag)]
+            assert "catalogue.list_titles" in kinds
+            assert "catalogue.list_tracks" in kinds
+
+        # 10. Invalid or unconfigured ?service= and malformed ?refresh= return 400.
+        assert (await client.get("/api/series/349422/availability?service=")).status == 400
+        assert (await client.get("/api/series/349422/availability?service=BAD%20TAG!")).status == 400
+        assert (await client.get("/api/series/349422/availability?service=UNKNOWN")).status == 400
+        assert (await client.get("/api/series/349422/availability?refresh=maybe")).status == 400
+        assert (await client.get("/api/series/349422/availability?refresh=   ")).status == 400
+
+        # 11. Routine download advancing validated_at on an already-validated service does NOT bust cache.
+        fake.calls.clear()
+        orig_auth = web_mod.authentication_status
+        monkeypatch.setattr(
+            web_mod,
+            "authentication_status",
+            lambda cards, svcs, main_svcs=None: {
+                **orig_auth(cards, svcs, main_svcs),
+                "STAN": {
+                    "state": "validated",
+                    "validated_at": datetime.now(timezone.utc).isoformat(),
+                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                    "needs_user_action": False,
+                },
+            },
+        )
+        # First call establishes validated state in cache signature; second call with newer validated_at hits cache.
+        assert (await client.get("/api/series/349422/availability")).status == 200
+        fake.calls.clear()
+        monkeypatch.setattr(
+            web_mod,
+            "authentication_status",
+            lambda cards, svcs, main_svcs=None: {
+                **orig_auth(cards, svcs, main_svcs),
+                "STAN": {
+                    "state": "validated",
+                    "validated_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                    "observed_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                    "needs_user_action": False,
+                },
+            },
+        )
+        r_after_dl = await client.get("/api/series/349422/availability")
+        assert r_after_dl.status == 200
+        assert (await r_after_dl.json())["cached"] is True
+        assert _probe_call_count(fake) == 0
+
+
+async def test_availability_partial_cache_convergence_and_legacy_cache_compatibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod, fake, password, app = _setup_delta_app(tmp_path, monkeypatch)
+
+    async with TestClient(TestServer(app)) as client:
+        assert (
+            await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        ).status == 200
+
+        # 1. Cold cache + ?service=STAN probes ONLY STAN and writes a partial cache (probe_signature == "").
+        r_partial = await client.get("/api/series/349422/availability?service=STAN")
+        assert r_partial.status == 200
+        d_partial = await r_partial.json()
+        assert d_partial["cached"] is False
+        assert [row["service"] for row in d_partial["services"]] == ["STAN"]
+        assert len(_calls_for_service(fake, "STAN")) > 0
+        for other in ("ATVP", "PMTP", "BINGE"):
+            assert _calls_for_service(fake, other) == []
+        partial_disk = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        assert partial_disk["configured_services"] == ["ATVP", "BINGE", "PMTP", "STAN"]
+        assert [row["service"] for row in partial_disk["services"]] == ["STAN"]
+        assert partial_disk["probe_signature"] == ""
+
+        # 2. Subsequent full GET keeps STAN (0 calls to STAN) and probes only ATVP/PMTP/BINGE, converging to full cache.
+        fake.calls.clear()
+        r_full = await client.get("/api/series/349422/availability")
+        assert r_full.status == 200
+        d_full = await r_full.json()
+        assert d_full["cached"] is False
+        assert _calls_for_service(fake, "STAN") == []
+        for missing in ("ATVP", "PMTP", "BINGE"):
+            assert len(_calls_for_service(fake, missing)) > 0
+        converged = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        assert converged["configured_services"] == ["ATVP", "BINGE", "PMTP", "STAN"]
+        assert converged["probe_signature"] != ""
+
+        # 3. Legacy cache entry using pre-#283 hash algorithm (which included auth_validated_at="") and lacking per-service fields.
+        live_auth = web_mod.authentication_status([], fake._catalogue.services, fake._catalogue.services)
+        live_cookies = web_mod.cookies.list_all(tmp_path / "cookies")
+        live_cfg = web_mod.read_config()
+        _, _, pre_283_legacy_sig = web_mod._availability_service_signatures(
+            availability.configured_services(
+                fake._catalogue.services,
+                config=live_cfg,
+                cookie_files=live_cookies,
+                auth_status=live_auth,
+                used_services=[],
+                country="AU",
+                extra_services=[],
+                service_name_fn=web_mod.sonarr_sync.service_name,
+            ),
+            {"id": 10, "tvdbId": 349422, "title": "FBI", "year": 2018},
+            {},
+            live_cfg,
+            live_cookies,
+            live_auth,
+        )
+        assert pre_283_legacy_sig != converged["probe_signature"]
+        legacy_services = []
+        for row in converged["services"]:
+            stripped = {k: v for k, v in row.items() if k not in ("probed_at", "source_url")}
+            stripped["seasons"] = {
+                sk: {k: v for k, v in sv.items() if k != "quality_probed_at"} for sk, sv in row["seasons"].items()
+            }
+            legacy_services.append(stripped)
+        legacy_entry = {
+            "checked": datetime.now(timezone.utc).isoformat(),
+            "probe_started": converged["probe_started"],
+            "probe_signature": pre_283_legacy_sig,
+            "configured_services": list(converged["configured_services"]),
+            "services": legacy_services,
+        }
+        web_mod.AVAILABILITY_CACHE.write_text(json.dumps({"349422": legacy_entry}), encoding="utf-8")
+        web_mod._invalidate_json_cache(web_mod.AVAILABILITY_CACHE)
+
+        # Fresh legacy cache (with pre-#283 hash) hits cleanly with 0 network calls.
+        fake.calls.clear()
+        r_leg_hit = await client.get("/api/series/349422/availability")
+        assert r_leg_hit.status == 200
+        assert (await r_leg_hit.json())["cached"] is True
+        assert _probe_call_count(fake) == 0
+
+        # Targeted ?service=STAN on a matching pre-#283 legacy entry migrates untouched row signatures so next GET hits cache.
+        fake.calls.clear()
+        r_leg_one = await client.get("/api/series/349422/availability?service=STAN")
+        assert r_leg_one.status == 200 and (await r_leg_one.json())["cached"] is False
+        assert len(_calls_for_service(fake, "STAN")) > 0
+        for other in ("ATVP", "PMTP", "BINGE"):
+            assert _calls_for_service(fake, other) == []
+        fake.calls.clear()
+        r_leg_after_one = await client.get("/api/series/349422/availability")
+        assert r_leg_after_one.status == 200
+        assert (await r_leg_after_one.json())["cached"] is True
+        assert _probe_call_count(fake) == 0
+
+        # 4. Transient provider error during ?service=STAN preserves cached found seasons on disk and reports error in response.
+        orig_list_titles = fake._catalogue.list_titles
+
+        def failing_stan_titles(service: str, title_id: str, **kwargs: Any):
+            if service == "STAN":
+                raise RuntimeError("Upstream 503 timeout")
+            return orig_list_titles(service, title_id, **kwargs)
+
+        monkeypatch.setattr(fake._catalogue, "list_titles", failing_stan_titles)
+        r_err = await client.get("/api/series/349422/availability?service=STAN")
+        assert r_err.status == 200
+        d_err = await r_err.json()
+        stan_err = next(row for row in d_err["services"] if row["service"] == "STAN")
+        assert stan_err["status"] == "found"
+        assert "Upstream 503 timeout" in stan_err["error"]
+        assert "1" in stan_err["seasons"]
+        assert d_err["winners"]["1"]["service"] == "STAN"
+        disk_after_err = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        stan_disk = next(row for row in disk_after_err["services"] if row["service"] == "STAN")
+        assert stan_disk["status"] == "found"
+        assert stan_disk["error"] == ""
+        assert "1" in stan_disk["seasons"]
+        monkeypatch.setattr(fake._catalogue, "list_titles", orig_list_titles)
+
+        # 5. Cache read miss (FileNotFoundError) must NOT clear in-memory membership observations.
+        missing_cache = tmp_path / "missing_avail_cache.json"
+        web_mod._record_availability_membership(missing_cache, "349422", 3_000_000, ["ATVP"])
+        assert web_mod.read_json_cached(missing_cache, {}) == {}
+        older_merge = web_mod._merge_availability_cache(
+            missing_cache,
+            "349422",
+            probed_rows=[{"service": "STAN", "status": "found", "probed_at": datetime.now(timezone.utc).isoformat()}],
+            kept_rows={},
+            current_tags=["ATVP", "STAN"],
+            service_signatures={"ATVP": "sigA", "STAN": "sigS"},
+            full_probe_signature="full-old",
+            probe_started=2_000_000,
+            checked=datetime.now(timezone.utc).isoformat(),
+            membership_started=2_000_000,
+        )
+        assert older_merge["configured_services"] == ["ATVP"]
+        assert all(row["service"] != "STAN" for row in older_merge["services"])
+
+        # 6. Malformed availability_cache.json is left intact instead of overwriting other series with an empty dict.
+        corrupt_cache = tmp_path / "corrupt_avail_cache.json"
+        corrupt_text = '{"999": {"checked": "2026-06-01T00:00:00Z"'
+        corrupt_cache.write_text(corrupt_text, encoding="utf-8")
+        web_mod._merge_availability_cache(
+            corrupt_cache,
+            "349422",
+            probed_rows=[{"service": "STAN", "status": "found", "probed_at": datetime.now(timezone.utc).isoformat()}],
+            kept_rows={},
+            current_tags=["STAN"],
+            service_signatures={"STAN": "sigS"},
+            full_probe_signature="full-s",
+            probe_started=5_000_000,
+            checked=datetime.now(timezone.utc).isoformat(),
+            membership_started=5_000_000,
+        )
+        assert corrupt_cache.read_text(encoding="utf-8") == corrupt_text
+
+        # Stale legacy cache (>24h, <7d) delta-probes list_titles while reusing cached season quality (0 list_tracks!).
+        legacy_entry["checked"] = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
+        web_mod.AVAILABILITY_CACHE.write_text(json.dumps({"349422": legacy_entry}), encoding="utf-8")
+        web_mod._invalidate_json_cache(web_mod.AVAILABILITY_CACHE)
+
+        fake.calls.clear()
+        r_leg_delta = await client.get("/api/series/349422/availability")
+        assert r_leg_delta.status == 200
+        assert (await r_leg_delta.json())["cached"] is False
+        call_kinds = [c[0] for c in fake.calls]
+        assert "catalogue.list_titles" in call_kinds
+        assert "catalogue.list_tracks" not in call_kinds
+        assert "catalogue.search" not in call_kinds
+        migrated = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        assert set(migrated["service_signatures"]) == {"ATVP", "BINGE", "PMTP", "STAN"}
+        assert all(row.get("probed_at") for row in migrated["services"])

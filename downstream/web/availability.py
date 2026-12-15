@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -33,6 +36,419 @@ STATUS_ORDER: dict[str, int] = {
 
 MAX_CANDIDATES = 5
 MAX_ERROR_CHARS = 200
+DEFAULT_SERVICE_TTL_HOURS = 24
+DEFAULT_QUALITY_TTL_DAYS = 7
+
+
+def _coerce_utc(value: datetime | None) -> datetime:
+    if value is None:
+        return datetime.now(timezone.utc)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _parse_utc_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _effective_timestamp(*values: object) -> datetime | None:
+    valid = [ts for value in values if (ts := _parse_utc_timestamp(value)) is not None]
+    return min(valid) if valid else None
+
+
+def _parse_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass(frozen=True)
+class AvailabilityRefreshPlan:
+    """Partition of target services into those to probe vs keep from cache."""
+
+    to_probe: tuple[dict[str, Any], ...]
+    kept_rows: dict[str, dict[str, Any]]
+    cached_rows_for_delta: dict[str, dict[str, Any]]
+    force_tracks_by_service: dict[str, bool]
+    removed_tags: tuple[str, ...]
+
+    @property
+    def is_cache_hit(self) -> bool:
+        return not self.to_probe
+
+
+def plan_availability_refresh(
+    target_services: Sequence[Mapping[str, Any]],
+    service_signatures: Mapping[str, str],
+    cached_entry: Mapping[str, Any] | None,
+    *,
+    auth_status: Mapping[str, Mapping[str, Any]] | None = None,
+    force_refresh: bool = False,
+    only_services: Sequence[str] | None = None,
+    now: datetime | None = None,
+    service_ttl: timedelta = timedelta(hours=DEFAULT_SERVICE_TTL_HOURS),
+    probe_signature: str | None = None,
+    legacy_probe_signature: str | None = None,
+) -> AvailabilityRefreshPlan:
+    """Decide per service whether to keep cached data, delta-probe, or full-probe."""
+    now_utc = _coerce_utc(now)
+    targets: list[dict[str, Any]] = []
+    target_tags: set[str] = set()
+    for svc in target_services:
+        if not isinstance(svc, Mapping):
+            continue
+        tag = str(svc.get("tag") or "").strip()
+        if not tag or tag in target_tags:
+            continue
+        target_tags.add(tag)
+        targets.append({**dict(svc), "tag": tag})
+
+    entry_checked: object = None
+    cached_by_tag: dict[str, dict[str, Any]] = {}
+    has_per_service_sigs = False
+    cached_sigs: Mapping[str, Any] = {}
+    legacy_sig_mismatch = False
+    if isinstance(cached_entry, Mapping):
+        entry_checked = cached_entry.get("checked")
+        raw_services = cached_entry.get("services")
+        if isinstance(raw_services, list):
+            for row in raw_services:
+                if not isinstance(row, Mapping):
+                    continue
+                row_tag = str(row.get("service") or "").strip()
+                if row_tag and row_tag not in cached_by_tag:
+                    cached_by_tag[row_tag] = dict(row)
+        raw_cached_sigs = cached_entry.get("service_signatures")
+        if isinstance(raw_cached_sigs, Mapping):
+            has_per_service_sigs = True
+            cached_sigs = raw_cached_sigs
+        elif probe_signature is not None:
+            accepted_sigs = {sig for sig in (probe_signature, legacy_probe_signature) if sig}
+            if cached_entry.get("probe_signature") not in accepted_sigs:
+                legacy_sig_mismatch = True
+
+    removed_tags = tuple(sorted(tag for tag in cached_by_tag if tag not in target_tags))
+
+    def _sig_changed(tag: str) -> bool:
+        if has_per_service_sigs:
+            return cached_sigs.get(tag) != service_signatures.get(tag)
+        return legacy_sig_mismatch
+
+    only_set = (
+        {str(tag).strip() for tag in only_services if isinstance(tag, str) and tag.strip()} if only_services else set()
+    )
+
+    to_probe: list[dict[str, Any]] = []
+    kept_rows: dict[str, dict[str, Any]] = {}
+    cached_rows_for_delta: dict[str, dict[str, Any]] = {}
+    force_tracks_by_service: dict[str, bool] = {}
+
+    if only_set:
+        for svc in targets:
+            tag = svc["tag"]
+            if tag not in only_set:
+                if tag in cached_by_tag:
+                    kept_rows[tag] = dict(cached_by_tag[tag])
+                continue
+            to_probe.append(svc)
+            cached_row = cached_by_tag.get(tag)
+            force_tracks = bool(force_refresh or _sig_changed(tag) or cached_row is None)
+            force_tracks_by_service[tag] = force_tracks
+            if not force_tracks and cached_row is not None:
+                cached_rows_for_delta[tag] = dict(cached_row)
+        return AvailabilityRefreshPlan(
+            to_probe=tuple(to_probe),
+            kept_rows=kept_rows,
+            cached_rows_for_delta=cached_rows_for_delta,
+            force_tracks_by_service=force_tracks_by_service,
+            removed_tags=removed_tags,
+        )
+
+    if force_refresh:
+        for svc in targets:
+            tag = svc["tag"]
+            to_probe.append(svc)
+            force_tracks_by_service[tag] = True
+        return AvailabilityRefreshPlan(
+            to_probe=tuple(to_probe),
+            kept_rows={},
+            cached_rows_for_delta={},
+            force_tracks_by_service=force_tracks_by_service,
+            removed_tags=removed_tags,
+        )
+
+    auth_map = auth_status if isinstance(auth_status, Mapping) else {}
+    for svc in targets:
+        tag = svc["tag"]
+        cached_row = cached_by_tag.get(tag)
+        if cached_row is None or _sig_changed(tag):
+            to_probe.append(svc)
+            force_tracks_by_service[tag] = True
+            continue
+        row_ts = _effective_timestamp(cached_row.get("probed_at"), entry_checked)
+        if cached_row.get("status") == "needs_auth":
+            info = auth_map.get(tag)
+            validated_ts = _parse_utc_timestamp(info.get("validated_at")) if isinstance(info, Mapping) else None
+            if validated_ts is not None and (row_ts is None or validated_ts > row_ts):
+                to_probe.append(svc)
+                force_tracks_by_service[tag] = True
+                continue
+        if row_ts is None or (now_utc - row_ts) >= service_ttl:
+            to_probe.append(svc)
+            force_tracks_by_service[tag] = False
+            cached_rows_for_delta[tag] = dict(cached_row)
+            continue
+        kept_rows[tag] = dict(cached_row)
+
+    return AvailabilityRefreshPlan(
+        to_probe=tuple(to_probe),
+        kept_rows=kept_rows,
+        cached_rows_for_delta=cached_rows_for_delta,
+        force_tracks_by_service=force_tracks_by_service,
+        removed_tags=removed_tags,
+    )
+
+
+def merge_availability_cache_entry(
+    existing: Mapping[str, Any] | None,
+    *,
+    probed_rows: Sequence[Mapping[str, Any]],
+    kept_rows: Mapping[str, Mapping[str, Any]] | None = None,
+    current_tags: Sequence[str],
+    service_signatures: Mapping[str, str],
+    full_probe_signature: str,
+    probe_started: int,
+    checked: str,
+    membership_started: int | None = None,
+    legacy_probe_signature: str | None = None,
+    observed_membership: tuple[int, Sequence[str]] | None = None,
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    """Merge probed and kept service rows against existing cache without clobbering newer probes."""
+    incoming_tags = sorted({str(tag).strip() for tag in current_tags if isinstance(tag, str) and tag.strip()})
+    effective_now_ns = time.time_ns() if now_ns is None else now_ns
+    effective_membership_started = (
+        membership_started if membership_started is not None else (probe_started if probe_started > 0 else 0)
+    )
+
+    existing_checked = ""
+    existing_top_started = 0
+    existing_membership_started = 0
+    existing_configured_tags: list[str] = []
+    existing_has_sigs = False
+    existing_started: dict[str, int] = {}
+    existing_sigs: dict[str, str] = {}
+    existing_rows: dict[str, dict[str, Any]] = {}
+    if isinstance(existing, Mapping):
+        raw_checked = existing.get("checked")
+        if isinstance(raw_checked, str) and raw_checked.strip():
+            existing_checked = raw_checked.strip()
+        existing_top_started = _parse_int(existing.get("probe_started"), 0)
+        existing_membership_started = _parse_int(existing.get("membership_started"), existing_top_started)
+        raw_configured = existing.get("configured_services")
+        if isinstance(raw_configured, list):
+            existing_configured_tags = sorted(
+                {str(tag).strip() for tag in raw_configured if isinstance(tag, str) and tag.strip()}
+            )
+        raw_started = existing.get("service_probe_started")
+        if isinstance(raw_started, Mapping):
+            for k, v in raw_started.items():
+                tag = str(k or "").strip()
+                if tag:
+                    parsed = _parse_int(v, 0)
+                    if parsed > 0:
+                        existing_started[tag] = parsed
+        raw_sigs = existing.get("service_signatures")
+        if isinstance(raw_sigs, Mapping):
+            existing_has_sigs = True
+            for k, v in raw_sigs.items():
+                tag = str(k or "").strip()
+                if tag and isinstance(v, str) and v:
+                    existing_sigs[tag] = v
+        raw_services = existing.get("services")
+        if isinstance(raw_services, list):
+            for row in raw_services:
+                if not isinstance(row, Mapping):
+                    continue
+                tag = str(row.get("service") or "").strip()
+                if tag and tag not in existing_rows:
+                    row_copy = dict(row)
+                    row_ts = _parse_utc_timestamp(row_copy.get("probed_at"))
+                    eff_ts = _effective_timestamp(row_copy.get("probed_at"), existing_checked)
+                    if eff_ts is not None and (row_ts is None or eff_ts < row_ts):
+                        row_copy["probed_at"] = eff_ts.isoformat()
+                    existing_rows[tag] = row_copy
+
+    best_known_membership_started = existing_membership_started
+    best_known_tags = (
+        sorted(set(existing_configured_tags) | set(existing_rows)) if isinstance(existing, Mapping) else []
+    )
+    has_known_membership = isinstance(existing, Mapping)
+    if observed_membership is not None:
+        obs_started, obs_raw_tags = observed_membership
+        if obs_started > best_known_membership_started and obs_started <= effective_now_ns:
+            best_known_membership_started = obs_started
+            best_known_tags = sorted({str(t).strip() for t in obs_raw_tags if isinstance(t, str) and t.strip()})
+            has_known_membership = True
+
+    older_membership = (
+        has_known_membership
+        and effective_membership_started > 0
+        and effective_membership_started < best_known_membership_started <= effective_now_ns
+    )
+    if older_membership:
+        expected_tags = best_known_tags
+        merged_membership_started = best_known_membership_started
+    else:
+        expected_tags = incoming_tags
+        merged_membership_started = max(best_known_membership_started, effective_membership_started)
+
+    current_tag_set = set(expected_tags)
+
+    accepted_legacy_sigs = {sig for sig in (full_probe_signature, legacy_probe_signature) if sig}
+    legacy_full_match = (
+        isinstance(existing, Mapping)
+        and not existing_has_sigs
+        and bool(accepted_legacy_sigs)
+        and existing.get("probe_signature") in accepted_legacy_sigs
+    )
+    if legacy_full_match:
+        for tag in existing_rows:
+            if tag in current_tag_set and tag not in existing_sigs and tag in service_signatures:
+                existing_sigs[tag] = str(service_signatures[tag])
+
+    probed_by_tag: dict[str, dict[str, Any]] = {}
+    for row in probed_rows:
+        if not isinstance(row, Mapping):
+            continue
+        tag = str(row.get("service") or "").strip()
+        if tag in current_tag_set:
+            probed_by_tag[tag] = dict(row)
+
+    kept_by_tag: dict[str, dict[str, Any]] = {}
+    if isinstance(kept_rows, Mapping):
+        for k, row in kept_rows.items():
+            if not isinstance(row, Mapping):
+                continue
+            tag = str(row.get("service") or k or "").strip()
+            if tag in current_tag_set and tag not in kept_by_tag:
+                kept_by_tag[tag] = dict(row)
+
+    merged_rows: dict[str, dict[str, Any]] = {}
+    merged_sigs: dict[str, str] = {}
+    merged_started: dict[str, int] = {}
+    any_probed_accepted = False
+
+    for tag in expected_tags:
+        prev_row = existing_rows.get(tag)
+        prev_started = existing_started.get(tag, existing_top_started if prev_row is not None else 0)
+        prev_sig = existing_sigs.get(tag)
+
+        if tag in probed_by_tag:
+            incoming_row = probed_by_tag[tag]
+            is_older_than_existing = (
+                prev_row is not None and probe_started > 0 and probe_started < prev_started <= effective_now_ns
+            )
+            transient_error_same_sig = (
+                prev_row is not None
+                and prev_row.get("status") == "found"
+                and prev_sig is not None
+                and prev_sig == service_signatures.get(tag)
+                and incoming_row.get("status") == "error"
+            )
+            if is_older_than_existing or transient_error_same_sig:
+                assert prev_row is not None
+                merged_rows[tag] = prev_row
+                if prev_sig is not None:
+                    merged_sigs[tag] = prev_sig
+                if prev_started > 0:
+                    merged_started[tag] = prev_started
+            else:
+                merged_rows[tag] = incoming_row
+                if tag in service_signatures:
+                    merged_sigs[tag] = str(service_signatures[tag])
+                if probe_started > 0:
+                    merged_started[tag] = probe_started
+                any_probed_accepted = True
+        elif prev_row is not None:
+            merged_rows[tag] = prev_row
+            if prev_sig is not None:
+                merged_sigs[tag] = prev_sig
+            if prev_started > 0:
+                merged_started[tag] = prev_started
+        elif tag in kept_by_tag:
+            merged_rows[tag] = kept_by_tag[tag]
+            if prev_sig is not None:
+                merged_sigs[tag] = prev_sig
+            if prev_started > 0:
+                merged_started[tag] = prev_started
+
+    present_tags = sorted(merged_rows)
+    all_present_and_current = (
+        not older_membership
+        and present_tags == expected_tags
+        and all(merged_sigs.get(tag) == service_signatures.get(tag) for tag in expected_tags)
+    )
+    if all_present_and_current:
+        merged_probe_signature = full_probe_signature
+    elif (
+        isinstance(existing, Mapping)
+        and (older_membership or not any_probed_accepted)
+        and present_tags == sorted(existing_rows)
+        and existing.get("configured_services") == expected_tags
+    ):
+        merged_probe_signature = str(existing.get("probe_signature") or "")
+    else:
+        merged_probe_signature = ""
+
+    if any_probed_accepted:
+        checked_ts = _parse_utc_timestamp(checked)
+        existing_ts = _parse_utc_timestamp(existing_checked)
+        if checked_ts is not None and existing_ts is not None and existing_ts > checked_ts:
+            merged_checked = existing_checked
+        else:
+            merged_checked = checked
+    else:
+        merged_checked = existing_checked or checked
+
+    top_started_candidates = [v for v in merged_started.values() if v > 0]
+    if any_probed_accepted and probe_started > 0:
+        top_started_candidates.append(probe_started)
+    elif not top_started_candidates and existing_top_started > 0:
+        top_started_candidates.append(existing_top_started)
+    elif not top_started_candidates and probe_started > 0:
+        top_started_candidates.append(probe_started)
+    merged_probe_started = max(top_started_candidates, default=0)
+
+    return {
+        "checked": merged_checked,
+        "probe_started": merged_probe_started,
+        "membership_started": merged_membership_started,
+        "probe_signature": merged_probe_signature,
+        "configured_services": expected_tags,
+        "service_signatures": merged_sigs,
+        "service_probe_started": merged_started,
+        "services": [merged_rows[tag] for tag in present_tags],
+    }
 
 
 def _display_name(
@@ -441,6 +857,21 @@ def _existing_source_for(tag: str, show: Mapping[str, Any] | None) -> dict[str, 
     return None
 
 
+def _group_episodes_by_season(listed: Sequence[Mapping[str, Any]] | None) -> dict[int, list[Mapping[str, Any]]]:
+    episodes_by_season: dict[int, list[Mapping[str, Any]]] = {}
+    for item in listed or ():
+        if not isinstance(item, Mapping) or item.get("type") != "episode":
+            continue
+        try:
+            season_num = int(item.get("season") or 0)
+        except (TypeError, ValueError):
+            continue
+        if season_num <= 0:
+            continue
+        episodes_by_season.setdefault(season_num, []).append(item)
+    return episodes_by_season
+
+
 def probe_service_availability(
     service_info: Mapping[str, Any],
     serie: Mapping[str, Any],
@@ -458,6 +889,11 @@ def probe_service_availability(
     track_label_fn: Callable[[dict[str, Any]], str],
     sanitize_error_fn: Callable[[Exception], str] | None = None,
     service_name_fn: Callable[[Mapping[str, Any]], str] | None = None,
+    cached_row: Mapping[str, Any] | None = None,
+    cached_checked: str | None = None,
+    force_tracks: bool = False,
+    quality_ttl: timedelta = timedelta(days=DEFAULT_QUALITY_TTL_DAYS),
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Probe one service for matching series seasons and per-season track quality."""
     tag = str(service_info.get("tag") or "").strip()
@@ -465,6 +901,8 @@ def probe_service_availability(
     attached = dict(existing_source) if isinstance(existing_source, Mapping) else _existing_source_for(tag, show)
     configured = bool(attached and attached.get("title"))
     configured_url = str(attached["title"]) if configured and attached is not None else ""
+    now_utc = _coerce_utc(now)
+    probed_at_iso = now_utc.isoformat()
 
     if service_info.get("_needs_auth"):
         return {
@@ -473,6 +911,8 @@ def probe_service_availability(
             "status": "needs_auth",
             "configured": configured,
             "url": configured_url,
+            "source_url": configured_url,
+            "probed_at": probed_at_iso,
             "title": "",
             "entitlement": "",
             "label": "",
@@ -485,78 +925,144 @@ def probe_service_availability(
     candidates: list[dict[str, str]] = []
     matched: dict[str, str] | None = None
     url = configured_url
-    try:
-        if configured and attached is not None:
-            probe_show = {**attached, "service": tag, "title": configured_url}
-        else:
-            serie_title = str(serie.get("title") or "").strip()
-            serie_year = serie.get("year")
-            raw_results = search_fn(tag, serie_title)
-            matched, candidates = match_search_results(
-                raw_results,
-                serie_title,
-                serie_year,
-                title_key_fn=title_key_fn,
-            )
-            if matched is None:
-                stripped = TITLE_QUALIFIER.sub("", serie_title).strip()
-                if stripped and stripped != serie_title:
-                    retry_results = search_fn(tag, stripped)
-                    matched, retry_candidates = match_search_results(
-                        retry_results,
-                        stripped,
-                        serie_year,
-                        title_key_fn=title_key_fn,
-                    )
-                    if retry_candidates:
-                        candidates = retry_candidates
-            if matched is None:
-                return {
-                    "service": tag,
-                    "name": name,
-                    "status": "not_found",
-                    "configured": False,
-                    "url": "",
-                    "title": "",
-                    "entitlement": "",
-                    "label": "",
-                    "channel": "",
-                    "error": "",
-                    "seasons": {},
-                    "candidates": candidates,
-                }
-            url = matched["url"] or matched["id"]
-            probe_show = {"service": tag, "title": url}
-
-        listed = list_titles_fn(probe_show)
-    except Exception as err:
-        status = "needs_auth" if _is_auth_error(err) else "error"
-        return {
-            "service": tag,
-            "name": name,
-            "status": status,
-            "configured": configured,
-            "url": url,
-            "title": matched["title"] if matched else "",
-            "entitlement": matched["entitlement"] if matched else "",
-            "label": matched["label"] if matched else "",
-            "channel": matched["channel"] if matched else "",
-            "error": _sanitize_error(err, sanitize_error_fn),
-            "seasons": {},
-            "candidates": candidates,
-        }
-
     episodes_by_season: dict[int, list[Mapping[str, Any]]] = {}
-    for item in listed or ():
-        if not isinstance(item, Mapping) or item.get("type") != "episode":
-            continue
+    probe_show: dict[str, Any] = {}
+    reused_cached_url = False
+
+    cached_url_error: Exception | None = None
+    if not configured and not force_tracks and isinstance(cached_row, Mapping) and cached_row.get("status") == "found":
+        cached_url = str(cached_row.get("url") or "").strip()
+        if cached_url:
+            cached_probe_show = {"service": tag, "title": cached_url}
+            raw_cands = cached_row.get("candidates")
+            cached_candidates = (
+                [_clean_candidate(c) for c in raw_cands if isinstance(c, Mapping)]
+                if isinstance(raw_cands, Sequence) and not isinstance(raw_cands, (str, bytes))
+                else []
+            )
+            try:
+                cached_listed = list_titles_fn(cached_probe_show)
+            except Exception as err:
+                if _is_auth_error(err):
+                    return {
+                        "service": tag,
+                        "name": name,
+                        "status": "needs_auth",
+                        "configured": configured,
+                        "url": cached_url,
+                        "source_url": configured_url,
+                        "probed_at": probed_at_iso,
+                        "title": str(cached_row.get("title") or ""),
+                        "entitlement": str(cached_row.get("entitlement") or ""),
+                        "label": str(cached_row.get("label") or ""),
+                        "channel": str(cached_row.get("channel") or ""),
+                        "error": _sanitize_error(err, sanitize_error_fn),
+                        "seasons": {},
+                        "candidates": cached_candidates,
+                    }
+                cached_url_error = err
+                cached_listed = None
+            if cached_listed is not None:
+                cached_eps = _group_episodes_by_season(cached_listed)
+                if cached_eps:
+                    reused_cached_url = True
+                    url = cached_url
+                    probe_show = cached_probe_show
+                    episodes_by_season = cached_eps
+                    matched = {
+                        "title": str(cached_row.get("title") or ""),
+                        "entitlement": str(cached_row.get("entitlement") or ""),
+                        "label": str(cached_row.get("label") or ""),
+                        "channel": str(cached_row.get("channel") or ""),
+                    }
+                    candidates = cached_candidates
+
+    if not reused_cached_url:
         try:
-            season_num = int(item.get("season") or 0)
-        except (TypeError, ValueError):
-            continue
-        if season_num <= 0:
-            continue
-        episodes_by_season.setdefault(season_num, []).append(item)
+            if configured and attached is not None:
+                probe_show = {**attached, "service": tag, "title": configured_url}
+            else:
+                serie_title = str(serie.get("title") or "").strip()
+                serie_year = serie.get("year")
+                raw_results = search_fn(tag, serie_title)
+                matched, candidates = match_search_results(
+                    raw_results,
+                    serie_title,
+                    serie_year,
+                    title_key_fn=title_key_fn,
+                )
+                if matched is None:
+                    stripped = TITLE_QUALIFIER.sub("", serie_title).strip()
+                    if stripped and stripped != serie_title:
+                        retry_results = search_fn(tag, stripped)
+                        matched, retry_candidates = match_search_results(
+                            retry_results,
+                            stripped,
+                            serie_year,
+                            title_key_fn=title_key_fn,
+                        )
+                        if retry_candidates:
+                            candidates = retry_candidates
+                if matched is None:
+                    if cached_url_error is not None:
+                        return {
+                            "service": tag,
+                            "name": name,
+                            "status": "error",
+                            "configured": False,
+                            "url": str(cached_row.get("url") or "") if isinstance(cached_row, Mapping) else "",
+                            "source_url": configured_url,
+                            "probed_at": probed_at_iso,
+                            "title": str(cached_row.get("title") or "") if isinstance(cached_row, Mapping) else "",
+                            "entitlement": (
+                                str(cached_row.get("entitlement") or "") if isinstance(cached_row, Mapping) else ""
+                            ),
+                            "label": str(cached_row.get("label") or "") if isinstance(cached_row, Mapping) else "",
+                            "channel": str(cached_row.get("channel") or "") if isinstance(cached_row, Mapping) else "",
+                            "error": _sanitize_error(cached_url_error, sanitize_error_fn),
+                            "seasons": {},
+                            "candidates": candidates,
+                        }
+                    return {
+                        "service": tag,
+                        "name": name,
+                        "status": "not_found",
+                        "configured": False,
+                        "url": "",
+                        "source_url": configured_url,
+                        "probed_at": probed_at_iso,
+                        "title": "",
+                        "entitlement": "",
+                        "label": "",
+                        "channel": "",
+                        "error": "",
+                        "seasons": {},
+                        "candidates": candidates,
+                    }
+                url = matched["url"] or matched["id"]
+                probe_show = {"service": tag, "title": url}
+
+            listed = list_titles_fn(probe_show)
+        except Exception as err:
+            status = "needs_auth" if _is_auth_error(err) else "error"
+            return {
+                "service": tag,
+                "name": name,
+                "status": status,
+                "configured": configured,
+                "url": url,
+                "source_url": configured_url,
+                "probed_at": probed_at_iso,
+                "title": matched["title"] if matched else "",
+                "entitlement": matched["entitlement"] if matched else "",
+                "label": matched["label"] if matched else "",
+                "channel": matched["channel"] if matched else "",
+                "error": _sanitize_error(err, sanitize_error_fn),
+                "seasons": {},
+                "candidates": candidates,
+            }
+
+        episodes_by_season = _group_episodes_by_season(listed)
 
     if not episodes_by_season:
         return {
@@ -565,6 +1071,8 @@ def probe_service_availability(
             "status": "empty",
             "configured": configured,
             "url": url,
+            "source_url": configured_url,
+            "probed_at": probed_at_iso,
             "title": matched["title"] if matched else "",
             "entitlement": matched["entitlement"] if matched else "",
             "label": matched["label"] if matched else "",
@@ -574,13 +1082,63 @@ def probe_service_availability(
             "candidates": candidates,
         }
 
+    prev_seasons = (
+        cached_row.get("seasons")
+        if (
+            not force_tracks
+            and isinstance(cached_row, Mapping)
+            and cached_row.get("status") == "found"
+            and str(cached_row.get("url") or "") == url
+            and isinstance(cached_row.get("seasons"), Mapping)
+        )
+        else None
+    )
+    cached_probed_at = cached_row.get("probed_at") if isinstance(cached_row, Mapping) else None
+
     seasons_out: dict[str, dict[str, Any]] = {}
     auth_error = ""
     for season_num in sorted(episodes_by_season):
         eps = episodes_by_season[season_num]
         rep_ep = max(eps, key=_episode_number)
         rep_key = f"S{season_num:02d}E{_episode_number(rep_ep):02d}"
+        season_key = str(season_num)
+
+        reused_quality: dict[str, Any] | None = None
+        reused_q_ts: str | None = None
+        if prev_seasons is not None:
+            prev_season = prev_seasons.get(season_key)
+            if isinstance(prev_season, Mapping):
+                prev_eps = prev_season.get("episodes")
+                prev_quality = prev_season.get("quality")
+                if (
+                    isinstance(prev_quality, Mapping)
+                    and not prev_season.get("quality_stale")
+                    and isinstance(prev_eps, int)
+                    and not isinstance(prev_eps, bool)
+                    and prev_eps == len(eps)
+                    and prev_season.get("sample_episode") == rep_key
+                ):
+                    q_ts = _effective_timestamp(
+                        prev_season.get("quality_probed_at"),
+                        cached_probed_at,
+                        cached_checked,
+                    )
+                    if q_ts is not None and (now_utc - q_ts) < quality_ttl:
+                        reused_quality = dict(prev_quality)
+                        reused_q_ts = q_ts.isoformat()
+
+        if reused_quality is not None and reused_q_ts is not None:
+            seasons_out[season_key] = {
+                "episodes": len(eps),
+                "sample_episode": rep_key,
+                "quality": reused_quality,
+                "quality_probed_at": reused_q_ts,
+            }
+            continue
+
         quality: dict[str, Any] | None = None
+        quality_ts = probed_at_iso
+        quality_stale = False
         if not auth_error:
             try:
                 parts = list_tracks_fn(probe_show, rep_key)
@@ -596,12 +1154,30 @@ def probe_service_availability(
             except Exception as err:
                 if _is_auth_error(err):
                     auth_error = _sanitize_error(err, sanitize_error_fn)
-                quality = None
-        seasons_out[str(season_num)] = {
+                    quality = None
+                else:
+                    prev_s = prev_seasons.get(season_key) if prev_seasons is not None else None
+                    if isinstance(prev_s, Mapping) and isinstance(prev_s.get("quality"), Mapping):
+                        quality = dict(prev_s["quality"])
+                        prev_q_ts = _effective_timestamp(
+                            prev_s.get("quality_probed_at"),
+                            cached_probed_at,
+                            cached_checked,
+                        )
+                        quality_ts = prev_q_ts.isoformat() if prev_q_ts is not None else ""
+                        quality_stale = True
+                    else:
+                        quality = None
+        season_entry: dict[str, Any] = {
             "episodes": len(eps),
             "sample_episode": rep_key,
             "quality": quality,
         }
+        if quality is not None and quality_ts:
+            season_entry["quality_probed_at"] = quality_ts
+        if quality_stale:
+            season_entry["quality_stale"] = True
+        seasons_out[season_key] = season_entry
 
     return {
         "service": tag,
@@ -609,6 +1185,8 @@ def probe_service_availability(
         "status": "needs_auth" if auth_error else "found",
         "configured": configured,
         "url": url,
+        "source_url": configured_url,
+        "probed_at": probed_at_iso,
         "title": matched["title"] if matched else "",
         "entitlement": matched["entitlement"] if matched else "",
         "label": matched["label"] if matched else "",
@@ -973,10 +1551,17 @@ def probe_series_availability(
     service_name_fn: Callable[[Mapping[str, Any]], str] | None = None,
     max_workers: int = 4,
     run_in_context: Callable[[Callable[[], dict[str, Any]]], dict[str, Any]] | None = None,
+    cached_rows: Mapping[str, Mapping[str, Any]] | None = None,
+    cached_checked: str | None = None,
+    force_tracks: bool = False,
+    force_tracks_by_service: Mapping[str, bool] | None = None,
+    quality_ttl: timedelta = timedelta(days=DEFAULT_QUALITY_TTL_DAYS),
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Probe configured services in parallel and compute sorted rows plus per-season winners."""
     existing_by_tag = attached_source_by_service(sources.series_sources(show))
     needs_hybrid_dv = _ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
+    probe_now = _coerce_utc(now)
 
     def _probe_one(svc: Mapping[str, Any]) -> dict[str, Any]:
         def _call() -> dict[str, Any]:
@@ -987,6 +1572,9 @@ def probe_series_availability(
                     gen_dv = bool(generate_dv_fn(tag))
                 except Exception:
                     gen_dv = False
+            svc_force_tracks = bool(
+                force_tracks or (force_tracks_by_service.get(tag) if force_tracks_by_service else False)
+            )
             return probe_service_availability(
                 svc,
                 serie,
@@ -1003,6 +1591,11 @@ def probe_series_availability(
                 track_label_fn=track_label_fn,
                 sanitize_error_fn=sanitize_error_fn,
                 service_name_fn=service_name_fn,
+                cached_row=cached_rows.get(tag) if cached_rows else None,
+                cached_checked=cached_checked,
+                force_tracks=svc_force_tracks,
+                quality_ttl=quality_ttl,
+                now=probe_now,
             )
 
         return run_in_context(_call) if run_in_context is not None else _call()
