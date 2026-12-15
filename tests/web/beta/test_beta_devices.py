@@ -51,7 +51,7 @@ def show(page: Page, which: str) -> None:
 def closed(page: Page) -> None:
     """The sheet or question has gone, not just begun to fade: what is checked next is the page."""
     expect(page.locator("dialog[open]")).to_have_count(0)
-    page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    page.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
 
 
 def confirm(page: Page, action: str) -> None:

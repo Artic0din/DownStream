@@ -117,7 +117,7 @@ def test_a_catch_up_download_answered_after_it_was_left_says_nothing(downstream,
     tick(page, "^Harbor Lights Episode 3").check()
     page.get_by_role("button", name="Download").click()
     page.evaluate("location.hash = '#/series'")  # left before the server answers
-    page.wait_for_function("document.title.startsWith('Series')")
+    page.wait_for_function("() => document.title.startsWith('Series')")
     assert held, "the download was not asked"
     held[0].fulfill(status=429, content_type="text/plain", body=REFUSED)
     page.wait_for_timeout(300)

@@ -1752,22 +1752,35 @@ def broadcast_next(config: dict, now: datetime, coordinator: JobCoordinator | No
     return out
 
 
-page_cache: tuple[tuple, dict[str, str], str] = ((), {}, "")
+page_cache: tuple[tuple, dict[str, str], str, str] = ((), {}, "", "")
 
 
-def page_build() -> tuple[dict[str, str], str]:
-    """Each page file's version (its content's hash), and index.html with each stylesheet and script at an address of
-    its version (app.css?v=…): an app on a phone that kept the old ones (iOS does, whatever no-cache says) gets the new
-    ones with the new page. The import map sends "app" and every page file, /js/<name>.js and /css/<name>.css, to its
-    version's address too: a screen loaded on demand is the current one, a screen that imports "./app.js" gets the
-    page's own shell, and the shell finds a screen's own stylesheet there (import.meta.resolve)."""
+def _csp_header(*extra_script_sources: str) -> str:
+    script_src = " ".join(["'self'", *extra_script_sources])
+    return (
+        f"default-src 'self'; "
+        f"script-src {script_src}; "
+        f"style-src 'self' 'unsafe-inline'; "
+        f"style-src-elem 'self'; "
+        f"style-src-attr 'unsafe-inline'; "
+        f"connect-src 'self'; "
+        f"img-src 'self' https: http:; "
+        f"frame-ancestors 'none'; "
+        f"object-src 'none'; "
+        f"base-uri 'self'; "
+        f"form-action 'self'"
+    )
+
+
+def _build_page() -> tuple[dict[str, str], str, str]:
     global page_cache
     files = [
         HERE / "static" / "index.html",
         *(HERE / "static" / p.lstrip("/") for p in sorted(PAGE_FILES)),
     ]
     stamp = tuple(file_stamp(f) for f in files)
-    if stamp != page_cache[0]:
+    cached = page_cache
+    if stamp != cached[0]:
         versions = {
             path: hashlib.sha256((HERE / "static" / path.lstrip("/")).read_bytes()).hexdigest()[:10]
             for path in PAGE_FILES
@@ -1777,14 +1790,26 @@ def page_build() -> tuple[dict[str, str], str]:
             html = html.replace(f'"{path}"', f'"{path}?v={version}"')
         addresses = {path: f"{path}?v={version}" for path, version in sorted(versions.items())}
         imports = json.dumps({"imports": {"app": addresses["/js/app.js"], **addresses}})
+        importmap_hash = base64.b64encode(hashlib.sha256(imports.encode("utf8")).digest()).decode("ascii")
         html = re.sub(
             r'<script type="importmap">.*?</script>',
             lambda _: f'<script type="importmap">{imports}</script>',
             html,
             count=1,
         )
-        page_cache = (stamp, versions, html)
-    return page_cache[1], page_cache[2]
+        cached = (stamp, versions, html, _csp_header(f"'sha256-{importmap_hash}'"))
+        page_cache = cached
+    return cached[1], cached[2], cached[3]
+
+
+def page_build() -> tuple[dict[str, str], str]:
+    """Each page file's version (its content's hash), and index.html with each stylesheet and script at an address of
+    its version (app.css?v=…): an app on a phone that kept the old ones (iOS does, whatever no-cache says) gets the new
+    ones with the new page. The import map sends "app" and every page file, /js/<name>.js and /css/<name>.css, to its
+    version's address too: a screen loaded on demand is the current one, a screen that imports "./app.js" gets the
+    page's own shell, and the shell finds a screen's own stylesheet there (import.meta.resolve)."""
+    versions, html, _ = _build_page()
+    return versions, html
 
 
 def page_html() -> str:
@@ -1793,10 +1818,11 @@ def page_html() -> str:
 
 async def index(_):
     # Always revalidated: a cached page from before a deploy misreads the new API.
+    _, html, csp = await asyncio.to_thread(_build_page)
     return web.Response(
-        text=await asyncio.to_thread(page_html),
+        text=html,
         content_type="text/html",
-        headers={"Cache-Control": "no-cache"},
+        headers={"Cache-Control": "no-cache", "Content-Security-Policy": csp},
     )
 
 
@@ -17143,7 +17169,7 @@ async def stop_downloader(app):
 
 SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",  # never inside another site's frame: no clickjacking
-    "Content-Security-Policy": "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+    "Content-Security-Policy": _csp_header(),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
 }

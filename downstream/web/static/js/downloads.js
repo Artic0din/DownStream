@@ -60,16 +60,16 @@ const retriesAt = at => `Retries at ${time(at * 1000)}`;
 /* ---------- Cards and rows ---------- */
 // A download waiting on the user: dark in both themes, lit by its series' art, which can come after a typed answer
 function stage(key, c, icon, who, service, text, rest) {
-  const a = art(c), backdrop = a.fanart || a.poster;
-  return `<section class="stage card ask" aria-labelledby="${key}" data-key="${key}">${backdrop
+  const a = art(c), backdrop = a.fanart || a.poster, safeKey = esc(key);
+  return `<section class="stage card ask" aria-labelledby="${safeKey}" data-key="${safeKey}">${backdrop
     ? `<div class="amb" aria-hidden="true" data-key="amb">${lazy(backdrop)}</div>` : ''}${a.fanart ? `<div class="band" data-key="band">${lazy(a.fanart)}</div>` : ''}
-    <div class="copy" data-key="copy"><div class="who">${glyph('warn', icon)}${who}</div>
+    <div class="copy" data-key="copy"><div class="who">${glyph('warn', icon)}${esc(who)}</div>
     <div class="ttl"><b>${esc(c.series)}</b> · ${[epLine(c.sxxeyy, c.title), esc(svc(service))].filter(Boolean).join(' · ')}</div>
-    <h2 class="q ${[...text].length > 90 ? 'long' : ''}" id="${key}">${esc(text)}</h2>${rest}<div class="acts"><button class="btn" type="button"
+    <h2 class="q ${[...text].length > 90 ? 'long' : ''}" id="${safeKey}">${esc(text)}</h2>${rest}<div class="acts"><button class="btn" type="button"
     data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}Stop</button></div>${note(`s:${c.id}`)}</div></section>`;
 }
 const askCard = c => stage(`q-${c.prompt.id}`, c, 'ask', 'Needs Your Answer', c.prompt.service, c.prompt.text, `<form data-answer="${esc(c.id)}" novalidate>
-  <input class="field" name="answer" aria-labelledby="q-${c.prompt.id}" autocomplete="one-time-code" ${/\b\d+-digit\b/i.test(c.prompt.text)
+  <input class="field" name="answer" aria-labelledby="q-${esc(c.prompt.id)}" autocomplete="one-time-code" ${/\b\d+-digit\b/i.test(c.prompt.text)
     ? 'inputmode="numeric"' : ''}><button class="btn primary">Send</button></form>${note(`a:${c.id}`)}`);
 // A download's sign-in approval (/api/busy): it goes on once approved elsewhere. Its code shows with or without a link;
 // Copy Code only where the browser can copy (https, or this machine): DownStream is often opened at http://<address>.
@@ -101,7 +101,7 @@ function jobRow(c) {
       c.batch ? `${note(`jp:${c.batch}`)}${note(`js:${c.batch}`)}` : ''}</div>
     ${finishing ? '<span></span>' : `<button class="icon-btn" type="button" data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}</button>`}</div>`;
 }
-const part = (key, title, rows, acts = '') => rows ? `<div data-key="${key}"><div class="sec"><h2>${title}</h2>${acts}</div><div class="jobs">${rows}</div></div>` : '';
+const part = (key, title, rows, acts = '') => rows ? `<div data-key="${esc(key)}"><div class="sec"><h2>${esc(title)}</h2>${acts}</div><div class="jobs">${rows}</div></div>` : '';
 function queue(waiting) {
   const held = waiting.filter(c => c.paused && c.batch), plain = waiting.filter(c => !held.includes(c));
   const rows = plain.map(c => `<div class="job small" data-key="w:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}</div>

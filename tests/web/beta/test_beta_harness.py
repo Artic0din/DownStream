@@ -80,7 +80,7 @@ def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
     with page.expect_event(
         "requestfailed", lambda request: request.url == "http://example.test/"
     ) as failed:  # not the page's own
-        page.evaluate("fetch('http://example.test/').catch(() => 0)")
+        page.evaluate("() => { new Image().src = 'http://example.test/'; }")
     assert failed.value.failure == "net::ERR_FAILED"  # refused by the harness, not looked up on the network
 
 

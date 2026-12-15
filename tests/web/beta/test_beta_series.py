@@ -349,7 +349,7 @@ def test_episodes_select_a_season_missing_and_say_how_many(downstream, tmp_path,
     expect(screen.get_by_role("checkbox", name=re.compile("S01E03"))).to_be_checked()
     expect(screen.get_by_role("checkbox", name=re.compile("S01E04"))).to_be_checked()
     expect(get).to_be_enabled()
-    screen.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    screen.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(screen)
     screen.get_by_role("button", name="Deselect Missing, Season 1").click()
     expect(on_screen(screen, "Select Episodes")).to_be_visible()
@@ -1552,7 +1552,7 @@ def test_the_library_is_as_it_was_left_when_back_from_a_series(downstream, tmp_p
     if not screen.get_by_role("search").first.is_visible():  # a phone opens its search
         screen.get_by_role("button", name="Search").click()
     screen.get_by_role("searchbox").locator("visible=true").fill("long")
-    screen.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    screen.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(screen)
     screen.set_viewport_size({"width": screen.viewport_size["width"], "height": 300})  # short enough to scroll
     top = screen.locator(".scroll").evaluate("el => (el.scrollTop = 40, el.scrollTop)")
@@ -1682,7 +1682,7 @@ def test_a_worker_waiting_on_a_sign_in_says_where_to_sign_in(downstream, tmp_pat
     expect(page).to_have_url(re.compile(r"#/services$"))
     sheet = page.get_by_role("dialog")
     expect(sheet).to_contain_text("Sign in to Apple TV+ on the alt worker")  # not a Services screen with nothing open
-    page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    page.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(page)
     assert not starts  # this server cannot sign a worker in, so it does not try
     sheet.get_by_role("button", name="Done").click()

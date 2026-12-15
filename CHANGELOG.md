@@ -8,6 +8,10 @@ Every change worth knowing, newest first. The format follows
 
 ### Security
 
+- **Stricter browser script policy and escaped UI fields.** The web interface now blocks inline scripts, `eval`, and
+  injected `<style>` blocks via Content-Security-Policy headers while keeping the hashed import map, live streams, and
+  terminal working; remaining dynamic attributes in Downloads and Quality, image sources, and external Sonarr links
+  are escaped and restricted to `http`/`https` addresses. (#308)
 - **Activity's live view stops when you sign out.** An Activity page left open kept getting download updates after
   signing out, after the session ran out or after a new password, until the page was closed. It now stops within
   about 5 seconds. (#468)

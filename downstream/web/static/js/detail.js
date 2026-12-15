@@ -265,8 +265,9 @@ const holdOf = (s, u) => (held(s, u) ? `<div class="group"><div class="banner">$
 // Its page in the Sonarr its episodes come from: /series/<slug> (web.py series_entry)
 function sonarrPage(s) {
   const { sonarr } = home(s), o = S.config.settings;  // the main one's address in a browser first; the others have only one
-  const url = sonarr ? o.sonarrs?.find(x => x.name === sonarr)?.url : o.sonarr_public_url || o.sonarr_url;
-  return url && s.titleSlug ? `<a class="cell go" href="${esc(url.replace(/\/+$/, ''))}/series/${esc(s.titleSlug)}" target="_blank" rel="noreferrer">
+  const raw = (sonarr ? o.sonarrs?.find(x => x.name === sonarr)?.url : o.sonarr_public_url || o.sonarr_url)?.trim() || '';
+  const url = /^https?:\/\//i.test(raw) ? raw : '';
+  return url && s.titleSlug ? `<a class="cell go" href="${esc(url.replace(/\/+$/, ''))}/series/${esc(encodeURIComponent(s.titleSlug))}" target="_blank" rel="noreferrer">
     <span>Open in Sonarr</span>${ic('chev', 'chev')}</a>` : '';
 }
 // A remote server's login question (web.py check_remote_logins, in GET /api/inbox) while a search or check waits on it: drawn
