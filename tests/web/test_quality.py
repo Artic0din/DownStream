@@ -109,6 +109,9 @@ def test_step_of_and_fits_use_single_1_indexed_convention_and_exact_layer_matchi
         quality.step_of(ladder, {"height": 2160, "codec": "HEVC", "range": "HDR10P", "layers": ["HDR10P", "HLG"]}) == 2
     )
     assert quality.step_of(ladder, {"height": 2160, "codec": "HEVC", "range": "DV", "layers": ["DV", "HLG"]}) == 3
+    # Codec and range aliases normalize through fits()/step_of().
+    assert quality.fits(ladder["steps"][1], {"height": 2160, "codec": "h265", "range": "HDR10+"})
+    assert quality.step_of(ladder, {"height": 2160, "codec": "h265", "range": "HDR10+", "layers": ["HDR10+"]}) == 2
     # Sonarr bare "HDR" reports HDR10 range and layers; never downgraded to SDR.
     from downstream.web import web
 
@@ -139,6 +142,8 @@ def test_climb_blind_step_and_step_label():
     assert quality.climb(ladder, [{"video": [hdr10p, sdr]}], generate_dv=False) == (3, sdr)
     climbed = quality.climb(ladder, [{"video": [hdr10p, sdr]}], generate_dv=True)
     assert climbed == (2, hdr10p)
+    layered_hybrid = {"height": 2160, "codec": "HEVC", "range": "DV", "layers": ["DV", "HDR10"]}
+    assert quality.climb(ladder, [{"video": [layered_hybrid]}]) == (2, layered_hybrid)
 
     blind = quality.blind_step(ladder, [{"video": [hdr10p, sdr]}], climbed)
     assert blind == (1, ladder["steps"][0])
