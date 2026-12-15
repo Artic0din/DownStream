@@ -6,23 +6,20 @@ export const code = e => `S${String(e.seasonNumber).padStart(2, '0')}E${String(e
 export const pct = p => `${Math.floor(p || 0)}%`;
 export const mini = s => `<span class="thumb mini ${s?.poster ? '' : 'none'}" ${s?.poster ? '' : 'aria-hidden="true"'}>${s?.poster ? img(s.poster) : ic('series')}</span>`;
 export function ladderOf(C, u = {}) {
-  const name = u.ladder || C.service_defaults[u.service]?.ladder || C.settings.quality_ladder || '';
-  return name !== 'off' && C.quality_ladders.some(l => l.name === name) ? name : '';
+  const n = u.ladder || (u.sources || [u]).map(x => x.ladder || C.service_defaults[x.service]?.ladder).find(Boolean) || C.settings.quality_ladder || '';
+  return n !== 'off' && C.quality_ladders.some(l => l.name === n) ? n : '';
 }
-export const pages = u => [u, ...Object.values(u.season_pages || {}).filter(p => p.url).map(p => ({ ...u, service: p.service || u.service }))];
-// Every service a managed series downloads from: its own and its season pages'
+export const pages = u => (u?.sources?.length ? u.sources.map(x => ({ ...u, ...x })) : [u])
+  .flatMap(r => [r, ...Object.values(r?.season_pages || {}).filter(p => p.url).map(p => ({ ...r, service: p.service || r.service }))]);
 const uses = u => u ? pages(u).map(p => p.service) : [];
 export const progress = c => Number(c.live?.progress) || 0;
 export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const thisYear = d => d.getFullYear() === new Date().getFullYear();
 export const weekday = d => `${day(d, { weekday: 'short' })} ${day(d, { day: 'numeric', month: 'short' })}`;
-// Zone tz's clock at instant t (ms), to the minute, as ms read as UTC; a zone this browser lacks throws
 const wall = (t, tz) => { const c = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric',
   month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }).formatToParts(t).filter(p => p.type !== 'literal').map(p => [p.type, +p.value]));
   return Date.UTC(c.year, c.month - 1, c.day, c.hour, c.minute); };
-// The instant zone tz's clock reads w (read as UTC). A time a clock change skips or repeats takes the offset before it,
-// as Python's fold=0 does in release_slot: w is before the change while w less the larger offset still is
 export function zoned(w, tz) {
   const off = t => wall(t, tz) - t, before = off(w - 864e5), after = off(w + 864e5);
   return new Date(w - (off(w - Math.max(before, after)) === before ? before : after));
@@ -30,11 +27,11 @@ export function zoned(w, tz) {
 export function release(tvdb, iso) {
   if (!iso) return null;
   const u = S.config.series[tvdb] || {}, own = !!u.release_time || (u.release_day || 0) < 0, d = new Date(iso);
-  if (u.release_time && u.release_zone) try {  // its time on its zone's clock, the day it airs there: shown in this browser's
+  if (u.release_time && u.release_zone) try {
     const a = new Date(wall(+d, u.release_zone)), [h, m] = u.release_time.split(':').map(Number);
     const at = zoned(Date.UTC(a.getUTCFullYear(), a.getUTCMonth(), a.getUTCDate() + (u.release_day || 0), h || 0, m || 0), u.release_zone);
     return { date: new Date(at.getFullYear(), at.getMonth(), at.getDate()), time: hm(at), at };
-  } catch { /* a zone this browser lacks: local time, as the server falls back to */ }
+  } catch {}
   const date = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (own ? u.release_day || 0 : 0)), time = own ? u.release_time || '00:00' : hm(d);
   const [h, m] = time.split(':').map(Number);
   return { date, time, at: new Date(date.getFullYear(), date.getMonth(), date.getDate(), h || 0, m || 0) };
@@ -54,12 +51,12 @@ export function episodesOf(s) {
   if (Object.keys(S.config.series[s.tvdbId]?.episode_map || {}).length) query.set('tvdb', s.tvdbId);
   return api(`/api/series/${id}/episodes${String(query) ? '?' + query : ''}`);
 }
-export async function ask(ids, { sonarr = '', retry = false, replace = false, files } = {}) {
+export async function ask(ids, { sonarr = '', retry = false, replace = false, files, service = '' } = {}) {
   const queued = [];
   let refusal = '', job;
   for (const episodeIds of Array.isArray(ids[0]) ? ids : [ids]) {
     const error = await api('/api/ui/download', { episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}),
-      ...(files && { episodeFileIds: files(episodeIds) }) })
+      ...(service ? { service } : {}), ...(files && { episodeFileIds: files(episodeIds) }) })
       .then(a => void (job = a?.job_id), e => e);
     if (error) { refusal = error.message; break; }
     queued.push(...episodeIds);

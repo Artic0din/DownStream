@@ -27,11 +27,14 @@ function modes(form) {
   for (const [mode, names] of Object.entries(MODES)) names.forEach(name => { form[name].closest('.fcell').hidden = form.downloader_mode.value !== mode; });
 }
 
+const prioOf = v => Array.isArray(v) ? v.filter(Boolean) : String(v || '').split(',').filter(Boolean);
+
 function edits(form, C) {
   const v = values(form), hidden = MODES[v.downloader_mode === 'local' ? 'remote' : 'local'], out = {};
   for (const [k, x] of Object.entries(v)) {
     if (hidden.includes(k) || BOOLS.includes(k)) continue;
-    if (KEYS.includes(k)) { if (x && x !== C[k]) out[k] = x; }  // C holds a key only while a save sends it
+    if (k === 'service_priority') { const next = prioOf(x); if (next.join() !== prioOf(C[k]).join()) out[k] = next; }
+    else if (KEYS.includes(k)) { if (x && x !== C[k]) out[k] = x; }  // C holds a key only while a save sends it
     else if (NUMS.includes(k)) { const n = Number(x); if (x !== '' && n !== Number(C[k] ?? 0)) out[k] = n; }
     else if (x !== String(C[k] ?? '')) out[k] = x;
   }
@@ -178,9 +181,31 @@ export function render(root, { part }) {
       || [...s.querySelectorAll('[data-svc-worker]')].some(el => el.dataset.svcWorker in routed));
   }
   // A draft typed over a value changed elsewhere since: its field says so, as the save it was kept from would have
-  const norm = (name, v) => BOOLS.includes(name) ? !!v : NUMS.includes(name) ? Number(v ?? 0) : String(v ?? '');
+  const norm = (name, v) => name === 'service_priority' ? prioOf(v).join(',') : BOOLS.includes(name) ? !!v : NUMS.includes(name) ? Number(v ?? 0) : String(v ?? '');
   const moved = k => Object.keys(k?.fields || {}).filter(n => !KEYS.includes(n) && norm(n, config.settings[n]) !== norm(n, k.baseConfig.settings[n])
     && norm(n, config.settings[n]) !== norm(n, k.fields[n])).map(n => [n, 'Changed elsewhere since you typed this. Save puts yours in its place.']);
+  const prioRows = list => {
+    const avail = services.filter(t => !list.includes(t));
+    const rows = list.length ? list.map((t, i) => `<div class="cell lead prio-row"><span class="prio-n num" aria-hidden="true">${i + 1}</span>
+      <span class="t ell">${esc(svcLabel(t))}</span><div class="prio-a"><button type="button" class="icon-btn" data-prio-mv="-1" data-i="${i}"
+        aria-label="Move ${esc(svcLabel(t))} Up" ${i ? '' : 'disabled'}>${ic('up', 'b')}</button><button type="button" class="icon-btn" data-prio-mv="1" data-i="${i}"
+        aria-label="Move ${esc(svcLabel(t))} Down" ${i < list.length - 1 ? '' : 'disabled'}>${ic('up', 'b flip')}</button>
+        <button type="button" class="icon-btn" data-prio-rm="${i}" aria-label="Remove ${esc(svcLabel(t))}">${ic('trash')}</button></div></div>`).join('')
+      : '<div class="cell"><span class="quiet">No priority order set</span></div>';
+    const add = avail.length ? `<div class="fcell"><label for="prio-add">Add Service</label><div class="frow">
+      <select class="field" id="prio-add" data-prio-pick>${avail.map(t => `<option value="${esc(t)}">${esc(svcLabel(t))}</option>`).join('')}</select>
+      <button class="btn sm" type="button" data-prio-add>Add</button></div></div>` : '';
+    return rows + add;
+  };
+  const setPrio = (form, list, focus = '') => {
+    const inp = form.elements.service_priority, box = form.querySelector('[data-prio]');
+    if (!inp || !box) return;
+    inp.value = list.join(',');
+    box.innerHTML = prioRows(list);
+    if (focus) (box.querySelector(focus) || box.querySelector('[data-prio-pick], button:not(:disabled)'))?.focus();
+    unrefuse(form);
+    flag(form);
+  };
   const instances = () => (config.settings.sonarrs || []).map((inst, i) => `<button class="cell go" type="button" data-sonarr-edit="${i}"><div>
     <div class="t">${esc(inst.name)}</div><div class="s ell">${esc(inst.url)}</div></div><span class="trail">${ic('chev', 'chev')}</span></button>`).join('');
 
@@ -239,7 +264,10 @@ export function render(root, { part }) {
       `<section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
         ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(quality(C))}</span>`)}
         ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(audio(C))}</span>`)}
-        ${goRow('#/settings/options', 'Download Options', Object.keys(config.defaults || {}).length ? `${Object.keys(config.defaults).length} flags` : '')}</div></section>`],
+        ${goRow('#/settings/options', 'Download Options', Object.keys(config.defaults || {}).length ? `${Object.keys(config.defaults).length} flags` : '')}</div></section>
+      <section aria-labelledby="set-prio">${sec('set-prio', 'Service Priority')}
+        <input type="hidden" name="service_priority" value="${esc(prioOf(C.service_priority).join(','))}">
+        <div class="group" data-prio>${prioRows(prioOf(C.service_priority))}</div></section>`],
       automation: [`<section aria-labelledby="set-auto">${sec('set-auto', 'Syncing')}<div class="group">
         ${put('sync_every_hours', 'Sync Every (hours)', { type: 'number', attrs: 'min="1" max="24"' })}
         ${put('auto_days', 'Auto-Download Window (days)', { type: 'number', attrs: 'min="1" max="90"' })}
@@ -303,7 +331,8 @@ export function render(root, { part }) {
       [config, session] = [saved.config, me];
       serviceNames = saved.service_names || {};
       const known = [...(saved.services || []), ...Object.keys(config.service_defaults || {}),
-        ...Object.values(config.series || {}).map(s => s.service).filter(Boolean)];
+        ...Object.values(config.series || {}).flatMap(s => [s.service, ...(s.sources || []).map(x => x.service)]).filter(Boolean),
+        ...(config.settings.service_priority || [])];
       services = [...new Set(known)].sort((a, b) => svcLabel(a).localeCompare(svcLabel(b)));
       if (alive) draw(health, kept);
     } catch (e) {
@@ -339,8 +368,13 @@ export function render(root, { part }) {
   function drawn(form, asked, askedRoutes = {}, mine = {}) {
     const C = config.settings, now = values(form);
     for (const name in asked) {
-      if (BOOLS.includes(name) || name in mine) continue;
+      if (BOOLS.includes(name) || name === 'service_priority' || name in mine) continue;
       if (form[name] && now[name] === asked[name]) form[name].value = KEYS.includes(name) ? '' : C[name] ?? '';
+    }
+    if (form.service_priority && !('service_priority' in mine) && now.service_priority === asked.service_priority) {
+      const list = prioOf(C.service_priority), box = form.querySelector('[data-prio]');
+      form.service_priority.value = list.join(',');
+      if (box) box.innerHTML = prioRows(list);
     }
     for (const name of BOOLS) if (form[name] && !(name in mine) && form[name].checked === Boolean(asked[name])) form[name].checked = !!C[name];
     for (const name of KEYS) if (form[name]) form[name].placeholder = C[`${name}_set`] ? MASK : '';
@@ -579,6 +613,32 @@ export function render(root, { part }) {
         },
       });
     }
+    if (button?.dataset.prioMv) {
+      const form = button.form, list = prioOf(form.elements.service_priority.value), k = +button.dataset.i, j = k + +button.dataset.prioMv;
+      if (j >= 0 && j < list.length) {
+        const tag = list[k];
+        [list[k], list[j]] = [list[j], list[k]];
+        setPrio(form, list, `[data-prio-mv="${button.dataset.prioMv}"][data-i="${j}"]:not(:disabled), [data-prio-mv][data-i="${j}"]:not(:disabled)`);
+        say(`${svcLabel(tag)} moved to ${j + 1}`);
+      }
+      return;
+    }
+    if (button?.dataset.prioRm != null) {
+      const form = button.form, list = prioOf(form.elements.service_priority.value), k = +button.dataset.prioRm, [tag] = list.splice(k, 1);
+      setPrio(form, list, `[data-prio-rm="${Math.min(k, list.length - 1)}"], [data-prio-pick]`);
+      if (tag) say(`${svcLabel(tag)} removed`);
+      return;
+    }
+    if (button?.matches('[data-prio-add]')) {
+      const form = button.form, tag = form.querySelector('[data-prio-pick]')?.value;
+      if (tag) {
+        const list = prioOf(form.elements.service_priority.value);
+        if (!list.includes(tag)) list.push(tag);
+        setPrio(form, list, '[data-prio-pick], [data-prio-mv]');
+        say(`${svcLabel(tag)} added`);
+      }
+      return;
+    }
     if (button?.dataset.sonarrEdit != null) return sonarrSheet(+button.dataset.sonarrEdit);
     if (button?.dataset.workerEdit != null) return workerSheet(+button.dataset.workerEdit);
     if (button?.dataset.test) test(button.dataset.test, button);
@@ -686,7 +746,10 @@ export function render(root, { part }) {
     const form = root.querySelector('form.settings');
     if (!form) return void ((kept = over(d, kept)) && !part && config && load());  // drawn with it: the index drawn again to mark it
     const here = split(d, form, true), typed = edits(form, config.settings), routed = workerRoutes(picks(form), config);
-    for (const [n, v] of Object.entries(d.fields)) if (form[n] && !(n in typed)) BOOLS.includes(n) ? form[n].checked = !!v : form[n].value = v;
+    for (const [n, v] of Object.entries(d.fields)) if (form[n] && !(n in typed)) {
+      if (n === 'service_priority') setPrio(form, prioOf(v));
+      else BOOLS.includes(n) ? form[n].checked = !!v : form[n].value = v;
+    }
     for (const el of form.querySelectorAll('[data-svc-worker]')) if (el.dataset.svcWorker in d.routes && !(el.dataset.svcWorker in routed)) el.value = d.routes[el.dataset.svcWorker];
     for (const [name, message] of [...moved(here), ...here.fieldErrors]) refuse(form, message, name);
     rest = over(split(d, form, false), rest);

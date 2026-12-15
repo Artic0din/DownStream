@@ -399,6 +399,10 @@ class FakeDownloader:
         self.maintenance: list[str] = []  # the maintenance actions asked for, in order
         self.draining: dict[str, int] = {}  # what a drain before a restart finds running: {"downloading": 1}
         self.unsearchable: set[str] = set()  # services whose search finds nothing
+        self.services: list[dict] = list(SERVICES)
+        self.search_results: dict[str, list[dict]] = {}
+        self.titles_by_source: dict[tuple[str, str], list[dict]] = {}
+        self.tracks_by_source: dict[tuple[str, str], list[dict]] = {}
         self.described: list[dict] | None = []  # the devices serve describes (GET /api/cdm/devices)
         self.tested: list[str] = []  # the devices serve was asked to test, then to reprovision, in order
         self.remotes: list[str] = []  # its remote_services: a listing through one may wait on a login
@@ -440,12 +444,12 @@ class FakeDownloader:
         )
         eng.on_call(
             "catalogue.list_services",
-            lambda *, remote=None, policy=None: ServiceCatalogue(services=list(SERVICES), load_errors=[]),
+            lambda *, remote=None, policy=None: ServiceCatalogue(services=list(self.services), load_errors=[]),
         )
         eng.on_call(
             "catalogue.list_relay_services",
             lambda *, force_refresh=False, policy=None: [
-                RelayServices(name=r, services=list(SERVICES)) for r in self.remotes
+                RelayServices(name=r, services=list(self.services)) for r in self.remotes
             ],
         )
         eng.on_call(
@@ -596,6 +600,9 @@ class FakeDownloader:
     def _search(self, service: str, query: str, *, options=None, remote=None, policy=None) -> SearchResult:
         if service in self.unsearchable:
             return SearchResult(results=[], count=0)
+        if service in self.search_results:
+            hits = [r for r in self.search_results[service] if query.lower() in str(r.get("title", "")).lower()]
+            return SearchResult(results=hits, count=len(hits))
         hits = [
             {
                 "id": url.rsplit("/", 1)[1],
@@ -616,6 +623,8 @@ class FakeDownloader:
         end = time.monotonic() + 10
         while any(lg.get("prompt") for lg in self.logins) and time.monotonic() < end:
             await asyncio.sleep(0.05)
+        if (service, title_id) in self.titles_by_source:
+            return TitlesResult(titles=list(self.titles_by_source[(service, title_id)]))
         title, season = next(
             ((t, s) for _, _, t, url, s in SERIES if title_id in (url, url.rsplit("/", 1)[1])),
             (None, None),
@@ -642,12 +651,13 @@ class FakeDownloader:
         self, service: str, title_id: str, *, wanted=None, options=None, remote=None, policy=None
     ) -> TrackList:
         keys = [wanted] if isinstance(wanted, str) else list(wanted or [])
+        video = self.tracks_by_source.get((service, title_id), SERVICE_VIDEO)
         return TrackList(
             raw={
                 "episodes": [
                     {
                         "title": {"season": int(key[1:3]), "number": int(key[4:6])},
-                        "video": SERVICE_VIDEO,
+                        "video": video,
                         "audio": [{"language": "en"}],
                         "subtitles": [{"language": "en"}],
                     }

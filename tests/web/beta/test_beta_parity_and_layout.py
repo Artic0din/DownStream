@@ -57,6 +57,7 @@ ALLOWED_DROP_CATEGORIES = frozenset(
 DROPPED_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/language"): "i18n",
     ("GET", "/api/notifications/sent"): "notifications_push_inbox",
+    ("GET", r"/api/suggest/{tmdb_id:\d+}"): "server_dropped",
 }
 
 DROPPED_SETTINGS: dict[str, str] = {
@@ -65,6 +66,7 @@ DROPPED_SETTINGS: dict[str, str] = {
     "settings.downloader_temp_dir": "server_dropped",
     "series.spoiler_free": "spoiler_blur",
     "series.notify": "notifications_push_inbox",
+    "tmdb_countries": "server_dropped",
 }
 
 
@@ -160,6 +162,9 @@ def _parse_series_settings() -> set[str]:
         "join_parts",
         "episode_name",
         "file_name",
+        "sources",
+        "service_priority",
+        "upgrade_by_service_priority",
     }
     return series_keys
 

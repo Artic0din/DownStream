@@ -7,7 +7,9 @@ const RANGES = [['', 'Any Range'], ['SDR', 'SDR'], ['HDR10', 'HDR10'], ['HDR10P'
 // The upgrade numbers, with the server's ranges (NUMBER_SETTINGS, web.py): an empty field is 0, which some read as a word
 const NUMBERS = [['upgrade_check_days', 'Check Every', 'days', 365, 'Never'], ['upgrade_recheck_days', 'Ask Again After', 'days', 3650, 'Always'],
   ['upgrade_recheck_spread', 'Spread Rechecks', '%', 90, ''], ['upgrade_max_age_years', 'Aired Within', 'years', 100, 'Any']];
-const TOGGLES = [['upgrade_check_new', 'Check New Series at Once'], ['upgrade_other_groups', 'Replace Other Groups’ Files']];
+const TOGGLES = [['upgrade_check_new', 'Check New Series at Once'], ['upgrade_other_groups', 'Replace Other Groups’ Files'],
+  ['upgrade_by_service_priority', 'Upgrade for Higher-Priority Service', true]];
+const toggleOn = (C, k, def = false) => def ? C.settings[k] !== false : !!C.settings[k];
 const STEP_NUMBERS = [['min', 'Lowest Height', 'p', 10000], ['max', 'Highest Height', 'p', 10000], ['max_kbps', 'Highest Bitrate', 'kbps', 1_000_000]];
 const label = (list, v) => list.find(x => x[0] === (v || ''))?.[1] ?? v;
 const height = st => !st.min && !st.max ? 'Any Height' : !st.max ? `${st.min}p and Up` : st.min === st.max ? `${st.min}p`
@@ -74,7 +76,8 @@ function quality(C, groups) {
     C.service_defaults[t]?.ladder, `data-svc="${esc(t)}"`)}</div>`).join('');
   const serRows = series.map(s => { const u = C.series[s.tvdbId], eff = ladderOf(C, u);
     return `<div class="cell lead serrow">${mini(s)}<div><div class="t ell">${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${esc(eff || 'Off')}</div>`}
-      <div class="ser-ctl">${inline(`Quality Priority for ${s.title}`, choices(`Same as ${svc(u.service)}`), u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"
+      <div class="ser-ctl">${inline(`Quality Priority for ${s.title}`, choices(u.sources?.length > 1 ? 'Same as Service / Default' : `Same as ${svc(u.service)}`),
+        u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"
       type="checkbox" data-up="${s.tvdbId}" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div></div></div>`; }).join('');
   const groupRows = groups.groups.map(g => `<div class="cell"><div><div class="t mt">${esc(g.group)}</div>${g.where ? `<div class="s">${esc(g.where)}</div>` : ''}
     <div class="s clamp2">${esc(g.series.map(title).join(', '))}</div></div><span class="trail num">${g.series.length}</span></div>`).join('')
@@ -85,7 +88,8 @@ function quality(C, groups) {
     <section aria-labelledby="q-l">${sec('q-l', 'Quality Priorities', names.length)}${names.length ? `<div class="ladders">${C.quality_ladders.map((l, i) => ladderCard(C, l, i)).join('')}</div>`
       : '<div class="group"><div class="cell"><span class="none-row">No Quality Priorities</span></div></div>'}</section>
     <section aria-labelledby="q-u">${sec('q-u', 'Upgrades')}<div class="group">${NUMBERS.map(([k, t, u, max, zero]) => num(k, t, C.settings[k], u, max, zero)).join('')}
-      ${TOGGLES.map(([k, t]) => `<label class="cell tog"><span>${t}</span><input class="switch" type="checkbox" role="switch" name="${k}" ${C.settings[k] ? 'checked' : ''}></label>`).join('')}
+      ${TOGGLES.map(([k, t, d]) => `<label class="cell tog"><span>${t}</span><input class="switch" type="checkbox" role="switch" name="${k}" ${
+        toggleOn(C, k, d) ? 'checked' : ''}></label>`).join('')}
     </div></section></div><div>
     <section aria-labelledby="q-d">${sec('q-d', 'Used By')}<div class="group"><div class="fcell"><label for="q-def">Default</label><select class="field" id="q-def"
       name="quality_ladder">${opts([['', 'None'], ...names], C.settings.quality_ladder)}</select></div></div>
@@ -97,7 +101,7 @@ function quality(C, groups) {
 function edits(form, C) {
   const units = {}, set = {}, defaults = {}, of = (d, v) => { const { ladder: _, ...rest } = d || {}; return v ? { ...rest, ladder: v } : rest; };
   for (const [k] of NUMBERS) if (+form[k].value !== +(C.settings[k] || 0)) set[k] = +form[k].value;
-  for (const [k] of TOGGLES) if (form[k].checked !== !!C.settings[k]) set[k] = form[k].checked;
+  for (const [k, , d] of TOGGLES) if (form[k].checked !== toggleOn(C, k, d)) set[k] = form[k].checked;
   if (form.quality_ladder.value !== (C.settings.quality_ladder || '')) set.quality_ladder = form.quality_ladder.value;
   if (Object.keys(set).length) units.settings = set;
   for (const el of form.querySelectorAll('[data-svc]')) if (el.value !== (C.service_defaults[el.dataset.svc]?.ladder || '')) {

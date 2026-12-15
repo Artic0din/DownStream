@@ -1,6 +1,6 @@
 // Upgrades (#458): every episode whose file is below its ladder where the service now has better, across the series of the
 // main Sonarr, and the check that finds them. The ticked ones download again, replacing their file.
-import { S, LATE, api, busy, confirmed, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
+import { S, LATE, api, busy, confirmed, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, svc, when } from 'app';
 import { amb, ask, fill, ladderOf, mini, pages, plural } from './series.js';
 
 const BACK = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
@@ -15,8 +15,11 @@ export function render(root) {
   const series = tvdb => S?.series.find(s => s.tvdbId === tvdb);
   const free = i => !i.running && !sent.has(i.episodeId);
   function row(i) {
+    const label = i.upgrade_reason === 'service'
+      ? `${i.current_service ? `${svc(i.current_service)} → ` : ''}${svc(i.service)} (${i.better})`
+      : `${i.file} → ${i.better}${i.service ? ` · ${svc(i.service)}` : ''}`;
     const body = `<div><div class="t"><span class="sr">${esc(i.series)} </span>${esc(i.title || i.sxxeyy)}</div><div class="s">${esc(i.sxxeyy)}</div>
-      <div class="up">${ic('up')}<span>${esc(i.file)} → ${esc(i.better)}</span></div></div>`;
+      <div class="up">${ic('up')}<span>${esc(label)}</span></div></div>`;
     return free(i) ? `<label class="cell lead pickrow"><input class="tick" type="checkbox" value="${i.episodeId}" ${picked.has(i.episodeId) ? 'checked' : ''}>${body}<span></span></label>`
       : `<div class="cell lead pickrow"><span class="tick-ph"></span>${body}<span class="trail">${i.running ? spin('Downloading') : '<span class="status">Queued</span>'}</span></div>`;
   }
@@ -116,16 +119,24 @@ export function render(root) {
   // A refusal stops the rest, and what was queued before it stays queued. Each sends the file its finds were checked against, as
   // seen when asked: the server refuses to replace one Sonarr has changed since (#535)
   const download = async button => {
-    const items = U.items, groups = bySeries().map(list => list.filter(i => picked.has(i.episodeId)).map(i => i.episodeId)).filter(g => g.length);
+    const items = U.items, chosen = items.filter(i => picked.has(i.episodeId));
     const files = ids => Object.fromEntries(items.filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
-    const chosen = items.filter(i => picked.has(i.episodeId)), names = chosen.map(i => [i.series, i.sxxeyy, i.title].filter(Boolean).join(' '));
+    const groups = [...Map.groupBy(chosen, i => `${i.tvdbId}\0${i.service || ''}`).values()];
+    const names = chosen.map(i => [i.series, i.sxxeyy, i.title].filter(Boolean).join(' '));
     if (!await confirmed(`Upgrade ${plural(chosen.length, 'Episode', 'Episodes')}?`, 'Upgrade', `Upgrades the file on disk of ${names.join(', ')}.`) || gone) return;
     return busy(button, 'Downloading', async () => {
-      const { queued, refusal, words } = await ask(groups, { replace: true, files });
+      const queued = [];
+      let refusal = '';
+      for (const list of groups) {
+        const svcTag = list[0].service || '';
+        const a = await ask(list.map(i => i.episodeId), { replace: true, files, ...(svcTag ? { service: svcTag } : {}) });
+        queued.push(...a.queued);
+        if ((refusal = a.refusal)) break;
+      }
       if (gone) return LATE;
       queued.forEach(id => { sent.add(id); picked.delete(id); });
       refused = refusal;
-      say(words);
+      say([queued.length && `${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. '));
       draw();
       const at = document.activeElement;
       if (!root.contains(at) || at.disabled) root.querySelector('h1').focus();  // Download gone or off with the last tick
