@@ -2890,3 +2890,317 @@ def test_multi_source_probe_resolves_title_correction_before_ranking(tmp_path, m
     recent = _read_run_cards(sync)[-1]
     assert recent["outcome"] == "failed"
     assert "another episode" in (recent.get("cause") or "")
+
+
+def test_multi_source_profile_retry_restores_failed_source_episode_selector(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    config = {
+        "settings": {"service_priority": ["ATVP", "STAN"]},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "sources": [
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                    {
+                        "service": "STAN",
+                        "title": "https://www.stan.com.au/watch/fbi",
+                        "season_offset": 1,
+                        "fallback_profiles": "backup_au",
+                    },
+                ],
+            }
+        },
+    }
+    probed: list[tuple[str, str]] = []
+
+    def fake_list_tracks(page, cfg, req, ladder=None, engine=None):
+        probed.append((page["service"], req["wanted"][0]))
+        raise sync.EngineError(sync.APIErrorCode.AUTH_FAILED, f"{page['service']} HTTP 401: login expired")
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
+
+    downloaded: list[tuple[str, str, str | None]] = []
+
+    def fake_dl(req, run, backend=""):
+        downloaded.append((req["service"], req["wanted"][0], req.get("profile")))
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "FBI.S01E01.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    rc = sync.sync(config, {}, [_episode(101, 1, 1)], manual=True)
+    assert rc == 0
+    assert probed == [("ATVP", "S01E01"), ("STAN", "S02E01")]
+    assert downloaded == [("STAN", "S02E01", "backup_au")]
+    card = _read_run_cards(sync)[-1]
+    assert card["service"] == "STAN"
+    assert card["serviceEpisode"] == "S02E01"
+    assert card["profile"] == "backup_au"
+
+    # When programme lookup fails authentication before resolving a selector, do not submit a profile-retry download.
+    prog_config = {
+        "settings": {"service_priority": ["ATVP", "SBS"]},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "sources": [
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                    {
+                        "service": "SBS",
+                        "title": "https://www.sbs.com.au/show/fbi",
+                        "programmes": True,
+                        "fallback_profiles": "backup_sbs",
+                    },
+                ],
+            }
+        },
+    }
+    downloaded.clear()
+
+    def fail_programme_for(show, ep, cfg, manual=False):
+        raise sync.EngineError(sync.APIErrorCode.AUTH_FAILED, "SBS HTTP 401: login expired")
+
+    monkeypatch.setattr(sync, "programme_for", fail_programme_for)
+    rc_prog = sync.sync(prog_config, {}, [_episode(102, 1, 2)], manual=True)
+    assert rc_prog == 1
+    assert downloaded == []
+    prog_card = _read_run_cards(sync)[-1]
+    assert prog_card["service"] == "SBS"
+    assert prog_card["outcome"] == "failed"
+    assert prog_card["serviceEpisode"] == "S01E02"
+
+
+def test_multi_source_upgrade_identifies_season_page_override_service(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    ladders = [{"name": "4K-only", "steps": [{"codec": "", "range": "DV", "min": 2160, "max": 0}]}]
+    config = {
+        "settings": {"service_priority": ["ATVP", "STAN"], "upgrade_by_service_priority": True},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K-only",
+                "sources": [
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                    {
+                        "service": "STAN",
+                        "title": "https://www.stan.com.au/watch/fbi",
+                        "season_pages": {
+                            2: {"url": "https://www.sbs.com.au/show/fbi-s2", "service": "SBS", "season": 1}
+                        },
+                    },
+                ],
+            }
+        },
+        "quality_ladders": ladders,
+    }
+    ep_s2 = _episode(
+        201,
+        2,
+        1,
+        file_info={
+            "id": 7001,
+            "path": "/tv/FBI/FBI.S02E01.2160p.SBS.WEB-DL-GRP.mkv",
+            "sceneName": "FBI.S02E01.2160p.SBS.WEB-DL-GRP",
+            "releaseGroup": "GRP",
+            "dateAdded": "2025-01-01T00:00:00Z",
+            "mediaInfo": {
+                "videoCodec": "hevc",
+                "videoBitDepth": 10,
+                "videoDynamicRange": "HDR",
+                "videoDynamicRangeType": "DV",
+                "resolution": "3840x2160",
+            },
+        },
+    )
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: config)
+    monkeypatch.setattr(
+        sync, "sonarr_series", lambda *a, **k: {349464: {"id": 42, "tvdbId": 349464, "title": "FBI", "monitored": True}}
+    )
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **kw: [ep_s2] if path == "episode" else [])
+    monkeypatch.setattr(sync, "SETTINGS", {**sync.SETTINGS, "upgrade_other_groups": False})
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+
+    candidates = web.upgrade_candidates(config)
+    assert len(candidates) == 1
+    assert candidates[0][3]["id"] == 201
+    assert candidates[0][4]["source_service"] == "SBS"
+
+    monkeypatch.setattr(
+        sync,
+        "list_tracks",
+        lambda page, cfg, req, ladder=None, engine=None: [
+            {
+                "title": {"season": 1 if page["service"] == "SBS" else 2, "number": 1},
+                "video": [{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000}],
+            }
+        ],
+    )
+
+    assert web.scan_upgrades_in(None, "") is True
+    found = web.read_json(web.upgrades_file(""), {}).get("items") or []
+    assert [i["episodeId"] for i in found] == [201]
+    assert found[0]["service"] == "ATVP"
+    assert found[0]["upgrade_reason"] == "service"
+    assert found[0]["current_service"] == "SBS"
+
+    # Without explicit service_priority, fallback order follows season-resolved source order ([SBS, ATVP]).
+    fallback_config = {
+        "settings": {"upgrade_by_service_priority": True},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K-only",
+                "sources": [
+                    {
+                        "service": "STAN",
+                        "title": "https://www.stan.com.au/watch/fbi",
+                        "season_pages": {
+                            2: {"url": "https://www.sbs.com.au/show/fbi-s2", "service": "SBS", "season": 1}
+                        },
+                    },
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                ],
+            }
+        },
+        "quality_ladders": ladders,
+    }
+    ep_atvp = _episode(
+        202,
+        2,
+        1,
+        file_info={
+            "id": 7002,
+            "path": "/tv/FBI/FBI.S02E01.2160p.ATVP.WEB-DL-GRP.mkv",
+            "sceneName": "FBI.S02E01.2160p.ATVP.WEB-DL-GRP",
+            "releaseGroup": "GRP",
+            "dateAdded": "2025-01-01T00:00:00Z",
+            "mediaInfo": {
+                "videoCodec": "hevc",
+                "videoBitDepth": 10,
+                "videoDynamicRange": "HDR",
+                "videoDynamicRangeType": "DV",
+                "resolution": "3840x2160",
+            },
+        },
+    )
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: fallback_config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: fallback_config)
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **kw: [ep_atvp] if path == "episode" else [])
+    web.upgrades_seen_file("").unlink(missing_ok=True)
+
+    assert web.scan_upgrades_in(None, "") is True
+    found_fb = web.read_json(web.upgrades_file(""), {}).get("items") or []
+    assert [i["episodeId"] for i in found_fb] == [202]
+    assert found_fb[0]["service"] == "SBS"
+    assert found_fb[0]["upgrade_reason"] == "service"
+    assert found_fb[0]["current_service"] == "ATVP"
+
+    # Pre-patch cached upgrades_seen decision (old multi-source ladder_stamp without season-tags-v2) is invalidated.
+    import hashlib
+    import json as json_mod
+    from datetime import datetime, timezone
+
+    sbs_own_config = {
+        "settings": {
+            "service_priority": ["ATVP", "STAN"],
+            "upgrade_by_service_priority": False,
+        },
+        "service_defaults": {
+            "ATVP": {"release_group": "ATVPGRP"},
+            "SBS": {"release_group": "SBSGRP"},
+        },
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K-only",
+                "sources": [
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                    {
+                        "service": "STAN",
+                        "title": "https://www.stan.com.au/watch/fbi",
+                        "season_pages": {
+                            2: {"url": "https://www.sbs.com.au/show/fbi-s2", "service": "SBS", "season": 1}
+                        },
+                    },
+                ],
+            }
+        },
+        "quality_ladders": ladders,
+    }
+    ep_sbs_own = _episode(
+        203,
+        2,
+        1,
+        file_info={
+            "id": 7003,
+            "path": "/tv/FBI/FBI.S02E01.2160p.SBS.WEB-DL-SBSGRP.mkv",
+            "sceneName": "FBI.S02E01.2160p.SBS.WEB-DL-SBSGRP",
+            "releaseGroup": "SBSGRP",
+            "dateAdded": "2025-01-01T00:00:00Z",
+            "mediaInfo": {
+                "videoCodec": "hevc",
+                "videoBitDepth": 10,
+                "videoDynamicRange": "HDR",
+                "videoDynamicRangeType": "DV",
+                "resolution": "3840x2160",
+            },
+        },
+    )
+    show_sbs = sbs_own_config["series"][349464]
+    ordered_sbs = sync.sources.ordered_sources(show_sbs, sbs_own_config)
+    old_source_sig = [
+        [
+            src["service"],
+            str(src.get("title")),
+            "",
+            str([src.get(k) for k in sync.sources.SOURCE_NUMBERING_KEYS]),
+            json_mod.dumps(
+                {str(k): v for k, v in (src.get("season_pages") or {}).items()}, sort_keys=True, default=str
+            ),
+            [ladders[0]["name"], ladders[0]["steps"]],
+        ]
+        for src in ordered_sbs
+    ]
+    old_judged = [
+        ladders[0]["name"],
+        ladders[0]["steps"],
+        old_source_sig,
+        sync.sources.effective_service_priority(show_sbs, sbs_own_config),
+        sync.sources.upgrade_by_service_priority_enabled(show_sbs, sbs_own_config),
+    ]
+    old_stamp = hashlib.sha1(json_mod.dumps(old_judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[
+        :12
+    ]
+    assert old_stamp != sync.ladder_stamp(ladders[0], show_sbs, sbs_own_config)
+
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: sbs_own_config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: sbs_own_config)
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **kw: [ep_sbs_own] if path == "episode" else [])
+    monkeypatch.setattr(sync, "SETTINGS", {**sync.SETTINGS, "upgrade_other_groups": True})
+    web.write_atomic(
+        web.upgrades_seen_file(""),
+        json_mod.dumps(
+            {
+                "203": {
+                    "checked": datetime.now(timezone.utc).isoformat(),
+                    "file": 7003,
+                    "item": {"episodeId": 203, "service": "ATVP", "group": "SBSGRP"},
+                    "groups": sync.release_groups_stamp(show_sbs, sbs_own_config, 2),
+                    "ladder": old_stamp,
+                    "targets": [
+                        ["ATVP", "https://tv.apple.com/show/fbi", "S02E01"],
+                        ["SBS", "https://www.sbs.com.au/show/fbi-s2", "S01E01"],
+                    ],
+                }
+            }
+        ),
+    )
+
+    assert web.scan_upgrades_in(None, "") is True
+    assert (web.read_json(web.upgrades_file(""), {}).get("items") or []) == []

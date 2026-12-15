@@ -6,6 +6,8 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
+from . import options
+
 SERVICE_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 SOURCE_NUMBERING_KEYS: tuple[str, ...] = (
@@ -55,9 +57,23 @@ SHARED_SERIES_KEYS: tuple[str, ...] = (
     "upgrade_by_service_priority",
 )
 
-_SOURCE_EXCLUDED_SHARED_KEYS: frozenset[str] = (frozenset(SOURCE_OWN_KEYS) - {"ladder"}) | {"sources", "fallback"}
+_SOURCE_EXCLUDED_SHARED_KEYS: frozenset[str] = (frozenset(SOURCE_OWN_KEYS) - {"ladder"}) | {
+    "sources",
+    "fallback",
+    "_option_layers",
+    "_option_layers_merged",
+}
 _FALLBACK_EXCLUDED_KEYS: frozenset[str] = frozenset(
-    ("service", "title", "service_options", "fallback", "sources", *SOURCE_NUMBERING_KEYS)
+    (
+        "service",
+        "title",
+        "service_options",
+        "fallback",
+        "sources",
+        "_option_layers",
+        "_option_layers_merged",
+        *SOURCE_NUMBERING_KEYS,
+    )
 )
 
 HDR_RANK: dict[str, int] = {
@@ -78,6 +94,23 @@ def _thaw(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_thaw(v) for v in value]
     return value
+
+
+def _option_layers_of(mapping: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    raw_layers = mapping.get("_option_layers")
+    if isinstance(raw_layers, tuple) and mapping.get("options") == mapping.get("_option_layers_merged"):
+        return tuple(_thaw(layer) for layer in raw_layers if isinstance(layer, Mapping) and layer)
+    raw_opts = mapping.get("options")
+    return (_thaw(raw_opts),) if isinstance(raw_opts, Mapping) and raw_opts else ()
+
+
+def _option_fields_for(layers: tuple[dict[str, Any], ...]) -> dict[str, Any]:
+    merged = options.merge_flag_layers(*layers, clear_opposite_proxy=True)
+    fields: dict[str, Any] = {"options": merged}
+    if len(layers) > 1 or (len(layers) == 1 and layers[0] != merged):
+        fields["_option_layers"] = tuple(_thaw(layer) for layer in layers)
+        fields["_option_layers_merged"] = _thaw(merged)
+    return fields
 
 
 def _clean_pair(entry: Mapping[str, Any]) -> tuple[str, str] | None:
@@ -166,9 +199,10 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
 
+    base_layers = _option_layers_of(show)
+
     if isinstance(raw_sources, (list, tuple)) and raw_sources:
         shared = {k: _thaw(v) for k, v in show.items() if k not in _SOURCE_EXCLUDED_SHARED_KEYS}
-        base_options = _thaw(show.get("options")) if isinstance(show.get("options"), Mapping) else {}
         for entry in raw_sources:
             if not isinstance(entry, Mapping):
                 continue
@@ -177,7 +211,7 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
                 continue
             seen.add(pair)
             service, title = pair
-            entry_options = _thaw(entry.get("options")) if isinstance(entry.get("options"), Mapping) else {}
+            entry_layers = _option_layers_of(entry)
             entry_svc_options = (
                 _thaw(entry.get("service_options")) if isinstance(entry.get("service_options"), Mapping) else {}
             )
@@ -185,7 +219,7 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
                 **_thaw(shared),
                 "service": service,
                 "title": title,
-                "options": {**_thaw(base_options), **entry_options},
+                **_option_fields_for((*base_layers, *entry_layers)),
                 "service_options": entry_svc_options,
             }
             for key in SOURCE_NUMBERING_KEYS:
@@ -208,10 +242,14 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if primary_pair is not None:
         seen.add(primary_pair)
         service, title = primary_pair
-        primary = {k: _thaw(v) for k, v in show.items() if k not in ("sources", "fallback")}
+        primary = {
+            k: _thaw(v)
+            for k, v in show.items()
+            if k not in ("sources", "fallback", "_option_layers", "_option_layers_merged")
+        }
         primary["service"] = service
         primary["title"] = title
-        primary["options"] = _thaw(show.get("options")) if isinstance(show.get("options"), Mapping) else {}
+        primary.update(_option_fields_for(base_layers))
         primary["service_options"] = (
             _thaw(show.get("service_options")) if isinstance(show.get("service_options"), Mapping) else {}
         )
@@ -228,7 +266,7 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
                 **own,
                 "service": alt_service,
                 "title": alt_title,
-                "options": _thaw(show.get("options")) if isinstance(show.get("options"), Mapping) else {},
+                **_option_fields_for(base_layers),
                 "service_options": (
                     _thaw(alt.get("service_options")) if isinstance(alt.get("service_options"), Mapping) else {}
                 ),

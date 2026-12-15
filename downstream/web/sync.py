@@ -6742,6 +6742,7 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
             source_sig,
             sources.effective_service_priority(show, config),
             sources.upgrade_by_service_priority_enabled(show, config),
+            "season-tags-v2",
         ] + (["generate_dv"] if dv else [])
         return hashlib.sha1(json.dumps(judged, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:12]
     dv = hybrid and (generate_dv_of(show, config) if generate_dv is None else generate_dv)
@@ -7186,7 +7187,7 @@ def _probe_and_rank_episode_sources(
     run: EpisodeRun | None = None,
     manual: bool = False,
     coordinator: JobCoordinator | None = None,
-) -> tuple[list[dict], list[tuple[dict, Exception]], list[str], bool]:
+) -> tuple[list[dict], list[tuple[dict, str, Exception]], list[str], bool]:
     """Probe each attached source for ``ep``.
 
     Returns ``(ranked_candidates, probe_errors, absent_services, all_probed_cleanly)``.
@@ -7213,7 +7214,7 @@ def _probe_and_rank_episode_sources(
     series_ladder = series_ladder_of(show, config)
     base_sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     candidates: list[dict] = []
-    probe_errors: list[tuple[dict, Exception]] = []
+    probe_errors: list[tuple[dict, str, Exception]] = []
     absent_services: list[str] = []
     transient_probe_error = False
 
@@ -7230,7 +7231,7 @@ def _probe_and_rank_episode_sources(
                 if isinstance(err, JobFailed) and err.status == "cancelled":
                     raise
                 transient_probe_error = True
-                probe_errors.append((page, err))
+                probe_errors.append((page, "", err))
                 continue
             page = {**page, "title": prog_match["title"]}
             ep_code: str | None = prog_match["code"]
@@ -7262,7 +7263,7 @@ def _probe_and_rank_episode_sources(
                             why = f"{ep_code} on {page['service']} is another episode, by its title"
                             notify_hint = "Check its Numbering, then try again."
                             card_hint = "Check this series' Numbering (its episode table), then try again"
-                        probe_errors.append((page, _WrongNumberError(why, notify_hint, card_hint)))
+                        probe_errors.append((page, ep_code, _WrongNumberError(why, notify_hint, card_hint)))
                         continue
                     ep_code = wrong["service"]
                     wrong_match = wrong
@@ -7276,7 +7277,7 @@ def _probe_and_rank_episode_sources(
             if isinstance(err, JobFailed) and err.status == "cancelled":
                 raise
             transient_probe_error = True
-            probe_errors.append((page, err))
+            probe_errors.append((page, ep_code, err))
             continue
 
         if req.get("remote"):
@@ -7305,7 +7306,7 @@ def _probe_and_rank_episode_sources(
             if isinstance(err, JobFailed) and err.status == "cancelled":
                 raise
             transient_probe_error = True
-            probe_errors.append((page, err))
+            probe_errors.append((page, ep_code, err))
             continue
 
         title_match: dict | None = None
@@ -7327,7 +7328,7 @@ def _probe_and_rank_episode_sources(
                     if isinstance(err, JobFailed) and err.status == "cancelled":
                         raise
                     transient_probe_error = True
-                    probe_errors.append((page, err))
+                    probe_errors.append((page, alt_code, err))
                     continue
                 if parts:
                     ep_code, req, title_match = alt_code, alt_req, found_alt
@@ -7358,6 +7359,7 @@ def _probe_and_rank_episode_sources(
                     probe_errors.append(
                         (
                             page,
+                            ep_code,
                             ValueError(
                                 f"None of the quality ladder {src_ladder['name']}'s steps is on {page['service']} "
                                 f"(it has {', '.join(have) or 'no video'})"
@@ -11037,8 +11039,9 @@ def _run_episodes_in_context(
                 asked_from = show  # the service last asked, its own or its fallback: a sign-in retry asks it again
                 error = cause = None  # this episode's own: the login-fallback check below must never see the last one's
                 error_code = ""
+                probe_unresolved_programme = False
                 if multi:
-                    probe_errors: list[tuple[dict, Exception]] = []
+                    probe_errors: list[tuple[dict, str, Exception]] = []
                     multi_cancelled = False
                     multi_failed_early = False
                     all_probed_cleanly = False
@@ -11074,7 +11077,7 @@ def _run_episodes_in_context(
                             multi_cancelled = True
                             ranked_candidates = []
                         else:
-                            probe_errors.append((show, e))
+                            probe_errors.append((show, service_sxxeyy, e))
                             ranked_candidates = []
 
                     if multi_cancelled:
@@ -11085,9 +11088,12 @@ def _run_episodes_in_context(
 
                     if not ranked_candidates:
                         if probe_errors:
-                            failed_page, last_exc = probe_errors[-1]
+                            failed_page, failed_sxxeyy, last_exc = probe_errors[-1]
                             show = asked_from = failed_page
+                            probe_unresolved_programme = not failed_sxxeyy
+                            service_sxxeyy = failed_sxxeyy or base_sxxeyy
                             run.card["service"] = failed_page["service"]
+                            run.card["serviceEpisode"] = service_sxxeyy
                             if numbering is None or not _numbering_applies_to_source(
                                 numbering, failed_page, default_service=target_service
                             ):
@@ -11601,6 +11607,7 @@ def _run_episodes_in_context(
                 profiles = (
                     fallback_profiles(asked_from, config)
                     if error
+                    and not probe_unresolved_programme
                     and not (durable and durable.interruption_count)
                     and login_failure(cause or "")
                     and not PROXY_DOWN.search(cause or "")
