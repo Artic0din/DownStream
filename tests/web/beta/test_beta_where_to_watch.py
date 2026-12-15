@@ -930,6 +930,9 @@ def test_availability_row_refresh_serializes_concurrent_clicks_and_surfaces_inli
         if "service=ATVP" in url:
             held_atvp.append(route)
             return
+        if "priority=" in url:
+            route.fulfill(json=after_both)
+            return
         route.fulfill(json=base_payload)
 
     screen.route(re.compile(r"/api/series/900002/availability"), handle_avail)
@@ -948,15 +951,20 @@ def test_availability_row_refresh_serializes_concurrent_clicks_and_surfaces_inli
 
     # Verify Match Series -> Search is NOT blocked by active availability row refresh.
     avail.get_by_role("button", name="Add Apple TV+").click()
+    avail.get_by_role("button", name="Add Stan").click()
     screen.get_by_label("Series", exact=True).fill("The Long Field")
     with screen.expect_request(re.compile(r"/api/series/search$")):
         screen.get_by_role("button", name="Search", exact=True).click()
 
-    with screen.expect_request(re.compile(r"/api/series/900002/availability\?service=ATVP$")):
+    # Priority reorder during an in-flight row refresh defers the preview until the refresh queue drains.
+    prio_region(screen).get_by_role("button", name="Move Stan Up").click()
+
+    with screen.expect_request(re.compile(r"/api/series/900002/availability\?service=ATVP")):
         held_stan[0].fulfill(json=after_stan)
     expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
     assert len(held_atvp) == 1
-    held_atvp[0].fulfill(json=after_both)
+    with screen.expect_request(re.compile(r"/api/series/900002/availability\?priority=STAN%2CATVP$")):
+        held_atvp[0].fulfill(json=after_both)
 
     expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
     expect(avail.get_by_text("Seasons 1–2 · 1080p AVC SDR")).to_be_visible()

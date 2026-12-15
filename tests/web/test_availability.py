@@ -1836,6 +1836,26 @@ def test_plan_availability_refresh_handles_needs_auth_revalidation_and_timestamp
     assert set(plan.kept_rows) == {"STAN"}
     assert plan.is_cache_hit is False
 
+    # Legacy cache with a fresh checked timestamp but a non-matching probe_signature forces full re-probe of all services.
+    stale_legacy_plan = availability.plan_availability_refresh(
+        [{"tag": "ATVP"}, {"tag": "STAN"}],
+        {"ATVP": "sigA", "STAN": "sigS"},
+        {
+            "checked": now.isoformat(),
+            "probe_signature": "stale-legacy-sig",
+            "services": [
+                {"service": "ATVP", "status": "found"},
+                {"service": "STAN", "status": "found"},
+            ],
+        },
+        now=now,
+        probe_signature="full-current",
+        legacy_probe_signature="full-legacy",
+    )
+    assert [s["tag"] for s in stale_legacy_plan.to_probe] == ["ATVP", "STAN"]
+    assert stale_legacy_plan.force_tracks_by_service == {"ATVP": True, "STAN": True}
+    assert stale_legacy_plan.kept_rows == {}
+
 
 async def test_availability_delta_merge_add_change_remove_and_targeted_service_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
