@@ -16783,24 +16783,23 @@ def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
     return bool(auth.get("password")) and (logged_in(request, auth) or bool(proxied) or api_key_ok(request, auth))
 
 
-async def session(request):
-    """What the page must show first: the setup, the login, or the app."""
-    coord = _coordinator(request)
-    config = await asyncio.to_thread(_coord_read_config, coord)
-    load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings
+def _session_payload(request, coord: JobCoordinator | None) -> dict:
+    config = _coord_read_config(coord)
+    load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings  # type: ignore[union-attr]
     auth, settings = config["auth"], load(config)
     store = CONFIG_STORE if _is_default_coord(coord) else coord.config_store  # type: ignore[union-attr]
     if store.load_error and not auth.get("password"):
-        return web.json_response({"configured": True, "logged_in": False, "config_error": True})
+        return {"configured": True, "logged_in": False, "config_error": True}
     by_proxy = proxy_user(request) if auth.get("password") else ""  # the setup comes first, whatever the proxy says
-    body = {
+    has_cookie_session = logged_in(request, auth)
+    body: dict[str, object] = {
         "configured": bool(auth.get("password")),
-        "logged_in": logged_in(request, auth) or bool(by_proxy),
+        "logged_in": has_cookie_session or bool(by_proxy),
     }
     if by_proxy:
         body["proxy_user"] = by_proxy
     if body["logged_in"]:  # for Settings › Account: until when, and since when the password is the same
-        body["expires"] = read_session(request.cookies[SESSION_COOKIE])[0] if logged_in(request, auth) else None
+        body["expires"] = read_session(request.cookies[SESSION_COOKIE])[0] if has_cookie_session else None
         body["password_changed"] = auth.get("changed")
         body["api_key"] = {
             "set": bool(auth.get("api_key")),
@@ -16814,7 +16813,13 @@ async def session(request):
         }
         if not (config.get("settings") or {}).get("country"):  # not chosen yet: the page takes the time zone's country
             body["setup"]["zone_countries"] = zone_countries()
-    return web.json_response(body)
+    return body
+
+
+async def session(request):
+    """What the page must show first: the setup, the login, or the app."""
+    coord = _coordinator(request)
+    return web.json_response(await asyncio.to_thread(_session_payload, request, coord))
 
 
 def zone_countries() -> dict[str, str]:

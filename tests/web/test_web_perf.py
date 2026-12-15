@@ -1395,3 +1395,17 @@ def test_web_handlers_offload_blocking_disk_io_and_open_paths_fast_path(tmp_path
     asyncio.run(web.send_log(FakeWS(), "run-1"))
     assert sent == [b"hello log\n"]
     assert log_threads and loop_thread not in log_threads
+
+    # 7. session offloads config read + logged_in/revoked_sessions checks off the event loop.
+    session_threads: list[int] = []
+    real_logged_in = web.logged_in
+
+    def spy_logged_in(req, auth):
+        session_threads.append(threading.get_ident())
+        return real_logged_in(req, auth)
+
+    monkeypatch.setattr(web, "logged_in", spy_logged_in)
+    session_req = SimpleNamespace(app={}, cookies={web.SESSION_COOKIE: cookie}, headers={}, remote="127.0.0.1")
+    session_resp = asyncio.run(web.session(session_req))
+    assert session_resp.status == 200
+    assert session_threads and loop_thread not in session_threads
