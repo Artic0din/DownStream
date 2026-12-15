@@ -594,9 +594,17 @@ class JobChild:
     covered_items: tuple[str, ...] = ()
     coverage_owner: bool = False
     attempt_generation: int = 0
+    attempt_service: str | None = None
+    attempt_title: str | None = None
 
     def __post_init__(self) -> None:
-        _strip_fields(self, id=self.id, attempt_job_id=self.attempt_job_id)
+        _strip_fields(
+            self,
+            id=self.id,
+            attempt_job_id=self.attempt_job_id,
+            attempt_service=self.attempt_service,
+            attempt_title=self.attempt_title,
+        )
         if self.attempt_job_id and self.attempt_job_id not in self.attempt_history:
             object.__setattr__(self, "attempt_history", (*self.attempt_history, self.attempt_job_id))
         _require(self.state in JOB_CHILD_STATES, "Invalid child state")
@@ -631,6 +639,10 @@ class JobChild:
             record.pop("attempt_backend")
         if self.attempt_generation == 0:
             record.pop("attempt_generation")
+        if self.attempt_service is None:
+            record.pop("attempt_service")
+        if self.attempt_title is None:
+            record.pop("attempt_title")
         if self.submission is not None:
             record["submission"] = asdict(self.submission) | {"started_at": self.submission.started_at.isoformat()}
         return record
@@ -652,6 +664,8 @@ class JobChild:
             tuple(_expect(v, str) for v in _sequence(child.get("covered_items", []))),
             _expect(child.get("coverage_owner", False), bool),
             _expect(child.get("attempt_generation", 0), int),
+            _optional(child.get("attempt_service"), str),
+            _optional(child.get("attempt_title"), str),
         )
 
 
@@ -1022,6 +1036,8 @@ def _reconcile_child(child: JobChild, result: AttemptStatus | AttemptObservation
             state="queued" if status == "queued" else "downloading",
             attempt_job_id=observed.attempt_id or child.attempt_job_id,
             attempt_backend=child.submission.backend if child.submission else child.attempt_backend,
+            attempt_service=child.attempt_service or (child.submission.service if child.submission else None),
+            attempt_title=child.attempt_title or (child.submission.title_id if child.submission else None),
             submission=None,
         )
     if status == "cancelled":
@@ -1032,6 +1048,8 @@ def _reconcile_child(child: JobChild, result: AttemptStatus | AttemptObservation
             failure=None,
             submission=None,
             attempt_backend=None,
+            attempt_service=None,
+            attempt_title=None,
         )
     if status == "failed":
         return replace(
@@ -1040,6 +1058,8 @@ def _reconcile_child(child: JobChild, result: AttemptStatus | AttemptObservation
             attempt_job_id=None,
             submission=None,
             attempt_backend=None,
+            attempt_service=None,
+            attempt_title=None,
             failure=observed.failure or classify_failure(),
         )
     if status == "missing":
@@ -1049,6 +1069,8 @@ def _reconcile_child(child: JobChild, result: AttemptStatus | AttemptObservation
             attempt_job_id=None,
             submission=None,
             attempt_backend=None,
+            attempt_service=None,
+            attempt_title=None,
             interruption_count=child.interruption_count + 1,
             failure=FailureClassification("child", "interrupted") if child.interruption_count else None,
         )
@@ -1631,7 +1653,15 @@ class JobStore:
 
         return self._change_job(job_id, update, now)
 
-    def claim_episodes(self, job_id: str, item_id: str, episode_ids: Collection[int]) -> DownstreamJob:
+    def claim_episodes(
+        self,
+        job_id: str,
+        item_id: str,
+        episode_ids: Collection[int],
+        *,
+        service: str | None = None,
+        title: str | None = None,
+    ) -> DownstreamJob:
         """Reserve all IDs for one combined file before starting its first attempt."""
 
         def claim(child: JobChild, document: StoreDocument) -> JobChild:
@@ -1651,9 +1681,53 @@ class JobStore:
                         peer.request.id in keys and (peer.attempt_job_id or peer.submission)
                     ):
                         raise AttemptConflict("Another download owns this combined episode")
-            return replace(child, covered_items=keys, coverage_owner=True)
+            return replace(
+                child,
+                covered_items=keys,
+                coverage_owner=True,
+                attempt_service=service if service is not None else child.attempt_service,
+                attempt_title=title if title is not None else child.attempt_title,
+            )
 
         return self._change_child(job_id, item_id, claim)
+
+    def set_child_source(
+        self,
+        job_id: str,
+        item_id: str,
+        service: str | None,
+        title: str | None,
+    ) -> DownstreamJob:
+        """Persist the selected source coordinates on an active child before submitting."""
+
+        def update(child: JobChild, _: StoreDocument) -> JobChild:
+            return replace(child, attempt_service=service, attempt_title=title)
+
+        return self._change_child(job_id, item_id, update)
+
+    def release_episodes(self, job_id: str, item_id: str) -> DownstreamJob:
+        """Clear a pending multi-source selection and combined claim before trying another source."""
+
+        def release(child: JobChild, document: StoreDocument) -> JobChild:
+            job = next(j for j in document.jobs if j.id == job_id)
+            if job.state not in ACTIVE_JOB_STATES or child.state not in ACTIVE_CHILD_STATES:
+                return child
+            if (
+                not child.covered_items
+                and not child.coverage_owner
+                and child.attempt_service is None
+                and child.attempt_title is None
+            ):
+                return child
+            return replace(
+                child,
+                covered_items=(),
+                coverage_owner=False,
+                attempt_service=None,
+                attempt_title=None,
+            )
+
+        return self._change_child(job_id, item_id, release)
 
     def set_child_submission(self, job_id: str, item_id: str, submission: Submission | None) -> DownstreamJob:
         def update(child: JobChild, _: StoreDocument) -> JobChild:
@@ -1700,6 +1774,8 @@ class JobStore:
                 state=state,
                 attempt_job_id=identifier,
                 attempt_backend=backend,
+                attempt_service=child.attempt_service or (child.submission.service if child.submission else None),
+                attempt_title=child.attempt_title or (child.submission.title_id if child.submission else None),
                 attempt_generation=next_gen,
                 failure=None,
                 submission=None,
@@ -1956,6 +2032,8 @@ class JobStore:
                 state=state,
                 attempt_job_id=None,
                 attempt_backend=None,
+                attempt_service=None,
+                attempt_title=None,
                 failure=failure,
                 submission=None,
             )
@@ -2276,6 +2354,8 @@ def _retry_job(
             interruption_count=0,
             covered_items=(),
             coverage_owner=False,
+            attempt_service=None,
+            attempt_title=None,
         )
         if child in selected
         else child
@@ -2370,6 +2450,10 @@ def _numbering(raw: object) -> dict[str, object]:
     if (name := show.get("episode_name") or "joined") != "joined":
         _require(name in EPISODE_NAME_MODES, "Invalid episode name mode")
         numbering["episode_name"] = name
+    if svc := str(show.get("service") or "").strip():
+        numbering["service"] = svc
+    if ttl := str(show.get("title") or "").strip():
+        numbering["title"] = ttl
     return numbering
 
 

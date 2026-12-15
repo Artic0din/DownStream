@@ -325,7 +325,7 @@ export function ask() {
 function counts() {
   const b = busyNow, waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
-    ...Object.values(c.season_pages || {}).map(p => p.service)]));
+    ...(c.sources || []).map(x => x.service), ...Object.values(c.season_pages || {}).map(p => p.service)]));
   const need = { '#/downloads': waits + (b?.audio_questions ?? 0),
     '#/services': Object.entries(S?.authentication || {}).filter(([t, a]) => a.needs_user_action && used.has(t)).length, '#/inbox': b?.unread,
     '#/downloads/languages': b?.audio_questions };

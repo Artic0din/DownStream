@@ -60,13 +60,18 @@ function fullFile(f) {
   const parts = [f.height && `${f.height}p`, f.video, hdr, mbps, aud, al, sl, gb, f.releaseGroup].filter(Boolean);
   return parts.length ? parts.join(' · ') : 'On disk';
 }
+function effectiveOrder(list, prio = []) {
+  const order = prio?.length ? prio : S.config.settings.service_priority || [];
+  const rank = tag => { const i = order.indexOf(tag); return i >= 0 ? i : order.length; };
+  return [...list].sort((a, b) => rank(a.service) - rank(b.service));
+}
 const qualText = q => [q?.video, q?.audio].filter(Boolean).join(' · ');
 const seasonSvc = (u, n) => svc(u.season_pages?.[String(n)]?.service || u.service);
 const pageFailed = (probe, u, n) => Boolean(u.season_pages?.[String(n)]?.url) && !(probe?.pages?.[String(n)] && 'count' in probe.pages[String(n)]);
 const availLine = av => av.text ? `<div class="qavail ${av.kind}">${esc(av.text)}</div>` : '';
 function epAvail(probe, e, u, checking, trusty) {
   if (!probe) return { kind: 'none', text: '' };
-  const n = e.seasonNumber, svcName = seasonSvc(u, n), q = qualText(probe.qualities?.[String(n)]);
+  const n = e.seasonNumber, qObj = probe.qualities?.[String(n)], svcName = qObj?.service ? svc(qObj.service) : seasonSvc(u, n), q = qualText(qObj);
   const listed = String(e.id) in (probe.available || {}), failedPage = pageFailed(probe, u, n);
   if (failedPage) return { kind: 'none', text: '' };
   if (trusty && !listed) return aired(e) ? { kind: 'unavailable', text: `Not on ${svcName}` } : { kind: 'none', text: '' };
@@ -75,7 +80,8 @@ function epAvail(probe, e, u, checking, trusty) {
 }
 function seasonBadge(probe, n, list, u, checking, trusty) {
   if (!probe || n <= 0) return '';
-  const listed = list.some(e => String(e.id) in (probe.available || {})), q = qualText(probe.qualities?.[String(n)]);
+  const listed = list.some(e => String(e.id) in (probe.available || {})), qObj = probe.qualities?.[String(n)];
+  const q = [qObj?.service && svc(qObj.service), qualText(qObj)].filter(Boolean).join(' · ');
   if (pageFailed(probe, u, n)) return '';
   if (q && (listed || !trusty)) return `<span class="qpill">${esc(q)}</span>`;
   if (checking.has(n) && (listed || !trusty)) return '<span class="qpill muted" aria-hidden="true">Checking quality…</span>';
@@ -329,6 +335,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
   const origSince = (u.since || '').slice(0, 10), dayNames = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
   const bcDaysVal = Array.isArray(bc.days) ? bc.days.map(x => dayNames[x] ?? x).join(', ') : '';
   const dlOnlyVal = u.download_only === true ? 'true' : u.download_only === false ? 'false' : '';
+  const upPrioVal = u.upgrade_by_service_priority === true ? 'true' : u.upgrade_by_service_priority === false ? 'false' : '';
   const body = `<div class="adv-sec"><h3>Schedule & Timing</h3><div class="group">${tog('hide_schedule', 'Hide from Schedule', hidden)}
     ${field('since', 'Download Since', { value: origSince, attrs: 'placeholder="YYYY-MM-DD"' })}
     ${field('release_time', 'Release Time', { value: u.release_time || '', attrs: 'placeholder="23:30"' })}
@@ -345,6 +352,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
     ${field('bc_gap', 'Minutes Between Episodes', { value: bc.gap ? String(bc.gap) : '', type: 'number', attrs: 'min="0" max="600"' })}</div></div>
     <div class="adv-sec"><h3>Quality & Audio</h3><div class="group">${sel('ladder', 'Quality Priority', ladders, u.ladder)}
     ${tog('skip_upgrades', 'Skip Quality Upgrades', !!u.skip_upgrades)}
+    ${sel('upgrade_by_service_priority', 'Upgrade for Higher-Priority Service', [['', 'Inherit Global'], ['true', 'On'], ['false', 'Off']], upPrioVal)}
     ${sel('download_only', 'Download Only', [['', 'Inherit Global'], ['true', 'Download Only'], ['false', 'Import to Sonarr']], dlOnlyVal)}
     ${field('audio_accept', 'Accepted Audio Languages', { value: u.audio_accept || '', attrs: 'placeholder="en, fr"' })}
     ${field('audio_prefer', 'Preferred Audio Language', { value: u.audio_prefer || '', attrs: 'placeholder="en"' })}
@@ -399,7 +407,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
       if (g('ser_sonarrs').trim()) {
         try { sonarrs = JSON.parse(g('ser_sonarrs')); } catch { throw new Error('Per-Sonarr Overrides must be valid JSON'); }
       } else sonarrs = null;
-      const dlOnly = g('download_only'), sinceIn = g('since').trim();
+      const dlOnly = g('download_only'), upPrio = g('upgrade_by_service_priority'), sinceIn = g('since').trim();
       const edits = {
         since: sinceIn === origSince ? u.since : sinceIn,
         release_time: g('release_time').trim(),
@@ -409,6 +417,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
         broadcast,
         ladder: g('ladder'),
         skip_upgrades: form.elements.skip_upgrades.checked,
+        upgrade_by_service_priority: upPrio === 'true' ? true : upPrio === 'false' ? false : null,
         download_only: dlOnly === 'true' ? true : dlOnly === 'false' ? false : null,
         audio_accept: g('audio_accept').trim(),
         audio_prefer: g('audio_prefer').trim(),
@@ -482,10 +491,14 @@ function detail(root, s, u, watch) {
   const refused = message => `<div><div class="status bad">${glyph('bad', 'x')}Check Failed</div><div class="s">${esc(message)}</div></div>`;
   const banner = () => (h ? `<div class="group"><div class="banner">${glyph('bad lg', 'bang')}
     <div><div class="t">Last ${h.failing} Downloads Failed</div><div class="s">${esc(h.cause)}</div></div><span></span></div></div>` : '') + holdOf(s, u);
+  const multiSrc = u.sources?.length > 1;
+  const svcSub = multiSrc ? effectiveOrder(u.sources, u.service_priority).map(x => svc(x.service)).join(' · ')
+    : String(u.title).replace(/^https?:\/\//, '');
+  const svcTrail = multiSrc ? plural(u.sources.length, 'service', 'services') : svc(u.service);
   paint(root, `${hero(s, '')}<div class="cols"><div data-col="left"><div data-k="health">${banner()}</div><div data-k="next"></div><div data-k="seasons"></div></div>
     <div data-col="right"><div class="sec"><h2>Service</h2></div><div data-ask></div><div class="group">
-    <a class="cell" href="#/series/${s.tvdbId}/setup"><div><div class="t">Service</div><div class="s ell">${esc(String(u.title).replace(/^https?:\/\//, ''))}</div></div>
-    <span class="trail">${esc(svc(u.service))}${ic('chev', 'chev')}</span></a><div class="cell"><div data-listing><i class="sk"></i><i class="sk"></i></div>
+    <a class="cell" href="#/series/${s.tvdbId}/setup"><div><div class="t">${multiSrc ? 'Services' : 'Service'}</div><div class="s ell">${esc(svcSub)}</div></div>
+    <span class="trail">${esc(svcTrail)}${ic('chev', 'chev')}</span></a><div class="cell"><div data-listing><i class="sk"></i><i class="sk"></i></div>
     <div class="trail svc-acts"><button class="btn sm" type="button" data-check>Check Episodes</button>
     <button class="btn sm danger" type="button" data-stop>Stop Managing</button></div></div>
     <button class="cell go" type="button" data-ser-settings><span>Series Settings</span><span class="trail">${ic('chev', 'chev')}</span></button></div>
@@ -637,7 +650,7 @@ function detail(root, s, u, watch) {
       const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages(u).map(p => p.service), 'Listing episodes');
       const p = await api('/api/probe', ask).catch(e => e).finally(stop);
       if (!root.isConnected || myProbe !== probeSeq) return LATE;  // left or superseded since
-      if (!(p instanceof Error)) probeData = { ...p, _fresh: true };
+      if (!(p instanceof Error)) probeData = { ...p, qualities: p.qualities || probeData?.qualities, _fresh: true };
       listing.innerHTML = p instanceof Error ? refused(p.message) : checked(p);
       if (!(p instanceof Error)) {
         qt.markDone();
@@ -649,11 +662,16 @@ function detail(root, s, u, watch) {
     });
     if (t?.matches('[data-keep]')) saved(t, s.tvdbId, { sonarr_order: s.order || 'official' }, 'Numbering kept', `#/series/${s.tvdbId}`);
     if (t?.matches('[data-stop]') && await confirmed(`Stop Managing ${s.title}?`, 'Stop Managing',
-      `DownStream forgets its ${svc(u.service)} link and stops downloading new episodes. Episodes already in Sonarr stay.`)) {
+      `DownStream forgets ${multiSrc ? 'its service links' : `its ${svc(u.service)} link`} and stops downloading new episodes. Episodes already in Sonarr stay.`)) {
       saved(t, s.tvdbId, null, `Stopped managing ${s.title}`, '#/series');
     }
   });
   let probeSeq = 0;
+  const loadAvailQual = () => multiSrc && api(`/api/series/${s.tvdbId}/availability`).then(A => {
+    if (!root.isConnected || probeData?.qualities || !Object.keys(A?.configured_winners || {}).length) return;
+    probeData = { ...(probeData || {}), qualities: A.configured_winners };
+    if (eps) draw();
+  }, () => {});
   if (recheck !== s.tvdbId) {
     const myProbe = ++probeSeq;
     api(`/api/probe/${s.tvdbId}`).then(p => {
@@ -661,103 +679,148 @@ function detail(root, s, u, watch) {
       probeData = p;
       qt.markLoaded();
       if (eps) { draw(); qt.auto(); }
+      if (!p?.qualities) loadAvailQual();
       return checked(p);
     }, e => myProbe === probeSeq ? refused(e.message) : '').then(html => { if (root.isConnected && myProbe === probeSeq && html) listing.innerHTML = html; });
   } else {
     recheck = 0;
+    loadAvailQual();
     root.querySelector('[data-check]').click();
   }
 }
 
-/* ---------- Where to watch, on setting up a series (GET /api/suggest/{tmdbId}) ---------- */
-// links: what TMDB's page links of the services installed, in its Stream, Free or Ads sections; brands: installed services
-// a Channel names, to find the series on by hand. Use fills the form's service and address: nothing is saved until it is.
-const SECTION = { stream: 'Stream', free: 'Free', ads: 'Free With Ads' };
-const regionName = new Intl.DisplayNames(['en'], { type: 'region' });
-const regionOf = () => S.config.tmdb_countries.map(c => regionName.of(c)).join(', ');
+/* ---------- Live availability across configured services (GET /api/series/{tvdb}/availability) ---------- */
 const initials = tag => svc(tag).split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase();
-// name: the service's own for one of several titles it lists (named_titles), told apart by it
-const watchRow = (tag, url, sub, name = '') => `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
-  <div><div class="t">${esc(svc(tag))}</div><div class="s">${name ? `${esc(name)} · ` : ''}${sub}</div></div><span class="trail"><button type="button"
-  class="btn sm" data-use="${esc(url)}" data-svc="${esc(tag)}" aria-label="Use ${esc(svc(tag))}${name ? `: ${esc(name)}` : ''}">Use</button></span></div>`;
-// W: the lookup's answer, null while it is asked, an Error when refused
-function whereToWatch(s, W) {
-  const region = esc(regionOf()), net = s.network ? `<div class="cell"><span>Network</span><span class="trail">${esc(s.network)}</span></div>` : '';
-  const rows = !W ? `${'<div class="cell" aria-hidden="true"><div><i class="sk"></i><i class="sk"></i></div></div>'.repeat(2)}
-    <span class="sr" role="status">Loading where to watch</span>`
-    : W instanceof Error ? `<div class="inline-err">${ic('alert')}<span>${esc(W.message)}</span></div>
-      <button type="button" class="cell go" data-look><span>Try Again</span>${ic('chev', 'chev')}</button>`
-    : !W.links.length && !W.brands.length ? `<div class="cell"><span class="quiet">No Service in ${region}</span></div>`
-    // needs_series_url: an episode's link (Crave's) whose series the server could not find: its address is left to paste
-    : W.links.map(l => watchRow(l.service, l.needs_series_url ? '' : l.url, `${esc((l.site || '').replace(/^www\./, ''))} · ${SECTION[l.section] || 'Stream'}`,
-      l.name)).join('')
-      + W.brands.map(tag => watchRow(tag, '', 'No link: find the series there')).join('');
-  return `<div class="sec"><h2 id="ww-h">Where to Watch</h2><button type="button" class="jump" data-region aria-label="Region: ${region}">${region}${ic('chev')}</button></div>
-    <div class="group">${net}${rows}</div>`;
+function seasonRange(nums) {
+  const n = [...new Set(nums.map(Number).filter(x => x > 0))].sort((a, b) => a - b), runs = [];
+  for (const x of n) { const r = runs.at(-1); r && x === r[1] + 1 ? r[1] = x : runs.push([x, x]); }
+  return runs.length ? `${n.length > 1 ? 'Seasons' : 'Season'} ${runs.map(([a, b]) => a === b ? a : `${a}–${b}`).join(', ')}` : '';
 }
-// Every country the server takes (any two capitals) that has a name, once: an old code (UK, DY) only as the one it became.
-// Those chosen first, a saved old code as the one it became; Save is off with none chosen.
-const canon = c => Intl.getCanonicalLocales(`und-${c}`)[0].slice(4);
-const current = c => canon(c) === c && !/^(EU|EZ|UN|QO|XA|XB|ZZ)$/.test(c);
-function regionSheet(done) {
-  const all = [], A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', on = [...new Set(S.config.tmdb_countries.map(canon))];
-  for (const a of A) for (const b of A) { const c = a + b, n = regionName.of(c); if (n !== c && current(c)) all.push([c, n]); }
-  on.forEach(c => all.some(([x]) => x === c) || all.push([c, regionName.of(c)]));  // one the list leaves out stays chosen
-  all.sort((x, y) => x[1].localeCompare(y[1]));
-  const row = ([c, n]) => `<label class="cell lead"><input class="tick" type="checkbox" value="${c}" ${on.includes(c) ? 'checked' : ''}><span>${esc(n)}</span></label>`;
-  const chosen = all.filter(([c]) => on.includes(c));
-  const d = sheet('Region', `<div class="regfind"><input class="field" type="search" aria-label="Find a Country" placeholder="Find a Country" autocomplete="off"></div>
-    ${chosen.length ? `<h3 class="subh" id="rg-on">Chosen</h3><div class="group" role="group" aria-labelledby="rg-on">${chosen.map(row).join('')}</div>` : ''}
-    <h3 class="subh" id="rg-all">All Countries</h3><div class="group" role="group" aria-labelledby="rg-all" data-regions>${all.filter(([c]) => !on.includes(c))
-    .map(row).join('')}</div>`, { action: 'Save', submit: async form => {
-    S.config = await save(S.config, 'tmdb_countries', [...form.querySelectorAll('.tick:checked')].map(x => x.value));
-  } });
-  const form = d.querySelector('form');
-  form.addEventListener('keydown', e => e.key === 'Enter' && e.target.type === 'search' && e.preventDefault());  // finds: never Save
-  form.addEventListener('input', e => {
-    const q = e.target.type === 'search' && e.target.value.trim().toLowerCase();
-    if (q !== false) form.querySelectorAll('[data-regions] label').forEach(l => { l.hidden = !!q && !l.textContent.toLowerCase().includes(q); });
-    else form.querySelector('.bar-h .primary').disabled = !form.querySelector('.tick:checked');
-  });
-  d.addEventListener('close', () => d.returnValue === 'ok' && done(), { once: true });
+function bestVideo(seasons) {
+  const qs = Object.values(seasons || {}).map(x => x?.quality).filter(q => q?.video);
+  qs.sort((a, b) => (a.step ?? 999) - (b.step ?? 999) || (b.height || 0) - (a.height || 0));
+  return qs[0]?.video || '';
+}
+function availBlock(s, A, st) {
+  const attached = new Set(st.sources.map(x => x.service));
+  const shown = A && !(A instanceof Error) ? (A.services || []).filter(r => ['found', 'needs_auth', 'error'].includes(r.status)) : [];
+  const row = r => {
+    const tag = r.service, name = r.name || svc(tag);
+    if (r.status === 'needs_auth') return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
+      <div><div class="t">${esc(name)}</div><div class="s">Sign in required</div></div><span class="trail"><a class="btn sm" data-signin
+      href="#/services?signin=${encodeURIComponent(tag)}&return=${encodeURIComponent(`#/series/${s.tvdbId}/setup`)}">Sign In</a></span></div>`;
+    if (r.status === 'error') return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
+      <div><div class="t">${esc(name)}</div><div class="s bad">${esc(r.error || 'Check failed')}</div></div><span></span></div>`;
+    const on = attached.has(tag), sub = [seasonRange(Object.keys(r.seasons || {})), bestVideo(r.seasons)].filter(Boolean).join(' · ');
+    return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span><div><div class="t">${esc(name)}${
+      r.label ? ` <span class="qpill">${esc(r.label)}</span>` : ''}</div><div class="s">${esc(sub)}</div></div><span class="trail"><button type="button"
+      class="btn sm" data-toggle-src="${esc(tag)}" data-url="${esc(r.url || '')}" aria-pressed="${on}" aria-label="${on ? 'Added' : 'Add'} ${esc(name)}">${
+      on ? `${ic('check')}Added` : 'Add'}</button></span></div>`;
+  };
+  const rows = !A ? `${'<div class="cell" aria-hidden="true"><div><i class="sk"></i><i class="sk"></i></div></div>'.repeat(2)}
+    <span class="sr" role="status">Checking configured services</span>`
+    : A instanceof Error ? `<div class="inline-err">${ic('alert')}<span>${esc(A.message)}</span></div>
+      <button type="button" class="cell go" data-look><span>Try Again</span>${ic('chev', 'chev')}</button>`
+    : !shown.length ? '<div class="cell"><span class="quiet">No Configured Services Found</span></div>'
+    : shown.map(row).join('');
+  return `<div class="sec"><h2 id="av-h">Available On</h2><button type="button" class="btn sm" data-refresh-avail ${!A ? 'disabled' : ''}>${
+    ic('sync')}Refresh</button></div><div class="group">${rows}</div>`;
+}
+function seasonPlan(A, st) {
+  if (!A || A instanceof Error) return '';
+  const foundCount = (A.services || []).filter(r => r.status === 'found').length;
+  if (st.sources.length < 2 && foundCount < 2) return '';
+  const raw = A.winners || A.configured_winners || {};
+  const attached = st.sources.length >= 2 ? new Set(st.sources.map(x => x.service)) : null;
+  const nums = Object.keys(raw).map(Number).filter(n => n > 0).sort((a, b) => a - b), groups = [];
+  for (const n of nums) {
+    const entry = raw[String(n)];
+    const w = attached ? [entry, ...(entry?.alternatives || [])].find(c => c && attached.has(c.service)) : entry;
+    if (!w?.service) continue;
+    const last = groups.at(-1), name = w.name || svc(w.service), video = w.video || '';
+    if (last && n === last.to + 1 && w.service === last.service && video === last.video) last.to = n;
+    else groups.push({ from: n, to: n, service: w.service, name, video });
+  }
+  if (!groups.length) return '';
+  return `<div class="sec"><h2 id="sp-h">Season Plan</h2></div><div class="group">${groups.map(g => {
+    const range = g.from === g.to ? `Season ${g.from}` : `Seasons ${g.from}–${g.to}`;
+    return `<div class="cell"><div class="t">${esc(range)}: ${esc(g.name)}${g.video ? ` · ${esc(g.video)}` : ''}</div></div>`;
+  }).join('')}</div>`;
 }
 
 /* ---------- Set up a series in four steps: its service, its page there, what the service lists, then managing it ---------- */
 const URLISH = /^https?:\/\//i;
+const SRC_OWN = ['service', 'title', 'service_options', 'season_map', 'season_offset', 'season_offset_from',
+  'episode_offset', 'episode_map', 'season_pages', 'programmes', 'programme_map', 'fallback_profiles', 'ladder'];
+const pickSrc = o => Object.fromEntries(SRC_OWN.filter(k => {
+  const v = o?.[k];
+  return v != null && v !== '' && v !== false && (typeof v !== 'object' || Object.keys(v).length > 0);
+}).map(k => [k, structuredClone(o[k])]));
 function setUp(root, s, u) {
-  const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, results: null, probe: null, numbering: '', map: '' };
+  const hadFallback = !u?.sources?.length && !!(u?.fallback?.service && u?.fallback?.title);
+  const initSources = u?.sources?.length ? u.sources.map(x => structuredClone(x))
+    : u?.service && u?.title ? [pickSrc(u), ...(hadFallback
+      && (u.fallback.service !== u.service || u.fallback.title !== u.title) ? [pickSrc(u.fallback)] : [])] : [];
+  const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, sources: initSources,
+    priority: [...(u?.service_priority || [])], results: null, probe: null, numbering: '', map: '', avail: null,
+    prioDirty: false, srcDirty: false };
   const kept = `ds:setup:${s.tvdbId}`;  // the form as it was when Sign In left for Services, which returns here
   try {
     const b = JSON.parse(sessionStorage.getItem(kept));
     if (typeof b?.service === 'string' && typeof b.title === 'string') st.service = b.service, st.title = b.title;
+    if (Array.isArray(b?.sources)) st.sources = b.sources;
+    if (Array.isArray(b?.priority)) st.priority = b.priority;
+    if (b?.srcDirty) st.srcDirty = true;
     sessionStorage.removeItem(kept);
   } catch {}
   const where = home(s), checkable = () => !!(st.title.trim() || st.results?.length);
   // A search or a check is of the form as it was: once the form changes its answer is not waited for, and its button is as it was
   let drop = () => {};
   const answered = asking => Promise.race([asking.catch(e => e), new Promise(done => { drop = () => done(LATE); })]);
+  const origUrls = new Map(initSources.map(x => [x.service, x.title]));
+  const origUrl = tag => origUrls.get(tag) || '';
+  const dropMap = x => Object.fromEntries(Object.entries(x).filter(([k]) => k !== 'season_map'));
   // Another page or service: the old one's season map is not its, in a check as in a save (a check suggests the new one's)
   const moved = () => (st.service !== u?.service || st.title.trim() !== u?.title) && { season_map: {} };
   const idle = () => !root.querySelector('[aria-busy="true"]');  // one at a time: a check and a search would answer over each other
   // The sign-in its service waits on, or '': this server's own downloader's (a bare tag), which searches and checks; a worker's signs in on its machine
   const signIn = () => S.authentication?.[st.service]?.needs_user_action ? st.service : '';
   const on = () => esc(svc(st.service)), sec = (id, h) => `<div class="sec"><h2 id="${id}">${h}</h2></div>`;
+  const multi = () => (st.sources.length > 1 && !hadFallback) || (hadFallback && st.srcDirty)
+    || !!u?.sources?.length || st.priority.length > 0 || !!u?.service_priority?.length;
+  const canSave = () => !!st.probe || (st.sources.length > 1 && (!hadFallback || st.srcDirty))
+    || ((!!u?.sources?.length || (hadFallback && st.srcDirty)) && st.sources.length >= 1)
+    || (!!u && st.priority.length > 0 && st.sources.length >= 1);
   const match = (err = '') => field('title', 'Series', { value: st.title, err, attrs: 'autocomplete="off" spellcheck="false" placeholder="Title or URL"',
     trail: '<button class="btn sm">Search</button>' });
   paint(root, `${hero(s, null, u ? [`#/series/${s.tvdbId}`, s.title] : undefined)}<div class="cols"><div><section aria-labelledby="su-svc">
-    ${sec('su-svc', 'Choose Service')}<div data-svc></div></section>${s.tmdbId ? `<section aria-labelledby="ww-h" data-where>${whereToWatch(s, null)}</section>` : ''}</div>
+    ${sec('su-svc', 'Choose Service')}<div data-svc></div></section><section aria-labelledby="su-prio" data-prio hidden></section>
+    <section aria-labelledby="av-h" data-where>${availBlock(s, null, st)}</section><section aria-labelledby="sp-h" data-plan hidden></section></div>
     <div><section aria-labelledby="su-match" data-match>${sec('su-match', 'Match Series')}<form class="group" novalidate>${match()}</form><div data-results></div></section>
     <div data-ask></div><div data-review></div></div></div>`);
   more(root);
   const form = root.querySelector('form'), review = root.querySelector('[data-review]');
-  let looks = 0;  // the latest lookup wins: one asked again (Try Again, a new region) answers over an older one
-  const look = () => {
-    const mine = ++looks, at = root.querySelector('[data-where]');
-    fill(at, whereToWatch(s, null));
-    api(`/api/suggest/${s.tmdbId}?network=${encodeURIComponent(s.network || '')}`).catch(e => e)
-      .then(W => mine === looks && (fill(at, whereToWatch(s, W)), W instanceof Error && say(W.message)));
+  const drawAvail = () => {
+    fill(root.querySelector('[data-where]'), availBlock(s, st.avail, st));
+    const plan = root.querySelector('[data-plan]'), html = seasonPlan(st.avail, st);
+    plan.hidden = !html;
+    fill(plan, html);
   };
-  if (s.tmdbId) look();
+  let looks = 0;  // the latest lookup wins: one asked again (Try Again, Refresh, priority reorder) answers over an older one
+  const look = (refresh = false, preview = false) => {
+    const mine = ++looks, qs = new URLSearchParams();
+    if (refresh) qs.set('refresh', '1');
+    if (preview || st.prioDirty) qs.set('priority', st.priority.join(','));
+    if (!preview) { st.avail = null; drawAvail(); }
+    const base = `/api/series/${s.tvdbId}/availability`;
+    api(String(qs) ? `${base}?${qs}` : base).catch(e => e).then(A => {
+      if (mine !== looks || !root.isConnected) return;
+      st.avail = A;
+      drawAvail();
+      if (A instanceof Error) say(A.message);
+    });
+  };
+  look();
   // What Save keeps of the numbering: the map suggested, typed or as it was (another page or service: none), stamped with the episode
   // order Sonarr numbers in now (sync.py order_changed) unless episode numbering stays that set-up never showed: its order stays the one to check
   const typed = () => Object.entries(parseKV(st.map)), whole = kv => kv.every(x => /^\d+$/.test(x));
@@ -769,31 +832,45 @@ function setUp(root, s, u) {
     return { ...moved(), ...(map ? { season_map: map, ...(unseen ? {} : { sonarr_order: s.order }) } : {}) };
   };
   const pairs = () => Object.entries(st.probe?.season_map || {});
-  const summary = () => [['Service', on()], ['Series', esc(st.title.trim())],
-    ['Numbering', pairs().length && !st.numbering ? 'Not Chosen' : numbering({ ...u, service: st.service, ...numbered() }) || 'Same as Sonarr']]
-    .map(([k, v]) => `<div class="cell"><div><div class="t">${k}</div><div class="s ${k === 'Series' ? 'ell' : ''}">${v}</div></div></div>`).join('');
+  const summary = () => {
+    const rows = st.sources.length > 1
+      ? [['Services', esc(effectiveOrder(st.sources, st.priority).map(x => svc(x.service)).join(' · '))],
+        ...(st.probe ? [['Numbering', pairs().length && !st.numbering ? 'Not Chosen' : numbering({ ...u, service: st.service, ...numbered() }) || 'Same as Sonarr']] : [])]
+      : [['Service', on()], ['Series', esc(st.title.trim())],
+        ['Numbering', pairs().length && !st.numbering ? 'Not Chosen' : numbering({ ...u, service: st.service, ...numbered() }) || 'Same as Sonarr']];
+    return rows.map(([k, v]) => `<div class="cell"><div><div class="t">${k}</div><div class="s ${k === 'Series' ? 'ell' : ''}">${v}</div></div></div>`).join('');
+  };
   const choice = (v, t, sub = '') => `<label class="cell lead"><input class="tick" type="radio" name="numbering" value="${v}" ${st.numbering === v ? 'checked' : ''}>
     <div><div class="t">${t}</div>${sub && `<div class="s">${sub}</div>`}</div><span></span></label>`;
   const draw = () => {
-    const p = st.probe, R = st.results, k = signIn();
+    const p = st.probe, R = st.results, k = signIn(), ordered = effectiveOrder(st.sources, st.priority);
     fill(root.querySelector('[data-svc]'), `<div class="group"><button class="cell" type="button" data-pick><span class="t">Service</span><span class="trail">${st.service
       ? on() : 'Choose'}${ic('chev', 'chev')}</span></button></div>${!st.service ? '<div class="stack"><button class="btn primary block lg" type="button" data-pick>Choose Service</button></div>'
       : k ? `<div class="stack"><a class="btn primary block lg" data-signin href="#/services?signin=${encodeURIComponent(k)}&return=${encodeURIComponent(`#/series/${s.tvdbId}/setup`)}">
       Sign In to ${on()}</a></div>` : ''}`);
+    const prioEl = root.querySelector('[data-prio]');
+    prioEl.hidden = st.sources.length < 2;
+    fill(prioEl, st.sources.length < 2 ? '' : `<div class="sec"><h2 id="su-prio">Priority Order</h2>${st.priority.length
+      ? '<button type="button" class="btn sm" data-sp-reset>Use Default Order</button>' : ''}</div><div class="group">${ordered.map((src, i) =>
+      `<div class="cell lead prio-row"><span class="prio-n num" aria-hidden="true">${i + 1}</span><div><div class="t">${esc(svc(src.service))}</div>
+      <div class="s ell">${esc(String(src.title).replace(/^https?:\/\//, ''))}</div></div><div class="prio-a"><button type="button" class="icon-btn"
+      data-sp-mv="-1" data-i="${i}" aria-label="Move ${esc(svc(src.service))} Up" ${i ? '' : 'disabled'}>${ic('up', 'b')}</button><button type="button"
+      class="icon-btn" data-sp-mv="1" data-i="${i}" aria-label="Move ${esc(svc(src.service))} Down" ${i < ordered.length - 1 ? '' : 'disabled'}>${ic('up', 'b flip')}</button>
+      <button type="button" class="icon-btn" data-sp-rm="${esc(src.service)}" aria-label="Remove ${esc(svc(src.service))}">${ic('trash')}</button></div></div>`).join('')}</div>`);
     root.querySelector('[data-match]').hidden = !st.service || !!k;
     fill(root.querySelector('[data-results]'), `${!R ? '' : R.length ? `<fieldset class="group"><legend class="sr">Results</legend>${R.map(r =>
       `<label class="cell lead"><input class="tick" type="radio" name="pick" value="${esc(r.url || r.id)}" ${st.title === (r.url || r.id) ? 'checked' : ''}>
       <div><div class="t">${esc(r.title)}</div><div class="s clamp2">${esc([r.label, r.description].filter(Boolean).join(' · '))}</div></div><span></span></label>`)
       .join('')}</fieldset>` : `<p class="quiet">No Results for “${esc(st.query)}”</p>`}${!p && checkable()
-      ? '<div class="stack"><button class="btn primary block lg" type="button" data-check>Check Episodes</button></div>' : ''}`);
+      ? `<div class="stack"><button class="btn ${st.sources.length > 1 ? '' : 'primary '}block lg" type="button" data-check>Check Episodes</button></div>` : ''}`);
     const found = p?.titles.length ? `<div class="t">${listed(p.titles)}</div>` : `<div class="status warn">${glyph('warn', 'alert')}No Episodes Found</div>`;
-    fill(review, !p ? '' : `<section aria-labelledby="su-review">${sec('su-review', 'Review Episodes')}<div class="group"><div class="cell"><div>${found}
+    fill(review, !canSave() ? '' : `${p ? `<section aria-labelledby="su-review">${sec('su-review', 'Review Episodes')}<div class="group"><div class="cell"><div>${found}
       <div class="s">${esc(p.series || '')}</div></div>${p.titles.length ? `<div class="trail">${glyph('ok', 'check')}<span class="sr">Found</span></div>` : ''}</div></div>
       ${pairs().length ? `<fieldset class="group" data-numbering><legend class="subh">Numbering</legend>${choice('suggested', 'Use Suggested Numbering',
         pairs().map(([a, b]) => `Sonarr season ${esc(a)} is season ${esc(b)} on ${on()}`).join('<br>'))}
       ${choice('original', 'Keep Original Numbering', numbering({ ...u, service: st.service, ...moved() }) || 'Same as Sonarr')}${choice('edit', 'Edit Numbering')}</fieldset>
       <div class="group" data-edit ${st.numbering === 'edit' ? '' : 'hidden'}>${field('season_map', 'Season Map (sonarr: service)', { type: 'textarea', value: st.map })}</div>` : ''}
-      </section><section aria-labelledby="su-start">${sec('su-start', 'Start Managing')}<div class="group" data-summary>${summary()}</div>
+      </section>` : ''}<section aria-labelledby="su-start">${sec('su-start', 'Start Managing')}<div class="group" data-summary>${summary()}</div>
       <div class="stack"><button class="btn primary block lg" type="button" data-save>${u ? 'Save' : 'Start Managing'}</button></div></section>`);
   };
   const changed = () => { st.probe = null; draw(); };  // a check is of the service and page it asked about
@@ -833,12 +910,27 @@ function setUp(root, s, u) {
     drop();
     const could = checkable();
     st.title = form.querySelector('input').value;
+    const mine = st.sources.find(x => x.service === st.service);
+    if (mine) mine.title = st.title.trim();
     if (st.probe || could !== checkable()) changed();  // else the results stay as drawn: a redraw would take focus off the one picked
     if (pick) root.querySelector('[name="pick"]:checked').focus(), root.querySelector('[data-check]').scrollIntoView({ block: 'nearest' });
   });
+  const removeSource = tag => {
+    st.sources = st.sources.filter(x => x.service !== tag);
+    st.priority = st.priority.filter(x => x !== tag);
+    st.srcDirty = true;
+    if (st.service === tag) {
+      const next = effectiveOrder(st.sources, st.priority)[0];
+      st.service = next?.service || '', st.title = form.querySelector('input').value = next?.title || s.title;
+    }
+    st.results = null, drop(), changed(), drawAvail();
+    say(`${svc(tag)} removed`);
+  };
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
-    if (e.target.closest('[data-signin]')) try { sessionStorage.setItem(kept, JSON.stringify({ service: st.service, title: st.title })); } catch {}
+    if (e.target.closest('[data-signin]')) try {
+      sessionStorage.setItem(kept, JSON.stringify({ service: st.service, title: st.title, sources: st.sources, priority: st.priority, srcDirty: st.srcDirty }));
+    } catch {}
     if (t?.matches('[data-pick]')) {
       const list = [...S.services].sort((a, b) => svc(a).localeCompare(svc(b))).map(tag => `<button class="cell" type="button"
         aria-pressed="${tag === st.service}" data-close value="${esc(tag)}"><span>${esc(svc(tag))}</span><span class="trail">${tag === st.service
@@ -847,22 +939,54 @@ function setUp(root, s, u) {
         : `<p class="fnote bad">${ic('alert')}${esc(S.downloader_error)}</p>`);  // Downloader down: why it lists none
       d.addEventListener('close', () => {
         if (!d.returnValue || d.returnValue === st.service) return;
-        st.service = d.returnValue, st.results = null, drop(), changed();
+        st.service = d.returnValue, st.results = null, drop();
+        if (st.sources.length === 1) st.sources[0] = { service: st.service, title: st.title.trim() };
+        changed(), drawAvail();
         setTimeout(named);  // once a search given up has let go of its button: idle() would drop this one
       }, { once: true });
     }
     if (t?.matches('[data-look]')) look();
-    if (t?.matches('[data-region]')) regionSheet(() => { look(); say(`Region: ${regionOf()}`); root.querySelector('[data-region]').focus(); });
-    if (t?.matches('[data-use]')) {  // as picked and typed: a search or check under way is of the form as it was
-      const input = form.querySelector('input'), url = t.dataset.use, name = svc(t.dataset.svc);
-      st.service = t.dataset.svc, st.title = input.value = url, st.results = null, drop(), unmark(input), changed();
-      input.focus();
-      say(url ? `Series URL from ${name}` : `${name}: paste the series’ address from it`);
+    if (t?.matches('[data-refresh-avail]')) look(true);
+    if (t?.dataset.toggleSrc) {
+      const tag = t.dataset.toggleSrc, url = t.dataset.url || '', input = form.querySelector('input');
+      if (st.sources.some(x => x.service === tag)) return removeSource(tag);
+      if (!st.sources.length && st.service && URLISH.test(st.title.trim()) && st.service !== tag) st.sources.push({ service: st.service, title: st.title.trim() });
+      const first = !st.sources.length;
+      st.sources.push({ service: tag, title: url });
+      st.srcDirty = true;
+      if (st.priority.length && !st.priority.includes(tag)) st.priority.push(tag);
+      if (first) {
+        st.service = tag, st.title = input.value = url, st.results = null, drop(), unmark(input), changed();
+        input.focus();
+      } else { drop(); draw(); }
+      drawAvail();
+      say(`${svc(tag)} added`);
     }
+    if (t?.dataset.spMv) {
+      const tags = effectiveOrder(st.sources, st.priority).map(x => x.service), k = +t.dataset.i, j = k + +t.dataset.spMv;
+      if (j >= 0 && j < tags.length) {
+        const tag = tags[k];
+        [tags[k], tags[j]] = [tags[j], tags[k]];
+        st.priority = tags, st.prioDirty = true, st.srcDirty = true;
+        draw();
+        root.querySelector(`[data-sp-mv="${t.dataset.spMv}"][data-i="${j}"]:not(:disabled), [data-sp-mv][data-i="${j}"]:not(:disabled)`)?.focus();
+        say(`${svc(tag)} moved to ${j + 1}`);
+        look(false, true);
+      }
+    }
+    if (t?.matches('[data-sp-reset]')) {
+      st.priority = [], st.prioDirty = true;
+      draw();
+      say('Using default order');
+      look(false, true);
+    }
+    if (t?.dataset.spRm) removeSource(t.dataset.spRm);
     if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
       unoops(t.parentElement);
-      const show = { ...u, service: st.service, title: st.title.trim(), ...moved() };
-      const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages({ ...u, service: st.service }).map(p => p.service), 'Listing episodes');
+      const probeSrcs = st.sources.map(x => x.title !== origUrl(x.service) ? dropMap(x) : x);
+      const show = { ...u, service: st.service, title: st.title.trim(), ...moved(),
+        ...(multi() ? { sources: probeSrcs, service_priority: st.priority, ...(hadFallback && st.srcDirty ? { fallback: null } : {}) } : {}) };
+      const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages(show).map(p => p.service), 'Listing episodes');
       const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, savedTvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }))
         .finally(stop);
       if (p === LATE) return LATE;
@@ -879,9 +1003,29 @@ function setUp(root, s, u) {
       if (set && !st.numbering) return oops(set, 'Choose how its seasons are numbered'), set.querySelector('input').focus();  // nothing saved until then
       const edit = root.querySelector('[data-edit]');
       if (st.numbering === 'edit' && !fits()) return oops(edit, 'Write each season as sonarr: service, such as 1: 2'), edit.querySelector('textarea').focus();
-      const hour = st.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
-      saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbered(), ...hour }, u ? 'Saved' : `Managing ${s.title}`,
-        `#/series/${s.tvdbId}`, true);
+      if (!multi()) {
+        const hour = st.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
+        return saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbered(), ...hour }, u ? 'Saved' : `Managing ${s.title}`,
+          `#/series/${s.tvdbId}`, true);
+      }
+      const ordered = effectiveOrder(st.sources, st.priority), primary = ordered[0] || { service: st.service, title: st.title.trim() };
+      const hour = primary.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
+      const survMoved = st.sources.length === 1 && primary.title !== origUrl(primary.service);
+      const num = st.probe && (st.numbering === 'suggested' || st.numbering === 'edit') ? numbered()
+        : st.probe && (!st.sources.length || survMoved) ? { season_map: {} } : {};
+      const surv = num.season_map ? (Object.keys(num.season_map).length ? { ...primary, season_map: num.season_map } : dropMap(primary)) : primary;
+      const topOwn = st.sources.length === 1 ? {
+        service_options: surv.service_options || {}, season_map: surv.season_map || {}, season_offset: surv.season_offset || 0,
+        season_offset_from: surv.season_offset_from || 1, episode_offset: surv.episode_offset || 0, episode_map: surv.episode_map || {},
+        season_pages: surv.season_pages || {}, programmes: !!surv.programmes, programme_map: surv.programme_map || {},
+        fallback_profiles: surv.fallback_profiles || '', ...(surv.ladder ? { ladder: surv.ladder } : {}),
+      } : {};
+      const cleanSrcs = st.sources.map(x => x.title !== origUrl(x.service) ? dropMap(x) : x);
+      const hasOwn = cleanSrcs.length === 1 && Object.keys(surv).some(k => k !== 'service' && k !== 'title');
+      const saveSources = cleanSrcs.length > 1 ? cleanSrcs : cleanSrcs.length === 1 && hasOwn ? [surv] : [];
+      const edits = { service: surv.service, title: surv.title, ...topOwn, sources: saveSources, service_priority: st.priority,
+        ...(hadFallback && st.srcDirty ? { fallback: null } : {}), ...num, ...hour };
+      saved(t, s.tvdbId, edits, u ? 'Saved' : `Managing ${s.title}`, `#/series/${s.tvdbId}`, true);
     }
   });
 }
@@ -898,9 +1042,12 @@ function episodes(root, s, u, watch) {
   const qt = qualityTracker(root, s, u, where, () => probeData, p => { probeData = p; }, () => eps, () => refresh(), { probeIfMissing: true });
   function row(e) {
     const t = trail(e, cards, sent), f = e.hasFile && fullFile(e.file), up = !t && e.hasFile && U?.items.find(i => i.episodeId === e.id && !i.running);
+    const upTxt = up && (up.upgrade_reason === 'service'
+      ? `${up.current_service ? `${svc(up.current_service)} → ` : ''}${svc(up.service)} (${up.better})`
+      : `${up.file} → ${up.better}${up.service ? ` · ${svc(up.service)}` : ''}`);
     const av = up ? { kind: 'none', text: '' } : epAvail(probeData, e, u, qt.checking, qt.trusty());
-    const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${up ? `<div class="up">${ic('up')}<span>${esc(up.file)} → ${
-      esc(up.better)}</span></div>` : ''}${f ? `<div class="qmeta">${esc(f)}</div>` : ''}${availLine(av)}</div>`;
+    const body = `${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${upTxt ? `<div class="up">${ic('up')}<span>${
+      esc(upTxt)}</span></div>` : ''}${f ? `<div class="qmeta">${esc(f)}</div>` : ''}${availLine(av)}</div>`;
     if (t) return `<div class="ep"><span></span>${body}<div class="trail">${t}</div></div>`;
     if (up) return `<label class="ep pick upg"><input class="tick" type="checkbox" value="${e.id}" data-kind="up">${body}<span></span></label>`;
     if (f) return `<label class="ep pick disk"><input class="tick" type="checkbox" value="${e.id}" data-kind="disk">${body}<span></span></label>`;
@@ -979,8 +1126,9 @@ function episodes(root, s, u, watch) {
       const disk = Object.fromEntries((eps || []).filter(e => e.episodeFileId && sel.disk.includes(e.id)).map(e => [e.id, e.episodeFileId]));
       const w = v === 'Review' ? 'Download' : v;  // anything but missing episodes replaces a file on disk, an upgrade too: confirmed first
       if (v !== 'Download' && !await confirmed(`${w} ${plural(n, 'Episode', 'Episodes')}?`, w, text)) return;
-      download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => disk }],
-        [sel.up, { sonarr: where.sonarr, replace: true, files: () => up }]], t, sent, refresh);
+      const upAsks = [...Map.groupBy(sel.up, id => U?.items.find(i => i.episodeId === id)?.service || '').entries()]
+        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, files: () => up, ...(service ? { service } : {}) }]);
+      download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => disk }], ...upAsks], t, sent, refresh);
     }
   });
 }

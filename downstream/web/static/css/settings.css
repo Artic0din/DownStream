@@ -10,3 +10,6 @@
 /* narrow: the full-width Save floats over the form, in the tab bar's place, only once there is something to save */
 @container app (width < 800px) { .savebar .btn { width: 100%; } .savebar .btn:disabled { visibility: hidden; } .app:has(.savebar .btn:not(:disabled)) .tabbar { display: none; } }
 @container app (min-width: 800px) { .savebar { bottom: var(--s5); } }
+.prio-n { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--control-2); font: 700 var(--t-cap)/1 var(--font); }
+.prio-row:first-child .prio-n { background: var(--control); color: var(--on-control); }
+.prio-a { display: flex; gap: var(--s1); } .prio-a .flip { transform: scaleY(-1); }
