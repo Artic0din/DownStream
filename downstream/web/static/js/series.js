@@ -66,8 +66,8 @@ export async function ask(ids, { sonarr = '', retry = false, replace = false, fi
 export const logo = (s, tag, art = true) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${art && s.clearlogo ? img(s.clearlogo, s.title)
   : `<span class="tt ${[...s.title].length > 24 ? 'long' : ''}">${esc(s.title)}</span>`}</${tag}>`;
 const NUMBERING = ['season_map', 'season_offset', 'season_offset_from', 'episode_offset', 'episode_map'];
-export const held = (s, u = S.config.series[s.tvdbId]) => !!u?.sonarr_order && (s.order || 'official') !== u.sonarr_order
-  && NUMBERING.some(k => u[k] && (typeof u[k] !== 'object' || Object.keys(u[k]).length));
+const hasNum = o => NUMBERING.some(k => o?.[k] && (typeof o[k] !== 'object' || Object.keys(o[k]).length));
+export const held = (s, u = S.config.series[s.tvdbId]) => !!u?.sonarr_order && (s.order || 'official') !== u.sonarr_order && (hasNum(u) || (u.sources || []).some(hasNum));
 const proper = n => n === n.toUpperCase() ? n : n[0].toLowerCase() + n.slice(1);
 export const orderName = (s, t) => s.orders?.[t] ? `${proper(s.orders[t])} order` : t === 'official' ? 'aired order' : `${t} order`;
 export const unmonitored = s => s.monitored === false;

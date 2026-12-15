@@ -2518,3 +2518,44 @@ def test_multi_source_programmes_resolves_per_source_and_falls_through_on_unmatc
     rc = sync.sync(config, {}, [_episode(101, 1, 1)], manual=True)
     assert rc == 0
     assert downloaded == [("STAN", "https://www.stan.com.au/watch/fbi", "S01E01")]
+
+
+def test_ladder_stamp_includes_effective_source_ladder_steps(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    show = {
+        "ladder": "4K, then 1080p",
+        "sources": [
+            {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+            {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi", "ladder": "CustomStan"},
+        ],
+    }
+    lad_4k = next(lad for lad in sync.BUILTIN_LADDERS if lad["name"] == "4K, then 1080p")
+    cfg_before = {
+        "settings": {"service_priority": ["ATVP", "STAN"]},
+        "quality_ladders": [
+            *sync.BUILTIN_LADDERS,
+            {"name": "CustomStan", "steps": [{"codec": "", "range": "DV", "min": 2160, "max": 0}]},
+        ],
+    }
+    cfg_after = {
+        "settings": {"service_priority": ["ATVP", "STAN"]},
+        "quality_ladders": [
+            *sync.BUILTIN_LADDERS,
+            {"name": "CustomStan", "steps": [{"codec": "", "range": "SDR", "min": 720, "max": 720}]},
+        ],
+    }
+    assert sync.ladder_stamp(lad_4k, show, cfg_before) != sync.ladder_stamp(lad_4k, show, cfg_after)
+
+
+def test_order_changed_checks_source_owned_numbering(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    show = {
+        "sonarr_order": "official",
+        "sources": [
+            {"service": "ATVP", "title": "https://tv.apple.com/show/fbi", "season_map": {1: 2}},
+            {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+        ],
+    }
+    serie = {"title": "FBI", "seasonType": "dvd"}
+    reason = sync.order_changed(show, serie)
+    assert "dvd order" in reason and "aired order" in reason

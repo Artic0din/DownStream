@@ -6677,8 +6677,8 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
         return ""
     hybrid = any(step.get("range") == "HYBRID" for step in ladder["steps"])
     if isinstance(show.get("sources"), (list, tuple)) and (ordered := sources.ordered_sources(show, config)):
-        dv = hybrid and (any(generate_dv_of(src, config) for src in ordered) if generate_dv is None else generate_dv)
         source_sig = []
+        any_hybrid = hybrid
         for src in ordered:
             src_backend = configured_worker_for_service(src["service"], config) or (
                 ((config.get("service_defaults") or {}).get(src["service"]) or {}).get("backend") or ""
@@ -6689,6 +6689,14 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
                 sort_keys=True,
                 default=str,
             )
+            eff_lad = ladder_of(src, config)
+            if eff_lad is not None and any(step.get("range") == "HYBRID" for step in eff_lad["steps"]):
+                any_hybrid = True
+            src_lad_sig: object = (
+                [eff_lad["name"], eff_lad["steps"]]
+                if eff_lad is not None
+                else ["off", json.dumps(stacked(src, config)[0], sort_keys=True, default=str)]
+            )
             source_sig.append(
                 [
                     src["service"],
@@ -6696,9 +6704,12 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
                     src_backend,
                     src_numbering,
                     src_pages,
-                    str(src.get("ladder") or ""),
+                    src_lad_sig,
                 ]
             )
+        dv = any_hybrid and (
+            any(generate_dv_of(src, config) for src in ordered) if generate_dv is None else generate_dv
+        )
         judged = [
             ladder["name"],
             ladder["steps"],
@@ -11658,7 +11669,11 @@ def order_changed(show: dict, serie: dict) -> str:
     """Why a series' numbering may be wrong now: set for one episode order in Sonarr 5 (aired, DVD, Netflix…), Sonarr
     now numbers it in another. Empty when it has no numbering of its own, or the order is the one it was set for."""
     was = show.get("sonarr_order")
-    if not was or not any(show.get(k) for k in FALLBACK_NUMBERING):
+    has_numbering = any(show.get(k) for k in FALLBACK_NUMBERING) or any(
+        isinstance(src, Mapping) and any(src.get(k) for k in sources.SOURCE_NUMBERING_KEYS)
+        for src in (show.get("sources") or ())
+    )
+    if not was or not has_numbering:
         return ""
     now = str(serie.get("seasonType") or "official")
     if now == was:
