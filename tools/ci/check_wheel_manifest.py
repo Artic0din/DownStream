@@ -8,24 +8,12 @@ import sys
 import zipfile
 from pathlib import Path
 
-EXPECTED_SERVICES = frozenset(
-    {
-        "AMZN",
-        "ATVP",
-        "AUBC",
-        "BINGE",
-        "DSNP",
-        "HAYU",
-        "HMAX",
-        "NF",
-        "NINE",
-        "PMTP",
-        "SBS",
-        "SEVEN",
-        "STAN",
-        "TEN",
-    }
-)
+try:
+    from tools.ci.constants import EXPECTED_SERVICES
+except ModuleNotFoundError:
+    from constants import EXPECTED_SERVICES  # type: ignore[import-not-found,no-redef]
+
+_EXPECTED_SERVICE_SET = frozenset(EXPECTED_SERVICES)
 
 REQUIRED_FILES = (
     "downstream/__init__.py",
@@ -67,7 +55,7 @@ def check_wheel(wheel_path: Path) -> list[str]:
         and parts[1] == "services"
         and not parts[2].startswith("_")
     }
-    if discovered_service_dirs != EXPECTED_SERVICES:
+    if discovered_service_dirs != _EXPECTED_SERVICE_SET:
         errors.append(
             f"Unexpected service directories in wheel: got {sorted(discovered_service_dirs)}, "
             f"expected {sorted(EXPECTED_SERVICES)}"
@@ -112,7 +100,10 @@ def main() -> int:
 
     with zipfile.ZipFile(wheel_path) as zf:
         total = len(zf.namelist())
-    print(f"OK: {wheel_path.name} ({total} files, 14 services with config.yaml, static assets + CHANGELOG.md, 0 leaks)")
+    print(
+        f"OK: {wheel_path.name} ({total} files, {len(EXPECTED_SERVICES)} services with config.yaml, "
+        "static assets + CHANGELOG.md, 0 leaks)"
+    )
     return 0
 
 

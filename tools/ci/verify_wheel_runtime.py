@@ -29,22 +29,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-EXPECTED_SERVICES = [
-    "AMZN",
-    "ATVP",
-    "AUBC",
-    "BINGE",
-    "DSNP",
-    "HAYU",
-    "HMAX",
-    "NF",
-    "NINE",
-    "PMTP",
-    "SBS",
-    "SEVEN",
-    "STAN",
-    "TEN",
-]
+try:
+    from tools.ci.constants import EXPECTED_SERVICES
+except ModuleNotFoundError:
+    from constants import EXPECTED_SERVICES  # type: ignore[import-not-found,no-redef]
 
 DISCOVERY_AND_OVERRIDE_SCRIPT = """
 import importlib
@@ -232,6 +220,65 @@ def wait_for_server(base_url: str, proc: subprocess.Popen[str], timeout: float =
     raise RuntimeError(f"Timed out waiting for {base_url}: {last_err}")
 
 
+def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a child server and its descendants safely on both POSIX and Windows."""
+    if os.name == "nt" or not hasattr(os, "killpg"):
+        if proc.poll() is not None:
+            return
+        try:
+            subprocess.run(  # nosec B603 B607 - Windows process-tree cleanup in CI helper
+                ["taskkill", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            proc.wait(timeout=10)
+            return
+        except subprocess.TimeoutExpired:
+            try:
+                subprocess.run(  # nosec B603 B607 - Windows process-tree cleanup in CI helper
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+        return
+    # With start_new_session=True, proc.pid is the process group ID even after the parent exits,
+    # so we still clean up any surviving descendants in that group.
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        pgid = proc.pid
+    if proc.poll() is None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if proc.poll() is None:
+        proc.wait(timeout=5)
+
+
 def verify_wheel(wheel_path: Path, python_version: str = "3.13") -> None:
     wheel_path = wheel_path.resolve()
     if not wheel_path.is_file():
@@ -396,6 +443,9 @@ def verify_wheel(wheel_path: Path, python_version: str = "3.13") -> None:
             "HOST": "127.0.0.1",
             "PORT": str(port),
         }
+        popen_kwargs: dict[str, object] = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        )
         proc = subprocess.Popen(
             [str(downstream_cli)],
             cwd=empty_cwd,
@@ -403,7 +453,7 @@ def verify_wheel(wheel_path: Path, python_version: str = "3.13") -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            start_new_session=True,
+            **popen_kwargs,  # type: ignore[arg-type]
         )
         try:
             base_url = f"http://127.0.0.1:{port}"
@@ -510,19 +560,7 @@ def verify_wheel(wheel_path: Path, python_version: str = "3.13") -> None:
                 f"zero_serve_subprocesses=True)"
             )
         finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    proc.wait(timeout=5)
+            terminate_process_tree(proc)
 
         after_snapshot = snapshot_tree(site_packages)
         assert before_snapshot == after_snapshot, (

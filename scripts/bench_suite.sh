@@ -16,6 +16,15 @@ OUT="$OUT_DIR/$(hostname)_${STAMP}.txt"
 # tee everything (stdout+stderr) to the report so tables land in the file too
 exec > >(tee "$OUT") 2>&1
 
+LIVE=0
+if [[ "${1:-}" == "--live" ]]; then
+  LIVE=1
+fi
+UV_RUN=(uv run)
+if [[ "$LIVE" == "0" ]]; then
+  UV_RUN=(uv run --offline)
+fi
+
 echo "# downstream downloader benchmark"
 echo "host:   $(hostname)"
 echo "date:   $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
@@ -23,10 +32,10 @@ echo "git:    $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)
 echo "cpu:    $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//') ($(nproc) threads)"
 echo "mem:    $(free -h --si 2>/dev/null | awk '/^Mem:/{print $2}')"
 echo "os:     $(uname -sr)"
-echo "python: $(uv run python -V 2>&1)"
+echo "python: $("${UV_RUN[@]}" python -V 2>&1)"
 echo "mode:   ${1:-offline}"
 
-run() { echo; echo "==================== $* ===================="; uv run python "$@"; }
+run() { echo; echo "==================== $* ===================="; "${UV_RUN[@]}" python "$@"; }
 
 # link baseline: establishes the max line speed so downloader numbers can be read
 # against it (e.g. "2Gbe -> ~1900 Mbps expected ceiling"). Uses whatever CLI exists.
@@ -52,16 +61,20 @@ speedtest_baseline() {
   echo; echo "==================== speedtest baseline ===================="
   if command -v speedtest >/dev/null 2>&1; then
     speedtest --accept-license --accept-gdpr 2>&1 || echo "speedtest failed"
-  elif command -v npx >/dev/null 2>&1; then
-    # Netflix fast.com; download + upload + latency + server, clean when piped
-    npx --yes fast-cli --upload --verbose 2>&1 || echo "npx fast-cli failed"
+  elif command -v fast >/dev/null 2>&1; then
+    # Netflix fast.com (preinstalled fast-cli only; never download unpinned packages via npx)
+    fast --upload --verbose 2>&1 || echo "fast failed"
   elif command -v speedtest-cli >/dev/null 2>&1; then
     speedtest-cli --simple 2>&1 || echo "speedtest-cli failed"
   else
-    echo "no speedtest CLI found (install Ookla 'speedtest', have npx, or 'pipx install speedtest-cli') - skipping"
+    echo "no speedtest CLI found (install Ookla 'speedtest', 'fast-cli', or 'pipx install speedtest-cli') - skipping"
   fi
 }
-speedtest_baseline
+if [[ "${1:-}" == "--live" ]]; then
+  speedtest_baseline
+else
+  echo; echo "==================== speedtest baseline (skipped in offline mode) ===================="
+fi
 
 # 1. Synthetic downloader benchmark (offline, deterministic)
 run scripts/bench_downloader.py --segments 64 --workers 1,2,4,8,16 --runs 3
@@ -98,15 +111,15 @@ run scripts/bench_downloader.py --fault-tail-slow 2 --fast-timeouts --adaptive -
 run scripts/bench_downloader.py --segments 32 --workers 8 --impersonate Chrome131 || true
 
 # 6. Leak regression tests (locked handles / leaked workers; unlink checks bite on Windows)
-echo; echo "==================== pytest tests/test_downloader_leaks.py ===================="
-uv run pytest tests/test_downloader_leaks.py -q || echo "(pytest failed or missing - run 'uv sync' to install dev deps)"
+echo; echo "==================== pytest tests/downloader/test_downloader_leaks.py ===================="
+"${UV_RUN[@]}" pytest tests/downloader/test_downloader_leaks.py -q || echo "(pytest failed or missing - run 'uv sync' to install dev deps)"
 
 # 6b. Low-core variant: pin to two cores to emulate a small box, so the python-overhead
 # ceiling and one fault profile can be read against the full-core numbers above. taskset is
 # util-linux (Linux only); skipped cleanly elsewhere.
 if command -v taskset >/dev/null 2>&1 && taskset -c 0-1 true 2>/dev/null; then
   echo; echo "==================== low-core variant (taskset -c 0-1, 2 cores) ===================="
-  run_lowcore() { echo; echo "-------------------- taskset -c 0-1 $* --------------------"; taskset -c 0-1 uv run python "$@"; }
+  run_lowcore() { echo; echo "-------------------- taskset -c 0-1 $* --------------------"; taskset -c 0-1 "${UV_RUN[@]}" python "$@"; }
   run_lowcore scripts/bench_downloader.py --fault-profile loopback --segments 64 --workers 8,16 --runs 3
   run_lowcore scripts/bench_downloader.py --fault-profile rate-limit --segments 32 --workers 8
 else

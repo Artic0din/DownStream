@@ -22,6 +22,7 @@ from downstream.web.files import (
     check_full_path,
     exclusive_file_lock,
     file_stamp,
+    fsync_fd as _fsync_directory_fd,
     mask_credentials,
     no_credentials,
     write_atomic,
@@ -822,19 +823,6 @@ def _encode_store_document(updated: StoreDocument) -> bytes:
     if updated.legacy_migrated:
         document["legacy_migrated"] = True
     return json.dumps(document, allow_nan=False, indent=2).encode("utf-8")
-
-
-def _fsync_directory_fd(fd: int) -> None:
-    try:
-        os.fsync(fd)
-    except OSError as error:
-        if error.errno not in (
-            errno.EINVAL,
-            errno.ENOSYS,
-            errno.ENOTSUP,
-            errno.EOPNOTSUPP,
-        ):
-            raise
 
 
 def _publish_store(target: Path, data: bytes, before: bytes | None) -> None:

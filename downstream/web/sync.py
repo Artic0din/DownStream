@@ -122,7 +122,14 @@ from downstream.web.config_store import (
 )
 from downstream.web.coordinator import RETRY_FIRST as RETRY_FIRST
 from downstream.web.coordinator import JobCoordinator, StartReservation
-from downstream.web.files import fsync_directory, no_credentials, read_json, write_atomic
+from downstream.web.files import (
+    FSYNC_UNSUPPORTED_ERRNOS,
+    fsync_directory,
+    fsync_file,
+    no_credentials,
+    read_json,
+    write_atomic,
+)
 from downstream.web.push import Push
 from downstream.web.sonarr import (
     IDS_PER_REQUEST as SONARR_IDS_PER_REQUEST,
@@ -9649,7 +9656,7 @@ def _plain_under(path: Path, root: Path) -> bool:
 
 
 # What a share or filesystem that cannot sync answers; EIO and the rest mean the data may not be on disk.
-FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.EROFS})
+FSYNC_UNSUPPORTED = FSYNC_UNSUPPORTED_ERRNOS | frozenset({errno.EBADF, errno.EROFS})
 
 
 def _fsync(path: Path, *, folder: bool = False) -> None:
@@ -9657,12 +9664,8 @@ def _fsync(path: Path, *, folder: bool = False) -> None:
     try:
         if folder:
             fsync_directory(path)
-            return
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        else:
+            fsync_file(path, ignore_errnos=FSYNC_UNSUPPORTED)
     except (FileNotFoundError, PermissionError):
         return  # gone, or not this user's to open: nothing here to flush
     except OSError as exc:
