@@ -1753,12 +1753,25 @@ def test_download_preflight_falls_back_when_adapter_rejects_range_filters(env):
     assert req.service == "AA" and req.runtime_options()["options"]["--quality"] == [2160]
 
 
-def test_search_stops_before_list_tracks_when_deadline_already_expired(env):
+def test_search_stops_before_list_tracks_when_deadline_already_expired(env, monkeypatch):
     sync, movies, _, fake, _ = env
     on_services(fake, {"AA": [video(2160, "DV")]})
     with pytest.raises(TimeoutError, match="No answer within"):
         movies.search_service("AA", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR, deadline=time.monotonic() - 1)
     assert fake.recorded("catalogue.list_tracks") == []
+
+    # Exhausting the budget during serve_params stops before find_film starts.
+    now = [100.0]
+    monkeypatch.setattr(movies.time, "monotonic", lambda: now[0])
+
+    def slow_serve_params(*a, **kw):
+        now[0] = 105.0
+        return {}
+
+    monkeypatch.setattr(sync, "serve_params", slow_serve_params)
+    with pytest.raises(TimeoutError, match="No answer within"):
+        movies.search_service("AA", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR, deadline=101.0)
+    assert fake.recorded("catalogue.search") == []
 
 
 def test_unreachable_worker_only_service_stays_in_searched_and_reports_failure(env, monkeypatch):

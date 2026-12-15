@@ -528,6 +528,7 @@ def search_service(
         _, engine = sonarr_sync.resolve_worker(service, config, coordinator=coord)
         bounded = _engine_within(engine, deadline)
         params = sonarr_sync.serve_params(show, config, bounded)
+        bounded = _engine_within(engine, deadline)
         try:
             found = find_film({"service": service}, movie, bounded, params)
         except sonarr_sync.Unmatched:
