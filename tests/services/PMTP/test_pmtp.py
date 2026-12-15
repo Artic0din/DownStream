@@ -1952,7 +1952,24 @@ class TestIrdetoSessionValidation:
         calls = 0
         calls_lock = threading.Lock()
         first_entered = threading.Event()
+        all_waiting_on_lock = threading.Event()
         release_first = threading.Event()
+
+        class TrackingLock:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._count_lock = threading.Lock()
+                self._attempts = 0
+
+            def __enter__(self) -> None:
+                with self._count_lock:
+                    self._attempts += 1
+                    if self._attempts == 4:
+                        all_waiting_on_lock.set()
+                self._lock.acquire()
+
+            def __exit__(self, *args: object) -> None:
+                self._lock.release()
 
         class BlockingIrdetoSession:
             def __init__(self) -> None:
@@ -1977,6 +1994,7 @@ class TestIrdetoSessionValidation:
             session=BlockingIrdetoSession(),
         )
         service.endpoints = service.region_config["endpoints"]
+        service._session_cache_lock = TrackingLock()  # type: ignore[assignment]
 
         results: list[str] = []
         errors: list[BaseException] = []
@@ -1993,6 +2011,7 @@ class TestIrdetoSessionValidation:
         for thread in threads:
             thread.start()
         assert first_entered.wait(timeout=5)
+        assert all_waiting_on_lock.wait(timeout=5)
         release_first.set()
         for thread in threads:
             thread.join(timeout=5)

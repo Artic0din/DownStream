@@ -625,12 +625,12 @@ class AMZN(Service):
         )
 
     def _install_paired_session(self, state: JsonObject) -> None:
-        self._paired_refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
+        refresh_token = require_string(state.get("refreshToken"), "saved refresh token")
         expires_at = state.get("expiresAt")
         if not isinstance(expires_at, int) or isinstance(expires_at, bool):
             raise ValueError("Amazon saved access token expiry must be an integer")
-        self._tv_session = TVSession(
-            refresh_token=self._paired_refresh_token,
+        tv_session = TVSession(
+            refresh_token=refresh_token,
             device_type=require_string(state.get("deviceType"), "saved device type"),
             device_id=require_string(state.get("deviceSerialNumber"), "saved device serial number"),
             access_token=require_string(state.get("accessToken"), "saved access token"),
@@ -639,12 +639,27 @@ class AMZN(Service):
         device = require_object(
             require_object(self.config.get("pairing"), "pairing configuration").get("device"), "pairing device"
         )
+        user_agent = require_string(device.get("user_agent"), "pairing user agent")
+        cookies = require_list(state.get("cookies"), "saved website cookies")
+        parsed_cookies = []
+        for raw_cookie in cookies:
+            cookie = require_object(raw_cookie, "saved website cookie")
+            parsed_cookies.append(
+                create_cookie(
+                    name=require_string(cookie.get("name"), "saved cookie name"),
+                    value=require_string(cookie.get("value"), "saved cookie value"),
+                    domain=require_string(cookie.get("domain"), "saved cookie domain"),
+                    path=require_string(cookie.get("path"), "saved cookie path"),
+                    secure=bool(cookie.get("secure")),
+                    expires=positive_int(cookie.get("expires"), "saved cookie expiry"),
+                )
+            )
         # Isolate living-room bearer and manifest requests onto a cookie-free Android TV session.
         tv_http = clone_session(
             self.session,
             headers={
                 "Accept-Language": "en-US",
-                "User-Agent": require_string(device.get("user_agent"), "pairing user agent"),
+                "User-Agent": user_agent,
             },
         )
         source_adapter = self.session.get_adapter("https://") if isinstance(self.session, Session) else None
@@ -654,23 +669,8 @@ class AMZN(Service):
         )
         tv_http.mount("https://", manifest_adapter)
         tv_http.mount("http://", manifest_adapter)
-        try:
-            cookies = require_list(state.get("cookies"), "saved website cookies")
-            parsed_cookies = [
-                create_cookie(
-                    name=require_string(cookie.get("name"), "saved cookie name"),
-                    value=require_string(cookie.get("value"), "saved cookie value"),
-                    domain=require_string(cookie.get("domain"), "saved cookie domain"),
-                    path=require_string(cookie.get("path"), "saved cookie path"),
-                    secure=bool(cookie.get("secure")),
-                    expires=positive_int(cookie.get("expires"), "saved cookie expiry"),
-                )
-                for raw_cookie in cookies
-                for cookie in (require_object(raw_cookie, "saved website cookie"),)
-            ]
-        except BaseException:
-            tv_http.close()
-            raise
+        self._paired_refresh_token = refresh_token
+        self._tv_session = tv_session
         old_tv_http, self._tv_http = getattr(self, "_tv_http", None), tv_http
         if old_tv_http is not None and hasattr(old_tv_http, "close"):
             old_tv_http.close()

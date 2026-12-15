@@ -2356,6 +2356,9 @@ def test_atvp_rejects_bool_in_episode_count_numbering_and_licence_ids() -> None:
 def test_atvp_concurrent_licence_calls_do_not_corrupt_headers_or_results() -> None:
     import threading
 
+    seen_headers: dict[str, dict[str, str]] = {}
+    headers_lock = threading.Lock()
+
     class ThreadSafeAtvpSession:
         def get(self, url: str, **kwargs: object) -> FakeResponse:
             return FakeResponse(
@@ -2369,8 +2372,12 @@ def test_atvp_concurrent_licence_calls_do_not_corrupt_headers_or_results() -> No
 
         def post(self, url: str, **kwargs: object) -> FakeResponse:
             body = kwargs["json"]
+            headers = kwargs["headers"]
             assert isinstance(body, dict)
+            assert isinstance(headers, dict)
             key_req = body["streaming-request"]["streaming-keys"][0]
+            with headers_lock:
+                seen_headers[key_req["adamId"]] = dict(headers)
             return FakeResponse(
                 payload={
                     "streaming-response": {"streaming-keys": [{"status": 0, "license": f"lic-{key_req['adamId']}"}]}
@@ -2387,16 +2394,19 @@ def test_atvp_concurrent_licence_calls_do_not_corrupt_headers_or_results() -> No
 
     barrier = threading.Barrier(4)
     results: dict[int, str] = {}
+    held_after: dict[int, dict[str, str] | None] = {}
     errors: list[BaseException] = []
 
     def worker(idx: int) -> None:
         try:
+            service._held_account_headers = {"x-thread": str(idx)}
             barrier.wait(timeout=5)
             results[idx] = service.get_playready_license(
                 challenge=b"req",
                 title=SimpleNamespace(id=f"umc.cmc.t-{idx}"),
                 track=SimpleNamespace(url=f"https://cdn.apple.com/media-{idx}.m3u8"),
             )
+            held_after[idx] = service._held_account_headers
         except BaseException as exc:  # pragma: no cover
             errors.append(exc)
 
@@ -2408,6 +2418,10 @@ def test_atvp_concurrent_licence_calls_do_not_corrupt_headers_or_results() -> No
 
     assert errors == []
     assert results == {i: f"lic-adam-{i}" for i in range(4)}
+    assert seen_headers == {
+        f"adam-{i}": {"Authorization": "Bearer developer", "media-user-token": "user"} for i in range(4)
+    }
+    assert held_after == {i: {"x-thread": str(i)} for i in range(4)}
 
 
 def test_get_tracks_prefers_the_entitled_playable_for_a_title() -> None:

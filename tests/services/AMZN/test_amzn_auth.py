@@ -1584,3 +1584,23 @@ def test_amzn_closes_tv_http_on_fallback_reinstall_and_close(tmp_path: Path) -> 
     service.close()
     assert closed == ["first", "second", "third"]
     assert service._tv_http is None
+
+
+def test_install_paired_session_leaves_active_credentials_unchanged_on_invalid_cookies(tmp_path: Path) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service._install_paired_session(AMZN._normalize_paired_session(paired_payload(refresh="original-refresh")))
+    original_tv_session = service._tv_session
+    original_tv_http = service._tv_http
+
+    bad_state = AMZN._normalize_paired_session(paired_payload(refresh="bad-refresh"))
+    bad_state["cookies"] = [
+        {"name": "at-main-av", "value": "x", "domain": ".primevideo.com", "path": "/", "expires": 0}
+    ]
+
+    with pytest.raises(ValueError, match="saved cookie expiry"):
+        service._install_paired_session(bad_state)
+
+    assert service._paired_refresh_token == "original-refresh"
+    assert service._tv_session is original_tv_session
+    assert service._tv_http is original_tv_http
+    service.close()
