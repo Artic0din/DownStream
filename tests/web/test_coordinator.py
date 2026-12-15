@@ -2799,3 +2799,272 @@ def test_clear_cache_and_answer_remote_login_redact_engine_errors(tmp_path: Path
         assert "tok123" not in exc2.value.text
 
     asyncio.run(exercise())
+
+
+def test_coordinator_reuses_persistent_job_store_and_hits_snapshot_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path_box = [tmp_path / "jobs-a.json"]
+    coord = JobCoordinator(data_dir=tmp_path, jobs_file=lambda: path_box[0])
+    store1 = coord.job_store()
+    store2 = coord.job_store()
+    assert store1 is store2
+
+    item = jobs.episode_item(None, 7)
+    req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
+    assert store1.admit(req, job_id="batch-cache").outcome == "added"
+
+    parses = 0
+    orig_parse = jobs._parse_store_document
+
+    def counting_parse(raw: bytes):
+        nonlocal parses
+        parses += 1
+        return orig_parse(raw)
+
+    monkeypatch.setattr(jobs, "_parse_store_document", counting_parse)
+    for _ in range(10):
+        child = coord.durable_child("batch-cache", 7)
+        assert child is not None and child.request.sonarr_episode_id == 7
+    assert parses == 0
+
+    # Switching the jobs_file path creates and caches a new JobStore for the new path.
+    path_box[0] = tmp_path / "jobs-b.json"
+    store3 = coord.job_store()
+    assert store3 is not store1
+    assert store3 is coord.job_store()
+
+
+def test_idle_save_queue_avoids_lock_reparse_and_double_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import time
+
+    coord = JobCoordinator(data_dir=tmp_path)
+    store = coord.job_store()
+    item = jobs.episode_item(None, 12)
+    req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
+    store.admit(req, job_id="batch-idle")
+    coord.ensure_migrated(store)
+    expected_text = coord.jobs_file().read_text(encoding="utf-8")
+
+    # Age jobs.json past the 2s coarse-mtime grace window and refresh the snapshot stat key once.
+    old = time.time() - 10
+    os.utime(coord.jobs_file(), (old, old))
+    coord.ensure_migrated(store)
+
+    locks = 0
+    parses = 0
+    read_bytes_calls = 0
+    orig_lock = jobs._acquire_lock
+    orig_parse = jobs._parse_store_document
+    orig_read_bytes = jobs._read_bytes
+
+    def counting_lock(target: Path):
+        nonlocal locks
+        locks += 1
+        return orig_lock(target)
+
+    def counting_parse(raw: bytes):
+        nonlocal parses
+        parses += 1
+        return orig_parse(raw)
+
+    def counting_read_bytes(path: Path):
+        nonlocal read_bytes_calls
+        if path == coord.jobs_file().resolve():
+            read_bytes_calls += 1
+        return orig_read_bytes(path)
+
+    monkeypatch.setattr(jobs, "_acquire_lock", counting_lock)
+    monkeypatch.setattr(jobs, "_parse_store_document", counting_parse)
+    monkeypatch.setattr(jobs, "_read_bytes", counting_read_bytes)
+
+    read_text_calls = 0
+    orig_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args, **kwargs):
+        nonlocal read_text_calls
+        if self == coord.jobs_file():
+            read_text_calls += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    first = coord.save_queue()
+    second = coord.save_queue(first)
+    assert first == expected_text
+    assert second == expected_text
+    assert locks == 0
+    assert parses == 0
+    assert read_bytes_calls == 0
+    assert read_text_calls == 0
+
+    # When an in-memory pause needs persisting, store.set_job_paused runs under jobs_lock so a concurrent resume cannot be clobbered.
+    lock_held_during_pause: list[bool] = []
+    orig_set_paused = store.set_job_paused
+
+    def spy_set_paused(job_id: str, paused: bool):
+        lock_held_during_pause.append(coord.jobs_lock.locked())
+        return orig_set_paused(job_id, paused)
+
+    monkeypatch.setattr(store, "set_job_paused", spy_set_paused)
+    coord.paused_jobs.add("batch-idle")
+    coord.save_queue()
+    assert lock_held_during_pause == [True]
+    assert store.get_job("batch-idle").state == "paused"
+
+
+def test_iter_job_episodes_checks_durable_child_outside_jobs_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coord = JobCoordinator(data_dir=tmp_path)
+    store = coord.job_store()
+    item = jobs.episode_item(None, 42)
+    req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
+    store.admit(req, job_id="batch-paused")
+
+    episodes = [{"id": 42}]
+    coord.batch_jobs["batch-paused"] = [{"episodes": episodes, "closed": False, "at": 0}]
+    coord.paused_jobs.add("batch-paused")
+
+    lock_states: list[bool] = []
+    parses = 0
+    orig_durable_child = coord.durable_child
+    orig_parse = jobs._parse_store_document
+
+    def spy_durable_child(batch, episode_id, sonarr=None):
+        lock_states.append(coord.jobs_lock.locked())
+        return orig_durable_child(batch, episode_id, sonarr)
+
+    def counting_parse(raw: bytes):
+        nonlocal parses
+        parses += 1
+        return orig_parse(raw)
+
+    monkeypatch.setattr(coord, "durable_child", spy_durable_child)
+    monkeypatch.setattr(jobs, "_parse_store_document", counting_parse)
+
+    sleeps = 0
+
+    def fake_sleep(_seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps >= 3:
+            coord.paused_jobs.discard("batch-paused")
+
+    yielded = list(coord.iter_job_episodes(episodes, "batch-paused", sonarr_name=lambda: None, sleep=fake_sleep))
+    assert yielded == [{"id": 42}]
+    assert sleeps == 3
+    assert lock_states == [False, False, False]
+    assert parses == 0
+
+
+def test_download_slot_releases_slots_lock_during_limit_provider_and_on_wait(tmp_path: Path) -> None:
+    coord = JobCoordinator(data_dir=tmp_path)
+    holder_entered = threading.Event()
+    release_holder = threading.Event()
+    wait_observed = threading.Event()
+    lock_free_in_limit: list[bool] = []
+    lock_free_in_on_wait: list[bool] = []
+
+    def check_slots_uncontested() -> bool:
+        acquired = threading.Event()
+
+        def probe() -> None:
+            if coord.slots.acquire(timeout=0.5):
+                try:
+                    acquired.set()
+                finally:
+                    coord.slots.release()
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(1.0)
+        return acquired.is_set()
+
+    def holder() -> None:
+        with coord.download_slot("srv", job="job-1", limit_provider=lambda: 1):
+            holder_entered.set()
+            assert release_holder.wait(5)
+
+    def limit_provider() -> int:
+        lock_free_in_limit.append(check_slots_uncontested())
+        return 1
+
+    def on_wait(_limit: int) -> None:
+        lock_free_in_on_wait.append(check_slots_uncontested())
+        wait_observed.set()
+        release_holder.set()
+
+    t_holder = threading.Thread(target=holder)
+    t_holder.start()
+    assert holder_entered.wait(5)
+    try:
+        with coord.download_slot("srv", job="job-2", limit_provider=limit_provider, on_wait=on_wait):
+            pass
+    finally:
+        release_holder.set()
+        t_holder.join(5)
+
+    assert wait_observed.is_set()
+    assert lock_free_in_limit and all(lock_free_in_limit)
+    assert lock_free_in_on_wait == [True]
+
+
+def test_reconcile_startup_still_prunes_when_reconciliation_makes_no_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(jobs, "DEFAULT_MAX_TERMINAL_JOBS", 2)
+    (tmp_path / "config.yaml").write_text("settings:\n  history_keep: 2\n", encoding="utf-8")
+    coord = JobCoordinator(data_dir=tmp_path)
+    store = coord.job_store()
+    base = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    records = []
+    for idx in range(4):
+        ts = base + timedelta(minutes=idx)
+        item = jobs.episode_item(None, idx + 1)
+        req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
+        records.append(
+            jobs.DownstreamJob(
+                1,
+                f"done-{idx}",
+                req,
+                (jobs.JobChild(f"done-{idx}:{item.id}", item, state="completed"),),
+                "completed",
+                ts,
+                ts,
+            )
+        )
+    active_item = jobs.episode_item(None, 99)
+    active_req = jobs.NormalizedJobRequest(None, None, (active_item,), {"kind": "manual"})
+    records.append(
+        jobs.DownstreamJob(
+            1,
+            "active-running",
+            active_req,
+            (
+                jobs.JobChild(
+                    f"active-running:{active_item.id}",
+                    active_item,
+                    state="downloading",
+                    attempt_job_id="dl-1",
+                ),
+            ),
+            "running",
+            base,
+            base,
+        )
+    )
+    store.save(records)
+
+    reconciled = coord.reconcile_startup(lambda _job, _child: jobs.AttemptObservation("downloading"))
+    assert [j.id for j in reconciled if j.state in jobs.TERMINAL_JOB_STATES] == ["done-2", "done-3"]
+    assert [j.id for j in reconciled if j.state in jobs.ACTIVE_JOB_STATES] == ["active-running"]
+
+
+def test_coordinator_job_store_retention_honors_history_keep(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text("settings:\n  history_keep: 450\n", encoding="utf-8")
+    coord = JobCoordinator(data_dir=tmp_path)
+    assert coord._terminal_job_limit() == 450

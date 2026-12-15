@@ -544,21 +544,38 @@ def perform_download(
     return output_files
 
 
+DEFAULT_MAX_QUEUED_JOBS = 500
+DEFAULT_MAX_RETAINED_JOBS = 1000
+
+
 class DownloadQueueManager:
     """Manages download job queue with configurable concurrency limits."""
 
-    def __init__(self, max_concurrent_downloads: int = 2, job_retention_hours: int = 24) -> None:
+    def __init__(
+        self,
+        max_concurrent_downloads: int = 2,
+        job_retention_hours: int = 24,
+        *,
+        max_queued_jobs: int = DEFAULT_MAX_QUEUED_JOBS,
+        max_retained_jobs: int = DEFAULT_MAX_RETAINED_JOBS,
+    ) -> None:
         sweep_job_dirs()
         self.max_concurrent_downloads = max_concurrent_downloads
         self.job_retention_hours = job_retention_hours
+        self.max_queued_jobs = max(0, int(max_queued_jobs))
+        self.max_retained_jobs = max(0, int(max_retained_jobs))
 
         self._jobs: dict[str, DownloadJob] = {}
-        self._job_queue: asyncio.Queue = asyncio.Queue()
-        # asyncio.Queue has no reorder, so prioritized jobs go in a deque workers drain first.
-        self._priority_jobs: deque = deque()
-        self._promoted_ids: set = set()  # their stale FIFO-queue copies get skipped via this set
+        self._pending_jobs: deque[DownloadJob] = deque()
+        self._priority_jobs: deque[DownloadJob] = deque()
+        self._queue_event = asyncio.Event()
         self._active_downloads: dict[str, asyncio.Task] = {}
+        self._active_finalizers: dict[str, asyncio.Event] = {}
         self._workers: dict[str, WorkerProcess] = {}
+        self._worker_tasks: list[asyncio.Task[None]] = []
+        self._cleanup_task: asyncio.Task[None] | None = None
+        self._pending_history: deque[DownloadJob] = deque(maxlen=max(DEFAULT_MAX_RETAINED_JOBS, self.max_retained_jobs))
+        self._history_task: asyncio.Task[None] | None = None
         self._workers_started = False
         self._shutdown_event = asyncio.Event()
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
@@ -566,6 +583,61 @@ class DownloadQueueManager:
         log.info(
             f"Initialized download queue manager: max_concurrent={max_concurrent_downloads}, retention_hours={job_retention_hours}"
         )
+
+    def _prune_retained_jobs(self, *, reserve: int = 0, exclude_job_id: str | None = None) -> int:
+        """Evict oldest terminal jobs when ``_jobs`` exceeds ``max_retained_jobs`` (never drops active jobs)."""
+        if self.max_retained_jobs <= 0:
+            return 0
+        excess = len(self._jobs) + reserve - self.max_retained_jobs
+        if excess <= 0:
+            return 0
+        candidates = [
+            (job.completed_time or job.created_time, job_id)
+            for job_id, job in self._jobs.items()
+            if job.status in TERMINAL_STATUSES
+            and job_id != exclude_job_id
+            and job_id not in self._active_downloads
+            and job_id not in self._active_finalizers
+        ]
+        if not candidates:
+            return 0
+        candidates.sort(key=lambda item: item[0])
+        removed = 0
+        for _, job_id in candidates[:excess]:
+            self._jobs.pop(job_id, None)
+            removed += 1
+        return removed
+
+    async def _drain_history_writes(self) -> None:
+        try:
+            while self._pending_history:
+                job = self._pending_history.popleft()
+                await asyncio.to_thread(record_job_history, job)
+        finally:
+            self._history_task = None
+            if self._pending_history:
+                self._ensure_history_drain()
+
+    def _ensure_history_drain(self) -> None:
+        if self._history_task is not None and not self._history_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            while self._pending_history:
+                record_job_history(self._pending_history.popleft())
+            return
+        self._history_task = loop.create_task(self._drain_history_writes(), name="job-history-drain")
+
+    def _schedule_history_write(self, job: DownloadJob) -> None:
+        """Persist job history off the event loop via a bounded sequential drain, else synchronously."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            record_job_history(job)
+            return
+        self._pending_history.append(job)
+        self._ensure_history_drain()
 
     def create_job(self, service: str, title_id: str, owner_key: str | None = None, **parameters: Any) -> DownloadJob:
         """Make a new download job and add it to the queue."""
@@ -578,6 +650,15 @@ class DownloadQueueManager:
             raise APIError(
                 APIErrorCode.SERVER_DRAINING, "This server is stopping and starts no new downloads", retryable=True
             )
+        if self.max_queued_jobs > 0:
+            queued_count = sum(1 for existing in self._jobs.values() if existing.status == JobStatus.QUEUED)
+            if queued_count >= self.max_queued_jobs:
+                raise APIError(
+                    APIErrorCode.RATE_LIMITED,
+                    f"Download queue is full ({self.max_queued_jobs} queued jobs); wait for some to finish",
+                    retryable=True,
+                )
+        self._prune_retained_jobs(reserve=1)
         job_id = str(uuid.uuid4())
         job = DownloadJob(
             job_id=job_id,
@@ -590,7 +671,8 @@ class DownloadQueueManager:
         )
 
         self._jobs[job_id] = job
-        self._job_queue.put_nowait(job)
+        self._pending_jobs.append(job)
+        self._queue_event.set()
 
         log.info(f"Created download job {job_id} for {sanitize_log(service)}:{sanitize_log(title_id)}")
         bus.publish("job", {"event": "queued", **dashboard_job_view(job.to_dict(include_full_details=True))})
@@ -636,6 +718,7 @@ class DownloadQueueManager:
         self.publish(job, job.status.value)
         for queue in self._subscribers.pop(job.job_id, []):
             put_latest(queue, None)
+        self._prune_retained_jobs(exclude_job_id=job.job_id)
         self.schedule_pending_reload()
 
     def busy_services(self) -> set[str]:
@@ -656,7 +739,11 @@ class DownloadQueueManager:
             job.status = JobStatus.CANCELLED
             job.cancel_event.set()  # Signal cancellation
             job.completed_time = datetime.now()
-            record_job_history(job)  # queued jobs never reach a worker, so persist here
+            with suppress(ValueError):
+                self._priority_jobs.remove(job)
+            with suppress(ValueError):
+                self._pending_jobs.remove(job)
+            self._schedule_history_write(job)  # queued jobs never reach a worker, so persist here
             self.publish_terminal(job)
             log.info(f"Cancelled queued job {sanitize_log(job_id)}")
             return True
@@ -725,8 +812,10 @@ class DownloadQueueManager:
             return False
         if job in self._priority_jobs:
             return True
+        with suppress(ValueError):
+            self._pending_jobs.remove(job)
         self._priority_jobs.append(job)
-        self._promoted_ids.add(job_id)
+        self._queue_event.set()
         log.info(f"Moved job {sanitize_log(job_id)} to front of queue")
         return True
 
@@ -756,13 +845,11 @@ class DownloadQueueManager:
             return
 
         self._workers_started = True
-
-        # Start worker tasks
-        for i in range(self.max_concurrent_downloads):
-            asyncio.create_task(self.download_worker(f"worker-{i}"))
-
-        # Start cleanup task
-        asyncio.create_task(self.cleanup_worker())
+        self._worker_tasks = [
+            asyncio.create_task(self.download_worker(f"worker-{i}"), name=f"download-worker-{i}")
+            for i in range(self.max_concurrent_downloads)
+        ]
+        self._cleanup_task = asyncio.create_task(self.cleanup_worker(), name="download-cleanup-worker")
 
         log.info(f"Started {self.max_concurrent_downloads} download workers")
 
@@ -770,6 +857,7 @@ class DownloadQueueManager:
         """Cancel every queued and downloading job, so each job event stream ends on its terminal event."""
         log.info("Shutting down download queue manager")
         self._shutdown_event.set()
+        self._queue_event.set()
 
         for job_id in list(self._jobs):
             self.cancel_job(job_id)
@@ -777,9 +865,29 @@ class DownloadQueueManager:
         # all at once, so each worker's group is killed without waiting behind another worker's grace period
         await asyncio.gather(*(worker.stop() for worker in list(self._workers.values())))
 
-        # Wait for workers to finish
-        if self._active_downloads:
-            await asyncio.gather(*self._active_downloads.values(), return_exceptions=True)
+        # Wait for active download tasks and their worker finalization (history + terminal event) to finish
+        while self._active_downloads or self._active_finalizers:
+            if self._active_downloads:
+                await asyncio.gather(*list(self._active_downloads.values()), return_exceptions=True)
+            if self._active_finalizers:
+                await asyncio.gather(*(done.wait() for done in list(self._active_finalizers.values())))
+
+        # Cancel and await tracked worker and cleanup tasks so none remain dangling on loop close
+        bg_tasks: list[asyncio.Task[None]] = list(self._worker_tasks)
+        if self._cleanup_task is not None:
+            bg_tasks.append(self._cleanup_task)
+        for task in bg_tasks:
+            if not task.done():
+                task.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        self._worker_tasks.clear()
+        self._cleanup_task = None
+        self._workers_started = False
+
+        while self._history_task is not None:
+            task = self._history_task
+            await asyncio.gather(task, return_exceptions=True)
 
         for queues in list(self._subscribers.values()):
             for queue in queues:
@@ -795,16 +903,19 @@ class DownloadQueueManager:
 
         while not self._shutdown_event.is_set():
             try:
-                # Prioritized jobs run first; their stale copies still in the FIFO queue are skipped.
                 if self._priority_jobs:
                     job = self._priority_jobs.popleft()
+                elif self._pending_jobs:
+                    job = self._pending_jobs.popleft()
                 else:
-                    job = await asyncio.wait_for(self._job_queue.get(), timeout=1.0)
-                    if job.job_id in self._promoted_ids:
-                        self._promoted_ids.discard(job.job_id)
+                    self._queue_event.clear()
+                    if self._priority_jobs or self._pending_jobs or self._shutdown_event.is_set():
                         continue
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._queue_event.wait(), timeout=1.0)
+                    continue
 
-                if job.status == JobStatus.CANCELLED:
+                if job.status in TERMINAL_STATUSES:
                     continue
 
                 # Start processing the job
@@ -818,7 +929,9 @@ class DownloadQueueManager:
 
                 # Create download task
                 download_task = asyncio.create_task(self.execute_download(job))
+                finalize_done = asyncio.Event()
                 self._active_downloads[job.job_id] = download_task
+                self._active_finalizers[job.job_id] = finalize_done
 
                 try:
                     await download_task
@@ -834,17 +947,20 @@ class DownloadQueueManager:
                         f"Job {job.job_id} failed: {_redact_text(job.error_message, job.parameters, job.service)}"
                     )
                 finally:
-                    job.completed_time = datetime.now()
-                    finalize_job_authentication(job)
-                    record_job_history(job)
-                    self.publish_terminal(job)
-                    if job.status is JobStatus.COMPLETED:
-                        notify_outcome(job.service, job.output_files, subject=job.title_id)
-                    elif job.status is JobStatus.FAILED:
-                        error = _redact_text(job.error_message, job.parameters, job.service) or "unknown error"
-                        notify_outcome(job.service, error=error, subject=job.title_id)
-                    if job.job_id in self._active_downloads:
-                        del self._active_downloads[job.job_id]
+                    try:
+                        job.completed_time = datetime.now()
+                        finalize_job_authentication(job)
+                        await asyncio.to_thread(record_job_history, job)
+                        self.publish_terminal(job)
+                        if job.status is JobStatus.COMPLETED:
+                            notify_outcome(job.service, job.output_files, subject=job.title_id)
+                        elif job.status is JobStatus.FAILED:
+                            error = _redact_text(job.error_message, job.parameters, job.service) or "unknown error"
+                            notify_outcome(job.service, error=error, subject=job.title_id)
+                    finally:
+                        self._active_downloads.pop(job.job_id, None)
+                        self._active_finalizers.pop(job.job_id, None)
+                        finalize_done.set()
 
             except TimeoutError:
                 continue
@@ -944,7 +1060,7 @@ class DownloadQueueManager:
 
                 # Read progress before the exit check so the worker's last write lands.
                 try:
-                    update = worker.read_progress()
+                    update = await asyncio.to_thread(worker.read_progress)
                     if update is not None and apply_progress(job, update):
                         self.publish(job, "progress")
                 except (OSError, ValueError) as e:
@@ -996,23 +1112,30 @@ class DownloadQueueManager:
             raise Exception(f"Worker failure: {message}")
 
         finally:
-            if job.cancel_event.is_set() or job.status == JobStatus.CANCELLED:
-                # cancel_job cancels this task right after its SIGTERM: let the worker end its remote session,
-                # then kill a tool that ignored that SIGTERM so it cannot outlive the worker and its slot
-                await worker.reap()
-            await worker.close()
-            self._workers.pop(job.job_id, None)
-            job.input_prompt = None
-            job.notice = None
-            job.qr = None
-            job.approval = None
+            try:
+                if job.cancel_event.is_set() or job.status == JobStatus.CANCELLED:
+                    # cancel_job cancels this task right after its SIGTERM: let the worker end its remote session,
+                    # then kill a tool that ignored that SIGTERM so it cannot outlive the worker and its slot
+                    await worker.reap()
+                await worker.close()
+            finally:
+                self._workers.pop(job.job_id, None)
+                job.input_prompt = None
+                job.notice = None
+                job.qr = None
+                job.approval = None
 
     async def cleanup_worker(self) -> None:
         """Job worker that periodically cleans up old jobs."""
         while not self._shutdown_event.is_set():
             try:
-                await asyncio.sleep(3600)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._shutdown_event.wait(), timeout=3600)
+                if self._shutdown_event.is_set():
+                    break
                 self.cleanup_old_jobs()
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 log.error(f"Cleanup worker error: {e}")
 

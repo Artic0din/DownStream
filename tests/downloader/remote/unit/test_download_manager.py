@@ -1335,3 +1335,216 @@ async def test_shutdown_cancels_every_job_and_ends_each_stream_on_its_terminal_e
         assert events[-1] == "cancelled"
     with pytest.raises(APIError):
         manager.create_job("EXAMPLE", "v")
+
+
+def test_create_job_enforces_max_queued_and_max_retained_bounds() -> None:
+    from downstream.downloader.core.api.errors import APIError
+    from downstream.downloader.core.remote_protocol import APIErrorCode
+
+    bounded = DownloadQueueManager(
+        max_concurrent_downloads=1,
+        job_retention_hours=24,
+        max_queued_jobs=2,
+        max_retained_jobs=3,
+    )
+    j1 = bounded.create_job("EXAMPLE", "t1")
+    j2 = bounded.create_job("EXAMPLE", "t2")
+    with pytest.raises(APIError) as exc:
+        bounded.create_job("EXAMPLE", "t3")
+    assert exc.value.code is APIErrorCode.RATE_LIMITED
+
+    # Completing jobs frees queue slots and evicts oldest terminal jobs once over max_retained_jobs.
+    base = datetime(2026, 12, 15, 0, 0, 0)
+    j1.status = JobStatus.COMPLETED
+    j1.completed_time = base
+    j2.status = JobStatus.COMPLETED
+    j2.completed_time = base + timedelta(seconds=1)
+
+    j3 = bounded.create_job("EXAMPLE", "t3")
+    j3.status = JobStatus.COMPLETED
+    j3.completed_time = base + timedelta(seconds=2)
+
+    j4 = bounded.create_job("EXAMPLE", "t4")
+    remaining = {j.job_id for j in bounded.list_jobs()}
+    assert len(remaining) == 3
+    assert j1.job_id not in remaining
+    assert {j2.job_id, j3.job_id, j4.job_id} == remaining
+
+
+async def test_shutdown_cancels_worker_and_cleanup_tasks_cleanly() -> None:
+    mgr = DownloadQueueManager(max_concurrent_downloads=2, job_retention_hours=24)
+    await mgr.start_workers()
+    assert len(mgr._worker_tasks) == 2
+    assert mgr._cleanup_task is not None and not mgr._cleanup_task.done()
+    tracked = [*mgr._worker_tasks, mgr._cleanup_task]
+
+    await asyncio.wait_for(mgr.shutdown(), timeout=2.0)
+    assert all(task.done() for task in tracked)
+    assert mgr._workers_started is False
+
+
+async def test_download_worker_and_cancel_job_offload_record_job_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from downstream.downloader.core.api import download_manager
+
+    mgr = DownloadQueueManager(max_concurrent_downloads=1, job_retention_hours=24)
+    loop_thread = threading.get_ident()
+    history_threads: dict[str, int] = {}
+
+    def spy_history(job: DownloadJob) -> None:
+        history_threads[job.job_id] = threading.get_ident()
+
+    async def fast_download(job: DownloadJob) -> None:
+        job.status = JobStatus.COMPLETED
+
+    monkeypatch.setattr(download_manager, "record_job_history", spy_history)
+    monkeypatch.setattr(mgr, "execute_download", fast_download)
+
+    await mgr.start_workers()
+    try:
+        completed = mgr.create_job("EXAMPLE", "done-title")
+        stream = mgr.subscribe(completed.job_id)
+        while (event := await asyncio.wait_for(stream.get(), timeout=5.0)) is not None:
+            if event["event"] == "completed":
+                break
+        assert completed.job_id in history_threads
+        assert history_threads[completed.job_id] != loop_thread
+
+        # Pause workers from grabbing queued job by cancelling immediately before yielding.
+        queued = mgr.create_job("EXAMPLE", "cancel-title")
+        assert mgr.cancel_job(queued.job_id) is True
+    finally:
+        await asyncio.wait_for(mgr.shutdown(), timeout=5.0)
+
+    assert queued.job_id in history_threads
+    assert history_threads[queued.job_id] != loop_thread
+
+
+async def test_embedded_delete_history_offloads_delete_job_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from downstream.downloader.core.api import download_manager
+    from downstream.downloader.core.engine.embedded import EmbeddedEngine
+
+    loop_thread = threading.get_ident()
+    delete_threads: list[int] = []
+
+    def spy_delete(job_id: str, *, allowed: object = None, owner: object = None) -> bool:
+        delete_threads.append(threading.get_ident())
+        return job_id == "hist-1"
+
+    monkeypatch.setattr(download_manager, "delete_job_history", spy_delete)
+    engine = EmbeddedEngine()
+    await engine.jobs.delete_history("hist-1")
+    assert delete_threads and loop_thread not in delete_threads
+
+
+async def test_promoted_evicted_job_never_downloads_twice_and_cancel_bounds_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from downstream.downloader.core.api import download_manager
+
+    monkeypatch.setattr(download_manager, "record_job_history", lambda _job: None)
+    mgr = DownloadQueueManager(
+        max_concurrent_downloads=1, job_retention_hours=24, max_queued_jobs=2, max_retained_jobs=2
+    )
+
+    # Repeated create + cancel cycles must remove cancelled jobs from pending queues instead of leaking them.
+    for idx in range(10):
+        cancelled = mgr.create_job("EXAMPLE", f"cancel-{idx}")
+        assert mgr.cancel_job(cancelled.job_id) is True
+    assert len(mgr._pending_jobs) == 0
+    assert len(mgr._priority_jobs) == 0
+
+    executed: list[str] = []
+
+    async def record_exec(job: DownloadJob) -> None:
+        executed.append(job.title_id)
+        job.status = JobStatus.COMPLETED
+
+    monkeypatch.setattr(mgr, "execute_download", record_exec)
+    mgr.create_job("EXAMPLE", "first")
+    j2 = mgr.create_job("EXAMPLE", "promoted")
+    assert mgr.prioritize_job(j2.job_id) is True
+
+    await mgr.start_workers()
+    try:
+        for _ in range(100):
+            if len(executed) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        # Create two more jobs to evict the promoted job from _jobs while worker continues draining.
+        mgr.create_job("EXAMPLE", "third")
+        mgr.create_job("EXAMPLE", "fourth")
+        for _ in range(100):
+            if len(executed) >= 4:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await asyncio.wait_for(mgr.shutdown(), timeout=2.0)
+
+    assert executed == ["promoted", "first", "third", "fourth"]
+
+
+async def test_execute_download_offloads_worker_read_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from types import SimpleNamespace
+
+    from downstream.downloader.core.api import api_proxy, download_manager
+
+    loop_thread = threading.get_ident()
+    progress_threads: list[int] = []
+
+    class FakeWorker:
+        returncode = 0
+
+        def __init__(self) -> None:
+            self._polls = 0
+
+        async def wait(self, timeout: float) -> bool:
+            self._polls += 1
+            return self._polls >= 2
+
+        def read_progress(self) -> dict[str, object] | None:
+            progress_threads.append(threading.get_ident())
+            return {"progress": 50.0} if self._polls == 1 else None
+
+        def output(self) -> tuple[str, str]:
+            return "", ""
+
+        async def result(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                status="success",
+                output_files=["/tmp/out.mkv"],
+                skipped_files=[],
+                already_present=False,
+                skipped_titles=[],
+                traceback=None,
+            )
+
+        async def stop(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def reap(self) -> None:
+            pass
+
+        def cleanup(self) -> None:
+            pass
+
+    async def fake_spawn(_payload: object) -> FakeWorker:
+        return FakeWorker()
+
+    monkeypatch.setattr(api_proxy, "recheck", lambda *_a, **_kw: None)
+    monkeypatch.setattr(download_manager.WorkerProcess, "spawn", staticmethod(fake_spawn))
+
+    mgr = DownloadQueueManager(max_concurrent_downloads=1, job_retention_hours=24)
+    job = mgr.create_job("EXAMPLE", "progress-offload")
+    await mgr.execute_download(job)
+    assert progress_threads and loop_thread not in progress_threads
