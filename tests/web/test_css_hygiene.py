@@ -36,3 +36,15 @@ def test_no_orphan_css_classes():
         if name not in refs and not any(name.startswith(prefix) for prefix in dynamic_prefixes)
     )
     assert not orphans, "Remove unused CSS class selectors (unreferenced in static JS/HTML): " + ", ".join(orphans)
+
+
+def test_no_css_at_import_waterfalls():
+    assert CSS_DIR.is_dir(), f"Missing CSS directory: {CSS_DIR}"
+    imports = []
+    for path in sorted(CSS_DIR.rglob("*.css")):
+        text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf8"), flags=re.S)
+        if re.search(r"@import\b", text, flags=re.I):
+            imports.append(path.relative_to(ROOT).as_posix())
+    assert not imports, "Avoid unversioned CSS @import waterfalls (declare versioned deps in app.js): " + ", ".join(
+        imports
+    )

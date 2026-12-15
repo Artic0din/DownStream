@@ -923,6 +923,7 @@ def test_a_failed_run_offers_the_step_that_fixes_it(downstream, tmp_path, page, 
         assert asked.value.post_data_json.get("defer") is (action == "Retry Later")
 
 
+@pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")
 def test_retry_later_puts_the_episode_off_and_says_when(downstream, tmp_path, screen):
     from datetime import datetime
     from zoneinfo import ZoneInfo

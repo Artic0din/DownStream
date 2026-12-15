@@ -161,10 +161,10 @@ def test_a_refused_cookie_file_keeps_the_sheet_open_with_the_reason(downstream, 
     assert not list((tmp_path / "cookies").glob("*.txt"))
 
 
+@pytest.mark.browser_context_args(timezone_id="Australia/Melbourne")
 @pytest.mark.parametrize("days", [0, 2])
 def test_a_refused_proxy_shows_in_melbourne_time(downstream, tmp_path, page: Page, days):
-    """The browser here is in Paris (TZ=Europe/Paris): 07:00 in Melbourne is the evening before there. Today it shows
-    as a time, before today as a day, each as Melbourne has it."""
+    """In a Melbourne browser, today shows as a time and earlier days show as a calendar date."""
     now = datetime.now(MELBOURNE)
     here = (now - timedelta(days=days)).replace(hour=7, minute=0, second=0, microsecond=0)
     server = downstream(configured(tmp_path))

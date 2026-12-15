@@ -8,7 +8,7 @@ const SECTIONS = [['#/series', 'Series', 'series'], ['#/movies', 'Movies', 'play
   [['#/downloads/catchup', 'Catch-Up', 'catchup'], ['#/downloads/upgrades', 'Upgrades', 'up'], ['#/downloads/languages', 'Languages', 'lang'],
   ['#/downloads/stats', 'Stats', 'stats']]],
   ['#/services', 'Services', 'key', [['#/services/devices', 'Devices', 'chip']]], ['#/settings', 'Settings', 'gear']];
-const INBOX = ['#/inbox', 'Inbox', 'tray'];  // the sidebar's last place; on a phone, a button by Sync Now
+const INBOX = ['#/inbox', 'Inbox', 'tray'];
 const ROUTES = [
   [/^#\/series$/, 'Series', 'series.js', 'series.css'],
   [/^#\/series\/(?<tvdb>\d+)(?:\/(?<view>episodes|setup))?$/, 'Series', 'detail.js', 'detail.css'],
@@ -36,7 +36,6 @@ const ROUTES = [
   [/^#\/inbox$/, 'Inbox', 'inbox.js', 'inbox.css'],
 ];
 
-/* ---------- Markup ---------- */
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 export const ic = (name, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="true">${ic(icon)}</span>`;
@@ -59,10 +58,10 @@ export function field(name, label, { value = '', type = 'text', err = '', note =
   const input = type === 'textarea' ? `<textarea ${at} spellcheck="false">${esc(value)}</textarea>` : `<input ${at} type="${type}" value="${esc(value)}">`;
   return `<div class="fcell"><label for="${id}">${esc(label)}</label>${trail ? `<div class="frow">${input}${trail}</div>` : input}${sub}</div>`;
 }
-const HERE = { timeZone: 'Australia/Melbourne' }, year = at => new Date(at).toLocaleDateString('en-AU', { ...HERE, year: 'numeric' });
+const year = at => new Date(at).toLocaleDateString('en-AU', { year: 'numeric' });
 export const day = (at, o = { day: 'numeric', month: 'short', ...(year(at) === year(Date.now()) ? {} : { year: 'numeric' }) }) =>
-  new Date(at).toLocaleDateString('en-AU', { ...HERE, ...o });
-export const time = at => new Date(at).toLocaleTimeString('en-AU', { ...HERE, hour: '2-digit', minute: '2-digit', hour12: false });
+  new Date(at).toLocaleDateString('en-AU', o);
+export const time = at => new Date(at).toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const when = at => day(at) === day(Date.now()) ? time(at) : day(at);
 const LANGUAGES = new Intl.DisplayNames(['en'], { type: 'language' });
 export const language = code => { try { return code === 'orig' ? 'Original' : LANGUAGES.of(code); } catch { return code; } };
@@ -116,7 +115,6 @@ export async function busy(button, label, work) {
   }
 }
 
-/* ---------- The server ---------- */
 let shown = '';
 const failure = (message, status) => Object.assign(new Error(message), { status });
 
@@ -169,7 +167,6 @@ export function save(config, unit, edits, extra = {}) {
   return api('/api/ui/config', body, 'PUT');
 }
 
-/* ---------- Views ---------- */
 const focusOn = el => {
   if (!el) return;
   if (el.matches('h1')) el.tabIndex = -1;
@@ -214,7 +211,6 @@ function auth(title, body, { submit, act, input } = {}, at = '') {
   });
 }
 
-/* ---------- Sheets and confirmations: native modal dialogs, which hold Tab, close on Esc and make the page inert ---------- */
 function modal(kind) {
   let d = app.querySelector(`:scope > dialog.${kind}`);
   if (!d) {
@@ -291,30 +287,46 @@ export const banner = (cls, icon, title, text = '', action = '') => `<div class=
   <div class="banner">${glyph(`${cls} lg`, icon)}<div><div class="t">${title}</div>${text ? `<div class="s">${text}</div>` : ''}</div>${action || '<span></span>'}</div></div>`;
 export const size = bytes => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
 
-/* ---------- Live downloads: one stream, from entering the app to signing in again ---------- */
-let stream = null, runs = null, queue = '';
+let stream = null, runs = null, queue = '', retries = 0, retryT = 0;
 const watchers = new Set();
-
 export function live(fn) {
   watchers.add(fn);
   if (runs) fn(runs, queue);
   return () => watchers.delete(fn);
 }
-
+function stopStream() { clearTimeout(retryT); retryT = 0; stream?.close(); stream = null; }
 function watch() {
+  if (shown !== 'app' || document.hidden) return;
+  stopStream();
   const mine = stream = new EventSource('/api/runs/live');
   mine.onmessage = e => {
-    const before = runs?.map(card => card.id).join(), was = queue;
-    runs = JSON.parse(e.data), queue = e.lastEventId;
-    if (runs.map(card => card.id).join() !== before || queue !== was || Date.now() - askedAt > 5000) ask();
+    if (mine !== stream) return;
+    let p;
+    try { p = JSON.parse(e.data); } catch { return; }
+    if (!Array.isArray(p)) return;
+    retries = 0;
+    const before = runs?.map(c => c.id).join(), was = queue;
+    runs = p, queue = e.lastEventId;
+    if (runs.map(c => c.id).join() !== before || queue !== was || Date.now() - askedAt > 5000) ask();
     counts();
     watchers.forEach(fn => fn(runs, queue));
   };
-  const again = () => mine === stream && watch();
-  mine.onerror = () => mine.readyState === EventSource.CLOSED && setTimeout(() => mine === stream && api('/api/busy').then(again, again), 5000);
+  const again = () => mine === stream && shown === 'app' && !document.hidden && watch();
+  mine.onerror = () => {
+    if (mine !== stream) return;
+    mine.close();
+    clearTimeout(retryT);
+    if (document.hidden) return void (stream = null);
+    retryT = setTimeout(() => { retryT = 0; if (mine === stream && shown === 'app' && !document.hidden) api('/api/busy').then(again, again); },
+      Math.min(30000, 1000 * 2 ** retries++));
+  };
 }
+document.addEventListener('visibilitychange', () => {
+  if (shown !== 'app') return;
+  if (document.hidden) return stopStream();
+  retries = 0; if (!stream) watch(); ask();
+});
 
-/* ---------- The navigation's badges ---------- */
 let busyNow = null, asking = null, again = false, askedAt = 0;
 export function ask() {
   askedAt = Date.now();
@@ -341,7 +353,6 @@ function counts() {
   }
 }
 
-/* ---------- Global Sync Now ---------- */
 let syncing = false, synced = false, syncPosting = false, syncTimer = 0, syncSeq = 0, syncPollTimer = 0;
 export let syncErr = '';
 export const isSyncing = () => syncing;
@@ -404,12 +415,10 @@ async function triggerSync() {
   }
 }
 
-/* ---------- Shell and routes ---------- */
 export let turn = 0;
-let leave = () => {}, place = '', guarded = null, onReset = null;  // leave: null once the screen at place is left, until the next is drawn
-// A screen may hold back a change of place: false keeps it on screen, at the address it had
+let leave = () => {}, place = '', guarded = null, onReset = null;
 export const guard = (fn, reset = null) => { guarded = fn; onReset = reset; };
-export const redraw = () => shown === 'app' && route();  // the screen shown drawn again, at its own address
+export const redraw = () => shown === 'app' && route();
 
 function shell(hash) {
   const within = ([h]) => hash === h || hash.startsWith(`${h}/`) || hash.startsWith(`${h}?`), tab = [...SECTIONS, INBOX].find(within), here = tab?.[3]?.find(within) || tab;
@@ -432,27 +441,22 @@ export const failed = (label, title, message) => `<div class="titlebar"><h1 clas
   `<button class="btn primary" type="button" data-reload>Try Again</button>${label === 'Settings'
     ? '<button class="btn" type="button" data-signout>Sign Out</button>' : ''}`, true)}`;
 
-const stylesheets = new Map();
-function styles(name) {
-  if (!name) return null;
+const DEPS = { 'movies.css': ['series.css', 'detail.css'] }, stylesheets = new Map();
+const styleNames = n => n ? [...(DEPS[n] || []), n] : [];
+function loadStyle(name) {
   if (!stylesheets.has(name)) {
     const link = Object.assign(document.createElement('link'), { rel: 'stylesheet', media: 'not all', href: import.meta.resolve(`/css/${name}`) });
-    link.ready = new Promise((resolve, reject) => {
-      link.onload = resolve;
-      link.onerror = () => {
-        stylesheets.delete(name);
-        link.remove();
-        reject(new Error(`${name} did not load`));
-      };
+    link.ready = new Promise((res, rej) => {
+      link.onload = res;
+      link.onerror = () => { stylesheets.delete(name); link.remove(); rej(new Error(`${name} did not load`)); };
     });
     stylesheets.set(name, link);
     document.head.append(link);
   }
   return stylesheets.get(name).ready;
 }
-function wear(name) {
-  stylesheets.forEach((link, key) => { link.media = key === name ? 'all' : 'not all'; });
-}
+const styles = n => { const l = styleNames(n); return l.length ? Promise.all(l.map(loadStyle)) : null; };
+const wear = n => { const on = new Set(styleNames(n)); stylesheets.forEach((l, k) => { l.media = on.has(k) ? 'all' : 'not all'; }); };
 
 async function route() {
   const found = ROUTES.find(([pattern]) => pattern.test(location.hash));
@@ -475,7 +479,7 @@ async function route() {
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
-  leave?.();  // before show() closes the screen's dialogs: a closing sheet must find its screen already left
+  leave?.();  // before show() closes dialogs
   leave = null;
   show(changed => {
     if (mine !== turn) return;
@@ -498,9 +502,8 @@ async function route() {
 
 function enter() {
   shown = 'app';
-  // Signed in only: the worker shows push notifications; updateViaCache 'none' so a retired one is always replaced
   navigator.serviceWorker?.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
-  if (!stream) watch();
+  if (!stream && !document.hidden) watch();
   clearInterval(syncPollTimer);
   syncPollTimer = setInterval(() => shown === 'app' && syncing && checkSync(), 3000);
   route();
@@ -522,7 +525,7 @@ async function signOut(button) {
         main.innerHTML = failed('Settings', 'Can’t Sign Out', e.message);
         return focusOn(main.querySelector('h1'));
       }
-      note = e.message;  // signed out here only: Sign In says so
+      note = e.message;
     }
     await sub?.unsubscribe().catch(() => {});
     signIn('', '', note);
@@ -547,12 +550,11 @@ addEventListener('hashchange', async () => {
     const ok = await guarded(next);
     if (mine !== turn || shown !== 'app') return;
     if (ok === false) history.replaceState(null, '', place);
-    if (location.hash === place && leave) return;  // the screen still shown stays as it is; one already left is drawn again
+    if (location.hash === place && leave) return;
   }
   route();
 });
 
-/* ---------- Sign-in ---------- */
 function signIn(err = '', password = '', note) {
   shown = 'signin';
   place = '';
@@ -562,8 +564,9 @@ function signIn(err = '', password = '', note) {
   clearTimeout(syncTimer);
   leave?.();
   leave = () => {};
-  stream?.close();
-  stream = runs = busyNow = asking = null;
+  stopStream();
+  retries = 0;
+  runs = busyNow = asking = null;
   clearInterval(syncPollTimer);
   watchers.clear();
   auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',
@@ -580,7 +583,6 @@ function signIn(err = '', password = '', note) {
   });
 }
 
-/* ---------- Start ---------- */
 async function start() {
   try {
     const session = await api('/api/session');
