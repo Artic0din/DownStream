@@ -459,12 +459,11 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         try {
           S.config.hidden_series = await api('/api/hidden', { tvdbId: s.tvdbId, hidden: hideNow });
         } catch (err) {
-          onSaved();
+          if (root.isConnected && d.open) onSaved();
           throw new Error(`Series settings saved, but Hide from Schedule failed: ${err.message}`);
         }
       }
-      say('Saved');
-      onSaved();
+      if (root.isConnected && d.open) { say('Saved'); onSaved(); }
     },
   });
   d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));

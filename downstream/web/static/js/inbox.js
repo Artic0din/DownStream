@@ -70,12 +70,12 @@ export function render(root) {
       act(b, '/api/inbox/clear', 'Clearing', 'Notifications cleared');
     }
   });
-  load();
   const stop = live((cards, queue) => {
     const next = sig(cards, queue);
-    if (liveSig !== null && next !== liveSig) load();
+    if (liveSig !== null ? next !== liveSig : loading && cards.some(c => c.prompt)) load();
     liveSig = next;
   });
+  load();
   const timer = setInterval(() => load(), 15000);
   return () => { alive = false; stop(); clearInterval(timer); };
 }

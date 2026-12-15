@@ -317,7 +317,7 @@ function mountLog(el) {
 }
 function appendLines(added) {
   if (!added.length) return;
-  const keep = added.length > MAX_LOG_LINES ? added.slice(-MAX_LOG_LINES) : added;
+  const keep = (added.length > MAX_LOG_LINES ? added.slice(-MAX_LOG_LINES) : added).map(l => l.length > MAX_TAIL_CHARS ? l.slice(-MAX_TAIL_CHARS) : l);
   const drop = Math.max(0, LOG.lines.length + keep.length - MAX_LOG_LINES);
   if (drop) LOG.lines.splice(0, drop);
   LOG.lines.push(...keep);
@@ -361,7 +361,7 @@ function openLog(run) {
     if (LOG.ws !== ws || LOG.lines.length || LOG.tail || !h) return;
     if (e.wasClean) {
       appendLines([`▸ ${name(h)} on ${svc(h.service)}`]);
-      LOG.tail = out(h)[2](h) || '';
+      LOG.tail = (out(h)[2](h) || '').slice(0, MAX_TAIL_CHARS);
     } else {
       LOG.err = true;
       LOG.tail = 'The log didn’t load. Try again.';

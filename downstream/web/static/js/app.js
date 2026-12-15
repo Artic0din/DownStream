@@ -299,7 +299,6 @@ function watch() {
   if (shown !== 'app' || document.hidden) return;
   stopStream();
   const mine = stream = new EventSource('/api/runs/live');
-  mine.onopen = () => { if (mine === stream) retries = 0; };
   mine.onmessage = e => {
     if (mine !== stream) return;
     let p;

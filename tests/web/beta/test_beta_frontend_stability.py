@@ -510,6 +510,7 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     page.get_by_role("dialog").get_by_role("button", name="Close").click()
     held_ref[0].fulfill(json={"log": "late trace"})
     page.wait_for_timeout(150)
+    assert page.locator("dialog.sheet pre").text_content() == "Loading…", "Closed sheet was mutated by late response"
     assert not errors, f"Closing showReference mid-flight threw: {errors}"
 
     # 2b. Downloads openJobOpts held while navigating away must not open sheet on next screen.
