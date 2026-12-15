@@ -254,7 +254,9 @@ def test_terminal_batch_closes_promptly_on_logout_while_waiting_for_next_episode
         async with TestClient(TestServer(app)) as client:
             client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
             async with client.ws_connect(f"/api/terminal?batch={VALID_BATCH}", headers=_origin(client)) as ws:
-                await asyncio.sleep(0.02)
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(ws.receive(), timeout=0.05)
+                assert not ws.closed and len(ticks) > 0
                 logout = await client.post("/api/logout", headers={"X-DownStream": "1"})
                 before = len(ticks)
                 await _drain_ws(ws)
