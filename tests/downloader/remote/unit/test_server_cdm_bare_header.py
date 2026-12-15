@@ -13,8 +13,9 @@ import downstream.downloader.core.cdm as cdm_mod
 import downstream.downloader.core.cdm.detect as detect_mod
 from tests.downloader.core.test_playready_bare_header import bare_header
 from tests.downloader.remote.sessions import session_entry
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_handlers, session_licensing
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.config import config
 from downstream.downloader.core.drm import PlayReady
 from downstream.downloader.core.remote_protocol import APIErrorCode
 
@@ -97,7 +98,7 @@ def licence(monkeypatch):
     cdm, service = FakeCdm(), Service()
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: cdm)
     monkeypatch.setattr(detect_mod, "is_playready_cdm", lambda c: c is cdm)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
@@ -105,16 +106,18 @@ def licence(monkeypatch):
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "playready")
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: None)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
     def post(data, track):
         session = session_entry(service_tag="EX", service_instance=service, tracks={"vid": track})
 
-        async def get_session(sid, req):
+        async def get_session(sid, policy):
             return session
 
-        monkeypatch.setattr(handlers, "get_validated_session", get_session)
-        return handlers.session_license_handler({"mode": "server_cdm", "drm_type": "playready", **data}, "sess", None)
+        monkeypatch.setattr(session_handlers, "get_validated_session", get_session)
+        return session_licensing.session_license_handler(
+            {"mode": "server_cdm", "drm_type": "playready", **data}, "sess", None
+        )
 
     return SimpleNamespace(post=post, cdm=cdm, service=service)
 

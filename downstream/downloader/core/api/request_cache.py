@@ -14,8 +14,6 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from aiohttp import web
-
 from downstream.downloader.core.api import auth_policy
 from downstream.downloader.core.api.compression import InflateLimitError, safe_inflate
 from downstream.downloader.core.api.errors import APIError
@@ -34,9 +32,9 @@ from downstream.downloader.core.remote_protocol import APIErrorCode
 log = logging.getLogger("api")
 
 
-def api_key_namespace(request: KeyPolicy | web.Request | None) -> str:
+def api_key_namespace(policy: KeyPolicy | None) -> str:
     """Name of the caller's cache directories, derived from its API key so no caller can guess another's."""
-    return key_namespace(auth_policy.caller_key(request))
+    return key_namespace(auth_policy.caller_key(policy))
 
 
 @functools.lru_cache(maxsize=256)
@@ -183,14 +181,13 @@ class RequestCache:
         service_instance: Any,
         data: dict[str, Any],
         normalized_service: str,
-        request: KeyPolicy | web.Request | None,
         client_login: bool,
         policy: KeyPolicy,
     ) -> None:
         """Give the service a new cache directory, seeded from the client's ``cache``."""
         from downstream.downloader.core.api.stats import stats
 
-        api_key = auth_policy.caller_key(request)
+        api_key = auth_policy.caller_key(policy)
         if stats.mode != "remote_only":
             tag = service_instance.cache.service_tag
             service_instance.cache = keyed_cache(tag, service_instance, normalized_service, api_key, policy)
@@ -211,10 +208,6 @@ class RequestCache:
             if cache_data:
                 payload["cache"] = cache_data
         return payload
-
-    async def json_response(self, payload: dict[str, Any]) -> web.Response:
-        """Answer with ``payload``, plus the updated ``cache`` for a client that logged in itself."""
-        return web.json_response(await self.finalize_payload(payload))
 
     async def cleanup(self) -> None:
         await remove_cache_dirs([self.tag])

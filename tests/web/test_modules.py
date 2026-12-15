@@ -1021,7 +1021,7 @@ def test_options_resolve_dl_params_and_merge_flag_layers():
 def test_relay_services_cache_and_invalidation(monkeypatch):
     import asyncio
     from downstream.downloader.core import config as core_config_mod
-    from downstream.downloader.core.api import handlers as handlers_mod
+    from downstream.downloader.core.api import relay_pool
     from downstream.downloader.core.engine import runtime as runtime_mod
 
     engine = EmbeddedEngine()
@@ -1034,7 +1034,7 @@ def test_relay_services_cache_and_invalidation(monkeypatch):
         asked.append(name)
         return [{"tag": "NF", "remote": name}]
 
-    monkeypatch.setattr(handlers_mod, "remote_services_info", fake_fetch)
+    monkeypatch.setattr(relay_pool, "remote_services_info", fake_fetch)
 
     first = asyncio.run(engine.catalogue.list_relay_services())
     second = asyncio.run(engine.catalogue.list_relay_services())

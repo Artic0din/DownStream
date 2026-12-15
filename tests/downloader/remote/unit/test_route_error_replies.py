@@ -19,10 +19,19 @@ from typing import Any, NoReturn
 import pytest
 from aiohttp import web
 
-from downstream.downloader.core.api import handlers, routes, server_keys
+from downstream.downloader.core.api import (
+    auth_policy,
+    http,
+    relay_pool,
+    routes,
+    server_keys,
+    service_catalogue,
+    service_launch,
+    session_handlers,
+)
+from downstream.downloader.core.api.auth_policy import api_key_authentication, dashboard_authentication
 from downstream.downloader.core.api.compression import compression_middleware
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.handlers import api_key_authentication, dashboard_authentication
 from downstream.downloader.core.api.input_bridge import InputBridge
 from downstream.downloader.core.api.routes import (
     DASHBOARD_ROUTES,
@@ -167,14 +176,14 @@ def generic_cases() -> dict[str, Case]:
         if method == "POST" and route in BODIES:
             cases[f"{method} {route} not json"] = Case(method, path, "{not json")
             cases[f"{method} {route} not an object"] = Case(method, path, "[1]")
-        if "{session_id}" in route and not route.startswith(handlers.DASHBOARD_PREFIX):
+        if "{session_id}" in route and not route.startswith(auth_policy.DASHBOARD_PREFIX):
             if route == SAMPLES_ROUTE:
                 path = SAMPLES
             body = BODIES.get(route) if method == "POST" else None
             cases[f"{method} {route} unknown session"] = Case(method, path, body)
             cases[f"{method} {route} wrong owner"] = Case(method, path, body, session=Faulty(), owner=OTHER_KEY)
             cases[f"{method} {route} plain before the handler's try"] = Case(
-                method, path, body, patch={"get_validated_session": Faulty().fail}
+                method, path, body, patch={"session_handlers.get_validated_session": Faulty().fail}
             )
             if route in AUTHENTICATED_ROUTES + [SAMPLES_ROUTE]:
                 cases[f"{method} {route} not authenticated"] = Case(
@@ -190,7 +199,7 @@ def fault_cases() -> dict[str, Case]:
     for kind in ("api", "plain", "exit"):
         for late in (False, True):
             when = " late" if late else ""
-            heartbeat = {"routes.HEARTBEAT_INTERVAL": 0.01} if late else {}
+            heartbeat = {"http.HEARTBEAT_INTERVAL": 0.01} if late else {}
             cases[f"titles {kind}{when}"] = Case("GET", fill(TITLES_ROUTE), session=Faulty(kind, late), patch=heartbeat)
             cases[f"tracks {kind}{when}"] = Case(
                 "POST", fill(TRACKS_ROUTE), BODIES[TRACKS_ROUTE], session=Faulty(kind, late), patch=heartbeat
@@ -208,7 +217,7 @@ def fault_cases() -> dict[str, Case]:
                     fill(SEGMENTS_ROUTE),
                     BODIES[SEGMENTS_ROUTE],
                     session=Faulty(),
-                    patch={"served_url": Faulty(kind, late).fail, **heartbeat},
+                    patch={"session_handlers.served_url": Faulty(kind, late).fail, **heartbeat},
                 )
         cases[f"license proxy {kind}"] = Case("POST", fill(LICENSE_ROUTE), BODIES[LICENSE_ROUTE], session=Faulty(kind))
         cases[f"segments {kind}"] = Case(
@@ -216,7 +225,7 @@ def fault_cases() -> dict[str, Case]:
             fill(SEGMENTS_ROUTE),
             {"track_ids": ["no-such-track"]} if kind == "api" else BODIES[SEGMENTS_ROUTE],
             session=Faulty(),
-            patch={} if kind == "api" else {"client_session_auth": Faulty(kind).fail},
+            patch={} if kind == "api" else {"session_handlers.client_session_auth": Faulty(kind).fail},
         )
         cases[f"segment filter {kind}"] = Case(
             "POST", fill(SEGMENT_FILTER_ROUTE), BODIES[SEGMENT_FILTER_ROUTE], session=Faulty(kind)
@@ -238,19 +247,22 @@ def fault_cases() -> dict[str, Case]:
             patch={"server_keys.load_server_vaults": Faulty(kind).fail},
         )
         cases[f"search {kind}"] = Case(
-            "POST", SEARCH_ROUTE, BODIES[SEARCH_ROUTE], patch={"run_service_search": Faulty(kind).fail}
+            "POST", SEARCH_ROUTE, BODIES[SEARCH_ROUTE], patch={"service_launch.run_service_search": Faulty(kind).fail}
         )
         cases[f"search remote {kind}"] = Case(
             "POST",
             SEARCH_ROUTE,
             {**BODIES[SEARCH_ROUTE], "remote": "elsewhere"},
-            patch={"remote_server": Faulty(kind).fail},
+            patch={"relay_pool.remote_server": Faulty(kind).fail},
         )
         cases[f"session create {kind}"] = Case(
             "POST",
             SESSION_CREATE_ROUTE,
             BODIES[SESSION_CREATE_ROUTE],
-            patch={"resolve_handler_proxy": lambda *args: (None, None), "launch_served": Faulty(kind).fail},
+            patch={
+                "auth_policy.resolve_handler_proxy": lambda *args: (None, None),
+                "service_launch.launch_served": Faulty(kind).fail,
+            },
         )
     cases["release unknown outcome"] = Case(
         "POST", fill(RELEASE_ROUTE), {**BODIES[RELEASE_ROUTE], "outcome": "paused"}, session=Faulty()
@@ -266,9 +278,9 @@ def fault_cases() -> dict[str, Case]:
     )
     for route in (SEARCH_ROUTE, SESSION_CREATE_ROUTE):
         cases[f"POST {route} plain before the handler's try"] = Case(
-            "POST", route, BODIES[route], patch={"validate_service": Faulty().fail}
+            "POST", route, BODIES[route], patch={"auth_policy.validate_service": Faulty().fail}
         )
-    cases["services plain"] = Case("GET", "/api/services", patch={"routes.service_catalogue": Faulty().fail})
+    cases["services plain"] = Case("GET", "/api/services", patch={"service_catalogue.service_catalogue": Faulty().fail})
     cases["search unknown service"] = Case("POST", SEARCH_ROUTE, {"service": "NOPE", "query": "film"})
     cases["search no query"] = Case("POST", SEARCH_ROUTE, {"service": "EXAMPLE"})
     cases["session create unknown service"] = Case(
@@ -282,10 +294,16 @@ def fault_cases() -> dict[str, Case]:
     )
     cases["titles no channel"] = Case("GET", fill(TITLES_ROUTE), session=Faulty(), attached=False)
     cases["session create proxy refused"] = Case(
-        "POST", SESSION_CREATE_ROUTE, BODIES[SESSION_CREATE_ROUTE], patch={"resolve_handler_proxy": Faulty("api").fail}
+        "POST",
+        SESSION_CREATE_ROUTE,
+        BODIES[SESSION_CREATE_ROUTE],
+        patch={"auth_policy.resolve_handler_proxy": Faulty("api").fail},
     )
     cases["session create proxy failed"] = Case(
-        "POST", SESSION_CREATE_ROUTE, BODIES[SESSION_CREATE_ROUTE], patch={"resolve_handler_proxy": Faulty().fail}
+        "POST",
+        SESSION_CREATE_ROUTE,
+        BODIES[SESSION_CREATE_ROUTE],
+        patch={"auth_policy.resolve_handler_proxy": Faulty().fail},
     )
     return cases
 
@@ -402,11 +420,21 @@ async def test_error_replies_match_the_snapshot(
     client = await aiohttp_client(app)
     store = get_session_store()
     replies = {}
+    patch_modules = {
+        "auth_policy": auth_policy,
+        "http": http,
+        "relay_pool": relay_pool,
+        "routes": routes,
+        "server_keys": server_keys,
+        "service_catalogue": service_catalogue,
+        "service_launch": service_launch,
+        "session_handlers": session_handlers,
+    }
     for name, item in sorted({**generic_cases(), **fault_cases()}.items()):
         with pytest.MonkeyPatch.context() as mp:
             for target, value in item.patch.items():
                 module, _, attr = target.rpartition(".")
-                mp.setattr({"routes": routes, "server_keys": server_keys}.get(module, handlers), attr, value)
+                mp.setattr(patch_modules[module], attr, value)
             if item.session is not None:
                 await open_session(item.session, item.owner, item.status, item.attached)
             try:

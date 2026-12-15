@@ -7,7 +7,7 @@ import pytest
 
 from downstream.downloader.commands.dl import dl
 from downstream.downloader.core import login
-from downstream.downloader.core.api import download_manager, handlers
+from downstream.downloader.core.api import download_manager, service_launch
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.config import config
 from downstream.downloader.core.placement import Placement
@@ -54,7 +54,7 @@ def movie_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "cdm", {})  # the machine's cdm map would make dl load a device
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda _: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda _: SimpleNamespace(cli=movie_cli)))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: None)
     monkeypatch.setattr(login, "get_cookie_jar", lambda *args: None)
     monkeypatch.setattr(login, "get_credentials", lambda *args: None)
 

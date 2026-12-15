@@ -20,8 +20,9 @@ import pywidevine.pssh as wv_pssh_mod
 import downstream.downloader.core.cdm as cdm_mod
 import downstream.downloader.core.cdm.detect as detect_mod
 import downstream.downloader.core.drm as drm_mod
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_licensing
 from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.config import config
 from downstream.downloader.core.drm import PlayReady, Widevine
 from downstream.downloader.core.service import Service
 from downstream.downloader.core.title_source import TitleSource
@@ -163,12 +164,12 @@ def widevine_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(drm_mod, "Widevine", StubWidevine)
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: FakeWidevineCdm())
     monkeypatch.setattr(detect_mod, "is_widevine_cdm", lambda cdm: True)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
     monkeypatch.setattr(server_keys, "cache_to_vaults", lambda keys, name, **_: None)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
 
 @pytest.fixture
@@ -176,11 +177,11 @@ def playready_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(drm_mod, "PlayReady", StubPlayReady)
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: FakePlayReadyCdm())
     monkeypatch.setattr(detect_mod, "is_playready_cdm", lambda cdm: True)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "cache_to_vaults", lambda keys, name, **_: None)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
 
 def _server_cdm(service: Any, drm_type: str) -> dict[str, str]:
@@ -319,7 +320,7 @@ def test_server_cdm_typeerror_inside_the_service_is_not_retried(drm_type: str, r
 
 
 def _proxy(service: Any, drm_type: str, **relayed: Any) -> Any:
-    return handlers.handle_proxy_license(
+    return session_licensing.handle_proxy_license(
         service=service,
         title=SimpleNamespace(),
         track=SimpleNamespace(),

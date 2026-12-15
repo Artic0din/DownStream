@@ -20,7 +20,6 @@ from downstream.downloader.core.api import (
     auth_policy,
     http,
     licence_cap,
-    relay_pool,
     request_cache,
     server_keys,
     service_catalogue,
@@ -54,18 +53,14 @@ from downstream.downloader.core.manifests.snapshot import capture
 from downstream.downloader.core.remote_protocol import (
     APIErrorCode,
     AuthStatus,
-    PromptAnswer,
-    PromptReply,
     SegmentFilterReply,
     SegmentFilterRequest,
-    SessionClosed,
     SessionCreated,
     SessionInfo,
     TitlesReply,
     TracksReply,
     TracksRequest,
 )
-from downstream.downloader.core.service import AUTH_ONLY_TITLE
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.session import RnetSession
 from downstream.downloader.core.tunnel import HEARTBEAT, MAX_MESSAGE, MAX_TUNNELS, TUNNELS, Tunnel, tunnel_proxy
@@ -123,9 +118,7 @@ def require_authenticated(session: SessionEntry) -> None:
         )
 
 
-async def get_validated_session(
-    session_id: str, request: KeyPolicy | web.Request | None, needs_channel: bool = True
-) -> Any:
+async def get_validated_session(session_id: str, policy: KeyPolicy | None, needs_channel: bool = True) -> Any:
     """Fetch a remote session and make sure that the caller owns it."""
     from downstream.downloader.core.api.session_store import get_session_store
 
@@ -133,7 +126,7 @@ async def get_validated_session(
     session = await store.get(session_id)
     if not session:
         raise session_not_found(session_id)
-    if request is not None and not holds(session, auth_policy.caller_key(request), auth_policy.remote_addr_of(request)):
+    if policy is not None and not holds(session, policy.owner_key, policy.remote_addr):
         raise APIError(APIErrorCode.FORBIDDEN, "Session access denied")
     if needs_channel and not session.auth_only and session.presence.state in (ClientState.AWAITED, ClientState.POLLING):
         raise APIError(APIErrorCode.CLIENT_OUTDATED, CLIENT_OUTDATED_MESSAGE)
@@ -141,14 +134,16 @@ async def get_validated_session(
     return session
 
 
-def session_policy(session: Any, request: web.Request | None) -> KeyPolicy:
+def session_policy(session: Any, policy: KeyPolicy | None) -> KeyPolicy:
     """The API key policy a remote session was created with, so a reload cannot change it for that session.
 
     An API key with no ``cdm`` entry of its own for the service still follows the server's ``cdm`` after a reload,
     at the height pinned in it.
     """
     pinned = getattr(session, "policy", None)
-    return pinned if isinstance(pinned, KeyPolicy) else auth_policy.request_policy(request)
+    if isinstance(pinned, KeyPolicy):
+        return pinned
+    return policy if policy is not None else KeyPolicy.of(None)
 
 
 def client_owns_login(session: SessionEntry) -> bool:
@@ -189,7 +184,7 @@ def scrub_track_data(data: dict[str, Any] | None, session: Any) -> dict[str, Any
 
 async def create_session_payload(
     data: dict[str, Any],
-    request: KeyPolicy | web.Request | None,
+    policy: KeyPolicy,
     title_id: str,
     profile: str | None,
     pending: PendingCreate,
@@ -200,7 +195,6 @@ async def create_session_payload(
 
     normalized_service = pending.service_tag
     auth_only = data.get("auth_only", False)
-    policy = auth_policy.request_policy(request)
     if (height := licence_cap.requested_height(data.get("quality"))) is not None:
         policy = replace(policy, quality=height)
     server_account = auth_policy.server_account_for(policy, normalized_service)
@@ -214,11 +208,11 @@ async def create_session_payload(
         raise APIError(APIErrorCode.FORBIDDEN, "Server account access is required")
     server_login = server_account or local_server_auth
     proxy_param, proxy_providers = await asyncio.to_thread(
-        auth_policy.resolve_handler_proxy, data, normalized_service, request, server_login
+        auth_policy.resolve_handler_proxy, data, normalized_service, policy, server_login
     )
 
     session_id = pending.session_id
-    session_cache_dir = f"_sessions/{request_cache.api_key_namespace(request)}/{uuid.uuid4()}/{normalized_service}"
+    session_cache_dir = f"_sessions/{request_cache.api_key_namespace(policy)}/{uuid.uuid4()}/{normalized_service}"
     session_cache_tag = None if server_login else session_cache_dir
     session_cache_root = Path(config.directories.cache)  # a config reload can move the live root before cleanup
     if server_account:
@@ -252,7 +246,7 @@ async def create_session_payload(
 
     def build_service() -> service_launch.Launched:
         with capture_service_logs(service_class_name, log_buffer):
-            return service_launch.launch_served(purpose, data, normalized_service, title_id, profile, request)
+            return service_launch.launch_served(purpose, data, normalized_service, title_id, profile, policy)
 
     cache_data = data.get("cache", {})
     client = data.get("client")
@@ -354,73 +348,6 @@ async def create_session_payload(
     )
 
 
-async def create_session(
-    data: dict[str, Any],
-    request: KeyPolicy | web.Request | None,
-    title_id: str,
-    profile: str | None,
-    pending: PendingCreate,
-) -> web.Response:
-    return web.json_response(await create_session_payload(data, request, title_id, profile, pending))
-
-
-async def session_create_handler(data: dict[str, Any], request: web.Request | None = None) -> web.Response:
-    """Direct session-create handler kept for unit tests."""
-    from downstream.downloader.core.api.session_store import get_session_store, refuse_while_draining
-
-    refuse_while_draining()
-    if not isinstance(data, dict):
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: service")
-    session_id = new_session_id(data)
-    service_tag = data.get("service")
-    title_id = data.get("title_id")
-    profile = http.client_profile(data)
-    auth_only = data.get("auth_only", False)
-
-    if not isinstance(service_tag, str) or not service_tag.strip():
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: service")
-    if not isinstance(auth_only, bool):
-        raise APIError(APIErrorCode.INVALID_INPUT, "auth_only must be a boolean")
-    if auth_only:
-        if title_id is not None and (not isinstance(title_id, str) or title_id.strip()):
-            raise APIError(APIErrorCode.INVALID_INPUT, "auth_only sessions must not provide title_id")
-        title_id = AUTH_ONLY_TITLE
-    elif not isinstance(title_id, str) or not title_id.strip():
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required parameter: title_id")
-
-    normalized_service = auth_policy.validate_service(service_tag, request)
-    if not normalized_service:
-        service_options.request_locale(data)
-        raise APIError(
-            APIErrorCode.INVALID_SERVICE,
-            f"Invalid or unavailable service: {service_tag}",
-            details={"service": service_tag},
-        )
-    service_options.request_locale(data, service_options.loaded_service_locale_option_names(normalized_service, data))
-
-    try:
-        address = request.remote if request else None
-        pending = PendingCreate(
-            session_id, normalized_service, auth_policy.caller_key(request), address, "session_id" in data
-        )
-        async with get_session_store().creating(pending):
-            return await create_session(data, request, title_id, profile, pending)
-    except APIError:
-        raise
-    except (Exception, SystemExit) as e:
-        log.exception("Error creating session")
-        debug_mode = request.app.get("debug_api", False) if request else False
-        return handle_api_exception(
-            e,
-            context={
-                "operation": "session_create",
-                "service": service_tag,
-                **({"auth_only": True} if auth_only else {"title_id": title_id}),
-            },
-            debug_mode=debug_mode,
-        )
-
-
 @api_handler
 @categorized
 async def session_create(request: web.Request) -> web.Response:
@@ -452,9 +379,9 @@ async def session_create(request: web.Request) -> web.Response:
     return web.json_response(created.to_dict())
 
 
-async def session_titles_handler(session_id: str, request: web.Request | None = None) -> web.Response:
+async def session_titles_handler(session_id: str, policy: KeyPolicy | None = None) -> web.Response:
     """Get titles for the authenticated remote session."""
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, policy)
     refuse_sign_in_only(session)
     require_authenticated(session)
 
@@ -481,7 +408,7 @@ async def session_titles_handler(session_id: str, request: web.Request | None = 
         return web.json_response(reply)
     except (Exception, SystemExit) as e:
         log.exception("Error getting titles")
-        debug_mode = request.app.get("debug_api", False) if request else False
+        debug_mode = policy.debug_api if policy is not None else False
         return handle_api_exception(
             e,
             context={"operation": "session_titles", "session_id": session_id},
@@ -494,14 +421,12 @@ async def session_titles_handler(session_id: str, request: web.Request | None = 
 @categorized
 async def session_titles(request: web.Request) -> web.Response:
     """HTTP adapter for ``GET /api/session/{session_id}/titles``."""
-    return await session_titles_handler(request.match_info["session_id"], request)
+    return await session_titles_handler(request.match_info["session_id"], auth_policy.request_policy(request))
 
 
-async def session_tracks_handler(
-    data: TracksRequest, session_id: str, request: web.Request | None = None
-) -> web.Response:
+async def session_tracks_handler(data: TracksRequest, session_id: str, policy: KeyPolicy | None = None) -> web.Response:
     """Get tracks and chapters for a specific title in the remote session."""
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, policy)
     refuse_sign_in_only(session)
     require_authenticated(session)
 
@@ -545,11 +470,11 @@ async def session_tracks_handler(
             kind = reported_client(service_instance)
             session.title_cdm_clients[str(title_id)] = kind
 
-        policy = session_policy(session, request)
+        eff_policy = session_policy(session, policy)
         candidates = await asyncio.to_thread(
             server_keys.server_drm_candidates,
             session.service_tag,
-            policy,
+            eff_policy,
             "",
             [*tracks.videos, *tracks.audio],
             server_keys.loaded_cdm_system(session),
@@ -584,7 +509,7 @@ async def session_tracks_handler(
         raise
     except (Exception, SystemExit) as e:
         log.exception(f"Error getting tracks for title {sanitize_log(title_id)}")
-        debug_mode = request.app.get("debug_api", False) if request else False
+        debug_mode = policy.debug_api if policy is not None else False
         return handle_api_exception(
             e,
             context={"operation": "session_tracks", "session_id": session_id, "title_id": title_id},
@@ -599,14 +524,14 @@ async def session_tracks(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/session/{session_id}/tracks``."""
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    return await session_tracks_handler(data, session_id, request)
+    return await session_tracks_handler(data, session_id, auth_policy.request_policy(request))
 
 
 async def session_segments_handler(
-    data: dict[str, Any], session_id: str, request: web.Request | None = None
+    data: dict[str, Any], session_id: str, policy: KeyPolicy | None = None
 ) -> web.Response:
     """Get segment URLs for selected tracks."""
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, policy)
     require_authenticated(session)
 
     track_ids = data.get("track_ids", [])
@@ -650,7 +575,7 @@ async def session_segments_handler(
         raise
     except (Exception, SystemExit) as e:
         log.exception("Error resolving segments")
-        debug_mode = request.app.get("debug_api", False) if request else False
+        debug_mode = policy.debug_api if policy is not None else False
         return handle_api_exception(
             e,
             context={"operation": "session_segments", "session_id": session_id},
@@ -665,14 +590,14 @@ async def session_segments(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/session/{session_id}/segments``."""
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    return await session_segments_handler(data, session_id, request)
+    return await session_segments_handler(data, session_id, auth_policy.request_policy(request))
 
 
 async def session_segment_filter_handler(
-    data: SegmentFilterRequest, session_id: str, request: web.Request | None = None
+    data: SegmentFilterRequest, session_id: str, policy: KeyPolicy | None = None
 ) -> web.Response:
     """Run the service's HLS ``OnSegmentFilter`` for one track and return the unwanted segment URIs."""
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, policy)
     require_authenticated(session)
 
     track_id = data.get("track_id")
@@ -713,48 +638,7 @@ async def session_segment_filter(request: web.Request) -> web.Response:
     """HTTP adapter for ``POST /api/session/{session_id}/segment-filter``."""
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    return await session_segment_filter_handler(data, session_id, request)
-
-
-async def session_prompt_get_handler(session_id: str, request: web.Request | None = None) -> web.Response:
-    """Direct prompt-get handler kept for unit tests."""
-    session = await get_validated_session(session_id, request, needs_channel=False)
-    bridge = session.input_bridge
-
-    def respond(reply: PromptReply) -> web.Response:
-        if bridge and (observation := bridge.get_authentication_observation()) is not None:
-            reply["authentication"] = observation.to_dict()
-        return web.json_response(reply)
-
-    if bridge and (cdm_ask := bridge.get_pending_cdm_ask()) and cdm_ask.cdm_call is not None:
-        return respond(
-            PromptReply(
-                status=AuthStatus.PENDING_INPUT,
-                prompt=bridge.get_pending_prompt(),
-                cdm_call=cdm_ask.cdm_call,
-                ask_id=cdm_ask.id,
-            )
-        )
-
-    if session.auth_status == AuthStatus.AUTHENTICATED:
-        reply = PromptReply(status=AuthStatus.AUTHENTICATED)
-        if bridge and (approval := relay_pool.serialize_approval(bridge.get_pending_approval())) is not None:
-            reply["approval"] = approval
-        return respond(reply)
-
-    if session.auth_status == AuthStatus.FAILED:
-        return respond(PromptReply(status=AuthStatus.FAILED, error=session.auth_error or "unknown error"))
-
-    if bridge and (ask := bridge.get_pending_ask()) and ask.prompt:
-        reply = PromptReply(status=AuthStatus.PENDING_INPUT, prompt=ask.prompt, ask_id=ask.id)
-        if ask.qr:
-            reply["qr"] = ask.qr
-        return respond(reply)
-
-    reply = PromptReply(status=AuthStatus.AUTHENTICATING)
-    if bridge and (approval := relay_pool.serialize_approval(bridge.get_pending_approval())) is not None:
-        reply["approval"] = approval
-    return respond(reply)
+    return await session_segment_filter_handler(data, session_id, auth_policy.request_policy(request))
 
 
 @api_handler
@@ -764,28 +648,6 @@ async def session_prompt_get(request: web.Request) -> web.Response:
     session_id = request.match_info["session_id"]
     prompt = await request_engine(request).auth.get_prompt(session_id, policy=auth_policy.request_policy(request))
     return web.json_response(prompt.to_dict())
-
-
-async def session_prompt_post_handler(
-    data: PromptAnswer, session_id: str, request: web.Request | None = None
-) -> web.Response:
-    """Direct prompt-post handler kept for unit tests."""
-    session = await get_validated_session(session_id, request, needs_channel=False)
-
-    response_text = data.get("response")
-    if response_text is None:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
-    ask_id = data.get("ask_id")
-    if ask_id is not None and not isinstance(ask_id, str):
-        raise APIError(APIErrorCode.INVALID_INPUT, "ask_id must be a string")
-
-    bridge = session.input_bridge
-    if bridge is None or bridge.status != AuthStatus.PENDING_INPUT:
-        raise APIError(APIErrorCode.INVALID_INPUT, "No prompt pending for this session")
-
-    if not bridge.submit_response(str(response_text), ask_id):
-        raise APIError(APIErrorCode.INVALID_INPUT, "No prompt pending for this session")
-    return web.json_response({"status": "accepted"})
 
 
 @api_handler
@@ -804,9 +666,9 @@ async def session_prompt_submit(request: web.Request) -> web.Response:
     return web.json_response({"status": "accepted"})
 
 
-async def session_info_handler(session_id: str, request: web.Request | None = None) -> web.Response:
+async def session_info_handler(session_id: str, policy: KeyPolicy | None = None) -> web.Response:
     """Make sure that the remote session is valid, and get the remote session info."""
-    session = await get_validated_session(session_id, request, needs_channel=False)
+    session = await get_validated_session(session_id, policy, needs_channel=False)
     return web.json_response(
         SessionInfo(
             session_id=session.session_id,
@@ -822,33 +684,7 @@ async def session_info_handler(session_id: str, request: web.Request | None = No
 @api_handler
 async def session_info(request: web.Request) -> web.Response:
     """HTTP adapter for ``GET /api/session/{session_id}``."""
-    return await session_info_handler(request.match_info["session_id"], request)
-
-
-async def session_delete_handler(session_id: str, request: web.Request | None = None) -> web.Response:
-    """Direct session-delete handler kept for unit tests."""
-    from downstream.downloader.core.api.session_store import get_session_store
-
-    store = get_session_store()
-    ended = store.end_pending(session_id, auth_policy.caller_key(request), request.remote if request else None)
-    if ended and store.peek(session_id) is None:
-        return web.json_response(SessionClosed(status="ok"))
-    session = await get_validated_session(session_id, request, needs_channel=False)
-
-    session.end()
-    cache_tag = session.cache_tag
-    cache_data = (
-        request_cache.collect_cache_files(cache_tag, cache_root=session.cache_root)
-        if cache_tag and client_owns_login(session)
-        else {}
-    )
-
-    await store.delete(session_id)
-
-    response = SessionClosed(status="ok")
-    if cache_data:
-        response["cache"] = cache_data
-    return web.json_response(response)
+    return await session_info_handler(request.match_info["session_id"], auth_policy.request_policy(request))
 
 
 @api_handler
@@ -864,11 +700,31 @@ async def session_delete(request: web.Request) -> web.Response:
     return web.json_response(reply)
 
 
+@api_handler
+async def remote_logins(request: web.Request) -> web.Response:
+    """HTTP adapter for ``GET /api/remote/logins``."""
+    logins = await request_engine(request).auth.list_relay_logins(policy=auth_policy.request_policy(request))
+    return web.json_response({"logins": [item.to_dict() for item in logins]})
+
+
+@api_handler
+async def remote_login_input(request: web.Request) -> web.Response:
+    """HTTP adapter for ``POST /api/remote/logins/{login_id}/input``."""
+    data = await json_body(request)
+    raw_response = data.get("response")
+    await request_engine(request).auth.submit_relay_login_input(
+        request.match_info["login_id"],
+        None if raw_response is None else str(raw_response),
+        policy=auth_policy.request_policy(request),
+    )
+    return web.json_response({"status": "accepted"})
+
+
 async def session_channel_handler(session_id: str, request: web.Request) -> web.StreamResponse:
     """Attach the caller's session channel, which carries the messages the server starts for the remote session."""
     from downstream.downloader.core.api.session_store import get_session_store
 
-    session = await get_validated_session(session_id, request, needs_channel=False)
+    session = await get_validated_session(session_id, auth_policy.request_policy(request), needs_channel=False)
     ws = web.WebSocketResponse(heartbeat=HEARTBEAT)
     await ws.prepare(request)
     await session.channel.serve(ws, session, _since(request), get_session_store().draining)
@@ -883,8 +739,9 @@ async def session_channel(request: web.Request) -> web.StreamResponse:
 
 async def tunnel_handler(request: web.Request) -> web.StreamResponse:
     """Open a ``--local-proxy`` tunnel, or reattach to the caller's tunnel named by ``?id=``."""
+    policy = auth_policy.request_policy(request)
     owner = http.request_secret_key(request)
-    client = auth_policy.shared_key_client(request)
+    client = auth_policy.shared_key_client(policy)
     tunnel_id = request.query.get("id")
     active = TUNNELS.get(tunnel_id) if tunnel_id else None
     if tunnel_id and (not active or active.owner != owner or active.client != client):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from downstream.downloader.core.api.handlers import RelayStop
+from downstream.downloader.core.api.relay_pool import RelayStop
 from downstream.downloader.core.engine._auth import EmbeddedAuth
 from downstream.downloader.core.engine._catalogue import EmbeddedCatalogue
 from downstream.downloader.core.engine._cdm import EmbeddedCdm

@@ -332,6 +332,61 @@ class SyncJobs:
     ) -> JobStarted:
         return self._run(self._engine.jobs.retry(job_id, policy=policy), self._t(timeout))
 
+    def prioritize(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return self._run(self._engine.jobs.prioritize(job_id, policy=policy), self._t(timeout))
+
+    def get_speed_limits(
+        self,
+        *,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, float | None]:
+        return self._run(self._engine.jobs.get_speed_limits(policy=policy), self._t(timeout))
+
+    def set_speed_limit(
+        self,
+        data: Mapping[str, Any],
+        *,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, float | None]:
+        return self._run(self._engine.jobs.set_speed_limit(data, policy=policy), self._t(timeout))
+
+    def set_job_speed_limit(
+        self,
+        job_id: str,
+        data: Mapping[str, Any],
+        *,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return self._run(self._engine.jobs.set_job_speed_limit(job_id, data, policy=policy), self._t(timeout))
+
+    def list_history(
+        self,
+        *,
+        limit: Any = None,
+        service: str | None = None,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return self._run(self._engine.jobs.list_history(limit=limit, service=service, policy=policy), self._t(timeout))
+
+    def delete_history(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        self._run(self._engine.jobs.delete_history(job_id, policy=policy), self._t(timeout))
+
 
 class SyncAuth:
     """Synchronous view of Engine.auth for scheduler threads."""

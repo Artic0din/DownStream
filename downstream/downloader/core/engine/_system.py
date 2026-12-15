@@ -10,11 +10,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
-from downstream.downloader.core import __code_hash__, __version__
+from downstream.downloader.core import __code_hash__, __version__, binaries
 from downstream.downloader.core import config as core_config_module
 from downstream.downloader.core import service_repo
 from downstream.downloader.core import services as services_module
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import (
+    auth_policy,
+    catalogue_handlers,
+    dashboard_handlers,
+    http,
+    service_catalogue,
+)
 from downstream.downloader.core.api.download_manager import get_download_manager
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.api.key_policy import KeyPolicy
@@ -77,10 +83,8 @@ class EmbeddedSystem:
 
     async def health(self, *, policy: KeyPolicy | None = None) -> HealthInfo:
         async def _op(_policy: KeyPolicy) -> HealthInfo:
-            from downstream.downloader.core.api.routes import latest_release
-
             try:
-                latest_version = await latest_release()
+                latest_version = await service_catalogue.latest_release()
                 update_info: dict[str, Any] = {
                     "update_available": latest_version is not None,
                     "current_version": __version__,
@@ -119,10 +123,10 @@ class EmbeddedSystem:
                 "history_limit": int(serve_cfg.get("history_limit", 100)),
                 "services": serve_cfg.get("services") or None,
                 "remote_only": bool(serve_cfg.get("remote_only", False)),
-                "cdm_overrides": handlers.redact_config(serve_cfg.get("cdm_overrides")),
+                "cdm_overrides": service_catalogue.redact_config(serve_cfg.get("cdm_overrides")),
                 "allow_job_credentials": bool(serve_cfg.get("allow_job_credentials", False)),
                 "server_accounts": {
-                    tag: handlers.server_account_regions(tag)
+                    tag: auth_policy.server_account_regions(tag)
                     for tag in (serve_cfg.get("server_accounts") or {})
                     if eff_policy.allows("server_accounts", tag)
                 }
@@ -139,7 +143,7 @@ class EmbeddedSystem:
             )
             raw_cdm = dict(cfg.cdm or {}) if isinstance(cfg.cdm, dict) else {}
             return EngineConfig(
-                dl=handlers.redact_config(cfg.dl),
+                dl=service_catalogue.redact_config(cfg.dl),
                 cdm=raw_cdm if eff_policy.is_internal else {},
                 serve=serve_view,
                 services=service_tags,
@@ -161,7 +165,7 @@ class EmbeddedSystem:
                         DependencyCheck(
                             name=str(dep["name"]),
                             installed=binary is not None,
-                            version=handlers.binary_version(binary),
+                            version=binaries.binary_version(binary),
                             required=bool(dep["required"]),
                         )
                     )
@@ -175,8 +179,8 @@ class EmbeddedSystem:
         async def _op(eff_policy: KeyPolicy) -> MaintenanceCleared:
             from downstream.downloader.commands.env import clear_directory
 
-            handlers.require_admin(eff_policy)
-            handlers.require_no_active_downloads("clear cache")
+            auth_policy.require_admin(eff_policy)
+            catalogue_handlers.require_no_active_downloads("clear cache")
             _, freed_bytes = await asyncio.to_thread(clear_directory, core_config_module.config.directories.cache)
             return MaintenanceCleared(cleared=True, freed_bytes=int(freed_bytes))
 
@@ -186,8 +190,8 @@ class EmbeddedSystem:
         async def _op(eff_policy: KeyPolicy) -> MaintenanceCleared:
             from downstream.downloader.commands.env import clear_directory
 
-            handlers.require_admin(eff_policy)
-            handlers.require_no_active_downloads("clear temp")
+            auth_policy.require_admin(eff_policy)
+            catalogue_handlers.require_no_active_downloads("clear temp")
             _, freed_bytes = await asyncio.to_thread(clear_directory, core_config_module.config.directories.temp)
             return MaintenanceCleared(cleared=True, freed_bytes=int(freed_bytes))
 
@@ -195,14 +199,14 @@ class EmbeddedSystem:
 
     async def status(self, *, policy: KeyPolicy | None = None) -> dict[str, Any]:
         async def _op(eff_policy: KeyPolicy) -> dict[str, Any]:
-            handlers.require_admin(eff_policy)
-            return handlers.dashboard_status()
+            auth_policy.require_admin(eff_policy)
+            return dashboard_handlers.dashboard_status()
 
         return await self._runtime.run("dashboard_status", _op, policy=policy, allow_config_error=True)
 
     async def sessions(self, *, policy: KeyPolicy | None = None) -> list[dict[str, Any]]:
         async def _op(eff_policy: KeyPolicy) -> list[dict[str, Any]]:
-            handlers.require_admin(eff_policy)
+            auth_policy.require_admin(eff_policy)
             return [entry.summary() for entry in get_session_store().list()]
 
         return await self._runtime.run("dashboard_sessions", _op, policy=policy)
@@ -216,10 +220,10 @@ class EmbeddedSystem:
         policy: KeyPolicy | None = None,
     ) -> LogPage:
         async def _op(eff_policy: KeyPolicy) -> LogPage:
-            handlers.require_admin(eff_policy)
+            auth_policy.require_admin(eff_policy)
             before = ring.seq
             records = ring.since(since, level, logger)
-            return LogPage(seq=handlers._poll_cursor(before, records), records=records)
+            return LogPage(seq=http._poll_cursor(before, records), records=records)
 
         return await self._runtime.run("dashboard_logs", _op, policy=policy, allow_config_error=True)
 
@@ -234,7 +238,7 @@ class EmbeddedSystem:
         """Atomically reload downstream.yaml via ServerRuntime, optionally draining and refreshing Services."""
 
         async def _op(eff_policy: KeyPolicy) -> ReloadResult:
-            handlers.require_admin(eff_policy)
+            auth_policy.require_admin(eff_policy)
             server_runtime = self._runtime.active_server_runtime()
             async with self._runtime.reload_lock():
                 light_reload = not drain and not reload_services

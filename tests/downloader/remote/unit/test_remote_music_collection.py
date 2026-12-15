@@ -14,7 +14,7 @@ import responses
 from tests.downloader.core.test_music_renderer import OWN_FACTS, mixed
 from tests.downloader.remote.sessions import hold_session, session_entry
 from tests.downloader.remote.unit.test_session_reopen import SERVER, make_service
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import session_handlers
 from downstream.downloader.core.remote_service import RemoteError, RemoteService
 from downstream.downloader.core.titles import Movie, Movies
 from downstream.downloader.core.titles.music import Album, Music, Song
@@ -42,8 +42,8 @@ def titles_reply(monkeypatch: pytest.MonkeyPatch, service: Any) -> dict[str, Any
     async def validated(*_: Any) -> Any:
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", validated)
-    response = asyncio.run(handlers.session_titles_handler("sid"))
+    monkeypatch.setattr(session_handlers, "get_validated_session", validated)
+    response = asyncio.run(session_handlers.session_titles_handler("sid"))
     assert response.status == 200
     return json.loads(response.body)
 

@@ -10,8 +10,10 @@ import pytest
 
 from tests.downloader.remote.key_source import remote_session
 from tests.downloader.remote.sessions import launch_session
-from downstream.downloader.core.api import handlers, key_policy
+from downstream.downloader.core.api import key_policy, service_launch, service_options
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.config import config
+from downstream.downloader.core.services import Services
 from downstream.downloader.core.remote_protocol import Licensor
 from downstream.downloader.core.remote_service import RemoteService
 
@@ -37,12 +39,14 @@ def launched(monkeypatch: pytest.MonkeyPatch, licensor: Licensor, supplied: Any,
     monkeypatch.setattr(
         key_policy, "load_service_config", lambda tag: {**SERVER, "preferences": {**SERVER["preferences"]}}
     )
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: "server-device")
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: "server-device")
     monkeypatch.setattr(
-        handlers, "served_context", lambda obj, plan, keys: built.update(cdm=obj.cdm, config=obj.config, keys=keys)
+        service_options,
+        "served_context",
+        lambda obj, plan, keys: built.update(cdm=obj.cdm, config=obj.config, keys=keys),
     )
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: service)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(Services, "load", lambda tag: service)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a, **k: SimpleNamespace())
     data = {"cdm_type": "widevine", "cdm_relay": True, "service_config": supplied}
     launch_session("EXAMPLE1", "t", data, licensor=licensor)
     return built
@@ -110,7 +114,7 @@ def test_the_client_reads_its_own_preferences(
     listing = [{"tag": "EXAMPLE1", "client_config": ["preferences"]}]
     monkeypatch.setattr(remote_mod, "resolve_server", lambda name: ("http://127.0.0.1:1", "", {}))
     monkeypatch.setattr(remote_mod, "remote_service_list", lambda name: listing)
-    monkeypatch.setattr(handlers.config, "services", {"example1": own})
+    monkeypatch.setattr(config, "services", {"example1": own})
     caplog.set_level(logging.DEBUG)
     name = RemoteService.__name__
     try:

@@ -5,9 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from downstream.downloader.core.api import handlers, job_admission
+from downstream.downloader.core.api import auth_policy, job_admission
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -27,18 +31,17 @@ ENTITLEMENTS = [
 
 @pytest.fixture
 def serve_users(monkeypatch):
-    monkeypatch.setattr(handlers.config, "serve", {"users": USERS}, raising=False)
-    monkeypatch.setattr(handlers, "request_secret_key", lambda request: request.headers.get("X-Secret-Key"))
+    monkeypatch.setattr(config, "serve", {"users": USERS}, raising=False)
 
 
-def request(key):
-    return SimpleNamespace(headers={"X-Secret-Key": key} if key else {})
+def policy_for(key):
+    return KeyPolicy.of(key)
 
 
 def test_download_gate_uses_job_service(serve_users):
-    job_admission.enforce_download_gates({"service": "EXAMPLE1"}, request("tier2key"))
+    job_admission.enforce_download_gates({"service": "EXAMPLE1"}, policy_for("tier2key"))
     with pytest.raises(APIError):
-        job_admission.enforce_download_gates({"service": "EXAMPLE2"}, request("tier2key"))
+        job_admission.enforce_download_gates({"service": "EXAMPLE2"}, policy_for("tier2key"))
 
 
 @pytest.mark.parametrize(("service", "allowed"), [("EXAMPLE1", True), ("EXAMPLE2", False)])
@@ -58,16 +61,16 @@ async def test_retry_gate_uses_job_service(serve_users, monkeypatch, service, al
         create_job=lambda *args, **kwargs: new_job,
     )
     monkeypatch.setattr(dm, "get_download_manager", lambda: manager)
-    monkeypatch.setattr(handlers, "owns_job", lambda job, request: True)
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: tag)
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(auth_policy, "owns_job", lambda job, policy: True)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: tag)
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
 
     if allowed:
-        response = await handlers.retry_download_job_handler("job1", request("tier2key"))
-        assert response.status == 202
+        started = await EmbeddedEngine().jobs.retry("job1", policy=policy_for("tier2key"))
+        assert started.job_id == "new"
     else:
         with pytest.raises(APIError) as ei:
-            await handlers.retry_download_job_handler("job1", request("tier2key"))
+            await EmbeddedEngine().jobs.retry("job1", policy=policy_for("tier2key"))
         assert ei.value.error_code == APIErrorCode.FORBIDDEN
 
 
@@ -75,8 +78,8 @@ async def test_retry_gate_uses_job_service(serve_users, monkeypatch, service, al
 def test_download_gate_follows_entitlement(serve_users, key, allowed):
     # A download job licenses with the server CDM, so submission obeys the same gate.
     if allowed:
-        job_admission.enforce_download_gates({}, request(key))
+        job_admission.enforce_download_gates({}, policy_for(key))
     else:
         with pytest.raises(APIError) as ei:
-            job_admission.enforce_download_gates({}, request(key))
+            job_admission.enforce_download_gates({}, policy_for(key))
         assert ei.value.error_code == APIErrorCode.FORBIDDEN

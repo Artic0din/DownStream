@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import click
-from aiohttp import web
 
 from downstream.downloader.core.api import (
     api_proxy,
@@ -68,7 +67,7 @@ class JobSpec:
     params: dict[str, Any]
 
 
-async def admit_job(data: dict[str, Any], request: KeyPolicy | web.Request | None = None) -> JobSpec:
+async def admit_job(data: dict[str, Any], policy: KeyPolicy | None = None) -> JobSpec:
     """The job that the request body ``data`` asks for, checked, merged with the server defaults and allowed for the
     caller's API key. Raises one APIError for the first refusal. A create and a retry both come here."""
     http.require_fields(data, "service", "title_id")
@@ -77,15 +76,15 @@ async def admit_job(data: dict[str, Any], request: KeyPolicy | web.Request | Non
     if refusal := service_options.wanted_refusal(data.get("wanted")):
         raise APIError(APIErrorCode.INVALID_INPUT, refusal, details={"wanted": data.get("wanted")})
 
-    server, info, data = await relay_pool.relay_target(data, request)
-    service = info["tag"] if info else auth_policy.validate_service(data["service"], request)
+    server, info, data = await relay_pool.relay_target(data, policy)
+    service = info["tag"] if info else auth_policy.validate_service(data["service"], policy)
     if not service:
         raise APIError(
             APIErrorCode.INVALID_SERVICE,
             f"Invalid or unavailable service: {data['service']}",
             details={"service": data["service"]},
         )
-    return await asyncio.to_thread(job_spec, {**data, "service": service}, server, request)
+    return await asyncio.to_thread(job_spec, {**data, "service": service}, server, policy)
 
 
 LANGUAGE_PICKS = frozenset({"lang", "a_lang", "s_lang"})
@@ -93,7 +92,7 @@ LANGUAGE_PICKS = frozenset({"lang", "a_lang", "s_lang"})
 NULL_IS_UNSENT = LANGUAGE_PICKS | {"range"}
 
 
-def job_spec(data: dict[str, Any], server: str | None, request: KeyPolicy | web.Request | None) -> JobSpec:
+def job_spec(data: dict[str, Any], server: str | None, policy: KeyPolicy | None) -> JobSpec:
     """The blocking part of :func:`admit_job`, for a request with a resolved service tag; ``server`` names the
     remote server of a relayed job. The server stamps ``server_proxy``, so a client value cannot grant it."""
     data = check_parameters(data)
@@ -122,7 +121,7 @@ def job_spec(data: dict[str, Any], server: str | None, request: KeyPolicy | web.
         params["lang"] = [params["language"]]
     merged = {**params, "service": service, "title_id": data["title_id"]}
     check_plan(merged)
-    enforce_download_gates(merged, request)
+    enforce_download_gates(merged, policy)
 
     # Service options travel nested, so a flat key the worker reads stays a dl value; click fills the defaults
     # when the worker builds the service. A remote service applies its own on the remote server.
@@ -134,7 +133,7 @@ def job_spec(data: dict[str, Any], server: str | None, request: KeyPolicy | web.
         service_options.cast_or_refuse(cli_params, click.Context(click.Command(service)), options)
         service_options.warn_ignored(ignored)
         params["service_params"] = options
-    params.update(auth_policy.proxy_grant(request).stamps())
+    params.update(auth_policy.proxy_grant(policy).stamps())
     return JobSpec(service, data["title_id"], params)
 
 
@@ -270,7 +269,7 @@ def check_plan(params: dict[str, Any]) -> None:
             raise invalid(f"Invalid sub_font: {e}", params) from None
 
 
-def enforce_download_gates(params: dict[str, Any], request: KeyPolicy | web.Request | None = None) -> None:
+def enforce_download_gates(params: dict[str, Any], policy: KeyPolicy | None = None) -> None:
     """Refuse a job that the caller's API key or the ``serve`` config does not allow, from its merged parameters.
 
     A download job licenses with the server CDM, so the API key needs ``server_cdm`` for the service, and an API
@@ -280,28 +279,28 @@ def enforce_download_gates(params: dict[str, Any], request: KeyPolicy | web.Requ
     ``serve.allow_job_credentials``.
     """
     service = params.get("service")
-    policy = auth_policy.request_policy(request)
-    if not policy.allows("server_cdm", service):
+    eff_policy = policy if policy is not None else KeyPolicy.of(None)
+    if not eff_policy.allows("server_cdm", service):
         raise APIError(
             APIErrorCode.FORBIDDEN,
             "Download jobs license with the server CDM, which is not enabled for this API key on this service",
         )
-    if service and policy.owns_identity(service):
+    if service and eff_policy.owns_identity(service):
         raise APIError(
             APIErrorCode.FORBIDDEN,
             "Download jobs run on the server's own device config, and this API key has its own for this service",
         )
-    licence_cap.check_job(policy.max_height(service), params)
+    licence_cap.check_job(eff_policy.max_height(service), params)
 
     tag = service or ""
     api_proxy.admit(
-        auth_policy.proxy_grant(request),
+        auth_policy.proxy_grant(policy),
         tag,
         params,
-        server_account=lambda: auth_policy.server_account_for(policy, tag),
+        server_account=lambda: auth_policy.server_account_for(eff_policy, tag),
     )
 
-    effective_serve = policy.serve
+    effective_serve = eff_policy.serve
     requested_cdm = params.get("cdm")
     if requested_cdm:
         allowed = effective_serve.get("cdm_overrides")

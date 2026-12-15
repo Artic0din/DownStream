@@ -18,7 +18,8 @@ from pywidevine.pssh import PSSH as WvPSSH
 import downstream.downloader.core.cdm as cdm_mod
 import downstream.downloader.core.cdm.detect as detect_mod
 from tests.downloader.core.key_resolver import StandInCdm
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_licensing
+from downstream.downloader.core.config import config
 from downstream.downloader.core.drm import PlayReady, Widevine
 
 pytestmark = pytest.mark.unit
@@ -32,12 +33,12 @@ def server_env(monkeypatch):
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: StandInCdm())
     monkeypatch.setattr(detect_mod, "is_widevine_cdm", lambda cdm: True)
     monkeypatch.setattr(detect_mod, "is_playready_cdm", lambda cdm: True)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
     monkeypatch.setattr(server_keys, "cache_to_vaults", lambda keys, name, **_: None)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
 
 def _bypass_service(kind: str):

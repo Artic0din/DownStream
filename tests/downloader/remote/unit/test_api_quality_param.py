@@ -12,7 +12,9 @@ import pytest
 import downstream.downloader.commands.dl as dl_module
 from tests.downloader.admission import refusal
 from tests.downloader.remote.sessions import launch_session
-from downstream.downloader.core.api import download_manager, handlers, key_policy
+from downstream.downloader.core.api import download_manager, key_policy, service_launch, service_options
+from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
@@ -43,7 +45,7 @@ def test_a_rest_job_converts_quality_and_passes_cdm_only(tmp_path: Path, monkeyp
     monkeypatch.setattr(dl_module, "dl", FakeDl)
     monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(Services, "load", staticmethod(lambda s: FakeService))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
 
     with pytest.raises(_Captured) as exc:
         download_manager.perform_download("job-1", "EXAMPLE1", "t1", {"quality": "1080p", "cdm_only": True})
@@ -60,9 +62,9 @@ def session_params(monkeypatch: pytest.MonkeyPatch, data: dict) -> dict:
         return SimpleNamespace()
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda service: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: None)
-    monkeypatch.setattr(handlers, "instantiate_service", fake_instantiate)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: None)
+    monkeypatch.setattr(Services, "load", lambda service: None)
+    monkeypatch.setattr(service_options, "instantiate_service", fake_instantiate)
     launch_session("EXAMPLE", "title", data)
     return seen["params"]
 
@@ -74,6 +76,6 @@ def test_a_remote_session_gets_quality_as_heights(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.parametrize("quality", ["tall", "0"])
 def test_a_remote_session_refuses_a_malformed_quality(monkeypatch: pytest.MonkeyPatch, quality: str) -> None:
-    with pytest.raises(handlers.APIError) as exc:
+    with pytest.raises(APIError) as exc:
         session_params(monkeypatch, {"quality": quality})
-    assert exc.value.error_code == handlers.APIErrorCode.INVALID_PARAMETERS
+    assert exc.value.error_code == APIErrorCode.INVALID_PARAMETERS

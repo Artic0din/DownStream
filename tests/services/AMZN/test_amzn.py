@@ -2070,7 +2070,7 @@ def test_get_titles_fails_closed_on_a_query() -> None:
 
 
 def test_artwork_is_populated_across_search_series_and_movie() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     good_card = (
         '<article data-card-title="Fallout" data-card-entity-type="TV Show" data-card-entitlement="Entitled">'

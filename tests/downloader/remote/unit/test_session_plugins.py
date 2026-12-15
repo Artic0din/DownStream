@@ -17,12 +17,15 @@ import pytest
 from tests.downloader.drm_plugins import ExampleDevice
 from tests.downloader.remote.key_source import remote_session
 from tests.downloader.remote.sessions import launch_session, stub_service_build
-from downstream.downloader.core.api import handlers, key_policy
+from downstream.downloader.core.api import auth_policy, key_policy, service_launch, service_options, session_handlers
 from downstream.downloader.core.api import session_store as store_mod
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.cdm.detect import cdm_system
+from downstream.downloader.core.config import config
 from downstream.downloader.core.drm import CustomDRM
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode, Licensor
+from downstream.downloader.core.services import Services
 from downstream.downloader.core.tracks import Tracks, Video
 from downstream.downloader.core.tracks.track import Track
 
@@ -96,7 +99,7 @@ def test_a_plugin_device_that_does_not_load_sends_no_facts(caplog: pytest.LogCap
 )
 def test_a_malformed_plugin_list_is_refused(plugins: Any) -> None:
     with pytest.raises(APIError) as e:
-        handlers.client_plugins(plugins)
+        service_launch.client_plugins(plugins)
     assert e.value.error_code == APIErrorCode.INVALID_INPUT
 
 
@@ -144,7 +147,7 @@ def tracks_reply(client_plugins: Any) -> tuple[Any, Any]:
         entry.presence.attached()
         entry.title_map = {"t1": "EXAMPLE title"}
         try:
-            resp = await handlers.session_tracks_handler({"title_id": "t1"}, "plugins")
+            resp = await session_handlers.session_tracks_handler({"title_id": "t1"}, "plugins")
             answer: Any = json.loads(resp.text)
         except APIError as e:
             answer = e
@@ -188,20 +191,20 @@ def test_the_create_route_keeps_the_client_plugin_list(monkeypatch: pytest.Monke
         def authenticate(self, cookies: Any, credential: Any) -> None:
             pass
 
-    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: Service)
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args: (None, []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(Services, "load", lambda service: Service)
     stub_service_build(monkeypatch, Service)
     listed = {"example": {"version": "1.0", "device": DEVICE_FACTS}}
 
     async def run() -> Any:
-        body = {"service": "EXAMPLE", "title_id": "t", "session_id": str(uuid.uuid4()), "plugins": listed}
-        resp = await handlers.session_create_handler(body)
-        session_id = json.loads(resp.body)["session_id"]
-        entry = store_mod.get_session_store().peek(session_id)
-        await store_mod.get_session_store().delete(session_id)
+        created = await EmbeddedEngine().auth.create_session(
+            "EXAMPLE", title_id="t", options={"session_id": str(uuid.uuid4()), "plugins": listed}
+        )
+        entry = store_mod.get_session_store().peek(created.session_id)
+        await store_mod.get_session_store().delete(created.session_id)
         return entry
 
     assert asyncio.run(run()).client_plugins == listed
@@ -212,15 +215,15 @@ def launched_cdm_for(monkeypatch: pytest.MonkeyPatch, licensor: Licensor, client
     seen: dict[str, Any] = {}
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
     monkeypatch.setattr(
-        handlers, "load_full_cdm", lambda service, profile, cdm_type, cfg, cdm_client=None: f"server {cdm_type}"
+        service_launch, "load_full_cdm", lambda service, profile, cdm_type, cfg, cdm_client=None: f"server {cdm_type}"
     )
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
 
     def instantiate(parent_ctx: click.Context, *rest: Any) -> Any:
         seen["cdm_for"] = parent_ctx.obj.cdm_for
         return SimpleNamespace()
 
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
     launch_session("EXAMPLE", "t", {"cdm_type": "widevine"}, licensor=licensor, client_plugins=client_plugins)
     return seen["cdm_for"]
 
@@ -256,8 +259,10 @@ def test_the_server_device_of_a_plugin_follows_the_client_the_service_reports_af
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda service, profile, cdm_type, cfg, cdm_client=None: cdm_client)
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(
+        service_launch, "load_full_cdm", lambda service, profile, cdm_type, cfg, cdm_client=None: cdm_client
+    )
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
     service = SimpleNamespace(cdm_client=None, cdm_clients=("tv",))
     seen: dict[str, Any] = {}
 
@@ -265,7 +270,7 @@ def test_the_server_device_of_a_plugin_follows_the_client_the_service_reports_af
         seen["cdm_for"] = parent_ctx.obj.cdm_for
         return service
 
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
     launch_session("EXAMPLE", "t", {"cdm_type": "widevine"}, licensor=Licensor.SERVER_CDM, client_plugins={})
     service.cdm_client = "tv"
     assert seen["cdm_for"]("example") == "tv"

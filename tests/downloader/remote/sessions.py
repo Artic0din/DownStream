@@ -7,10 +7,10 @@ from typing import Any, NoReturn
 import pytest
 import requests
 
-from downstream.downloader.core.api import handlers, key_policy
-from downstream.downloader.core.api.handlers import Launched, SessionLaunch
+from downstream.downloader.core.api import key_policy, service_launch, service_options
 from downstream.downloader.core.api.input_bridge import InputBridge
 from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.api.service_launch import Launched, SessionLaunch
 from downstream.downloader.core.api.session_store import SessionEntry
 from downstream.downloader.core.remote_lifetime import RemoteSessionLifetime
 from downstream.downloader.core.remote_protocol import LicensingMode, Licensor
@@ -56,14 +56,14 @@ def launch_session(
     **fields: Any,
 ) -> Launched:
     """``launch_served`` for a remote session of *service* with the :func:`session_launch` purpose."""
-    return handlers.launch_served(session_launch(licensor, **fields), data, service, title, profile)
+    return service_launch.launch_served(session_launch(licensor, **fields), data, service, title, profile)
 
 
 def stub_service_build(monkeypatch: pytest.MonkeyPatch, build: Callable[[], Any]) -> None:
     """Make every served launch build its service with *build*, with no service config or CDM behind it."""
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: build())
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a: None)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a, **k: build())
 
 
 def hold_session(service: Any, session_id: str | None = "sess") -> None:

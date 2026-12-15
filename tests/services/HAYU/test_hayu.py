@@ -3381,7 +3381,7 @@ def test_jwt_expiration_rejects_non_object_payload_and_non_finite_exp() -> None:
 
 
 def test_artwork_is_populated_across_search_show_and_season_paths() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     sp = search_payload()
     sp["shows"]["items"][0]["images"] = {  # type: ignore[index]

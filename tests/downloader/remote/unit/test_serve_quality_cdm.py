@@ -20,7 +20,15 @@ import pytest
 import downstream.downloader.core.cdm as cdm_mod
 from tests.downloader.drm_plugins import EXAMPLE as PLUGIN
 from downstream.downloader.core import plugins
-from downstream.downloader.core.api import handlers, key_policy, server_keys, session_store
+from downstream.downloader.core.api import (
+    auth_policy,
+    key_policy,
+    server_keys,
+    service_launch,
+    session_handlers,
+    session_licensing,
+    session_store,
+)
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.session_store import get_session_store
@@ -28,8 +36,10 @@ from downstream.downloader.core.cdm.detect import cdm_system, cdm_type_stub
 from downstream.downloader.core.config import config
 from downstream.downloader.core.drm import PlayReady, Widevine
 from downstream.downloader.core.drm.cenc import drm_stub
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode, AuthStatus, Licensor
 from downstream.downloader.core.server_runtime import prepare_serve_config
+from downstream.downloader.core.services import Services
 from downstream.downloader.core.tracks import Tracks, Video
 from downstream.downloader.core.tracks.track import Track
 
@@ -102,14 +112,14 @@ def licensed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
         made.append(cdm.name)
         drm.content_keys = dict.fromkeys(drm.kids, "11" * 16)
 
-    for module in (handlers, server_keys):
+    for module in (service_launch, server_keys):
         monkeypatch.setattr(module, "device_system", lambda name, _: SYSTEMS.get(name[:2]))
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", load_device)
     for drm in (Widevine, PlayReady):
         monkeypatch.setattr(drm, "get_content_keys", licence)
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *a: (None, []))
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: EXAMPLE)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *a: (None, []))
+    monkeypatch.setattr(Services, "load", lambda tag: EXAMPLE)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
     monkeypatch.setattr(config, "serve", {})
     monkeypatch.setattr(config, "key_vaults", [])
@@ -118,11 +128,11 @@ def licensed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
     return made
 
 
-async def create(**body: Any) -> Any:
+async def create(policy: KeyPolicy | None = None, **body: Any) -> Any:
     """The session entry of a session create with ``body``, with its client's channel attached and one title."""
-    body = {"service": "EXAMPLE", "title_id": "t1", "session_id": str(uuid.uuid4()), **body}
-    reply = json.loads((await handlers.session_create_handler(body)).text or "")
-    entry = get_session_store().peek(reply["session_id"])
+    opts = {"session_id": str(uuid.uuid4()), **body}
+    result = await EmbeddedEngine().auth.create_session("EXAMPLE", title_id="t1", options=opts, policy=policy)
+    entry = get_session_store().peek(result.session_id)
     assert entry is not None
     entry.presence.attached()
     entry.input_bridge.login_status = AuthStatus.AUTHENTICATED
@@ -132,11 +142,13 @@ async def create(**body: Any) -> Any:
 
 async def tracks_and_licence(entry: Any) -> str:
     """The ``server_cdm_type`` of the tracks reply, after a batch and a single licence of the track."""
-    tracks = json.loads((await handlers.session_tracks_handler({"title_id": "t1"}, entry.session_id)).text or "")
+    tracks = json.loads(
+        (await session_handlers.session_tracks_handler({"title_id": "t1"}, entry.session_id)).text or ""
+    )
     system = tracks["server_cdm_type"]
     for named in ({"track_ids": ["vid"]}, {"track_id": "vid"}):
         body = {"mode": "server_cdm", "drm_type": system, **named}
-        reply = json.loads((await handlers.session_license_handler(body, entry.session_id)).text or "")
+        reply = json.loads((await session_licensing.session_license_handler(body, entry.session_id)).text or "")
         assert reply["drm_type"] == system
     return system
 
@@ -151,9 +163,9 @@ async def used_device(licensed: list[str], **body: Any) -> str:
     return device
 
 
-async def created(**body: Any) -> Any:
+async def created(policy: KeyPolicy | None = None, **body: Any) -> Any:
     """The session entry of a session create with ``body``, already deleted from the store."""
-    entry = await create(**body)
+    entry = await create(policy=policy, **body)
     await get_session_store().delete(entry.session_id)
     return entry
 
@@ -186,12 +198,12 @@ async def test_the_service_and_the_licence_route_use_the_device_of_the_height(
     assert await used_device(licensed, quality=quality) == device
 
 
-@pytest.mark.parametrize("purpose", [handlers.LIST, handlers.SEARCH])
+@pytest.mark.parametrize("purpose", [service_launch.LIST, service_launch.SEARCH])
 def test_a_list_and_a_search_ignore_the_height(monkeypatch: pytest.MonkeyPatch, purpose: Any) -> None:
     monkeypatch.setattr(config, "cdm", {"EXAMPLE": TIERS})
-    monkeypatch.setattr(handlers, "server_login_material", lambda *a: (None, None))
+    monkeypatch.setattr(service_launch, "server_login_material", lambda *a: (None, None))
 
-    launched = handlers.launch_served(purpose, {"quality": [2160], "service_params": {}}, "EXAMPLE", "t1", None)
+    launched = service_launch.launch_served(purpose, {"quality": [2160], "service_params": {}}, "EXAMPLE", "t1", None)
 
     assert launched.service.cdm.name == "wv_a"
 
@@ -223,11 +235,12 @@ async def test_a_device_that_does_not_load_leaves_a_stub_of_its_system(monkeypat
 async def test_the_cap_still_keeps_the_server_device_off_a_taller_height(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "cdm", {"EXAMPLE": TIERS})
     policy = KeyPolicy({"server_cdm": True, "server_cdm_max_height": 1080})
-    monkeypatch.setattr(handlers, "request_policy", lambda request: policy)
 
-    assert (await created(quality=[2160], cdm_type="widevine")).licensing.licensor is Licensor.CLIENT_DEVICE
+    assert (
+        await created(policy=policy, quality=[2160], cdm_type="widevine")
+    ).licensing.licensor is Licensor.CLIENT_DEVICE
     with pytest.raises(APIError) as refusal:
-        await created(quality=[2160])
+        await created(policy=policy, quality=[2160])
     assert refusal.value.error_code is APIErrorCode.SERVER_CDM_CAPPED
 
 

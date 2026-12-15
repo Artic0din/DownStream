@@ -1602,7 +1602,7 @@ def test_get_titles_fails_closed_on_a_query() -> None:
 
 
 def test_artwork_is_populated_across_search_series_and_movie() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     entries = search_show_entries("c:0", TLOU_ID, "Chernobyl", f"/show/{TLOU_ID}", seasons=1)
     entries[1]["relationships"]["images"] = {

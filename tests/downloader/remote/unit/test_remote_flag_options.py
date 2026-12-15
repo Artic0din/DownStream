@@ -9,7 +9,7 @@ from unittest.mock import patch
 import click
 import pytest
 
-from downstream.downloader.core.api import handlers, routes
+from downstream.downloader.core.api import service_catalogue, service_options
 from downstream.downloader.core.remote_service import remote_service_params
 from downstream.downloader.core.service import Service
 from downstream.downloader.core.services import Services
@@ -32,8 +32,8 @@ class EXAMPLE(Service):
 @pytest.fixture
 def listing(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(Services, "load", staticmethod(lambda tag: EXAMPLE))
-    monkeypatch.setattr(routes, "SERVICE_DETAILS", {})
-    return dict(json.loads(json.dumps(routes.service_details("EXAMPLE"))))
+    monkeypatch.setattr(service_catalogue, "SERVICE_DETAILS", {})
+    return dict(json.loads(json.dumps(service_catalogue.service_details("EXAMPLE"))))
 
 
 def sent(info: dict[str, Any], argv: list[str]) -> dict[str, Any]:
@@ -45,7 +45,7 @@ def sent(info: dict[str, Any], argv: list[str]) -> dict[str, Any]:
 
 def served(params: dict[str, Any]) -> dict[str, Any]:
     ctx = click.Context(click.Command("dl"))
-    return dict(handlers.instantiate_service(ctx, EXAMPLE, "an-id", {"service_params": params}))
+    return dict(service_options.instantiate_service(ctx, EXAMPLE, "an-id", {"service_params": params}))
 
 
 def test_no_flag_reaches_the_server_service(listing: dict[str, Any]) -> None:
@@ -69,7 +69,7 @@ def test_a_listing_without_secondary_names_keeps_the_primary_flag_only(listing: 
 
 def test_a_rest_relay_sends_false_for_a_default_true_flag(listing: dict[str, Any]) -> None:
     assert remote_service_params(listing, {"service_params": {"flag": False, "loud": False}}) == {"flag": False}
-    options, _ = handlers.requested_service_options(
-        {"service_params": {"flag": False}}, EXAMPLE.cli.params, handlers.DL_TRANSPORT_KEYS
+    options, _ = service_options.requested_service_options(
+        {"service_params": {"flag": False}}, EXAMPLE.cli.params, service_options.DL_TRANSPORT_KEYS
     )
     assert options == {"flag": False}

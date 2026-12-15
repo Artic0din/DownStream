@@ -2169,7 +2169,7 @@ def test_a_pairing_that_failed_to_save_is_renewed_from_the_run_tokens(
 
 
 def test_artwork_is_populated_across_search_series_and_single_episode() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     search_session = FakeSession()
     search_session.add(
