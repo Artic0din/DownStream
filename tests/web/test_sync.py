@@ -1390,10 +1390,11 @@ def test_a_download_with_its_own_proxy_uses_it_queued_episodes_too_and_leaves_th
     assert queued == ["nordvpn:fr"]  # the queued card keeps it, for a cancel then queue again
     assert asked[2] == (
         "S02E07",
-        "us",
+        None,
         True,
-    )  # the next download: the series' own options again
+    )  # the next download: the series' own options again (--no-proxy drops --proxy)
     assert config["series"][111]["options"]["--proxy"] == "us"  # the setup is never changed
+    assert config["series"][111]["options"]["--no-proxy"] is True
 
 
 def test_the_next_download_starts_while_the_one_before_is_imported(tmp_path, monkeypatch):
@@ -9538,6 +9539,51 @@ def test_the_series_own_profile_and_proxy_win_over_downloader_yaml(tmp_path, mon
     ) == {"no_proxy": True}
     fake.system.config_data = EngineConfig(dl=["bad"], cdm={})  # type: ignore[arg-type]
     assert sync.sign_in_params({"service": "MLT", "options": {"--profile": "own"}}, {}) == {"profile": "own"}
+
+
+@pytest.mark.parametrize(
+    "yaml_dl",
+    [{"no_proxy": True}, {"RTLP": {"no_proxy": True}}],
+    ids=["yaml-global-no-proxy", "yaml-service-no-proxy"],
+)
+def test_per_run_proxy_overrides_yaml_no_proxy_for_lookup_and_download(tmp_path, monkeypatch, yaml_dl):
+    sync = load(tmp_path, monkeypatch)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl=yaml_dl, cdm={}))
+    sync.set_engine(fake.sync())
+    asked = []
+
+    def download(payload, run=None):
+        asked.append({k: v for k, v in payload.items() if k in ("proxy", "no_proxy")})
+        raise EngineError(APIErrorCode.NOT_FOUND, "no such title")
+
+    monkeypatch.setattr(sync, "run_job_retrying", download)
+    monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "notify_series", lambda *a, **k: None)
+
+    config = sync.read_file()
+    show = config["series"][111]
+    assert sync.serve_params({**show, "options": {"--proxy": "nordvpn:fr", "--no-proxy": False}}, config) == {
+        "proxy": "nordvpn:fr",
+        "service_params": {"movie": True},
+    }
+    req = sync.download_request(
+        {**show, "options": {"--proxy": "nordvpn:fr", "--no-proxy": False}},
+        config,
+        "S02E05",
+        tmp_path / "ep",
+    )
+    assert req["proxy"] == "nordvpn:fr"
+    assert "no_proxy" not in req
+
+    # Also verify with_options without explicit --no-proxy: False drops an inherited series --no-proxy.
+    overridden = sync.with_options({**show, "options": {"--no-proxy": True}}, {"options": {"--proxy": "nordvpn:fr"}})
+    assert sync.serve_params(overridden, config) == {"proxy": "nordvpn:fr", "service_params": {"movie": True}}
+    overridden_req = sync.download_request(overridden, config, "S02E05", tmp_path / "ep")
+    assert overridden_req["proxy"] == "nordvpn:fr"
+    assert "no_proxy" not in overridden_req
+
+    sync.sync(config, {}, [episode(111, 2, 5), episode(111, 2, 6)], manual=True, kind="manual", proxy="nordvpn:fr")
+    assert asked == [{"proxy": "nordvpn:fr"}, {"proxy": "nordvpn:fr"}]
 
 
 def test_a_retry_goes_before_the_episodes_still_to_come(tmp_path, monkeypatch):

@@ -1158,10 +1158,7 @@ def with_options(show: dict, extra: dict | None) -> dict:
         return show
     return {
         **show,
-        "options": {
-            **options.drop_legacy_explicit_empty_blanks(show.get("options")),
-            **options.drop_legacy_explicit_empty_blanks(extra.get("options")),
-        },
+        "options": options.merge_flag_layers(show.get("options"), extra.get("options"), clear_opposite_proxy=True),
         "service_options": {
             **(show.get("service_options") or {}),
             **(extra.get("service_options") or {}),
@@ -4812,11 +4809,11 @@ def stacked(show: dict, config: dict) -> tuple[dict, dict]:
     """The options for this series: the defaults, then the service's, then the series' own;
     each level overrides the one before for the same flag."""
     service = (config.get("service_defaults") or {}).get(show["service"]) or {}
-    dl = {
-        **options.drop_legacy_explicit_empty_blanks(config.get("defaults")),
-        **options.drop_legacy_explicit_empty_blanks(service.get("options")),
-        **options.drop_legacy_explicit_empty_blanks(show.get("options")),
-    }
+    dl = options.merge_flag_layers(
+        config.get("defaults"),
+        service.get("options"),
+        show.get("options"),
+    )
     own = {
         **(service.get("service_options") or {}),
         **(show.get("service_options") or {}),
@@ -4976,11 +4973,7 @@ def title_key(text: str) -> str:
     return re.sub(r"^the ", "", t)
 
 
-def _drop_yaml_proxy(value) -> bool:
-    try:
-        return urlparse(str(value)).username == "***"
-    except ValueError:
-        return True
+_drop_yaml_proxy = options.is_unusable_yaml_proxy
 
 
 def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -> dict:
@@ -4995,81 +4988,14 @@ def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -
         dl_config = {}
     except (requests.RequestException, ValueError, KeyError):
         dl_config = {}
-    specs = options.dl_specs()
-    by_flag = {s["flag"]: s.get("name") or options.name_of(s["flag"]) for s in specs} | {
-        s["short"]: s.get("name") or options.name_of(s["flag"]) for s in specs if s.get("short")
-    }
-    wanted = ("profile", "proxy", "no_proxy", "remote", "server")
-    yaml_wanted = ("profile", "proxy", "no_proxy")
-    yaml_global_raw = {k: v for k, v in dl_config.items() if not isinstance(v, dict)}
-    yaml_service_raw = dl_config.get(show["service"]) if isinstance(dl_config.get(show["service"]), dict) else {}
-    params: dict[str, object] = {}
-    proxy_winner: str | None = None
-    for raw in (yaml_global_raw, yaml_service_raw):
-        converted = {k: v for k, v in options.from_dl_config(raw, "").items() if k in yaml_wanted}
-        layer_no_proxy = bool(converted.get("no_proxy"))
-        layer_proxy = False
-        for k in yaml_wanted:
-            if k in raw and raw[k] in (None, False, ""):
-                params.pop(k, None)
-                continue
-            if k not in converted:
-                continue
-            if k == "proxy":
-                if _drop_yaml_proxy(converted[k]):
-                    params.pop("proxy", None)
-                    continue
-                if layer_no_proxy:
-                    continue
-                layer_proxy = True
-            elif k == "no_proxy" and not converted[k]:
-                params.pop("no_proxy", None)
-                continue
-            params[k] = converted[k]
-        if layer_no_proxy:
-            proxy_winner = "no_proxy"
-        elif layer_proxy:
-            proxy_winner = "proxy"
     service_opts = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("options") or {}
-    for layer in (
-        config.get("defaults") or {},
-        service_opts,
-        show.get("options") or {},
-    ):
-        if not isinstance(layer, dict):
-            continue
-        layer_by_name: dict[str, tuple[str, object]] = {}
-        for flag, value in layer.items():
-            name = by_flag.get(flag) or options.name_of(flag)
-            if name in wanted:
-                layer_by_name[name] = (flag, value)
-        layer_flags: dict[str, object] = {}
-        for name, (flag, value) in layer_by_name.items():
-            if value in (None, False, ""):
-                params.pop(name, None)
-            else:
-                layer_flags[flag] = value
-        converted = options.to_params(layer_flags, specs)
-        layer_no_proxy = bool(converted.get("no_proxy"))
-        layer_proxy = False
-        for k in wanted:
-            if k not in converted:
-                continue
-            if k == "proxy" and layer_no_proxy:
-                continue
-            params[k] = converted[k]
-            if k == "proxy" and converted[k]:
-                layer_proxy = True
-        if layer_no_proxy:
-            proxy_winner = "no_proxy"
-        elif layer_proxy:
-            proxy_winner = "proxy"
-    if params.get("no_proxy") and "proxy" in params:
-        if proxy_winner == "proxy":
-            params.pop("no_proxy", None)
-        else:
-            params.pop("proxy", None)
-    return params
+    return options.resolve_dl_params(
+        dl_config,
+        show["service"],
+        (config.get("defaults"), service_opts, show.get("options")),
+        allowed=("profile", "proxy", "no_proxy", "remote", "server"),
+        yaml_allowed=("profile", "proxy", "no_proxy"),
+    )
 
 
 def serve_params(show: dict, config: dict, engine: SyncEngine | None = None) -> dict:
@@ -5260,12 +5186,14 @@ def download_request(
     if not dl.get("--cdm") and (why := no_cdm(show["service"], config, eng)):
         raise ValueError(why)
     service = options.to_params(own, options.service_specs(service_entry(show["service"], config, eng)))
-    dl_config = options.from_dl_config(eng.system.config().dl, show["service"])
-    dl_config.pop("skip_existing", None)
-    request = {
-        **dl_config,
-        **options.to_params(dl, options.dl_specs()),
-    }
+    service_opts = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("options") or {}
+    raw_dl = eng.system.config().dl
+    request = options.resolve_dl_params(
+        raw_dl if isinstance(raw_dl, Mapping) else {},
+        show["service"],
+        (config.get("defaults"), service_opts, show.get("options")),
+        drop_yaml_keys=("skip_existing",),
+    )
     if int(show.get("parts") or 0) > 1:
         request.pop("skip_existing", None)
     if asked := show.get("asked_audio"):  # this download's own language first, the series' own after it as fallbacks
@@ -7784,10 +7712,7 @@ def instance_config(inst: dict, config: dict) -> dict:
             **own,
             **{
                 level: (
-                    {
-                        **options.drop_legacy_explicit_empty_blanks(v.get(level)),
-                        **options.drop_legacy_explicit_empty_blanks(per[level]),
-                    }
+                    options.merge_flag_layers(v.get(level), per[level], clear_opposite_proxy=True)
                     if level == "options"
                     else {**(v.get(level) or {}), **per[level]}
                 )

@@ -6,9 +6,10 @@ come straight from ``downstream.downloader.core.dl_options.DL_OPTIONS`` so the w
 drift out of sync with the core API table. A Service's own options come from its ``cli_params``.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 import shlex
 from types import MappingProxyType
+from urllib.parse import urlparse
 
 from downstream.downloader.core.dl_options import (
     DL_OPTIONS as CORE_DL_OPTIONS,
@@ -97,6 +98,159 @@ def drop_legacy_explicit_empty_blanks(opts: Mapping[str, object] | None) -> dict
         for k, v in (opts or {}).items()
         if not (k in EXPLICIT_EMPTY_FLAGS and isinstance(v, str) and not v.strip())
     }
+
+
+_PROXY_FLAG_PAIRS: tuple[tuple[str, str], ...] = (
+    ("--proxy", "--no-proxy"),
+    ("--proxy-download", "--no-proxy-download"),
+)
+_PROXY_PARAM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("proxy", "no_proxy"),
+    ("proxy_download", "no_proxy_download"),
+)
+
+
+def is_unusable_yaml_proxy(value: object) -> bool:
+    """A redacted (``http://***@host``) or malformed YAML proxy cannot be sent as a literal proxy argument."""
+    try:
+        return urlparse(str(value)).username == "***"
+    except ValueError:
+        return True
+
+
+def _has_text_value(value: object) -> bool:
+    return bool(value.strip()) if isinstance(value, str) else bool(value)
+
+
+def _is_enabled_flag(value: object) -> bool:
+    return bool(convert(value, "flag")) if value not in (None, False, "") else False
+
+
+def merge_flag_layers(
+    *layers: Mapping[str, object] | None,
+    clear_opposite_proxy: bool = False,
+) -> dict[str, object]:
+    """Merge web ``{--flag: value}`` layers lowest-to-highest, dropping legacy blanks on explicit-empty options."""
+    merged: dict[str, object] = {}
+    for index, layer in enumerate(layers):
+        if not isinstance(layer, Mapping):
+            continue
+        cleaned = drop_legacy_explicit_empty_blanks(layer)
+        if clear_opposite_proxy and index > 0:
+            for val_flag, off_flag in _PROXY_FLAG_PAIRS:
+                has_val = _has_text_value(cleaned.get(val_flag))
+                has_off = _is_enabled_flag(cleaned.get(off_flag))
+                if has_val and not has_off:
+                    merged.pop(off_flag, None)
+                elif has_off and not has_val:
+                    merged.pop(val_flag, None)
+        merged.update(cleaned)
+    return merged
+
+
+def resolve_dl_params(
+    dl_config: Mapping[str, object] | None,
+    service: str,
+    flag_layers: Sequence[Mapping[str, object] | None],
+    *,
+    allowed: Collection[str] | None = None,
+    yaml_allowed: Collection[str] | None = None,
+    drop_yaml_keys: Collection[str] = (),
+    specs: list[dict] | None = None,
+) -> dict[str, object]:
+    """Resolve YAML ``dl:`` defaults and ordered web flag layers into typed Engine parameters."""
+    active_specs = dl_specs() if specs is None else specs
+    kinds = {name: kind for name, kind, _, _ in DL_OPTIONS}
+    by_flag = {s["flag"]: s.get("name") or name_of(s["flag"]) for s in active_specs} | {
+        s["short"]: s.get("name") or name_of(s["flag"]) for s in active_specs if s.get("short")
+    }
+    yaml_keys = set(yaml_allowed) if yaml_allowed is not None else (set(allowed) if allowed is not None else None)
+    web_keys = set(allowed) if allowed is not None else None
+    drop_yaml = set(drop_yaml_keys)
+
+    params: dict[str, object] = {}
+    proxy_winners: dict[str, str | None] = {val_key: None for val_key, _ in _PROXY_PARAM_PAIRS}
+
+    def apply_proxy_winners(layer_off: dict[str, bool], layer_val: dict[str, bool]) -> None:
+        for val_key in proxy_winners:
+            if layer_off[val_key]:
+                proxy_winners[val_key] = "off"
+            elif layer_val[val_key]:
+                proxy_winners[val_key] = "value"
+
+    if isinstance(dl_config, Mapping):
+        yaml_global_raw = {k: v for k, v in dl_config.items() if not isinstance(v, Mapping)}
+        raw_service = dl_config.get(service)
+        yaml_service_raw = dict(raw_service) if isinstance(raw_service, Mapping) else {}
+        for raw in (yaml_global_raw, yaml_service_raw):
+            converted = {
+                k: v
+                for k, v in from_dl_config(raw, "").items()
+                if (yaml_keys is None or k in yaml_keys) and k not in drop_yaml
+            }
+            for k, v in raw.items():
+                if (
+                    k in kinds
+                    and (yaml_keys is None or k in yaml_keys)
+                    and k not in drop_yaml
+                    and k not in converted
+                    and v in (None, False, "")
+                ):
+                    params.pop(k, None)
+            layer_off = {val_key: bool(converted.get(off_key)) for val_key, off_key in _PROXY_PARAM_PAIRS}
+            layer_val = {val_key: False for val_key, _ in _PROXY_PARAM_PAIRS}
+            for k, v in converted.items():
+                if k in layer_off:
+                    if is_unusable_yaml_proxy(v):
+                        params.pop(k, None)
+                        continue
+                    if layer_off[k]:
+                        continue
+                    layer_val[k] = True
+                elif kinds.get(k) == "flag" and not v:
+                    params.pop(k, None)
+                    continue
+                params[k] = v
+            apply_proxy_winners(layer_off, layer_val)
+
+    for layer in flag_layers:
+        if not isinstance(layer, Mapping):
+            continue
+        cleaned = drop_legacy_explicit_empty_blanks(layer)
+        layer_by_name: dict[str, tuple[str, object]] = {}
+        for flag, value in cleaned.items():
+            name = by_flag.get(flag) or name_of(flag)
+            if web_keys is not None and name not in web_keys:
+                continue
+            layer_by_name[name] = (flag, value)
+        layer_flags: dict[str, object] = {}
+        for name, (flag, value) in layer_by_name.items():
+            if value in (None, False, ""):
+                params.pop(name, None)
+            else:
+                layer_flags[flag] = value
+        converted = to_params(layer_flags, active_specs)
+        for name in layer_by_name:
+            if name not in converted:
+                params.pop(name, None)
+        layer_off = {val_key: bool(converted.get(off_key)) for val_key, off_key in _PROXY_PARAM_PAIRS}
+        layer_val = {val_key: False for val_key, _ in _PROXY_PARAM_PAIRS}
+        for k, v in converted.items():
+            if k in layer_off and layer_off[k]:
+                continue
+            params[k] = v
+            if k in layer_val and v:
+                layer_val[k] = True
+        apply_proxy_winners(layer_off, layer_val)
+
+    for val_key, off_key in _PROXY_PARAM_PAIRS:
+        if params.get(off_key) and val_key in params:
+            if proxy_winners[val_key] == "value":
+                params.pop(off_key, None)
+            else:
+                params.pop(val_key, None)
+
+    return params
 
 
 def explicit_empty_value(kind: str) -> list[str] | str:
