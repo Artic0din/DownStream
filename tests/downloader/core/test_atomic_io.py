@@ -330,3 +330,32 @@ def test_exclusive_file_lock_opens_the_lock_with_the_given_opener(tmp_path: Path
             pass
 
     assert opened == [tmp_path.resolve() / "state.lock"]
+
+
+def test_fsync_fd_and_fsync_file_excuse_unsupported_but_raise_io_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "record.json"
+    target.write_text("ok", encoding="utf-8")
+
+    monkeypatch.setattr(atomic_io.os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "no sync")))
+    atomic_io.fsync_fd(1)
+    atomic_io.fsync_file(target)
+
+    # Default fsync_directory still surfaces OSError unless ignore_errnos is specified.
+    if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
+        with pytest.raises(OSError) as exc_info:
+            atomic_io.fsync_directory(tmp_path)
+        assert exc_info.value.errno == errno.ENOTSUP
+        atomic_io.fsync_directory(tmp_path, ignore_errnos=atomic_io.FSYNC_UNSUPPORTED_ERRNOS)
+
+    monkeypatch.setattr(atomic_io.os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError(errno.EIO, "io fail")))
+    with pytest.raises(OSError) as io_exc:
+        atomic_io.fsync_fd(1)
+    assert io_exc.value.errno == errno.EIO
+    with pytest.raises(OSError) as file_io_exc:
+        atomic_io.fsync_file(target)
+    assert file_io_exc.value.errno == errno.EIO
+
+    # Missing file is a silent no-op for fsync_file.
+    atomic_io.fsync_file(tmp_path / "does-not-exist")

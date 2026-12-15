@@ -14,18 +14,21 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
 __all__ = [
+    "FSYNC_UNSUPPORTED_ERRNOS",
     "FileStamp",
     "PRIVATE",
     "PosixLockBackend",
     "exclusive_file_lock",
     "file_stamp",
     "fsync_directory",
+    "fsync_fd",
+    "fsync_file",
     "lock_fd",
     "shared_or_private",
     "unlock_fd",
@@ -33,6 +36,7 @@ __all__ = [
 ]
 
 PRIVATE = 0o600  # owner-only permissions for anything holding secrets
+FSYNC_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset({errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP})
 WINDOWS_LOCK_RETRY_SECONDS = 0.05
 WINDOWS_REPLACE_ATTEMPTS = 6
 DEFAULT_LOCK_POLL_SECONDS = 0.05
@@ -53,7 +57,16 @@ def shared_or_private(folder: Path) -> int:
     return 0o660 if folder.stat().st_mode & 0o2020 == 0o2020 else PRIVATE
 
 
-def fsync_directory(directory: Path) -> None:
+def fsync_fd(fd: int, *, ignore_errnos: Collection[int] = FSYNC_UNSUPPORTED_ERRNOS) -> None:
+    """Fsync an open file or directory descriptor, excusing filesystems that do not support sync."""
+    try:
+        os.fsync(fd)
+    except OSError as error:
+        if error.errno not in ignore_errnos:
+            raise
+
+
+def fsync_directory(directory: Path, *, ignore_errnos: Collection[int] = ()) -> None:
     """Sync a directory entry after an atomic rename on POSIX; no-op on Windows or write-only dirs."""
     if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
         return
@@ -64,9 +77,25 @@ def fsync_directory(directory: Path) -> None:
         # Write-and-search-only directories permit the replace but cannot be opened read-only for fsync.
         return
     try:
-        os.fsync(directory_fd)
+        fsync_fd(directory_fd, ignore_errnos=ignore_errnos)
     finally:
         os.close(directory_fd)
+
+
+def fsync_file(
+    path: Path,
+    *,
+    ignore_errnos: Collection[int] = FSYNC_UNSUPPORTED_ERRNOS,
+) -> None:
+    """Flush a regular file to disk, excusing missing/unopenable paths and unsupported filesystems."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fsync_fd(fd, ignore_errnos=ignore_errnos)
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, PermissionError):
+        return
 
 
 def write_atomic(

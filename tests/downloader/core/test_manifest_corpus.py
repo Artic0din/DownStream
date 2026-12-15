@@ -1,4 +1,4 @@
-"""Parse every public test manifest in tests/fixtures/manifests (refresh: scripts/fetch_manifest_corpus.py)."""
+"""Parse every public test manifest in tests/downloader/fixtures/manifests (refresh: scripts/fetch_manifest_corpus.py)."""
 
 from __future__ import annotations
 

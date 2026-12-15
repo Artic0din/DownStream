@@ -67,16 +67,13 @@ downstream-dl = "downstream.downloader.core.__main__:main"
 [dependency-groups]
 dev = [
     "bandit>=1.9.4,<2",
-    "isort>=5.13.2,<8",
     "mypy>=1.9.0,<2",
     "mypy-protobuf>=3.6.0,<4",
-    "pre-commit>=3.7.0,<5",
     "ruff>=0.17.6,<0.18",
     "types-PyMySQL>=1.1.0.1,<2",
     "types-pyyaml>=6.0,<7",
     "types-protobuf>=4.24.0.20240408,<7",
     "types-requests>=2.31.0.20240406,<3",
-    "virtualenv>=21.14.10,<22",
 ]
 test = [
     "axe-playwright-python>=0.1.8,<0.1.10",

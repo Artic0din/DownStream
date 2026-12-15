@@ -3488,9 +3488,11 @@ def test_identifier_and_release_pid_reject_traversal_and_query_injection() -> No
     with pytest.raises(ValueError, match="show id"):
         identifier("../admin", "show id")
     with pytest.raises(ValueError, match="release PID"):
-        HAYU.parse_smil(
-            b'<smil><head><meta name="x"/></head><body><video src="https://m.test/a.mpd"/>'
-            b'<param name="trackingData" value="aid=1|pid=bad&amp;extra=1|cid=2"/></body></smil>'
+        HAYU._smil_playback(
+            HAYU._read_smil(
+                b'<smil><head><meta name="x"/></head><body><video src="https://m.test/a.mpd"/>'
+                b'<param name="trackingData" value="aid=1|pid=bad&amp;extra=1|cid=2"/></body></smil>'
+            )
         )
 
 

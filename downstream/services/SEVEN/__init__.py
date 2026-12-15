@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import math
 import re
 import time
 import uuid
@@ -24,7 +23,8 @@ from downstream.downloader.core.manifests import DASH, HLS
 from downstream.downloader.core.search_result import SearchResult
 from downstream.downloader.core.service import Service
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from downstream.downloader.core.tracks import Chapter, Chapters, Tracks
+from downstream.downloader.core.tracks import Chapters, Tracks
+from downstream.services._common.brightcove import parse_brightcove_cue_points
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -678,52 +678,12 @@ class SEVEN(Service):
 
     def get_chapters(self, title: Title_T) -> Chapters:
         title_data = getattr(title, "data", None)
-        raw_cues = title_data.get("cue_points") if isinstance(title_data, dict) else None
-        if not isinstance(raw_cues, list):
+        if not isinstance(title_data, dict):
             return Chapters()
-
-        # Same Brightcove CODE cue-point names and ordering as NINE; AD cue points are not chapters.
-        names = {
-            "intro": "Intro",
-            "introstart": "Intro",
-            "recap": "Recap",
-            "recapstart": "Recap",
-            "credits": "Credits",
-            "creditsstart": "Credits",
-            "endcredits": "Credits",
-        }
-        raw_duration = title_data.get("duration_ms") if isinstance(title_data, dict) else None
-        duration_ms = (
-            float(raw_duration)
-            if isinstance(raw_duration, (int, float))
-            and not isinstance(raw_duration, bool)
-            and math.isfinite(raw_duration)
-            and raw_duration > 0
-            else None
+        return parse_brightcove_cue_points(
+            title_data.get("cue_points"),
+            duration_ms=title_data.get("duration_ms"),
         )
-        max_timestamp_ms = 100 * 60 * 60 * 1000
-        chapters: dict[int, Chapter] = {}
-        for raw_cue in raw_cues:
-            if not isinstance(raw_cue, dict) or str(raw_cue.get("type", "")).upper() != "CODE":
-                continue
-            raw_name = raw_cue.get("name")
-            raw_time = raw_cue.get("time")
-            if not isinstance(raw_name, str) or not isinstance(raw_time, (int, float)) or isinstance(raw_time, bool):
-                continue
-            name = names.get(re.sub(r"[^a-z]", "", raw_name.casefold()))
-            if name is None or not math.isfinite(raw_time) or raw_time < 0:
-                continue
-            try:
-                timestamp_ms = round(float(raw_time) * 1000)
-            except (OverflowError, ValueError):
-                continue
-            # Chapter only accepts timestamps with two-digit hours (< 100h) and within playback duration.
-            if not 0 <= timestamp_ms < max_timestamp_ms:
-                continue
-            if duration_ms is not None and timestamp_ms >= duration_ms:
-                continue
-            chapters.setdefault(timestamp_ms, Chapter(timestamp_ms, name))
-        return Chapters(sorted(chapters.values(), key=lambda chapter: chapter.timestamp))
 
     def playback_params(self, title: Title_T) -> dict[str, object]:
         playback = require_object(self.config.get("playback"), "playback configuration")

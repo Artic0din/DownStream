@@ -1,4 +1,4 @@
-"""Download public DASH, HLS and ISM test manifests into tests/fixtures/manifests.
+"""Download public DASH, HLS and ISM test manifests into tests/downloader/fixtures/manifests.
 
 Sources: the DASH-IF test vector database (with the stream counts and codecs it expects),
 the example MPDs of the MPEG DASH spec (ISO/IEC 23009-1), the yt-dlp test data, and the
@@ -40,7 +40,7 @@ SHAKA_PACKAGER_TESTDATA = (
     "https://raw.githubusercontent.com/shaka-project/shaka-packager/main/packager/app/test/testdata/"
 )
 SHAKA_PACKAGER_OUTPUTS = ("vtt-text-to-mp4-with-ad-cues",)
-OUT = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "manifests"
+OUT = Path(__file__).resolve().parent.parent / "tests" / "downloader" / "fixtures" / "manifests"
 MAX_BYTES = 500_000
 DEADLINE = 60
 EXTENSIONS = {"dash": "mpd", "hls": "m3u8", "ism": "ism.xml"}

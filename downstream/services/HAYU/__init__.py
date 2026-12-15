@@ -822,10 +822,6 @@ class HAYU(Service):
             raise ValueError("Hayu pairing and cookie playback authentication were rejected") from None
 
     @staticmethod
-    def parse_smil(content: bytes) -> tuple[str, str]:
-        return HAYU._smil_playback(HAYU._read_smil(content))
-
-    @staticmethod
     def _read_smil(content: bytes) -> ElementTree.Element:
         try:
             return ElementTree.fromstring(content)

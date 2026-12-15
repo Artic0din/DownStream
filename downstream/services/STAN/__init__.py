@@ -11,7 +11,7 @@ import re
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Generator, Mapping
 from http.cookiejar import CookieJar
 
 import click
@@ -39,6 +39,7 @@ from downstream.services._common.payloads import (
 )
 from downstream.services._common.provider_http import load_manifest, manifest_tracks
 from downstream.services._common import retry_log_filter  # noqa: F401
+from downstream.services._common.concurrency_lease import weak_token_provider as _weak_token_provider
 from downstream.services._common.session_files import SessionStore
 
 from .auth import (
@@ -64,23 +65,6 @@ PLAYREADY_LICENSE_HEADERS = {
     "Content-Type": "text/xml; charset=UTF-8",
     "SOAPAction": "http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense",
 }
-
-
-def _weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
-    """Return a token provider that reaches its owner through a weak reference.
-
-    A stream lease outlives normal attribute ownership (its heartbeat thread
-    and atexit hook retain the lease), so a strong reference back to the
-    service would prevent the service's finalizers from ever running. The
-    provider returns None once the owner is gone.
-    """
-    weak_method = weakref.WeakMethod(method)
-
-    def provider() -> str | None:
-        resolved = weak_method()
-        return resolved() if resolved is not None else None
-
-    return provider
 
 
 _PAYLOAD = PayloadValidator("Stan")
