@@ -31,4 +31,4 @@ Default five canonical triage roles (`needs-triage`, `needs-info`, `ready-for-ag
 
 ### Domain docs
 
-Single-context (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.
+Single-context (glossary and ADR folder at the repo root, created lazily). See `docs/agents/domain.md`.
