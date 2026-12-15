@@ -45,6 +45,7 @@ from aiohttp import web
 
 from downstream.web import (
     __version__,
+    availability,
     cdm,
     cookies,
     files,
@@ -3522,6 +3523,245 @@ async def suggest(request):
             "links": shown,
             "brands": brand_fallbacks(hit["links"], shown, domains),
             "checked": hit["checked"],
+        }
+    )
+
+
+AVAILABILITY_CACHE = sonarr_sync.DATA / "availability_cache.json"
+AVAILABILITY_CACHE_LOCK = threading.Lock()
+AVAILABILITY_CACHE_HOURS = 24
+
+
+def _series_ladder(show: Mapping[str, object] | None, config: Mapping[str, object]) -> dict | None:
+    if isinstance(show, Mapping) and show.get("service"):
+        return sonarr_sync.ladder_of(dict(show), dict(config))
+    settings = config.get("settings")
+    name = (
+        (show.get("ladder") if isinstance(show, Mapping) else None)
+        or (settings.get("quality_ladder") if isinstance(settings, Mapping) else None)
+        or ""
+    )
+    if not name or name == "off":
+        return None
+    return next((lad for lad in sonarr_sync.ladders(dict(config)) if lad.get("name") == name), None)
+
+
+def _availability_stale(
+    entry: Mapping[str, object] | None,
+    current_tags: list[str],
+    auth_status: Mapping[str, Mapping[str, object]] | None = None,
+) -> bool:
+    if not isinstance(entry, Mapping):
+        return True
+    if entry.get("configured_services") != current_tags:
+        return True
+    raw_services = entry.get("services")
+    if not isinstance(raw_services, list):
+        return True
+    checked = str(entry.get("checked") or "")
+    try:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(checked)
+    except (TypeError, ValueError):
+        return True
+    if age >= timedelta(hours=AVAILABILITY_CACHE_HOURS):
+        return True
+    if isinstance(auth_status, Mapping):
+        for row in raw_services:
+            if not isinstance(row, Mapping) or row.get("status") != "needs_auth":
+                continue
+            info = auth_status.get(str(row.get("service") or ""))
+            validated_at = str(info.get("validated_at") or "") if isinstance(info, Mapping) else ""
+            if validated_at and validated_at > checked:
+                return True
+    return False
+
+
+async def series_availability(request):
+    """Live multi-service season & quality availability for one Sonarr series, cached 24 hours."""
+    coord = _coordinator(request)
+    is_default = _is_default_coord(coord)
+    tvdb_str = request.match_info["tvdb"]
+    tvdb = int(tvdb_str)
+
+    raw_priority = request.query.get("priority")
+    preview_priority: list[str] | None = None
+    if raw_priority is not None:
+        preview_priority = sources.normalize_priority_list(raw_priority)
+        if any(not sources.SERVICE_TAG_RE.fullmatch(tag) for tag in preview_priority):
+            raise web.HTTPBadRequest(text="Invalid service tag in priority parameter")
+
+    raw_refresh = request.query.get("refresh")
+    force_refresh = bool(raw_refresh) and raw_refresh.strip().lower() not in ("0", "false", "no")
+
+    config = await asyncio.to_thread(read_config if is_default else functools.partial(read_config, coord))
+    show = (config.get("series") or {}).get(tvdb) or {}
+
+    def _lookup_serie() -> dict | None:
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            entries = sonarr_series()
+            found = next((s for s in entries if int(s.get("tvdbId") or 0) == tvdb), None)
+            if found is not None:
+                return found
+            if (config.get("settings") or {}).get("sonarrs"):
+                try:
+                    _, only_there = sonarrs_of_series({int(s.get("tvdbId") or 0) for s in entries if s.get("tvdbId")})
+                    return next((s for s in only_there if int(s.get("tvdbId") or 0) == tvdb), None)
+                except requests.RequestException:
+                    return None
+            return None
+
+    try:
+        serie = await asyncio.to_thread(_lookup_serie)
+    except requests.RequestException as e:
+        raise web.HTTPBadGateway(text=sonarr_failure(e)) from None
+    if serie is None:
+        raise web.HTTPNotFound(text=f"Series {tvdb} not found in Sonarr")
+
+    try:
+        service_entries = await _async_all_services(request)
+    except EngineError as e:
+        raise web.HTTPBadGateway(text=no_credentials(e)) from None
+
+    def _gather_service_context() -> tuple[dict, list[str], dict[str, dict]]:
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            if is_default:
+                try:
+                    c_state = cookie_state()
+                    c_files = c_state.get("files") or {}
+                    used = list(c_state.get("used") or ())
+                except (EngineError, cdm.CdmError, OSError):
+                    c_files = {}
+                    used = services_in_use()
+            else:
+                try:
+                    c_files = cookies.list_all(_coord_engine(coord).system.paths().cookies)
+                except (EngineError, cdm.CdmError, OSError):
+                    c_files = {}
+                used = sorted(
+                    {
+                        src["service"]
+                        for item in (config.get("series") or {}).values()
+                        if isinstance(item, Mapping)
+                        for src in sources.series_sources(item)
+                        if src.get("service")
+                    }
+                )
+            runs_dir = _coord_runs_dir(coord)
+            cards = (run_cards() if is_default else run_cards(coordinator=coord)) if runs_dir.exists() else []
+            auth = authentication_status(cards, service_entries, service_entries)
+            return c_files, used, auth
+
+    cookie_files, used_services, auth_status = await _run_ui_sync(_gather_service_context)
+
+    settings = config.get("settings") or {}
+    country = str(settings.get("country") or _coord_settings(coord).get("country") or "")
+    attached_sources = sources.series_sources(show)
+    extra_services = [src["service"] for src in attached_sources]
+
+    target_services = availability.configured_services(
+        service_entries,
+        config=config,
+        cookie_files=cookie_files,
+        auth_status=auth_status,
+        used_services=used_services,
+        country=country,
+        extra_services=extra_services,
+        service_name_fn=sonarr_sync.service_name,
+    )
+    current_tags = sorted(str(s["tag"]) for s in target_services)
+
+    cache_path = AVAILABILITY_CACHE if is_default else coord.data_dir() / "availability_cache.json"
+    cache = await asyncio.to_thread(read_json_cached, cache_path, {})
+    hit = cache.get(tvdb_str)
+    is_cache_hit = not force_refresh and not _availability_stale(hit, current_tags, auth_status)
+
+    ladder = _series_ladder(show, config)
+
+    def _run_in_context(fn):
+        with sonarr_sync.on_coordinator(None if is_default else coord):
+            return fn()
+
+    def _generate_dv_for(service_tag: str) -> bool:
+        src = next((s for s in attached_sources if s["service"] == service_tag), None)
+        probe_show = src if src is not None else {"service": service_tag}
+        return sonarr_sync.generate_dv_of(probe_show, config)
+
+    if not is_cache_hit:
+
+        def _search_service(tag: str, query: str) -> list[dict]:
+            _, eng = sonarr_sync.resolve_worker(tag, config, coordinator=coord, require_service=False)
+            params = sonarr_sync.sign_in_params({"service": tag}, config, eng)
+            return list(eng.catalogue.search(tag, query, options=params).results)
+
+        def _list_tracks_for_probe(probe_show: dict, rep_key: str) -> list[dict]:
+            _, eng = sonarr_sync.resolve_worker(probe_show["service"], config, coordinator=coord, require_service=False)
+            params = sonarr_sync.serve_params(probe_show, config, eng)
+            req = {
+                **params,
+                "service": probe_show["service"],
+                "title_id": str(probe_show["title"]),
+                "wanted": [rep_key],
+            }
+            return sonarr_sync.list_tracks(probe_show, config, req, EVERY_TRACK, engine=eng)
+
+        probed = await _run_ui_sync(
+            availability.probe_series_availability,
+            target_services,
+            serie,
+            show=show,
+            config=config,
+            ladder=ladder,
+            search_fn=_search_service,
+            list_titles_fn=list_titles,
+            list_tracks_fn=_list_tracks_for_probe,
+            title_key_fn=title_key,
+            eq_height_fn=sonarr_sync.eq_height,
+            climb_fn=sonarr_sync.climb,
+            track_label_fn=sonarr_sync.track_label,
+            generate_dv_fn=_generate_dv_for,
+            sanitize_error_fn=no_credentials,
+            service_name_fn=sonarr_sync.service_name,
+            run_in_context=_run_in_context,
+        )
+        hit = {
+            "checked": datetime.now(timezone.utc).isoformat(),
+            "configured_services": current_tags,
+            "services": probed["services"],
+        }
+        await asyncio.to_thread(_merge_json_cache, cache_path, AVAILABILITY_CACHE_LOCK, {tvdb_str: hit})
+
+    if raw_priority is not None:
+        view_show = (
+            {**dict(show), "service_priority": preview_priority}
+            if preview_priority
+            else {k: v for k, v in show.items() if k != "service_priority"}
+        )
+    else:
+        view_show = show
+
+    view = await _run_ui_sync(
+        _run_in_context,
+        lambda: availability.recompute_availability_view(
+            hit["services"],
+            ladder=ladder,
+            show=view_show,
+            config=config,
+            eq_height_fn=sonarr_sync.eq_height,
+            climb_fn=sonarr_sync.climb,
+            generate_dv_fn=_generate_dv_for,
+            track_label_fn=sonarr_sync.track_label,
+        ),
+    )
+
+    return web.json_response(
+        {
+            "tvdb_id": tvdb,
+            "title": str(serie.get("title") or ""),
+            "year": serie.get("year"),
+            "checked": hit["checked"],
+            "cached": is_cache_hit,
+            "configured_services": current_tags,
+            **view,
         }
     )
 
@@ -15287,6 +15527,7 @@ UI_ROUTES = [
     web.get("/api/leftovers", list_leftovers),
     web.post(r"/api/leftovers/{action:import|delete}", leftover_action),
     web.get(r"/api/series/{tvdb:\d+}/release", release_seen),
+    web.get(r"/api/series/{tvdb:\d+}/availability", series_availability),
     web.get("/api/log", sync_log),
     web.get("/api/terminal", terminal),
     web.get("/api/runs", runs),
