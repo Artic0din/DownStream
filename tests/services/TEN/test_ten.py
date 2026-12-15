@@ -358,7 +358,7 @@ def test_search_paginates_past_filtered_pages_and_never_sends_bearer_auth() -> N
     assert session.headers == {}
 
 
-def test_search_preserves_earlier_page_results_when_a_later_page_fails() -> None:
+def test_search_preserves_earlier_page_results_when_a_later_page_fails(caplog: pytest.LogCaptureFixture) -> None:
     session = FakeSession()
     session.add(
         "GET",
@@ -381,10 +381,18 @@ def test_search_preserves_earlier_page_results_when_a_later_page_fails() -> None
     )
     session.add("GET", SEARCH_URL, FakeResponse(status_code=503))
     service = make_service(title="NCIS", session=session)
+    caplog.set_level("WARNING", logger="TEN")
 
     results = list(service.search())
 
+    assert [call[2]["params"] for call in session.calls] == [
+        {"term": "ncis", "page": 1},
+        {"term": "ncis", "page": 2},
+    ]
     assert [(result.title, result.url) for result in results] == [("NCIS", "https://10.com.au/show/ncis/sh190320osw")]
+    assert [record.getMessage() for record in caplog.records if record.name == "TEN"] == [
+        "TEN search stopped after page 1 (HTTPError); returning partial results"
+    ]
 
 
 def test_search_normalizes_query_punctuation() -> None:
@@ -1707,6 +1715,7 @@ def test_direct_movie_video_url_maps_one_movie(title_url: str) -> None:
     assert len(movies) == 1
     assert (movies[0].id, movies[0].name, movies[0].year) == ("tpv260301hbrlg", "Big Fish", 2003)
     assert [call[:2] for call in session.calls] == [("GET", f"{VIDEOS_URL}/tpv260301hbrlg")]
+    assert session.calls[0][2]["timeout"] == 30
 
 
 def test_movie_url_on_the_www_host_is_accepted() -> None:

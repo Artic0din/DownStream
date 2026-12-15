@@ -404,8 +404,13 @@ class TEN(Service):
                 items = search_data.get("items")
                 if not isinstance(items, list):
                     raise ValueError("TEN search response did not include items")
-            except (RequestException, ValueError):
+            except (RequestException, ValueError) as error:
                 if page > 1 and seen_urls:
+                    self.log.warning(
+                        "TEN search stopped after page %d (%s); returning partial results",
+                        page - 1,
+                        type(error).__name__,
+                    )
                     return
                 raise
 
@@ -857,13 +862,21 @@ class TEN(Service):
         return optional_int(normalized, minimum=1888, allow_str=True)
 
     def _video(self, video_id: str) -> dict[str, Any]:
-        response = self._request("GET", f"{self.config['endpoints']['videos']}/{video_id}")
+        response = self._request(
+            "GET",
+            f"{self.config['endpoints']['videos']}/{video_id}",
+            timeout=REQUEST_TIMEOUT,
+        )
         if not isinstance(response, dict):
             raise ValueError("TEN video response was not an object")
         return response
 
     def _episode(self, video_id: str) -> Episode:
-        response = self._request("GET", f"{self.config['endpoints']['videos']}/{video_id}")
+        response = self._request(
+            "GET",
+            f"{self.config['endpoints']['videos']}/{video_id}",
+            timeout=REQUEST_TIMEOUT,
+        )
         if not isinstance(response, dict):
             raise ValueError("TEN episode response was not an object")
         return self._episode_from_data(response)
