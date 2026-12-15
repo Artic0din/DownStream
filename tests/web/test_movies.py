@@ -1297,6 +1297,8 @@ def test_a_download_from_the_service_picked_takes_the_title_the_search_matched_o
         movies.download_now(603, coord, service="BB", title="other")
     with pytest.raises(sync.Unmatched, match="cannot start with '-'"):
         movies.download_now(603, coord, service="BB", title="--proxy")
+    with pytest.raises(sync.Unmatched, match="cannot include credentials"):
+        movies.download_now(603, coord, service="BB", title="https://user:secret@host/x")
     join_downloads(sync)
     assert [(r.service, r.title_id) for r in sent] == [("BB", "BB-603")] * 2
 
@@ -1497,7 +1499,13 @@ def test_a_movie_is_searched_then_downloaded_from_the_match_picked_through_the_p
         listed = await (await browser.get("/api/movies", headers=PAGE)).json()
         bad = [
             (await browser.post("/api/movies/603/download", headers=PAGE, json=body)).status
-            for body in ({"service": "NOPE"}, {"service": "AA", "title": "-x"}, {"title": "AA-603"}, ["AA"])
+            for body in (
+                {"service": "NOPE"},
+                {"service": "AA", "title": "-x"},
+                {"service": "AA", "title": "https://user:secret@host/x"},
+                {"title": "AA-603"},
+                ["AA"],
+            )
         ]
         good = [
             (await browser.post("/api/movies/603/download", headers=PAGE, json=body)).status
@@ -1514,7 +1522,7 @@ def test_a_movie_is_searched_then_downloaded_from_the_match_picked_through_the_p
         ("BB", "BB-603", "1080p HEVC SDR"),
     ]
     assert not [w for w in ("hunter2", "options", KEY) if w in json.dumps([found, listed])]
-    assert bad == [400] * 4 and good == [200] * 3
+    assert bad == [400] * 5 and good == [200] * 3
     assert [r.service for r in sent] == ["BB", "AA", "AA"]  # the one picked, then the best twice
     assert unknown == (409, "Radarr has no movie with TMDB id 604")
 

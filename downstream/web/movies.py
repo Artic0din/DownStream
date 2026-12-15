@@ -1141,14 +1141,14 @@ def download_now(tmdb: int, coord, *, service: str | None = None, title: str | N
             service, title_id = best_match(movie, coord)
         _, engine = sonarr_sync.resolve_worker(service, config, coordinator=coord)
         request = movie_request(entry, movie, service, title_id, config, downloads, engine)
+        if radarrs_movie(url, key, tmdb).get("hasFile"):
+            raise NotNow(f"Radarr already has {describe(movie)}")
         with starting_lock:
             if tmdb in active_movies(coord):
                 raise NotNow(f"{describe(movie)} is downloading already")
             latest = read_state(coord).get(str(tmdb)) or {}
             if waiting(tmdb, downloads) or latest.get("pending"):
                 raise NotNow(f"{describe(movie)} is already waiting to import into Radarr")
-            if radarrs_movie(url, key, tmdb).get("hasFile"):
-                raise NotNow(f"Radarr already has {describe(movie)}")
             thread = dispatch(request, coord)
         if thread is None:
             raise NotNow(f"{describe(movie)} can't start now: it is queued already, or no download has room")
