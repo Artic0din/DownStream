@@ -2559,3 +2559,272 @@ def test_order_changed_checks_source_owned_numbering(tmp_path, monkeypatch):
     serie = {"title": "FBI", "seasonType": "dvd"}
     reason = sync.order_changed(show, serie)
     assert "dvd order" in reason and "aired order" in reason
+
+
+def test_secondary_sonarr_instance_config_preserves_service_options_on_sources(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    config = {
+        "series": {
+            349464: {
+                "service": "ATVP",
+                "title": "https://tv.apple.com/show/fbi",
+                "sources": [
+                    {
+                        "service": "ATVP",
+                        "title": "https://tv.apple.com/show/fbi",
+                        "service_options": {"--region": "au"},
+                    },
+                    {
+                        "service": "STAN",
+                        "title": "https://www.stan.com.au/watch/fbi",
+                        "service_options": {"--stan-flag": "1"},
+                    },
+                ],
+                "sonarrs": {
+                    "4k": {
+                        "service_options": {"--profile": "uhd"},
+                    }
+                },
+            }
+        },
+        "quality_ladders": sync.BUILTIN_LADDERS,
+    }
+    inst = {"name": "4k", "url": "http://sonarr-4k", "quality_ladder": "4K, then 1080p"}
+    inst_cfg = sync.instance_config(inst, config)
+    mat = sync.sources.series_sources(inst_cfg["series"][349464])
+    by_svc = {m["service"]: m for m in mat}
+    assert by_svc["ATVP"]["service_options"] == {"--region": "au", "--profile": "uhd"}
+    assert by_svc["STAN"]["service_options"] == {"--stan-flag": "1"}
+
+
+def test_multi_source_upgrades_skip_divergent_source_ladders_without_shared_ladder(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    ladders = [
+        {"name": "720p-only", "steps": [{"codec": "", "range": "", "min": 720, "max": 720}]},
+        {"name": "1080p-only", "steps": [{"codec": "", "range": "", "min": 1080, "max": 1080}]},
+    ]
+    show = {
+        "file_name": "FBI",
+        "sources": [
+            {"service": "ATVP", "title": "https://tv.apple.com/show/fbi", "ladder": "720p-only"},
+            {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi", "ladder": "1080p-only"},
+        ],
+    }
+    config = {
+        "settings": {"service_priority": ["ATVP", "STAN"], "upgrade_by_service_priority": True},
+        "series": {349464: show},
+        "quality_ladders": ladders,
+    }
+    ep1 = _episode(
+        101,
+        1,
+        1,
+        file_info={
+            "id": 5001,
+            "path": "/tv/FBI/FBI.S01E01.1080p.STAN.WEB-DL.mkv",
+            "sceneName": "FBI.S01E01.1080p.STAN.WEB-DL",
+            "dateAdded": "2025-01-01T00:00:00Z",
+            "mediaInfo": {"videoCodec": "h264", "videoBitDepth": 8, "resolution": "1920x1080"},
+        },
+    )
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: config)
+    monkeypatch.setattr(
+        sync, "sonarr_series", lambda *a, **k: {349464: {"id": 42, "tvdbId": 349464, "title": "FBI", "monitored": True}}
+    )
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **kw: [ep1] if path == "episode" else [])
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+
+    assert web.upgrade_candidates(config) == []
+    assert web.scan_upgrades_in(None, "") is True
+    assert (web.read_json(web.upgrades_file(""), {}).get("items") or []) == []
+
+
+def test_multi_source_upgrades_compare_release_group_against_winning_source(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    show = {
+        "file_name": "FBI",
+        "ladder": "4K, then 1080p",
+        "sources": [
+            {"service": "ATVP", "title": "https://tv.apple.com/show/fbi", "options": {"--tag": "APPLE"}},
+            {"service": "DSNP", "title": "https://www.disneyplus.com/series/fbi", "options": {"--tag": "DISNEY"}},
+        ],
+    }
+    config = {
+        "settings": {
+            "service_priority": ["ATVP", "DSNP"],
+            "upgrade_by_service_priority": True,
+            "upgrade_other_groups": True,
+        },
+        "series": {349464: show},
+        "quality_ladders": sync.BUILTIN_LADDERS,
+    }
+    ep_own = _episode(
+        101,
+        1,
+        1,
+        file_info={
+            "id": 6001,
+            "path": "/tv/FBI/FBI.S01E01.2160p.DSNP.WEB-DL-DISNEY.mkv",
+            "sceneName": "FBI.S01E01.2160p.DSNP.WEB-DL-DISNEY",
+            "releaseGroup": "DISNEY",
+            "dateAdded": "2025-01-01T00:00:00Z",
+            "mediaInfo": {
+                "videoCodec": "hevc",
+                "videoBitDepth": 10,
+                "videoDynamicRange": "HDR",
+                "videoDynamicRangeType": "DV",
+                "resolution": "3840x2160",
+            },
+        },
+    )
+    ep_foreign = _episode(
+        102,
+        1,
+        2,
+        file_info={
+            "id": 6002,
+            "path": "/tv/FBI/FBI.S01E02.2160p.DSNP.WEB-DL-FOREIGN.mkv",
+            "sceneName": "FBI.S01E02.2160p.DSNP.WEB-DL-FOREIGN",
+            "releaseGroup": "FOREIGN",
+            "dateAdded": "2025-01-01T00:00:00Z",
+            "mediaInfo": {
+                "videoCodec": "hevc",
+                "videoBitDepth": 10,
+                "videoDynamicRange": "HDR",
+                "videoDynamicRangeType": "DV",
+                "resolution": "3840x2160",
+            },
+        },
+    )
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: config)
+    monkeypatch.setattr(
+        sync, "sonarr_series", lambda *a, **k: {349464: {"id": 42, "tvdbId": 349464, "title": "FBI", "monitored": True}}
+    )
+    monkeypatch.setattr(sync, "sonarr_get", lambda path, **kw: [ep_own, ep_foreign] if path == "episode" else [])
+    monkeypatch.setattr(sync, "SETTINGS", {**sync.SETTINGS, "upgrade_other_groups": True})
+    monkeypatch.setattr(
+        sync,
+        "list_tracks",
+        lambda page, cfg, req, ladder=None, engine=None: [
+            {
+                "title": {"season": 1, "number": n},
+                "video": (
+                    [{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000}]
+                    if page["service"] == "DSNP"
+                    else [{"height": 1080, "width": 1920, "codec": "AVC", "range": "SDR", "bitrate": 8000}]
+                ),
+            }
+            for n in (1, 2)
+        ],
+    )
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+
+    assert web.scan_upgrades_in(None, "") is True
+    found = web.read_json(web.upgrades_file(""), {}).get("items") or []
+    assert [i["episodeId"] for i in found] == [102]
+    assert found[0]["service"] == "DSNP"
+    assert found[0]["group"] == "FOREIGN"
+
+
+def test_multi_source_probe_resolves_title_correction_before_ranking(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    ladders = [{"name": "4K-only", "steps": [{"codec": "", "range": "", "min": 2160, "max": 0}]}]
+    config = {
+        "settings": {"service_priority": ["ATVP", "STAN"]},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K-only",
+                "sources": [
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                    {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+                ],
+            }
+        },
+        "quality_ladders": ladders,
+    }
+    ep = _episode(201, 2, 1, title="The Real Episode")
+
+    def fake_find_by_title(show, episode):
+        if show["service"] == "ATVP":
+            return {
+                "listed": {"S02E01", "S01E13"},
+                "available": {201: {"service": "S01E13", "match": "title", "same": True}},
+                "titled": set(),
+                "number_conflicts": set(),
+            }
+        return {"listed": set(), "available": {}, "titled": set(), "number_conflicts": set()}
+
+    monkeypatch.setattr(sync, "find_by_title", fake_find_by_title)
+    probed = []
+
+    def fake_list_tracks(page, cfg, req, ladder=None, engine=None):
+        code = req["wanted"][0]
+        probed.append((page["service"], code))
+        if page["service"] == "ATVP" and code == "S01E13":
+            return [
+                {
+                    "title": {"season": 1, "number": 13},
+                    "video": [{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000}],
+                }
+            ]
+        if page["service"] == "ATVP" and code == "S02E01":
+            return [
+                {
+                    "title": {"season": 2, "number": 1},
+                    "video": [{"height": 720, "width": 1280, "codec": "AVC", "range": "SDR", "bitrate": 3000}],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
+    downloaded = []
+
+    def fake_dl(req, run, backend=""):
+        downloaded.append((req["service"], req["wanted"][0]))
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "FBI.S02E01.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    rc = sync.sync(config, {}, [ep], manual=True)
+    assert rc == 0
+    assert downloaded == [("ATVP", "S01E13")]
+    assert ("ATVP", "S02E01") not in probed
+    assert ("ATVP", "S01E13") in probed
+
+    # When listing says S02E02 belongs to another episode and no other source has it, fail without probing tracks.
+    probed.clear()
+    downloaded.clear()
+    sync.title_matches.clear()
+    ep_conflict = _episode(202, 2, 2, title="Missing Episode")
+    monkeypatch.setattr(
+        sync,
+        "find_by_title",
+        lambda show, episode: (
+            {
+                "listed": {"S02E02"},
+                "available": {},
+                "titled": {"S02E02"},
+                "number_conflicts": set(),
+            }
+            if show["service"] == "ATVP"
+            else {"listed": set(), "available": {}, "titled": set(), "number_conflicts": set()}
+        ),
+    )
+    rc2 = sync.sync(config, {}, [ep_conflict], manual=True)
+    assert rc2 == 1
+    assert downloaded == []
+    assert ("ATVP", "S02E02") not in probed
+    recent = _read_run_cards(sync)[-1]
+    assert recent["outcome"] == "failed"
+    assert "another episode" in (recent.get("cause") or "")

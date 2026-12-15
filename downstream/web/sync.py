@@ -6666,14 +6666,25 @@ def ladder_of(show: dict, config: dict) -> dict | None:
     return next((lad for lad in ladders(config) if lad["name"] == name), None) if name != "off" else None
 
 
+def release_groups_stamp(show: dict, config: dict, season: int | None = None) -> str:
+    """Stable stamp of effective release group tag(s) for upgrade caching."""
+    if is_multi_source(show):
+        pairs = []
+        for src in sources.ordered_sources(show, config):
+            page = season_page(src, season) if season is not None else src
+            tag = release_group_of(page, config)[0]
+            pairs.append([src["service"], str(src.get("title") or ""), tag])
+        return json.dumps(pairs, sort_keys=True) if any(p[2] for p in pairs) else ""
+    page = season_page(show, season) if season is not None else show
+    return release_group_of(page, config)[0]
+
+
 def series_ladder_of(show: dict, config: dict) -> dict | None:
     """Resolve the shared quality ladder for a series (including multi-source series without top-level service)."""
     if show.get("asked_video") or show.get("ladder") or not is_multi_source(show):
         return ladder_of(show, config)
     settings_name = (config.get("settings") or {}).get("quality_ladder") or ""
-    if settings_name == "off":
-        return None
-    if settings_name:
+    if settings_name and settings_name != "off":
         return next((lad for lad in ladders(config) if lad["name"] == settings_name), None)
     attached = sources.series_sources(show)
     resolved = [ladder_of(src, config) for src in attached]
@@ -7153,6 +7164,15 @@ def _best_video_track(parts: list[dict], req: Mapping[str, object] | None = None
     )
 
 
+class _WrongNumberError(ValueError):
+    """Raised internally when a source's listing rejects an episode number without a replacement."""
+
+    def __init__(self, why: str, notify_hint: str, card_hint: str) -> None:
+        super().__init__(why)
+        self.notify_hint = notify_hint
+        self.card_hint = card_hint
+
+
 def _probe_and_rank_episode_sources(
     show: dict,
     ep: dict,
@@ -7162,6 +7182,7 @@ def _probe_and_rank_episode_sources(
     target_service: str = "",
     strict_target: bool = False,
     numbering: Mapping[str, object] | None = None,
+    saved_source_fn: Callable[[dict], dict] | None = None,
     run: EpisodeRun | None = None,
     manual: bool = False,
     coordinator: JobCoordinator | None = None,
@@ -7173,25 +7194,32 @@ def _probe_and_rank_episode_sources(
     coord = current_coordinator(coordinator)
     priority_ordered = sources.ordered_sources(show, config)
     target = target_service.strip() if isinstance(target_service, str) else ""
-    resolved_pages = [
-        _page_with_numbering(src, ep["seasonNumber"], numbering, default_service=target) for src in priority_ordered
+    resolved_pairs = [
+        (
+            season_page(src, ep["seasonNumber"]),
+            _page_with_numbering(src, ep["seasonNumber"], numbering, default_service=target),
+        )
+        for src in priority_ordered
     ]
-    fallback_order = [p["service"] for p in resolved_pages]
+    fallback_order = [p["service"] for _, p in resolved_pairs]
     if target and strict_target:
-        ordered_pages = [p for p in resolved_pages if p["service"] == target]
-    elif target and any(p["service"] == target for p in resolved_pages):
-        ordered_pages = [p for p in resolved_pages if p["service"] == target] + [
-            p for p in resolved_pages if p["service"] != target
+        ordered_pairs = [(raw_p, p) for raw_p, p in resolved_pairs if p["service"] == target]
+    elif target and any(p["service"] == target for _, p in resolved_pairs):
+        ordered_pairs = [(raw_p, p) for raw_p, p in resolved_pairs if p["service"] == target] + [
+            (raw_p, p) for raw_p, p in resolved_pairs if p["service"] != target
         ]
     else:
-        ordered_pages = resolved_pages
+        ordered_pairs = resolved_pairs
     series_ladder = series_ladder_of(show, config)
+    base_sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     candidates: list[dict] = []
     probe_errors: list[tuple[dict, Exception]] = []
     absent_services: list[str] = []
     transient_probe_error = False
 
-    for page in ordered_pages:
+    for raw_page, page in ordered_pairs:
+        wrong_match: dict | None = None
+        wrong_checked = False
         if page.get("programmes"):
             try:
                 prog_match = programme_for(page, ep, config, manual)
@@ -7211,6 +7239,33 @@ def _probe_and_rank_episode_sources(
         if not ep_code:
             continue
         orig_ep_code = ep_code
+        if (
+            not page.get("programmes")
+            and len(combined_numbers(page, ep["seasonNumber"], ep["episodeNumber"])) == 1
+            and int(page.get("parts") or 0) <= 1
+            and base_sxxeyy not in (page.get("episode_map") or {})
+        ):
+            saved_page = saved_source_fn(page) if saved_source_fn is not None else raw_page
+            page_num_override = _numbering_applies_to_source(
+                numbering, page, default_service=target
+            ) and numbering_overrides(saved_page, numbering, ep, default_service=target)
+            if not page_num_override:
+                wrong = wrong_number(page, ep, ep_code, run)
+                wrong_checked = True
+                if wrong is not None:
+                    if not wrong.get("service"):
+                        if wrong.get("untrusted"):
+                            why = f"{page['service']}'s listing does not match this series' titles"
+                            notify_hint = "Check this series' page and Numbering, then try again."
+                            card_hint = "Check this series' page and Numbering, then try again"
+                        else:
+                            why = f"{ep_code} on {page['service']} is another episode, by its title"
+                            notify_hint = "Check its Numbering, then try again."
+                            card_hint = "Check this series' Numbering (its episode table), then try again"
+                        probe_errors.append((page, _WrongNumberError(why, notify_hint, card_hint)))
+                        continue
+                    ep_code = wrong["service"]
+                    wrong_match = wrong
         src_ladder = ladder_of(page, config)
         try:
             backend_name, active_engine = resolve_worker(page["service"], config, coordinator=coord)
@@ -7231,6 +7286,9 @@ def _probe_and_rank_episode_sources(
                     "service": page["service"],
                     "show": page,
                     "service_sxxeyy": ep_code,
+                    "orig_sxxeyy": orig_ep_code,
+                    **({"wrong_match": wrong_match} if wrong_match is not None else {}),
+                    **({"wrong_checked": True} if wrong_checked else {}),
                     "cached_parts": None,
                     "step": None,
                     "ladder_step": None,
@@ -7341,6 +7399,8 @@ def _probe_and_rank_episode_sources(
                 "service_sxxeyy": ep_code,
                 "orig_sxxeyy": orig_ep_code,
                 **({"title_match": title_match} if title_match is not None else {}),
+                **({"wrong_match": wrong_match} if wrong_match is not None else {}),
+                **({"wrong_checked": True} if wrong_checked else {}),
                 "cached_parts": parts,
                 "step": step,
                 "ladder_step": step,
@@ -7367,7 +7427,7 @@ def _probe_and_rank_episode_sources(
         preferred = [c for c in ranked if c["service"] == target]
         if preferred:
             ranked = preferred + [c for c in ranked if c["service"] != target]
-    all_probed_cleanly = (not transient_probe_error) and (len(ordered_pages) == len(resolved_pages))
+    all_probed_cleanly = (not transient_probe_error) and (len(ordered_pairs) == len(resolved_pairs))
     return ranked, probe_errors, absent_services, all_probed_cleanly
 
 
@@ -7521,6 +7581,7 @@ def note_download_answer(
     *,
     target: list | None = None,
     targets: list | None = None,
+    season: int | None = None,
 ) -> None:
     """The service's best, just read for this download, kept as the episode's Upgrades answer: the file it brings is
     not asked about again for upgrade_recheck_days. Taken by the first file Sonarr adds after it (by mj23au).
@@ -7529,7 +7590,7 @@ def note_download_answer(
     name = (instance() or {}).get("name", "")
     filename = f"upgrades_seen-{name}.json" if name else "upgrades_seen.json"
     path = _coord_data_path(filename, DATA / filename, coord)
-    ours = release_group_of(show, config)[0] if _coord_settings(coord).get("upgrade_other_groups") else ""
+    ours = release_groups_stamp(show, config, season) if _coord_settings(coord).get("upgrade_other_groups") else ""
     ladder = series_ladder_of(show, config) if is_multi_source(show) else ladder_of(show, config)
     norm_targets = sources.canonical_upgrade_targets(targets) if targets is not None else None
     with coord.upgrades_lock:
@@ -8429,11 +8490,30 @@ def instance_config(inst: dict, config: dict) -> dict:
         v: dict,
     ) -> dict:  # options (dl and the service's) the series adds for that Sonarr's copies only
         per = (v.get("sonarrs") or {}).get(inst["name"]) or {}
+        per_svc_opts = per.get("service_options") if isinstance(per.get("service_options"), Mapping) else None
         inst_sources = None
-        if isinstance(v.get("sources"), (list, tuple)) and "ladder" in own:
-            inst_sources = [
-                {**dict(src), "ladder": own["ladder"]} if isinstance(src, Mapping) else src for src in v["sources"]
-            ]
+        if isinstance(v.get("sources"), (list, tuple)) and ("ladder" in own or per_svc_opts):
+            primary_service = str(v.get("service") or "").strip()
+            has_primary = bool(primary_service) and any(
+                isinstance(s, Mapping) and str(s.get("service") or "").strip() == primary_service for s in v["sources"]
+            )
+            inst_sources = []
+            for idx, src in enumerate(v["sources"]):
+                if not isinstance(src, Mapping):
+                    inst_sources.append(src)
+                    continue
+                updated = dict(src)
+                if "ladder" in own:
+                    updated["ladder"] = own["ladder"]
+                if per_svc_opts and (
+                    (has_primary and str(updated.get("service") or "").strip() == primary_service)
+                    or (not has_primary and idx == 0)
+                ):
+                    updated["service_options"] = {
+                        **(updated.get("service_options") or {}),
+                        **per_svc_opts,
+                    }
+                inst_sources.append(updated)
         extra_layers: dict[str, object] = {}
         if per_opts := per.get("options"):
             layers = (*_show_option_layers(v), per_opts)
@@ -8441,8 +8521,8 @@ def instance_config(inst: dict, config: dict) -> dict:
             extra_layers["options"] = merged_opts
             extra_layers["_option_layers"] = layers
             extra_layers["_option_layers_merged"] = merged_opts
-        if per.get("service_options"):
-            extra_layers["service_options"] = {**(v.get("service_options") or {}), **per["service_options"]}
+        if per_svc_opts:
+            extra_layers["service_options"] = {**(v.get("service_options") or {}), **per_svc_opts}
         return {
             **v,
             **own,
@@ -10760,6 +10840,7 @@ def _run_episodes_in_context(
                                             None if multi else [use["service"], str(use.get("title") or ""), wanted]
                                         ),
                                         targets=note_targets if multi else None,
+                                        season=member.get("seasonNumber"),
                                     )  # its best now: Upgrades needn't ask again soon
                                     noted_ids.append(member["id"])
                         asked = {
@@ -10972,6 +11053,7 @@ def _run_episodes_in_context(
                                 target_service=target_service,
                                 strict_target=strict_upgrade,
                                 numbering=numbering,
+                                saved_source_fn=_saved_source_for,
                                 run=run,
                                 manual=manual,
                                 coordinator=coord,
@@ -11010,7 +11092,26 @@ def _run_episodes_in_context(
                                 numbering, failed_page, default_service=target_service
                             ):
                                 run.card.pop("numbering", None)
-                            if isinstance(last_exc, JobFailed):
+                            if isinstance(last_exc, _WrongNumberError):
+                                why = str(last_exc)
+                                run.say(f"{label}: {why}, not downloaded")
+                                tell_failure(
+                                    run,
+                                    why,
+                                    lambda: notify_series(
+                                        failed_page,
+                                        settings,
+                                        "error",
+                                        f"Failed: {label}",
+                                        f"{why}.\n{last_exc.notify_hint}",
+                                        batch=batch,
+                                    ),
+                                )
+                                with counted:
+                                    failures += 1
+                                run.finish("failed", why, last_exc.card_hint)
+                                continue
+                            elif isinstance(last_exc, JobFailed):
                                 error, cause, error_code = (
                                     no_credentials(last_exc),
                                     no_credentials(last_exc.cause),
@@ -11073,7 +11174,29 @@ def _run_episodes_in_context(
                             else:
                                 run.card["fallback"] = prev_service
                                 run.say(f"{label}: trying next source {cand_show['service']} as {cand_sxxeyy}")
-                            if title_hit := cand.get("title_match"):
+                            if wrong_hit := cand.get("wrong_match"):
+                                how = "its absolute number" if wrong_hit.get("match") == "absolute" else "its title"
+                                orig_code = cand.get("orig_sxxeyy") or base_sxxeyy
+                                what = (
+                                    f"not listed on {cand_show['service']} as {orig_code}"
+                                    if wrong_hit.get("unlisted")
+                                    else f"{orig_code} on {cand_show['service']} is a different episode"
+                                )
+                                run.say(f"{label}: {what}; found by {how} as {cand_sxxeyy} instead")
+                                own = {k: cand_show[k] for k in NUMBERING if k in cand_show}
+                                run.card.update(
+                                    serviceEpisode=cand_sxxeyy,
+                                    numbering={
+                                        **own,
+                                        "service": cand_show["service"],
+                                        "title": str(cand_show.get("title") or ""),
+                                        "episode_map": {
+                                            **(own.get("episode_map") or {}),
+                                            base_sxxeyy: cand_sxxeyy,
+                                        },
+                                    },
+                                )
+                            elif title_hit := cand.get("title_match"):
                                 how = "its absolute number" if title_hit.get("match") == "absolute" else "its title"
                                 orig_code = cand.get("orig_sxxeyy") or base_sxxeyy
                                 run.say(
@@ -11106,7 +11229,8 @@ def _run_episodes_in_context(
                                     _saved_source_for(cand_show), numbering, base_ep, default_service=target_service
                                 )
                                 if (
-                                    not cand_num_override
+                                    not cand.get("wrong_checked")
+                                    and not cand_num_override
                                     and len(group) == 1
                                     and not cand_show.get("programmes")
                                     and int(cand_show.get("parts") or 0) <= 1
