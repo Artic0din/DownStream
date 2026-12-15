@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from uuid import UUID
 
-from requests import HTTPError, Response
+from requests import Response
 
 from downstream.downloader.core.vault import RateLimited, Refused, Vault, json_body, vault_session
 
@@ -143,11 +143,11 @@ class API(Vault):
         return added or updated
 
     def add_keys(self, service: str, kid_keys: dict[UUID | str, str]) -> int:
-        """Post the keys in batches. A failed batch is sent again 100 content keys smaller, down to 1.
+        """Post the keys in batches. A batch rejected as too large (400, 413, 414) is retried smaller, down to 1.
 
-        When a call shrank its batch because the server found it too large (400, 413, 414) and then
-        stored every batch, later calls start at that size, so a server with a lower cap costs its
-        failed posts once per vault, not once per call.
+        Other HTTP errors raise immediately without shrinking retries. When a call shrank its batch
+        because the server found it too large and then stored every batch, later calls start at that
+        size, so a server with a lower cap costs its failed posts once per vault, not once per call.
         """
         normalized_keys = {str(kid).replace("-", ""): key for kid, key in kid_keys.items()}
         kid_list = list(normalized_keys.keys())
@@ -164,36 +164,24 @@ class API(Vault):
             batch_kids = kid_list[i : i + batch_size]
             batch_keys = {kid: normalized_keys[kid] for kid in batch_kids}
 
-            try:
-                response = self.session.post(
-                    url=f"{self.uri}/{service.lower()}",
-                    json={"content_keys": batch_keys},
-                    headers={"Accept": "application/json"},
-                    timeout=self.timeout,
-                    allow_redirects=False,
-                )
+            response = self.session.post(
+                url=f"{self.uri}/{service.lower()}",
+                json={"content_keys": batch_keys},
+                headers={"Accept": "application/json"},
+                timeout=self.timeout,
+                allow_redirects=False,
+            )
 
-                # Check for HTTP errors that suggest batch is too large
-                if response.status_code in (413, 414, 400) and batch_size > 1:
-                    if batch_size > 100:
-                        batch_size -= 100
-                    else:
-                        batch_size = 1
-                    too_large = True
-                    continue
+            # Check for HTTP errors that suggest batch is too large
+            if response.status_code in (413, 414, 400) and len(batch_kids) > 1:
+                batch_size = (len(batch_kids) - 1) // 100 * 100 or 1
+                too_large = True
+                continue
 
-                if response.status_code == 429:
-                    raise Exceptions.TooManyRequests()
-                response.raise_for_status()
-                data = json_body(response)
-            except HTTPError:
-                if batch_size > 1:
-                    if batch_size > 100:
-                        batch_size -= 100
-                    else:
-                        batch_size = 1
-                    continue
-                raise
+            if response.status_code == 429:
+                raise Exceptions.TooManyRequests()
+            response.raise_for_status()
+            data = json_body(response)
 
             code = int(data.get("code", 0))
             message = data.get("message")

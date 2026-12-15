@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import inspect
 import json
+import math
 import re
+import time
 import uuid
 import weakref
 from collections.abc import Callable, Generator, Mapping
@@ -44,7 +47,7 @@ from .auth import (
     StanSession,
 )
 from .pairing import FORM_CONTENT_TYPE, _is_login_denial, _provider_url
-from .session import REQUEST_TIMEOUT_SECONDS, StreamLease
+from .session import CLEANUP_TIMEOUT_SECONDS, REQUEST_TIMEOUT_SECONDS, StreamLease
 
 
 class _PairedStreamRejected(RuntimeError):
@@ -420,8 +423,17 @@ class STAN(Service):
             start = chapter.get("start")
             if isinstance(start, bool) or not isinstance(start, (int, float)):
                 raise ValueError("Stan returned invalid chapter start")
+            try:
+                numeric_start = float(start)
+            except OverflowError:
+                raise ValueError("Stan returned invalid chapter start") from None
+            if not math.isfinite(numeric_start) or numeric_start < 0:
+                raise ValueError("Stan returned invalid chapter start")
             name = chapter.get("name")
-            parsed.append(Chapter(start, name if isinstance(name, str) else None))
+            try:
+                parsed.append(Chapter(start, name if isinstance(name, str) else None))
+            except (OverflowError, ValueError):
+                raise ValueError("Stan returned invalid chapter start") from None
         return Chapters(parsed)
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes:
@@ -484,10 +496,20 @@ class STAN(Service):
         for cleanup in cleanups:
             cleanup.detach()
 
+        for lease in leases:
+            request_close = getattr(lease, "request_close", None)
+            if callable(request_close):
+                request_close()
+
+        deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
         cleanup_error: ValueError | None = None
         for lease in leases:
             try:
-                lease.close()
+                remaining = max(0.0, deadline - time.monotonic())
+                if "timeout" in inspect.signature(lease.close).parameters:
+                    lease.close(timeout=remaining)
+                else:
+                    lease.close()
             except ValueError as error:
                 cleanup_error = cleanup_error or error
         if cleanup_error is not None:

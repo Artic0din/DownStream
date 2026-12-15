@@ -59,6 +59,23 @@ def json_body(r: Response) -> dict:
     return data
 
 
+SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$")
+
+
+def escape_identifier(name: str) -> str:
+    """Safely backtick-escape an existing vault table identifier for SQLite/MySQL."""
+    if not isinstance(name, str) or not name or any(ord(ch) < 32 or ch == "\x7f" for ch in name):
+        raise ValueError(f"Invalid vault table identifier: {name!r}")
+    return f"`{name.replace('`', '``')}`"
+
+
+def quote_identifier(name: str) -> str:
+    """Validate a new vault service/table identifier against the strict allowlist and quote it."""
+    if not isinstance(name, str) or not SQL_IDENTIFIER_RE.fullmatch(name):
+        raise ValueError(f"Invalid vault table identifier: {name!r}")
+    return f"`{name}`"
+
+
 def is_null_key(key: str | None) -> bool:
     """True for a blank or all-zero content key, the null key that no vault stores."""
     return not key or key.count("0") == len(key)
@@ -177,4 +194,4 @@ class Vault(metaclass=ABCMeta):
         """Release any open connections or HTTP sessions owned by this vault."""
 
 
-__all__ = ("GENERIC", "Refused", "Vault", "brief", "json_body")
+__all__ = ("GENERIC", "Refused", "Vault", "brief", "escape_identifier", "json_body", "quote_identifier")

@@ -7,7 +7,7 @@ from pathlib import Path
 from sqlite3 import Connection
 from uuid import UUID
 
-from downstream.downloader.core.vault import Vault, is_null_key
+from downstream.downloader.core.vault import Vault, escape_identifier, is_null_key, quote_identifier
 
 # a row of table alias `t` whose pair is not flagged; a flagged generic row stays in its table for the other services
 UNFLAGGED = "NOT EXISTS (SELECT 1 FROM `bad_keys` b WHERE b.`kid` = t.`kid` AND b.`key_` = t.`key_`)"
@@ -35,16 +35,23 @@ class SQLite(Vault):
         if not table:
             return None
 
-        self.create_bad_keys_table()
+        quoted = escape_identifier(table)
+        has_bad_keys = self.has_table("bad_keys")
         conn = self.conn_factory.get()
         cursor = conn.cursor()
 
         try:
-            cursor.execute(
-                f"SELECT `id`, `key_` FROM `{table}` WHERE `kid`=? AND `key_`!=? "
-                "AND `key_` NOT IN (SELECT `key_` FROM `bad_keys` WHERE `kid`=?)",
-                (kid, "0" * 32, kid),
-            )
+            if has_bad_keys:
+                cursor.execute(
+                    f"SELECT `id`, `key_` FROM {quoted} WHERE `kid`=? AND `key_`!=? "
+                    "AND `key_` NOT IN (SELECT `key_` FROM `bad_keys` WHERE `kid`=?)",
+                    (kid, "0" * 32, kid),
+                )
+            else:
+                cursor.execute(
+                    f"SELECT `id`, `key_` FROM {quoted} WHERE `kid`=? AND `key_`!=?",
+                    (kid, "0" * 32),
+                )
             cek = cursor.fetchone()
             return cek[1] if cek else None
         finally:
@@ -55,13 +62,14 @@ class SQLite(Vault):
         if not table:
             return None
 
+        quoted = escape_identifier(table)
         # a read must not write: a kv copy source may be read-only and have no flag table yet
         flagged = f" AND {UNFLAGGED}" if self.has_table("bad_keys") else ""
         conn = self.conn_factory.get()
         cursor = conn.cursor()
 
         try:
-            cursor.execute(f"SELECT `kid`, `key_` FROM `{table}` t WHERE `key_`!=?{flagged}", ("0" * 32,))
+            cursor.execute(f"SELECT `kid`, `key_` FROM {quoted} t WHERE `key_`!=?{flagged}", ("0" * 32,))
             yield from cursor.fetchall()
         finally:
             cursor.close()
@@ -70,8 +78,12 @@ class SQLite(Vault):
         if is_null_key(key):
             raise ValueError("You cannot add a NULL Content Key to a Vault.")
 
-        service = self.resolve_table(service) or service
-        if not self.has_table(service):
+        existing = self.resolve_table(service)
+        if existing:
+            service = existing
+            quoted = escape_identifier(service)
+        else:
+            quoted = quote_identifier(service)
             self.create_table(service)
 
         if isinstance(kid, UUID):
@@ -85,13 +97,13 @@ class SQLite(Vault):
 
         try:
             cursor.execute(
-                f"SELECT `id` FROM `{service}` WHERE `kid`=? AND `key_`=?",
+                f"SELECT `id` FROM {quoted} WHERE `kid`=? AND `key_`=?",
                 (kid, key),
             )
             if cursor.fetchone():
                 return True
             cursor.execute(
-                f"INSERT INTO `{service}` (kid, key_) VALUES (?, ?)",
+                f"INSERT INTO {quoted} (kid, key_) VALUES (?, ?)",
                 (kid, key),
             )
         finally:
@@ -105,8 +117,12 @@ class SQLite(Vault):
             if is_null_key(key):
                 raise ValueError("You cannot add a NULL Content Key to a Vault.")
 
-        service = self.resolve_table(service) or service
-        if not self.has_table(service):
+        existing = self.resolve_table(service)
+        if existing:
+            service = existing
+            quoted = escape_identifier(service)
+        else:
+            quoted = quote_identifier(service)
             self.create_table(service)
 
         if not isinstance(kid_keys, dict):
@@ -141,9 +157,7 @@ class SQLite(Vault):
                 batch = kid_list[i : i + batch_size]
                 placeholders = ",".join(["?"] * len(batch))
                 try:
-                    cursor.execute(
-                        f"SELECT kid FROM `{service}` t WHERE kid IN ({placeholders}) AND {UNFLAGGED}", batch
-                    )
+                    cursor.execute(f"SELECT kid FROM {quoted} t WHERE kid IN ({placeholders}) AND {UNFLAGGED}", batch)
                     existing_kids.update(row[0].lower() for row in cursor.fetchall())
                     i += batch_size
                 except sqlite3.OperationalError as e:
@@ -161,7 +175,7 @@ class SQLite(Vault):
                 return 0
 
             cursor.executemany(
-                f"INSERT INTO `{service}` (kid, key_) VALUES (?, ?)",
+                f"INSERT INTO {quoted} (kid, key_) VALUES (?, ?)",
                 new_keys.values(),
             )
             return len(new_keys)
@@ -184,7 +198,8 @@ class SQLite(Vault):
     def is_bad_key(self, kid: UUID | str, key: str) -> bool:
         if isinstance(kid, UUID):
             kid = kid.hex
-        self.create_bad_keys_table()
+        if not self.has_table("bad_keys"):
+            return False
         cursor = self.conn_factory.get().cursor()
         try:
             cursor.execute("SELECT 1 FROM `bad_keys` WHERE `kid`=? AND `key_`=?", (kid, key))
@@ -206,7 +221,8 @@ class SQLite(Vault):
             # the generic row stays: every service shares it, and get_key hides it while the flag holds
             table = None if self.no_push else self.resolve_table(service)
             if table:
-                cursor.execute(f"DELETE FROM `{table}` WHERE `kid`=? AND `key_`=?", (kid, key))
+                quoted = escape_identifier(table)
+                cursor.execute(f"DELETE FROM {quoted} WHERE `kid`=? AND `key_`=?", (kid, key))
         finally:
             conn.commit()
             cursor.close()
@@ -273,6 +289,7 @@ class SQLite(Vault):
 
     def create_table(self, name: str) -> None:
         """Make a Table with the specified name if it does not exist yet."""
+        quoted = quote_identifier(name)
         if self.has_table(name):
             return
 
@@ -282,7 +299,7 @@ class SQLite(Vault):
         try:
             cursor.execute(
                 f"""
-                CREATE TABLE IF NOT EXISTS `{name}` (
+                CREATE TABLE IF NOT EXISTS {quoted} (
                   "id"        INTEGER NOT NULL UNIQUE,
                   "kid"       TEXT NOT NULL COLLATE NOCASE,
                   "key_"      TEXT NOT NULL COLLATE NOCASE,
@@ -312,7 +329,28 @@ class ConnectionFactory:
         # Each thread only uses its own thread-local connection; check_same_thread=False
         # lets close() and dead-thread pruning cleanly release connections from any thread.
         conn = sqlite3.connect(self._path, timeout=30.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as e:
+            errcode = getattr(e, "sqlite_errorcode", None)
+            base_code = errcode & 0xFF if isinstance(errcode, int) else None
+            readonly_error = (
+                base_code in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN) or "readonly" in str(e).lower()
+            )
+            if not readonly_error or not Path(self._path).exists():
+                conn.close()
+                raise
+            conn.close()
+            resolved = Path(self._path).resolve()
+            params = "mode=ro&immutable=1" if not Path(f"{resolved}-wal").exists() else "mode=ro"
+            conn = sqlite3.connect(
+                f"{resolved.as_uri()}?{params}",
+                uri=True,
+                timeout=30.0,
+                check_same_thread=False,
+            )
+            conn.execute("PRAGMA busy_timeout=30000")
+            return conn
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn

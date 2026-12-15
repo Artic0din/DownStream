@@ -25,6 +25,7 @@ _PAYLOAD = PayloadValidator("Disney+")
 class DevicePairing:
     PROTOCOL = "vnd.dss.edge.paired.enc+json+binary"
     CONNECT_TIMEOUT = 30
+    HANDSHAKE_TIMEOUT = 30
 
     def __init__(
         self,
@@ -120,14 +121,18 @@ class DevicePairing:
                 timeout=self.CONNECT_TIMEOUT,
             )
             async with websocket:
-                hello = self._decode(await self._receive_bytes(websocket))
+                hello = self._decode(
+                    await asyncio.wait_for(self._receive_bytes(websocket), timeout=self.HANDSHAKE_TIMEOUT)
+                )
                 data = _PAYLOAD.object(hello.get("data"), "pairing challenge")
                 if data.get("verification") != self.verification:
                     raise ValueError("Disney+ device-pairing verification did not match")
 
                 challenge = _PAYLOAD.string(data.get("challengeCode"), "pairing challenge code")
                 await websocket.send_bytes(self._encode(self._challenge_event(challenge)))
-                authenticated = self._decode(await self._receive_bytes(websocket))
+                authenticated = self._decode(
+                    await asyncio.wait_for(self._receive_bytes(websocket), timeout=self.HANDSHAKE_TIMEOUT)
+                )
                 if authenticated.get("type") != "urn:dss:transport:edge:event:authenticated":
                     raise ValueError("Disney+ did not authenticate the device-pairing connection")
 

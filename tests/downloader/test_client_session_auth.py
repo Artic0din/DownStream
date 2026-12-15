@@ -1142,3 +1142,50 @@ def test_a_sign_in_keeps_a_cookie_renewed_with_a_past_expires_and_a_positive_max
     local_cookie_file.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\ta\t1\n")
     server_sign_in(backend, cookie_server, True, "a=2; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
     assert saved_cookies() == {("127.0.0.1", "a", "2")}
+
+
+def test_server_device_withholds_secret_headers_and_cookies_even_with_client_auth():
+    from downstream.downloader.core.remote_protocol import LicensingMode, Licensor
+
+    cookie = SimpleNamespace(name="sid", value="secret", domain=".example.com", path="/", secure=True)
+    svc = SimpleNamespace(headers={"Authorization": "Bearer secret", "User-Agent": "ua"}, cookies=[cookie])
+    entry = session_entry(
+        service_instance=SimpleNamespace(session=svc),
+        client_auth=True,
+        licensing=LicensingMode(Licensor.LENT_DEVICE),
+    )
+
+    headers, cookies = client_session_auth(entry)
+
+    assert headers == {"User-Agent": "ua"}
+    assert cookies == []
+
+
+def test_tracks_and_segments_withhold_cookies_on_server_device_session():
+    from downstream.downloader.core.api.session_handlers import session_segments_handler, session_tracks_handler
+    from downstream.downloader.core.remote_protocol import LicensingMode, Licensor
+
+    cookie = SimpleNamespace(name="sid", value="secret", domain=".example.com", path="/", secure=True)
+    track = stub_video()
+
+    tracks_body = call_session_handler(
+        session_tracks_handler,
+        {"title_id": "t1"},
+        StubService(tracks=[track], cookies=[cookie]),
+        title_map={"t1": "Example Title"},
+        client_auth=True,
+        licensing=LicensingMode(Licensor.LENT_DEVICE),
+    )
+    assert tracks_body["session_cookies"] == {}
+    assert tracks_body["session_cookie_jar"] == []
+
+    segments_body = call_session_handler(
+        session_segments_handler,
+        {"track_ids": ["v1"]},
+        StubService(tracks=[track], cookies=[cookie]),
+        tracks={"v1": track},
+        client_auth=True,
+        licensing=LicensingMode(Licensor.LENT_DEVICE),
+    )
+    assert segments_body["tracks"]["v1"]["cookies"] == {}
+    assert segments_body["tracks"]["v1"]["cookie_jar"] == []
