@@ -67,6 +67,14 @@ def test_is_dai_ad_segment_matches_only_googlevideo_hosts(segment: object, expec
     )
 
 
+def test_is_dai_ad_segment_exact_host_pins_to_single_host() -> None:
+    redirector = SimpleNamespace(uri="https://redirector.googlevideo.com/ad.ts")
+    other_sub = SimpleNamespace(uri="https://rr1---sn.googlevideo.com/seg.ts")
+    assert is_dai_ad_segment(redirector, exact_host="redirector.googlevideo.com") is True
+    assert is_dai_ad_segment(other_sub, exact_host="redirector.googlevideo.com") is False
+    assert is_dai_ad_segment(other_sub) is True
+
+
 def test_is_dai_ad_segment_handles_malformed_absolute_uri_property() -> None:
     class BrokenSegment:
         uri = "HTTPS://[broken/ad.ts"

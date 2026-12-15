@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 from collections.abc import Generator
+from functools import partial
 from http.cookiejar import CookieJar
 from typing import Any
 
@@ -48,6 +49,7 @@ from downstream.downloader.core.tracks import Chapters, Tracks
 from .pairing import DevicePairing, _positive_int, auth_header
 
 ORIGINAL_LANGUAGE = "en"
+AD_HOST = "redirector.googlevideo.com"
 WEB_API_URL = "https://10.com.au/api/v3/web"
 SEARCH_API_URL = f"{WEB_API_URL}/search"
 SEARCH_CONTENT_TYPES = frozenset({"show", "shows", "movie", "movies"})
@@ -510,8 +512,9 @@ class TEN(Service):
         # 10 Play muxes audio inside its HLS video variants, so each video track carries the audio language.
         for video in tracks.videos:
             video.data["audio_language"] = ORIGINAL_LANGUAGE
+        ad_filter = partial(is_dai_ad_segment, exact_host=AD_HOST)
         for track in tracks:
-            track.OnSegmentFilter = is_dai_ad_segment
+            track.OnSegmentFilter = ad_filter
         return tracks
 
     def get_chapters(self, title: Title_T) -> Chapters:

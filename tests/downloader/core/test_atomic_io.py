@@ -353,6 +353,9 @@ def test_fsync_fd_and_fsync_file_excuse_unsupported_but_raise_io_errors(
     with pytest.raises(OSError) as io_exc:
         atomic_io.fsync_fd(1)
     assert io_exc.value.errno == errno.EIO
+    with pytest.raises(OSError) as file_io_exc:
+        atomic_io.fsync_file(target)
+    assert file_io_exc.value.errno == errno.EIO
 
     # Missing file is a silent no-op for fsync_file.
     atomic_io.fsync_file(tmp_path / "does-not-exist")
