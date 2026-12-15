@@ -480,7 +480,9 @@ def test_text_at_150_percent_fits_375px_on_every_tab(downstream, tmp_path, page:
     server.log_in(page)
     page.set_viewport_size({"width": 375, "height": 812})
     page.goto(f"{server.url}/#/series")
-    page.add_style_tag(content="html { font-size: 150%; }")  # the text size setting, not zoom: the screen stays 375px
+    page.evaluate(
+        "() => { document.documentElement.style.fontSize = '150%'; }"
+    )  # the text size setting, not zoom: the screen stays 375px
     for name in ["Series", "Schedule", "Downloads", "Services", "Settings"]:
         page.get_by_role("navigation", name="DownStream").get_by_role("link", name=re.compile(rf"^{name}\b")).click()
         expect(page.get_by_role("heading", name=name, level=1)).to_be_visible()
@@ -659,7 +661,7 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
         page.wait_for_timeout(50)
     assert cleared, "POST /api/runs/clear was not called"
     expect(page.locator("dialog[open]")).to_have_count(0)
-    page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    page.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(page)
 
 

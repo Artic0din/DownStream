@@ -62,7 +62,7 @@ def mock_worker_server(*, services: list[str] | None = None):
 
 def closed(page: Page) -> None:
     expect(page.locator("dialog[open]")).to_have_count(0)
-    page.wait_for_function("document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    page.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
 
 
 def test_workers_crud_test_routing_and_rollback(downstream, tmp_path, screen: Page):

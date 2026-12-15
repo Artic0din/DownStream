@@ -56,7 +56,8 @@ def heading(page: Page, name: str):
 
 # The share of a picture that is dark and the share that is light, counted by the browser: the tests carry no image decoder.
 SHARES = """async png => {
-  const picture = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+  const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
+  const picture = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
   const canvas = new OffscreenCanvas(picture.width, picture.height), pen = canvas.getContext('2d');
   pen.drawImage(picture, 0, 0);
   const data = pen.getImageData(0, 0, picture.width, picture.height).data;

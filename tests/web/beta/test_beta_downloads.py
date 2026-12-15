@@ -451,7 +451,7 @@ def test_a_retry_answered_while_the_next_screen_loads_leaves_it_to_load(downstre
     page.evaluate(
         "location.hash = '#/downloads/stats'"
     )  # left before the server answers; Stats waits for its stylesheet
-    page.wait_for_function("document.querySelector('link[href*=\"/css/stats.css\"]')")
+    page.wait_for_function("() => document.querySelector('link[href*=\"/css/stats.css\"]')")
     assert held, "the retry was not asked"
     held[0].fulfill(content_type="application/json", body="{}")
     page.wait_for_timeout(300)
@@ -468,7 +468,7 @@ def test_a_retry_answered_after_downloads_was_left_stays_quiet(downstream, tmp_p
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     page.evaluate("location.hash = '#/'")  # left before the server answers
-    page.wait_for_function("document.title.startsWith('Series')")
+    page.wait_for_function("() => document.title.startsWith('Series')")
     assert held, "the retry was not asked"
     held[0].fulfill(content_type="application/json", body="{}")
     page.wait_for_timeout(300)
@@ -489,7 +489,7 @@ def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothin
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     page.evaluate("location.hash = '#/'")  # left before the server answers
-    page.wait_for_function("document.title.startsWith('Series')")
+    page.wait_for_function("() => document.title.startsWith('Series')")
 
     def refused():
         held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")
@@ -609,7 +609,7 @@ def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstrea
     downloads(downstream, tmp_path, wide)
     wide.get_by_role("button", name="Sync Now").click()
     wide.evaluate("location.hash = '#/'")  # left before the server answers
-    wide.wait_for_function("document.title.startsWith('Series')")
+    wide.wait_for_function("() => document.title.startsWith('Series')")
 
     def refused():
         held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")  # none started
