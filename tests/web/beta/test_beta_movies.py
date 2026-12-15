@@ -378,3 +378,51 @@ def test_a_refresh_that_fails_keeps_the_shelf_shown(downstream, tmp_path, page: 
     page.wait_for_timeout(300)  # the failed answer handled
     expect(page.get_by_role("heading", name="Can’t Reach Radarr")).to_be_hidden()
     expect(downloading).to_be_visible()
+
+
+def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, tmp_path, page: Page):
+    server = downstream(with_radarr(tmp_path))
+    on_disk = {**FILM, "hasFile": True, "movieFile": {"id": 5}}
+    server.sonarr.radarr = [on_disk]
+    server.log_in(page)
+    movie_page(server, page, on_disk)
+    expect(page.locator(".hero .meta")).to_contain_text("On Disk")
+
+    found = search_services(page)
+    expect(page.locator("#live")).to_have_text("Found on 2 services")
+    expect(page.get_by_role("button", name="Redownload Best")).to_be_enabled()
+    expect(page.get_by_role("button", name="Search Again")).to_be_enabled()
+    expect(found.get_by_role("button", name="Redownload from Apple TV+")).to_be_enabled()
+    expect(found.get_by_role("button", name="Redownload from Disney+")).to_be_enabled()
+    assert_accessible(page)
+
+    with page.expect_request("**/download") as asked:
+        found.get_by_role("button", name="Redownload from Disney+").click()
+    assert asked.value.post_data_json == {"service": "DSNP", "title": FILM_PAGES["DSNP"], "replace": True}
+    expect(page.locator("#live")).to_have_text("The Long Harbor queued")
+    wait_until(lambda: started(server) == ["DSNP"])
+    expect(page.locator(".hero .meta")).to_contain_text("Downloading")
+    expect(page.get_by_role("link", name="Open Downloads")).to_be_visible()
+    expect(found.get_by_role("button", name="Download from Disney+")).to_be_disabled()
+
+    # If the replacement file fails to import, On Disk shows Retry Import and ManualImport replaces the old file id.
+    folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "film.mkv").write_bytes(b"new film")
+    server.sonarr.radarr_import_error = "Permission denied"
+    for job in server.downloader.jobs.values():
+        job.update(input_prompt=None, status="completed")
+    expect(page.get_by_role("button", name="Retry Import")).to_be_visible(timeout=15_000)
+    expect(page.get_by_role("alert")).to_contain_text("Radarr answered with an error")
+    expect(page.locator(".hero .meta")).to_contain_text("On Disk")
+    server.sonarr.radarr_import_error = ""
+    with page.expect_request("**/download") as retried:
+        page.get_by_role("button", name="Retry Import").click()
+    assert retried.value.post_data_json == {"retry": True, "replace": True}
+    expect(page.locator("#live")).to_have_text("The Long Harbor handed to Radarr")
+    expect(page.locator(".hero .meta")).to_contain_text("On Disk")
+    expect(page.get_by_role("button", name="Redownload Best")).to_be_enabled()
+    assert on_disk["movieFile"]["id"] == 6
+    assert [i["path"] for i in server.sonarr.radarr_manual_imports] == [
+        f"/radarr-dl/radarr-{FILM['tmdbId']}/The Long Harbor (2021)/film.mkv"
+    ]

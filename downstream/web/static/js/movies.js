@@ -3,7 +3,7 @@ import { S, api, banner, busy, empty, esc, failed, field, ic, img, language, LAT
 
 const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
 const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
-const best = m => m.status === 'missing' && m.search?.matches.find(h => h.ladder_fit);  // ranked: the first on its ladder is the best
+const best = m => m.status !== 'downloading' && m.search?.matches.find(h => h.ladder_fit);  // ranked: the first on its ladder is the best
 const noRadarr = () => `<div class="titlebar"><h1 class="large" id="view-h">Movies</h1></div>${empty('play', 'Radarr Isn’t Set Up', '',
   '<a class="btn primary" href="#/settings/connections">Set Up Radarr</a>')}`;
 const cantLoad = e => failed('Movies', e.status === 502 ? 'Can’t Reach Radarr' : 'Can’t Load Movies', e.message);
@@ -62,13 +62,13 @@ function shelf(root) {
 /* ---------- One movie ---------- */
 const stands = m => [m.status, m.why, m.waiting, m.search?.searched_at].join();  // what a refresh draws the movie again for
 const spoken = (label, codes) => codes.length ? `${label}: ${codes.slice(0, 4).map(language).join(', ')}${codes.length > 4 ? ` +${codes.length - 4}` : ''}` : '';
-function available({ search, status, waiting }) {
+function available({ search, status, waiting }, verb = status === 'imported' ? 'Redownload' : 'Download') {
   if (!search) return '';
   const n = search.searched.length, rows = search.matches.map((h, i) => `<div class="cell" role="listitem"><div><div class="t">${esc(svc(h.service))}</div>${
     h.quality ? `<div class="s">${esc(h.quality)}</div>` : ''}${h.track_error ? `<div class="s bad">${esc(h.track_error)}</div>`
     : h.step_label ? `<div class="s"><span class="qpill">Step ${esc(h.ladder_step)}: ${esc(h.step_label)}</span></div>` : ''}${
     [spoken('Audio', h.audio), spoken('Subtitles', h.subtitles)].filter(Boolean).map(l => `<div class="s">${esc(l)}</div>`).join('')}</div><button class="btn sm"
-    type="button" data-get="${i}" aria-label="Download from ${esc(svc(h.service))}" ${status === 'missing' && !waiting && h.ladder_fit ? '' : 'disabled'}>Download</button></div>`).join('');
+    type="button" data-get="${i}" aria-label="${verb} from ${esc(svc(h.service))}" ${status !== 'downloading' && !waiting && h.ladder_fit ? '' : 'disabled'}>${verb}</button></div>`).join('');
   return `<section data-found aria-labelledby="mv-found"><div class="sec"><h2 id="mv-found">Available On</h2></div>${rows ? `<div class="group" role="list">${rows}</div>`
     : n ? empty('search', 'Not Found on Configured Services', '')
     : empty('key', 'No Services to Search', '', '<a class="btn primary" href="#/services">Connect a Service</a>')}${
@@ -76,7 +76,7 @@ function available({ search, status, waiting }) {
     search.failures.map(f => `<p class="fnote bad">${ic('alert')}<span>${esc(svc(f.service))}: ${esc(f.reason)}</span></p>`).join('')}</section>`;
 }
 function movie(root, m, u = m.setup) {  // u: the preferences shown, what was typed when the movie is drawn again
-  const at = turn, missing = m.status === 'missing', top = best(m), retry = missing && m.waiting;
+  const at = turn, imported = m.status === 'imported', top = best(m), retry = m.status !== 'downloading' && m.waiting;
   root.dataset.was = stands(m);
   const ladders = [['', 'Default'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const langs = name => [u[name] || []].flat().join(', ');  // a language alone in YAML (audio: en) is a list of one
@@ -88,7 +88,7 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     <h1 class="logo" id="view-h"><span class="tt ${[...m.title].length > 24 ? 'long' : ''}">${esc(m.title)}</span></h1>
     <div class="meta">${[m.year, word(m)].filter(Boolean).map(esc).join('<span aria-hidden="true">·</span>')}</div>
     ${m.overview ? `<p class="over clamp3">${esc(m.overview)}</p>` : ''}<div class="acts">${m.status === 'downloading' ? '<a class="btn" href="#/downloads">Open Downloads</a>'
-    : retry ? act('data-dl', 'primary', 'retry', 'Retry Import') : !missing ? '' : top ? act('data-dl', 'primary', 'down', 'Download Best') + search : search}
+    : retry ? act('data-dl', 'primary', 'retry', 'Retry Import') : top ? act('data-dl', 'primary', 'down', imported ? 'Redownload Best' : 'Download Best') + search : search}
     </div></div></div></section>${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}${available(m)}
     <form data-setup novalidate><div class="sec"><h2 id="mv-setup">Preferences</h2></div><div class="group" role="group" aria-labelledby="mv-setup">
     <div class="fcell"><label for="mv-ladder">Quality</label><select class="field" id="mv-ladder" name="ladder">${
@@ -109,7 +109,7 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     open(root, m.tmdbId, false, at, keep);
   });
   const get = (button, where, hit) => ask(button, retry ? 'Importing' : 'Downloading', where, `/api/movies/${m.tmdbId}/download`,
-    hit ? { service: hit.service, title: hit.title } : {}, () => retry ? `${m.title} handed to Radarr` : `${m.title} queued`);
+    { ...(hit ? { service: hit.service, title: hit.title } : imported && { retry: true }), ...(imported && { replace: true }) }, () => `${m.title} ${retry ? 'handed to Radarr' : 'queued'}`);
   form.addEventListener('submit', e => {
     e.preventDefault();
     const button = form.querySelector('.primary');

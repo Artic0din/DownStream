@@ -116,6 +116,30 @@ def downloaded_movies_scan(url: str, key: str, path: str, *, import_mode: str = 
     return command
 
 
+def manual_import_candidates(url: str, key: str, folder: str) -> list[dict]:
+    """Files Radarr sees in `folder` for a manual import, even when the movie already has a file."""
+    items = _call("GET", url, key, "manualimport", params={"folder": folder, "filterExistingFiles": "false"})
+    if not isinstance(items, list):
+        raise RadarrProtocolError("Radarr returned an unexpected manual import list")
+    return [item for item in items if isinstance(item, dict)]
+
+
+def manual_import(url: str, key: str, files: list[dict], *, import_mode: str = "Move") -> dict:
+    """Ask Radarr to import specific files, replacing any existing movie file."""
+    if import_mode not in ("Move", "Copy"):
+        raise ValueError("import_mode is Move or Copy")
+    command = _call(
+        "POST",
+        url,
+        key,
+        "command",
+        json={"name": "ManualImport", "files": files, "importMode": import_mode},
+    )
+    if not isinstance(command, dict):
+        raise RadarrProtocolError("Radarr returned an unexpected command reply")
+    return command
+
+
 def radarr_answered(error: Exception) -> bool:
     """Whether Radarr, or whatever is at its address, answered: an error status or an unreadable reply.
     Not a connection failure, timeout, bad URL, or invalid header before sending."""

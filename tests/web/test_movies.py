@@ -1918,3 +1918,282 @@ def test_worker_routed_service_without_search_is_skipped_without_calling_search(
     monkeypatch.setattr(sync, "resolve_worker", lambda *a, **kw: ("worker-a", fake.sync()))
     assert movies.search_service("REM", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR) is None
     assert fake.recorded("catalogue.search") == []
+
+
+@responses.activate
+def test_on_disk_movie_can_be_searched_and_redownloaded_via_manual_import(env):
+    sync, movies, downloads, fake, told = env
+    coord = sync.COORDINATOR
+    on_services(fake, {"AA": [video(2160, "DV", 15000, "HEVC")], "BB": [video(1080, "SDR", 6000, "AVC")]})
+    radarr_list([{**MATRIX, "hasFile": True, "movieFile": {"id": 5}}])
+
+    report = movies.search_movie(603, coord)
+    assert [m.service for m in report.matches] == ["AA", "BB"]
+
+    # Without replace=True, an On Disk movie is still refused.
+    with pytest.raises(movies.NotNow, match="already has The Matrix"):
+        movies.download_now(603, coord, service="AA", title="AA-603")
+
+    # Failed replacement download with no output retires replace permission and records failure for file 5.
+    fake.on_call("jobs.get", lambda *a, **kw: {"status": "failed", "error_message": "stopped"})
+    movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
+    join_downloads(sync)
+    state = movies.read_state(coord)["603"]
+    assert "replace" not in state
+    assert state["failed"]["old"] == 5 and state["failed"]["url"] == URL
+
+    # A file dropped after a failed replacement is NOT auto-imported without active replace permission.
+    folder = waiting_file(downloads)
+    assert movies.sync_movies(coordinator=coord) == 0
+    assert (folder / "film.mkv").exists()
+
+    # Now run a real replacement where the file is produced and Radarr ManualImport replaces file 5 -> 88.
+    seen = sync.seen_by("radarr_downloads", folder)
+    file_path = sync.seen_by("radarr_downloads", folder / "film.mkv")
+    imported = {"done": False}
+    manual_bodies: list[dict] = []
+
+    def get_movie(_req):
+        file_id = 88 if imported["done"] else 5
+        return 200, {}, json.dumps({**MATRIX, "hasFile": True, "movieFile": {"id": file_id}})
+
+    def post_command(req):
+        body = json.loads(req.body)
+        manual_bodies.append(body)
+        imported["done"] = True
+        return 200, {}, json.dumps({"id": 701, "status": "completed"})
+
+    responses.add_callback(responses.GET, f"{URL}/api/v3/movie/1", callback=get_movie)
+    responses.get(
+        f"{URL}/api/v3/manualimport",
+        json=[
+            {"path": f"{seen}/other-video.mkv", "folderName": folder.name},
+            {
+                "path": file_path,
+                "folderName": folder.name,
+                "quality": {"quality": {"id": 19, "name": "WEBDL-2160p"}},
+                "languages": [{"id": 1, "name": "English"}],
+                "releaseGroup": "AA",
+                "indexerFlags": 0,
+            },
+        ],
+    )
+    responses.add_callback(responses.POST, f"{URL}/api/v3/command", callback=post_command)
+    responses.get(f"{URL}/api/v3/command/701", json={"id": 701, "status": "completed"})
+
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL})
+    # Retry without replace=True is refused even when a replacement file is waiting.
+    with pytest.raises(movies.NotNow, match="already has The Matrix"):
+        movies.download_now(603, coord)
+
+    assert movies.sync_movies(coordinator=coord) == 0
+    assert manual_bodies == [
+        {
+            "name": "ManualImport",
+            "importMode": "Move",
+            "files": [
+                {
+                    "path": file_path,
+                    "movieId": 1,
+                    "quality": {"quality": {"id": 19, "name": "WEBDL-2160p"}},
+                    "languages": [{"id": 1, "name": "English"}],
+                    "releaseGroup": "AA",
+                    "indexerFlags": 0,
+                    "folderName": folder.name,
+                }
+            ],
+        }
+    ]
+    after = movies.read_state(coord)["603"]
+    assert after["imported"]["file"] == 88 and "replace" not in after and "pending" not in after
+    assert told == [("success", "The Matrix (1999) imported", "Radarr has its new file.")]
+
+
+@responses.activate
+def test_on_disk_replacement_guards_against_file_change_server_change_and_wrong_candidate(env):
+    sync, movies, downloads, _, _ = env
+    coord = sync.COORDINATOR
+
+    # 1. File replaced externally during manualimport candidate discovery -> aborted before POST /command
+    folder = waiting_file(downloads)
+    file_path = sync.seen_by("radarr_downloads", folder / "film.mkv")
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL})
+    lookups = {"n": 0}
+
+    def movie_changes(_req):
+        lookups["n"] += 1
+        file_id = 5 if lookups["n"] == 1 else 99
+        return 200, {}, json.dumps({**MATRIX, "hasFile": True, "movieFile": {"id": file_id}})
+
+    responses.add_callback(responses.GET, f"{URL}/api/v3/movie/1", callback=movie_changes)
+    responses.get(f"{URL}/api/v3/manualimport", json=[{"path": file_path}])
+    with pytest.raises(RuntimeError, match="already replaced The Matrix"):
+        movies.import_movie(MATRIX, downloads, URL, KEY, coord)
+    assert "replace" not in movies.read_state(coord)["603"]
+
+    # 2. ManualImport returns only a different video in the folder -> refused (exact path required)
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL})
+    responses.replace(responses.GET, f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": True, "movieFile": {"id": 5}})
+    responses.replace(
+        responses.GET,
+        f"{URL}/api/v3/manualimport",
+        json=[{"path": file_path.replace("film.mkv", "other.mkv")}],
+    )
+    with pytest.raises(RuntimeError, match="no matching video file"):
+        movies.import_movie(MATRIX, downloads, URL, KEY, coord)
+
+    # 3. Replacement permission from a different Radarr server URL is ignored and retired
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": "http://other-radarr:7878"})
+    assert movies.import_movie(MATRIX, downloads, URL, KEY, coord) is None
+    assert "replace" not in movies.read_state(coord)["603"]
+
+    # 4. Missing movieFile id is refused for replace=True
+    radarr_list([{**MATRIX, "hasFile": True}])
+    with pytest.raises(movies.NotNow, match="did not report a file id"):
+        movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
+
+    # 5. Unrelated waiting file on disk blocks fresh replace download until cleared
+    responses.replace(responses.GET, f"{URL}/api/v3/movie", json=[{**MATRIX, "hasFile": True, "movieFile": {"id": 5}}])
+    with pytest.raises(movies.NotNow, match="clear it before redownloading"):
+        movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
+
+    # 6. Swapping the waiting file after an initial failed import is detected and retires replace permission
+    stamped = movies._file_stamp(movies.movie_root(603, downloads), folder / "film.mkv")
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL, "file": stamped})
+    (folder / "film.mkv").write_bytes(b"different replacement payload")
+    responses.replace(responses.GET, f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": True, "movieFile": {"id": 5}})
+    with pytest.raises(RuntimeError, match="changed since the replacement download finished"):
+        movies.import_movie(MATRIX, downloads, URL, KEY, coord)
+    assert "replace" not in movies.read_state(coord)["603"]
+
+    # 7. Orphaned replace permission (e.g. paused/restored job that failed with no output) is retired during sync
+    (folder / "film.mkv").unlink()
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL})
+    assert movies.sync_movies(coordinator=coord) == 0
+    assert "replace" not in movies.read_state(coord)["603"]
+
+    # 8. Stale retry=True with no waiting file refuses instead of starting a fresh download
+    with pytest.raises(movies.NotNow, match="No download is waiting to import"):
+        movies.download_now(603, coord, replace=True, retry=True)
+
+    # 9. Stale pending scan from a previously Missing movie does not block a fresh On Disk Redownload at admission
+    movies.change_state(coord, 603, pending={"old": None, "at": 1.0, "url": URL}, replace=None)
+    on_services(env[3], {"AA": [video(1080)]})
+    env[3].on_call("jobs.get", lambda *a, **kw: {"status": "failed", "error_message": "done"})
+    before_starts = len(env[3].recorded("jobs.start"))
+    movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
+    join_downloads(sync)
+    assert len(env[3].recorded("jobs.start")) == before_starts + 1
+    assert "pending" not in movies.read_state(coord)["603"]
+
+    # 10. Multiple waiting videos under an active replace record are refused before any ManualImport
+    folder = waiting_file(downloads)
+    (folder / "second.mkv").write_bytes(b"second film")
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL})
+    with pytest.raises(RuntimeError, match="Multiple video files wait"):
+        movies.import_movie(MATRIX, downloads, URL, KEY, coord)
+    (folder / "second.mkv").unlink()
+
+    # 11. File swapped during manualimport candidate discovery is caught before POST /command
+    file_path = sync.seen_by("radarr_downloads", folder / "film.mkv")
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL})
+    responses.replace(responses.GET, f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": True, "movieFile": {"id": 5}})
+
+    def swap_during_discovery(_req):
+        (folder / "film.mkv").write_bytes(b"swapped during candidate discovery")
+        return 200, {}, json.dumps([{"path": file_path}])
+
+    responses.remove(responses.GET, f"{URL}/api/v3/manualimport")
+    responses.add_callback(responses.GET, f"{URL}/api/v3/manualimport", callback=swap_during_discovery)
+    with pytest.raises(RuntimeError, match="changed since the replacement download finished"):
+        movies.import_movie(MATRIX, downloads, URL, KEY, coord)
+    assert "replace" not in movies.read_state(coord)["603"]
+
+    # 12. finish_imports does not delete a brand-new replacement admitted after the sync snapshot was taken
+    (folder / "film.mkv").unlink()
+    fresh_rep = {"old": 5, "at": 999.0, "url": URL}
+    movies.change_state(coord, 603, replace=fresh_rep)
+    assert (
+        movies.finish_imports([], URL, KEY, coord, snapshot={"603": {"pending": {"old": None, "at": 1.0, "url": URL}}})
+        == 0
+    )
+    assert movies.read_state(coord)["603"]["replace"] == fresh_rep
+
+
+@responses.activate
+def test_where_and_listing_handle_on_disk_states_stale_replace_and_expired_pending(env):
+    sync, movies, downloads, _, _ = env
+    movie = {**MATRIX, "hasFile": True, "movieFile": {"id": 5}}
+    active_rep = {"old": 5, "at": 10.0, "url": URL}
+
+    # Active download on an On Disk movie shows Downloading
+    assert movies.where(movie, {"replace": active_rep}, {603}, downloads, url=URL) == ("downloading", "")
+
+    # Failed replacement download shows On Disk + failure reason (even after replace permission is retired)
+    assert movies.where(
+        movie, {"failed": {"why": "Licence refused", "at": 20.0, "old": 5, "url": URL}}, set(), downloads, url=URL
+    ) == ("imported", "Licence refused")
+
+    # Waiting replacement file with no failure shows Downloading; with failure shows On Disk + failure
+    waiting_file(downloads)
+    assert movies.where(movie, {"replace": active_rep}, set(), downloads, url=URL) == ("downloading", "")
+    assert movies.where(
+        movie,
+        {"replace": active_rep, "failed": {"why": "Permission denied", "at": 20.0}},
+        set(),
+        downloads,
+        url=URL,
+    ) == ("imported", "Permission denied")
+
+    # External replacement in Radarr (file id changed 5 -> 99) clears stale failure AND hides waiting in listing()
+    changed = {**movie, "movieFile": {"id": 99}}
+    movies.change_state(sync.COORDINATOR, 603, replace=active_rep, failed={"why": "Permission denied", "at": 20.0})
+    radarr_list([changed])
+    listed = movies.listing(URL, KEY, sync.COORDINATOR)
+    assert [(m["status"], m["why"], m["waiting"]) for m in listed] == [("imported", "", False)]
+
+    # Expired pending scan from a previously Missing movie does NOT leave On Disk stuck on Downloading
+    assert movies.where(movie, {"pending": {"old": None, "at": 1.0, "url": URL}}, set(), downloads, url=URL) == (
+        "imported",
+        "",
+    )
+
+
+@responses.activate
+def test_download_movie_api_validates_replace_and_allows_on_disk_redownload(env, page):
+    sync, movies, downloads, fake, _ = env
+    _, run = page
+    on_services(fake, {"AA": [video(1080)]})
+    radarr_list([{**MATRIX, "hasFile": True, "movieFile": {"id": 5}}])
+    release = threading.Event()
+    fake.on_call(
+        "jobs.get", lambda *a, **kw: {"status": "downloading"} if not release.is_set() else {"status": "failed"}
+    )
+
+    async def steps(_web, browser, _script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        bad = await browser.post(
+            "/api/movies/603/download",
+            headers=PAGE,
+            json={"service": "AA", "title": "AA-603", "replace": "yes"},
+        )
+        refused = await browser.post(
+            "/api/movies/603/download",
+            headers=PAGE,
+            json={"service": "AA", "title": "AA-603"},
+        )
+        ok = await browser.post(
+            "/api/movies/603/download",
+            headers=PAGE,
+            json={"service": "AA", "title": "AA-603", "replace": True},
+        )
+        state_while_running = movies.read_state(sync.COORDINATOR)["603"].get("replace")
+        return bad.status, refused.status, ok.status, state_while_running
+
+    bad_s, refused_s, ok_s, rep = run(steps)
+    release.set()
+    join_downloads(sync)
+    assert (bad_s, refused_s, ok_s) == (400, 409, 200)
+    assert rep["old"] == 5 and rep["url"] == URL
+    # Once the job failed with no output file, replace permission is retired.
+    assert "replace" not in movies.read_state(sync.COORDINATOR)["603"]

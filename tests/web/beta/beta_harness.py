@@ -215,6 +215,7 @@ class FakeSonarr:
         self.changed: dict[int, dict] = {}  # series id -> fields a test sets on it (seasonType, monitored: Sonarr 5's)
         self.radarr: list[dict] = []  # Radarr's movies (#132), as /api/v3/movie lists them
         self.radarr_import_error: str = ""  # when set, Radarr refuses DownloadedMoviesScan with this message
+        self.radarr_manual_imports: list[dict] = []  # ManualImport items accepted by fake Radarr
 
     def episodes(self, sid: int) -> list[dict]:
         return [
@@ -278,11 +279,51 @@ class FakeSonarr:
             if m := re.fullmatch(rf"{re.escape(RADARR_URL)}/api/v3/movie/(\d+)", url):
                 found = next((x for x in self.radarr if x.get("id") == int(m[1])), None)
                 return response(url, found, 200) if found else response(url, {"message": "NotFound"}, 404)
+            if url == f"{RADARR_URL}/api/v3/manualimport":
+                folder = str((params or {}).get("folder") or "").rstrip("/")
+                local = self.downloads / folder.removeprefix("/radarr-dl").lstrip("/")
+                items = (
+                    [
+                        {
+                            "path": f"{folder}/{p.relative_to(local).as_posix()}",
+                            "folderName": local.name,
+                            "quality": {"quality": {"id": 19, "name": "WEBDL-1080p"}},
+                            "languages": [{"id": 1, "name": "English"}],
+                        }
+                        for p in sorted(local.rglob("*"))
+                        if p.is_file()
+                    ]
+                    if local.is_dir()
+                    else []
+                )
+                return response(url, items)
             if url == f"{RADARR_URL}/api/v3/command" and method.upper() == "POST":
                 if self.radarr_import_error:
                     return response(url, {"message": self.radarr_import_error}, 400)
+                body = json or {}
+                if body.get("name") == "ManualImport":
+                    items = body.get("files") or []
+                    if not items:
+                        return response(url, {"message": "No files specified for ManualImport"}, 400)
+                    for item in items:
+                        raw_path = str(item.get("path") or "")
+                        local = (
+                            self.downloads / raw_path.removeprefix("/radarr-dl/").lstrip("/")
+                            if raw_path.startswith("/radarr-dl/")
+                            else None
+                        )
+                        if local is None or not local.is_file():
+                            return response(url, {"message": f"File not found: {raw_path}"}, 400)
+                        movie = next((x for x in self.radarr if x.get("id") == item.get("movieId")), None)
+                        if movie is None or f"radarr-{movie['tmdbId']}/" not in raw_path:
+                            return response(url, {"message": f"Wrong movie path: {raw_path}"}, 400)
+                        old_id = int((movie.get("movieFile") or {}).get("id") or 900)
+                        movie["hasFile"] = True
+                        movie["movieFile"] = {"id": old_id + 1}
+                        self.radarr_manual_imports.append(item)
+                    return response(url, {"id": 77, "status": "completed"})
                 for movie in self.radarr:
-                    if not movie.get("hasFile") and f"radarr-{movie['tmdbId']}" in str((json or {}).get("path") or ""):
+                    if not movie.get("hasFile") and f"radarr-{movie['tmdbId']}" in str(body.get("path") or ""):
                         movie["hasFile"] = True
                         movie["movieFile"] = {"id": 900 + int(movie["id"])}
                 return response(url, {"id": 77, "status": "completed"})

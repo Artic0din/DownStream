@@ -3423,6 +3423,12 @@ async def download_movie(request):
     body = await json_object(request) if request.can_read_body else {}
     tmdb, coord = int(request.match_info["tmdb"]), _coordinator(request)
     service, title = (str(body.get(k) or "").strip() for k in ("service", "title"))
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        raise web.HTTPBadRequest(text="replace must be a boolean")
+    retry = body.get("retry", False)
+    if not isinstance(retry, bool):
+        raise web.HTTPBadRequest(text="retry must be a boolean")
     if service:
         known = await _run_ui_sync(_known_services_for_coord, coord)
         if known is not None and service not in known:
@@ -3435,7 +3441,9 @@ async def download_movie(request):
         raise web.HTTPBadRequest(text=f"The title of movie {tmdb} is not valid")
     if title and not service:
         raise web.HTTPBadRequest(text="Pick the service this title is on")
-    await _movie_call(movies.download_now, tmdb, coord, service=service or None, title=title or None)
+    await _movie_call(
+        movies.download_now, tmdb, coord, service=service or None, title=title or None, replace=replace, retry=retry
+    )
     return web.json_response({"queued": True})
 
 
