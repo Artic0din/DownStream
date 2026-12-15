@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 from collections.abc import Callable, Generator
 from datetime import datetime
 from http.cookiejar import CookieJar
@@ -108,9 +109,23 @@ class ATVP(Service):
         self.api_params: dict[str, str] = {}
         self._developer_token = ""
         self._user_token = ""
-        self._held_account_headers: dict[str, str] | None = None
+        self._held_account_headers_local = threading.local()
         self._playback: dict[str, PlaybackData] = {}
         super().__init__(ctx)
+
+    @property
+    def _held_account_headers(self) -> dict[str, str] | None:
+        local = self.__dict__.get("_held_account_headers_local")
+        if local is None:
+            local = self.__dict__.setdefault("_held_account_headers_local", threading.local())
+        return cast(dict[str, str] | None, getattr(local, "headers", None))
+
+    @_held_account_headers.setter
+    def _held_account_headers(self, value: dict[str, str] | None) -> None:
+        local = self.__dict__.get("_held_account_headers_local")
+        if local is None:
+            local = self.__dict__.setdefault("_held_account_headers_local", threading.local())
+        local.headers = value
 
     @classmethod
     def parse_title(cls, title: str) -> str:

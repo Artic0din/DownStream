@@ -87,17 +87,18 @@ class DevicePairing:
             payload = _object(response.json(), "device-pairing response")
         except ValueError:
             raise ValueError("Binge returned invalid device-pairing response") from None
-        self._session_id = _string(payload.get("secondScreenId"), "pairing session")
+        self._session_id = _PAYLOAD.path_segment(payload.get("secondScreenId"), "pairing session")
         self.code = self._session_id
         self.approval_url = self._approval_url.format(self._session_id)
 
     def poll(self) -> str | None:
         if not self._session_id:
             raise ValueError("Binge device pairing has not started")
+        session_id = _PAYLOAD.path_segment(self._session_id, "pairing session")
         response = poll_request(
             self._session,
             "GET",
-            f"{self._status_url}{self._session_id}",
+            f"{self._status_url}{session_id}",
             service="Binge",
             operation="device pairing polling",
             timeout=10,

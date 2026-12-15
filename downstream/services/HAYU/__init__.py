@@ -32,6 +32,7 @@ from downstream.downloader.core.tracks import Audio, Chapters, Tracks, Video
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
+    cookie_value,
     optional_https_url,
     parse_secure_url,
     make_search_result,
@@ -115,10 +116,7 @@ def identifier(value: object, name: str) -> str:
     """Hayu ids are strings in list payloads but numbers in single-item payloads."""
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         raise ValueError(f"Hayu returned invalid {name}")
-    text = str(value)
-    if not text:
-        raise ValueError(f"Hayu returned invalid {name}")
-    return text
+    return _PAYLOAD.path_segment(str(value), name)
 
 
 def _key_id(track: object) -> str | None:
@@ -210,15 +208,8 @@ class HAYU(Service):
         gigya = require_object(self.config.get("gigya"), "Gigya configuration")
         cookie_name = f"glt_{require_string(gigya.get('site_id'), 'Gigya site_id')}"
         source = cookies or self.session.cookies
-        glt = next((cookie.value for cookie in source if cookie.name == cookie_name), None)
-        gmid = next(
-            (
-                cookie.value
-                for cookie in source
-                if cookie.name == "gmid" and cookie.domain.lstrip(".") == "idp.hayu.com"
-            ),
-            None,
-        )
+        glt = cookie_value(source, cookie_name, domains=("hayu.com",))
+        gmid = cookie_value(source, "gmid", exact_hosts=("idp.hayu.com",))
         if glt and gmid:
             self._auth_lifecycle.session_present("cookies")
             if glt != self._glt:
@@ -417,7 +408,17 @@ class HAYU(Service):
         shows = require_object(payload.get("shows"), "search shows")
         for item in require_list(shows.get("items") or [], "search results"):
             result = require_object(item, "search result")
-            show_id = identifier(result.get("id"), "search result ID")
+            try:
+                show_id = identifier(result.get("id"), "search result ID")
+            except ValueError:
+                raw_id = result.get("id")
+                if isinstance(raw_id, str) and raw_id:
+                    logging.getLogger("HAYU").warning(
+                        "Hayu search skipped result %r; generated show URL was not accepted",
+                        raw_id,
+                    )
+                    continue
+                raise
             url = f"https://www.hayu.com/show/{show_id}"
             try:
                 parsed = self.parse_title(url)
@@ -864,13 +865,13 @@ class HAYU(Service):
         release_pid = re.search(r"pid=([^|]+)", tracking or "")
         if not release_pid:
             raise ValueError("Hayu returned a playback SMIL with no releasePid")
-        return manifest_url, release_pid.group(1)
+        return manifest_url, _PAYLOAD.path_segment(release_pid.group(1), "release PID")
 
     def get_chapters(self, title: Title_T) -> Chapters:
         return Chapters()
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: object) -> bytes:
-        release_pid = require_string(getattr(track, "data", {}).get("hayu_release_pid"), "release PID")
+        release_pid = _PAYLOAD.path_segment(getattr(track, "data", {}).get("hayu_release_pid"), "release PID")
         for retried in (False, True):
             try:
                 response = self.session.post(

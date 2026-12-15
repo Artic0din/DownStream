@@ -1498,8 +1498,8 @@ def search_page(*sections: dict[str, object]) -> dict[str, object]:
 def make_search_service(*responses: FakeResponse, cache: FakeCache | None = None) -> NF:
     service = make_service(*responses)
     service.title = "rogue"
-    service.session.cookies.set("NetflixId", "test-web-session", domain=".netflix.test")
-    service.session.cookies.set("SecureNetflixId", "test-secure-web-session", domain=".netflix.test")
+    service.session.cookies.set("NetflixId", "test-web-session", domain=".netflix.com")
+    service.session.cookies.set("SecureNetflixId", "test-secure-web-session", domain=".netflix.com")
     if cache is not None:
         service.cache = cache
     return service
@@ -1507,8 +1507,8 @@ def make_search_service(*responses: FakeResponse, cache: FakeCache | None = None
 
 def _web_cookie_jar() -> RequestsCookieJar:
     cookies = RequestsCookieJar()
-    cookies.set("NetflixId", "test-web-session", domain=".netflix.test")
-    cookies.set("SecureNetflixId", "test-secure-web-session", domain=".netflix.test")
+    cookies.set("NetflixId", "test-web-session", domain=".netflix.com")
+    cookies.set("SecureNetflixId", "test-secure-web-session", domain=".netflix.com")
     return cookies
 
 
@@ -1595,7 +1595,7 @@ def test_search_requires_web_cookies() -> None:
 
 def test_search_requires_both_web_cookies() -> None:
     service = make_search_service(FakeResponse(search_page(gallery_section())))
-    service.session.cookies.clear(".netflix.test", "/", "SecureNetflixId")
+    service.session.cookies.clear(".netflix.com", "/", "SecureNetflixId")
 
     with pytest.raises(ValueError, match="browser cookies"):
         list(service.search())
@@ -1677,7 +1677,9 @@ def test_search_raises_on_graphql_errors() -> None:
 
 def test_search_refreshes_stale_persisted_query_id() -> None:
     stale = {"errors": [{"message": "PersistedQueryNotFound", "extensions": {"code": "PERSISTED_QUERY_NOT_FOUND"}}]}
-    browse_html = '<html><script src="https://assets.test/web/ffe/wp/ui/akira/akiraClient.deadbeef.js"></script></html>'
+    browse_html = (
+        '<html><script src="https://assets.nflxext.com/web/ffe/wp/ui/akira/akiraClient.deadbeef.js"></script></html>'
+    )
     bundle_js = 'i.SearchPageQueryResultsDocument={__meta__:{q:"11111111-2222-3333-4444-555555555555"},kind:"Document"}'
     fresh_id = "11111111-2222-3333-4444-555555555555"
     page = search_page(gallery_section(gallery_entity("Movie", 81607404, "Rogue Agent")))
@@ -1704,7 +1706,7 @@ def test_search_refreshes_stale_persisted_query_id() -> None:
     get_urls = [url for url, _ in service.session.calls]
     assert get_urls == [
         "https://netflix.test/browse",
-        "https://assets.test/web/ffe/wp/ui/akira/akiraClient.deadbeef.js",
+        "https://assets.nflxext.com/web/ffe/wp/ui/akira/akiraClient.deadbeef.js",
     ]
 
 
@@ -2241,3 +2243,101 @@ def test_cookie_rejection_falls_back_on_the_android_device_of_the_cdm_entry() ->
     assert followed == ["android"]
     assert devices == [android]
     assert service.cdm_client == "android"
+
+
+def test_authenticate_and_search_filter_netflix_cookies_by_domain_and_expiry() -> None:
+    from requests.cookies import create_cookie
+
+    foreign = RequestsCookieJar()
+    foreign.set_cookie(create_cookie("NetflixId", "evil", domain=".evil.example"))
+    foreign.set_cookie(create_cookie("SecureNetflixId", "evil-sec", domain=".evil.example"))
+    service = make_service()
+    with pytest.raises(EnvironmentError, match="NetflixId and SecureNetflixId"):
+        service.authenticate(foreign, None)
+
+    expired = RequestsCookieJar()
+    expired.set_cookie(create_cookie("NetflixId", "old", domain=".netflix.com", expires=1))
+    expired.set_cookie(create_cookie("SecureNetflixId", "old-sec", domain=".netflix.com", expires=1))
+    service_expired = make_service()
+    with pytest.raises(EnvironmentError, match="NetflixId and SecureNetflixId"):
+        service_expired.authenticate(expired, None)
+
+    search_svc = make_service()
+    search_svc.title = "rogue"
+    search_svc.session.cookies.set_cookie(create_cookie("NetflixId", "evil", domain=".evil.example"))
+    search_svc.session.cookies.set_cookie(create_cookie("SecureNetflixId", "evil-sec", domain=".evil.example"))
+    with pytest.raises(ValueError, match="browser cookies"):
+        list(search_svc.search())
+
+
+def test_refresh_persisted_query_id_rejects_untrusted_akira_bundle_host() -> None:
+    browse_html = '<html><script src="https://evil.example/web/akiraClient.deadbeef.js"></script></html>'
+    service = make_search_service(FakeResponse(None, text=browse_html))
+
+    with pytest.raises(ValueError, match="web client bundle|untrusted"):
+        service._refresh_persisted_query_id()
+
+    assert [url for url, _kwargs in service.session.calls] == ["https://netflix.test/browse"]
+
+
+def test_refresh_persisted_query_id_rejects_redirect_on_akira_bundle() -> None:
+    browse_html = (
+        '<html><script src="https://assets.nflxext.com/web/ffe/wp/ui/akira/akiraClient.deadbeef.js"></script></html>'
+    )
+    redirect = FakeResponse(None, text="")
+    redirect.status_code = 302
+    service = make_search_service(FakeResponse(None, text=browse_html), redirect)
+
+    with pytest.raises(ValueError, match="redirect"):
+        service._refresh_persisted_query_id()
+
+    assert service.session.calls[1][1].get("allow_redirects") is False
+
+
+def test_v4_tracks_never_leak_cad_token_in_serialized_tracks_and_scope_shared_license_url() -> None:
+    from downstream.downloader.core.wire import serialize_tracks
+    from downstream.services.NF.playback import WebPlayback
+
+    shared_license_url = "https://license.test/shared"
+    m1 = manifest_payload()
+    m1["links"] = {"license": {"href": shared_license_url}}
+    m1["_v4_xid"] = "111111111111111111"
+    m2 = manifest_payload()
+    m2["links"] = {"license": {"href": shared_license_url}}
+    m2["_v4_xid"] = "222222222222222222"
+
+    msl = FakeMsl(
+        [{"licenseResponseBase64": "bGljMQ=="}],
+        [{"licenseResponseBase64": "bGljMg=="}],
+    )
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="",
+        playready_challenge="pr-challenge",
+        user_auth={"scheme": "NETFLIXID", "authdata": {"netflixid": "a", "securenetflixid": "b"}},
+        config={"endpoints": {"license": "https://netflix.test/license"}},
+    )
+    playback._v4_sessions_by_xid["111111111111111111"] = "secret-cad-token-ep1"
+    playback._v4_sessions_by_xid["222222222222222222"] = "secret-cad-token-ep2"
+    playback.cad_token = "secret-cad-token-ep2"
+    playback.xid = "222222222222222222"
+
+    service = make_service()
+    service._playback = playback
+    tracks1 = service._tracks_from_manifest(m1, Language.get("en"))
+    tracks2 = service._tracks_from_manifest(m2, Language.get("en"))
+
+    ep1 = Movie(id_=101, service=NF, name="Ep 1", data={"id": 101})
+    ep2 = Movie(id_=202, service=NF, name="Ep 2", data={"id": 202})
+    serialized = json.dumps(serialize_tracks(tracks1, ep1))
+    assert "secret-cad-token-ep1" not in serialized
+    assert "cad_token" not in serialized
+
+    service.get_playready_license(challenge=b"c1", title=ep1, track=next(iter(tracks1.videos)))
+    service.get_playready_license(challenge=b"c2", title=ep2, track=next(iter(tracks2.videos)))
+
+    assert msl.calls[0][2]["common"] == {"cadToken": "secret-cad-token-ep1"}
+    assert msl.calls[0][2]["params"][0]["xid"] == "111111111111111111"  # type: ignore[index]
+    assert msl.calls[1][2]["common"] == {"cadToken": "secret-cad-token-ep2"}
+    assert msl.calls[1][2]["params"][0]["xid"] == "222222222222222222"  # type: ignore[index]

@@ -823,3 +823,104 @@ def test_artwork_is_populated_across_search_show_and_episode_page() -> None:
     serialized_ep = serialize_title(show_svc.get_titles()[0], show_svc)
     assert serialized_ep["cover_url"] == "https://imageresizer.static9.net.au/sig/1280x0/ep1.png"
     assert serialized_ep["series_cover_url"] == "https://imageresizer.static9.net.au/sig/1280x0/series.png"
+
+
+def test_interleaved_get_tracks_scopes_license_urls_per_title() -> None:
+    player_url = "https://players.brightcove.net/4460760524001/default_default/config.json"
+    playback_one = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/1111"
+    playback_two = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/2222"
+    lic_one = "https://license.example.test/ep1"
+    lic_two = "https://license.example.test/ep2"
+    session = FakeSession(
+        {
+            player_url: FakeResponse(payload={"video_cloud": {"policy_key": "policy"}}),
+            playback_one: FakeResponse(
+                payload={
+                    "sources": [
+                        {
+                            "type": "application/dash+xml",
+                            "src": "https://media.example.test/ep1.mpd",
+                            "key_systems": {"com.widevine.alpha": {"license_url": lic_one}},
+                        }
+                    ],
+                    "text_tracks": [],
+                }
+            ),
+            playback_two: FakeResponse(
+                payload={
+                    "sources": [
+                        {
+                            "type": "application/dash+xml",
+                            "src": "https://media.example.test/ep2.mpd",
+                            "key_systems": {"com.widevine.alpha": {"license_url": lic_two}},
+                        }
+                    ],
+                    "text_tracks": [],
+                }
+            ),
+            lic_one: FakeResponse(content=b"lic-ep1"),
+            lic_two: FakeResponse(content=b"lic-ep2"),
+        }
+    )
+    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", session)
+    ep1 = SimpleNamespace(data={"brightcove_id": "1111"}, language=Language.get("en-AU"))
+    ep2 = SimpleNamespace(data={"brightcove_id": "2222"}, language=Language.get("en-AU"))
+
+    with patch(
+        "downstream.services.NINE.DASH.from_url",
+        side_effect=[
+            SimpleNamespace(
+                to_tracks=lambda **_: Tracks(
+                    [Subtitle(url="https://m.test/1.vtt", language="en", codec=Subtitle.Codec.WebVTT)]
+                )
+            ),
+            SimpleNamespace(
+                to_tracks=lambda **_: Tracks(
+                    [Subtitle(url="https://m.test/2.vtt", language="en", codec=Subtitle.Codec.WebVTT)]
+                )
+            ),
+        ],
+    ):
+        tracks_one = service.get_tracks(ep1)
+        tracks_two = service.get_tracks(ep2)
+
+    assert service.get_widevine_license(challenge=b"c1", title=ep1, track=next(iter(tracks_one))) == b"lic-ep1"
+    assert service.get_widevine_license(challenge=b"c2", title=ep2, track=next(iter(tracks_two))) == b"lic-ep2"
+    unprepared = SimpleNamespace(data={"brightcove_id": "3333"}, language=Language.get("en-AU"))
+    with pytest.raises(RuntimeError, match="licence URL"):
+        service.get_widevine_license(challenge=b"c3", title=unprepared, track=SimpleNamespace(data={}))
+    missing_id_title = SimpleNamespace(data={}, language=Language.get("en-AU"))
+    with pytest.raises(RuntimeError, match="licence URL"):
+        service.get_widevine_license(challenge=b"c4", title=missing_id_title, track=SimpleNamespace(data={}))
+
+
+def test_provider_get_rejects_plain_http_for_authenticated_requests() -> None:
+    session = FakeSession({})
+    service = service_with("https://www.9now.com.au/chances", session)
+    service._access_token = "secret-token"
+
+    with pytest.raises(ValueError, match="untrusted host|HTTPS"):
+        service._provider_get("http://tv-api.9now.com.au/v2/pages/tv-series/chances?device=web")
+
+    assert session.calls == []
+
+
+def test_show_episodes_and_get_tracks_reject_traversal_slugs_and_video_ids() -> None:
+    show_url = "https://tv-api.9now.com.au/v2/pages/tv-series/chances?device=web"
+    session = FakeSession(
+        {
+            show_url: FakeResponse(payload={"seasons": [{"slug": "../admin", "episodeCount": 1}]}),
+        }
+    )
+    service = service_with("https://www.9now.com.au/chances", session)
+    service._policy_key = "policy"
+
+    with pytest.raises(ValueError, match="season slug"):
+        service.get_titles()
+
+    with pytest.raises(ValueError, match="Brightcove video ID"):
+        service.get_tracks(SimpleNamespace(data={"brightcove_id": "../other"}, language=Language.get("en-AU")))
+
+    bad_episode_svc = service_with("https://www.9now.com.au/show/..%2fadmin/episode-1", FakeSession({}))
+    with pytest.raises(ValueError, match="episode path"):
+        bad_episode_svc.get_titles()

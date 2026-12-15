@@ -22,6 +22,7 @@ from requests import HTTPError, Response
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
+    cookie_value,
     optional_https_url,
     make_search_result,
     service_default,
@@ -121,6 +122,8 @@ class HMAX(Service):
     # Limited series (e.g. Chernobyl) use /mini-series/ links; the show route serves the same ID.
     CONTENT_TYPE_ALIASES = {"mini-series": "show"}
     HOSTS = ("hbomax.com", "www.hbomax.com", "play.hbomax.com", "max.com", "www.max.com", "play.max.com")
+    COOKIE_DOMAINS = ("hbomax.com", "max.com", "discomax.com")
+    LICENSE_DOMAINS = ("discomax.com", "hbomax.com", "max.com", "wbd.com")
 
     @staticmethod
     @click.command(name="HMAX", short_help="https://www.hbomax.com", help=__doc__)
@@ -145,6 +148,7 @@ class HMAX(Service):
         self.drm_system = "playready" if is_playready_cdm(cdm) else "widevine"
         self.playready_security_level = playready_max_security_level(cdm)
         self._license_url_lock = threading.Lock()
+        self._auth_lock = threading.RLock()
         self._api_headers: dict[str, str] = {}
         self._paired = False
         self._paired_token: str | None = None
@@ -168,31 +172,47 @@ class HMAX(Service):
     def https_url(value: object, name: str) -> str:
         return _PAYLOAD.https_url(value, name)
 
+    @classmethod
+    def _license_url(cls, value: object) -> str:
+        return _PAYLOAD.https_url(
+            value,
+            "licence",
+            domains=cls.LICENSE_DOMAINS,
+            message="HBO Max licence URL is not on an allowed host",
+        )
+
+    def _get_auth_lock(self) -> threading.RLock:
+        lock = self.__dict__.get("_auth_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_auth_lock", threading.RLock())
+        return lock
+
     def endpoint(self, name: str, **values: str) -> str:
         endpoints = require_object(self.config.get("endpoints"), "endpoint configuration")
         template = require_string(endpoints.get(name), f"{name} endpoint")
         return self.https_url(template.format(**values), name)
 
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
-        super().authenticate(cookies, credential)
-        self._auth_lifecycle.ready()
-        if self.config.get("session_file"):
-            self._ensure_fresh_paired_session()
-            method = "pairing" if self._paired else "cookies"
-            self._auth_lifecycle.authenticated(method)
-            return
+        with self._get_auth_lock():
+            super().authenticate(cookies, credential)
+            self._auth_lifecycle.ready()
+            if self.config.get("session_file"):
+                self._ensure_fresh_paired_session()
+                method = "pairing" if self._paired else "cookies"
+                self._auth_lifecycle.authenticated(method)
+                return
 
-        if not self._authenticate_cookies(cookies, raise_if_rejected=True):
-            raise ValueError("HBO Max authentication cookies must include the st cookie")
-        self._auth_lifecycle.session_present("cookies")
-        self._auth_lifecycle.authenticated("cookies")
+            if not self._authenticate_cookies(cookies, raise_if_rejected=True):
+                raise ValueError("HBO Max authentication cookies must include the st cookie")
+            self._auth_lifecycle.session_present("cookies")
+            self._auth_lifecycle.authenticated("cookies")
 
     def _authenticate_cookies(self, cookies: CookieJar | None = None, *, raise_if_rejected: bool = False) -> bool:
         source = cookies or self.session.cookies
-        session_token = next((cookie.value for cookie in source if cookie.name == "st"), None)
+        session_token = cookie_value(source, "st", domains=self.COOKIE_DOMAINS)
         if not session_token:
             return False
-        session_value = next((cookie.value for cookie in source if cookie.name == "session"), None)
+        session_value = cookie_value(source, "session", domains=self.COOKIE_DOMAINS)
         device_id = self._session_device_id(session_value) or self.device_id
         if not self._install_authentication(session_token, device_id):
             if raise_if_rejected:
@@ -220,11 +240,12 @@ class HMAX(Service):
         api_headers["x-wbd-session-state"] = require_string(
             response.headers.get("x-wbd-session-state"), "bootstrap session state"
         )
-        self.device_id = device_id
-        self._api_headers = api_headers
-        self._paired = paired
-        self._paired_token = token if paired else None
-        self._paired_expires_at = expires_at if paired else 0
+        with self._get_auth_lock():
+            self.device_id = device_id
+            self._api_headers = api_headers
+            self._paired = paired
+            self._paired_token = token if paired else None
+            self._paired_expires_at = expires_at if paired else 0
         return True
 
     @staticmethod
@@ -447,37 +468,47 @@ class HMAX(Service):
         json_factory: Callable[[], object] | None = None,
         **kwargs: object,
     ) -> Response:
-        paired = getattr(self, "_paired", False)
-        if paired:
-            repaired = self._ensure_fresh_paired_session()
-            authentication_method = "pairing" if self._paired else "cookies"
-            if self._auth_lifecycle.pending_recovery_method is not None:
-                self._auth_lifecycle.mark_recovery_pending(authentication_method)
-            if repaired:
-                self._auth_lifecycle.authenticated(authentication_method)
-            paired = self._paired
-        rejected_token = getattr(self, "_paired_token", None)
+        auth_lock = self._get_auth_lock()
+        with auth_lock:
+            paired = getattr(self, "_paired", False)
+            if paired:
+                repaired = self._ensure_fresh_paired_session()
+                authentication_method = "pairing" if self._paired else "cookies"
+                if self._auth_lifecycle.pending_recovery_method is not None:
+                    self._auth_lifecycle.mark_recovery_pending(authentication_method)
+                if repaired:
+                    self._auth_lifecycle.authenticated(authentication_method)
+                paired = self._paired
         extra_headers = kwargs.pop("headers", {})
         if not isinstance(extra_headers, dict):
             raise TypeError("HBO Max request headers must be a dictionary")
+        sent_token: str | None = None
+        sent_paired = paired
 
         def send() -> Response:
+            nonlocal sent_token, sent_paired
             call_kwargs = dict(kwargs)
-            headers = {**self._api_headers, **extra_headers}
-            if json_factory is not None:
-                call_kwargs["json"] = json_factory()
+            with auth_lock:
+                sent_paired = getattr(self, "_paired", False)
+                sent_token = getattr(self, "_paired_token", None) if sent_paired else None
+                headers = {**self._api_headers, **extra_headers}
+                if json_factory is not None:
+                    call_kwargs["json"] = json_factory()
             return provider_request(
                 self.session, method, url, service="HBO Max", operation="request", headers=headers, **call_kwargs
             )
 
         def recover(_response: Response) -> str:
-            self._ensure_fresh_paired_session(force=True, rejected_token=rejected_token)
-            return "pairing" if self._paired else "cookies"
+            with auth_lock:
+                current_token = getattr(self, "_paired_token", None)
+                if getattr(self, "_paired", False) and (sent_token is None or current_token == sent_token):
+                    self._ensure_fresh_paired_session(force=True, rejected_token=sent_token)
+                return "pairing" if getattr(self, "_paired", False) else "cookies"
 
         return execute_with_auth_retry(
             self._auth_lifecycle,
             send,
-            is_rejected=lambda response: paired and self._authentication_rejected(response),
+            is_rejected=lambda response: sent_paired and self._authentication_rejected(response),
             is_success=lambda response: 200 <= response.status_code < 300,
             recover=recover,  # type: ignore[arg-type]
         )
@@ -922,7 +953,7 @@ class HMAX(Service):
 
         schemes = require_object(require_object(playback.get("drm"), "DRM response").get("schemes"), "DRM schemes")
         scheme = require_object(schemes.get(self.drm_system), f"{self.drm_system} DRM scheme")
-        license_url = self.https_url(scheme.get("licenseUrl"), "licence")
+        license_url = self._license_url(scheme.get("licenseUrl"))
         license_urls: dict[str, str] = {self.drm_system: license_url}
         if self.drm_system == "playready":
             license_urls[f"playready:{self.playready_security_level}"] = license_url
@@ -956,7 +987,7 @@ class HMAX(Service):
         playback = require_object(response.json(), "playback response")
         schemes = require_object(require_object(playback.get("drm"), "DRM response").get("schemes"), "DRM schemes")
         scheme = require_object(schemes.get(drm_system), f"{drm_system} DRM scheme")
-        return self.https_url(scheme.get("licenseUrl"), "licence")
+        return self._license_url(scheme.get("licenseUrl"))
 
     def _playback_body(
         self, edit_id: str, *, drm_system: str | None = None, playready_security_level: str | None = None
@@ -1100,14 +1131,14 @@ class HMAX(Service):
                 for key in lookup_keys:
                     cached = raw_urls.get(key)
                     if cached is not None:
-                        return self.https_url(cached, "licence")
+                        return self._license_url(cached)
                 title_data = getattr(title, "data", None)
                 if isinstance(title_data, dict):
                     title_urls = title_data.get("hmax_license_urls")
                     if isinstance(title_urls, dict):
                         for key in lookup_keys:
                             if title_urls.get(key) is not None:
-                                url = self.https_url(title_urls[key], "licence")
+                                url = self._license_url(title_urls[key])
                                 raw_urls[cache_key] = url
                                 return url
                 edit_id = track_data.get("hmax_edit_id")
@@ -1124,7 +1155,7 @@ class HMAX(Service):
                     if isinstance(title_urls, dict):
                         title_urls[cache_key] = url
                 return url
-        return self.https_url(track_data.get("hmax_license_url"), "licence")
+        return self._license_url(track_data.get("hmax_license_url"))
 
     def _license(
         self,
@@ -1142,7 +1173,10 @@ class HMAX(Service):
             license_url,
             data=challenge,
             headers={"Content-Type": content_type},
+            allow_redirects=False,
         )
+        if 300 <= response.status_code < 400:
+            raise ValueError(f"HBO Max refused the licence request redirect (HTTP {response.status_code})")
         raise_for_status(response, "licence request")
         return response.content
 

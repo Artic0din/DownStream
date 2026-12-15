@@ -842,7 +842,7 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
                 ],
             }
         ],
-        "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "drm": {"schemes": {"widevine": {"licenseUrl": "https://default.any-apac.prd.api.discomax.com/widevine"}}},
         "manifest": {"url": "https://cdn.example.test/primary.mpd"},
         "fallback": {"manifest": {"url": "https://cdn.example.test/manifest.mpd"}},
     }
@@ -863,7 +863,7 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
     assert result is tracks
     assert title.language == Language.get("en-AU")
     assert title.data["annotations"] == playback["videos"][0]["annotations"]
-    assert video.data["hmax_license_url"] == "https://license.example.test/widevine"
+    assert video.data["hmax_license_url"] == "https://default.any-apac.prd.api.discomax.com/widevine"
     from_url.assert_called_once_with(url="https://cdn.example.test/primary.mpd", session=session)
     request_body = session.calls[0][2]["json"]
     assert session.calls[0][2]["headers"] == service._api_headers
@@ -877,7 +877,7 @@ def test_get_tracks_rejects_non_https_provider_urls() -> None:
     playback_url = CONFIG["endpoints"]["playback"]
     playback = {
         "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
-        "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "drm": {"schemes": {"widevine": {"licenseUrl": "https://default.any-apac.prd.api.discomax.com/widevine"}}},
         "manifest": {"url": "http://cdn.example.test/primary.mpd"},
         "fallback": {"manifest": {"url": "https://cdn.example.test/manifest.mpd"}},
     }
@@ -896,7 +896,7 @@ def test_manifest_transport_error_does_not_leak_the_signed_query(
     playback_url = CONFIG["endpoints"]["playback"]
     playback = {
         "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
-        "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "drm": {"schemes": {"widevine": {"licenseUrl": "https://default.any-apac.prd.api.discomax.com/widevine"}}},
         "manifest": {"url": "https://cdn.example.test/primary.mpd?sig=fake-signature"},
     }
     session = FakeSession({("POST", playback_url): FakeResponse(payload=playback)})
@@ -923,7 +923,7 @@ def test_manifest_parser_error_does_not_leak_the_signed_url(parser_error: type[E
     signed_url = "https://cdn.example.test/primary.mpd?sig=fake-signature"
     playback = {
         "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
-        "drm": {"schemes": {"widevine": {"licenseUrl": "https://license.example.test/widevine"}}},
+        "drm": {"schemes": {"widevine": {"licenseUrl": "https://default.any-apac.prd.api.discomax.com/widevine"}}},
         "manifest": {"url": signed_url},
     }
     service = service_with("show/show-id", FakeSession({("POST", playback_url): FakeResponse(payload=playback)}))
@@ -949,7 +949,7 @@ def test_playready_playback_body_requests_sl3000() -> None:
     playback_url = CONFIG["endpoints"]["playback"]
     playback = {
         "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
-        "drm": {"schemes": {"playready": {"licenseUrl": "https://license.example.test/playready"}}},
+        "drm": {"schemes": {"playready": {"licenseUrl": "https://default.any-apac.prd.api.discomax.com/playready"}}},
         "manifest": {"url": "https://cdn.example.test/primary.mpd"},
     }
     session = FakeSession({("POST", playback_url): FakeResponse(payload=playback)})
@@ -980,7 +980,7 @@ def test_playready_playback_body_uses_configured_security_level() -> None:
     playback_url = CONFIG["endpoints"]["playback"]
     playback = {
         "videos": [{"type": "main", "defaultAudioSelection": {"language": "en"}}],
-        "drm": {"schemes": {"playready": {"licenseUrl": "https://license.example.test/playready"}}},
+        "drm": {"schemes": {"playready": {"licenseUrl": "https://default.any-apac.prd.api.discomax.com/playready"}}},
         "manifest": {"url": "https://cdn.example.test/primary.mpd"},
     }
     session = FakeSession({("POST", playback_url): FakeResponse(payload=playback)})
@@ -1042,8 +1042,8 @@ def test_playready_max_security_level_handles_missing_attribute() -> None:
 
 
 def test_drm_hooks_forward_challenges_unchanged() -> None:
-    widevine_url = "https://license.example.test/widevine"
-    playready_url = "https://license.example.test/playready"
+    widevine_url = "https://default.any-apac.prd.api.discomax.com/widevine"
+    playready_url = "https://default.any-apac.prd.api.discomax.com/playready"
     session = FakeSession(
         {
             ("POST", widevine_url): FakeResponse(content=b"widevine-response"),
@@ -1072,6 +1072,7 @@ def test_drm_hooks_forward_challenges_unchanged() -> None:
             widevine_url,
             {
                 "data": b"widevine-challenge",
+                "allow_redirects": False,
                 "headers": {
                     "Authorization": "Bearer private-session-value",
                     "Content-Type": "application/octet-stream",
@@ -1083,6 +1084,7 @@ def test_drm_hooks_forward_challenges_unchanged() -> None:
             playready_url,
             {
                 "data": b"playready-challenge",
+                "allow_redirects": False,
                 "headers": {
                     "Authorization": "Bearer private-session-value",
                     "Content-Type": "text/xml; charset=utf-8",
@@ -1093,8 +1095,8 @@ def test_drm_hooks_forward_challenges_unchanged() -> None:
 
 
 def test_all_drm_fetches_second_scheme_license_url_once_and_caches() -> None:
-    playready_url = "https://license.example.test/playready"
-    widevine_url = "https://license.example.test/widevine"
+    playready_url = "https://default.any-apac.prd.api.discomax.com/playready"
+    widevine_url = "https://default.any-apac.prd.api.discomax.com/widevine"
     playback_url = "https://api.example.test/playback"
     playback_calls: list[dict[str, object]] = []
 
@@ -1153,8 +1155,8 @@ def test_all_drm_raises_when_secondary_scheme_is_missing() -> None:
     service._api_headers = {"Authorization": "Bearer private-session-value"}
     track = SimpleNamespace(
         data={
-            "hmax_license_url": "https://license.example.test/playready",
-            "hmax_license_urls": {"playready": "https://license.example.test/playready"},
+            "hmax_license_url": "https://default.any-apac.prd.api.discomax.com/playready",
+            "hmax_license_urls": {"playready": "https://default.any-apac.prd.api.discomax.com/playready"},
             "hmax_edit_id": "edit-1",
         }
     )
@@ -1166,8 +1168,8 @@ def test_all_drm_raises_when_secondary_scheme_is_missing() -> None:
 def test_all_drm_widevine_first_uses_selected_playready_cdm_security_level() -> None:
     import threading
 
-    widevine_url = "https://license.example.test/widevine"
-    playready_url = "https://license.example.test/playready-sl150"
+    widevine_url = "https://default.any-apac.prd.api.discomax.com/widevine"
+    playready_url = "https://default.any-apac.prd.api.discomax.com/playready-sl150"
     playback_url = "https://api.example.test/playback"
     playback_calls: list[dict[str, object]] = []
     entered = threading.Event()
@@ -1834,7 +1836,7 @@ def test_preferred_language_header_follows_the_service_default_language(
     assert service.config["headers"]["x-wbd-preferred-language"] == "en-AU,en"
 
 
-SIGNED_URL = "https://license.example.test/play-ready?auth=synthetic-licence-token"
+SIGNED_URL = "https://default.any-apac.prd.api.discomax.com/play-ready?auth=synthetic-licence-token"
 CONTENT_URL = "https://api.example.test/cms/routes/show/show-id?include=default"
 SEASON_URL = "https://api.example.test/cms/collections/episodes-collection?include=default&pf[show.id]=show-id&pf[seasonNumber]=2"
 SEARCH_PAGE_URL = CONFIG["endpoints"]["search_page"]
@@ -1962,8 +1964,192 @@ def test_licence_transport_errors_keep_their_kind_but_not_the_signed_url(
             )
 
     for text in (str(raised.value), str(raised.value.__cause__), str(raised.value.__context__)):
-        assert "license.example.test" not in text
+        assert "default.any-apac.prd.api.discomax.com" not in text
         assert "auth=" not in text
         assert "synthetic-licence-token" not in text
     if expected is ProviderUnavailableError:
         assert_retryable_outage(raised.value)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://evil.example/widevine",
+        "https://discomax.com.evil.example/widevine",
+        "http://default.any-apac.prd.api.discomax.com/widevine",
+    ],
+)
+def test_license_rejects_untrusted_license_url_domain(bad_url: str) -> None:
+    session = FakeSession({})
+    service = service_with("show/show-id", session)
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    track = SimpleNamespace(data={"hmax_license_url": bad_url})
+
+    with pytest.raises(ValueError, match="licence URL"):
+        service.get_widevine_license(challenge=b"challenge", title=None, track=track)
+
+    assert session.calls == []
+
+
+def test_license_disables_redirects_and_rejects_redirect_response() -> None:
+    license_url = "https://default.any-apac.prd.api.discomax.com/drm/widevine"
+    recorded: list[dict[str, object]] = []
+
+    class RedirectSession:
+        def post(self, url: str, **kwargs: object) -> FakeResponse:
+            recorded.append({"url": url, **kwargs})
+            response = FakeResponse(headers={"Location": "https://evil.example/steal"})
+            response.status_code = 302
+            return response
+
+    service = service_with("show/show-id", RedirectSession())
+    service._api_headers = {"Authorization": "Bearer private-session-value"}
+    track = SimpleNamespace(data={"hmax_license_url": license_url})
+
+    with pytest.raises(ValueError, match="redirect|302"):
+        service.get_widevine_license(challenge=b"challenge", title=None, track=track)
+
+    assert len(recorded) == 1
+    assert recorded[0].get("allow_redirects") is False
+
+
+def test_authenticate_cookies_filters_st_and_session_by_domain_and_expiry() -> None:
+    from requests.cookies import RequestsCookieJar, create_cookie
+
+    bootstrap_url = "https://api.example.test/bootstrap"
+    session = FakeSession({("POST", bootstrap_url): FakeResponse(headers={"x-wbd-session-state": "state"})})
+    service = service_with("show/show-id", session)
+    service.device_id = "default-device"
+
+    foreign_and_expired = RequestsCookieJar()
+    foreign_and_expired.set_cookie(create_cookie("st", "evil-token", domain=".evil.example"))
+    foreign_and_expired.set_cookie(create_cookie("st", "expired-token", domain=".hbomax.com", expires=1))
+    foreign_and_expired.set_cookie(create_cookie("session", '{"uuid":"evil-device"}', domain=".evil.example"))
+    assert service._authenticate_cookies(foreign_and_expired) is False
+    assert session.calls == []
+
+    valid = RequestsCookieJar()
+    valid.set_cookie(create_cookie("st", "evil-token", domain=".evil.example"))
+    valid.set_cookie(create_cookie("st", "good-token", domain=".hbomax.com", expires=4_102_444_800))
+    valid.set_cookie(create_cookie("session", '{"uuid":"evil-device"}', domain=".evil.example"))
+    valid.set_cookie(create_cookie("session", '{"uuid":"expired-device"}', domain=".hbomax.com", expires=1))
+    valid.set_cookie(create_cookie("session", '{"uuid":"good-device"}', domain=".hbomax.com", expires=4_102_444_800))
+    assert service._authenticate_cookies(valid) is True
+    assert service.device_id == "good-device"
+    assert service._api_headers["Authorization"] == "Bearer good-token"
+
+
+def test_authenticated_request_serializes_concurrent_recovery() -> None:
+    import threading
+    import time
+
+    content_url = "https://default.prd.api.hbomax.com/content"
+    both_rejected = threading.Barrier(2)
+    recovery_started = threading.Event()
+    recovery_calls = 0
+
+    class ConcurrentSession:
+        def get(self, url: str, **kwargs: object) -> FakeResponse:
+            headers = kwargs.get("headers")
+            assert isinstance(headers, dict)
+            if headers.get("Authorization") == "Bearer expired-token":
+                both_rejected.wait(timeout=5)
+                response = FakeResponse()
+                response.status_code = 401
+                return response
+            return FakeResponse(content=b"ok")
+
+    service = service_with("show/show-id", ConcurrentSession())
+    service._paired = True
+    service._paired_token = "expired-token"
+    service._paired_expires_at = int(time.time()) + 3600
+    service._api_headers = {"Authorization": "Bearer expired-token"}
+
+    def fake_ensure_fresh(*, force: bool = False, rejected_token: str | None = None) -> bool:
+        nonlocal recovery_calls
+        if not force:
+            return False
+        recovery_calls += 1
+        recovery_started.set()
+        time.sleep(0.05)
+        service._paired_token = "fresh-token"
+        service._api_headers = {"Authorization": "Bearer fresh-token"}
+        return True
+
+    service._ensure_fresh_paired_session = fake_ensure_fresh  # type: ignore[method-assign]
+
+    statuses: list[int] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            statuses.append(service._authenticated_request("GET", content_url).status_code)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert errors == []
+    assert statuses == [200, 200]
+    assert recovery_calls == 1
+
+
+def test_authenticated_request_uses_send_time_paired_mode_for_rejection() -> None:
+    content_url = "https://default.prd.api.hbomax.com/content"
+    recovery_calls = 0
+
+    class ModeFlipSession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get(self, url: str, **kwargs: object) -> FakeResponse:
+            del url, kwargs
+            self.calls += 1
+            if self.calls == 1:
+                response = FakeResponse()
+                response.status_code = 401
+                return response
+            return FakeResponse(content=b"ok")
+
+    session = ModeFlipSession()
+    service = service_with("show/show-id", session)
+    service._paired = False
+    service._api_headers = {"Authorization": "Bearer initial"}
+
+    real_lock = service._get_auth_lock()
+    exits = 0
+
+    class FlipAfterFirstLock:
+        def __enter__(self) -> object:
+            return real_lock.__enter__()
+
+        def __exit__(self, *args: object) -> bool | None:
+            nonlocal exits
+            exits += 1
+            result = real_lock.__exit__(*args)  # type: ignore[arg-type]
+            if exits == 1:
+                service._paired = True
+                service._paired_token = "stale-paired"
+            return result
+
+    service._auth_lock = FlipAfterFirstLock()  # type: ignore[assignment]
+
+    def fake_ensure_fresh(*, force: bool = False, rejected_token: str | None = None) -> bool:
+        nonlocal recovery_calls
+        if not force:
+            return False
+        recovery_calls += 1
+        service._paired_token = "fresh-paired"
+        return True
+
+    service._ensure_fresh_paired_session = fake_ensure_fresh  # type: ignore[method-assign]
+
+    response = service._authenticated_request("GET", content_url)
+
+    assert response.status_code == 200
+    assert recovery_calls == 1
