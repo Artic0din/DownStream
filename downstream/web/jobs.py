@@ -2368,6 +2368,10 @@ def _numbering(raw: object) -> dict[str, object]:
     if (name := show.get("episode_name") or "joined") != "joined":
         _require(name in EPISODE_NAME_MODES, "Invalid episode name mode")
         numbering["episode_name"] = name
+    if svc := str(show.get("service") or "").strip():
+        numbering["service"] = svc
+    if ttl := str(show.get("title") or "").strip():
+        numbering["title"] = ttl
     return numbering
 
 

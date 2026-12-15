@@ -248,6 +248,74 @@ def ordered_sources(
     return sorted(items, key=lambda item: priority_rank(item["service"], show, config))
 
 
+def materialize_single_source(show: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Materialize a 1-entry ``sources`` list into a single-source show dict; otherwise return a copy."""
+    if not isinstance(show, Mapping):
+        return {}
+    raw_sources = show.get("sources")
+    if isinstance(raw_sources, (list, tuple)) and raw_sources:
+        items = series_sources(show)
+        if len(items) == 1:
+            return items[0]
+    return dict(show)
+
+
+def source_key(
+    service: str,
+    title: object,
+    *,
+    unique_services: Iterable[str] | None = None,
+) -> str:
+    """Stable storage key for a per-source cache entry.
+
+    Uses bare ``service`` when ``service`` is unique among the series' attached sources; otherwise
+    uses ``f"{service}:{title}"`` (safe because ``SERVICE_TAG_RE`` excludes ``:``) so two distinct
+    title URLs on the same service never overwrite each other.
+    """
+    svc = service.strip() if isinstance(service, str) else ""
+    ttl = str(title or "").strip()
+    if unique_services is not None and svc in unique_services:
+        return svc
+    return f"{svc}:{ttl}" if ttl else svc
+
+
+def unique_service_tags(items: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+    """Service tags that appear exactly once in ``items``."""
+    counts: dict[str, int] = {}
+    for item in items:
+        svc = str(item.get("service") or "").strip()
+        if svc:
+            counts[svc] = counts.get(svc, 0) + 1
+    return frozenset(svc for svc, count in counts.items() if count == 1)
+
+
+def lookup_source_entry(
+    per_source: Mapping[str, Any] | None,
+    service: str,
+    title: object,
+    *,
+    unique_services: Iterable[str] | None = None,
+) -> Mapping[str, Any] | None:
+    """Look up a per-source cache entry by composite ``(service, title)`` key with bare-tag fallback."""
+    if not isinstance(per_source, Mapping):
+        return None
+    svc = service.strip() if isinstance(service, str) else ""
+    ttl = str(title or "").strip()
+    if not svc:
+        return None
+    composite = per_source.get(source_key(svc, ttl))
+    if isinstance(composite, Mapping):
+        return composite
+    bare = per_source.get(svc)
+    if isinstance(bare, Mapping):
+        if unique_services is None or svc in unique_services:
+            return bare
+        entry_title = str(bare.get("title") or "").strip()
+        if not ttl or not entry_title or entry_title == ttl:
+            return bare
+    return None
+
+
 def upgrade_by_service_priority_enabled(
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,

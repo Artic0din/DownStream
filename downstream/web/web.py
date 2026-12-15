@@ -993,7 +993,13 @@ def _invalidate_json_cache(path: Path) -> None:
         _json_cache.pop(path, None)
 
 
-def _merge_json_cache(path: Path, lock: threading.Lock, updates: dict) -> bool:
+def _merge_json_cache(
+    path: Path,
+    lock: threading.Lock,
+    updates: dict,
+    *,
+    allow_overwrite: Callable[[object, object], bool] | None = None,
+) -> bool:
     """Atomically merge `updates` under `lock`; leave unreadable files intact."""
     with lock:
         try:
@@ -1004,7 +1010,14 @@ def _merge_json_cache(path: Path, lock: threading.Lock, updates: dict) -> bool:
                 flush=True,
             )
             return False
-        current.update(updates)
+        changed = False
+        for k, v in updates.items():
+            if allow_overwrite is not None and k in current and not allow_overwrite(current[k], v):
+                continue
+            current[k] = v
+            changed = True
+        if not changed:
+            return False
         write_atomic(path, json.dumps(current))
         _invalidate_json_cache(path)
         return True
@@ -1118,8 +1131,23 @@ def real_options(opts: dict, saved: dict, *, dl: bool = True) -> dict:
 def real_series(show: dict, before: dict | None, was: dict) -> None:
     """A series from the browser, its proxies' masked credentials put back from the saved series `before`. `was`: each
     Sonarr's saved name by the name the browser gives it (renamed), for the options the series adds for its copies."""
+    prev_primary = before
+    if isinstance((before or {}).get("sources"), list):
+        p_svc = str(show.get("service") or "").strip()
+        p_ttl = str(show.get("title") or "").strip()
+        prev_primary = next(
+            (
+                s
+                for s in before["sources"]
+                if isinstance(s, dict)
+                and str(s.get("service") or "").strip() == p_svc
+                and str(s.get("title") or "").strip() == p_ttl
+            ),
+            before,
+        )
     for level in OPTION_LEVELS:
-        show[level] = real_options(show.get(level), (before or {}).get(level), dl=level == "options")
+        prev_level = (before or {}).get(level) if level == "options" else (prev_primary or {}).get(level)
+        show[level] = real_options(show.get(level), prev_level, dl=level == "options")
     if isinstance(show.get("fallback"), dict):
         show["fallback"]["service_options"] = real_options(
             show["fallback"].get("service_options"),
@@ -3546,14 +3574,90 @@ def _series_ladder(show: Mapping[str, object] | None, config: Mapping[str, objec
     return next((lad for lad in sonarr_sync.ladders(dict(config)) if lad.get("name") == name), None)
 
 
+def _availability_probe_signature(
+    target_services: Sequence[Mapping[str, object]],
+    serie: Mapping[str, object],
+    show: Mapping[str, object],
+    config: Mapping[str, object],
+    cookie_files: Mapping[str, Sequence[Mapping[str, object]]],
+    auth_status: Mapping[str, Mapping[str, object]],
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> str:
+    """Deterministic SHA-256 signature of effective per-service availability probe inputs."""
+    attached = sources.series_sources(show)
+    attached_by_tag: dict[str, dict] = {}
+    for src in attached:
+        tag = str(src.get("service") or "")
+        if tag and tag not in attached_by_tag:
+            attached_by_tag[tag] = src
+    per_service = []
+    for svc in sorted(target_services, key=lambda s: str(s.get("tag") or "")):
+        tag = str(svc.get("tag") or "")
+        src = attached_by_tag.get(tag)
+        probe_show = src if src is not None else {"service": tag}
+        dl_opts, svc_opts = sonarr_sync.stacked(probe_show, dict(config))
+        opt_hash = hashlib.sha256(
+            json.dumps(
+                {"dl": _plain_json(dl_opts), "svc": _plain_json(svc_opts)},
+                sort_keys=True,
+                default=str,
+            ).encode()
+        ).hexdigest()
+        svc_defaults = (
+            (config.get("service_defaults") or {}) if isinstance(config.get("service_defaults"), Mapping) else {}
+        )
+        tag_defaults = svc_defaults.get(tag) if isinstance(svc_defaults.get(tag), Mapping) else {}
+        worker_backend = sonarr_sync.configured_worker_for_service(tag, config, coordinator=coordinator) or str(
+            tag_defaults.get("backend") or ""
+        )
+        c_entries = sorted(
+            [
+                {
+                    "profile": str(c.get("profile") or ""),
+                    "updated": c.get("updated"),
+                    "count": c.get("count"),
+                    "expired": bool(c.get("expired")),
+                    "unreadable": bool(c.get("unreadable")),
+                }
+                for c in (cookie_files.get(tag) or ())
+                if isinstance(c, Mapping)
+            ],
+            key=lambda item: item["profile"],
+        )
+        raw_auth = auth_status.get(tag)
+        auth_info = raw_auth if isinstance(raw_auth, Mapping) else {}
+        per_service.append(
+            {
+                "tag": tag,
+                "title": str(src.get("title") or "") if src is not None else "",
+                "options_hash": opt_hash,
+                "worker": worker_backend,
+                "cookies": c_entries,
+                "auth_state": str(auth_info.get("state") or ""),
+                "auth_needs_action": bool(auth_info.get("needs_user_action")),
+                "auth_validated_at": str(auth_info.get("validated_at") or ""),
+            }
+        )
+    payload = {
+        "title": str(serie.get("title") or ""),
+        "year": serie.get("year"),
+        "services": per_service,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def _availability_stale(
     entry: Mapping[str, object] | None,
     current_tags: list[str],
     auth_status: Mapping[str, Mapping[str, object]] | None = None,
+    probe_signature: str | None = None,
 ) -> bool:
     if not isinstance(entry, Mapping):
         return True
     if entry.get("configured_services") != current_tags:
+        return True
+    if probe_signature is not None and entry.get("probe_signature") != probe_signature:
         return True
     raw_services = entry.get("services")
     if not isinstance(raw_services, list):
@@ -3574,6 +3678,16 @@ def _availability_stale(
             if validated_at and validated_at > checked:
                 return True
     return False
+
+
+def _allow_newer_availability_probe(existing: object, incoming: object) -> bool:
+    """Prevent an older-started concurrent availability probe from overwriting a newer-started result."""
+    if not isinstance(existing, Mapping) or not isinstance(incoming, Mapping):
+        return True
+    prev_started = int(existing.get("probe_started") or 0)
+    new_started = int(incoming.get("probe_started") or 0)
+    now_ns = time.time_ns()
+    return not (new_started and new_started < prev_started <= now_ns)
 
 
 async def series_availability(request):
@@ -3669,11 +3783,22 @@ async def series_availability(request):
         service_name_fn=sonarr_sync.service_name,
     )
     current_tags = sorted(str(s["tag"]) for s in target_services)
+    probe_signature = _availability_probe_signature(
+        target_services,
+        serie,
+        show,
+        config,
+        cookie_files,
+        auth_status,
+        coordinator=None if is_default else coord,
+    )
 
     cache_path = AVAILABILITY_CACHE if is_default else coord.data_dir() / "availability_cache.json"
     cache = await asyncio.to_thread(read_json_cached, cache_path, {})
     hit = cache.get(tvdb_str)
-    is_cache_hit = not force_refresh and not _availability_stale(hit, current_tags, auth_status)
+    is_cache_hit = not force_refresh and not _availability_stale(
+        hit, current_tags, auth_status, probe_signature=probe_signature
+    )
 
     ladder = _series_ladder(show, config)
 
@@ -3687,11 +3812,17 @@ async def series_availability(request):
         return sonarr_sync.generate_dv_of(probe_show, config)
 
     if not is_cache_hit:
+        probe_started = time.time_ns()
 
         def _search_service(tag: str, query: str) -> list[dict]:
             _, eng = sonarr_sync.resolve_worker(tag, config, coordinator=coord, require_service=False)
             params = sonarr_sync.sign_in_params({"service": tag}, config, eng)
             return list(eng.catalogue.search(tag, query, options=params).results)
+
+        def _list_titles_for_probe(probe_show: dict) -> list[dict]:
+            _, eng = sonarr_sync.resolve_worker(probe_show["service"], config, coordinator=coord, require_service=False)
+            params = sonarr_sync.serve_params(probe_show, config, eng)
+            return eng.catalogue.list_titles(probe_show["service"], str(probe_show["title"]), options=params).titles
 
         def _list_tracks_for_probe(probe_show: dict, rep_key: str) -> list[dict]:
             _, eng = sonarr_sync.resolve_worker(probe_show["service"], config, coordinator=coord, require_service=False)
@@ -3712,7 +3843,7 @@ async def series_availability(request):
             config=config,
             ladder=ladder,
             search_fn=_search_service,
-            list_titles_fn=list_titles,
+            list_titles_fn=_list_titles_for_probe,
             list_tracks_fn=_list_tracks_for_probe,
             title_key_fn=title_key,
             eq_height_fn=sonarr_sync.eq_height,
@@ -3725,10 +3856,18 @@ async def series_availability(request):
         )
         hit = {
             "checked": datetime.now(timezone.utc).isoformat(),
+            "probe_started": probe_started,
+            "probe_signature": probe_signature,
             "configured_services": current_tags,
             "services": probed["services"],
         }
-        await asyncio.to_thread(_merge_json_cache, cache_path, AVAILABILITY_CACHE_LOCK, {tvdb_str: hit})
+        await asyncio.to_thread(
+            _merge_json_cache,
+            cache_path,
+            AVAILABILITY_CACHE_LOCK,
+            {tvdb_str: hit},
+            allow_overwrite=_allow_newer_availability_probe,
+        )
 
     if raw_priority is not None:
         view_show = (
@@ -9635,12 +9774,30 @@ def _probe_single_source(show: dict, series_id: int, title: str, discover: bool)
     return found
 
 
-def _probe_series(show: dict, series_id: int, title: str, discover: bool) -> dict:
-    if not sonarr_sync.is_multi_source(show):
-        return _probe_single_source(show, series_id, title, discover)
-    config = _read_config_raw()
-    ordered = sources.ordered_sources(show, config)
-    per_source: dict[str, dict] = {}
+def _build_per_source_probe_entry(src: Mapping, part: Mapping) -> dict:
+    return {
+        "service": src["service"],
+        "title": str(src["title"]),
+        "available": part["available"],
+        "titles": part["titles"],
+        "count": part["count"],
+        "series": part.get("series"),
+        **({"pages": part["pages"]} if part.get("pages") else {}),
+        **({"untrusted": True} if part.get("untrusted") else {}),
+        **({"number_conflicts": part["number_conflicts"]} if part.get("number_conflicts") else {}),
+        **({"local_titles": part["local_titles"]} if part.get("local_titles") else {}),
+        **({"titled": part["titled"]} if part.get("titled") else {}),
+        **({"titlesAgree": part["titlesAgree"]} if "titlesAgree" in part else {}),
+        **({"checks": part["checks"]} if part.get("checks") else {}),
+    }
+
+
+def _merge_multi_source_probe(
+    ordered: Sequence[Mapping],
+    per_source: Mapping[str, Mapping],
+    *,
+    str_keys: bool = False,
+) -> dict:
     merged_available: dict = {}
     merged_titles: list[dict] = []
     seen_title_keys: set[tuple[str, object]] = set()
@@ -9648,53 +9805,33 @@ def _probe_series(show: dict, series_id: int, title: str, discover: bool) -> dic
     merged_titled: set[str] = set()
     merged_conflicts: set[int] = set()
     checks_by_code: dict[str, dict] = {}
-    ok_parts: list[dict] = []
+    ok_parts: list[Mapping] = []
     series_name = None
-    last_error: Exception | None = None
 
+    unique_tags = sources.unique_service_tags(ordered)
     for src in ordered:
         tag = src["service"]
-        try:
-            part = _probe_single_source(src, series_id, title, False)
-        except (EngineError, requests.RequestException, ValueError) as e:
-            if getattr(e, "retry_after", 0):
-                raise  # serve's limit: no other source asked now
-            last_error = e
-            per_source[tag] = {
-                "title": str(src["title"]),
-                "available": {},
-                "titles": [],
-                "count": 0,
-                "series": None,
-                "error": no_credentials(e)[:200],
-            }
+        entry = sources.lookup_source_entry(per_source, tag, src["title"], unique_services=unique_tags)
+        if not isinstance(entry, Mapping) or entry.get("error"):
             continue
-        ok_parts.append(part)
-        if series_name is None and part.get("series"):
-            series_name = part["series"]
-        per_source[tag] = {
-            "title": str(src["title"]),
-            "available": part["available"],
-            "titles": part["titles"],
-            "count": part["count"],
-            "series": part.get("series"),
-            **({"pages": part["pages"]} if part.get("pages") else {}),
-            **({"untrusted": True} if part.get("untrusted") else {}),
-            **({"number_conflicts": part["number_conflicts"]} if part.get("number_conflicts") else {}),
-        }
-        for ep_id, match in part["available"].items():
-            if ep_id not in merged_available:
-                merged_available[ep_id] = {**match, "source": tag}
-        for t in part["titles"]:
+        ok_parts.append(entry)
+        if series_name is None and entry.get("series"):
+            series_name = entry["series"]
+        for ep_id, match in (entry.get("available") or {}).items():
+            key = str(ep_id) if str_keys else ep_id
+            if key not in merged_available:
+                merged_available[key] = {**match, "source": tag}
+        for t in entry.get("titles") or []:
             tkey = (str(t.get("key") or ""), t.get("part"))
             if tkey not in seen_title_keys:
                 seen_title_keys.add(tkey)
                 merged_titles.append({**t, "service": tag})
-        for ep_id, loc in (part.get("local_titles") or {}).items():
-            merged_local_titles.setdefault(ep_id, loc)
-        merged_titled.update(part.get("titled") or ())
-        merged_conflicts.update(part.get("number_conflicts") or ())
-        for chk in part.get("checks") or []:
+        for ep_id, loc in (entry.get("local_titles") or {}).items():
+            key = str(ep_id) if str_keys else ep_id
+            merged_local_titles.setdefault(key, loc)
+        merged_titled.update(entry.get("titled") or ())
+        merged_conflicts.update(int(c) for c in (entry.get("number_conflicts") or ()) if str(c).isdigit())
+        for chk in entry.get("checks") or []:
             code = str(chk.get("sxxeyy") or "")
             if not code:
                 continue
@@ -9702,10 +9839,8 @@ def _probe_series(show: dict, series_id: int, title: str, discover: bool) -> dic
             if existing is None or (not existing.get("found") and chk.get("found")):
                 checks_by_code[code] = {**chk, "source": tag}
 
-    if not ok_parts and last_error is not None:
-        raise last_error
-
-    merged_conflicts.difference_update(merged_available)
+    covered_ids = {int(k) for k in merged_available if str(k).isdigit()}
+    merged_conflicts.difference_update(covered_ids)
     seasons_count: dict[int, int] = {}
     for t in merged_titles:
         m = re.match(r"^S(\d+)", str(t.get("key") or ""))
@@ -9726,8 +9861,46 @@ def _probe_series(show: dict, series_id: int, title: str, discover: bool) -> dic
         "seasons": [{"season": k, "episodes": v} for k, v in sorted(seasons_count.items())],
         "checks": merged_checks,
         "season_map": {},
-        "sources": per_source,
+        "sources": dict(per_source),
     }
+
+
+def _probe_series(show: dict, series_id: int, title: str, discover: bool) -> dict:
+    if not sonarr_sync.is_multi_source(show):
+        return _probe_single_source(sources.materialize_single_source(show), series_id, title, discover)
+    config = _read_config_raw()
+    ordered = sources.ordered_sources(show, config)
+    unique_tags = sources.unique_service_tags(ordered)
+    per_source: dict[str, dict] = {}
+    ok_count = 0
+    last_error: Exception | None = None
+
+    for src in ordered:
+        tag = src["service"]
+        skey = sources.source_key(tag, src["title"], unique_services=unique_tags)
+        try:
+            part = _probe_single_source(src, series_id, title, False)
+        except (EngineError, requests.RequestException, ValueError) as e:
+            if getattr(e, "retry_after", 0):
+                raise  # serve's limit: no other source asked now
+            last_error = e
+            per_source[skey] = {
+                "service": tag,
+                "title": str(src["title"]),
+                "available": {},
+                "titles": [],
+                "count": 0,
+                "series": None,
+                "error": no_credentials(e)[:200],
+            }
+            continue
+        ok_count += 1
+        per_source[skey] = _build_per_source_probe_entry(src, part)
+
+    if ok_count == 0 and last_error is not None:
+        raise last_error
+
+    return _merge_multi_source_probe(ordered, per_source)
 
 
 def probe_one(show: dict, series_id: int, title: str, seasons: dict | None) -> dict:
@@ -10124,20 +10297,22 @@ def keep_service_list(
             ordered = sources.ordered_sources(show, cfg)
             primary_service = show.get("service") or (ordered[0]["service"] if ordered else "")
             primary_title = str(show.get("title") or (ordered[0]["title"] if ordered else ""))
+            eff_show = show
             multi_fields = {
                 **({"sources": found["sources"]} if "sources" in found else {}),
                 "sources_signature": _sources_signature(show, cfg),
             }
         else:
-            primary_service = show["service"]
-            primary_title = str(show["title"])
+            eff_show = sources.materialize_single_source(show)
+            primary_service = eff_show["service"]
+            primary_title = str(eff_show["title"])
             multi_fields = {}
         lists[str(tvdb)] = {
             "checked": expected_checked or now,
             **({"probe_started": started} if started else {}),
             "service": primary_service,
             "title": primary_title,
-            "numbering": listing_numbering(show),
+            "numbering": listing_numbering(eff_show),
             "pages": {
                 k: {"url": v["url"], "count": v["count"]} for k, v in (found.get("pages") or {}).items() if "count" in v
             },  # listed, even empty
@@ -10156,13 +10331,76 @@ def keep_service_list(
         return lists[str(tvdb)]["checked"]
 
 
+def _update_multi_service_list_source(
+    tvdb: int,
+    saved_show: Mapping,
+    single_show: Mapping,
+    found: Mapping,
+    cfg: Mapping,
+) -> None:
+    """Refresh only ``single_show`` inside an existing combined multi-source ``service_lists.json`` entry."""
+    coord = sonarr_sync.current_coordinator()
+    is_default = _is_default_coord(coord)
+    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    ordered = sources.ordered_sources(saved_show, cfg)
+    svc = str(single_show.get("service") or "").strip()
+    ttl = str(single_show.get("title") or "").strip()
+    matched_src = next(
+        (s for s in ordered if s.get("service") == svc and str(s.get("title") or "").strip() == ttl),
+        None,
+    )
+    if matched_src is None:
+        return
+    unique_tags = sources.unique_service_tags(ordered)
+    skey = sources.source_key(matched_src["service"], matched_src["title"], unique_services=unique_tags)
+    started = int(found.get("_probe_started") or 0)
+    with service_lists_lock:
+        lists = read_json(lists_path, {})
+        was = lists.get(str(tvdb))
+        if not same_listing(was, dict(saved_show), config=cfg) or not isinstance(was.get("sources"), dict):
+            return
+        prev_started = int(was.get("probe_started") or 0)
+        if started and started < prev_started <= time.time_ns():
+            return
+        updated_sources = dict(was["sources"])
+        updated_sources[skey] = _build_per_source_probe_entry(matched_src, found)
+        merged = _merge_multi_source_probe(ordered, updated_sources, str_keys=True)
+        entry = {
+            **was,
+            **({"probe_started": max(started, prev_started)} if started else {}),
+            "available": merged["available"],
+            "titles": merged["titles"],
+            "local_titles": merged["local_titles"],
+            "titlesAgree": merged["titlesAgree"],
+            "sources": updated_sources,
+        }
+        if merged.get("untrusted"):
+            entry["untrusted"] = True
+        else:
+            entry.pop("untrusted", None)
+        if merged.get("number_conflicts"):
+            entry["number_conflicts"] = sorted(merged["number_conflicts"])
+        else:
+            entry.pop("number_conflicts", None)
+        lists[str(tvdb)] = entry
+        write_atomic(lists_path, json.dumps(lists))
+
+
 def title_matches(show: dict, ep: dict) -> dict:
     """For the sync, before a download: where the service has each Sonarr episode (by number, title or absolute
     number: Sonarr id -> {"service", "match"}), every number it lists, and untrusted=True when the listing looks like
     another programme; the list is kept for the page too."""
     found = probe_series(show, ep["seriesId"], ep["series"]["title"])
     if not sonarr_sync.instance() and not show.get("page_of"):  # the page's list holds the main Sonarr's episode ids
-        keep_service_list(ep["series"]["tvdbId"], show, found)
+        tvdb = ep["series"]["tvdbId"]
+        coord = sonarr_sync.current_coordinator()
+        is_default = _is_default_coord(coord)
+        cfg = _read_config_raw() if is_default else coord.config_store.read_copy()
+        saved_show = (cfg.get("series") or {}).get(tvdb)
+        if sonarr_sync.is_multi_source(saved_show) and not sonarr_sync.is_multi_source(show):
+            _update_multi_service_list_source(tvdb, saved_show, show, found, cfg)
+        else:
+            keep_service_list(tvdb, show, found)
     titles = [t for t in found["titles"] if not t.get("page")]  # a season page's numbers are not the main page's
     listed = {t["key"] + (f".{t['part']}" if t.get("part") else "") for t in titles} | {t["key"] for t in titles}
     return {
@@ -10246,10 +10484,11 @@ def same_listing(hit: dict | None, show: dict, config: Mapping | None = None) ->
         return hit.get("sources_signature") == _sources_signature(show, config)
     if hit.get("sources_signature"):
         return False
+    eff_show = sources.materialize_single_source(show)
     return (
-        hit.get("service") == show.get("service")
-        and hit.get("title") == str(show.get("title"))
-        and hit.get("numbering", "{}") == listing_numbering(show)
+        hit.get("service") == eff_show.get("service")
+        and hit.get("title") == str(eff_show.get("title"))
+        and hit.get("numbering", "{}") == listing_numbering(eff_show)
     )
 
 
@@ -10297,11 +10536,13 @@ def _season_qualities_multi(show: dict, serie: dict, found: dict, before: dict |
     episodes = sonarr_sync.sonarr_get("episode", seriesId=serie["id"])
     per_source_found = found.get("sources") or {}
 
-    per_source_latest: dict[str, tuple[dict, dict[str, dict], dict[int, dict]]] = {}
+    unique_tags = sources.unique_service_tags(ordered)
+    per_source_latest: dict[tuple[str, str], tuple[dict, dict[str, dict], dict[int, dict]]] = {}
     all_seasons: set[int] = set()
     for src in ordered:
         tag = src["service"]
-        src_found = per_source_found.get(tag)
+        pair = (tag, str(src["title"]))
+        src_found = sources.lookup_source_entry(per_source_found, tag, src["title"], unique_services=unique_tags)
         if not src_found or src_found.get("error"):
             continue
         src_available = {str(k): v for k, v in (src_found.get("available") or {}).items()}
@@ -10314,7 +10555,7 @@ def _season_qualities_multi(show: dict, serie: dict, found: dict, before: dict |
             ):
                 latest[e["seasonNumber"]] = e
         if latest:
-            per_source_latest[tag] = (src, src_available, latest)
+            per_source_latest[pair] = (src, src_available, latest)
             all_seasons.update(latest)
 
     layout = lambda c: tuple(int(n) for n in str(c or 0).split(".") if n.isdigit())
@@ -10322,10 +10563,10 @@ def _season_qualities_multi(show: dict, serie: dict, found: dict, before: dict |
     asked, failed = 0, 0
     for season in sorted(all_seasons):
         season_candidates: list[dict] = []
-        by_service: dict[str, dict] = {}
         for src in ordered:
             tag = src["service"]
-            entry = per_source_latest.get(tag)
+            pair = (tag, str(src["title"]))
+            entry = per_source_latest.get(pair)
             if not entry or season not in entry[2]:
                 continue
             src_obj, src_available, latest = entry
@@ -10386,10 +10627,10 @@ def _season_qualities_multi(show: dict, serie: dict, found: dict, before: dict |
                 )
             video_str = sonarr_sync.track_label(best_video) if best_video else ""
             audio_str = _format_audio_label(best_audio)
-            by_service[tag] = {"video": video_str, "audio": audio_str, "step": step_num}
             season_candidates.append(
                 {
                     "service": tag,
+                    "title": str(src["title"]),
                     "ladder_step": step_num,
                     "track": best_video,
                     "video": video_str,
@@ -10408,6 +10649,12 @@ def _season_qualities_multi(show: dict, serie: dict, found: dict, before: dict |
             fallback_order=fallback_order,
             eq_height_fn=sonarr_sync.eq_height,
         )
+        by_service: dict[str, dict] = {}
+        for cand in ranked:
+            by_service.setdefault(
+                cand["service"],
+                {"video": cand["video"], "audio": cand["audio"], "step": cand["ladder_step"]},
+            )
         winner = ranked[0]
         if len(ranked) == 1:
             reason = "Only available source"
@@ -10438,6 +10685,7 @@ def season_qualities(show: dict, serie: dict, found: dict, before: dict | None =
     A season that fails keeps its answer from before; None when every season asked failed (asked again next hour)."""
     if sonarr_sync.is_multi_source(show) and isinstance(found.get("sources"), Mapping):
         return _season_qualities_multi(show, serie, found, before)
+    show = sources.materialize_single_source(show)
     config, latest = sonarr_sync.read_file(), {}
     available = {
         str(k): v for k, v in found["available"].items()
@@ -10722,9 +10970,33 @@ async def probe(request):
         config["series"].get(int(saved)) if saved else None,
         sonarr_was(body.get("sonarrs"), config["settings"].get("sonarrs")),
     )
+
+    def _int_season_map(raw_map: object) -> dict[int, int]:
+        if not isinstance(raw_map, Mapping):
+            return {}
+        try:
+            return {int(k): int(v) for k, v in raw_map.items()}
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text="Season numbers must be whole numbers") from None
+
+    norm_sources = None
+    if isinstance(show.get("sources"), list):
+        norm_sources = [
+            {**entry, "season_map": _int_season_map(entry.get("season_map"))}
+            if isinstance(entry, dict) and entry.get("season_map")
+            else entry
+            for entry in show["sources"]
+        ]
+    norm_fallback = (
+        {**show["fallback"], "season_map": _int_season_map(show["fallback"].get("season_map"))}
+        if isinstance(show.get("fallback"), dict) and show["fallback"].get("season_map")
+        else None
+    )
     show = {
         **show,
-        "season_map": {int(k): int(v) for k, v in (show.get("season_map") or {}).items()},
+        "season_map": _int_season_map(show.get("season_map")),
+        **({"sources": norm_sources} if norm_sources is not None else {}),
+        **({"fallback": norm_fallback} if norm_fallback is not None else {}),
     }
     inst = None
     lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
@@ -11088,9 +11360,15 @@ def retried_numbering(
         ),
         None,
     )
-    return (
-        None if numbering is None else check_numbering(numbering, "the retried download")
-    )  # JSON made its season numbers text
+    if numbering is None:
+        return None
+    checked = check_numbering(numbering, "the retried download")  # JSON made its season numbers text
+    if svc := str(numbering.get("service") or "").strip():
+        if sources.SERVICE_TAG_RE.fullmatch(svc):
+            checked["service"] = svc
+    if ttl := str(numbering.get("title") or "").strip():
+        checked["title"] = ttl
+    return checked
 
 
 def retried_replace(ids: list[int], batch: str, instance: str, *, coordinator: JobCoordinator | None = None) -> bool:
@@ -12649,6 +12927,7 @@ def upgrade_candidates(config: dict, only: set | None = None) -> list[tuple]:
                 continue
             prio_upgrade_on = sources.upgrade_by_service_priority_enabled(show, config)
         else:
+            show = sources.materialize_single_source(show)
             pages = {n: sonarr_sync.season_page(show, int(n)) for n in show.get("season_pages") or {}}
             if not any(sonarr_sync.ladder_of(p, config) for p in [show, *pages.values()]):
                 continue  # no ladder for any of its services: Sonarr not asked
@@ -12794,7 +13073,8 @@ def _upgrade_number_for_source(
     hit = lists.get(str(serie["tvdbId"]))
     if not same_listing(hit, multi_show, config=config) or hit.get("v") != SERVICE_LIST_FORMAT:
         return own
-    src_hit = (hit.get("sources") or {}).get(src["service"])
+    unique_tags = sources.unique_service_tags(sources.series_sources(multi_show))
+    src_hit = sources.lookup_source_entry(hit.get("sources"), src["service"], src["title"], unique_services=unique_tags)
     if not isinstance(src_hit, Mapping) or src_hit.get("error"):
         return own
     if hit.get("matching") != SERVICE_LIST_MATCHING:
@@ -12901,10 +13181,12 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     seen.pop(str(e["id"]), None)
                     upgrade_scan["done"] += 1
                     continue
+                resolved_targets = [[page["service"], str(page.get("title") or ""), code] for page, code in src_numbers]
                 hit = seen.get(str(e["id"]))
                 if hit and hit.get("download") and download_answer_fits(hit, w[4].get("added")):
                     hit = seen[str(e["id"])] = {k: v for k, v in hit.items() if k != "download"} | {
-                        "file": e.get("episodeFileId")
+                        "file": e.get("episodeFileId"),
+                        **({"targets": resolved_targets} if "targets" not in hit else {}),
                     }
                 if (
                     keep_days
@@ -12912,6 +13194,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     and hit.get("file") == e.get("episodeFileId")
                     and hit.get("groups", "") == w[4].get("ours", "")
                     and hit.get("ladder") == sonarr_sync.ladder_stamp(w[2], show, config)
+                    and hit.get("targets") == resolved_targets
                     and now - datetime.fromisoformat(hit["checked"]) < timedelta(days=kept_days(e["id"], keep_days))
                 ):
                     upgrade_scan["done"] += 1
@@ -12928,6 +13211,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     multi_state[e["id"]] = {
                         "work": (w[0], show, w[2], e, w[4], w[5]),
                         "attached": attached,
+                        "resolved_targets": resolved_targets,
                         "candidates": [],
                         "expected_sources": len(src_numbers),
                         "completed_sources": 0,
@@ -12940,16 +13224,19 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                             (e["id"], page, src_ladder, ep_code)
                         )
                 continue
-            number = upgrade_number(lists, w[0], show, e)
+            eff_show = sources.materialize_single_source(show)
+            number = upgrade_number(lists, w[0], eff_show, e)
             if not number:
                 seen.pop(str(e["id"]), None)
                 upgrade_scan["done"] += 1
                 continue
             numbers[e["id"]] = number
+            resolved_target = [w[1]["service"], str(w[1].get("title") or ""), number]
             hit = seen.get(str(e["id"]))
             if hit and hit.get("download") and download_answer_fits(hit, w[4].get("added")):  # by mj23au
                 hit = seen[str(e["id"])] = {k: v for k, v in hit.items() if k != "download"} | {
-                    "file": e.get("episodeFileId")
+                    "file": e.get("episodeFileId"),
+                    **({"target": resolved_target} if "target" not in hit else {}),
                 }
             if (
                 keep_days
@@ -12957,6 +13244,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                 and hit.get("file") == e.get("episodeFileId")
                 and hit.get("groups", "") == w[4].get("ours", "")
                 and hit.get("ladder") == sonarr_sync.ladder_stamp(w[2], w[1], config)
+                and hit.get("target") == resolved_target
                 and now - datetime.fromisoformat(hit["checked"]) < timedelta(days=kept_days(e["id"], keep_days))
             ):
                 upgrade_scan["done"] += 1  # answered lately, for this very file and ladder: not asked again
@@ -13026,6 +13314,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     ladder, show, config, bool(request.get("generate_dv"))
                 )  # as climb judges it
                 for key, (serie_, show_, ladder_, e, track, step) in wanted.items():
+                    resolved_target = [show_["service"], str(show_.get("title") or ""), key]
                     parts = by_key.get(key.split(".")[0])
                     if parts is None:  # left out of the answer, not on the service now: kept as such, asked
                         seen[str(e["id"])] = {
@@ -13034,6 +13323,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                             "item": None,
                             "groups": track.get("ours", ""),
                             "ladder": stamp,
+                            "target": resolved_target,
                             "absent": True,
                         }  # again once due (by mj23au)
                         continue
@@ -13051,6 +13341,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         "item": item,
                         "groups": track.get("ours", ""),
                         "ladder": stamp,
+                        "target": resolved_target,
                     }
                     if item:
                         found.append(item)
@@ -13121,10 +13412,15 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                         num_1based, cand_track = climbed
                         series_lad = st["work"][2]
                         if entry_ladder["name"] != series_lad["name"]:
-                            mapped_0 = sonarr_sync.step_of(series_lad, cand_track)
-                            if mapped_0 >= len(series_lad["steps"]):
+                            mapped = sonarr_sync.map_tracks_to_ladder(
+                                series_lad,
+                                parts,
+                                gen_dv,
+                                source_step=entry_ladder["steps"][num_1based - 1],
+                            )
+                            if mapped is None:
                                 continue
-                            rank_step_1based = mapped_0 + 1
+                            rank_step_1based, cand_track = mapped
                         else:
                             rank_step_1based = num_1based
                         st["candidates"].append(
@@ -13203,6 +13499,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     "item": item,
                     "groups": track.get("ours", ""),
                     "ladder": stamp,
+                    "targets": st["resolved_targets"],
                     **({"absent": True} if not st["candidates"] else {}),
                 }
         with sonarr_sync.upgrades_lock:  # a download's own answer noted while this check ran stays (by mj23au)

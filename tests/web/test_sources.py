@@ -722,3 +722,81 @@ def test_public_config_real_series_services_in_use_and_backup_roundtrip(tmp_path
     bad_backup["settings"]["service_priority"] = ["INVALID TAG!"]
     with pytest.raises(aio_web.HTTPBadRequest):
         web.backup_data(yaml.safe_dump(bad_backup))
+
+
+def test_materialize_single_source_preserves_entry_settings_even_with_top_level_service():
+    raw = {
+        "service": "STAN",
+        "title": "https://www.stan.com.au/watch/show",
+        "file_name": "My Show",
+        "options": {"--proxy": "http://base:8080"},
+        "sources": [
+            {
+                "service": "STAN",
+                "title": "https://www.stan.com.au/watch/show",
+                "options": {"--quality": "720"},
+                "service_options": {"--audio-track": "en"},
+                "season_map": {2: 1},
+                "season_pages": {3: {"url": "https://www.stan.com.au/watch/show-s3"}},
+                "ladder": "1080p",
+            }
+        ],
+    }
+    mat = sources.materialize_single_source(raw)
+    assert mat["service"] == "STAN"
+    assert mat["options"] == {"--proxy": "http://base:8080", "--quality": "720"}
+    assert mat["service_options"] == {"--audio-track": "en"}
+    assert mat["season_map"] == {2: 1}
+    assert mat["season_pages"] == {3: {"url": "https://www.stan.com.au/watch/show-s3"}}
+    assert mat["ladder"] == "1080p"
+    assert "sources" not in mat
+
+    # Multi-source shows are returned unmodified as a dict copy.
+    multi = {
+        "sources": [
+            {"service": "STAN", "title": "https://www.stan.com.au/watch/a"},
+            {"service": "ATVP", "title": "https://tv.apple.com/show/a"},
+        ]
+    }
+    assert sources.materialize_single_source(multi) == multi
+
+
+def test_source_key_and_lookup_disambiguate_same_service_urls_with_bare_fallback():
+    unique_items = [
+        {"service": "STAN", "title": "https://stan/a"},
+        {"service": "ATVP", "title": "https://atvp/a"},
+    ]
+    unique_tags = sources.unique_service_tags(unique_items)
+    assert unique_tags == frozenset({"STAN", "ATVP"})
+    assert sources.source_key("STAN", "https://stan/a", unique_services=unique_tags) == "STAN"
+
+    dup_items = [
+        {"service": "STAN", "title": "https://stan/s1"},
+        {"service": "STAN", "title": "https://stan/s2"},
+        {"service": "ATVP", "title": "https://atvp/a"},
+    ]
+    dup_tags = sources.unique_service_tags(dup_items)
+    assert dup_tags == frozenset({"ATVP"})
+    k1 = sources.source_key("STAN", "https://stan/s1", unique_services=dup_tags)
+    k2 = sources.source_key("STAN", "https://stan/s2", unique_services=dup_tags)
+    assert k1 != k2
+    assert k1 == "STAN:https://stan/s1"
+    assert k2 == "STAN:https://stan/s2"
+
+    cache = {
+        k1: {"service": "STAN", "title": "https://stan/s1", "count": 10},
+        k2: {"service": "STAN", "title": "https://stan/s2", "count": 8},
+        "ATVP": {"service": "ATVP", "title": "https://atvp/a", "count": 12},
+    }
+    assert sources.lookup_source_entry(cache, "STAN", "https://stan/s1", unique_services=dup_tags)["count"] == 10
+    assert sources.lookup_source_entry(cache, "STAN", "https://stan/s2", unique_services=dup_tags)["count"] == 8
+    assert sources.lookup_source_entry(cache, "ATVP", "https://atvp/a", unique_services=dup_tags)["count"] == 12
+
+    # Legacy cache keyed by bare service does not cross-contaminate a different title on the same service.
+    legacy = {"STAN": {"title": "https://stan/s2", "count": 8}}
+    assert sources.lookup_source_entry(legacy, "STAN", "https://stan/s2", unique_services=dup_tags)["count"] == 8
+    assert sources.lookup_source_entry(legacy, "STAN", "https://stan/s1", unique_services=dup_tags) is None
+    assert (
+        sources.lookup_source_entry(legacy, "STAN", "https://stan/any", unique_services=frozenset({"STAN"}))["count"]
+        == 8
+    )

@@ -237,8 +237,13 @@ def match_search_results(
         if result_key in wanted_keys:
             exact_matches.append((idx, raw, cleaned, result_key))
 
+    eligible_matches = [
+        item
+        for item in exact_matches
+        if target_year is None or (cand_year := _result_year(item[1])) is None or abs(cand_year - target_year) <= 1
+    ]
     best_match: dict[str, str] | None = None
-    if exact_matches:
+    if eligible_matches:
 
         def _match_rank(item: tuple[int, Mapping[str, Any], dict[str, str], str]) -> tuple[int, int, int, int]:
             idx, raw, cleaned, result_key = item
@@ -251,13 +256,11 @@ def match_search_results(
                     year_rank = 0
                 elif cand_year is not None and abs(cand_year - target_year) <= 1:
                     year_rank = 1
-                elif cand_year is None:
-                    year_rank = 2
                 else:
-                    year_rank = 3
+                    year_rank = 2
             return (exact_unstripped, year_rank, _entitlement_rank(cleaned), idx)
 
-        best_match = min(exact_matches, key=_match_rank)[2]
+        best_match = min(eligible_matches, key=_match_rank)[2]
 
     top_candidates = list(cleaned_all[:MAX_CANDIDATES])
     if best_match is not None and best_match not in top_candidates:
@@ -555,24 +558,28 @@ def probe_service_availability(
         }
 
     seasons_out: dict[str, dict[str, Any]] = {}
+    auth_error = ""
     for season_num in sorted(episodes_by_season):
         eps = episodes_by_season[season_num]
         rep_ep = max(eps, key=_episode_number)
         rep_key = f"S{season_num:02d}E{_episode_number(rep_ep):02d}"
         quality: dict[str, Any] | None = None
-        try:
-            parts = list_tracks_fn(probe_show, rep_key)
-            if parts:
-                quality = extract_season_quality(
-                    parts,
-                    ladder=ladder,
-                    generate_dv=generate_dv,
-                    eq_height_fn=eq_height_fn,
-                    climb_fn=climb_fn,
-                    track_label_fn=track_label_fn,
-                )
-        except Exception:
-            quality = None
+        if not auth_error:
+            try:
+                parts = list_tracks_fn(probe_show, rep_key)
+                if parts:
+                    quality = extract_season_quality(
+                        parts,
+                        ladder=ladder,
+                        generate_dv=generate_dv,
+                        eq_height_fn=eq_height_fn,
+                        climb_fn=climb_fn,
+                        track_label_fn=track_label_fn,
+                    )
+            except Exception as err:
+                if _is_auth_error(err):
+                    auth_error = _sanitize_error(err, sanitize_error_fn)
+                quality = None
         seasons_out[str(season_num)] = {
             "episodes": len(eps),
             "sample_episode": rep_key,
@@ -582,14 +589,14 @@ def probe_service_availability(
     return {
         "service": tag,
         "name": name,
-        "status": "found",
+        "status": "needs_auth" if auth_error else "found",
         "configured": configured,
         "url": url,
         "title": matched["title"] if matched else "",
         "entitlement": matched["entitlement"] if matched else "",
         "label": matched["label"] if matched else "",
         "channel": matched["channel"] if matched else "",
-        "error": "",
+        "error": auth_error,
         "seasons": seasons_out,
         "candidates": candidates,
     }

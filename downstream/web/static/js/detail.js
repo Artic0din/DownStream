@@ -639,16 +639,27 @@ function seasonPlan(A, st) {
 
 /* ---------- Set up a series in four steps: its service, its page there, what the service lists, then managing it ---------- */
 const URLISH = /^https?:\/\//i;
+const SRC_OWN = ['service', 'title', 'service_options', 'season_map', 'season_offset', 'season_offset_from',
+  'episode_offset', 'episode_map', 'season_pages', 'programmes', 'programme_map', 'fallback_profiles', 'ladder'];
+const pickSrc = o => Object.fromEntries(SRC_OWN.filter(k => {
+  const v = o?.[k];
+  return v != null && v !== '' && v !== false && (typeof v !== 'object' || Object.keys(v).length > 0);
+}).map(k => [k, structuredClone(o[k])]));
 function setUp(root, s, u) {
-  const initSources = u?.sources?.length ? u.sources.map(x => ({ ...x })) : u?.service && u?.title ? [{ service: u.service, title: u.title }] : [];
+  const hadFallback = !u?.sources?.length && !!(u?.fallback?.service && u?.fallback?.title);
+  const initSources = u?.sources?.length ? u.sources.map(x => structuredClone(x))
+    : u?.service && u?.title ? [pickSrc(u), ...(hadFallback
+      && (u.fallback.service !== u.service || u.fallback.title !== u.title) ? [pickSrc(u.fallback)] : [])] : [];
   const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, sources: initSources,
-    priority: [...(u?.service_priority || [])], results: null, probe: null, numbering: '', map: '', avail: null, prioDirty: false };
+    priority: [...(u?.service_priority || [])], results: null, probe: null, numbering: '', map: '', avail: null,
+    prioDirty: false, srcDirty: false };
   const kept = `ds:setup:${s.tvdbId}`;  // the form as it was when Sign In left for Services, which returns here
   try {
     const b = JSON.parse(sessionStorage.getItem(kept));
     if (typeof b?.service === 'string' && typeof b.title === 'string') st.service = b.service, st.title = b.title;
     if (Array.isArray(b?.sources)) st.sources = b.sources;
     if (Array.isArray(b?.priority)) st.priority = b.priority;
+    if (b?.srcDirty) st.srcDirty = true;
     sessionStorage.removeItem(kept);
   } catch {}
   const where = home(s), checkable = () => !!(st.title.trim() || st.results?.length);
@@ -661,8 +672,10 @@ function setUp(root, s, u) {
   // The sign-in its service waits on, or '': this server's own downloader's (a bare tag), which searches and checks; a worker's signs in on its machine
   const signIn = () => S.authentication?.[st.service]?.needs_user_action ? st.service : '';
   const on = () => esc(svc(st.service)), sec = (id, h) => `<div class="sec"><h2 id="${id}">${h}</h2></div>`;
-  const multi = () => st.sources.length > 1 || !!u?.sources?.length || st.priority.length > 0 || !!u?.service_priority?.length;
-  const canSave = () => !!st.probe || st.sources.length > 1 || (!!u?.sources?.length && st.sources.length >= 1)
+  const multi = () => (st.sources.length > 1 && (!hadFallback || st.srcDirty)) || !!u?.sources?.length
+    || st.priority.length > 0 || !!u?.service_priority?.length;
+  const canSave = () => !!st.probe || (st.sources.length > 1 && (!hadFallback || st.srcDirty))
+    || ((!!u?.sources?.length || (hadFallback && st.srcDirty)) && st.sources.length >= 1)
     || (!!u && st.priority.length > 0 && st.sources.length >= 1);
   const match = (err = '') => field('title', 'Series', { value: st.title, err, attrs: 'autocomplete="off" spellcheck="false" placeholder="Title or URL"',
     trail: '<button class="btn sm">Search</button>' });
@@ -791,6 +804,7 @@ function setUp(root, s, u) {
   const removeSource = tag => {
     st.sources = st.sources.filter(x => x.service !== tag);
     st.priority = st.priority.filter(x => x !== tag);
+    st.srcDirty = true;
     if (st.service === tag) {
       const next = effectiveOrder(st.sources, st.priority)[0];
       st.service = next?.service || '', st.title = form.querySelector('input').value = next?.title || s.title;
@@ -800,7 +814,9 @@ function setUp(root, s, u) {
   };
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
-    if (e.target.closest('[data-signin]')) try { sessionStorage.setItem(kept, JSON.stringify({ service: st.service, title: st.title, sources: st.sources, priority: st.priority })); } catch {}
+    if (e.target.closest('[data-signin]')) try {
+      sessionStorage.setItem(kept, JSON.stringify({ service: st.service, title: st.title, sources: st.sources, priority: st.priority, srcDirty: st.srcDirty }));
+    } catch {}
     if (t?.matches('[data-pick]')) {
       const list = [...S.services].sort((a, b) => svc(a).localeCompare(svc(b))).map(tag => `<button class="cell" type="button"
         aria-pressed="${tag === st.service}" data-close value="${esc(tag)}"><span>${esc(svc(tag))}</span><span class="trail">${tag === st.service
@@ -810,7 +826,7 @@ function setUp(root, s, u) {
       d.addEventListener('close', () => {
         if (!d.returnValue || d.returnValue === st.service) return;
         st.service = d.returnValue, st.results = null, drop();
-        if (st.sources.length === 1) st.sources[0] = { ...st.sources[0], service: st.service, title: st.title.trim() };
+        if (st.sources.length === 1) st.sources[0] = { service: st.service, title: st.title.trim() };
         changed(), drawAvail();
         setTimeout(named);  // once a search given up has let go of its button: idle() would drop this one
       }, { once: true });
@@ -823,6 +839,7 @@ function setUp(root, s, u) {
       if (!st.sources.length && st.service && URLISH.test(st.title.trim()) && st.service !== tag) st.sources.push({ service: st.service, title: st.title.trim() });
       const first = !st.sources.length;
       st.sources.push({ service: tag, title: url });
+      st.srcDirty = true;
       if (st.priority.length && !st.priority.includes(tag)) st.priority.push(tag);
       if (first) {
         st.service = tag, st.title = input.value = url, st.results = null, drop(), unmark(input), changed();
@@ -836,7 +853,7 @@ function setUp(root, s, u) {
       if (j >= 0 && j < tags.length) {
         const tag = tags[k];
         [tags[k], tags[j]] = [tags[j], tags[k]];
-        st.priority = tags, st.prioDirty = true;
+        st.priority = tags, st.prioDirty = true, st.srcDirty = true;
         draw();
         root.querySelector(`[data-sp-mv="${t.dataset.spMv}"][data-i="${j}"]:not(:disabled), [data-sp-mv][data-i="${j}"]:not(:disabled)`)?.focus();
         say(`${svc(tag)} moved to ${j + 1}`);
@@ -853,7 +870,7 @@ function setUp(root, s, u) {
     if (t?.matches('[data-check]') && idle()) busy(t, 'Checking', async () => {  // a preview: no tvdbId, so nothing is kept until it is saved
       unoops(t.parentElement);
       const show = { ...u, service: st.service, title: st.title.trim(), ...moved(),
-        ...(st.sources.length > 1 ? { sources: st.sources, ...(st.priority.length ? { service_priority: st.priority } : {}) } : {}) };
+        ...(multi() && st.sources.length > 1 ? { sources: st.sources, ...(st.priority.length ? { service_priority: st.priority } : {}) } : {}) };
       const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages(show).map(p => p.service), 'Listing episodes');
       const p = await answered(api('/api/probe', { show, seriesId: where.id, title: s.title, savedTvdbId: s.tvdbId, ...(where.sonarr ? { sonarr: where.sonarr } : {}) }))
         .finally(stop);
@@ -878,8 +895,18 @@ function setUp(root, s, u) {
       }
       const ordered = effectiveOrder(st.sources, st.priority), primary = ordered[0] || { service: st.service, title: st.title.trim() };
       const hour = primary.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
-      const edits = { service: primary.service, title: primary.title, sources: st.sources.length > 1 ? st.sources : [], service_priority: st.priority,
-        ...(st.probe ? numbered() : {}), ...hour };
+      const num = st.probe ? numbered() : {};
+      const surv = num.season_map ? { ...primary, season_map: num.season_map } : primary;
+      const topOwn = st.sources.length === 1 ? {
+        service_options: surv.service_options || {}, season_map: surv.season_map || {}, season_offset: surv.season_offset || 0,
+        season_offset_from: surv.season_offset_from || 1, episode_offset: surv.episode_offset || 0, episode_map: surv.episode_map || {},
+        season_pages: surv.season_pages || {}, programmes: !!surv.programmes, programme_map: surv.programme_map || {},
+        fallback_profiles: surv.fallback_profiles || '', ...(surv.ladder ? { ladder: surv.ladder } : {}),
+      } : {};
+      const hasOwn = st.sources.length === 1 && Object.keys(surv).some(k => k !== 'service' && k !== 'title');
+      const saveSources = st.sources.length > 1 ? st.sources : st.sources.length === 1 && hasOwn ? [surv] : [];
+      const edits = { service: surv.service, title: surv.title, ...topOwn, sources: saveSources, service_priority: st.priority,
+        ...(hadFallback && st.srcDirty ? { fallback: null } : {}), ...num, ...hour };
       saved(t, s.tvdbId, edits, u ? 'Saved' : `Managing ${s.title}`, `#/series/${s.tvdbId}`, true);
     }
   });

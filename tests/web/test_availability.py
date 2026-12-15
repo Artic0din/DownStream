@@ -806,3 +806,238 @@ async def test_availability_endpoint_uses_isolated_coordinator_cache_dir(
 
     assert (isolated_dir / "availability_cache.json").is_file()
     assert not (default_dir / "availability_cache.json").exists()
+
+
+def test_match_search_results_excludes_conflicting_known_year_from_best_match():
+    remake_only = [
+        {"id": "orig-1998", "title": "Charmed", "url": "https://example/charmed-1998", "label": "1998"},
+    ]
+    match, candidates = availability.match_search_results(remake_only, "Charmed", 2018, title_key_fn=_simple_title_key)
+    assert match is None
+    assert [c["id"] for c in candidates] == ["orig-1998"]
+
+    # +/-1 year remains eligible, and candidates without a known year remain eligible.
+    near_and_unknown = [
+        {"id": "old", "title": "Charmed", "url": "https://example/charmed-1998", "label": "1998"},
+        {"id": "unknown", "title": "Charmed", "url": "https://example/charmed-nodate", "label": ""},
+    ]
+    match2, _ = availability.match_search_results(near_and_unknown, "Charmed", 2018, title_key_fn=_simple_title_key)
+    assert match2 is not None and match2["id"] == "unknown"
+
+    off_by_one = [{"id": "near", "title": "Charmed", "url": "https://example/charmed-2019", "label": "2019"}]
+    match3, _ = availability.match_search_results(off_by_one, "Charmed", 2018, title_key_fn=_simple_title_key)
+    assert match3 is not None and match3["id"] == "near"
+
+
+def test_probe_service_availability_track_auth_error_marks_needs_auth_and_keeps_out_of_winners():
+    track_calls: list[str] = []
+
+    def list_tracks_auth_fail(probe_show: dict[str, Any], rep_key: str) -> list[dict[str, Any]]:
+        track_calls.append(rep_key)
+        raise EngineError(APIErrorCode.AUTH_FAILED, "Playback cookies expired for https://user:secret@stan.com.au")
+
+    row = availability.probe_service_availability(
+        {"tag": "STAN", "name": "Stan", "has_search": True},
+        {"tvdbId": 349422, "title": "FBI", "year": 2018},
+        ladder=FOUR_K_LADDER,
+        search_fn=lambda tag, q: [{"id": "s1", "title": "FBI", "url": "https://stan/fbi", "label": "2018"}],
+        list_titles_fn=lambda ps: _episode_list({1: 10, 2: 8, 3: 6}),
+        list_tracks_fn=list_tracks_auth_fail,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+    )
+    assert row["status"] == "needs_auth"
+    assert "Playback cookies expired" in row["error"]
+    assert "secret" not in row["error"]
+    # Discovered season counts are preserved, and track probing stops after first auth error.
+    assert {k: v["episodes"] for k, v in row["seasons"].items()} == {"1": 10, "2": 8, "3": 6}
+    assert all(v["quality"] is None for v in row["seasons"].values())
+    assert len(track_calls) == 1
+
+    # Excluded from winners while status == "needs_auth".
+    winners = availability.compute_season_winners(
+        [row],
+        ladder=FOUR_K_LADDER,
+        show=None,
+        config=FBI_CONFIG,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+    )
+    assert winners == {}
+
+
+async def test_availability_cache_invalidates_on_url_options_cookies_auth_and_rejects_stale_concurrent_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    fake = _seed_fbi_fake_engine(tmp_path)
+    web_mod.sonarr_sync.set_engine(fake)
+
+    password = secrets.token_hex(12)
+    cfg = web_mod.read_config()
+    cfg["auth"] = {"password": web_mod.hash_password(password), "secret": "avail-sig-secret"}
+    cfg["settings"]["country"] = "AU"
+    cfg["settings"]["quality_ladder"] = "4K-1080p"
+    cfg["settings"]["service_priority"] = ["ATVP", "PMTP", "BINGE", "STAN"]
+    cfg["quality_ladders"] = [FOUR_K_LADDER]
+    cfg["series"] = {
+        349422: {
+            "service": "STAN",
+            "title": "https://www.stan.com.au/watch/fbi",
+            "options": {},
+            "service_options": {},
+        }
+    }
+    web_mod.write_config(cfg)
+
+    monkeypatch.setattr(
+        web_mod,
+        "sonarr_series",
+        lambda: [{"id": 10, "tvdbId": 349422, "title": "FBI", "year": 2018}],
+    )
+
+    app = web_mod.build_app(
+        engine=fake,
+        register_loops=False,
+        serve_cfg={"api_secret": "avail-sig-dl"},
+        enable_docs=False,
+        enable_dashboard=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+
+    async with TestClient(TestServer(app)) as client:
+        assert (
+            await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        ).status == 200
+
+        # 1. Cold probe populates cache with probe_signature and probe_started.
+        r1 = await client.get("/api/series/349422/availability")
+        assert r1.status == 200 and (await r1.json())["cached"] is False
+        cache_entry = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        assert cache_entry.get("probe_signature")
+        assert int(cache_entry.get("probe_started") or 0) > 0
+
+        # 2. Unchanged inputs hit cache.
+        r2 = await client.get("/api/series/349422/availability")
+        assert r2.status == 200 and (await r2.json())["cached"] is True
+
+        # 3. Changing configured title URL invalidates cache.
+        fake._catalogue.titles[("STAN", "https://www.stan.com.au/watch/fbi-alt")] = _episode_list({1: 4})
+        fake._catalogue.tracks[("STAN", "https://www.stan.com.au/watch/fbi-alt")] = _parts(
+            [{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000}]
+        )
+        cfg = web_mod.read_config()
+        cfg["series"][349422]["title"] = "https://www.stan.com.au/watch/fbi-alt"
+        web_mod.write_config(cfg)
+        r3 = await client.get("/api/series/349422/availability")
+        assert r3.status == 200 and (await r3.json())["cached"] is False
+
+        # 4. Changing effective download options invalidates cache.
+        cfg = web_mod.read_config()
+        cfg["series"][349422]["options"] = {"--profile": "alt"}
+        web_mod.write_config(cfg)
+        r4 = await client.get("/api/series/349422/availability")
+        assert r4.status == 200 and (await r4.json())["cached"] is False
+
+        # 5. Updating a cookie file invalidates cache.
+        cookie_path = tmp_path / "cookies" / "STAN.txt"
+        cookie_path.write_text(
+            "# Netscape HTTP Cookie File\n.stan.com.au\tTRUE\t/\tTRUE\t0\tsession\tnew_token\n"
+            ".stan.com.au\tTRUE\t/\tTRUE\t0\tsecond\tvalue\n",
+            encoding="utf-8",
+        )
+        r5 = await client.get("/api/series/349422/availability")
+        assert r5.status == 200 and (await r5.json())["cached"] is False
+
+        # 6. Older-started concurrent probe cannot overwrite a newer-started cached entry.
+        newer_ts = int(json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]["probe_started"])
+        stale_entry = {
+            "checked": datetime.now(timezone.utc).isoformat(),
+            "probe_started": newer_ts - 10_000,
+            "probe_signature": "stale-sig",
+            "configured_services": ["STAN"],
+            "services": [],
+        }
+        wrote = web_mod._merge_json_cache(
+            web_mod.AVAILABILITY_CACHE,
+            web_mod.AVAILABILITY_CACHE_LOCK,
+            {"349422": stale_entry},
+            allow_overwrite=web_mod._allow_newer_availability_probe,
+        )
+        assert wrote is False
+        after = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        assert after["probe_started"] == newer_ts
+        assert after["probe_signature"] != "stale-sig"
+
+
+async def test_availability_endpoint_routes_list_titles_to_configured_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    local_engine = _seed_fbi_fake_engine(tmp_path)
+    worker_engine = _seed_fbi_fake_engine(tmp_path)
+    # Give worker engine distinct season counts so we observe worker results directly.
+    worker_engine._catalogue.titles[("STAN", "https://www.stan.com.au/watch/fbi")] = _episode_list({1: 9, 2: 9})
+    local_engine._catalogue.titles.pop(("STAN", "https://www.stan.com.au/watch/fbi"), None)
+    web_mod.sonarr_sync.set_engine(local_engine)
+
+    password = secrets.token_hex(12)
+    cfg = web_mod.read_config()
+    cfg["auth"] = {"password": web_mod.hash_password(password), "secret": "worker-route-secret"}
+    cfg["settings"]["country"] = "AU"
+    cfg["settings"]["quality_ladder"] = "4K-1080p"
+    cfg["quality_ladders"] = [FOUR_K_LADDER]
+    cfg["series"] = {
+        349422: {
+            "service": "STAN",
+            "title": "https://www.stan.com.au/watch/fbi",
+        }
+    }
+    web_mod.write_config(cfg)
+
+    # Restrict to STAN only for clean verification of worker routing across search/list_titles/list_tracks.
+    local_engine._catalogue.services = [s for s in local_engine._catalogue.services if s["tag"] == "STAN"]
+    worker_engine._catalogue.services = list(local_engine._catalogue.services)
+
+    monkeypatch.setattr(
+        web_mod,
+        "sonarr_series",
+        lambda: [{"id": 10, "tvdbId": 349422, "title": "FBI", "year": 2018}],
+    )
+    monkeypatch.setattr(
+        web_mod.sonarr_sync,
+        "resolve_worker",
+        lambda tag, config, coordinator=None, require_service=True: (
+            ("nas-worker", worker_engine.sync()) if tag == "STAN" else ("", local_engine.sync())
+        ),
+    )
+
+    app = web_mod.build_app(
+        engine=local_engine,
+        register_loops=False,
+        serve_cfg={"api_secret": "worker-route-dl"},
+        enable_docs=False,
+        enable_dashboard=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+
+    async with TestClient(TestServer(app)) as client:
+        assert (
+            await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        ).status == 200
+        resp = await client.get("/api/series/349422/availability")
+        assert resp.status == 200
+        body = await resp.json()
+        stan_row = next(r for r in body["services"] if r["service"] == "STAN")
+        assert stan_row["status"] == "found"
+        assert set(stan_row["seasons"]) == {"1", "2"}
+        assert stan_row["seasons"]["1"]["episodes"] == 9
+
+    worker_list_titles = [c for c in worker_engine.calls if c[0] == "catalogue.list_titles"]
+    local_list_titles = [c for c in local_engine.calls if c[0] == "catalogue.list_titles"]
+    assert len(worker_list_titles) == 1
+    assert local_list_titles == []

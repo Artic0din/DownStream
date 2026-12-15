@@ -394,3 +394,90 @@ def test_upgrades_shows_target_service_and_targets_each_winning_service(downstre
         {"episodeIds": [1001], "replace": True, "service": "STAN", "episodeFileIds": {"1001": 1501}},
         {"episodeIds": [1002], "replace": True, "service": "ATVP", "episodeFileIds": {"1002": 1502}},
     ]
+
+
+def test_setup_preserves_legacy_settings_on_multi_transition_and_single_survivor_removal(downstream, tmp_path, screen):
+    cfg = configured(tmp_path)
+    cfg["settings"]["country"] = "AU"
+    cfg["settings"]["service_priority"] = ["ATVP", "BINGE", "STAN"]
+    cookies_dir = tmp_path / "cookies"
+    cookies_dir.mkdir(exist_ok=True)
+    for tag in ("STAN", "ATVP", "BINGE"):
+        (cookies_dir / f"{tag}.txt").write_text(COOKIE_TEXT, encoding="utf8")
+
+    # Legacy series 900001 with rich source-own fields + legacy fallback (no `sources` yet).
+    cfg["series"][900001].update(
+        {
+            "service": "ATVP",
+            "title": URLS["ATVP"],
+            "service_options": {"--region": "au"},
+            "season_map": {2: 1},
+            "season_pages": {3: {"url": "https://tv.apple.com/show/harbor-s3"}},
+            "ladder": "1080p",
+            "fallback": {
+                "service": "BINGE",
+                "title": URLS["BINGE"],
+                "service_options": {"--channel": "fox"},
+                "season_map": {4: 2},
+            },
+        }
+    )
+    server = downstream(cfg)
+    server.downloader.services = list(MULTI_SERVICES)
+    server.downloader.search_results = {
+        "STAN": [{"id": "stan-hl", "title": "Harbor Lights", "url": URLS["STAN"], "type": "series"}],
+        "ATVP": [{"id": "atvp-hl", "title": "Harbor Lights", "url": URLS["ATVP"], "type": "series"}],
+        "BINGE": [{"id": "binge-hl", "title": "Harbor Lights", "url": URLS["BINGE"], "type": "series"}],
+    }
+    server.downloader.titles_by_source = {
+        ("STAN", URLS["STAN"]): _episodes_for(range(1, 3)),
+        ("ATVP", URLS["ATVP"]): _episodes_for(range(1, 3)),
+        ("BINGE", URLS["BINGE"]): _episodes_for(range(1, 3)),
+    }
+    server.downloader.tracks_by_source = {
+        ("STAN", URLS["STAN"]): VIDEO_4K_DV,
+        ("ATVP", URLS["ATVP"]): VIDEO_1080_SDR,
+        ("BINGE", URLS["BINGE"]): VIDEO_1080_SDR,
+    }
+    server.log_in(screen)
+
+    # 1. Legacy -> multi-source transition preserves ATVP's source-own fields AND converts fallback (BINGE) with its fields.
+    screen.goto(f"{server.url}/#/series/900001/setup")
+    avail = avail_region(screen)
+    expect(avail.get_by_role("button", name="Add Stan")).to_be_visible()
+    avail.get_by_role("button", name="Add Stan").click()
+    screen.get_by_role("button", name="Save").click()
+
+    wait_until(lambda: len(server.config()["series"][900001].get("sources") or []) == 3)
+    saved_multi = server.config()["series"][900001]
+    by_svc = {src["service"]: src for src in saved_multi["sources"]}
+    assert by_svc["ATVP"]["service_options"] == {"--region": "au"}
+    assert by_svc["ATVP"]["season_map"] == {2: 1}
+    assert by_svc["ATVP"]["season_pages"] == {3: {"url": "https://tv.apple.com/show/harbor-s3"}}
+    assert by_svc["ATVP"]["ladder"] == "1080p"
+    assert by_svc["BINGE"]["service_options"] == {"--channel": "fox"}
+    assert by_svc["BINGE"]["season_map"] == {4: 2}
+    assert by_svc["STAN"]["title"] == URLS["STAN"]
+
+    # 2. Removing sources down to 1 survivor (BINGE) preserves the survivor's own settings instead of dropping them.
+    screen.goto(f"{server.url}/#/series/900001/setup")
+    prio = prio_region(screen)
+    expect(prio.get_by_role("button", name="Remove Apple TV+")).to_be_visible()
+    prio.get_by_role("button", name="Remove Apple TV+").click()
+    prio.get_by_role("button", name="Remove Stan").click()
+    screen.get_by_role("button", name="Save").click()
+
+    wait_until(lambda: server.config()["series"][900001].get("service") == "BINGE")
+    saved_single = server.config()["series"][900001]
+    assert saved_single["service"] == "BINGE"
+    assert saved_single["title"] == URLS["BINGE"]
+    assert saved_single.get("service_options") == {"--channel": "fox"}
+    assert saved_single.get("season_map") == {4: 2}
+    assert saved_single["sources"] == [
+        {
+            "service": "BINGE",
+            "title": URLS["BINGE"],
+            "service_options": {"--channel": "fox"},
+            "season_map": {4: 2},
+        }
+    ]

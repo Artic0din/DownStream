@@ -771,3 +771,820 @@ def test_multi_service_scan_upgrades_uses_per_source_service_list_to_skip_absent
     assert items[801]["service"] == "PMTP"
     assert items[801]["upgrade_reason"] == "service"
     assert items[801]["current_service"] == "BINGE"
+
+
+# ---- Regression tests for Issue #274 review findings ----
+
+
+def test_multi_source_combined_episodes_resolved_per_winning_candidate_and_fallthrough(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    ep1 = _episode(101, 1, 1, title="Part 1")
+    ep2 = _episode(102, 1, 2, title="Part 2")
+    monkeypatch.setattr(sync, "sonarr_get", lambda endpoint, **kw: [ep1, ep2] if endpoint == "episode" else [])
+
+    # 1a: Higher-priority ATVP combines E01+E02 (1080p), while winning STAN serves them separately (4K).
+    show = {
+        "file_name": "FBI",
+        "ladder": "4K, then 1080p",
+        "sources": [
+            {
+                "service": "ATVP",
+                "title": "https://tv.apple.com/show/fbi",
+                "episode_map": {"S01E01": "S01E01", "S01E02": "S01E01"},
+            },
+            {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+        ],
+    }
+    config = {"settings": {"service_priority": ["ATVP", "STAN"]}, "series": {349464: show}}
+
+    monkeypatch.setattr(
+        sync,
+        "list_tracks",
+        lambda src, cfg, req, ladder=None, engine=None: (
+            [_track_part(height=2160, width=3840, codec="HEVC", range_="DV")]
+            if req["service"] == "STAN"
+            else [_track_part(height=1080, width=1920, codec="AVC", range_="SDR")]
+        ),
+    )
+    imported: list[tuple[int, list[int] | None]] = []
+
+    def fake_import(ep, out, replace, covered=None):
+        imported.append((ep["id"], [m["id"] for m in covered] if covered else None))
+        for f in list(out.glob("*.mkv")):
+            f.unlink(missing_ok=True)
+
+    monkeypatch.setattr(sync, "import_episode", fake_import)
+
+    def fake_dl(req, run, backend=""):
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"FBI.{req['wanted'][0]}.{req['service']}.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    rc = sync.run_episodes(config, {}, [ep1, ep2], manual=True, replace=False, kind="manual")
+    assert rc == 0
+    # STAN won both separately; neither import should claim both episodes, and E02 must NOT be skipped.
+    assert imported == [(101, None), (102, None)]
+
+    # 1b: Combined STAN ranks first (4K) but download fails -> falls through to separate ATVP (1080p).
+    show_fallthrough = {
+        "file_name": "FBI",
+        "ladder": "4K, then 1080p",
+        "sources": [
+            {
+                "service": "STAN",
+                "title": "https://www.stan.com.au/watch/fbi",
+                "episode_map": {"S01E01": "S01E01", "S01E02": "S01E01"},
+            },
+            {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+        ],
+    }
+    config_ft = {"settings": {"service_priority": ["STAN", "ATVP"]}, "series": {349464: show_fallthrough}}
+    imported.clear()
+
+    def fake_dl_fail_stan(req, run, backend=""):
+        if req["service"] == "STAN":
+            raise sync.JobFailed("STAN failed", "failed")
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"FBI.{req['wanted'][0]}.{req['service']}.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl_fail_stan)
+    rc2 = sync.run_episodes(config_ft, {}, [ep1, ep2], manual=True, replace=False, kind="manual")
+    assert rc2 == 0
+    assert imported == [(101, None), (102, None)]
+
+    # 1c: Separate STAN ranks first (4K) but fails -> falls through to combined ATVP (1080p) covering E01+E02.
+    config_ft_comb = {"settings": {"service_priority": ["STAN", "ATVP"]}, "series": {349464: show}}
+    imported.clear()
+    rc3 = sync.run_episodes(config_ft_comb, {}, [ep1, ep2], manual=True, replace=False, kind="manual")
+    assert rc3 == 0
+    assert imported == [(101, [101, 102])]
+
+
+def test_targeted_upgrade_replace_does_not_fallback_to_lower_quality_source(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+    config = _fbi_config()
+
+    probed_services: list[str] = []
+
+    def fake_list_tracks(show, cfg, req, ladder=None, engine=None):
+        probed_services.append(req["service"])
+        if req["service"] == "STAN":
+            return [_track_part(height=2160, width=3840, codec="HEVC", range_="DV")]
+        return [_track_part(height=1080, width=1920, codec="AVC", range_="SDR")]
+
+    attempted_downloads: list[str] = []
+
+    def fake_dl(req, run, backend=""):
+        attempted_downloads.append(req["service"])
+        if req["service"] == "STAN":
+            raise sync.JobFailed("STAN temporary outage", "failed")
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"FBI.S01E01.{req['service']}.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    rc = sync.run_episodes(
+        config,
+        {},
+        [_episode(101, 1, 1)],
+        manual=True,
+        replace=True,
+        kind="manual",
+        target_service="STAN",
+    )
+    assert rc == 1
+    assert probed_services == ["STAN"]
+    assert attempted_downloads == ["STAN"]
+    cards = _read_run_cards(sync)
+    assert cards[-1]["outcome"] == "failed"
+    assert cards[-1]["service"] == "STAN"
+
+
+def test_fallthrough_resets_stale_card_numbering_and_retry_numbering_is_source_scoped(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+    config = {
+        "settings": {"service_priority": ["STAN", "ATVP"]},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K, then 1080p",
+                "sources": [
+                    {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                ],
+            }
+        },
+    }
+
+    monkeypatch.setattr(
+        sync,
+        "list_tracks",
+        lambda show, cfg, req, ladder=None, engine=None: (
+            [_track_part(height=2160, width=3840, codec="HEVC", range_="DV")]
+            if req["service"] == "STAN"
+            else [_track_part(height=1080, width=1920, codec="AVC", range_="SDR")]
+        ),
+    )
+
+    def fake_find_by_title(src_show, ep):
+        if src_show["service"] == "STAN":
+            return {
+                "available": {ep["id"]: {"service": "S01E99", "match": "title", "same": True}},
+                "listed": {"S01E01", "S01E99"},
+                "titled": set(),
+            }
+        return {
+            "available": {ep["id"]: {"service": "S01E01", "match": "number"}},
+            "listed": {"S01E01"},
+            "titled": set(),
+        }
+
+    monkeypatch.setattr(sync, "find_by_title", fake_find_by_title)
+    asked_pairs: list[tuple[str, str]] = []
+
+    def fake_dl(req, run, backend=""):
+        asked_pairs.append((req["service"], req["wanted"][0]))
+        if req["service"] == "STAN":
+            run.card["already_present"] = [{"reason": "already_present", "title": "stale"}]
+            raise sync.JobFailed("STAN failed after remap", "failed")
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"FBI.{req['wanted'][0]}.ATVP.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    rc = sync.run_episodes(config, {}, [_episode(101, 1, 1)], manual=True, replace=False, kind="manual")
+    assert rc == 0
+    assert asked_pairs == [("STAN", "S01E99"), ("ATVP", "S01E01")]
+    card = _read_run_cards(sync)[-1]
+    assert card["service"] == "ATVP"
+    assert card["serviceEpisode"] == "S01E01"
+    assert "numbering" not in card
+    assert "already_present" not in card
+
+    # Scoped retry numbering survives retried_numbering + jobs._numbering and applies ONLY to matching source in sync().
+    scoped_card = {
+        "id": "r1",
+        "episodeId": 101,
+        "service": "STAN",
+        "numbering": {
+            "service": "STAN",
+            "title": "https://www.stan.com.au/watch/fbi",
+            "episode_map": {"S01E01": "S01E99"},
+        },
+    }
+    monkeypatch.setattr(web, "last_attempts", lambda *a, **k: [scoped_card])
+    retried = web.retried_numbering([101], "", "")
+    assert retried == {
+        "service": "STAN",
+        "title": "https://www.stan.com.au/watch/fbi",
+        "episode_map": {"S01E01": "S01E99"},
+    }
+    assert web.jobs._numbering(retried) == retried
+
+    seen_config: list[dict] = []
+    monkeypatch.setattr(
+        sync,
+        "run_episodes",
+        lambda cfg, *a, **k: (seen_config.append(cfg), 0)[1],
+    )
+    sync.sync(config, {}, [_episode(101, 1, 1)], manual=True, kind="retry", numbering=retried)
+    patched_sources = {s["service"]: s for s in seen_config[0]["series"][349464]["sources"]}
+    assert patched_sources["STAN"].get("episode_map") == {"S01E01": "S01E99"}
+    assert "episode_map" not in patched_sources["ATVP"]
+
+
+def test_empty_track_response_uses_by_title_lookup_before_discarding_source(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+    config = {
+        "settings": {"service_priority": ["ATVP", "STAN"]},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K, then 1080p",
+                "sources": [
+                    {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                ],
+            }
+        },
+    }
+
+    def fake_find_by_title(src_show, ep):
+        if src_show["service"] == "STAN":
+            return {
+                "available": {ep["id"]: {"service": "S01E13", "match": "title", "same": True}},
+                "listed": {"S01E13"},
+                "titled": set(),
+            }
+        return {
+            "available": {ep["id"]: {"service": "S02E01", "match": "number"}},
+            "listed": {"S02E01"},
+            "titled": set(),
+        }
+
+    monkeypatch.setattr(sync, "find_by_title", fake_find_by_title)
+
+    def fake_list_tracks(show, cfg, req, ladder=None, engine=None):
+        svc, code = req["service"], req["wanted"][0]
+        if svc == "STAN":
+            return [_track_part(height=2160, width=3840, codec="HEVC", range_="DV")] if code == "S01E13" else []
+        return [_track_part(height=1080, width=1920, codec="AVC", range_="SDR")]
+
+    downloaded: list[tuple[str, str]] = []
+
+    def fake_dl(req, run, backend=""):
+        downloaded.append((req["service"], req["wanted"][0]))
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"FBI.{req['wanted'][0]}.{req['service']}.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    rc = sync.run_episodes(
+        config, {}, [_episode(201, 2, 1, title="Special Op")], manual=True, replace=False, kind="manual"
+    )
+    assert rc == 0
+    assert downloaded == [("STAN", "S01E13")]
+    card = _read_run_cards(sync)[-1]
+    assert card["service"] == "STAN"
+    assert card["serviceEpisode"] == "S01E13"
+    assert card["numbering"]["service"] == "STAN"
+    assert card["numbering"]["episode_map"] == {"S02E01": "S01E13"}
+
+
+def test_single_entry_sources_list_materializes_options_numbering_and_season_pages(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    show = {
+        "service": "STAN",
+        "title": "https://www.stan.com.au/watch/fbi",
+        "file_name": "FBI",
+        "sources": [
+            {
+                "service": "STAN",
+                "title": "https://www.stan.com.au/watch/fbi",
+                "options": {"--quality": "720"},
+                "service_options": {"--custom-flag": "yes"},
+                "season_map": {2: 1},
+                "season_pages": {3: {"url": "https://www.stan.com.au/watch/fbi-s3", "season": 1}},
+            }
+        ],
+    }
+    config = {"settings": {}, "series": {349464: show}}
+    requests_sent: list[dict] = []
+
+    def fake_dl(req, run, backend=""):
+        requests_sent.append(dict(req))
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"FBI.{req['wanted'][0]}.STAN.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    rc = sync.run_episodes(
+        config,
+        {},
+        [_episode(201, 2, 4), _episode(301, 3, 2)],
+        manual=True,
+        replace=False,
+        kind="manual",
+    )
+    assert rc == 0
+    assert len(requests_sent) == 2
+    assert requests_sent[0]["title_id"] == "https://www.stan.com.au/watch/fbi"
+    assert requests_sent[0]["wanted"] == ["S01E04"]
+    assert requests_sent[0]["quality"] == [720]
+    assert requests_sent[0]["service_params"] == {"custom_flag": "yes"}
+    assert requests_sent[1]["title_id"] == "https://www.stan.com.au/watch/fbi-s3"
+    assert requests_sent[1]["wanted"] == ["S01E02"]
+    assert requests_sent[1]["quality"] == [720]
+
+
+def test_no_ladder_ranking_respects_request_video_constraints(tmp_path, monkeypatch):
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    show = {
+        "file_name": "FBI",
+        "ladder": "off",
+        "sources": [
+            {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi", "options": {"--quality": "720"}},
+            {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+        ],
+    }
+    config = {"settings": {"service_priority": ["STAN", "ATVP"]}, "series": {349464: show}}
+
+    def fake_list_tracks(src, cfg, req, ladder=None, engine=None):
+        if req["service"] == "STAN":
+            return [
+                {
+                    "video": [
+                        {"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 16000},
+                        {"height": 720, "width": 1280, "codec": "AVC", "range": "SDR", "bitrate": 4000},
+                    ],
+                    "audio": [],
+                    "subtitles": [],
+                }
+            ]
+        return [_track_part(height=1080, width=1920, codec="AVC", range_="SDR", bitrate=9000)]
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
+    ranked = sync.rank_episode_sources(show, _episode(101, 1, 1), config, tmp_path / "downloads" / "ep")
+    assert [c["service"] for c in ranked] == ["ATVP", "STAN"]
+    assert ranked[1]["track"]["height"] == 720
+
+
+def test_cross_ladder_mapping_does_not_count_lone_dv_as_hybrid(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    hybrid_ladder = {
+        "name": "Hybrid-4K",
+        "steps": [
+            {"codec": "HEVC", "range": "HYBRID", "min": 2160, "max": 2160},
+            {"codec": "HEVC", "range": "DV", "min": 2160, "max": 2160},
+            {"codec": "", "range": "", "min": 1080, "max": 1080},
+        ],
+    }
+    any_4k_ladder = {
+        "name": "Any-4K",
+        "steps": [
+            {"codec": "HEVC", "range": "", "min": 2160, "max": 2160},
+            {"codec": "", "range": "", "min": 1080, "max": 1080},
+        ],
+    }
+    show = {
+        "file_name": "FBI",
+        "ladder": "Hybrid-4K",
+        "sources": [
+            {"service": "ATVP", "title": "https://tv.apple.com/show/fbi", "ladder": "Any-4K"},
+            {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi", "ladder": "Any-4K"},
+        ],
+    }
+    config = {
+        "quality_ladders": [hybrid_ladder, any_4k_ladder],
+        "settings": {"service_priority": ["ATVP", "STAN"], "upgrade_by_service_priority": False},
+        "series": {349464: show},
+    }
+
+    # ATVP has ONLY lone DV (no HDR10); STAN has BOTH DV + HDR10 (real HYBRID).
+    def fake_list_tracks(src, cfg, req, ladder=None, engine=None):
+        if req["service"] == "ATVP":
+            return [
+                {
+                    "title": {"season": 1, "number": 1},
+                    "video": [{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 18000}],
+                    "audio": [],
+                    "subtitles": [],
+                }
+            ]
+        return [
+            {
+                "title": {"season": 1, "number": 1},
+                "video": [
+                    {"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 15000},
+                    {"height": 2160, "width": 3840, "codec": "HEVC", "range": "HDR10", "bitrate": 14000},
+                ],
+                "audio": [],
+                "subtitles": [],
+            }
+        ]
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
+
+    # 1. Ranking in sync.py: STAN (true HYBRID -> step 1) beats higher-priority ATVP (lone DV -> step 2).
+    ranked = sync.rank_episode_sources(show, _episode(101, 1, 1), config, tmp_path / "downloads" / "ep")
+    assert [c["service"] for c in ranked] == ["STAN", "ATVP"]
+    assert ranked[0]["step"] == 1
+    assert ranked[1]["step"] == 2
+
+    # 2. scan_upgrades_in in web.py: when only ATVP (lone DV) is attached beside an existing 2160p DV file,
+    #    ATVP must NOT be counted as HYBRID (step 1) over the existing DV file (step 2).
+    dv_file = {
+        "id": 901,
+        "sceneName": "FBI.S01E01.2160p.ATVP.WEB-DL.DV.HEVC-GRP.mkv",
+        "dateAdded": "2025-01-01T00:00:00Z",
+        "releaseGroup": "GRP",
+        "mediaInfo": {
+            "videoCodec": "x265",
+            "videoDynamicRange": "HDR",
+            "videoDynamicRangeType": "DV",
+            "resolution": "3840x2160",
+        },
+    }
+    lone_dv_config = {
+        **config,
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "Hybrid-4K",
+                "sources": [
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi", "ladder": "Any-4K"},
+                    {"service": "PMTP", "title": "https://www.paramountplus.com/shows/fbi", "ladder": "Any-4K"},
+                ],
+            }
+        },
+    }
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: lone_dv_config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: lone_dv_config)
+    monkeypatch.setattr(sync, "sonarr_series", lambda ids: {349464: {"id": 42, "tvdbId": 349464, "title": "FBI"}})
+    monkeypatch.setattr(sync, "sonarr_get", lambda ep, **kw: [_episode(101, 1, 1, file_info=dv_file)])
+    monkeypatch.setattr(
+        sync,
+        "list_tracks",
+        lambda src, cfg, req, ladder=None, engine=None: [
+            {
+                "title": {"season": 1, "number": 1},
+                "video": [{"height": 2160, "width": 3840, "codec": "HEVC", "range": "DV", "bitrate": 18000}],
+                "audio": [],
+                "subtitles": [],
+            }
+        ],
+    )
+    assert web.scan_upgrades_in(None, "") is True
+    assert web.read_json(web.upgrades_file(""), {})["items"] == []
+
+
+def test_post_download_no_upgrade_cache_skipped_after_partial_probe_failure(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+    config = {
+        "settings": {"service_priority": ["ATVP", "STAN"]},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K, then 1080p",
+                "sources": [
+                    {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                ],
+            }
+        },
+    }
+
+    def fake_dl(req, run, backend=""):
+        out_dir = Path(req["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"FBI.{req['wanted'][0]}.{req['service']}.mkv").write_bytes(b"video")
+
+    monkeypatch.setattr(sync, "run_job_retrying", fake_dl)
+
+    # STAN throws transient error during probe; ATVP 1080p downloads -> must NOT write upgrades_seen "no upgrade".
+    def fake_list_tracks_partial_fail(show, cfg, req, ladder=None, engine=None):
+        if req["service"] == "STAN":
+            raise EngineError(APIErrorCode.DOWNLOAD_ERROR, "STAN temporarily unavailable")
+        return [_track_part(height=1080, width=1920, codec="AVC", range_="SDR")]
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks_partial_fail)
+    rc = sync.run_episodes(config, {}, [_episode(101, 1, 1)], manual=True, replace=False, kind="manual")
+    assert rc == 0
+    seen_after_partial = web.read_json(web.upgrades_seen_file(""), {})
+    assert "101" not in seen_after_partial
+
+    # When ALL sources probe cleanly (STAN genuinely absent [], ATVP has 1080p), upgrades_seen IS written.
+    def fake_list_tracks_clean(show, cfg, req, ladder=None, engine=None):
+        if req["service"] == "STAN":
+            return []
+        return [_track_part(height=1080, width=1920, codec="AVC", range_="SDR")]
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks_clean)
+    rc2 = sync.run_episodes(config, {}, [_episode(102, 1, 2)], manual=True, replace=False, kind="manual")
+    assert rc2 == 0
+    seen_after_clean = web.read_json(web.upgrades_seen_file(""), {})
+    assert "102" in seen_after_clean and seen_after_clean["102"]["download"] is True
+
+
+def test_upgrades_seen_invalidated_when_listing_remaps_episode_code(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    config = {
+        "settings": {"service_priority": ["ATVP", "STAN"], "upgrade_by_service_priority": True},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K, then 1080p",
+                "sources": [
+                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi"},
+                    {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"},
+                ],
+            }
+        },
+    }
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: config)
+    serie = {"id": 42, "tvdbId": 349464, "title": "FBI"}
+    ep = _episode(101, 1, 1, file_info=_file_1080p_sdr(501, "ATVP", "S01E01"))
+    monkeypatch.setattr(sync, "sonarr_series", lambda ids: {349464: serie})
+    monkeypatch.setattr(sync, "sonarr_get", lambda endpoint, **kw: [ep])
+
+    show = config["series"][349464]
+    listing_v1 = {
+        "available": {101: {"service": "S01E01", "name": "Pilot", "source": "ATVP"}},
+        "titles": [{"key": "S01E01", "part": None, "name": "Pilot", "service": "ATVP"}],
+        "sources": {
+            "ATVP": {
+                "service": "ATVP",
+                "title": "https://tv.apple.com/show/fbi",
+                "available": {"101": {"service": "S01E01", "name": "Pilot"}},
+                "titles": [{"key": "S01E01", "part": None, "name": "Pilot"}],
+                "count": 1,
+            },
+            "STAN": {
+                "service": "STAN",
+                "title": "https://www.stan.com.au/watch/fbi",
+                "available": {"101": {"service": "S01E01", "name": "Pilot"}},
+                "titles": [{"key": "S01E01", "part": None, "name": "Pilot"}],
+                "count": 1,
+            },
+        },
+    }
+    web.keep_service_list(349464, show, listing_v1)
+
+    asked: list[tuple[str, str]] = []
+
+    def fake_list_tracks(page, cfg, req, ladder=None, engine=None):
+        code = req["wanted"][0]
+        asked.append((page["service"], code))
+        if page["service"] == "STAN" and code == "S01E02":
+            return [_track_part(height=2160, width=3840, codec="HEVC", range_="DV", season=1, number=2)]
+        return [_track_part(height=1080, width=1920, codec="AVC", range_="SDR", season=1, number=1)]
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
+
+    # First scan caches no upgrade for (ATVP:S01E01, STAN:S01E01).
+    assert web.scan_upgrades_in(None, "") is True
+    assert len(asked) == 2
+    assert web.read_json(web.upgrades_file(""), {})["items"] == []
+
+    # Second scan with same listing hits cache (0 new calls).
+    asked.clear()
+    assert web.scan_upgrades_in(None, "") is True
+    assert asked == []
+
+    # Refreshed listing remaps STAN's episode 101 to S01E02 (which has 4K) -> invalidates cache and finds upgrade!
+    listing_v2 = {
+        **listing_v1,
+        "sources": {
+            **listing_v1["sources"],
+            "STAN": {
+                "service": "STAN",
+                "title": "https://www.stan.com.au/watch/fbi",
+                "available": {"101": {"service": "S01E02", "match": "title", "same": True, "name": "Pilot"}},
+                "titles": [{"key": "S01E02", "part": None, "name": "Pilot"}],
+                "count": 1,
+            },
+        },
+    }
+    web.keep_service_list(349464, show, listing_v2)
+
+    assert web.scan_upgrades_in(None, "") is True
+    assert ("STAN", "S01E02") in asked
+    items = web.read_json(web.upgrades_file(""), {})["items"]
+    assert len(items) == 1 and items[0]["service"] == "STAN" and "2160p" in items[0]["better"]
+
+
+def test_download_title_matches_preserves_combined_multi_source_service_list(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+    config = _fbi_config()
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: config)
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    monkeypatch.setattr(web, "tvdb_titles", lambda tvdb: {})
+
+    ep1 = _episode(101, 1, 1, title="Pilot")
+    ep2 = _episode(701, 7, 1, title="Abandoned")
+    serie = {"id": 42, "tvdbId": 349464, "title": "FBI"}
+    monkeypatch.setattr(
+        sync,
+        "sonarr_get",
+        lambda endpoint, **kw: [ep1, ep2] if endpoint == "episode" else (serie if endpoint == "series/42" else []),
+    )
+
+    # 1. When no combined entry exists yet, single-source title_matches must NOT write a single-source entry.
+    monkeypatch.setattr(
+        web,
+        "list_titles",
+        lambda src: [{"type": "episode", "season": 1, "number": 1, "name": "Pilot", "series_title": "FBI"}],
+    )
+    single_stan = {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"}
+    res = web.title_matches(single_stan, ep1)
+    assert 101 in res["available"]
+    assert web.read_json(web.SERVICE_LISTS, {}) == {}
+
+    # 2. When a combined multi-source entry exists, title_matches updates ONLY STAN's slice and keeps the combined entry.
+    show = config["series"][349464]
+    combined = {
+        "available": {
+            101: {"service": "S01E01", "name": "Pilot", "source": "STAN"},
+            701: {"service": "S07E01", "name": "Abandoned", "source": "ATVP"},
+        },
+        "titles": [
+            {"key": "S01E01", "part": None, "name": "Pilot", "service": "STAN"},
+            {"key": "S07E01", "part": None, "name": "Abandoned", "service": "ATVP"},
+        ],
+        "sources": {
+            "STAN": {
+                "service": "STAN",
+                "title": "https://www.stan.com.au/watch/fbi",
+                "available": {"101": {"service": "S01E01", "name": "Pilot"}},
+                "titles": [{"key": "S01E01", "part": None, "name": "Pilot"}],
+                "count": 1,
+            },
+            "ATVP": {
+                "service": "ATVP",
+                "title": "https://tv.apple.com/show/fbi",
+                "available": {"701": {"service": "S07E01", "name": "Abandoned"}},
+                "titles": [{"key": "S07E01", "part": None, "name": "Abandoned"}],
+                "count": 1,
+            },
+        },
+    }
+    web.keep_service_list(349464, show, combined, qualities={"1": {"service": "STAN", "video": "2160p HEVC DV"}})
+
+    monkeypatch.setattr(
+        web,
+        "list_titles",
+        lambda src: [
+            {"type": "episode", "season": 1, "number": 1, "name": "Pilot", "series_title": "FBI"},
+            {"type": "episode", "season": 1, "number": 2, "name": "Second", "series_title": "FBI"},
+        ],
+    )
+    web.title_matches(single_stan, ep1)
+
+    saved = web.read_json(web.SERVICE_LISTS, {})["349464"]
+    assert web.same_listing(saved, show, config=config) is True
+    assert saved["qualities"]["1"]["service"] == "STAN"
+    assert saved["sources"]["STAN"]["count"] == 2
+    assert saved["sources"]["ATVP"]["count"] == 1
+    assert "701" in saved["available"]
+
+
+def test_api_probe_normalizes_nested_sources_season_map_keys_to_int(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+    config = _fbi_config()
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: config)
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    monkeypatch.setattr(web, "tvdb_titles", lambda tvdb: {})
+    serie = {"id": 42, "tvdbId": 349464, "title": "FBI"}
+    monkeypatch.setattr(
+        sync,
+        "sonarr_get",
+        lambda endpoint, **kw: (
+            [_episode(201, 2, 1, title="Season Two Opener")]
+            if endpoint == "episode"
+            else (serie if endpoint == "series/42" else [])
+        ),
+    )
+
+    seen_maps: dict[str, dict] = {}
+
+    def fake_list_titles(src_show):
+        seen_maps[src_show["service"]] = dict(src_show.get("season_map") or {})
+        season_num = 1 if src_show["service"] == "STAN" else 3
+        return [{"type": "episode", "season": season_num, "number": 1, "name": "Season Two Opener"}]
+
+    monkeypatch.setattr(web, "list_titles", fake_list_titles)
+
+    body = {
+        "show": {
+            "service": "STAN",
+            "title": "https://www.stan.com.au/watch/fbi",
+            "season_map": {"2": 1},
+            "sources": [
+                {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi", "season_map": {"2": 1}},
+                {"service": "ATVP", "title": "https://tv.apple.com/show/fbi", "season_map": {"2": 3}},
+            ],
+        },
+        "seriesId": 42,
+        "title": "FBI",
+    }
+    resp = asyncio.run(web.probe(SimpleNamespace(json=AsyncMock(return_value=body))))
+    data = json.loads(resp.body)
+    assert seen_maps["STAN"] == {2: 1}
+    assert seen_maps["ATVP"] == {2: 3}
+    assert data["sources"]["STAN"]["available"]["201"]["service"] == "S01E01"
+    assert data["sources"]["ATVP"]["available"]["201"]["service"] == "S03E01"
+
+
+def test_two_title_urls_on_same_service_do_not_clobber_each_other(tmp_path, monkeypatch):
+    sync, web = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    url1 = "https://www.stan.com.au/watch/show-part-1"
+    url2 = "https://www.stan.com.au/watch/show-part-2"
+    show = {
+        "file_name": "Split Show",
+        "ladder": "4K, then 1080p",
+        "sources": [
+            {"service": "STAN", "title": url1},
+            {"service": "STAN", "title": url2, "season_map": {2: 1}},
+        ],
+    }
+    config = {"settings": {"service_priority": ["STAN"]}, "series": {349464: show}}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(sync, "read_file", lambda *a, **k: config)
+    monkeypatch.setattr(web, "read_config", lambda *a, **k: config)
+    monkeypatch.setattr(web, "tmdb_key", lambda: "")
+    monkeypatch.setattr(web, "tvdb_titles", lambda tvdb: {})
+
+    ep1 = _episode(101, 1, 1, title="First", file_info=_file_1080p_sdr(501, "STAN", "S01E01"))
+    ep2 = _episode(201, 2, 1, title="Second", file_info=_file_1080p_sdr(502, "STAN", "S02E01"))
+    serie = {"id": 42, "tvdbId": 349464, "title": "Split Show"}
+    monkeypatch.setattr(sync, "sonarr_series", lambda ids: {349464: serie})
+    monkeypatch.setattr(
+        sync,
+        "sonarr_get",
+        lambda endpoint, **kw: [ep1, ep2] if endpoint == "episode" else (serie if endpoint == "series/42" else []),
+    )
+
+    def fake_list_titles(src_show):
+        if str(src_show["title"]) == url1:
+            return [{"type": "episode", "season": 1, "number": 1, "name": "First", "series_title": "Split Show"}]
+        return [{"type": "episode", "season": 1, "number": 1, "name": "Second", "series_title": "Split Show"}]
+
+    monkeypatch.setattr(web, "list_titles", fake_list_titles)
+
+    found = web.probe_series(show, 42, "Split Show")
+    assert set(found["sources"]) == {f"STAN:{url1}", f"STAN:{url2}"}
+    assert 101 in found["sources"][f"STAN:{url1}"]["available"]
+    assert 201 in found["sources"][f"STAN:{url2}"]["available"]
+
+    asked_urls: list[tuple[str, str]] = []
+
+    def fake_list_tracks(page, cfg, req, ladder=None, engine=None):
+        asked_urls.append((str(page["title"]), req["wanted"][0]))
+        return [_track_part(height=2160, width=3840, codec="HEVC", range_="DV", season=1, number=1)]
+
+    monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
+
+    qualities = web.season_qualities(show, serie, found)
+    assert qualities is not None
+    assert set(qualities) == {"1", "2"}
+    assert "2160p" in qualities["1"]["video"]
+    assert "2160p" in qualities["2"]["video"]
+
+    web.keep_service_list(349464, show, found, qualities=qualities)
+    asked_urls.clear()
+    assert web.scan_upgrades_in(None, "") is True
+    assert (url1, "S01E01") in asked_urls
+    assert (url2, "S01E01") in asked_urls
+    items = {i["episodeId"]: i for i in web.read_json(web.upgrades_file(""), {})["items"]}
+    assert set(items) == {101, 201}
