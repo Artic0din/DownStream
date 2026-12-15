@@ -20606,6 +20606,71 @@ def test_launch_durable_records_ignores_stale_reservation_handle(tmp_path, monke
         assert batch not in coord.reserved_starts
 
 
+def test_launch_durable_records_mixed_audio_handoff_and_handleless_direct_claim(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    coord = sync.COORDINATOR
+    store = sync.job_store()
+
+    # 1. Mixed audio_add + whole-episode upgrade restore hands off the whole-episode group into AudioPass.whole.
+    mixed_batch = store.admit(
+        jobs.NormalizedJobRequest(
+            None,
+            None,
+            (jobs.episode_item(None, 5), jobs.episode_item(None, 6)),
+            {"kind": "audio_add", "audio": "en"},
+        )
+    ).job_id
+    assert store.stage_audio_fallback(mixed_batch, [6]) == [6]
+    mixed_record = store.get_job(mixed_batch)
+    assert mixed_record is not None
+
+    entered_audio = threading.Event()
+    release_audio = threading.Event()
+    recorded_whole: dict[int, str] = {}
+    sync_calls = []
+    monkeypatch.setattr(web, "run_sync", lambda *a, **kw: sync_calls.append((a, kw)))
+
+    def fake_add_audio(episode_id, want, force_add, coordinator=None):
+        entered_audio.set()
+        assert release_audio.wait(5)
+        with coord.jobs_lock:
+            recorded_whole.update(coord.audio_passes[mixed_batch].whole)
+        return "added"
+
+    monkeypatch.setattr(web, "try_add_audio", fake_add_audio)
+    launched = web.launch_durable_records((mixed_record,), mark_paused=False, coordinator=coord)
+    assert launched == 2
+    assert entered_audio.wait(5)
+    assert sync_calls == []
+    audio_thread = coord.audio_passes[mixed_batch].thread
+    release_audio.set()
+    audio_thread.join(5)
+    assert recorded_whole == {6: "en"}
+    assert len(sync_calls) == 1
+    assert sync_calls[0][0] == ([6],)
+    assert sync_calls[0][1]["kind"] == "upgrade"
+    assert sync_calls[0][1]["reserved_slot"] is not None
+
+    # 2. Handleless direct restore claims its own launch slot and skips if a concurrent claim wins first.
+    direct_req = jobs.DirectDownloadRequest("NF", "title-2", (jobs.DirectItemRequest("item-2", None, "Film 2"),))
+    direct_batch = store.admit(direct_req.to_normalized_request(tmp_path)).job_id
+    direct_record = store.get_job(direct_batch)
+    assert direct_record is not None
+
+    concurrent_slot = coord.claim_launch_slot(direct_batch)
+    assert concurrent_slot is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(web, "_batch_has_worker_or_reservation", lambda *a, **kw: False)
+        assert web.launch_durable_records((direct_record,), mark_paused=False, coordinator=coord) == 0
+    assert direct_batch not in coord.running_jobs
+    assert direct_batch in coord.reserved_starts
+    concurrent_slot.release()
+    assert direct_batch not in coord.reserved_starts
+
+
 def test_audio_add_retained_attempt_pauses_when_library_file_unavailable(tmp_path, monkeypatch):
     from pathlib import Path
     from downstream.web import jobs

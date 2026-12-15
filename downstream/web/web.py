@@ -15114,8 +15114,15 @@ def launch_durable_records(
         if _batch_has_worker_or_reservation(record.id, allow_reserved=record_slot, **coord_kw):
             continue
         if record.request.direct:
-            if start_admitted_direct_download(jobs.Added(record.id), reserved_slot=record_slot, **coord_kw):
-                count += sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
+            with ExitStack() as direct_stack:
+                direct_slot = record_slot
+                if direct_slot is None:
+                    direct_slot = active.claim_launch_slot(record.id)
+                    if direct_slot is None:
+                        continue
+                    direct_stack.enter_context(direct_slot)
+                if start_admitted_direct_download(jobs.Added(record.id), reserved_slot=direct_slot, **coord_kw):
+                    count += sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
             continue
         effective = record.request.runtime_options()
         if isinstance(override := effective.get("options"), dict):
@@ -15148,7 +15155,6 @@ def launch_durable_records(
                 continue
             audio_groups = [(group, ids) for group, ids in groups if group.get("kind") == "audio_add"]
             if audio_groups:
-                aborted_audio = False
                 with active.jobs_lock:
                     if _batch_has_worker_or_reservation(batch, allow_reserved=slot, **coord_kw):
                         continue
@@ -15162,12 +15168,11 @@ def launch_durable_records(
                             **coord_kw,
                         )
                         if previous is None:
-                            aborted_audio = True
                             break
                         slot = None
                         count += len(ids)
-                if aborted_audio:
-                    continue
+                    if previous is None:
+                        continue
                     whole_group = {
                         "sonarr": None,
                         "kind": "upgrade",
