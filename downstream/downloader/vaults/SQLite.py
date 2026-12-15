@@ -1,5 +1,7 @@
+import contextlib
 import sqlite3
 import threading
+import weakref
 from collections.abc import Iterator
 from pathlib import Path
 from sqlite3 import Connection
@@ -293,20 +295,69 @@ class SQLite(Vault):
             conn.commit()
             cursor.close()
 
+    def close(self) -> None:
+        """Close all SQLite connections created by this vault."""
+        self.conn_factory.close()
+
 
 class ConnectionFactory:
     def __init__(self, path: str | Path) -> None:
         self._path = path
         self._store = threading.local()
+        self._lock = threading.Lock()
+        self._connections: dict[int, tuple[weakref.ref[threading.Thread], Connection]] = {}
+        self._generation = 0
 
     def create_connection(self) -> Connection:
-        conn = sqlite3.connect(self._path, timeout=30.0)
+        # Each thread only uses its own thread-local connection; check_same_thread=False
+        # lets close() and dead-thread pruning cleanly release connections from any thread.
+        conn = sqlite3.connect(self._path, timeout=30.0, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
+    def _prune_dead_locked(self) -> list[Connection]:
+        stale: list[Connection] = []
+        for tid in list(self._connections):
+            thread_ref, conn = self._connections[tid]
+            thread = thread_ref()
+            if thread is None or not thread.is_alive():
+                del self._connections[tid]
+                stale.append(conn)
+        return stale
+
     def get(self) -> Connection:
-        if not hasattr(self._store, "conn"):
-            self._store.conn = self.create_connection()
+        with self._lock:
+            generation = self._generation
+            stale = self._prune_dead_locked()
+        for dead_conn in stale:
+            with contextlib.suppress(sqlite3.Error, OSError):
+                dead_conn.close()
+        if getattr(self._store, "generation", None) != generation or not hasattr(self._store, "conn"):
+            conn = self.create_connection()
+            current = threading.current_thread()
+            tid = threading.get_ident()
+            replaced: Connection | None = None
+            with self._lock:
+                prev = self._connections.get(tid)
+                if prev is not None and prev[1] is not conn:
+                    replaced = prev[1]
+                self._connections[tid] = (weakref.ref(current), conn)
+                self._store.conn = conn
+                self._store.generation = self._generation
+            if replaced is not None:
+                with contextlib.suppress(sqlite3.Error, OSError):
+                    replaced.close()
         return self._store.conn
+
+    def close(self) -> None:
+        with self._lock:
+            conns = [conn for _, conn in self._connections.values()]
+            self._connections.clear()
+            self._generation += 1
+        for conn in conns:
+            with contextlib.suppress(sqlite3.Error, OSError):
+                conn.close()
+        if hasattr(self._store, "conn"):
+            del self._store.conn

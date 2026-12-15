@@ -61,6 +61,9 @@ class Vaults:
         self.unreported: dict[tuple[UUID | str, str], KeySource] = {}
         self.tally: tuple[set[UUID], int] | None = None
         self.lock = Lock()
+        self._inflight = 0
+        self._closing = False
+        self._closed = False
 
     def __iter__(self) -> Iterator[Vault]:
         return iter(self.vaults)
@@ -117,12 +120,21 @@ class Vaults:
                 return self.supplied(kid, key, source)
         if not remote:
             return None, None
-        pool = ThreadPoolExecutor(len(remote))
+        pool = ThreadPoolExecutor(len(remote), thread_name_prefix="vault-lookup")
+        futures: dict[Future[str | None], Vault] = {}
         try:
-            futures = {pool.submit(self._query_vault, vault, kid, service): vault for vault in remote}
-            for future, vault in futures.items():
+            for vault in remote:
+                with self.lock:
+                    self._inflight += 1
+                try:
+                    future = pool.submit(self._query_vault, vault, kid, service)
+                except BaseException:
+                    self._finish_inflight(None)
+                    raise
+                futures[future] = vault
                 if service == self.service:
                     future.add_done_callback(partial(self.remember_candidate, kid, vault))
+                future.add_done_callback(self._finish_inflight)
             for future in as_completed(futures):
                 key = future.result()
                 if key:
@@ -132,6 +144,40 @@ class Vaults:
             # a slow vault must not hold up a content key another vault already returned; the
             # ones already running still finish and land in candidates through the callback
             pool.shutdown(wait=False, cancel_futures=True)
+
+    def _finish_inflight(self, _future: Future[Any] | None) -> None:
+        should_close = False
+        with self.lock:
+            self._inflight = max(0, self._inflight - 1)
+            if self._inflight == 0 and self._closing and not self._closed:
+                self._closed = True
+                should_close = True
+        if should_close:
+            self._close_vaults()
+
+    def _close_vaults(self) -> None:
+        for vault in self.vaults:
+            try:
+                vault.close()
+            except Exception as e:
+                log.debug(f"Could not close Vault '{vault.name}': {brief(e)}")
+
+    def close(self) -> None:
+        """Close all loaded vaults immediately when idle, or once the last in-flight remote lookup finishes."""
+        should_close = False
+        with self.lock:
+            self._closing = True
+            if self._inflight == 0 and not self._closed:
+                self._closed = True
+                should_close = True
+        if should_close:
+            self._close_vaults()
+
+    def __enter__(self) -> Vaults:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def remember_candidate(self, kid: UUID | str, vault: Vault, future: Future) -> None:
         """Keep a remote answer for a later retry. Cancelled or failed queries leave nothing."""

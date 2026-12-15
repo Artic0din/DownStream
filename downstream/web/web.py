@@ -1350,17 +1350,22 @@ def config_units(public: dict) -> dict:
 
 UNIT_SEEN: dict[str, object] = {}  # the parts as pages got them, by fingerprint: what a later save changed from
 UNIT_SEEN_MAX = 5000
+UNIT_SEEN_LOCK = threading.Lock()
 
 
 def unit_versions(public: dict) -> dict:
     """A short fingerprint of each part as the page got it: a save says which parts it changed and from which version."""
     versions = {}
+    entries: list[tuple[str, object]] = []
     for unit, value in config_units(public).items():
         text = json.dumps(value, sort_keys=True, default=str)
         versions[unit] = digest = hashlib.sha256(text.encode()).hexdigest()[:12]
-        UNIT_SEEN[digest] = json.loads(text)
-    while len(UNIT_SEEN) > UNIT_SEEN_MAX:  # the oldest first (insertion order)
-        UNIT_SEEN.pop(next(iter(UNIT_SEEN)))
+        entries.append((digest, json.loads(text)))
+    with UNIT_SEEN_LOCK:
+        for digest, parsed in entries:
+            UNIT_SEEN[digest] = parsed
+        while len(UNIT_SEEN) > UNIT_SEEN_MAX:  # the oldest first (insertion order)
+            UNIT_SEEN.pop(next(iter(UNIT_SEEN)))
     return versions
 
 
@@ -1411,25 +1416,29 @@ def merge_page_changes(body: dict, current: dict) -> None:
             continue
         if base.get(unit) == versions.get(unit):
             taken[unit] = mine.get(unit)
-        elif (merged := merge_unit(UNIT_SEEN.get(base.get(unit)), mine.get(unit), now.get(unit))) is not None:
-            own, saved = mine.get(unit), now.get(unit)
-            if (
-                unit.startswith("series:")
-                and isinstance(merged, dict)
-                and isinstance(own, dict)
-                and isinstance(saved, dict)
-                and (merged.get("service"), str(merged.get("title"))) != (saved.get("service"), str(saved.get("title")))
-            ):
-                for key in (
-                    "release_time",
-                    "release_day",
-                    "release_zone",
-                ):  # learnt for (or the clock of) the source it had, not the one picked here
-                    if key not in own:
-                        merged.pop(key, None)
-            taken[unit] = merged
-        else:  # the same key changed both ways, or a series taken out here and changed elsewhere
-            clash.append(unit)
+        else:
+            with UNIT_SEEN_LOCK:
+                seen_base = UNIT_SEEN.get(base.get(unit))
+            if (merged := merge_unit(seen_base, mine.get(unit), now.get(unit))) is not None:
+                own, saved = mine.get(unit), now.get(unit)
+                if (
+                    unit.startswith("series:")
+                    and isinstance(merged, dict)
+                    and isinstance(own, dict)
+                    and isinstance(saved, dict)
+                    and (merged.get("service"), str(merged.get("title")))
+                    != (saved.get("service"), str(saved.get("title")))
+                ):
+                    for key in (
+                        "release_time",
+                        "release_day",
+                        "release_zone",
+                    ):  # learnt for (or the clock of) the source it had, not the one picked here
+                        if key not in own:
+                            merged.pop(key, None)
+                taken[unit] = merged
+            else:  # the same key changed both ways, or a series taken out here and changed elsewhere
+                clash.append(unit)
     if clash:
         if all(u.startswith("series:") for u in clash):
             raise web.HTTPConflict(
@@ -4622,6 +4631,14 @@ def first_try(show: dict, ep: dict, aired: datetime | None, now: datetime) -> st
 
 
 burst_runs: dict[tuple[str, int], threading.Thread] = {}  # (Sonarr name, "" the main one; episode id): its try
+burst_runs_lock = threading.Lock()
+
+
+def prune_burst_runs() -> None:
+    """Drop finished burst-sync thread references so burst_runs stays bounded."""
+    with burst_runs_lock:
+        for key in [k for k, thread in burst_runs.items() if not thread.is_alive()]:
+            burst_runs.pop(key, None)
 
 
 # The release check runs every 30 s and must catch a burst a minute long: it gives up on a busy Sonarr sooner.
@@ -5307,6 +5324,7 @@ async def watch_releases():
     """At a series' release time, try its new episode every 30 s for 10 min."""
     while True:
         try:
+            prune_burst_runs()
             if not sonarr_sync.SONARR:
                 await asyncio.sleep(30)
                 continue  # set up first
@@ -5331,15 +5349,20 @@ async def watch_releases():
                         sonarr_sync.SETTINGS["burst_minutes"]
                     ) * 60:
                         continue  # held for its episode order: no new try every 30 s, the sync tries again later
-                    run = burst_runs.get((name, episode_id))
-                    if (run is None or not run.is_alive()) and not await asyncio.to_thread(
+                    with burst_runs_lock:
+                        run = burst_runs.get((name, episode_id))
+                        if run is not None and not run.is_alive():
+                            burst_runs.pop((name, episode_id), None)
+                            run = None
+                    if run is None and not await asyncio.to_thread(
                         burst_failed, episode_id, name
                     ):  # the previous try is over
                         if sonarr_sync.SETTINGS.get("download_window_bursts") and not sonarr_sync.in_download_window():
                             continue  # chosen in Automation: the release-time tries keep to the window too
                         thread = run_sync([episode_id], kind="burst", sonarr=name)
                         if isinstance(thread, threading.Thread):
-                            burst_runs[(name, episode_id)] = thread
+                            with burst_runs_lock:
+                                burst_runs[(name, episode_id)] = thread
         except Exception as e:  # Sonarr down for a moment: try again next round
             print(f"Release watch: {e}", flush=True)
         await asyncio.sleep(float(sonarr_sync.SETTINGS["burst_every_seconds"]))

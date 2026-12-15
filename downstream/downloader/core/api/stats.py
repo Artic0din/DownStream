@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import logging
+import threading
 import time
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
@@ -231,18 +232,22 @@ class SeqRing:
     def __init__(self, maxlen: int) -> None:
         self.records: deque[dict[str, Any]] = deque(maxlen=maxlen)
         self.seq = 0
+        self._lock = threading.Lock()
 
     def append(self, record: dict[str, Any]) -> dict[str, Any]:
         """Buffer one record; ``seq`` moves only after the append, as in ``EventBus``."""
-        seq = self.seq + 1
-        item = {"seq": seq, **record}
-        self.records.append(item)
-        self.seq = seq
-        return item
+        with self._lock:
+            seq = self.seq + 1
+            item = {"seq": seq, **record}
+            self.records.append(item)
+            self.seq = seq
+            return item
 
     def since(self, seq: int = 0) -> list[dict[str, Any]]:
         """The records after ``seq``, oldest first, from a copy: ``append()`` can run on a worker thread."""
-        return [r for r in self.records.copy() if r["seq"] > seq]
+        with self._lock:
+            snapshot = list(self.records)
+        return [r for r in snapshot if r["seq"] > seq]
 
 
 class RingLogHandler(SeqRing, logging.Handler):

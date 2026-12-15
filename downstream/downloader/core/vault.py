@@ -173,5 +173,8 @@ class Vault(metaclass=ABCMeta):
         """Make the table of a service. Only a vault with has_tables has tables."""
         raise NotImplementedError
 
+    def close(self) -> None:
+        """Release any open connections or HTTP sessions owned by this vault."""
+
 
 __all__ = ("GENERIC", "Refused", "Vault", "brief", "json_body")

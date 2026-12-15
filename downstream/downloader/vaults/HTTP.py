@@ -64,8 +64,10 @@ class HTTP(Vault):
 
         # Validate configuration based on mode
         if self.api_mode == "query" and not self.username:
+            self.close()
             raise ValueError("Username is required for query mode")
         elif self.api_mode not in ["query", "json", "decrypt_labs"]:
+            self.close()
             raise ValueError("api_mode must be either 'query', 'json', or 'decrypt_labs'")
 
     def request(self, method: str, params: dict | None = None) -> dict:
@@ -312,3 +314,7 @@ class HTTP(Vault):
         This is optional and will be sent with add_key requests if available.
         """
         self.current_title = title
+
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        self.session.close()

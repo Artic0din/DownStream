@@ -341,9 +341,12 @@ def run_health_checks(checks: list[dict[str, Any]] | None = None) -> list[dict[s
             from downstream.downloader.core.vaults import load_config_vaults
 
             vaults, failed = load_config_vaults(probe_service, [vault_config])
-            if failed:
-                raise next(iter(failed.values()))
-            return "ok", vaults.probe(HEALTH_PROBE_KID)
+            try:
+                if failed:
+                    raise next(iter(failed.values()))
+                return "ok", vaults.probe(HEALTH_PROBE_KID)
+            finally:
+                vaults.close()
 
         checks.append(health_check(f"vault:{name}", f"vault {name}", vault_probe, config_secrets(vault_config)))
 

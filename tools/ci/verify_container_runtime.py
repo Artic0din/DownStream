@@ -192,7 +192,11 @@ for entry in Path("/proc").iterdir():
 
 serve_procs = [p for p in procs if " serve" in p[1] or p[1].endswith("serve")]
 assert not serve_procs, f"Unexpected serve subprocess(es): {serve_procs}"
-server_procs = [p for p in procs if "downstream" in p[1]]
+pid1 = [p for p in procs if p[0] == 1]
+assert pid1 and ("tini" in pid1[0][1] or "docker-init" in pid1[0][1]), (
+    f"Expected PID 1 reaper (tini/docker-init), found {pid1}"
+)
+server_procs = [p for p in procs if "downstream" in p[1] and not p[1].split()[0].endswith("tini")]
 assert len(server_procs) == 1, f"Expected exactly 1 downstream server process, found {server_procs}"
 
 # Verify non-root writes succeed in /data under --read-only rootfs.

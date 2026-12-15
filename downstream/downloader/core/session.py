@@ -445,7 +445,7 @@ class RnetCookieAdapter(MutableMapping):
         cookies = self.snapshot()
         hosts = {self.client_url(c) for c in cookies if not _is_local_storage(c)} | {"https://localhost"}
         if self._session is not None:
-            hosts |= set(self._session._origins)
+            hosts |= self._session._origins_snapshot()
         if domain is not None:
             if domain.lower() == LOCAL_STORAGE_DOMAIN:
                 return []
@@ -1004,6 +1004,7 @@ class RnetSession:
 
         self.verify: bool = client_kwargs.get("verify", True)
 
+        self._lock = threading.RLock()
         self._client_kwargs = dict(client_kwargs)
         self._client: rnet.BlockingClient | None = None
         self._origins: set[str] = set()
@@ -1036,16 +1037,21 @@ class RnetSession:
         name = str(preset).rsplit(".", 1)[-1]
         return name or None
 
+    def _origins_snapshot(self) -> set[str]:
+        with self._lock:
+            return set(self._origins)
+
     def ensure_client(self) -> rnet.BlockingClient:
         """Lazily make the rnet client on first use, flushing any buffered state."""
-        if self._client is None:
-            client = rnet.BlockingClient(**self._client_kwargs)
-            self.headers._client = client
-            self.headers.sync()
-            self.cookies._client = client
-            self.cookies.flush_to_client()
-            self._client = client
-        return self._client
+        with self._lock:
+            if self._client is None:
+                client = rnet.BlockingClient(**self._client_kwargs)
+                self.headers._client = client
+                self.headers.sync()
+                self.cookies._client = client
+                self.cookies.flush_to_client()
+                self._client = client
+            return self._client
 
     def rebuild_client(self) -> None:
         """Replace the rnet client with one that carries only the current header set.
@@ -1062,17 +1068,18 @@ class RnetSession:
         goes on the HTTP session last, so a request from another thread keeps the old client
         until the new one holds the headers and the cookies.
         """
-        old_client = self._client
-        if old_client is None:
-            return
-        client = rnet.BlockingClient(**self._client_kwargs)
-        self.headers._client = client
-        self.headers.sync()
-        self.cookies._client = client
-        self.cookies.flush_to_client()
-        for origin in list(self._origins):
-            self.copy_cookies(old_client, client, origin)
-        self._client = client
+        with self._lock:
+            old_client = self._client
+            if old_client is None:
+                return
+            client = rnet.BlockingClient(**self._client_kwargs)
+            self.headers._client = client
+            self.headers.sync()
+            self.cookies._client = client
+            self.cookies.flush_to_client()
+            for origin in list(self._origins):
+                self.copy_cookies(old_client, client, origin)
+            self._client = client
 
     @staticmethod
     def parse_cookie_header(header: str) -> Iterator[tuple[str, str]]:
@@ -1109,12 +1116,15 @@ class RnetSession:
         :class:`RnetCookieAdapter` holds only what was set through it. rnet cannot list the jar,
         so this covers the origins already requested and no others.
         """
-        if self._client is None:
+        with self._lock:
+            client = self._client
+            origins = list(self._origins)
+        if client is None:
             return {}
         exported: dict[str, str] = {}
-        for origin in list(self._origins):
+        for origin in origins:
             try:
-                raw = self._client.get_cookies(origin)
+                raw = client.get_cookies(origin)
             except Exception:
                 continue
             if raw:
@@ -1150,7 +1160,8 @@ class RnetSession:
         client = self.ensure_client()
         for origin, header in exported.items():
             self.set_cookie_header(client, origin, header)
-            self._origins.add(origin)
+            with self._lock:
+                self._origins.add(origin)
 
     def build_url(self, url: str, params: Any | None = None) -> str:
         """Encode params into the URL (rnet ignores the params kwarg).
@@ -1281,7 +1292,8 @@ class RnetSession:
             except Exception:  # nosec B110 - the proxy check only warns, it must never fail a request
                 pass
         if parsed_origin.scheme and parsed_origin.netloc:
-            self._origins.add(f"{parsed_origin.scheme}://{parsed_origin.netloc}")
+            with self._lock:
+                self._origins.add(f"{parsed_origin.scheme}://{parsed_origin.netloc}")
 
         kwargs.setdefault("allow_redirects", self._client_kwargs.get("allow_redirects", True))
 
@@ -1335,9 +1347,11 @@ class RnetSession:
 
             if attempt < max_retries:
                 self.log.warning(f"{failure}({urlparse(url).path}). Retrying... ({attempt + 1}/{max_retries})")
-                if sleep_duration := self.get_sleep_time(response, attempt + 1):
-                    if sleep_duration > 0:
-                        time.sleep(sleep_duration)
+                sleep_duration = self.get_sleep_time(response, attempt + 1)
+                if response is not None and callable(close_resp := getattr(response, "close", None)):
+                    close_resp()
+                if sleep_duration and sleep_duration > 0:
+                    time.sleep(sleep_duration)
             else:
                 break
 
@@ -1423,8 +1437,23 @@ class RnetSession:
         pass
 
     def close(self) -> None:
-        """No-op. rnet manages its own resources."""
-        pass
+        """Release the underlying rnet client and clear buffered client references."""
+        with self._lock:
+            client, self._client = self._client, None
+            self.headers._client = None
+            self.cookies._client = None
+            self._origins.clear()
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> RnetSession:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
 
 AnySession = Session | RnetSession

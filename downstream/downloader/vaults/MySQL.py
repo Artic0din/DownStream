@@ -37,9 +37,13 @@ class MySQL(Vault):
             dict(host=host, db=database, user=username, cursorclass=DictCursor, **kwargs)
         )
 
-        self.permissions = self.get_permissions()
-        if not self.has_permission("SELECT"):
-            raise PermissionError(f"MySQL vault {self.slug} has no SELECT permission.")
+        try:
+            self.permissions = self.get_permissions()
+            if not self.has_permission("SELECT"):
+                raise PermissionError(f"MySQL vault {self.slug} has no SELECT permission.")
+        except Exception:
+            self.close()
+            raise
 
     def get_key(self, kid: UUID | str, service: str) -> str | None:
         if isinstance(kid, UUID):
@@ -232,6 +236,10 @@ class MySQL(Vault):
             grants = [x for x in grants if x[1][1] in (table, "*")]
         return bool(grants)
 
+    def close(self) -> None:
+        """Close the underlying MySQL connection."""
+        self.conn_factory.close()
+
 
 class ConnectionFactory:
     """One connection per vault, shared by every thread, because a vault lookup runs on a new thread each time.
@@ -269,3 +277,10 @@ class ConnectionFactory:
                 self._conn = None
                 raise
             self._used = time.monotonic()
+
+    def close(self) -> None:
+        with self._lock:
+            conn, self._conn = self._conn, None
+        if conn is not None:
+            with contextlib.suppress(pymysql.err.Error, OSError):
+                conn.close()

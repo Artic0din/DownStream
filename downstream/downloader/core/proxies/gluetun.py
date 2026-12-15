@@ -1,4 +1,5 @@
 import atexit
+import contextlib
 import logging
 import os
 import re
@@ -42,8 +43,8 @@ def _redact_env_vars(env_vars: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-gluetun_instances: list["Gluetun"] = []
-cleanup_lock = threading.Lock()
+gluetun_instances: set["Gluetun"] = set()
+cleanup_lock = threading.RLock()
 cleanup_registered = False
 
 
@@ -235,8 +236,6 @@ class Gluetun(Proxy):
             self.validate_provider_config(provider_name, config)
 
         register_cleanup()
-        with cleanup_lock:
-            gluetun_instances.append(self)
 
         log_event(
             "gluetun_init",
@@ -303,6 +302,8 @@ class Gluetun(Proxy):
             existing_info = self.get_existing_container_info(container_name)
             if existing_info:
                 # Container exists in Docker, reuse it
+                with cleanup_lock:
+                    gluetun_instances.add(self)
                 self.active_containers[query_key] = existing_info
                 log_event(
                     "gluetun_container_reuse_docker",
@@ -351,6 +352,8 @@ class Gluetun(Proxy):
         port = self.get_available_port()
 
         try:
+            with cleanup_lock:
+                gluetun_instances.add(self)
             self.create_container(
                 container_name=container_name,
                 port=port,
@@ -370,6 +373,8 @@ class Gluetun(Proxy):
                 "city": city,
                 "hostname": hostname,
             }
+            with cleanup_lock:
+                gluetun_instances.add(self)
 
             if not self.wait_for_container(container_name, timeout=60):
                 logs = self.get_container_logs(container_name, tail=30)
@@ -390,10 +395,20 @@ class Gluetun(Proxy):
             self.remove_container(container_name)
             if query_key in self.active_containers:
                 del self.active_containers[query_key]
+            if not self.active_containers:
+                with cleanup_lock:
+                    gluetun_instances.discard(self)
             raise coded(RuntimeError(f"Failed to create Gluetun container: {e}"), APIErrorCode.INVALID_PROXY) from e
 
+    def close(self) -> None:
+        """Stop, remove managed containers, and unregister this provider."""
+        self.cleanup()
+
     def cleanup(self) -> None:
-        """Stop and remove all managed Gluetun containers."""
+        """Stop and remove all managed Gluetun containers and unregister this instance."""
+        with cleanup_lock:
+            gluetun_instances.discard(self)
+
         container_count = len(self.active_containers)
 
         if container_count > 0:
@@ -530,7 +545,12 @@ class Gluetun(Proxy):
                 timeout=5,
             )
             if result.returncode == 0:
-                return f":{port}->" in result.stdout or f"0.0.0.0:{port}" in result.stdout
+                for match in re.finditer(r":(\d+)(?:-(\d+))?(?:->|(?=$|[\s,]))", result.stdout):
+                    start = int(match.group(1))
+                    end = int(match.group(2)) if match.group(2) else start
+                    if start <= port <= end:
+                        return True
+                return False
             return False
         except (subprocess.TimeoutExpired, FileNotFoundError):
             return False
@@ -742,6 +762,7 @@ class Gluetun(Proxy):
         env_file_path: str | None = None
         try:
             fd, env_file_path = tempfile.mkstemp(prefix=f"downstream-{container_name}-", suffix=".env")
+            fd_open = True
             try:
                 if os.name != "nt":
                     if hasattr(os, "fchmod"):
@@ -751,7 +772,9 @@ class Gluetun(Proxy):
                 else:
                     os.chmod(env_file_path, stat.S_IREAD | stat.S_IWRITE)
 
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                env_file = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+                fd_open = False
+                with env_file as f:
                     for key, value in env_vars.items():
                         if "=" in key:
                             raise ValueError(f"Invalid env var name for docker env-file: {key!r}")
@@ -760,11 +783,10 @@ class Gluetun(Proxy):
                             raise ValueError(f"Invalid env var value (contains newline) for {key!r}")
                         f.write(f"{key}={v}\n")
             except Exception:
-                # If we fail before fdopen closes the descriptor, make sure it's not leaked.
-                try:
-                    os.close(fd)
-                except Exception:
-                    pass
+                # If we fail before fdopen takes ownership, close the descriptor once.
+                if fd_open:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
                 raise
 
             cmd.extend(["--env-file", env_file_path])

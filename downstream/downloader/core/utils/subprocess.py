@@ -1,3 +1,4 @@
+import contextlib
 import json
 import re
 import subprocess
@@ -9,6 +10,38 @@ from typing import Any
 from downstream.downloader.core import binaries
 from downstream.downloader.core.console import console
 from downstream.downloader.core.utilities import get_debug_logger
+
+
+def cleanup_subprocess(p: Any) -> None:
+    """Ensure a Popen subprocess is terminated, reaped, and its stdio pipes closed."""
+    try:
+        poll = getattr(p, "poll", None)
+        still_running = poll() is None if callable(poll) else getattr(p, "returncode", None) is None
+        if still_running:
+            terminate = getattr(p, "terminate", None)
+            if callable(terminate):
+                with contextlib.suppress(OSError):
+                    terminate()
+            wait = getattr(p, "wait", None)
+            if callable(wait):
+                try:
+                    wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    kill = getattr(p, "kill", None)
+                    if callable(kill):
+                        with contextlib.suppress(OSError):
+                            kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        wait(timeout=5)
+                except TypeError:
+                    with contextlib.suppress(OSError):
+                        wait()
+    finally:
+        for stream in (getattr(p, "stdout", None), getattr(p, "stderr", None)):
+            close = getattr(stream, "close", None)
+            if callable(close):
+                with contextlib.suppress(OSError):
+                    close()
 
 
 def log_tool_run(
