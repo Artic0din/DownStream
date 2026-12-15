@@ -8,10 +8,10 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Event
-from time import monotonic
+from threading import Event, Lock
+from time import monotonic, time_ns
 from types import MappingProxyType
 from typing import Literal, NamedTuple, TypeVar, cast, get_args
 from urllib.parse import quote, unquote, urlsplit
@@ -21,6 +21,7 @@ from downstream.web.files import (
     PRIVATE_QUERY_KEY,
     check_full_path,
     exclusive_file_lock,
+    file_stamp,
     fsync_fd as _fsync_directory_fd,
     mask_credentials,
     no_credentials,
@@ -36,6 +37,7 @@ ALLOWED_PARTS = ("2", "3", "4")
 EPISODE_NAME_MODES = ("joined", "keep", "always")
 EPISODE_RE = re.compile(r"S(\d+)E(\d+)(\.\d+)?")
 STORE_UPDATE_ATTEMPTS = 8
+DEFAULT_MAX_TERMINAL_JOBS = 300
 JobState = Literal[
     "waiting",
     "running",
@@ -1349,19 +1351,125 @@ def _restore_document(target: Path, before: bytes | None, backup: Path) -> None:
     backup.unlink(missing_ok=True)
 
 
-class JobStore:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._target_path()
-        self._snapshot: tuple[bytes, StoreDocument] | None = None
-
-    def _parse_document(self, raw: bytes) -> StoreDocument:
-        snapshot = self._snapshot
-        if snapshot is not None and snapshot[0] == raw:
-            return snapshot[1]
-        document = _parse_store_document(raw)
-        self._snapshot = raw, document
+def _prune_terminal_jobs(
+    document: StoreDocument,
+    *,
+    max_terminal_jobs: int | None,
+    max_age: timedelta | None = None,
+    now: datetime | None = None,
+    protect_ids: Collection[str] = (),
+) -> StoreDocument:
+    if max_terminal_jobs is None and max_age is None:
         return document
+    protected = set(protect_ids) | document.staged_job_ids | set(document.paused_job_ids)
+    prunable: list[tuple[int, DownstreamJob]] = []
+    protected_terminal = 0
+    for index, job in enumerate(document.jobs):
+        if job.state not in TERMINAL_JOB_STATES:
+            continue
+        if job.id in protected:
+            protected_terminal += 1
+        else:
+            prunable.append((index, job))
+    if not prunable:
+        return document
+    drop_indices: set[int] = set()
+    kept_prunable: list[tuple[int, DownstreamJob]] = prunable
+    if max_age is not None:
+        cutoff = _utc(now) - max_age
+        next_kept: list[tuple[int, DownstreamJob]] = []
+        for index, job in kept_prunable:
+            if job.updated_at < cutoff:
+                drop_indices.add(index)
+            else:
+                next_kept.append((index, job))
+        kept_prunable = next_kept
+    if max_terminal_jobs is not None:
+        budget = max(0, max_terminal_jobs - protected_terminal)
+        if len(kept_prunable) > budget:
+            ranked = sorted(
+                kept_prunable,
+                key=lambda pair: (pair[1].updated_at, pair[0]),
+                reverse=True,
+            )
+            for index, _ in ranked[budget:]:
+                drop_indices.add(index)
+    if not drop_indices:
+        return document
+    remaining = tuple(job for index, job in enumerate(document.jobs) if index not in drop_indices)
+    return document._replace(jobs=remaining)
+
+
+class JobStore:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        max_terminal_jobs: int | Callable[[], int | None] | None = DEFAULT_MAX_TERMINAL_JOBS,
+    ) -> None:
+        if not callable(max_terminal_jobs):
+            _require(
+                max_terminal_jobs is None or (not isinstance(max_terminal_jobs, bool) and max_terminal_jobs >= 0),
+                "Expected a non-negative terminal job limit",
+            )
+        self.path = path
+        self._max_terminal_jobs = max_terminal_jobs
+        self._target_path()
+        self._snapshot_lock = Lock()
+        self._snapshot: tuple[tuple[int, int, int, int] | None, bytes, StoreDocument] | None = None
+
+    def _resolve_max_terminal_jobs(self, override: int | None = None) -> int | None:
+        limit = (
+            (self._max_terminal_jobs() if callable(self._max_terminal_jobs) else self._max_terminal_jobs)
+            if override is None
+            else override
+        )
+        _require(
+            limit is None or (not isinstance(limit, bool) and limit >= 0),
+            "Expected a non-negative terminal job limit",
+        )
+        return limit
+
+    def _stat_key(self, target: Path) -> tuple[int, int, int, int] | None:
+        try:
+            return file_stamp(target)
+        except FileNotFoundError:
+            return None
+
+    def _parse_document(self, raw: bytes, *, stat_key: tuple[int, int, int, int] | None = None) -> StoreDocument:
+        with self._snapshot_lock:
+            snapshot = self._snapshot
+            if snapshot is not None and snapshot[1] == raw:
+                if stat_key is not None and snapshot[0] != stat_key:
+                    self._snapshot = stat_key, raw, snapshot[2]
+                return snapshot[2]
+        document = _parse_store_document(raw)
+        with self._snapshot_lock:
+            self._snapshot = stat_key, raw, document
+        return document
+
+    def _read_document(self, target: Path) -> tuple[bool, StoreDocument]:
+        """Read ``target``, hitting the stat-validated snapshot without reading bytes when idle."""
+        stat_key = self._stat_key(target)
+        if stat_key is not None:
+            with self._snapshot_lock:
+                snapshot = self._snapshot
+                if snapshot is not None and snapshot[0] == stat_key and time_ns() - stat_key[0] >= 2_000_000_000:
+                    return True, snapshot[2]
+        raw = _read_bytes(target)
+        if raw is None:
+            with self._snapshot_lock:
+                self._snapshot = None
+            return False, StoreDocument((), frozenset())
+        after_stat = self._stat_key(target)
+        if stat_key is None or stat_key != after_stat:
+            return True, _parse_store_document(raw)
+        return True, self._parse_document(raw, stat_key=stat_key)
+
+    def snapshot_text(self) -> str | None:
+        with self._snapshot_lock:
+            snapshot = self._snapshot
+        return snapshot[1].decode("utf-8") if snapshot is not None else None
 
     def _target_path(self) -> Path:
         resolved = self.path.resolve()
@@ -1374,8 +1482,8 @@ class JobStore:
     def _load_document(self) -> StoreDocument:
         try:
             target = self._target_path()
-            raw = _read_bytes(target)
-            return StoreDocument((), frozenset()) if raw is None else self._parse_document(raw)
+            _, document = self._read_document(target)
+            return document
         except (OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
             raise JobStoreError(f"Cannot load job store {self.path}") from error
 
@@ -1408,7 +1516,29 @@ class JobStore:
                 existing.legacy_migrated and not kept,
             )
 
-        return self._update(keep_staged, force=True)
+        return self._update(keep_staged, force=True, prune=False)
+
+    def prune_terminal_jobs(
+        self,
+        *,
+        max_terminal_jobs: int | None = None,
+        max_age: timedelta | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        limit = self._resolve_max_terminal_jobs(max_terminal_jobs)
+        current = self._load_document()
+        if _prune_terminal_jobs(current, max_terminal_jobs=limit, max_age=max_age, now=now) == current:
+            return 0
+        removed = 0
+
+        def merge(existing: StoreDocument) -> StoreDocument:
+            nonlocal removed
+            pruned = _prune_terminal_jobs(existing, max_terminal_jobs=limit, max_age=max_age, now=now)
+            removed = len(existing.jobs) - len(pruned.jobs)
+            return pruned
+
+        self._update(merge, prune=False)
+        return removed
 
     def _update(
         self,
@@ -1417,6 +1547,8 @@ class JobStore:
         initialize: bool = False,
         force: bool = False,
         before_write: Callable[[], None] | None = None,
+        prune: bool = True,
+        protect_ids: Collection[str] = (),
     ) -> tuple[DownstreamJob, ...]:
         try:
             for _ in range(STORE_UPDATE_ATTEMPTS):
@@ -1427,6 +1559,13 @@ class JobStore:
                     before = _read_bytes(target)
                     existing = StoreDocument((), frozenset()) if before is None else self._parse_document(before)
                     updated = merge(existing)
+                    limit = self._resolve_max_terminal_jobs() if prune else None
+                    if prune and limit is not None and updated != existing:
+                        updated = _prune_terminal_jobs(
+                            updated,
+                            max_terminal_jobs=limit,
+                            protect_ids=protect_ids,
+                        )
                     if not force and updated == existing and (before is not None or not initialize):
                         return existing.jobs
                     data = _encode_store_document(updated)
@@ -1440,7 +1579,9 @@ class JobStore:
                     if before_write is not None:
                         before_write()
                     _publish_store(target, data, before)
-                    self._snapshot = data, verified
+                    post_stat = self._stat_key(target)
+                    with self._snapshot_lock:
+                        self._snapshot = post_stat, data, verified
                     return verified.jobs
         except (AttemptConflict, LegacyQueueConversionError):
             raise
@@ -1550,6 +1691,11 @@ class JobStore:
         try:
             target = self._target_path()
             _require(target != source_path.resolve(), "Invalid migration target")
+            exists, document = self._read_document(target)
+            if exists and document.legacy_migrated:
+                return document.jobs
+            if not exists and not source_path.exists():
+                return ()
             with _acquire_lock(target):
                 raw = _read_bytes(target)
                 if raw is not None and (document := self._parse_document(raw)).legacy_migrated:
@@ -1609,7 +1755,9 @@ class JobStore:
                 return document._replace(jobs=tuple(records), paused_job_ids=tuple(held))
             raise ValueError("Unknown job")
 
-        return next(job for job in self._update(merge, before_write=before_write) if job.id == job_id)
+        return next(
+            job for job in self._update(merge, before_write=before_write, protect_ids=(job_id,)) if job.id == job_id
+        )
 
     def _change_child(
         self,
@@ -2240,7 +2388,7 @@ class JobStore:
                 )
             return document
 
-        return next((job for job in self._update(merge) if job.id == before.id), None)
+        return next((job for job in self._update(merge, protect_ids=(before.id,)) if job.id == before.id), None)
 
     def set_job_paused(
         self,

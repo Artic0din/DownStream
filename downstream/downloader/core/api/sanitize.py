@@ -54,15 +54,15 @@ SAFE_PICKLE_TAGS = frozenset({"py/object", "py/type", "py/reduce", "py/tuple", "
 SAFE_PICKLE_TYPES = frozenset(
     {"datetime.datetime", "datetime.date", "datetime.time", "datetime.timedelta", "datetime.timezone"}
 )
+SAFE_CACHE_TYPES = frozenset({"datetime", "date", "dict"})
 MAX_CACHE_PAYLOAD_DEPTH = 100
 
 
 def safe_cache_payload(text: str) -> bool:
-    """True when a peer-supplied cache file is JSON that jsonpickle decodes to plain data and datetimes only.
+    """True when a peer-supplied cache file is plain JSON (with optional datetime/date values only).
 
-    ``Cacher`` decodes cache files with jsonpickle, which imports and calls any type a file names,
-    so a file from another machine may name the datetime types and nothing else. Nesting deeper than
-    ``MAX_CACHE_PAYLOAD_DEPTH`` is refused, because the jsonpickle decode is recursive.
+    A peer may not inject cached title collections or legacy jsonpickle object types into the local
+    cache, and nesting deeper than ``MAX_CACHE_PAYLOAD_DEPTH`` is refused.
     """
     try:
         root = json.loads(text)
@@ -83,6 +83,8 @@ def safe_cache_payload(text: str) -> bool:
             stack.append((iter(node), depth + 1))
         elif isinstance(node, dict):
             for key, value in node.items():
+                if key == "__downstream_type__" and not (isinstance(value, str) and value in SAFE_CACHE_TYPES):
+                    return False
                 if key.startswith("py/") and key not in SAFE_PICKLE_TAGS:
                     return False
                 if key in ("py/object", "py/type") and not (isinstance(value, str) and value in SAFE_PICKLE_TYPES):

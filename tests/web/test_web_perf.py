@@ -1160,3 +1160,252 @@ def test_watch_loops_run_their_engine_callers_on_the_ui_bridge_pool(tmp_path, mo
     with pytest.raises(Stop):
         asyncio.run(getattr(web, loop_name)())
     assert len(threads) == 1 and threads[0].startswith("downstream-ui-sync"), threads
+
+
+def test_cards_on_disk_reparses_only_changed_file_during_active_download(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    runs_dir = web.sonarr_sync.RUNS_DIR
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(50):
+        card_id = f"20261001-0000{i:02d}-000001-111-S01E{i:03d}"
+        (runs_dir / f"{card_id}.json").write_text(json.dumps({"id": card_id, "episodeId": i + 1}), encoding="utf-8")
+    active = runs_dir / "20261215-120000-000001-999-S01E001.json"
+    web.write_atomic(active, json.dumps({"id": active.stem, "episodeId": 9999, "progress": 0}))
+
+    initial = web.cards_on_disk()
+    assert len(initial) == 51
+
+    loads_calls = 0
+    real_loads = web.json.loads
+
+    def counting_loads(*args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(web.json, "loads", counting_loads)
+
+    for tick in range(1, 6):
+        web.write_atomic(active, json.dumps({"id": active.stem, "episodeId": 9999, "progress": tick}))
+        cards = web.cards_on_disk()
+        assert len(cards) == 51
+        assert cards[0]["progress"] == tick
+
+    assert loads_calls == 5, f"expected only the 1 changed card per tick to be parsed, got {loads_calls}"
+
+    # Deleting a card removes it immediately without re-parsing untouched cards.
+    loads_calls = 0
+    active.unlink()
+    cards = web.cards_on_disk()
+    assert len(cards) == 50
+    assert loads_calls == 0
+
+    # Resetting web.cards_read = (0, []) still forces a full fresh read for existing tests.
+    web.cards_read = (0, [])
+    cards = web.cards_on_disk()
+    assert len(cards) == 50
+    assert loads_calls == 50
+
+
+def test_cards_on_disk_serializes_concurrent_readers_without_stampede(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    runs_dir = web.sonarr_sync.RUNS_DIR
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(20):
+        card_id = f"20261001-0000{i:02d}-000001-111-S01E{i:03d}"
+        (runs_dir / f"{card_id}.json").write_text(json.dumps({"id": card_id, "episodeId": i + 1}), encoding="utf-8")
+    active = runs_dir / "20261215-120000-000001-999-S01E001.json"
+    web.write_atomic(active, json.dumps({"id": active.stem, "episodeId": 9999, "progress": 0}))
+    assert len(web.cards_on_disk()) == 21
+
+    web.write_atomic(active, json.dumps({"id": active.stem, "episodeId": 9999, "progress": 50}))
+
+    loads_calls = 0
+    loads_lock = threading.Lock()
+    real_loads = web.json.loads
+
+    def slow_loads(*args, **kwargs):
+        nonlocal loads_calls
+        time.sleep(0.02)
+        with loads_lock:
+            loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(web.json, "loads", slow_loads)
+    barrier = threading.Barrier(6)
+
+    def reader():
+        barrier.wait()
+        return web.cards_on_disk()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: reader(), range(6)))
+
+    assert all(len(r) == 21 and r[0]["progress"] == 50 for r in results)
+    assert loads_calls == 1, f"expected single-flight parse of changed card, got {loads_calls}"
+
+
+def test_web_handlers_offload_blocking_disk_io_and_open_paths_fast_path(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from downstream.downloader.core.engine import FakeEngine
+
+    web = _reload_web(tmp_path, monkeypatch)
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("secret123"), "secret": "s1"},
+        }
+    )
+    cookie = web.session_value({"secret": "s1"})
+    loop_thread = threading.get_ident()
+
+    # 1. password_required skips read_auth on OPEN_PATHS and runs auth checks off-loop on protected routes.
+    auth_threads: list[int] = []
+    real_read_auth = web.read_auth
+
+    def spy_read_auth(*args, **kwargs):
+        auth_threads.append(threading.get_ident())
+        return real_read_auth(*args, **kwargs)
+
+    monkeypatch.setattr(web, "read_auth", spy_read_auth)
+
+    async def ok(_req):
+        return aiohttp.web.json_response({"ok": True})
+
+    open_req = SimpleNamespace(path="/health", method="GET", cookies={}, headers={}, remote="127.0.0.1")
+    asyncio.run(web.password_required(open_req, ok))
+    assert auth_threads == [], f"OPEN_PATHS should not touch read_auth: {auth_threads}"
+
+    protected_req = SimpleNamespace(
+        path="/api/log",
+        method="GET",
+        cookies={web.SESSION_COOKIE: cookie},
+        headers={},
+        remote="127.0.0.1",
+    )
+    asyncio.run(web.password_required(protected_req, ok))
+    assert auth_threads and loop_thread not in auth_threads
+
+    # 2. news_seen offloads read_json + write_atomic off the event loop.
+    news_threads: list[int] = []
+    real_write_atomic = web.write_atomic
+
+    def spy_write_atomic(path, *args, **kwargs):
+        if path == web.NEWS_FILE:
+            news_threads.append(threading.get_ident())
+        return real_write_atomic(path, *args, **kwargs)
+
+    monkeypatch.setattr(web, "write_atomic", spy_write_atomic)
+    news_req = SimpleNamespace(json=AsyncMock(return_value={"ids": ["feat-one"]}))
+    resp = asyncio.run(web.news_seen(news_req))
+    assert resp.status == 200
+    assert news_threads and loop_thread not in news_threads
+
+    # 3. release_notes offloads changelog() off the event loop.
+    changelog_threads: list[int] = []
+    real_changelog = web.changelog
+
+    def spy_changelog():
+        changelog_threads.append(threading.get_ident())
+        return real_changelog()
+
+    monkeypatch.setattr(web, "changelog", spy_changelog)
+    notes_resp = asyncio.run(web.release_notes(SimpleNamespace()))
+    assert notes_resp.status == 200
+    assert changelog_threads and loop_thread not in changelog_threads
+
+    # 4. watch_backups offloads backup file read_text + send_offsite off the event loop.
+    backup_file = tmp_path / "downstream-2026-12-15-0000.yaml"
+    backup_file.write_text("settings: {}\n", encoding="utf8")
+    read_threads: list[int] = []
+    orig_read_text = type(backup_file).read_text
+
+    def spy_backup_read(self, *args, **kwargs):
+        if self == backup_file:
+            read_threads.append(threading.get_ident())
+        return orig_read_text(self, *args, **kwargs)
+
+    class StopLoop(BaseException):
+        pass
+
+    monkeypatch.setattr(type(backup_file), "read_text", spy_backup_read)
+    monkeypatch.setattr(web, "make_backup", lambda: backup_file)
+    monkeypatch.setitem(web.sonarr_sync.SETTINGS, "backup_remote", "s3")
+    monkeypatch.setattr(web, "send_offsite", lambda name, text: {"ok": True, "name": name})
+
+    async def stop_sleep(_seconds):
+        raise StopLoop
+
+    monkeypatch.setattr(asyncio, "sleep", stop_sleep)
+    with pytest.raises(StopLoop):
+        asyncio.run(web.watch_backups())
+    assert read_threads and loop_thread not in read_threads
+
+    # 5. state offloads update_info, news read_json, and backups_info off the event loop.
+    state_threads: list[int] = []
+    real_backups_info = web.backups_info
+    real_update_info = web.update_info
+
+    def spy_backups_info():
+        state_threads.append(threading.get_ident())
+        return real_backups_info()
+
+    def spy_update_info():
+        state_threads.append(threading.get_ident())
+        return real_update_info()
+
+    monkeypatch.setattr(web, "backups_info", spy_backups_info)
+    monkeypatch.setattr(web, "update_info", spy_update_info)
+    monkeypatch.setattr(web, "sonarr_series", lambda: [])
+    monkeypatch.setattr(web, "sonarrs_of_series", lambda _ids: ({}, []))
+    monkeypatch.setattr(web, "instances_of_series", lambda: {})
+    monkeypatch.setattr(web, "broadcast_next", lambda *a, **kw: {})
+    monkeypatch.setattr(web, "authentication_services", lambda *a, **kw: [])
+    monkeypatch.setattr(web.sonarr_sync, "authentication_setups", lambda: [])
+    monkeypatch.setattr(web, "dl_options", lambda: {})
+    web.sonarr_sync.set_engine(FakeEngine())
+    state_resp = asyncio.run(web.state(SimpleNamespace(app={})))
+    assert state_resp.status == 200
+    assert len(state_threads) >= 2 and loop_thread not in state_threads
+
+    # 6. send_log reads live log chunks off the asyncio event loop.
+    runs_dir = web.sonarr_sync.RUNS_DIR
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = runs_dir / "run-1.log"
+    card_path = runs_dir / "run-1.json"
+    log_path.write_bytes(b"hello log\n")
+    card_path.write_text(json.dumps({"ended": "2026-12-15T00:00:00Z"}), encoding="utf-8")
+    log_threads: list[int] = []
+    orig_read_log_step = web._read_log_step
+
+    def spy_read_log_step(log, card, pos):
+        log_threads.append(threading.get_ident())
+        return orig_read_log_step(log, card, pos)
+
+    monkeypatch.setattr(web, "_read_log_step", spy_read_log_step)
+    sent: list[bytes] = []
+
+    class FakeWS:
+        closed = False
+
+        async def send_bytes(self, data: bytes) -> None:
+            sent.append(data)
+
+    asyncio.run(web.send_log(FakeWS(), "run-1"))
+    assert sent == [b"hello log\n"]
+    assert log_threads and loop_thread not in log_threads
+
+    # 7. session offloads config read + logged_in/revoked_sessions checks off the event loop.
+    session_threads: list[int] = []
+    real_logged_in = web.logged_in
+
+    def spy_logged_in(req, auth):
+        session_threads.append(threading.get_ident())
+        return real_logged_in(req, auth)
+
+    monkeypatch.setattr(web, "logged_in", spy_logged_in)
+    session_req = SimpleNamespace(app={}, cookies={web.SESSION_COOKIE: cookie}, headers={}, remote="127.0.0.1")
+    session_resp = asyncio.run(web.session(session_req))
+    assert session_resp.status == 200
+    assert session_threads and loop_thread not in session_threads

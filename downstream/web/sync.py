@@ -249,7 +249,7 @@ def _default_job_store() -> jobs.JobStore:
         if JOBS_FILE != _DEFAULT_JOBS_FILE or JOBS_FILE.parent == QUEUE_FILE.parent
         else QUEUE_FILE.with_name("jobs.json")
     )
-    return jobs.JobStore(path)
+    return COORDINATOR.job_store_for_path(path)
 
 
 def job_store() -> jobs.JobStore:
