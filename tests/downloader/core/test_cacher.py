@@ -218,10 +218,35 @@ def test_title_cacher_skips_cache_write_when_title_data_is_not_json_serializable
 
     expected = Movies([Movie("movie-9999", CustomSvc, "Unserializable", data={"tags": {"a", "b"}, "path": tmp_path})])
     title_cacher = TitleCacher("CUSTOM")
+    real_set = Cacher.set
+    attempts: list[object] = []
+
+    def spy_set(self: Cacher, data: Any, expiration: Any = None) -> Any:
+        attempts.append(data)
+        return real_set(self, data, expiration=expiration)
+
+    monkeypatch.setattr(Cacher, "set", spy_set)
 
     result = title_cacher.get_cached_titles("movie-9999", lambda: expected)
 
     assert result is expected
+    assert attempts == [expected]
+    cache_key = title_cacher.generate_cache_key("movie-9999")
+    assert not title_cacher.cacher.get(cache_key).path.exists()
+
+
+def test_cacher_rejects_non_string_dict_keys_and_handles_deep_nesting_as_miss(
+    cache: Cacher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(TypeError, match="keys must be strings"):
+        cache.get("bad_keys").set({1: "a", "1": "b"})
+
+    entry = cache.get("deep")
+    entry.set({"ok": True})
+    monkeypatch.setattr(cacher, "_payload_checksum", lambda _p: (_ for _ in ()).throw(RecursionError("deep")))
+    loaded = cache.get("deep")
+    assert not loaded
+    assert loaded.data == {}
 
 
 def test_cacher_rejects_tampered_checksum_and_outdated_version(cache: Cacher) -> None:

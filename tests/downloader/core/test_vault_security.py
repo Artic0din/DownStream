@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -80,7 +81,10 @@ def test_sqlite_get_key_succeeds_on_query_only_db_without_bad_keys_table(tmp_pat
     assert vault.has_table("bad_keys") is False
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses filesystem readonly permissions")
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="requires POSIX readonly permissions as non-root",
+)
 def test_sqlite_get_key_succeeds_on_readonly_file_without_creating_tables(tmp_path: Path) -> None:
     ro_dir = tmp_path / "ro_dir"
     ro_dir.mkdir()
@@ -104,7 +108,10 @@ def test_sqlite_get_key_succeeds_on_readonly_file_without_creating_tables(tmp_pa
         db_path.chmod(0o644)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses filesystem readonly permissions")
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="requires POSIX readonly permissions as non-root",
+)
 def test_sqlite_get_key_succeeds_on_readonly_wal_vault_without_creating_tables(tmp_path: Path) -> None:
     ro_dir = tmp_path / "ro_wal_dir"
     ro_dir.mkdir()

@@ -80,7 +80,9 @@ def _encode_cache_value(value: Any) -> Any:
     if isinstance(value, date):
         return {_TYPE_TAG: "date", "value": value.isoformat()}
     if isinstance(value, dict):
-        encoded = {str(k): _encode_cache_value(v) for k, v in value.items()}
+        if not all(isinstance(k, str) for k in value):
+            raise TypeError("Cache dictionary keys must be strings")
+        encoded = {k: _encode_cache_value(v) for k, v in value.items()}
         if _TYPE_TAG in encoded:
             return {_TYPE_TAG: "dict", "value": encoded}
         return encoded
@@ -393,8 +395,12 @@ class Cacher:
         if isinstance(checksum, bool) or not isinstance(checksum, int):
             return cache
         payload = {k: v for k, v in data.items() if k != "crc32"}
-        calculated = _payload_checksum(payload)
-        if calculated != checksum and zlib.crc32(json.dumps(payload).encode("utf8")) != checksum:
+        try:
+            calculated = _payload_checksum(payload)
+            legacy_match = calculated != checksum and zlib.crc32(json.dumps(payload).encode("utf8")) == checksum
+        except RecursionError:
+            return cache
+        if calculated != checksum and not legacy_match:
             raise ValueError(f"Cache payload checksum mismatch: {checksum} != calculated {calculated}")
         expires_at = data.get("expires_at")
         expiration_raw = data.get("expiration")
@@ -410,7 +416,7 @@ class Cacher:
             else:
                 cache.expiration = None
             decoded_data = _decode_cache_value(data["data"])
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError, OverflowError, OSError):
             return cache
         cache.data = decoded_data
         cache.version = data["version"]
