@@ -1772,9 +1772,11 @@ def test_download_preflight_falls_back_when_adapter_rejects_range_filters(env):
 def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_download(env):
     sync, movies, downloads, fake, _ = env
     on_services(fake, {"AMZN": [video(1080, "SDR", 8000, "AVC")]})
+    seen_options: list[dict] = []
 
     def amzn_list_tracks(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
-        opts = options or {}
+        opts = dict(options or {})
+        seen_options.append(opts)
         if opts.get("vcodec") and opts["vcodec"] != ["AVC"]:
             raise EngineError(
                 APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports AVC video only"
@@ -1794,11 +1796,15 @@ def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_downlo
     assert report.best is not None and report.best.service == "AMZN"
     assert (report.best.ladder_fit, report.best.ladder_step, report.best.track_error) == (True, 1, "")
     assert (report.best.height, report.best.codec, report.best.video_range) == (1080, "AVC", "SDR")
+    assert len(seen_options) == 2 and "range_" in seen_options[0] and "range_" not in seen_options[1]
+    seen_options.clear()
     req = movies.movie_request({}, MATRIX, "AMZN", "AMZN-603", sync.read_file(), downloads, fake.sync())
     dl = req.runtime_options()["options"]
     assert (dl["--quality"], dl["--vcodec"], dl["--range"]) == ([1080], ["AVC"], ["SDR"])
+    assert len(seen_options) == 2 and "range_" in seen_options[0] and "range_" not in seen_options[1]
 
     # 2. Multi-codec SDR ladder (rejects non-AVC codec list on first ask, falls back unfiltered)
+    seen_options.clear()
     multi_codec = {
         "name": "1080p",
         "steps": [
@@ -1809,10 +1815,18 @@ def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_downlo
     set_config(sync, quality_ladders=[multi_codec], settings={"quality_ladder": "1080p"})
     report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
     assert report.best is not None and report.best.ladder_fit is True and report.best.track_error == ""
+    assert (
+        len(seen_options) == 2 and seen_options[0].get("vcodec") == ["AVC", "HEVC"] and "vcodec" not in seen_options[1]
+    )
+    seen_options.clear()
     req = movies.movie_request({}, MATRIX, "AMZN", "AMZN-603", sync.read_file(), downloads, fake.sync())
     assert req.runtime_options()["options"]["--vcodec"] == ["AVC"]
+    assert (
+        len(seen_options) == 2 and seen_options[0].get("vcodec") == ["AVC", "HEVC"] and "vcodec" not in seen_options[1]
+    )
 
     # 3. Ladder rejecting SDR marks outside-ladder rather than surfacing an INVALID_INPUT error
+    seen_options.clear()
     hdr_only = {"name": "4K DV only", "steps": [{"codec": "HEVC", "range": "DV", "min": 2160, "max": 0}]}
     set_config(sync, quality_ladders=[hdr_only], settings={"quality_ladder": "4K DV only"})
     report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
@@ -1820,17 +1834,24 @@ def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_downlo
     assert report.matches[0].ladder_fit is False
     assert report.matches[0].track_error == "Outside quality ladder 4K DV only"
     assert (report.matches[0].height, report.matches[0].codec, report.matches[0].video_range) == (1080, "AVC", "SDR")
+    assert len(seen_options) == 2 and seen_options[0].get("vcodec") == ["HEVC"] and "vcodec" not in seen_options[1]
+    seen_options.clear()
     with pytest.raises(ValueError, match="None of the quality ladder 4K DV only's steps"):
         movies.movie_request({}, MATRIX, "AMZN", "AMZN-603", sync.read_file(), downloads, fake.sync())
+    assert len(seen_options) == 2 and seen_options[0].get("vcodec") == ["HEVC"] and "vcodec" not in seen_options[1]
 
     # 4. No active ladder (ANY_VIDEO fallback during both search and download preflight)
+    seen_options.clear()
     set_config(sync, quality_ladders=[up_to_1080], settings={"quality_ladder": ""})
     report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
     assert report.best is not None and report.best.track_error == ""
     assert (report.best.height, report.best.codec, report.best.video_range) == (1080, "AVC", "SDR")
+    assert len(seen_options) == 2 and "range_" in seen_options[0] and "range_" not in seen_options[1]
+    seen_options.clear()
     req = movies.movie_request({}, MATRIX, "AMZN", "AMZN-603", sync.read_file(), downloads, fake.sync())
     dl = req.runtime_options()["options"]
     assert (dl["--quality"], dl["--vcodec"], dl["--range"]) == ([1080], ["AVC"], ["SDR"])
+    assert len(seen_options) == 2 and "range_" in seen_options[0] and "range_" not in seen_options[1]
 
 
 def test_non_filter_invalid_input_propagates_after_single_unfiltered_retry(env):
