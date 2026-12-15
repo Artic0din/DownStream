@@ -155,6 +155,9 @@ def client_session_auth(session: Any) -> tuple[dict[str, str], list[dict[str, An
     """The service session headers and cookies a remote client may receive."""
     svc_session = session.service_instance.session
     headers = dict(svc_session.headers) if hasattr(svc_session, "headers") and svc_session.headers else {}
+    if not client_owns_login(session):
+        headers = {k: v for k, v in headers.items() if not service_catalogue.CONFIG_SECRET_KEY_RE.search(str(k))}
+        return headers, []
     cookies: list[dict[str, Any]] = []
     jar = svc_session.scoped_cookies() if isinstance(svc_session, RnetSession) else getattr(svc_session, "cookies", [])
     for cookie in jar:
@@ -168,10 +171,6 @@ def client_session_auth(session: Any) -> tuple[dict[str, str], list[dict[str, An
                     "secure": bool(getattr(cookie, "secure", False)),
                 }
             )
-    if not client_owns_login(session):
-        headers = {k: v for k, v in headers.items() if not service_catalogue.CONFIG_SECRET_KEY_RE.search(str(k))}
-    if not session.client_auth:
-        cookies = []
     return headers, cookies
 
 
