@@ -3,9 +3,11 @@
 import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, redraw, save, say, sheet, skeleton, state, svc,
   turn, unmark, when } from 'app';
 import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
-  queued, release, running, thisYear, unmonitored, weekday } from './series.js';
+  queued, release, running, thisYear, unmonitored, upcoming, weekday } from './series.js';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 
+// Out: aired and its release time gone (aired 07:00 but out 09:30 is still next, not missing)
+const due = (tvdb, e) => aired(e) && !upcoming(release(tvdb, e.airDateUtc));
 const later = r => `${weekday(r.date)}${thisYear(r.date) ? '' : ` ${r.date.getFullYear()}`} · ${esc(r.time)}`;
 // What the service lists, from a check's titles ({key: "S01E02"}, and the season of a page of its own): "Seasons 1–3 · 24 episodes"
 function listed(titles) {
@@ -378,7 +380,7 @@ async function seriesSettingsSheet(s, u, onSaved) {
 function detail(root, s, u, watch) {
   const sent = new Set(), where = home(s), openSeasons = new Set();
   let h = S.health[s.tvdbId], eps = null, err = '', cards = [], asked = 0, U = null, all = null, scan = null, ours = false, probeData = null;
-  const missing = () => unmonitored(s) ? [] : (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && aired(e));
+  const missing = () => unmonitored(s) ? [] : (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && due(s.tvdbId, e));
   const idle = () => missing().filter(e => !trail(e, cards, sent));
   const checked = p => p ? `<div><div>${listed(p.titles)}</div><div class="s">Checked ${when(p.checked)}</div></div>`
     : '<div><div>Listing</div><div class="s">Not checked yet</div></div>';
@@ -411,7 +413,7 @@ function detail(root, s, u, watch) {
     if (!nums.length) return fill(at('seasons'), '');
     const blocks = nums.map(n => {
       const list = eps.filter(e => e.seasonNumber === n), onDisk = list.filter(e => e.hasFile).length;
-      const missIds = list.filter(e => e.monitored && !e.hasFile && aired(e) && !trail(e, cards, sent)).map(e => e.id);
+      const missIds = list.filter(e => e.monitored && !e.hasFile && due(s.tvdbId, e) && !trail(e, cards, sent)).map(e => e.id);
       const isOpen = openSeasons.has(n), label = n ? `Season ${n}` : 'Specials';
       return `<div class="group"><button class="cell s-head" type="button" data-season-toggle="${n}" aria-expanded="${isOpen}" aria-controls="sp-${n}">
         <div><div class="t">${label} ${seasonQual(probeData, n)}</div><div class="s">${onDisk} of ${list.length} on disk</div></div>
@@ -458,7 +460,7 @@ function detail(root, s, u, watch) {
       : whole.errors ? 'Check incomplete' : 'No upgrades found');  // as Upgrades says it
   });
   const draw = () => {
-    const rows = missing(), e = eps && nextEp(eps), r = e && release(s.tvdbId, e.airDateUtc);
+    const rows = missing(), e = eps && nextEp(eps, s.tvdbId), r = e && release(s.tvdbId, e.airDateUtc);
     fill(at('missing'), unmonitored(s) ? '' : err ? `<div class="sec"><h2>Missing</h2></div><div class="group"><div class="inline-err">${ic('alert')}<span>${esc(err)}</span></div>
       <button class="cell go" type="button" data-again>Try Again</button></div>`
       : !eps ? `<div class="sec"><h2>Missing</h2></div>${skEps(3)}`
@@ -506,7 +508,7 @@ function detail(root, s, u, watch) {
     }
     if (t?.dataset.dlSeason != null) {
       const n = +t.dataset.dlSeason;
-      const ids = (eps || []).filter(x => x.seasonNumber === n && x.monitored && !x.hasFile && aired(x) && !trail(x, cards, sent)).map(x => x.id);
+      const ids = (eps || []).filter(x => x.seasonNumber === n && x.monitored && !x.hasFile && due(s.tvdbId, x) && !trail(x, cards, sent)).map(x => x.id);
       download([[ids, retry()]], t, sent, refresh);
     }
     if (t?.dataset.seasonToggle != null) {

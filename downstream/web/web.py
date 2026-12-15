@@ -1650,6 +1650,48 @@ def series_entry(s: dict) -> dict:
     }
 
 
+def utc_iso(at: datetime) -> str:
+    """An instant as Sonarr writes one: UTC, with Z."""
+    return at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def broadcast_next(config: dict, now: datetime, coordinator: JobCoordinator | None = None) -> dict[int, str | None]:
+    """Each series with its own schedule (main Sonarr): its next monitored episode's airing by that schedule, as Sonarr's
+    nextAiring reads, that is not out yet by its release time: one aired but out later (aired 07:00, out 09:30) is still
+    next, one to air but already out (out 09:00, airs 20:00) is not. The episodes before its first one keep Sonarr's
+    dates, as the sync takes them. A plan typed into config.yaml by hand that nobody can read: Sonarr's date."""
+    out: dict[int, str | None] = {}
+    with sonarr_sync.on_coordinator(coordinator):  # its zone and its config's Sonarr
+        for tvdb, show in (config.get("series") or {}).items():
+            try:  # one series at a time: one unreadable plan never stops the others
+                for serie, episodes, dates in sonarr_sync.broadcast_plans({"series": {tvdb: show}}):
+                    aired = sorted(
+                        (
+                            (at, e)
+                            for e in episodes
+                            if e.get("monitored", True)
+                            and (
+                                at := dates.get(e["id"])
+                                or (e.get("airDateUtc") and sonarr_sync.parse_time(e["airDateUtc"]))
+                            )
+                            # release_day 1 at most: out within days of airing, so older ones need no release slot
+                            and now - at < timedelta(days=3)
+                        ),
+                        key=lambda pair: pair[0],
+                    )
+                    out[serie["tvdbId"]] = next(
+                        (
+                            utc_iso(at)
+                            for at, e in aired
+                            if (sonarr_sync.release_slot(show, {**e, "airDateUtc": utc_iso(at)}) or at) > now
+                        ),
+                        None,
+                    )
+            except (ValueError, TypeError, AttributeError):  # wrong YAML types too
+                continue
+    return out
+
+
 page_cache: tuple[tuple, dict[str, str], str] = ((), {}, "")
 
 
@@ -1789,13 +1831,20 @@ async def state(request):
         raise web.HTTPBadGateway(text=sonarr_failure(e))
     cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
     authentication_entries = await _run_ui_sync(authentication_services, service_entries)
+    coord = _coordinator(request)
+    config = await asyncio.to_thread(read_config, coord)  # one read: the tiles' dates and the page's config agree
+    try:  # a series with its own schedule: its next airing by it, the day the sync releases from
+        scheduled = await asyncio.to_thread(broadcast_next, config, datetime.now(timezone.utc), coord)
+    except requests.RequestException:
+        scheduled = {}  # Sonarr's dates, as before
+    series = [{**s, "nextAiring": scheduled[s["tvdbId"]]} if s["tvdbId"] in scheduled else s for s in series]
     others, only_there = await asyncio.to_thread(sonarrs_of_series, {s["tvdbId"] for s in series})
     series = sorted(series + only_there, key=lambda s: s["title"].lower())
     return web.json_response(
         {
             "series": series,
             "health": {str(k): v for k, v in series_health(cards).items()},
-            "config": public_config(read_config()),
+            "config": public_config(config),
             "services": services,
             "service_names": names,
             "authentication": authentication_status(cards, authentication_entries, service_entries),
@@ -7806,6 +7855,12 @@ def on_sonarr(inst: dict | None, fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def on_coordinator(coord: JobCoordinator, fn, *args):
+    """fn in a worker thread, for that coordinator: its zone, config and caches are the thread's own."""
+    with sonarr_sync.on_coordinator(coord):
+        return fn(*args)
+
+
 def event_queue(coord: JobCoordinator) -> sonarr_events.EventQueue:
     return sonarr_events.EventQueue(coord.data_dir())
 
@@ -8140,10 +8195,26 @@ async def episodes(request):
     except requests.RequestException as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else ""))
     combined = {}
+    coord = _coordinator(request)
+    config = await asyncio.to_thread(read_config, coord)
+    # a series with its own schedule: its episodes dated by it, as the Schedule and the sync date them
+    scheduled = {t: s for t, s in (config.get("series") or {}).items() if s.get("service") and s.get("broadcast")}
+    dates: dict[int, datetime] = {}
+    if scheduled:
+        try:
+            library = await asyncio.to_thread(on_sonarr, inst, sonarr_sync.sonarr_series, set(scheduled))
+        except requests.RequestException:
+            library = {}  # Sonarr's dates, as before
+        if show := next(
+            (scheduled[t] for t, s in library.items() if t in scheduled and str(s["id"]) == series_id), None
+        ):
+            try:  # its zone
+                dates = await asyncio.to_thread(on_coordinator, coord, sonarr_sync.broadcast_dates, show, eps)
+            except (ValueError, TypeError, AttributeError):
+                dates = {}  # a plan typed into config.yaml by hand that nobody can read: Sonarr's dates
     if tvdb := request.query.get("tvdb"):
         if not re.fullmatch(r"[0-9]{1,10}", tvdb):
             raise web.HTTPBadRequest(text="Invalid TVDB ID")
-        config = await asyncio.to_thread(read_config, _coordinator(request))
         show = (config.get("series") or {}).get(int(tvdb)) or {}
         for e in eps:
             season = e["seasonNumber"]
@@ -8170,6 +8241,7 @@ async def episodes(request):
                         "runtime",
                     )
                 },
+                **({"airDateUtc": utc_iso(dates[e["id"]])} if e["id"] in dates else {}),
                 **({"combined": combined[e["id"]]} if e["id"] in combined else {}),
                 "still": next(
                     (i.get("remoteUrl") for i in e.get("images") or [] if i.get("coverType") == "screenshot"),

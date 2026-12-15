@@ -17,12 +17,12 @@ export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => d.toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 export const thisYear = d => d.getFullYear() === new Date().getFullYear();
 export const weekday = d => `${day(d, { weekday: 'short' })} ${day(d, { day: 'numeric', month: 'short' })}`;
-// Zone tz's clock at instant t (ms), to the minute, as ms read as UTC; a zone this browser lacks throws a RangeError
+// Zone tz's clock at instant t (ms), to the minute, as ms read as UTC; a zone this browser lacks throws
 const wall = (t, tz) => { const c = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric',
   month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }).formatToParts(t).filter(p => p.type !== 'literal').map(p => [p.type, +p.value]));
   return Date.UTC(c.year, c.month - 1, c.day, c.hour, c.minute); };
-// The instant zone tz's clock reads w (ms read as UTC). A time a clock change skips or repeats takes the offset before it,
-// as Python's fold=0 does in sync.py release_slot: w is before the change while w less the larger offset still is
+// The instant zone tz's clock reads w (read as UTC). A time a clock change skips or repeats takes the offset before it,
+// as Python's fold=0 does in release_slot: w is before the change while w less the larger offset still is
 export function zoned(w, tz) {
   const off = t => wall(t, tz) - t, before = off(w - 864e5), after = off(w + 864e5);
   return new Date(w - (off(w - Math.max(before, after)) === before ? before : after));
@@ -45,7 +45,7 @@ function soon({ date, time }) {
   if (n >= 0 && n <= 6) return `${n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : day(date, { weekday: 'short' })} ${time}`;
   return thisYear(date) ? weekday(date) : day(date);
 }
-export const nextEp = eps => eps.filter(e => e.seasonNumber > 0 && e.airDateUtc && !aired(e)).sort((a, b) => a.airDateUtc.localeCompare(b.airDateUtc))[0];
+export const nextEp = (eps, t) => eps.filter(e => e.seasonNumber > 0 && upcoming(release(t, e.airDateUtc))).sort((a, b) => a.airDateUtc.localeCompare(b.airDateUtc))[0];
 export const home = s => s.id != null ? { id: s.id, sonarr: '' } : { id: S.sonarrs_of[s.tvdbId][0].id, sonarr: S.sonarrs_of[s.tvdbId][0].name };
 export function episodesOf(s) {
   const { id, sonarr } = home(s);
@@ -206,7 +206,7 @@ export function render(root) {
     if (p?.kind === 'next' && (nextOf?.tvdb !== p.s.tvdbId || nextOf.at !== p.s.nextAiring)) {
       const mine = nextOf = { tvdb: p.s.tvdbId, at: p.s.nextAiring };
       episodesOf(p.s).then(eps => {
-        mine.e = nextEp(eps);
+        mine.e = nextEp(eps, mine.tvdb);
         if (nextOf === mine) redraw();
       }, () => {});
     }
