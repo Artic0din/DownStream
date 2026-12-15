@@ -341,6 +341,33 @@ class MovieCandidate:
             self.service,
         )
 
+    def rank_for(self, priority: dict[str, int], *, has_ladder: bool) -> tuple:
+        """Best first: ladder step, then settings.service_priority at the same step, then picture."""
+        if not priority:
+            return self.rank
+        prio = priority.get(self.service, len(priority))
+        if has_ladder:
+            return (
+                not self.ladder_fit,
+                9999 if self.ladder_step is None else self.ladder_step,
+                bool(self.track_error),
+                prio,
+                -self.height,
+                -RANGE_RANK.get(self.video_range, 0),
+                -self.bitrate,
+                self.service,
+            )
+        return (
+            not self.ladder_fit,
+            9999,
+            bool(self.track_error),
+            -self.height,
+            -RANGE_RANK.get(self.video_range, 0),
+            -self.bitrate,
+            prio,
+            self.service,
+        )
+
     def to_public(self) -> dict:
         public = asdict(self)
         return {**public, "title": public.pop("title_id"), "quality": self.quality_label}
@@ -472,6 +499,13 @@ def search_services(
     return matches, failures
 
 
+def service_priority_map(config: dict) -> dict[str, int]:
+    """Global service priority positions from settings.service_priority, when configured."""
+    raw = (config.get("settings") or {}).get("service_priority") or ()
+    order = [str(tag) for tag in raw if isinstance(tag, str) and tag]
+    return {tag: i for i, tag in enumerate(dict.fromkeys(order))}
+
+
 def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchReport:
     """The movie looked for on every service set up, the matches best first, kept for the page. movie: Radarr's, when
     it was just read."""
@@ -480,12 +514,13 @@ def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchR
         config = sonarr_sync.read_file(coord)
         entry = movie_entries(config).get(tmdb) or {}
         ladder = movie_ladder(entry, config)
+        priority = service_priority_map(config)
         services = configured_services(config, coord)
         matches, failures = search_services(services, entry, movie, config, ladder, coord)
         report = MovieSearchReport(
             tmdb_id=tmdb,
             searched=tuple(services),
-            matches=tuple(sorted(matches, key=lambda m: m.rank)),
+            matches=tuple(sorted(matches, key=lambda m: m.rank_for(priority, has_ladder=bool(ladder)))),
             failures=tuple(failures),
             ladder_name=ladder["name"] if ladder else "",
             searched_at=time.time(),

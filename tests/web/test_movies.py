@@ -335,6 +335,26 @@ def test_the_matches_are_ranked_by_the_ladders_steps_before_their_picture(env):
     assert report["ladder_name"] == "4K first"
 
 
+def test_global_service_priority_breaks_same_ladder_step_ties_without_outranking_higher_step(env):
+    sync, movies, _, fake, _ = env
+    set_config(
+        sync,
+        quality_ladders=[LADDER],
+        settings={"quality_ladder": "4K first", "service_priority": ["BB", "DD"]},
+    )
+    on_services(
+        fake,
+        {
+            "AA": [video(2160, "DV", 24000)],  # step 1 beats prioritized services at step 2
+            "BB": [video(1080, "SDR", 4000)],  # step 2, priority 0 beats DD at step 2 despite lower bitrate
+            "DD": [video(1080, "SDR", 9000)],  # step 2, priority 1
+            "CC": [video(1080, "SDR", 12000)],  # step 2, unlisted priority comes after BB and DD
+        },
+    )
+    matches = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX).matches
+    assert [m.service for m in matches] == ["AA", "BB", "DD", "CC"]
+
+
 def test_without_a_ladder_the_better_picture_comes_first_resolution_then_range_then_bitrate(env):
     sync, movies, _, fake, _ = env
     on_services(
