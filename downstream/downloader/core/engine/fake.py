@@ -320,6 +320,42 @@ class FakeJobs:
             del self.jobs[jid]
         return len(finished)
 
+    async def retry(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> JobStarted:
+        res = self._core.record("jobs.retry", job_id, policy=policy)
+        if res is not _UNSET:
+            return res
+        if job_id not in self.jobs:
+            raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+        job = self.jobs[job_id]
+        if policy is not None and job.get("owner_key") is not None and job["owner_key"] != policy.owner_key:
+            raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+        if job.get("status") not in ("completed", "failed", "cancelled"):
+            raise EngineError(
+                APIErrorCode.CONFLICT,
+                "Only completed, failed, or cancelled jobs can be retried",
+                details={"job_id": job_id, "status": job.get("status")},
+            )
+        self._seq += 1
+        new_id = f"fake-job-{self._seq}"
+        created = datetime.now(UTC).isoformat()
+        retried: dict[str, Any] = {
+            "job_id": new_id,
+            "service": job["service"],
+            "title_id": job["title_id"],
+            "status": "queued",
+            "created_time": created,
+            "parameters": dict(job.get("parameters") or {}),
+        }
+        if "owner_key" in job:
+            retried["owner_key"] = job["owner_key"]
+        self.jobs[new_id] = retried
+        return JobStarted(job_id=new_id, status="queued", created_time=created)
+
 
 class FakeAuth:
     """In-memory AuthOperations adapter."""

@@ -483,6 +483,13 @@ class JobOperations(Protocol):
         policy: KeyPolicy | None = None,
     ) -> int: ...
 
+    async def retry(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> JobStarted: ...
+
 
 class AuthOperations(Protocol):
     async def list_profiles(

@@ -300,6 +300,23 @@ class _RemoteJobs:
         data = await self._client._request_json("POST", "/api/download/jobs/clear-finished")
         return int(data.get("removed") or 0)
 
+    async def retry(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> JobStarted:
+        data = await self._client._request_json(
+            "POST",
+            f"/api/download/jobs/{quote(job_id, safe='')}/retry",
+            json_body={},
+        )
+        return JobStarted(
+            job_id=str(data.get("job_id") or ""),
+            status=str(data.get("status") or ""),
+            created_time=str(data.get("created_time") or ""),
+        )
+
 
 class _RemoteAuth:
     def __init__(self, client: RemoteWorkerEngine) -> None:

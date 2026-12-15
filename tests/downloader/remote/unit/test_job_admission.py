@@ -163,3 +163,109 @@ def test_a_retry_refused_by_admission_queues_no_job(server, monkeypatch):
         asyncio.run(handlers.retry_download_job_handler("j0"))
     assert ei.value.error_code is APIErrorCode.INVALID_PARAMETERS
     assert created == []
+
+
+def test_http_retry_routes_through_injected_app_engine():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from downstream.downloader.core.engine.fake import FakeEngine
+    from downstream.server import create_app
+
+    async def noop(*_args):
+        return None
+
+    async def exercise():
+        app = create_app(
+            ui_routes=(),
+            v1_routes=(),
+            ui_middlewares=(),
+            v1_middlewares=(),
+            ui_security_headers=noop,
+            serve_cfg={},
+            no_key=True,
+            enable_docs=False,
+            engine=FakeEngine(services=[{"tag": "INJECTED", "name": "Injected"}]),
+        )
+        async with TestClient(TestServer(app)) as client:
+            started = await client.post("/api/download", json={"service": "INJECTED", "title_id": "film"})
+            assert started.status == 202
+            job_id = (await started.json())["job_id"]
+
+            active_retry = await client.post(f"/api/download/jobs/{job_id}/retry", json={})
+            assert active_retry.status == 409
+            assert (await active_retry.json())["error_code"] == APIErrorCode.CONFLICT.value
+
+            cancelled = await client.delete(f"/api/download/jobs/{job_id}")
+            assert cancelled.status == 200
+            detail = await client.get(f"/api/download/jobs/{job_id}")
+            assert detail.status == 200
+            assert (await detail.json())["status"] == "cancelled"
+
+            retried = await client.post(f"/api/download/jobs/{job_id}/retry", json={})
+            assert retried.status == 202
+            retried_body = await retried.json()
+            assert retried_body["job_id"] != job_id
+            assert retried_body["status"] == "queued"
+
+            retried_detail = await client.get(f"/api/download/jobs/{retried_body['job_id']}")
+            assert retried_detail.status == 200
+            assert (await retried_detail.json())["title_id"] == "film"
+
+            missing = await client.post("/api/download/jobs/missing/retry", json={})
+            assert missing.status == 404
+            assert (await missing.json())["error_code"] == APIErrorCode.JOB_NOT_FOUND.value
+
+    asyncio.run(exercise())
+
+
+def test_embedded_engine_jobs_retry_enforces_status_ownership_and_current_defaults(server, monkeypatch):
+    from datetime import datetime
+
+    from downstream.downloader.core.api import download_manager as dm
+    from downstream.downloader.core.api.key_policy import KeyPolicy
+    from downstream.downloader.core.engine.embedded import EmbeddedEngine
+
+    spec = admit({"lang": ["en"]})
+    created = []
+    job = SimpleNamespace(
+        service=spec.service,
+        title_id=spec.title_id,
+        parameters=spec.params,
+        status=dm.JobStatus.FAILED,
+        owner_key="owner-a",
+    )
+
+    async def start_workers():
+        return None
+
+    manager = SimpleNamespace(
+        get_job=lambda job_id: job if job_id == "j1" else None,
+        start_workers=start_workers,
+        create_job=lambda svc, title_id, owner_key=None, **params: (
+            created.append((svc, title_id, owner_key, params))
+            or SimpleNamespace(job_id="j2", status=dm.JobStatus.QUEUED, created_time=datetime.now())
+        ),
+    )
+    monkeypatch.setattr(dm, "get_download_manager", lambda: manager)
+    monkeypatch.setattr(handlers.config, "serve", {"workers": 7})
+
+    engine = EmbeddedEngine()
+    serve_users = {"users": {"owner-a": {"server_cdm": True}, "owner-b": {"server_cdm": True}}}
+    owner_policy = KeyPolicy.of("owner-a", serve=serve_users)
+    other_policy = KeyPolicy.of("owner-b", serve=serve_users)
+
+    started = asyncio.run(engine.jobs.retry("j1", policy=owner_policy))
+    assert (started.job_id, started.status) == ("j2", "queued")
+    assert len(created) == 1
+    assert created[0][2] == "owner-a"
+    assert created[0][3]["workers"] == 7
+    assert created[0][3]["lang"] == ["en"]
+
+    with pytest.raises(APIError) as unowned:
+        asyncio.run(engine.jobs.retry("j1", policy=other_policy))
+    assert unowned.value.error_code is APIErrorCode.JOB_NOT_FOUND
+
+    job.status = dm.JobStatus.QUEUED
+    with pytest.raises(APIError) as non_terminal:
+        asyncio.run(engine.jobs.retry("j1", policy=owner_policy))
+    assert non_terminal.value.error_code is APIErrorCode.CONFLICT
