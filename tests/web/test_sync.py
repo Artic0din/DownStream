@@ -13214,6 +13214,56 @@ def test_sonarr_multipart_failed_partial_download_clears_folder_for_retry(tmp_pa
     assert len(commands()) == 1
 
 
+@responses.activate
+def test_sonarr_resumed_failed_multipart_clears_folder_for_retry(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {111: {"service": "RTLP", "title": "show-1", "parts": 2}},
+    }
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def failed_observe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "Show.S02E05.Part.1.mkv").touch()
+        return {"status": "failed", "service": "RTLP", "error_message": "Part 2 failed"}
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", failed_observe)
+    sync.set_engine(fake.sync())
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+    assert not out.exists()
+    assert store.get_job(batch).state == "failed"
+
+    def retry_two_parts(payload, run=None):
+        out.mkdir(parents=True, exist_ok=True)
+        paths = [out / "Show.S02E05.Part.1.mkv", out / "Show.S02E05.Part.2.mkv"]
+        for path in paths:
+            path.touch()
+        return [str(path) for path in paths]
+
+    monkeypatch.setattr(sync, "run_job_retrying", retry_two_parts)
+    sonarr_sees_folder()
+    sonarr_imports()
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual")
+    assert len(commands()) == 1
+
+
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
     from downstream.web import jobs
 

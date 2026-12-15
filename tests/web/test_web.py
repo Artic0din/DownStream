@@ -20554,6 +20554,25 @@ def test_launch_audio_fallback_cleanup_preserves_newer_reservation_after_handoff
     assert batch not in coord.reserved_starts
 
 
+def test_start_audio_pass_thread_start_failure_does_not_deadlock(tmp_path, monkeypatch):
+    web = review_download_setup(tmp_path, monkeypatch)
+    coord = web.sonarr_sync.COORDINATOR
+    batch = "20261021-121245-audio2"
+
+    class FailingAudioThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr("downstream.web.coordinator.threading.Thread", FailingAudioThread)
+    with coord.jobs_lock, pytest.raises(RuntimeError, match="thread start failed"):
+        web.start_audio_pass([1], "en", batch=batch, anyway=True, coordinator=coord)
+    assert batch not in coord.audio_passes
+    assert batch not in coord.running_jobs
+
+
 def test_audio_add_retained_attempt_pauses_when_library_file_unavailable(tmp_path, monkeypatch):
     from pathlib import Path
     from downstream.web import jobs

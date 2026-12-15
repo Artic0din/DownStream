@@ -2314,3 +2314,25 @@ def test_thread_constructor_failure_and_audio_handoff_handle_rollback(tmp_path: 
     assert "batch-audio" in coord.reserved_starts
     newer_slot.release()
     assert "batch-audio" not in coord.reserved_starts
+
+    # Stale reservation passed to start_sync_worker must not release a newer replacement reservation on startup failure.
+    slot1 = coord.claim_launch_slot("batch-stale")
+    assert slot1 is not None
+    slot1.release()
+    slot2 = coord.claim_launch_slot("batch-stale")
+    assert slot2 is not None and "batch-stale" in coord.reserved_starts
+
+    class FailingStartThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("thread limit reached")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("downstream.web.coordinator.threading.Thread", FailingStartThread)
+        with pytest.raises(RuntimeError, match="thread limit"):
+            coord.start_sync_worker("batch-stale", lambda: None, reservation=slot1)
+    assert "batch-stale" in coord.reserved_starts
+    slot2.release()
+    assert "batch-stale" not in coord.reserved_starts

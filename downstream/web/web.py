@@ -4123,9 +4123,8 @@ def start_audio_pass(
     try:
         audio.thread.start()
     except Exception:
-        with active.jobs_lock:
-            if passes.get(batch) is audio:
-                release()
+        if passes.get(batch) is audio:
+            release()
         raise
     return audio.thread
 
@@ -4157,6 +4156,7 @@ def launch_audio_fallback(
                 audio=audio,
                 batch=batch,
                 reserved_start=batch if has_reserved else None,
+                reserved_slot=slot,
                 after=after,
                 **coord_kw,
             )
@@ -7560,6 +7560,7 @@ def run_sync(
     *,
     after: threading.Thread | None = None,
     reserved_start: str | None = None,
+    reserved_slot: StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> threading.Thread | jobs.Refused | None:
     """A sync in the background: every missing episode, or the ones given. Each episode has
@@ -7660,7 +7661,12 @@ def run_sync(
                 last_sync = now_ts
                 clear_sonarr_series_cache()
 
-    thread = active.start_sync_worker(batch, work, whole_sync=episode_ids is None)
+    thread = active.start_sync_worker(
+        batch,
+        work,
+        whole_sync=episode_ids is None,
+        reservation=reserved_slot,
+    )
     if is_default and COORDINATOR is not active:
         COORDINATOR.track_sync_thread(thread, whole_sync=episode_ids is None)
     return thread
@@ -15175,6 +15181,7 @@ def launch_durable_records(
                         **coord_kw,
                     )
                 else:
+                    slot_kw = {"reserved_slot": slot} if slot is not None else {}
                     started = run_sync(
                         ids,
                         replace=group.get("replace") is True,
@@ -15185,6 +15192,7 @@ def launch_durable_records(
                         proxy=group.get("proxy") or "",
                         video=group.get("video"),
                         audio=group.get("audio") or "",
+                        **slot_kw,
                         **extra_kw,
                         **coord_kw,
                     )

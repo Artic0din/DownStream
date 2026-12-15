@@ -3940,6 +3940,8 @@ def follow_job(
         time.sleep(poll)
     if work is not None:
         work_claimed.pop(work, None)
+    if run:
+        _record_reported_job(run, job)
     if status != "completed":
         if isinstance(run, EpisodeRun):
             run.ended_attempt = job_id
@@ -3984,22 +3986,6 @@ def follow_job(
             run.card.pop("effective_no_mux", None)
         if isinstance(params, dict) and isinstance(params.get("output_dir"), str) and params["output_dir"]:
             run.card["reported_output_dir"] = params["output_dir"]
-        wanted = params.get("wanted") if isinstance(params, dict) else None
-        if isinstance(wanted, (list, tuple)):
-            reported_wanted = [w for w in wanted if isinstance(w, str) and w]
-        elif isinstance(wanted, str) and wanted.strip():
-            reported_wanted = [wanted.strip()]
-        else:
-            reported_wanted = []
-        if reported_wanted:
-            run.card["reported_wanted"] = reported_wanted
-        else:
-            run.card.pop("reported_wanted", None)
-        reported_service = job.get("service")
-        if isinstance(reported_service, str) and reported_service:
-            run.card["reported_service"] = reported_service
-        else:
-            run.card.pop("reported_service", None)
     if run and (made := codec_in(" ".join(Path(f).name for f in files))):  # the codec it came in, over the one asked
         run.card["tracks"] = [
             {
@@ -4162,6 +4148,55 @@ def reconcile_unconfirmed_pause(run: EpisodeRun, batch: str) -> str | None:
     if current_child.state in jobs.TERMINAL_CHILD_STATES:
         raise JobFailed("Stopped before it started", "cancelled")
     return current_child.attempt_job_id
+
+
+def _record_reported_job(run: object, job: Mapping[str, object]) -> None:
+    """Record the downloader job's service and wanted selector on ``run.card``."""
+    card = getattr(run, "card", None)
+    if not isinstance(card, dict):
+        return
+    params = job.get("parameters")
+    wanted = params.get("wanted") if isinstance(params, dict) else None
+    if isinstance(wanted, (list, tuple)):
+        reported_wanted = [w for w in wanted if isinstance(w, str) and w]
+    elif isinstance(wanted, str) and wanted.strip():
+        reported_wanted = [wanted.strip()]
+    else:
+        reported_wanted = []
+    if reported_wanted:
+        card["reported_wanted"] = reported_wanted
+    else:
+        card.pop("reported_wanted", None)
+    reported_service = job.get("service")
+    if isinstance(reported_service, str) and reported_service:
+        card["reported_service"] = reported_service
+    else:
+        card.pop("reported_service", None)
+
+
+def _resumed_output_target(show: dict, service_sxxeyy: str, card: Mapping[str, object]) -> tuple[dict, str, str]:
+    """Return ``(show, selector, service)`` recorded for a resumed attempt, or fall back to primary."""
+    reported_wanted = card.get("reported_wanted")
+    resumed_selector = (
+        reported_wanted[0]
+        if isinstance(reported_wanted, list) and reported_wanted and isinstance(reported_wanted[0], str)
+        else service_sxxeyy
+    )
+    reported_service = card.get("reported_service")
+    if (
+        isinstance(reported_service, str)
+        and reported_service
+        and reported_service != show.get("service")
+        and (alt := fallback_show(show))
+        and alt.get("service") == reported_service
+    ):
+        resumed_show = alt
+    else:
+        resumed_show = show
+    resumed_service = (
+        reported_service if isinstance(reported_service, str) and reported_service else resumed_show["service"]
+    )
+    return resumed_show, resumed_selector, resumed_service
 
 
 def run_job_retrying(
@@ -9630,27 +9665,8 @@ def _run_episodes_in_context(
                     )
                     outcome = resume_durable_attempt(run, batch, durable, existing_backend)
                     if outcome == "downloaded":
-                        reported_wanted = run.card.get("reported_wanted")
-                        resumed_selector = (
-                            reported_wanted[0]
-                            if isinstance(reported_wanted, list) and reported_wanted
-                            else service_sxxeyy
-                        )
-                        reported_service = run.card.get("reported_service")
-                        if (
-                            isinstance(reported_service, str)
-                            and reported_service
-                            and reported_service != show.get("service")
-                            and (alt := fallback_show(show))
-                            and alt.get("service") == reported_service
-                        ):
-                            resumed_show = alt
-                        else:
-                            resumed_show = show
-                        resumed_service = (
-                            reported_service
-                            if isinstance(reported_service, str) and reported_service
-                            else resumed_show["service"]
+                        resumed_show, resumed_selector, resumed_service = _resumed_output_target(
+                            show, service_sxxeyy, run.card
                         )
                         output_state = inspect_episode_output(
                             resumed_show, resumed_selector, out, run.card.get("already_present")
@@ -9674,6 +9690,15 @@ def _run_episodes_in_context(
                             shutil.rmtree(out, ignore_errors=True)
                             run.say(f"{label}: not on {resumed_service} yet{output_state.missing_suffix}")
                             run.finish("unavailable", f"Not on {resumed_service} yet{output_state.missing_suffix}")
+                    elif outcome == "finished" and run.card.get("outcome") == "failed":
+                        resumed_show, resumed_selector, _ = _resumed_output_target(show, service_sxxeyy, run.card)
+                        if (
+                            inspect_episode_output(
+                                resumed_show, resumed_selector, out, run.card.get("already_present")
+                            ).status
+                            == "incomplete"
+                        ):
+                            shutil.rmtree(out, ignore_errors=True)
                     if outcome != "submit":
                         continue
                     if out.exists() and not videos_in(out):

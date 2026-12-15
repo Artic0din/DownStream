@@ -115,7 +115,7 @@ def is_unusable_yaml_proxy(value: object) -> bool:
     if value is None or isinstance(value, bool):
         return True
     text = str(value).strip()
-    if not text:
+    if not text or text == "***":
         return True
     try:
         parsed = urlparse(text)

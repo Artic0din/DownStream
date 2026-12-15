@@ -263,6 +263,19 @@ def test_fake_engine_retry_enforces_and_assigns_caller_ownership():
             job_id = (await started.json())["job_id"]
             assert fake._jobs.jobs[job_id]["owner_key"] == "owner-a"
 
+            list_a = await client.get("/api/download/jobs", headers=headers_a)
+            assert list_a.status == 200
+            assert all("owner_key" not in entry for entry in (await list_a.json())["jobs"])
+            detail_a = await client.get(f"/api/download/jobs/{job_id}", headers=headers_a)
+            assert detail_a.status == 200
+            assert "owner_key" not in (await detail_a.json())
+
+            list_b = await client.get("/api/download/jobs", headers=headers_b)
+            assert list_b.status == 200
+            assert [entry["job_id"] for entry in (await list_b.json())["jobs"]] == ["ownerless-1"]
+            assert (await client.get(f"/api/download/jobs/{job_id}", headers=headers_b)).status == 404
+            assert (await client.delete(f"/api/download/jobs/{job_id}", headers=headers_b)).status == 404
+
             cancelled = await client.delete(f"/api/download/jobs/{job_id}", headers=headers_a)
             assert cancelled.status == 200
 

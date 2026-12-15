@@ -975,6 +975,7 @@ def test_options_resolve_dl_params_and_merge_flag_layers():
         True,
         "",
         "   ",
+        "***",
         "http://***@masked:3128",
         "http://:8080",
         "http://p:bad",

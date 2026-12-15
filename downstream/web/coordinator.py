@@ -838,13 +838,16 @@ class JobCoordinator:
         target: Callable[[], None],
         *,
         whole_sync: bool = False,
+        reservation: StartReservation | None = None,
     ) -> threading.Thread:
         """Launch a sync worker thread, adopting any start reservation and releasing it on failure or exit."""
         worker_reservation: StartReservation | None = None
         if batch:
             with self.capacity_lock:
-                self._adopt_reservation_locked(batch)
-                if batch in self.reserved_starts:
+                if reservation is not None:
+                    if reservation._active and self._active_reservations.get(batch) is reservation:
+                        worker_reservation = self._claim_reservation_locked(batch)
+                elif batch in self.reserved_starts:
                     worker_reservation = self._claim_reservation_locked(batch)
 
         def run() -> None:
