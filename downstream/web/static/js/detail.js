@@ -704,18 +704,25 @@ function bestVideo(seasons) {
 function availBlock(s, A, st) {
   const attached = new Set(st.sources.map(x => x.service));
   const shown = A && !(A instanceof Error) ? (A.services || []).filter(r => ['found', 'needs_auth', 'error'].includes(r.status)) : [];
+  const refBtn = (tag, name, retry = false) => {
+    const busySvc = st.refreshSvc === tag || st.svcQueue.includes(tag), lbl = `${retry ? 'Retry' : 'Refresh'} ${name}`;
+    const body = busySvc ? `<span class="spin" aria-hidden="true"></span>${retry ? 'Retry' : ''}` : retry ? 'Retry' : ic('sync');
+    return `<button type="button" class="${retry ? 'btn sm' : 'icon-btn'}" data-refresh-svc="${esc(tag)}" aria-label="${esc(lbl)}"${
+      busySvc ? ' aria-busy="true" disabled' : ''}>${body}</button>`;
+  };
   const row = r => {
-    const tag = r.service, name = r.name || svc(tag);
+    const tag = r.service, name = r.name || svc(tag), err = st.rowErr[tag] || (r.status === 'found' && r.error) || '';
+    const errLine = err ? `<div class="s bad">${esc(err)}</div>` : '';
     if (r.status === 'needs_auth') return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
-      <div><div class="t">${esc(name)}</div><div class="s">Sign in required</div></div><span class="trail"><a class="btn sm" data-signin
+      <div><div class="t">${esc(name)}</div><div class="s">Sign in required</div>${errLine}</div><span class="trail">${refBtn(tag, name)}<a class="btn sm" data-signin
       href="#/services?signin=${encodeURIComponent(tag)}&return=${encodeURIComponent(`#/series/${s.tvdbId}/setup`)}">Sign In</a></span></div>`;
     if (r.status === 'error') return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
-      <div><div class="t">${esc(name)}</div><div class="s bad">${esc(r.error || 'Check failed')}</div></div><span></span></div>`;
+      <div><div class="t">${esc(name)}</div><div class="s bad">${esc(err || r.error || 'Check failed')}</div></div><span class="trail">${refBtn(tag, name, true)}</span></div>`;
     const on = attached.has(tag), sub = [seasonRange(Object.keys(r.seasons || {})), bestVideo(r.seasons)].filter(Boolean).join(' · ');
     return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span><div><div class="t">${esc(name)}${
-      r.label ? ` <span class="qpill">${esc(r.label)}</span>` : ''}</div><div class="s">${esc(sub)}</div></div><span class="trail"><button type="button"
-      class="btn sm" data-toggle-src="${esc(tag)}" data-url="${esc(r.url || '')}" aria-pressed="${on}" aria-label="${on ? 'Added' : 'Add'} ${esc(name)}">${
-      on ? `${ic('check')}Added` : 'Add'}</button></span></div>`;
+      r.label ? ` <span class="qpill">${esc(r.label)}</span>` : ''}</div><div class="s">${esc(sub)}</div>${errLine}</div><span class="trail">${refBtn(tag, name)}<button
+      type="button" class="btn sm" data-toggle-src="${esc(tag)}" data-url="${esc(r.url || '')}" aria-pressed="${on}" aria-label="${on ? 'Added' : 'Add'} ${
+      esc(name)}">${on ? `${ic('check')}Added` : 'Add'}</button></span></div>`;
   };
   const rows = !A ? `${'<div class="cell" aria-hidden="true"><div><i class="sk"></i><i class="sk"></i></div></div>'.repeat(2)}
     <span class="sr" role="status">Checking configured services</span>`
@@ -763,7 +770,7 @@ function setUp(root, s, u) {
       && (u.fallback.service !== u.service || u.fallback.title !== u.title) ? [pickSrc(u.fallback)] : [])] : [];
   const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, sources: initSources,
     priority: [...(u?.service_priority || [])], results: null, probe: null, numbering: '', map: '', avail: null,
-    prioDirty: false, srcDirty: false };
+    refreshSvc: '', svcQueue: [], rowErr: {}, prioPending: false, prioDirty: false, srcDirty: false };
   const kept = `ds:setup:${s.tvdbId}`;  // the form as it was when Sign In left for Services, which returns here
   try {
     const b = JSON.parse(sessionStorage.getItem(kept));
@@ -782,7 +789,7 @@ function setUp(root, s, u) {
   const dropMap = x => Object.fromEntries(Object.entries(x).filter(([k]) => k !== 'season_map'));
   // Another page or service: the old one's season map is not its, in a check as in a save (a check suggests the new one's)
   const moved = () => (st.service !== u?.service || st.title.trim() !== u?.title) && { season_map: {} };
-  const idle = () => !root.querySelector('[aria-busy="true"]');  // one at a time: a check and a search would answer over each other
+  const idle = () => !root.querySelector('[data-match] [aria-busy="true"]');  // one at a time: a check and a search would answer over each other
   // The sign-in its service waits on, or '': this server's own downloader's (a bare tag), which searches and checks; a worker's signs in on its machine
   const signIn = () => S.authentication?.[st.service]?.needs_user_action ? st.service : '';
   const on = () => esc(svc(st.service)), sec = (id, h) => `<div class="sec"><h2 id="${id}">${h}</h2></div>`;
@@ -806,18 +813,43 @@ function setUp(root, s, u) {
     plan.hidden = !html;
     fill(plan, html);
   };
-  let looks = 0;  // the latest lookup wins: one asked again (Try Again, Refresh, priority reorder) answers over an older one
-  const look = (refresh = false, preview = false) => {
+  let looks = 0;  // the latest lookup wins: row refreshes serialize through svcQueue so concurrent clicks never drop updates
+  const look = (refresh = false, preview = false, service = '') => {
+    if (service && st.refreshSvc) {
+      if (st.refreshSvc !== service && !st.svcQueue.includes(service)) st.svcQueue.push(service), drawAvail();
+      return;
+    }
+    if (preview && st.refreshSvc) { st.prioPending = true; return; }
     const mine = ++looks, qs = new URLSearchParams();
     if (refresh) qs.set('refresh', '1');
+    if (service) qs.set('service', service);
     if (preview || st.prioDirty) qs.set('priority', st.priority.join(','));
-    if (!preview) { st.avail = null; drawAvail(); }
+    if (!service && !preview) st.svcQueue = [], st.rowErr = {}, st.prioPending = false, st.avail = null;
+    if (service) delete st.rowErr[service];
+    st.refreshSvc = service;
+    if (!preview) drawAvail();
     const base = `/api/series/${s.tvdbId}/availability`;
     api(String(qs) ? `${base}?${qs}` : base).catch(e => e).then(A => {
       if (mine !== looks || !root.isConnected) return;
-      st.avail = A;
+      st.refreshSvc = '';
+      if (A instanceof Error) {
+        if (service) st.rowErr[service] = A.message;
+        else st.avail = A;
+        say(A.message);
+      } else {
+        const prev = service && st.avail && !(st.avail instanceof Error) ? (st.avail.services || []).find(r => r.service === service) : null;
+        const next = service ? (A?.services || []).find(r => r.service === service) : null;
+        if (service && prev?.status === 'found' && next?.status === 'error') {
+          st.rowErr[service] = next.error || 'Check failed';
+          say(st.rowErr[service]);
+        } else {
+          st.avail = A;
+          if (service && next?.status === 'found' && next.error) st.rowErr[service] = next.error, say(next.error);
+        }
+      }
       drawAvail();
-      if (A instanceof Error) say(A.message);
+      if (st.svcQueue.length) look(false, false, st.svcQueue.shift());
+      else if (st.prioPending) st.prioPending = false, look(false, true);
     });
   };
   look();
@@ -947,6 +979,7 @@ function setUp(root, s, u) {
     }
     if (t?.matches('[data-look]')) look();
     if (t?.matches('[data-refresh-avail]')) look(true);
+    if (t?.dataset.refreshSvc) look(false, false, t.dataset.refreshSvc);
     if (t?.dataset.toggleSrc) {
       const tag = t.dataset.toggleSrc, url = t.dataset.url || '', input = form.querySelector('input');
       if (st.sources.some(x => x.service === tag)) return removeSource(tag);
