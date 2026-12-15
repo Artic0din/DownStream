@@ -520,7 +520,10 @@ class ConfigStore:
                         continue
 
                 before = self._snapshot.stamp
-                edited = (bool(before) and stamp != before) or (self._observed_missing and bool(stamp))
+                had_prior_error = bool(self._bad_stamp or self._corrupt_stamp or self._last_read_error is not None)
+                edited = (bool(before) and stamp != before) or (
+                    (self._observed_missing or had_prior_error) and bool(stamp)
+                )
                 self._observed_missing = not stamp
                 self._bad_stamp = ()
                 self._corrupt_stamp = stamp if has_corrupt_sections else ()

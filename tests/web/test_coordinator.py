@@ -2639,7 +2639,8 @@ def test_config_store_recovers_from_malformed_yaml_and_invalid_field_types(
     cold_root.mkdir()
     cold_path = cold_root / "config.yaml"
     cold_path.write_text("settings: [\nunclosed", encoding="utf8")
-    cold_store = ConfigStore(cold_path, data_dir=cold_root)
+    cold_reloads: list[dict] = []
+    cold_store = ConfigStore(cold_path, data_dir=cold_root, on_external_reload=cold_reloads.append)
     cold_coord = JobCoordinator(data_dir=cold_root, config_store=cold_store, engine=FakeEngine())
     cold_app = web.build_app(coordinator=cold_coord, register_loops=False)
 
@@ -2666,6 +2667,12 @@ def test_config_store_recovers_from_malformed_yaml_and_invalid_field_types(
     asyncio.run(exercise_cold())
     with pytest.raises(ConfigCorruptError):
         cold_store.write({"auth": {}, "settings": {}})
+    # Repairing the cold-start malformed file must dispatch on_external_reload so runtime settings update.
+    cold_path.write_text("settings:\n  auto_days: 9\n", encoding="utf8")
+    os.utime(cold_path, (time.time() + 14, time.time() + 14))
+    assert cold_store.read_copy()["settings"]["auto_days"] == 9
+    assert len(cold_reloads) == 1
+    assert cold_reloads[0]["settings"]["auto_days"] == 9
 
     # Wrong-typed top-level sections normalize safely on read, surface load_error, refuse setup (503), and refuse write.
     bad_shape_root = tmp_path / "bad_shape_iso"
