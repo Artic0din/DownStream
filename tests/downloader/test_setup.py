@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
+import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -491,3 +494,112 @@ def test_appimage_is_kept_only_when_it_runs(
         output = capsys.readouterr().out
         assert "the AppImage does not run, it needs FUSE" in output
         assert "Install it manually: see the fake docs" in output
+
+
+@pytest.mark.parametrize(("archive_name", "make"), [("evil.zip", make_zip), ("evil.tar.gz", make_tar)])
+def test_extract_rejects_backslash_zip_slip_and_drive_paths(
+    tmp_path: Path, archive_name: str, make: Callable[[Path, dict[str, bytes]], Path]
+) -> None:
+    archive = make(
+        tmp_path / archive_name,
+        {
+            r"..\..\evil.dll": b"escape",
+            r"sub\..\..\also_evil.dll": b"escape2",
+            r"C:\Windows\drive_evil.dll": b"drive",
+            r"C:rel_drive.dll": b"rel_drive",
+            r"\\server\share\unc_evil.dll": b"unc",
+            r"pkg\bin\good.dll": b"good",
+            r"pkg\bin\flutter_windows.dll": b"excluded",
+            r"pkg\bin\ccextractorwinfull.exe": b"bin",
+        },
+    )
+    dest = tmp_path / "a" / "b" / "bin"
+
+    placed = setup_mod.extract(
+        archive,
+        dest,
+        ("ccextractorwinfull.exe",),
+        extra=("*.dll",),
+        exclude=("flutter_windows.dll",),
+    )
+
+    assert placed == [dest / "ccextractorwinfull.exe"]
+    assert sorted(p.name for p in dest.iterdir()) == ["ccextractorwinfull.exe", "good.dll"]
+    assert (dest / "good.dll").read_bytes() == b"good"
+    for escaped in (
+        tmp_path / "evil.dll",
+        tmp_path / "a" / "evil.dll",
+        tmp_path / "a" / "also_evil.dll",
+        dest / "evil.dll",
+        dest / "also_evil.dll",
+        dest / "drive_evil.dll",
+        dest / "rel_drive.dll",
+        dest / "unc_evil.dll",
+        dest / "flutter_windows.dll",
+    ):
+        assert not escaped.exists(), f"unexpected file written: {escaped}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+def test_write_config_and_dump_config_use_owner_only_permissions(tmp_path: Path) -> None:
+    path = tmp_path / "config" / "downstream.yaml"
+
+    data = setup_mod.write_config(path, tmp_path / "downloads", None)
+    assert data is not None
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    data["cdm"] = {"default": "my_cdm"}
+    setup_mod.dump_config(path, data)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_all_pinned_tools_have_valid_sha256_checksums() -> None:
+    hex_sha256 = re.compile(r"^[0-9a-f]{64}$")
+    for tool, spec in setup_mod.TOOLS.items():
+        if spec["version"] == "latest":
+            continue
+        checksums = spec.get("sha256", {})
+        for plat_key in spec["urls"]:
+            digest = checksums.get(plat_key)
+            assert digest and hex_sha256.match(digest), f"{tool} ({plat_key}) is missing a valid pinned sha256"
+
+
+@pytest.mark.parametrize("tampered", [True, False])
+def test_install_verifies_pinned_checksum_before_extracting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tampered: bool
+) -> None:
+    payload = b"legit-binary"
+    good_digest = hashlib.sha256(payload).hexdigest()
+    url = "https://example.invalid/pinned-1.0"
+    monkeypatch.setitem(
+        setup_mod.TOOLS,
+        "PinnedTool",
+        {
+            "version": "1.0",
+            "bins": ("pinned",),
+            "urls": {"linux-x86_64": url},
+            "sha256": {"linux-x86_64": good_digest},
+            "hint": "see pinned docs",
+        },
+    )
+
+    def fake_requests(_url: str, output_dir: Path, filename: str, **kwargs: object) -> Iterator[dict[str, Path]]:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out = output_dir / filename
+        out.write_bytes(b"corrupted" if tampered else payload)
+        yield {"file_downloaded": out}
+
+    monkeypatch.setattr(setup_mod, "requests", fake_requests)
+    monkeypatch.setattr(setup_mod, "session", lambda: None)
+
+    dest = tmp_path / "bin"
+    ok = setup_mod.install("PinnedTool", url, dest)
+    binary = dest / f"pinned{EXT}"
+
+    if tampered:
+        assert ok is False
+        assert not binary.exists()
+        assert "checksum mismatch" in capsys.readouterr().out
+    else:
+        assert ok is True
+        assert binary.read_bytes() == payload

@@ -1133,3 +1133,104 @@ def test_partial_remux_falls_back_to_remux_skipped_spans_when_audio_clock_shifts
     assert HLS._track_timescales(save_path) == (90_000, 48_000)
     assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
     assert list(tmp_path.iterdir()) == [save_path]
+
+
+def test_concat_demuxer_escapes_single_quotes_in_segment_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "O'Brien's Show" / "Video_segments"
+    store.mkdir(parents=True)
+    segs = [store / "0'0.mp4", store / "0'1.mp4"]
+    for i, seg in enumerate(segs):
+        seg.write_bytes(f"seg-{i}".encode())
+
+    demuxer_contents: list[str] = []
+
+    def fake_run(args, **kwargs):
+        demuxer_path = Path(args[args.index("-i") + 1])
+        demuxer_contents.append(demuxer_path.read_text(encoding="utf-8"))
+        Path(args[-1]).write_bytes(b"merged")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr("downstream.downloader.core.manifests.hls.binaries.FFMPEG", Path("ffmpeg"))
+    monkeypatch.setattr("downstream.downloader.core.manifests.hls.subprocess.run", fake_run)
+
+    save_path = tmp_path / "O'Brien's Show" / "out.mp4"
+    HLS.merge_segments(segments=segs, save_path=save_path)
+
+    assert len(demuxer_contents) == 1
+    expected_lines = [
+        f"file '{str(s.absolute()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for s in segs
+    ]
+    assert demuxer_contents[0].splitlines() == expected_lines
+
+
+@pytest.mark.parametrize("bad_name", ["bad\nfile 'injected'", "bad\rfile", "bad\x00file"])
+def test_format_concat_entry_rejects_control_characters(tmp_path: Path, bad_name: str) -> None:
+    with pytest.raises(ValueError, match="control character"):
+        HLS._format_concat_entry(tmp_path / bad_name)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows forbids newline characters in filesystem paths")
+def test_concat_demuxer_rejects_newline_in_segment_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        ran.append([str(a) for a in args])
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr("downstream.downloader.core.manifests.hls.binaries.FFMPEG", Path("ffmpeg"))
+    monkeypatch.setattr("downstream.downloader.core.manifests.hls.subprocess.run", fake_run)
+
+    bad_dir = tmp_path / "bad\nfile 'injected'"
+    bad_dir.mkdir()
+    bad_segment = bad_dir / "0.mp4"
+    bad_segment.write_bytes(b"seg")
+
+    with pytest.raises(ValueError, match="control character"):
+        HLS.merge_segments(segments=[bad_segment], save_path=tmp_path / "out.mp4")
+
+    assert ran == []
+
+
+@needs_ffmpeg
+def test_concat_demuxer_merges_segments_with_apostrophes_and_brackets(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = tmp_path / "O'Brien's [1080p], Show" / "Video_segments"
+    store.mkdir(parents=True)
+    spans = []
+    for i in range(2):
+        seg = store / f"part'{i}_[a,b].mp4"
+        subprocess.run(
+            [
+                str(binaries.FFMPEG),
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(seg),
+            ],
+            check=True,
+        )
+        spans.append(seg)
+
+    save_path = tmp_path / "O'Brien's [1080p], Show" / "merged.mp4"
+    with caplog.at_level("DEBUG", logger="HLS"):
+        size = HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert size > 0
+    assert save_path.is_file()
+    assert not any("FFmpeg concat failed" in message for message in caplog.messages), caplog.messages
+    assert not any("Using binary concatenation" in message for message in caplog.messages), caplog.messages
+    check = subprocess.run(
+        [str(binaries.FFMPEG), "-nostdin", "-v", "error", "-i", str(save_path), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+    )
+    assert check.returncode == 0, check.stderr
