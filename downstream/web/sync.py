@@ -3698,6 +3698,13 @@ def task_folders(root: Path | None) -> set[Path]:
 
 
 work_claimed: dict[Path, str] = {}  # a work folder -> the run it is the download of
+work_claimed_lock = threading.Lock()
+
+
+def _release_work_claim(work: Path | None) -> None:
+    if work is not None:
+        with work_claimed_lock:
+            work_claimed.pop(work, None)
 
 
 def mux_progress(folder: Path) -> dict | None:
@@ -3941,15 +3948,13 @@ def follow_job(
         if run:
             run.card["unconfirmed_job"] = {"backend": backend_name, "job_id": job_id}
             run.save()
-        if work is not None:
-            work_claimed.pop(work, None)
+        _release_work_claim(work)
         raise JobFailed(f"{reason} Could not confirm the worker stopped.", "unconfirmed")
 
     def finish_stalled() -> None:
         if isinstance(run, EpisodeRun):
             run.ended_attempt = job_id
-        if work is not None:
-            work_claimed.pop(work, None)
+        _release_work_claim(work)
         raise JobFailed("Download stalled for ten minutes and was stopped", "stalled")
 
     secret_approval_fragments: set[str] = set()
@@ -3964,6 +3969,8 @@ def follow_job(
                     "job_id": job_id,
                 }
                 run.save()
+        finally:
+            _release_work_claim(work)
 
     while True:
         try:
@@ -4060,12 +4067,14 @@ def follow_job(
                 if (
                     root and work is None
                 ):  # the folder that appeared with this download (or the one muxing, followed again)
-                    new = [f for f in task_folders(root) - (set() if followed else before) if f not in work_claimed]
-                    if followed:
-                        new = [f for f in new if mux_progress(f)]
-                    if len(new) == 1:
-                        work = new[0]
-                        work_claimed[work] = run.id
+                    candidates = task_folders(root) - (set() if followed else before)
+                    with work_claimed_lock:
+                        new = [f for f in candidates if f not in work_claimed]
+                        if followed:
+                            new = [f for f in new if mux_progress(f)]
+                        if len(new) == 1:
+                            work = new[0]
+                            work_claimed[work] = run.id
                 if work is not None and (now := mux_progress(work)):
                     # at its very end serve deletes the tracks before it moves the file: what goes in never shrinks
                     now["total"] = max(now["total"], (run.card.get("mux") or {}).get("total") or 0)
@@ -4170,8 +4179,7 @@ def follow_job(
                 run.raw(f"\r\x1b[2K{new[:118]}".encode())  # within the terminal's 110 columns: redrawn, not wrapped
                 line = new
         time.sleep(poll)
-    if work is not None:
-        work_claimed.pop(work, None)
+    _release_work_claim(work)
     if run:
         _record_reported_job(run, job)
     if status != "completed":

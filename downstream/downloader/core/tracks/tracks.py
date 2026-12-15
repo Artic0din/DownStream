@@ -49,10 +49,11 @@ from downstream.downloader.core.utilities import (
     valid_language,
 )
 from downstream.downloader.core.utils.collections import as_list, flatten
-from downstream.downloader.core.utils.subprocess import run_step
+from downstream.downloader.core.utils.subprocess import cleanup_subprocess, run_step
 
 MP4BOX_PROGRESS = re.compile(r"\((\d{1,3})/100\)")
 MP4BOX_OPEN_FAILED = re.compile(r"error while opening|Error opening file|Invalid IsoMedia File", re.I)
+MKVMERGE_PROGRESS = re.compile(r"^#GUI#progress\s+(\d{1,3})%$")
 
 
 def quality_heights(video: Video) -> set[int]:
@@ -992,18 +993,21 @@ class Tracks:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
-            assert p.stdout is not None
-            for line in iter(p.stdout.readline, ""):
-                line = line.strip()
-                if not line:
-                    continue
-                percent = MP4BOX_PROGRESS.search(line)
-                if percent:
-                    progress(total=100, completed=int(percent.group(1)))
-                elif "error" in line.lower() or "not supported" in line.lower():
-                    errors.append(line)
+            try:
+                assert p.stdout is not None
+                for line in iter(p.stdout.readline, ""):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    percent = MP4BOX_PROGRESS.search(line)
+                    if percent and progress:
+                        progress(total=100, completed=int(percent.group(1)))
+                    elif "error" in line.lower() or "not supported" in line.lower():
+                        errors.append(line)
 
-            returncode = p.wait()
+                returncode = p.wait()
+            finally:
+                cleanup_subprocess(p)
             if returncode < 2 and any(MP4BOX_OPEN_FAILED.search(line) for line in errors):
                 returncode = 2
             if returncode and not output_path.exists():
@@ -1046,7 +1050,7 @@ class Tracks:
             return output_path, returncode, errors
         finally:
             if chapters_path:
-                chapters_path.unlink()
+                chapters_path.unlink(missing_ok=True)
             for path in cleaned:
                 path.unlink(missing_ok=True)
             if delete:
@@ -1402,16 +1406,19 @@ class Tracks:
             warnings = []
             mux_start_time = time.monotonic()
             p = subprocess.Popen(full_command, text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE)
-            assert p.stdout is not None
-            for line in iter(p.stdout.readline, ""):
-                if line.startswith("#GUI#error") or line.startswith("#GUI#warning"):
-                    errors.append(line)
-                    if line.startswith("#GUI#warning"):
-                        warnings.append(line.strip())
-                if progress and "progress" in line:
-                    progress(total=100, completed=int(line.strip()[14:-1]))
+            try:
+                assert p.stdout is not None
+                for line in iter(p.stdout.readline, ""):
+                    if line.startswith("#GUI#error") or line.startswith("#GUI#warning"):
+                        errors.append(line)
+                        if line.startswith("#GUI#warning"):
+                            warnings.append(line.strip())
+                    if progress and (match := MKVMERGE_PROGRESS.match(line.strip())):
+                        progress(total=100, completed=int(match.group(1)))
 
-            returncode = p.wait()
+                returncode = p.wait()
+            finally:
+                cleanup_subprocess(p)
             mux_duration_ms = round((time.monotonic() - mux_start_time) * 1000, 1)
             output_size = output_path.stat().st_size if output_path and output_path.exists() else 0
 
@@ -1449,7 +1456,7 @@ class Tracks:
             return output_path, returncode, errors
         finally:
             if chapters_path:
-                chapters_path.unlink()
+                chapters_path.unlink(missing_ok=True)
             for path in remuxed:
                 path.unlink(missing_ok=True)
             if delete:

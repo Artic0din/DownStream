@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Lock
@@ -1939,6 +1939,25 @@ class dl:
             sys.exit(1)
         return outcome
 
+    def _close_vaults(self) -> None:
+        vaults = getattr(self, "vaults", None)
+        if vaults is None:
+            return
+        with contextlib.suppress(Exception):
+            vaults.wait_writes()
+        vaults.close()
+
+    @staticmethod
+    def _with_vault_cleanup(fn: Callable[..., RunOutcome]) -> Callable[..., RunOutcome]:
+        @wraps(fn)
+        def wrapped(self: dl, *args: Any, **kwargs: Any) -> RunOutcome:
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                self._close_vaults()
+
+        return wrapped
+
     def outcome(self) -> RunOutcome:
         """What the run gave back so far, for an embedding caller such as the API job."""
         return RunOutcome(
@@ -1952,6 +1971,7 @@ class dl:
 
     @with_task_temp
     @with_playback_scope
+    @_with_vault_cleanup
     def result(
         self,
         service: TitleSource,

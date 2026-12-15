@@ -17,26 +17,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_dockerfile_pins_sha256_media_tools_non_root_and_healthcheck() -> None:
     text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "FROM python:3.13-slim-trixie AS media-tools" in text
-    assert "FROM python:3.13-slim-trixie AS builder" in text
-    assert "FROM python:3.13-slim-trixie AS runtime" in text
+    for stage in ("media-tools", "builder", "runtime"):
+        match = re.search(rf"FROM python:3\.13-slim-trixie@sha256:([0-9a-f]{{64}}) AS {stage}", text)
+        assert match is not None, f"Missing pinned python:3.13-slim-trixie@sha256 digest for stage {stage}"
     # Pinned uv digest + SHA-256 checksums for all four media binaries.
     assert "ghcr.io/astral-sh/uv:0.13.12@sha256:" in text
     for arg in ("SHAKA_SHA256=", "DOVI_SHA256=", "HDR10PLUS_SHA256=", "BENTO4_SHA256="):
         match = re.search(rf"{arg}([0-9a-f]{{64}})", text)
         assert match is not None, f"Missing 64-hex SHA-256 pin for {arg}"
     assert "sha256sum -c -" in text
-    # Runtime packages required for media processing, remote service repos, and Melbourne tzdata.
-    for pkg in ("ca-certificates", "ffmpeg", "git", "libmediainfo0v5", "mkvtoolnix", "tzdata"):
+    # Runtime packages required for media processing, remote service repos, PID 1 reaping, and Melbourne tzdata.
+    for pkg in ("ca-certificates", "ffmpeg", "git", "libmediainfo0v5", "mkvtoolnix", "tini", "tzdata"):
         assert pkg in text, f"Missing runtime apt package {pkg}"
-    # Non-root user, read-only friendly bytecode env, healthcheck, and entrypoint.
+    # Non-root user, read-only friendly bytecode env, healthcheck, and tini PID 1 entrypoint.
     assert "UV_PYTHON_PREFERENCE=only-system" in text
     assert "DOWNSTREAM_DOWNLOADS=/downloads" in text
     assert "USER 1000:1000" in text
     assert "PYTHONDONTWRITEBYTECODE=1" in text
     assert "TZ=Australia/Melbourne" in text
     assert "HEALTHCHECK" in text and "/health" in text
-    assert 'ENTRYPOINT ["downstream"]' in text
+    assert 'ENTRYPOINT ["/usr/bin/tini", "-s", "--", "downstream"]' in text
 
 
 def test_dockerignore_uses_allowlist_and_excludes_secrets_and_cdms() -> None:
@@ -61,6 +61,17 @@ def test_compose_and_env_example_have_no_secrets_or_private_ips() -> None:
     svc = compose["services"]["downstream"]
     assert svc["image"] == "ghcr.io/artic0din/downstream:latest"
     assert svc["user"] == "${PUID:-1000}:${PGID:-1000}"
+    assert svc["init"] is True
+    assert svc["read_only"] is True
+    tmpfs_entries = [str(entry) for entry in (svc.get("tmpfs") or [])]
+    tmp_mounts = [entry for entry in tmpfs_entries if entry == "/tmp" or entry.startswith("/tmp:")]
+    assert tmp_mounts, "docker-compose.yml must mount /tmp as tmpfs"
+    tmp_opts = set(tmp_mounts[0].split(":", 1)[1].split(",")) if ":" in tmp_mounts[0] else set()
+    assert {"noexec", "nosuid"}.issubset(tmp_opts), f"/tmp tmpfs mount must include noexec,nosuid (got {tmp_mounts[0]})"
+    assert svc["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in (svc.get("security_opt") or [])
+    log_opts = (svc.get("logging") or {}).get("options") or {}
+    assert log_opts.get("max-size") and log_opts.get("max-file")
     assert svc["ports"] == ["${BIND_HOST:-127.0.0.1}:${PORT:-8788}:8788"], "Compose port must bind loopback by default"
     env_map = svc["environment"]
     assert env_map["HOME"] == "/data"

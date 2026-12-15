@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
 from functools import partial
 from http.cookiejar import CookieJar
-from threading import Event, Lock, local
+from threading import Event, Lock, RLock, local
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -35,6 +35,7 @@ import click
 import requests
 import urllib3
 from requests.adapters import HTTPAdapter, Retry
+from requests.structures import CaseInsensitiveDict
 from rich.padding import Padding
 from rich.rule import Rule
 from rich.spinner import Spinner
@@ -334,36 +335,57 @@ class RemoteClient:
         self.api_key = api_key
         self.auth_headers = list(auth_headers) if auth_headers else list(DEFAULT_AUTH_HEADERS)
         self._auth_header_index = 0
-        self._auth_header_lock = Lock()
+        self._auth_header_lock = RLock()
         self._auth_header_found = False
         self._session: requests.Session | None = None
         self.tunnel: TunnelClient | None = None
 
     @property
     def session(self) -> requests.Session:
-        if self._session is None:
-            from downstream.downloader.core import __version__
+        with self._auth_header_lock:
+            if self._session is None:
+                from downstream.downloader.core import __version__
 
-            self._session = requests.Session()
-            record_requests(self._session)
-            self._session.headers["User-Agent"] = f"downstream/{__version__}"
-            if self.api_key:
-                self._session.headers[self.auth_headers[self._auth_header_index]] = self.api_key
-        return self._session
+                sess = requests.Session()
+                record_requests(sess)
+                sess.headers["User-Agent"] = f"downstream/{__version__}"
+                if self.api_key:
+                    sess.headers[self.auth_headers[self._auth_header_index]] = self.api_key
+                self._session = sess
+            return self._session
 
-    def next_auth_header(self) -> bool:
+    def next_auth_header(self, failed_index: int | None = None) -> bool:
         """Move the API key onto the next candidate header. False when no candidate header remains.
 
         Also False once a foreground call succeeded with the current header: a later 401 is about the API key itself.
         """
-        session = self.session
         with self._auth_header_lock:
-            if self._auth_header_found or not self.api_key or self._auth_header_index + 1 >= len(self.auth_headers):
+            session = self.session
+            if self._auth_header_found or not self.api_key:
                 return False
-            session.headers.pop(self.auth_headers[self._auth_header_index], None)
+            if failed_index is not None and self._auth_header_index > failed_index:
+                return True
+            if self._auth_header_index + 1 >= len(self.auth_headers):
+                return False
+            updated = CaseInsensitiveDict(session.headers)
+            updated.pop(self.auth_headers[self._auth_header_index], None)
             self._auth_header_index += 1
-            session.headers[self.auth_headers[self._auth_header_index]] = self.api_key
+            updated[self.auth_headers[self._auth_header_index]] = self.api_key
+            session.headers = updated
             return True
+
+    def close(self) -> None:
+        """Close the underlying HTTP session if one was opened."""
+        with self._auth_header_lock:
+            session, self._session = self._session, None
+        if session is not None:
+            session.close()
+
+    def __enter__(self) -> RemoteClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def request(
         self,
@@ -449,9 +471,12 @@ class RemoteClient:
         gateway_retried = False
         rate_waits = 0
         while True:
-            resp = getattr(self.session, method)(url, timeout=timeout, **kwargs)
+            with self._auth_header_lock:
+                session = self.session
+                auth_index = self._auth_header_index
+            resp = getattr(session, method)(url, timeout=timeout, **kwargs)
             # servers differ on which header carries the key, so retry the rest before giving up
-            if resp.status_code == 401 and self.next_auth_header():
+            if resp.status_code == 401 and self.next_auth_header(auth_index):
                 continue
             if (
                 not background
@@ -473,7 +498,8 @@ class RemoteClient:
                 time.sleep(1)
                 continue
             if not background and resp.status_code < 400:
-                self._auth_header_found = True
+                with self._auth_header_lock:
+                    self._auth_header_found = True
             return resp
 
     def probe(self, endpoint: str, background: bool = True) -> dict[str, Any]:
@@ -631,8 +657,13 @@ def remote_service_list(server_name: str | None) -> list[dict] | None:
             generation = _remote_lists_generation
         services: list[dict] | str | None = None
         try:
-            with quiet():
-                services = remote_client(server_name).get(SERVICES_ROUTE).get("services") or []
+            client = remote_client(server_name)
+            try:
+                with quiet():
+                    services = client.get(SERVICES_ROUTE).get("services") or []
+            finally:
+                if hasattr(client, "close"):
+                    client.close()
         except (Exception, SystemExit) as e:
             if isinstance(e, RemoteError) and e.kind == APIErrorCode.AUTH_FAILED:
                 services = e.message
@@ -766,7 +797,8 @@ def resolve_remote_proxy_arg(proxy_arg: str, providers: list | None = None) -> s
 
 def ws_headers(client: RemoteClient) -> dict[str, str]:
     """The headers of a WebSocket to the server, the API key under the header that the server reads among them."""
-    return {k: str(v) for k, v in client.session.headers.items() if k.lower() != "connection"}
+    with getattr(client, "_auth_header_lock", None) or contextlib.nullcontext():
+        return {k: str(v) for k, v in client.session.headers.items() if k.lower() != "connection"}
 
 
 def start_tunnel(client: RemoteClient, proxy: str | None = None) -> TunnelClient:
@@ -2050,7 +2082,15 @@ class RemoteService(TitleSource):
 
     def close(self) -> None:
         """End the remote session for good. dl, the job worker and the relay pool all end it here."""
-        self.lifetime.end()
+        try:
+            self.lifetime.end()
+        finally:
+            client = getattr(self, "client", None)
+            if callable(close_client := getattr(client, "close", None)):
+                close_client()
+            session = getattr(self, "session", None)
+            if callable(close_session := getattr(session, "close", None)):
+                close_session()
 
     def save_session_cache(self, cache_data: dict[str, str]) -> None:
         """Save the cache files that the DELETE of the remote session returns."""

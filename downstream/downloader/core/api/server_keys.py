@@ -246,6 +246,13 @@ def load_server_vaults(service_name: str) -> Vaults:
     return load_config_vaults(Services.get_vault_tag(service_name))[0]
 
 
+def _close_vaults(vaults: Any) -> None:
+    """Close loaded vaults if the object supports close() (real Vaults always do; minimal test doubles may not)."""
+    close = getattr(vaults, "close", None)
+    if callable(close):
+        close()
+
+
 def once(shared: dict[Any, Any], key: Any, make: Callable[[], Any]) -> Any:
     """``make()`` the first time ``key`` is asked for in ``shared``, the stored value after that."""
     if key not in shared:
@@ -262,8 +269,11 @@ def check_vaults(
     KID is found, with the other KIDs the vaults hold; None otherwise. The vault name travels to
     the client, which is the only side that can prove the content key decrypts.
     """
+    owned_vaults = None
     try:
         vaults = once({} if shared is None else shared, "vaults", lambda: load_server_vaults(service_name))
+        if shared is None:
+            owned_vaults = vaults
         if not vaults:
             return None
         keys: dict[str, str] = {}
@@ -284,6 +294,9 @@ def check_vaults(
     # vault lookup is a best-effort shortcut before the CDM; any failure falls through to licensing
     except Exception as e:
         log.debug(f"Server vault lookup failed: {e!r}")
+    finally:
+        if owned_vaults is not None:
+            _close_vaults(owned_vaults)
     return None
 
 
@@ -300,11 +313,14 @@ def cache_to_vaults(keys: dict[str, str], service_name: str, shared: dict[str, A
     """
     from uuid import UUID
 
+    owned_vaults = None
     try:
         new = {kid: key for kid, key in keys.items() if (service_name, kid, key) not in CACHED_PAIRS}
         if not new:
             return
         vaults = once({} if shared is None else shared, "vaults", lambda: load_server_vaults(service_name))
+        if shared is None:
+            owned_vaults = vaults
         if not vaults:
             return
 
@@ -318,6 +334,9 @@ def cache_to_vaults(keys: dict[str, str], service_name: str, shared: dict[str, A
             log.info(f"Cached {len(key_map)} key(s) to {cached}/{len(vaults)} server vault(s)")
     except (Exception, SystemExit) as e:
         log.warning(f"Failed to cache keys to vaults: {e}")
+    finally:
+        if owned_vaults is not None:
+            _close_vaults(owned_vaults)
 
 
 def track_injected_keys(track: Any, drm_class: str) -> dict[str, str]:
@@ -422,10 +441,45 @@ def handle_single_server_cdm(
     The licence keys go to the server vaults, except those of a track with a bridged DRM, which no decode check
     has proved yet.
     """
+    owns_shared = shared is None
+    shared = {} if shared is None else shared
+    try:
+        return _handle_single_server_cdm(
+            service=service,
+            title=title,
+            track=track,
+            pssh_b64=pssh_b64,
+            drm_type=drm_type,
+            policy=policy,
+            sources=sources,
+            refusal=refusal,
+            vault_only=vault_only,
+            shared=shared,
+            track_kid=track_kid,
+            cdm_client=cdm_client,
+        )
+    finally:
+        if owns_shared and "vaults" in shared:
+            _close_vaults(shared["vaults"])
+
+
+def _handle_single_server_cdm(
+    service: Any,
+    title: Any,
+    track: Any,
+    pssh_b64: str | None,
+    drm_type: str,
+    policy: KeyPolicy,
+    sources: dict[str, str] | None,
+    refusal: APIError | None,
+    vault_only: bool,
+    shared: dict[str, Any],
+    track_kid: uuid.UUID | None,
+    cdm_client: Any,
+) -> dict[str, str]:
     from downstream.downloader.core.cdm import load_cdm
     from downstream.downloader.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 
-    shared = {} if shared is None else shared
     service_name = service.__class__.__name__
     resolved_client = reported_client(service) if cdm_client is _UNSET else cdm_client
 
@@ -720,62 +774,68 @@ def resolve_batch(session: Any, track_ids: Iterable[str], drm_type: str, policy:
     resolver = ServerKeys(session, policy)
     batch = BatchKeys()
     service = session.service_instance
-    for tid in track_ids:
-        track = session.tracks.get(tid)
-        if not track:
-            continue
-        custom = custom_drm(track)
-        if device_licensed(custom):
-            sources: dict[str, str] = {}
-            try:
-                keys = plugin_keys(session, track, custom, sources, resolver.shared)
-            except (Exception, SystemExit) as e:
-                if isinstance(e, APIError) and e.error_code is APIErrorCode.SERVER_CDM_CAPPED:
-                    batch.capped_tracks[tid] = e.details
-                else:
-                    resolver.warn(f"Failed to license track {track_log_label(track)}: {redact_all(str(e))}")
+    try:
+        for tid in track_ids:
+            track = session.tracks.get(tid)
+            if not track:
                 continue
-            batch.keys[tid] = keys
-            batch.vault_keys.extend(sources)
-            continue
-
-        svc_session = getattr(service, "session", None)
-        init_data = fetch_init_segment(track, svc_session)
-        ensure_track_drm(track, svc_session, init_data, bridge=service.fairplay_bridge() is not None)
-        cipher = whole_file_cipher(track)
-        if cipher is not None:
-            if not session.licensing.vault_only:
+            custom = custom_drm(track)
+            if device_licensed(custom):
+                sources: dict[str, str] = {}
                 try:
-                    batch.file_keys[tid] = cipher.content_key().hex()
+                    keys = plugin_keys(session, track, custom, sources, resolver.shared)
                 except (Exception, SystemExit) as e:
-                    resolver.warn(f"Failed to license track {track_log_label(track)}: {redact_all(str(e))}")
-            continue
-        if not track.drm or held_key(custom):
-            log.info(f"Track {track_log_label(track)} needs no licence, so it has no keys to resolve")
-            batch.clear_tracks.append(tid)
-            continue
+                    if isinstance(e, APIError) and e.error_code is APIErrorCode.SERVER_CDM_CAPPED:
+                        batch.capped_tracks[tid] = e.details
+                    else:
+                        resolver.warn(f"Failed to license track {track_log_label(track)}: {redact_all(str(e))}")
+                    continue
+                batch.keys[tid] = keys
+                batch.vault_keys.extend(sources)
+                continue
 
-        bridge_kids = list(dict.fromkeys(kid.hex for d in track.drm if getattr(d, "bridged", False) for kid in d.kids))
-        title = find_title_for_track(tid, session)
-        candidates = licence_candidates(session, policy, drm_type, track, resolver.warn)
-        probed: uuid.UUID | None = None
-        if init_data:
-            try:
-                probed = track.get_key_id(init_data)
-            except Exception as e:
-                log.debug(f"KID probe failed for {sanitize_log(tid[:12])}: {e!r}")
-        result = resolver.resolve_track(track, title, candidates, probed, init_data)
-        if result.refusal:
-            batch.capped_tracks[tid] = result.refusal
-            continue
+            svc_session = getattr(service, "session", None)
+            init_data = fetch_init_segment(track, svc_session)
+            ensure_track_drm(track, svc_session, init_data, bridge=service.fairplay_bridge() is not None)
+            cipher = whole_file_cipher(track)
+            if cipher is not None:
+                if not session.licensing.vault_only:
+                    try:
+                        batch.file_keys[tid] = cipher.content_key().hex()
+                    except (Exception, SystemExit) as e:
+                        resolver.warn(f"Failed to license track {track_log_label(track)}: {redact_all(str(e))}")
+                continue
+            if not track.drm or held_key(custom):
+                log.info(f"Track {track_log_label(track)} needs no licence, so it has no keys to resolve")
+                batch.clear_tracks.append(tid)
+                continue
 
-        if result.keys:
-            batch.keys[tid] = result.keys
-            if bridge_kids:
-                batch.bridge_kids[tid] = bridge_kids
-            note_served_keys(session, result.keys, result.sources)
-            batch.vault_keys.extend(result.sources)
-            if result.drm_type:
-                batch.drm_types[tid] = result.drm_type
-                batch.drm_type = result.drm_type
-    return batch
+            bridge_kids = list(
+                dict.fromkeys(kid.hex for d in track.drm if getattr(d, "bridged", False) for kid in d.kids)
+            )
+            title = find_title_for_track(tid, session)
+            candidates = licence_candidates(session, policy, drm_type, track, resolver.warn)
+            probed: uuid.UUID | None = None
+            if init_data:
+                try:
+                    probed = track.get_key_id(init_data)
+                except Exception as e:
+                    log.debug(f"KID probe failed for {sanitize_log(tid[:12])}: {e!r}")
+            result = resolver.resolve_track(track, title, candidates, probed, init_data)
+            if result.refusal:
+                batch.capped_tracks[tid] = result.refusal
+                continue
+
+            if result.keys:
+                batch.keys[tid] = result.keys
+                if bridge_kids:
+                    batch.bridge_kids[tid] = bridge_kids
+                note_served_keys(session, result.keys, result.sources)
+                batch.vault_keys.extend(result.sources)
+                if result.drm_type:
+                    batch.drm_types[tid] = result.drm_type
+                    batch.drm_type = result.drm_type
+        return batch
+    finally:
+        if "vaults" in resolver.shared:
+            _close_vaults(resolver.shared["vaults"])

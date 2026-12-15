@@ -1133,7 +1133,29 @@ def download(
             for one-time request changes like a header, cookie, or proxy. For example,
             to request Byte-ranges use e.g., `headers={"Range": "bytes=0-128"}`.
     """
-    transport = transport_for(session or Session())
+    if session is None:
+        owned_session = Session()
+        try:
+            yield from download(
+                url=url,
+                save_path=save_path,
+                session=owned_session,
+                segmented=segmented,
+                part_offset=part_offset,
+                part_end=part_end,
+                claimed=claimed,
+                racing=racing,
+                abort=abort,
+                on_retry=on_retry,
+                register=register,
+                etag=etag,
+                in_place=in_place,
+                **kwargs,
+            )
+        finally:
+            owned_session.close()
+        return
+    transport = transport_for(session)
     part_mode = part_offset is not None and part_end is not None
 
     # partial data lives at the .!dev name and is renamed into place on completion:
@@ -1564,6 +1586,7 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
     """
     stop_following = threading.Event()
     mp_index = kwargs.pop("_mp_index", None)
+    rebuilt_session: Any = None
     try:
         # spawn re-imports this module, dropping any timing constants the bench patched in
         # the parent (--fast-timeouts); the bench relays them via env as "NAME=SECONDS,..."
@@ -1580,7 +1603,8 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
         if (share := kwargs.pop("_speed_share", None)) is not None:
             follow_rate_share(share, stop_following)
         spec = kwargs.pop("_session_spec")
-        kwargs["session"] = rebuild_session(spec, int(kwargs.get("max_workers") or 1))
+        rebuilt_session = rebuild_session(spec, int(kwargs.get("max_workers") or 1))
+        kwargs["session"] = rebuilt_session
         for event in requests(**kwargs):
             queue.put(event)
     except Exception as exc:
@@ -1596,7 +1620,17 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
         )
     finally:
         stop_following.set()
+        if rebuilt_session is not None and hasattr(rebuilt_session, "close"):
+            try:
+                rebuilt_session.close()
+            except Exception:
+                pass
         queue.put({"__mp_done__": mp_index if mp_index is not None else True})
+        try:
+            queue.close()
+            queue.join_thread()
+        except Exception:
+            pass
 
 
 def download_multiprocess(
@@ -1658,54 +1692,54 @@ def download_multiprocess(
     batch_id: int | None = None
     child_writers: dict[int, Any] = {}
     child_readers: list[Any] = []
-    with SPEED_LIMIT_LOCK:
-        if speed_limiter is not None:
-            batch_id = next(_mp_batch_ids)
-            writers_list: list[Any] = []
-            for idx in range(len(chunks)):
-                reader, writer = mp_ctx.Pipe(duplex=False)
-                child_readers.append(reader)
-                child_writers[idx] = writer
-                writers_list.append(writer)
-            _mp_batches[batch_id] = writers_list
-            _rebalance_rate_shares()
-    for idx, (offset, chunk) in enumerate(chunks):
-        child_kwargs = dict(
-            urls=chunk,
-            output_dir=output_dir,
-            filename=filename,
-            headers=headers if pass_through else None,
-            cookies=cookies if pass_through else None,
-            proxy=proxy if pass_through else None,
-            max_workers=per_child_workers,
-            adaptive=adaptive,
-            processes=1,
-            index_offset=offset,
-            index_stride=processes,
-            skip=skip,
-            _session_spec=spec,
-            _speed_share=child_readers[idx] if child_readers else None,
-            _mp_index=idx,
-        )
-        p = mp_ctx.Process(target=mp_worker, args=(queue, child_kwargs), daemon=True)
-        p.start()
-        if child_readers:
-            child_readers[idx].close()
-        procs.append(p)
-
-    yield dict(total=n)
-    # the parent drops the advance events of the children, so it counts the skipped files itself
-    if skipped := sum(0 <= index < n for index in skip):
-        yield dict(advance=skipped)
-
-    total_bytes = 0
-    start_time = time.monotonic()
-    last_speed_report = start_time
-    speed_window = SpeedWindow(start_time)
-    done_count = 0
-
-    dead_ticks = 0
     try:
+        with SPEED_LIMIT_LOCK:
+            if speed_limiter is not None:
+                batch_id = next(_mp_batch_ids)
+                writers_list: list[Any] = []
+                for idx in range(len(chunks)):
+                    reader, writer = mp_ctx.Pipe(duplex=False)
+                    child_readers.append(reader)
+                    child_writers[idx] = writer
+                    writers_list.append(writer)
+                _mp_batches[batch_id] = writers_list
+                _rebalance_rate_shares()
+        for idx, (offset, chunk) in enumerate(chunks):
+            child_kwargs = dict(
+                urls=chunk,
+                output_dir=output_dir,
+                filename=filename,
+                headers=headers if pass_through else None,
+                cookies=cookies if pass_through else None,
+                proxy=proxy if pass_through else None,
+                max_workers=per_child_workers,
+                adaptive=adaptive,
+                processes=1,
+                index_offset=offset,
+                index_stride=processes,
+                skip=skip,
+                _session_spec=spec,
+                _speed_share=child_readers[idx] if child_readers else None,
+                _mp_index=idx,
+            )
+            p = mp_ctx.Process(target=mp_worker, args=(queue, child_kwargs), daemon=True)
+            p.start()
+            if child_readers:
+                child_readers[idx].close()
+            procs.append(p)
+
+        yield dict(total=n)
+        # the parent drops the advance events of the children, so it counts the skipped files itself
+        if skipped := sum(0 <= index < n for index in skip):
+            yield dict(advance=skipped)
+
+        total_bytes = 0
+        start_time = time.monotonic()
+        last_speed_report = start_time
+        speed_window = SpeedWindow(start_time)
+        done_count = 0
+
+        dead_ticks = 0
         while done_count < len(procs):
             if DOWNLOAD_CANCELLED.is_set():
                 # cross-track cancel (e.g. a sibling track failed): spawned children carry
@@ -1794,6 +1828,12 @@ def download_multiprocess(
                 except OSError:
                     pass
             child_writers.clear()
+        for reader in child_readers:
+            try:
+                reader.close()
+            except OSError:
+                pass
+        child_readers.clear()
         for p in procs:
             p.join(timeout=1)
             if p.is_alive():
@@ -1801,6 +1841,26 @@ def download_multiprocess(
                 # terminate is async: a dying child can still hold segment handles for a
                 # beat, so wait for the kill to land before the caller cleans up (WinError 32)
                 p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=1)
+            try:
+                p.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            queue.cancel_join_thread()
+            queue.close()
+        except Exception:
+            pass
+        # When the parent only receives from the queue, CPython's Queue.close() never starts a feeder
+        # thread and leaves _reader/_writer pipes open until GC; close both ends explicitly.
+        for conn in (getattr(queue, "_reader", None), getattr(queue, "_writer", None)):
+            if conn is not None and not getattr(conn, "closed", True):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
 
 def requests(
@@ -1961,6 +2021,41 @@ def requests(
                 context={"session_type": type(session).__name__, "url_count": len(urls)},
             )
 
+    # Provided sessions may be shared across tracks: don't mutate or remount them. Remounting
+    # drops the service's 429/5xx Retry config and races get_adapter() in other track threads.
+    if session is None and any(i * index_stride + index_offset not in skip for i in range(len(urls))):
+        owned_session = Session()
+        try:
+            if headers:
+                filtered_headers = {k: v for k, v in headers.items() if k.lower() != "accept-encoding"}
+                owned_session.headers.update(filtered_headers)
+            if cookies:
+                owned_session.cookies.update(cookies)
+            if proxy:
+                owned_session.proxies.update({"all": proxy})
+                run_proxy.pin(owned_session)
+            adapter = HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers, pool_block=True)
+            owned_session.mount("https://", adapter)
+            owned_session.mount("http://", adapter)
+            yield from requests(
+                urls=urls,
+                output_dir=output_dir,
+                filename=filename,
+                headers=None,
+                cookies=None,
+                proxy=proxy,
+                max_workers=max_workers,
+                session=owned_session,
+                adaptive=adaptive,
+                processes=1,
+                index_offset=index_offset,
+                index_stride=index_stride,
+                skip=skip,
+            )
+        finally:
+            owned_session.close()
+        return
+
     # only resolve each URL's extension when the template actually references {ext};
     # DASH/ISM use "{i}.mp4" (no ext), so this skips a urlparse per segment for them
     needs_ext = any(name == "ext" for _, name, _, _ in Formatter().parse(filename))
@@ -1983,22 +2078,6 @@ def requests(
         yield dict(advance=given - len(urls))
         if not urls:
             return
-
-    # Provided sessions may be shared across tracks: don't mutate or remount them. Remounting
-    # drops the service's 429/5xx Retry config and races get_adapter() in other track threads.
-    if session is None:
-        session = Session()
-        if headers:
-            headers = {k: v for k, v in headers.items() if k.lower() != "accept-encoding"}
-            session.headers.update(headers)
-        if cookies:
-            session.cookies.update(cookies)
-        if proxy:
-            session.proxies.update({"all": proxy})
-            run_proxy.pin(session)
-        adapter = HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers, pool_block=True)
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
 
     if debug_logger:
         first_url = urls[0].get("url", "") if urls else ""
@@ -2313,7 +2392,8 @@ def requests(
                 part_target = save_path.with_name(f"{save_path.name}.tp.!dev")
                 with open(part_target, "wb") as f:
                     f.truncate(size)
-                seg_start[index] = time.monotonic()
+                with seg_lock:
+                    seg_start[index] = time.monotonic()
                 tail_boosted.add(index)
                 abort = threading.Event()
                 part_aborts.append(abort)
@@ -2418,32 +2498,37 @@ def requests(
                 # throttled to ~0.5s and median recomputed only when seg_durations grows
                 if (
                     len(pending) < target
-                    and seg_durations
                     and not speed_capped()
                     and now - last_hedge_check > 0.5
                     and not DOWNLOAD_CANCELLED.is_set()
                 ):
-                    last_hedge_check = now
-                    cur_len = len(seg_durations)  # atomic read; appended under seg_lock by workers
-                    if cur_len != hedge_median_len:
-                        hedge_median = statistics.median(seg_durations)
-                        hedge_median_len = cur_len
-                    threshold = max(HEDGE_FACTOR * hedge_median, HEDGE_MIN_WAIT)
                     with seg_lock:
-                        stuck = [
-                            i
-                            for i, started in seg_start.items()
-                            if i not in seg_done
-                            and i not in hedged
-                            and i not in tail_boosted  # boosted segments are already range-split
-                            and now - started > threshold
-                        ]
-                    for i in stuck[: target - len(pending)]:
-                        hedged.add(i)
-                        pending.add(pool.submit(download_worker, i, urls[i], True))
+                        durations_snapshot = list(seg_durations) if len(seg_durations) != hedge_median_len else None
+                        has_durations = bool(seg_durations)
+                    if has_durations:
+                        last_hedge_check = now
+                        if durations_snapshot is not None:
+                            hedge_median = statistics.median(durations_snapshot)
+                            hedge_median_len = len(durations_snapshot)
+                        threshold = max(HEDGE_FACTOR * hedge_median, HEDGE_MIN_WAIT)
+                        with seg_lock:
+                            stuck = [
+                                i
+                                for i, started in seg_start.items()
+                                if i not in seg_done
+                                and i not in hedged
+                                and i not in tail_boosted  # boosted segments are already range-split
+                                and now - started > threshold
+                            ]
+                            to_hedge = stuck[: target - len(pending)]
+                            hedged.update(to_hedge)
+                        for i in to_hedge:
+                            pending.add(pool.submit(download_worker, i, urls[i], True))
 
                 # all segments claimed; superseded losers exit via their claimed() check
-                if len(seg_done) == len(urls):
+                with seg_lock:
+                    all_done = len(seg_done) == len(urls)
+                if all_done:
                     break
 
                 completed, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
