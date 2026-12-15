@@ -46,6 +46,7 @@ HEARTBEAT = 20
 GRACE = 60
 RELINK_WAIT = 10
 OPEN_TIMEOUT = 15
+HANDSHAKE_TIMEOUT = 10.0
 LOCAL_NETWORKS = tuple(
     ipaddress.ip_network(n)
     for n in (
@@ -201,7 +202,8 @@ class Tunnel:
         link, self.link = self.link, None
         self.linked.clear()
         for fut in self.pending.values():
-            fut.cancel()
+            if not fut.done():
+                fut.set_result(False)
         self.pending.clear()
         if link:
             link.end_all()
@@ -240,10 +242,11 @@ class Tunnel:
         def reply(code: int) -> bytes:
             return bytes((5, code, 0, 1)) + bytes(6)
 
-        try:
+        async def handshake() -> tuple[int, str, bytes] | None:
             version, methods = await reader.readexactly(2)
             if version != 5 or 2 not in await reader.readexactly(methods):
-                return refuse(b"\x05\xff")
+                refuse(b"\x05\xff")
+                return None
             writer.write(b"\x05\x02")
             auth_version = (await reader.readexactly(1))[0]
             user = await reader.readexactly((await reader.readexactly(1))[0])
@@ -253,7 +256,8 @@ class Tunnel:
                 and secrets.compare_digest(user, self.id.encode())
                 and secrets.compare_digest(password, self.secret.encode())
             ):
-                return refuse(b"\x01\x01")
+                refuse(b"\x01\x01")
+                return None
             writer.write(b"\x01\x00")
             _, command, _, address_type = await reader.readexactly(4)
             if address_type == 1:
@@ -263,29 +267,56 @@ class Tunnel:
             elif address_type == 3:
                 host = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
             else:
-                return refuse(reply(8))  # address type not supported
+                refuse(reply(8))  # address type not supported
+                return None
             port = await reader.readexactly(2)
-        except (asyncio.IncompleteReadError, ConnectionError, UnicodeDecodeError):
+            return command, host, port
+
+        try:
+            parsed = await asyncio.wait_for(handshake(), HANDSHAKE_TIMEOUT)
+        except (TimeoutError, asyncio.IncompleteReadError, ConnectionError, UnicodeDecodeError):
             writer.close()
             return
+        except asyncio.CancelledError:
+            writer.close()
+            raise
+        if parsed is None:
+            return
+        command, host, port = parsed
         if command != 1:
             return refuse(reply(7))  # command not supported
-        link = await self.wait_link()
+        try:
+            link = await self.wait_link()
+        except asyncio.CancelledError:
+            writer.close()
+            raise
         if not link:
             return refuse(reply(5))
         sid = next(self.sids)
         fut = self.pending[sid] = asyncio.get_running_loop().create_future()
         q = link.streams[sid] = new_queue()
         ok = False
-        try:
+
+        async def open_stream() -> bool:
             await link.send(sid, OPEN, port + host.encode())
-            ok = await asyncio.wait_for(fut, OPEN_TIMEOUT)
-        except (TimeoutError, asyncio.CancelledError, ConnectionError, RuntimeError):
+            return await fut
+
+        try:
+            ok = await asyncio.wait_for(open_stream(), OPEN_TIMEOUT)
+        except asyncio.CancelledError:
+            self.pending.pop(sid, None)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await link.close_stream(sid)
+            raise
+        except (TimeoutError, ConnectionError, RuntimeError):
             pass
         if not ok:
             self.pending.pop(sid, None)
-            await link.close_stream(sid)  # a client still dialling would relay into a dead stream
-            return refuse(reply(5))  # connection refused
+            refuse(reply(5))  # connection refused
+            with contextlib.suppress(Exception):
+                await link.close_stream(sid)  # a client still dialling would relay into a dead stream
+            return
         writer.write(reply(0))
         await link.relay(sid, q, reader, writer)
 

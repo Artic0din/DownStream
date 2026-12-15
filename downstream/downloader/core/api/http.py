@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import re
@@ -219,6 +220,24 @@ async def json_body(request: web.Request, max_size: int | None = None) -> Any:
     return data
 
 
+_detached_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _detach_heartbeat_task(task: asyncio.Task[Any], path: str) -> None:
+    """Keep a detached handler task referenced until done and consume any late exception."""
+    _detached_tasks.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        _detached_tasks.discard(done_task)
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            log.debug("Detached handler for %s ended with %s: %s", sanitize_log(path), type(exc).__name__, exc)
+
+    task.add_done_callback(_on_done)
+
+
 def heartbeat(handler: Handler) -> Handler:
     """Keep the connection alive through reverse proxies during a long-running handler.
 
@@ -239,20 +258,27 @@ def heartbeat(handler: Handler) -> Handler:
     @functools.wraps(handler)
     async def wrapper(request: web.Request) -> web.StreamResponse:
         task = asyncio.ensure_future(guarded(request))
-        done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_INTERVAL)
-        if done:
-            return task.result()
-
-        headers = {"Content-Type": "application/json", "X-Accel-Buffering": "no", **cors_headers_for(request)}
-        response = web.StreamResponse(headers=headers)
-        await response.prepare(request)
         try:
-            while not done:
-                await response.write(b"\n")
-                done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_INTERVAL)
-        except ConnectionResetError:
-            log.info(f"Client left {request.path} before the response was ready; the work continues")
-            return response
+            done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_INTERVAL)
+            if done:
+                return task.result()
+
+            headers = {"Content-Type": "application/json", "X-Accel-Buffering": "no", **cors_headers_for(request)}
+            response = web.StreamResponse(headers=headers)
+            try:
+                await response.prepare(request)
+                while not done:
+                    await response.write(b"\n")
+                    done, _ = await asyncio.wait({task}, timeout=HEARTBEAT_INTERVAL)
+            except ConnectionResetError:
+                _detach_heartbeat_task(task, request.path)
+                log.info(f"Client left {request.path} before the response was ready; the work continues")
+                return response
+        except asyncio.CancelledError:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+            raise
         debug_mode = request.app.get("debug_api", False)
         try:
             result = task.result()
@@ -264,8 +290,11 @@ def heartbeat(handler: Handler) -> Handler:
         response["late_status"] = result.status
         response["error"] = result.get("error")
         body = result.body if isinstance(result, web.Response) else None
-        await response.write(bytes(body) if isinstance(body, (bytes, bytearray)) else b"{}")
-        await response.write_eof()
+        try:
+            await response.write(bytes(body) if isinstance(body, (bytes, bytearray)) else b"{}")
+            await response.write_eof()
+        except ConnectionResetError:
+            log.info(f"Client left {request.path} before the final response was written")
         return response
 
     return wrapper

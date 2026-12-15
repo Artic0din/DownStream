@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import subprocess  # nosec B404 - git is resolved via binaries.find, args are composed locally
@@ -26,6 +27,33 @@ class DirtyServiceRepo(Exception):
 
 DEFAULT_TTL = 24 * 60 * 60  # refresh at most once a day (mirrors UpdateChecker)
 STAMP_SUFFIX = ".fetch"  # last-fetch unix time, kept beside (not inside) the clone
+GIT_LOCAL_TIMEOUT = 30.0
+GIT_NETWORK_TIMEOUT = 120.0
+
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run_git(
+    args: list[str],
+    *,
+    timeout: float = GIT_LOCAL_TIMEOUT,
+    check: bool = False,
+    input: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "timeout": timeout,
+        "env": _git_env(),
+    }
+    if check:
+        kwargs["check"] = True
+    if input is not None:
+        kwargs["input"] = input
+    return subprocess.run(args, **kwargs)  # nosec B603
 
 
 def stamp_for(dest: Path) -> Path:
@@ -44,15 +72,17 @@ def discard_junk_workdir(dest: Path) -> None:
     """Restore tracked bytecode the import rewrote and delete untracked ``__pycache__`` files, so
     neither can block ``git pull --ff-only``. It never touches compiled ``.so``/``.pyd`` modules."""
     git = str(binaries.Git)
-    subprocess.run([git, "-C", str(dest), "clean", "-fdqx", "--", JUNK[0]], capture_output=True)  # nosec B603
-    changed = subprocess.run([git, "-C", str(dest), "diff", "--name-only", "-z", "--", *JUNK], capture_output=True)  # nosec B603
-    if not changed.stdout:
-        return
-    subprocess.run(
-        [git, "--literal-pathspecs", "-C", str(dest), "checkout", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        input=changed.stdout,
-        capture_output=True,
-    )  # nosec B603
+    try:
+        _run_git([git, "-C", str(dest), "clean", "-fdqx", "--", JUNK[0]])
+        changed = _run_git([git, "-C", str(dest), "diff", "--name-only", "-z", "--", *JUNK])
+        if not changed.stdout:
+            return
+        _run_git(
+            [git, "--literal-pathspecs", "-C", str(dest), "checkout", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            input=changed.stdout,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning("timed out cleaning bytecode in service repo at %s", dest)
 
 
 def is_repo_spec(value: object) -> bool:
@@ -135,7 +165,7 @@ def clone(url: str, branch: str | None, dest: Path, stamp: Path) -> Path | None:
         return None
     try:
         shallow_clone(url, branch, dest)
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         log.error("failed to clone service repo %s: %s", url, stderr_text(e))
         return None
     write_stamp(stamp)
@@ -149,10 +179,10 @@ def shallow_clone(url: str, branch: str | None, dest: Path) -> None:
     args = [str(binaries.Git), "clone", "--depth", "1"]
     if branch:
         args += ["-b", branch]
-    args += [url, str(dest)]
+    args += ["--", url, str(dest)]
     try:
-        subprocess.run(args, check=True, capture_output=True)  # nosec B603
-    except subprocess.CalledProcessError:
+        _run_git(args, check=True, timeout=GIT_NETWORK_TIMEOUT)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         shutil.rmtree(dest, ignore_errors=True)
         raise
 
@@ -166,8 +196,8 @@ def pull(dest: Path, stamp: Path) -> None:
     if is_dirty(dest):
         raise DirtyServiceRepo(dest)
     try:
-        subprocess.run([str(binaries.Git), "-C", str(dest), "pull", "--ff-only"], check=True, capture_output=True)  # nosec B603
-    except subprocess.CalledProcessError as e:
+        _run_git([str(binaries.Git), "-C", str(dest), "pull", "--ff-only"], check=True, timeout=GIT_NETWORK_TIMEOUT)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         log.warning("could not update service repo at %s, using existing copy: %s", dest, stderr_text(e))
     write_stamp(stamp)  # stamp regardless so a flaky remote can't trigger a fetch every run (force overrides)
 
@@ -196,9 +226,10 @@ def refresh_repo(spec: str) -> tuple[Path | None, list[str]]:
 
 def upstream_ref(dest: Path) -> str | None:
     """The full name of the remote-tracking ref the clone's branch follows, e.g. ``refs/remotes/origin/main``."""
-    r = subprocess.run(
-        [str(binaries.Git), "-C", str(dest), "rev-parse", "--symbolic-full-name", "@{u}"], capture_output=True
-    )  # nosec B603
+    try:
+        r = _run_git([str(binaries.Git), "-C", str(dest), "rev-parse", "--symbolic-full-name", "@{u}"])
+    except subprocess.TimeoutExpired:
+        return None
     ref = r.stdout.decode(errors="ignore").strip() if r.returncode == 0 else ""
     return ref or None
 
@@ -254,7 +285,7 @@ def stage_service_repo(
     staged = root / dest_name
     try:
         shallow_clone(url, branch, staged)
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         log.warning("could not stage service repo %s, validating the existing copy: %s", url, stderr_text(e))
         if live_head is None:
             return None
@@ -296,34 +327,37 @@ def promote_staged_repo(staged: StagedServiceRepo) -> Callable[[], None]:
         raise PromotionError("it changed while the reload ran")
     tracked = upstream_ref(dest)
     old_upstream = head_of(dest, tracked) if tracked else None
-    subprocess.run(
+    _run_git(
         [git, "-C", str(dest), "fetch", "-q", "--no-tags", "--depth", "1", str(staged.path), staged.sha],
         check=True,
-        capture_output=True,
-    )  # nosec B603
+    )
 
     def restore_head() -> None:
-        subprocess.run(
-            [git, "-C", str(dest), "reset", "-q", "--keep", str(staged.live_head)], check=True, capture_output=True
-        )  # nosec B603
+        _run_git([git, "-C", str(dest), "reset", "-q", "--keep", str(staged.live_head)], check=True)
 
     def undo() -> None:
         restore_head()
         if tracked and old_upstream:
-            subprocess.run([git, "-C", str(dest), "update-ref", tracked, old_upstream], check=True, capture_output=True)  # nosec B603
+            _run_git([git, "-C", str(dest), "update-ref", tracked, old_upstream], check=True)
 
     mode = "--hard" if staged.force else "--keep"
-    subprocess.run([git, "-C", str(dest), "reset", "-q", mode, staged.sha], check=True, capture_output=True)  # nosec B603
+    try:
+        _run_git([git, "-C", str(dest), "reset", "-q", mode, staged.sha], check=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        try:
+            restore_head()
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            log.error("could not restore service repo %s after a failed reset: %s", dest, stderr_text(e))
+        raise
     if tracked:
         try:
-            subprocess.run([git, "-C", str(dest), "update-ref", tracked, staged.sha], check=True, capture_output=True)  # nosec B603
-        except subprocess.CalledProcessError:
+            _run_git([git, "-C", str(dest), "update-ref", tracked, staged.sha], check=True)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             # the caller never gets this clone's undo, so put its HEAD back here (the ref did not move)
             try:
                 restore_head()
-            except (OSError, subprocess.CalledProcessError) as e:
-                detail = stderr_text(e) if isinstance(e, subprocess.CalledProcessError) else str(e)
-                log.error("could not restore service repo %s after a failed promotion: %s", dest, detail)
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                log.error("could not restore service repo %s after a failed promotion: %s", dest, stderr_text(e))
             raise
 
     return undo
@@ -369,14 +403,18 @@ class StagedServiceRepos:
         for staged in self.repos:
             try:
                 self._undo.append(promote_staged_repo(staged))
-            except (DirtyServiceRepo, PromotionError, OSError, subprocess.CalledProcessError) as e:
+            except (
+                DirtyServiceRepo,
+                PromotionError,
+                OSError,
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+            ) as e:
                 self.rollback()
                 if isinstance(e, DirtyServiceRepo):
                     detail = "it has local changes (set services_repo_force to discard them)"
                 else:
-                    detail = (
-                        stderr_text(e).partition("\n")[0] if isinstance(e, subprocess.CalledProcessError) else str(e)
-                    )
+                    detail = stderr_text(e).partition("\n")[0]
                 raise PromotionError(f"could not update service repo {staged.dest.name}: {detail}") from e
 
     def commit(self) -> None:
@@ -391,9 +429,8 @@ class StagedServiceRepos:
         while self._undo:
             try:
                 self._undo.pop()()
-            except (OSError, subprocess.CalledProcessError) as e:
-                detail = stderr_text(e) if isinstance(e, subprocess.CalledProcessError) else str(e)
-                log.error("could not restore a service repo after the reload failed: %s", detail)
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                log.error("could not restore a service repo after the reload failed: %s", stderr_text(e))
 
     def cleanup(self) -> None:
         """Put back uncommitted promotions, then delete the staging dir and whatever was not promoted out of it."""
@@ -412,15 +449,20 @@ def head_of(dest: Path, ref: str) -> str | None:
     """The commit ``ref`` names in the clone at ``dest``, or None."""
     if not binaries.Git:
         return None
-    r = subprocess.run([str(binaries.Git), "-C", str(dest), "rev-parse", ref], capture_output=True)  # nosec B603
+    try:
+        r = _run_git([str(binaries.Git), "-C", str(dest), "rev-parse", ref])
+    except subprocess.TimeoutExpired:
+        return None
     return r.stdout.decode(errors="ignore").strip() if r.returncode == 0 else None
 
 
 def local_dirty_services(dest: Path) -> list[str]:
     """Top-level service dirs with uncommitted edits to tracked files (lost on a force reset)."""
-    r = subprocess.run(
-        [str(binaries.Git), "-C", str(dest), "diff", "--name-only", "HEAD", "--", *NOT_JUNK], capture_output=True
-    )  # nosec B603
+    try:
+        r = _run_git([str(binaries.Git), "-C", str(dest), "diff", "--name-only", "HEAD", "--", *NOT_JUNK])
+    except subprocess.TimeoutExpired:
+        log.warning("timed out listing local dirty services in %s", dest)
+        return []
     if r.returncode != 0:
         return []
     return sorted({line.split("/")[0] for line in r.stdout.decode(errors="ignore").splitlines() if line})
@@ -431,7 +473,10 @@ def changed_services(dest: Path, old: str | None, new: str | None) -> list[str]:
     if not old or not new or old == new:
         return []
     git = str(binaries.Git)
-    name_status = subprocess.run([git, "-C", str(dest), "diff", "--name-status", f"{old}..{new}"], capture_output=True)  # nosec B603
+    try:
+        name_status = _run_git([git, "-C", str(dest), "diff", "--name-status", f"{old}..{new}"])
+    except subprocess.TimeoutExpired:
+        return []
     by_dir: dict[str, set[str]] = {}
     if name_status.returncode == 0:
         for raw in name_status.stdout.decode(errors="ignore").splitlines():
@@ -455,9 +500,9 @@ def force_sync(dest: Path, stamp: Path) -> None:
         return
     git = str(binaries.Git)
     try:
-        subprocess.run([git, "-C", str(dest), "fetch", "--depth", "1", "origin"], check=True, capture_output=True)  # nosec B603
-        subprocess.run([git, "-C", str(dest), "reset", "--hard", "@{u}"], check=True, capture_output=True)  # nosec B603
-    except subprocess.CalledProcessError as e:
+        _run_git([git, "-C", str(dest), "fetch", "--depth", "1", "origin"], check=True, timeout=GIT_NETWORK_TIMEOUT)
+        _run_git([git, "-C", str(dest), "reset", "--hard", "@{u}"], check=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         log.warning("could not force-refresh service repo at %s, using existing copy: %s", dest, stderr_text(e))
     write_stamp(stamp)
 
@@ -469,13 +514,15 @@ def is_dirty(dest: Path) -> bool:
     rewrites a committed ``.pyc`` whose source modification time changed on checkout.
     """
     git = str(binaries.Git)
-    status = subprocess.run(
-        [git, "-C", str(dest), "status", "--porcelain", "--untracked-files=no", "--", *NOT_JUNK], capture_output=True
-    )  # nosec B603
-    if status.returncode == 0 and status.stdout.strip():
+    try:
+        status = _run_git([git, "-C", str(dest), "status", "--porcelain", "--untracked-files=no", "--", *NOT_JUNK])
+        if status.returncode == 0 and status.stdout.strip():
+            return True
+        # local commits ahead of upstream (committed but not pushed); no upstream → treat as clean
+        ahead = _run_git([git, "-C", str(dest), "rev-list", "--count", "@{u}..HEAD"])
+    except subprocess.TimeoutExpired:
+        log.warning("timed out checking dirty state of service repo at %s; treating as dirty", dest)
         return True
-    # local commits ahead of upstream (committed but not pushed); no upstream → treat as clean
-    ahead = subprocess.run([git, "-C", str(dest), "rev-list", "--count", "@{u}..HEAD"], capture_output=True)  # nosec B603
     if ahead.returncode == 0:
         try:
             return int(ahead.stdout.strip() or b"0") > 0
@@ -499,5 +546,9 @@ def write_stamp(stamp: Path) -> None:
         pass
 
 
-def stderr_text(e: subprocess.CalledProcessError) -> str:
-    return (e.stderr or b"").decode(errors="ignore").strip()
+def stderr_text(e: BaseException) -> str:
+    if isinstance(e, subprocess.TimeoutExpired):
+        return f"timed out after {e.timeout}s"
+    if isinstance(e, subprocess.CalledProcessError):
+        return (e.stderr or b"").decode(errors="ignore").strip()
+    return str(e)

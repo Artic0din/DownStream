@@ -2,7 +2,7 @@
 # Private config, CDMs (WVDs/, PRDs/), and Cookies/ are never baked into the image:
 # mount them externally at /config (DOWNSTREAM_CONFIG_DIR=/config).
 
-FROM python:3.13-slim-trixie AS media-tools
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS media-tools
 
 ARG TARGETARCH
 RUN test "${TARGETARCH:-amd64}" = "amd64" || { echo "DownStream media binaries are pinned for linux/amd64 only" >&2; exit 1; }
@@ -42,7 +42,7 @@ RUN set -eux; \
     rm -rf /tmp/tools
 
 
-FROM python:3.13-slim-trixie AS builder
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb /uv /usr/local/bin/uv
 
@@ -69,7 +69,7 @@ RUN uv build --wheel --out-dir /tmp/dist \
     && rm -rf /tmp/dist
 
 
-FROM python:3.13-slim-trixie AS runtime
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS runtime
 
 ARG SOURCE_REVISION=""
 ARG BUILD=""
@@ -81,7 +81,7 @@ LABEL org.opencontainers.image.title="DownStream" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates ffmpeg git libmediainfo0v5 mkvtoolnix tzdata \
+        ca-certificates ffmpeg git libmediainfo0v5 mkvtoolnix tini tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=media-tools /out/bin/ /usr/local/bin/
@@ -115,4 +115,4 @@ VOLUME ["/config", "/data", "/downloads"]
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
     CMD python -c "import os, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8788\")}/health', timeout=4)"
 
-ENTRYPOINT ["downstream"]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "downstream"]

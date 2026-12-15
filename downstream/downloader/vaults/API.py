@@ -277,6 +277,10 @@ class API(Vault):
 
         yield from service_list
 
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        self.session.close()
+
 
 class Exceptions:
     class AuthRejected(Exception):

@@ -40,6 +40,7 @@ from downstream.downloader.core.utilities import call_licence, declared_kwargs
 from downstream.downloader.core.utils.redact import redact_all
 
 log = logging.getLogger("api")
+_pending_vault_pushes: set[asyncio.Future[Any]] = set()
 
 
 def handle_proxy_license(
@@ -368,8 +369,15 @@ async def session_bad_key_handler(data: BadKeyReport, session_id: str, policy: K
 
     service_name = session.service_instance.__class__.__name__
     vaults = server_keys.load_server_vaults(service_name)
+    kid_uuid = uuid.UUID(hex=kid)
 
-    await asyncio.to_thread(vaults.flag_served, uuid.UUID(hex=kid), served_key, source)
+    def _flag_and_close() -> None:
+        try:
+            vaults.flag_served(kid_uuid, served_key, source)
+        finally:
+            vaults.close()
+
+    await asyncio.to_thread(_flag_and_close)
     server_keys.CACHED_PAIRS.discard((service_name, kid, served_key))
     async with session.lock:
         if session.served_keys.get(kid) is served:
@@ -447,21 +455,25 @@ async def session_keys_handler(data: TrackKeys, session_id: str, policy: KeyPoli
 
     def store(named: set[str], served_keys: dict[str, tuple[str, str]]) -> tuple[Any, dict[Any, str]]:
         vaults = server_keys.load_server_vaults(service.__class__.__name__)
-        uncached_licence = track_needs_decode_check(track)
-        new: dict[Any, str] = {}
-        for kid_hex, key in pairs.items():
-            served, source = served_keys.get(kid_hex, ("", ""))
-            uncached = uncached_licence and source == "cdm"
-            if kid_hex not in named or (served.lower() == key and not uncached):
-                continue
-            kid = uuid.UUID(hex=kid_hex)
-            if not vaults.is_flagged(kid, key) and not vaults.holds(kid):
-                new[kid] = key
-        if new and vaults.add_keys(new, local=True):
-            log.info(
-                f"Session {sanitize_log(session_id[:12])} sent {len(new)} client content key(s) to the server vaults"
-            )
-        return vaults, new
+        try:
+            uncached_licence = track_needs_decode_check(track)
+            new: dict[Any, str] = {}
+            for kid_hex, key in pairs.items():
+                served, source = served_keys.get(kid_hex, ("", ""))
+                uncached = uncached_licence and source == "cdm"
+                if kid_hex not in named or (served.lower() == key and not uncached):
+                    continue
+                kid = uuid.UUID(hex=kid_hex)
+                if not vaults.is_flagged(kid, key) and not vaults.holds(kid):
+                    new[kid] = key
+            if new and vaults.add_keys(new, local=True):
+                log.info(
+                    f"Session {sanitize_log(session_id[:12])} sent {len(new)} client content key(s) to the server vaults"
+                )
+            return vaults, new
+        except BaseException:
+            vaults.close()
+            raise
 
     try:
         async with session.work():
@@ -469,7 +481,27 @@ async def session_keys_handler(data: TrackKeys, session_id: str, policy: KeyPoli
             served_keys = dict(session.served_keys)
         vaults, new = await asyncio.to_thread(store, named, served_keys)
         if new:
-            asyncio.get_running_loop().run_in_executor(None, partial(vaults.add_keys, new, local=False))
+
+            def _push_remote_and_close() -> None:
+                try:
+                    vaults.add_keys(new, local=False)
+                finally:
+                    vaults.close()
+
+            future = asyncio.get_running_loop().run_in_executor(None, _push_remote_and_close)
+            _pending_vault_pushes.add(future)
+
+            def _on_push_done(done_fut: asyncio.Future[Any]) -> None:
+                _pending_vault_pushes.discard(done_fut)
+                if done_fut.cancelled():
+                    return
+                exc = done_fut.exception()
+                if exc is not None:
+                    log.debug(f"Session {sanitize_log(session_id[:12])} remote vault push failed: {exc!r}")
+
+            future.add_done_callback(_on_push_done)
+        else:
+            await asyncio.to_thread(vaults.close)
     except (Exception, SystemExit) as e:
         log.debug(f"Session {sanitize_log(session_id[:12])} content keys not stored: {e!r}")
     return web.json_response({})

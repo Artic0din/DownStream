@@ -28,25 +28,37 @@ def tunnel_test(server: str | None, proxy: str | None) -> None:
     """
     log = logging.getLogger("tunnel-test")
 
-    proxy = resolve_proxy_arg(proxy, load_proxy_providers()) if proxy else None
-    session = None
-    if proxy:
-        session = requests.Session()
-        session.proxies["all"] = proxy
-        run_proxy.pin(session)
-    local = get_ip_info(session)
-    if not local:
-        raise click.ClickException("Step 1 failed: an IP lookup from this machine did not work.")
-    log.info(f"Step 1: this machine exits at {local['ip']} ({str(local.get('country', '?')).upper()})")
-
-    client = remote_client(server)
+    providers = load_proxy_providers() if proxy else []
     try:
-        tunnel = start_tunnel(client, proxy)
-        log.info(f"Step 2: opened a tunnel to {safe_display_url(client.server_url)}")
-        remote = client.get(f"{CHECK_ROUTE}?id={tunnel.id}")
+        proxy = resolve_proxy_arg(proxy, providers) if proxy else None
+        session = None
+        try:
+            if proxy:
+                session = requests.Session()
+                session.proxies["all"] = proxy
+                run_proxy.pin(session)
+            local = get_ip_info(session)
+        finally:
+            if session is not None:
+                session.close()
+        if not local:
+            raise click.ClickException("Step 1 failed: an IP lookup from this machine did not work.")
+        log.info(f"Step 1: this machine exits at {local['ip']} ({str(local.get('country', '?')).upper()})")
+
+        client = remote_client(server)
+        try:
+            tunnel = start_tunnel(client, proxy)
+            log.info(f"Step 2: opened a tunnel to {safe_display_url(client.server_url)}")
+            remote = client.get(f"{CHECK_ROUTE}?id={tunnel.id}")
+        finally:
+            if client.tunnel:
+                client.tunnel.stop()
+            client.close()
     finally:
-        if client.tunnel:
-            client.tunnel.stop()
+        for provider in providers:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                close()
 
     country = str(remote.get("country", "?")).upper()
     # one exit can answer over IPv4 here and IPv6 there, so a matching country also passes

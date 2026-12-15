@@ -23,7 +23,7 @@ from downstream.downloader.core.drm.verify import (
 from downstream.downloader.core.remote_protocol import APIErrorCode, coded
 from downstream.downloader.core.temp import processing_slot
 from downstream.downloader.core.utilities import log_event
-from downstream.downloader.core.utils.subprocess import ToolFailed, run_tool
+from downstream.downloader.core.utils.subprocess import ToolFailed, cleanup_subprocess, run_tool
 
 log = logging.getLogger(__name__)
 
@@ -147,18 +147,21 @@ def shaka_decrypt(path: Path, keys: str) -> None:
 
             stream_skipped = False
             shaka_log_buffer = ""
-            assert p.stderr is not None
-            for line in iter(p.stderr.readline, ""):
-                line = line.strip()
-                if not line:
-                    continue
-                if "Skip stream" in line:
-                    stream_skipped = True
-                if shaka_noise(line):
-                    continue
-                shaka_log_buffer += f"{line}\n"
+            try:
+                assert p.stderr is not None
+                for line in iter(p.stderr.readline, ""):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if "Skip stream" in line:
+                        stream_skipped = True
+                    if shaka_noise(line):
+                        continue
+                    shaka_log_buffer += f"{line}\n"
 
-            p.wait()
+                p.wait()
+            finally:
+                cleanup_subprocess(p)
 
         if p.returncode == 0xC000013A:  # STATUS_CONTROL_C_EXIT
             raise KeyboardInterrupt()
