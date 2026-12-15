@@ -6564,8 +6564,8 @@ def generate_dv_of(show: dict, config: dict) -> bool:
     try:
         dl = stacked(show, config)[0]
         for flag, value in dl.items():
-            if options.name_of(flag) == "generate_dv":
-                return bool(value)
+            if options.name_of(flag) == "generate_dv" and value not in (None, ""):
+                return bool(options.convert(value, "flag"))
         worker = configured_worker_for_service(show["service"], config)
         eng = _engine_for_backend(worker) if worker else _coord_engine()
         return bool(options.from_dl_config(eng.system.config().dl, show["service"]).get("generate_dv"))

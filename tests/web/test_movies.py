@@ -1732,3 +1732,77 @@ def test_search_route_rejects_signed_in_post_without_csrf_header_before_searchin
 
     assert run(steps) == 403
     assert called == []
+
+
+def test_download_preflight_falls_back_when_adapter_rejects_range_filters(env):
+    from downstream.downloader.core.engine.types import TrackList
+
+    sync, movies, downloads, fake, _ = env
+    set_config(sync, quality_ladders=[LADDER], settings={"quality_ladder": "4K first"})
+    on_services(fake, {"AA": [video(2160, "DV", 24000)]})
+
+    def reject_multi_range(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        if options and "range_" in options:
+            raise EngineError(APIErrorCode.INVALID_PARAMETERS, "multiple ranges not supported")
+        return TrackList(raw=fake.catalogue.tracks[(service, title_id)])
+
+    fake.on_call("catalogue.list_tracks", reject_multi_range)
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.best is not None and report.best.service == "AA"
+    req = movies.movie_request({}, MATRIX, "AA", "AA-603", sync.read_file(), downloads, fake.sync())
+    assert req.service == "AA" and req.runtime_options()["options"]["--quality"] == [2160]
+
+
+def test_search_stops_before_list_tracks_when_deadline_already_expired(env):
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"AA": [video(2160, "DV")]})
+    with pytest.raises(TimeoutError, match="No answer within"):
+        movies.search_service("AA", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR, deadline=time.monotonic() - 1)
+    assert fake.recorded("catalogue.list_tracks") == []
+
+
+def test_unreachable_worker_only_service_stays_in_searched_and_reports_failure(env, monkeypatch):
+    sync, movies, _, fake, _ = env
+    fake.catalogue.services = []
+    set_config(sync, service_defaults={"REM": {"backend": "down-worker"}})
+    monkeypatch.setattr(
+        sync,
+        "resolve_worker",
+        lambda *a, **kw: (_ for _ in ()).throw(sync.JobFailed("Worker down-worker is unreachable")),
+    )
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.searched == ("REM",)
+    assert len(report.failures) == 1 and report.failures[0].service == "REM"
+    assert "unreachable" in report.failures[0].reason
+
+
+def test_string_false_generate_dv_override_matches_between_search_and_download(env):
+    sync, movies, downloads, fake, _ = env
+    fake.system.engine_config = EngineConfig(dl={"generate_dv": True}, cdm={"default": "local_wvd"})
+    hybrid = {"name": "Hybrid", "steps": [{"codec": "", "range": "HYBRID", "min": 2160, "max": 0}]}
+    set_config(
+        sync,
+        quality_ladders=[hybrid],
+        settings={"quality_ladder": "Hybrid"},
+        movies={603: {"options": {"--generate-dv": "false"}}},
+    )
+    on_services(fake, {"AA": [video(2160, "HDR10P", 20000)]})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.matches[0].ladder_fit is False
+    with pytest.raises(ValueError, match="None of the quality ladder"):
+        movies.movie_request(
+            movies.movie_entries(sync.read_file())[603],
+            MATRIX,
+            "AA",
+            "AA-603",
+            sync.read_file(),
+            downloads,
+            fake.sync(),
+        )
+
+
+def test_cached_report_without_ladder_stamp_is_invalidated_when_ladder_is_active(env):
+    sync, movies, _, _, _ = env
+    set_config(sync, quality_ladders=[LADDER], settings={"quality_ladder": "4K first"})
+    legacy = {"search": {"ladder_name": "4K first", "matches": [], "searched": [], "failures": [], "searched_at": 1}}
+    assert movies.last_search(legacy, {}, sync.read_file()) is None

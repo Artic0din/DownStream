@@ -209,6 +209,8 @@ def configured_services(config: dict, coord) -> list[str]:
                     (s for s in worker_engine.catalogue.list_services().services if s.get("tag") == tag), None
                 )
             except (sonarr_sync.JobFailed, EngineError):
+                # Keep unreachable worker-routed services so search surfaces the worker failure instead of hiding it.
+                catalogue.setdefault(tag, {"tag": tag, "has_search": True})
                 continue
             if routed is not None:
                 catalogue[tag] = routed
@@ -496,6 +498,26 @@ def judged(film: MovieCandidate, ladder: dict | None, parts: list[dict], generat
     )
 
 
+def _engine_within(engine: SyncEngine, deadline: float | None) -> SyncEngine:
+    """Return `engine` bounded by the remaining search budget, raising TimeoutError once the budget is spent."""
+    if deadline is None:
+        return engine.with_timeout(SEARCH_TIMEOUT) if hasattr(engine, "with_timeout") else engine
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"No answer within {SEARCH_TIMEOUT} s")
+    return engine.with_timeout(remaining) if hasattr(engine, "with_timeout") else engine
+
+
+def _list_movie_tracks(show: dict, config: dict, request: dict, ladder: dict | None, engine: SyncEngine) -> list[dict]:
+    """List a movie's tracks, falling back to unfiltered listing when an adapter refuses multi-range filters."""
+    try:
+        return sonarr_sync.list_tracks(show, config, request, ladder, engine)
+    except EngineError as e:
+        if ladder is not None and e.code is APIErrorCode.INVALID_PARAMETERS:
+            return sonarr_sync.list_tracks(show, config, request, None, engine)
+        raise
+
+
 def search_service(
     service: str, entry: dict, movie: dict, config: dict, ladder: dict | None, coord, *, deadline: float | None = None
 ) -> MovieCandidate | None:
@@ -504,25 +526,19 @@ def search_service(
     with sonarr_sync.on_coordinator(coord):
         show = {**entry, "service": service}
         _, engine = sonarr_sync.resolve_worker(service, config, coordinator=coord)
-        remaining = SEARCH_TIMEOUT if deadline is None else max(1.0, deadline - time.monotonic())
-        bounded = engine.with_timeout(remaining) if hasattr(engine, "with_timeout") else engine
+        bounded = _engine_within(engine, deadline)
         params = sonarr_sync.serve_params(show, config, bounded)
         try:
             found = find_film({"service": service}, movie, bounded, params)
         except sonarr_sync.Unmatched:
             return None
+        bounded = _engine_within(engine, deadline)
         film = MovieCandidate(service, found["title"], str(found["name"] or ""), found["year"], found["how"])
         request = {**params, "service": service, "title_id": film.title_id, "wanted": None}
         try:
-            parts = sonarr_sync.list_tracks(show, config, request, ladder or ANY_VIDEO, bounded)
+            parts = _list_movie_tracks(show, config, request, ladder or ANY_VIDEO, bounded)
         except EngineError as e:
-            if e.code is APIErrorCode.INVALID_PARAMETERS:
-                try:  # an adapter that refuses multi-range filters still lists its default tracks
-                    parts = sonarr_sync.list_tracks(show, config, request, None, bounded)
-                except EngineError as fallback_error:
-                    return replace(film, ladder_fit=not ladder, track_error=no_credentials(fallback_error))
-            else:
-                return replace(film, ladder_fit=not ladder, track_error=no_credentials(e))
+            return replace(film, ladder_fit=not ladder, track_error=no_credentials(e))
         return judged(film, ladder, parts, bool(ladder) and sonarr_sync.generate_dv_of(show, config))
 
 
@@ -613,10 +629,15 @@ def movie_request(
     for key in ("proxy", "proxy_download"):
         if key in dl_config and sonarr_sync._drop_yaml_proxy(dl_config[key]):
             dl_config.pop(key)  # its login masked (http://***@host) by the engine's config: no proxy to log in to
+    dl_specs = options.dl_specs()
+    flag_names = {s.get("name") or options.name_of(s["flag"]) for s in dl_specs if s.get("kind") == "flag"}
     for flag, value in dl.items():
-        if value is False:  # to_params drops false flags: the movie's own off still beats downstream.yaml's on
-            dl_config.pop(options.name_of(flag), None)
-    params = {**dl_config, **options.to_params(dl, options.dl_specs())}
+        name = options.name_of(flag)
+        if value is False or (
+            name in flag_names and value not in (None, "") and options.convert(value, "flag") is False
+        ):  # to_params drops false flags: the movie's own off still beats downstream.yaml's on
+            dl_config.pop(name, None)
+    params = {**dl_config, **options.to_params(dl, dl_specs)}
     if audio := entry.get("audio"):
         params["a_lang"] = [str(a) for a in ([audio] if isinstance(audio, str) else audio)]
     if subtitles := entry.get("subtitles"):
@@ -629,7 +650,7 @@ def movie_request(
             "title_id": title_id,
             "wanted": None,
         }
-        if tracks := sonarr_sync.list_tracks(show, config, asked, ladder, engine):
+        if tracks := _list_movie_tracks(show, config, asked, ladder, engine):
             sonarr_sync.apply_ladder_tracks(show, asked, ladder, tracks)
         params = asked
     flags = {options.flag_of(k): v for k, v in params.items() if k not in NOT_FLAGS}
@@ -938,7 +959,7 @@ def last_search(own: dict, entry: dict, config: dict) -> dict | None:
     report, ladder = own.get("search"), movie_ladder(entry, config)
     if not isinstance(report, dict) or (report.get("ladder_name") or "") != (ladder["name"] if ladder else ""):
         return None
-    if report.get("ladder_stamp") and report.get("ladder_stamp") != ladder_fingerprint(ladder):
+    if (report.get("ladder_stamp") or "") != ladder_fingerprint(ladder):
         return None
     return report
 
