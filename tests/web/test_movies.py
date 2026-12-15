@@ -2080,12 +2080,21 @@ def test_on_disk_replacement_guards_against_file_change_server_change_and_wrong_
     movies.change_state(coord, 603, pending={"old": None, "at": 1.0, "url": URL}, replace=None)
     on_services(env[3], {"AA": [video(1080)]})
     env[3].on_call("jobs.get", lambda *a, **kw: {"status": "failed", "error_message": "done"})
+    before_starts = len(env[3].recorded("jobs.start"))
     movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
     join_downloads(sync)
+    assert len(env[3].recorded("jobs.start")) == before_starts + 1
     assert "pending" not in movies.read_state(coord)["603"]
 
-    # 10. File swapped during manualimport candidate discovery is caught before POST /command
+    # 10. Multiple waiting videos under an active replace record are refused before any ManualImport
     folder = waiting_file(downloads)
+    (folder / "second.mkv").write_bytes(b"second film")
+    movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL})
+    with pytest.raises(RuntimeError, match="Multiple video files wait"):
+        movies.import_movie(MATRIX, downloads, URL, KEY, coord)
+    (folder / "second.mkv").unlink()
+
+    # 11. File swapped during manualimport candidate discovery is caught before POST /command
     file_path = sync.seen_by("radarr_downloads", folder / "film.mkv")
     movies.change_state(coord, 603, replace={"old": 5, "at": 10.0, "url": URL})
     responses.replace(responses.GET, f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": True, "movieFile": {"id": 5}})
@@ -2100,7 +2109,7 @@ def test_on_disk_replacement_guards_against_file_change_server_change_and_wrong_
         movies.import_movie(MATRIX, downloads, URL, KEY, coord)
     assert "replace" not in movies.read_state(coord)["603"]
 
-    # 11. finish_imports does not delete a brand-new replacement admitted after the sync snapshot was taken
+    # 12. finish_imports does not delete a brand-new replacement admitted after the sync snapshot was taken
     (folder / "film.mkv").unlink()
     fresh_rep = {"old": 5, "at": 999.0, "url": URL}
     movies.change_state(coord, 603, replace=fresh_rep)
