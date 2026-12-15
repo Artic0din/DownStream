@@ -506,3 +506,103 @@ def test_unvalidated_serve_refuses_a_key_with_a_malformed_tier(
     )
     assert set(prepared.serve_config["users"]) == {"ok-key"}
     assert problem in caplog.text
+
+
+async def test_sighup_reload_runs_off_event_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import signal
+    import threading
+
+    from downstream.downloader.core.server_runtime import ServerRuntime
+
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP unavailable on this platform")
+
+    app = web.Application()
+    runtime = ServerRuntime.for_existing_app(app, no_key=False, serve_widevine=False, serve_playready=False)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    registered: dict[int, object] = {}
+
+    def fake_add_signal_handler(sig: int, callback: object, *args: object) -> None:
+        registered[sig] = callback
+
+    monkeypatch.setattr(loop, "add_signal_handler", fake_add_signal_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: registered.pop(sig, None) is not None)
+
+    done = asyncio.Event()
+    reload_threads: list[int] = []
+
+    def spy_reload(*, logger: object = None) -> object:
+        reload_threads.append(threading.get_ident())
+        loop.call_soon_threadsafe(done.set)
+        return None
+
+    monkeypatch.setattr(runtime, "reload_from_path", spy_reload)
+    runtime.install_sighup_reload(app, logger=LOG)
+    app.freeze()
+    await app.startup()
+    try:
+        callback = registered[signal.SIGHUP]
+        assert callable(callback)
+        callback()
+        await asyncio.wait_for(done.wait(), timeout=5.0)
+    finally:
+        await app.shutdown()
+        await app.cleanup()
+
+    assert reload_threads and loop_thread not in reload_threads
+
+
+async def test_sighup_reload_coalesces_and_shutdown_waits_without_abandoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+    import threading
+
+    from downstream.downloader.core.server_runtime import ServerRuntime
+
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP unavailable on this platform")
+
+    app = web.Application()
+    runtime = ServerRuntime.for_existing_app(app, no_key=False, serve_widevine=False, serve_playready=False)
+    loop = asyncio.get_running_loop()
+    registered: dict[int, object] = {}
+
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, cb, *a: registered.__setitem__(sig, cb))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: registered.pop(sig, None) is not None)
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def blocking_reload(*, logger: object = None) -> object:
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(timeout=5.0)
+        return None
+
+    monkeypatch.setattr(runtime, "reload_from_path", blocking_reload)
+    runtime.install_sighup_reload(app, logger=LOG)
+    app.freeze()
+    await app.startup()
+    callback = registered[signal.SIGHUP]
+    assert callable(callback)
+    callback()
+    await asyncio.to_thread(started.wait, 5.0)
+    # Trigger a second SIGHUP while the first is in flight, then shut down and cancel shutdown mid-wait:
+    # cancellation must propagate only after the active reload finishes.
+    callback()
+    shutdown_task = asyncio.create_task(app.shutdown())
+    await asyncio.sleep(0.05)
+    assert signal.SIGHUP not in registered
+    assert not shutdown_task.done()
+    shutdown_task.cancel()
+    await asyncio.sleep(0.05)
+    assert not shutdown_task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+    await app.cleanup()
+    assert calls == 1

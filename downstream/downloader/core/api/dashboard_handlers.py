@@ -230,12 +230,21 @@ async def dashboard_services_handler(request: web.Request) -> web.Response:
     sessions = Counter(entry.service_tag for entry in get_session_store().list())
     jobs = Counter(job.service for job in get_download_manager().list_jobs() if job.status not in TERMINAL_STATUSES)
     errors = {err.split(":", 1)[0]: err for err in services_module.LOAD_ERRORS if ":" in err}
-    staged_commits: dict[Any, str | None] = {}
 
     tags = Services.get_tags() if request.query.get("all") == "1" else configured_service_tags()
     catalogue = await asyncio.to_thread(
         service_catalogue.service_catalogue, [tag for tag in tags if tag in services_module.MODULES]
     )
+    staged_sources = {
+        source
+        for tag in tags
+        if tag in services_module.PENDING and (source := services_module.service_source_dir(tag)) is not None
+    }
+
+    def _read_staged_commits() -> dict[Any, str | None]:
+        return {source: head(source) if (source / ".git").exists() else None for source in staged_sources}
+
+    staged_commits: dict[Any, str | None] = await asyncio.to_thread(_read_staged_commits) if staged_sources else {}
     rows = []
     for tag in tags:
         error = errors.get(tag)
@@ -253,8 +262,6 @@ async def dashboard_services_handler(request: web.Request) -> web.Response:
         }
         if staged:
             source = services_module.service_source_dir(tag)
-            if source is not None and source not in staged_commits:
-                staged_commits[source] = head(source) if (source / ".git").exists() else None
             row["staged_commit"] = staged_commits.get(source)
         if (accounts := auth_policy.server_account_regions(tag)) is not None:
             row["server_accounts"] = accounts

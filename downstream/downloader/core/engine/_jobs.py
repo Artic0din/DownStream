@@ -358,7 +358,13 @@ class EmbeddedJobs:
             allowed = eff_policy.services
             allowed_upper = {a.upper() for a in allowed} if allowed is not None else None
             owner = download_manager.owner_id(eff_policy.owner_key)
-            if not download_manager.delete_job_history(job_id, allowed=allowed_upper, owner=owner):
+            deleted = await asyncio.to_thread(
+                download_manager.delete_job_history,
+                job_id,
+                allowed=allowed_upper,
+                owner=owner,
+            )
+            if not deleted:
                 raise EngineError(APIErrorCode.NOT_FOUND, "History entry not found", details={"job_id": job_id})
 
         await self._runtime.run("delete_history", _op, policy=policy)

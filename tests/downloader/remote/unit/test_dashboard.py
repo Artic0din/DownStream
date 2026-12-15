@@ -687,3 +687,35 @@ async def test_stats_middleware_redacts_sensitive_query_params_in_session_action
             assert leaked not in str(recorded)
     finally:
         await store.delete(entry.session_id)
+
+
+async def test_dashboard_services_offloads_staged_git_head(
+    aiohttp_client, dashboard_cfg, monkeypatch, tmp_path
+) -> None:
+    import threading
+
+    from downstream.downloader.core import service_repo
+    from downstream.downloader.core import services as services_module
+
+    repo_dir = tmp_path / "svc-repo"
+    (repo_dir / ".git").mkdir(parents=True)
+    loop_thread = threading.get_ident()
+    head_threads: list[int] = []
+
+    def spy_head(path: object) -> str:
+        head_threads.append(threading.get_ident())
+        return "abc1234"
+
+    monkeypatch.setattr(services_module, "SERVICES", [repo_dir / "DDD" / "__init__.py"])
+    monkeypatch.setattr(services_module, "MODULES", {})
+    monkeypatch.setattr(services_module, "LOAD_ERRORS", [])
+    monkeypatch.setattr(services_module, "PENDING", {"DDD"})
+    monkeypatch.setattr(services_module, "service_source_dir", lambda tag: repo_dir if tag == "DDD" else None)
+    monkeypatch.setattr(service_repo, "head", spy_head)
+
+    client = await aiohttp_client(make_app())
+    resp = await client.get("/api/dashboard/services", headers={"X-Secret-Key": "dash-secret"})
+    assert resp.status == 200
+    rows = {r["tag"]: r for r in await resp.json()}
+    assert rows["DDD"]["staged_commit"] == "abc1234"
+    assert head_threads and loop_thread not in head_threads

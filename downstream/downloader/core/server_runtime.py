@@ -1597,21 +1597,80 @@ class ServerRuntime:
             )
 
     def install_sighup_reload(self, app: web.Application, *, logger: logging.Logger | None = None) -> None:
-        """Register a ``SIGHUP`` handler so ``systemctl reload`` hot-reloads ``downstream.yaml``."""
+        """Register a ``SIGHUP`` handler so ``systemctl reload`` hot-reloads ``downstream.yaml`` off the event loop."""
         active_log = logger or self._logger
+        active_task: asyncio.Task[None] | None = None
+        reload_again = False
+        shutting_down = False
+        registered = False
+
+        def _unregister_signal() -> None:
+            nonlocal registered
+            if registered and sys.platform != "win32":
+                with suppress(AttributeError, NotImplementedError, RuntimeError):
+                    asyncio.get_running_loop().remove_signal_handler(signal.SIGHUP)
+                registered = False
 
         async def start(_app: web.Application) -> None:
+            nonlocal active_task, reload_again, registered
             if sys.platform == "win32":
                 return
+            loop = asyncio.get_running_loop()
+
+            async def _run_reload() -> None:
+                nonlocal active_task, reload_again
+                try:
+                    while not shutting_down:
+                        reload_again = False
+                        try:
+                            await asyncio.to_thread(self.reload_from_path, logger=active_log)
+                        except Exception:
+                            active_log.exception("Config hot-reload failed")
+                        if not reload_again or shutting_down:
+                            return
+                finally:
+                    active_task = None
+
+            def _schedule_reload() -> None:
+                nonlocal active_task, reload_again
+                if shutting_down:
+                    return
+                if active_task is not None and not active_task.done():
+                    reload_again = True
+                    return
+                active_task = loop.create_task(_run_reload(), name="sighup-config-reload")
+
             try:
-                asyncio.get_running_loop().add_signal_handler(
-                    signal.SIGHUP, lambda: self.reload_from_path(logger=active_log)
-                )
+                loop.add_signal_handler(signal.SIGHUP, _schedule_reload)
             except (AttributeError, NotImplementedError):
                 return
+            registered = True
             active_log.info("Config hot-reload: send SIGHUP (systemctl reload) after editing downstream.yaml")
 
+        async def shutdown(_app: web.Application) -> None:
+            nonlocal shutting_down
+            shutting_down = True
+            _unregister_signal()
+            task = active_task
+            if task is None or task.done():
+                return
+            cancelled = False
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    break
+            if cancelled:
+                raise asyncio.CancelledError
+
+        async def cleanup(_app: web.Application) -> None:
+            _unregister_signal()
+
         app.on_startup.append(start)
+        app.on_shutdown.append(shutdown)
+        app.on_cleanup.append(cleanup)
 
     def install_unified_lifecycle(
         self,
