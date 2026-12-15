@@ -10414,12 +10414,12 @@ def _run_episodes_in_context(
                     scoped_pages[0] if scoped_pages else initial_pages[0],
                 )
                 persisted_svc = (
-                    durable.attempt_service or (durable.submission.service if durable.submission else None)
+                    (durable.submission.service if durable.submission else durable.attempt_service)
                     if durable and (durable.attempt_job_id or durable.submission)
                     else None
                 )
                 persisted_title = (
-                    durable.attempt_title or (durable.submission.title_id if durable.submission else None)
+                    (durable.submission.title_id if durable.submission else durable.attempt_title)
                     if durable and (durable.attempt_job_id or durable.submission)
                     else None
                 )

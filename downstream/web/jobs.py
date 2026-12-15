@@ -1036,8 +1036,8 @@ def _reconcile_child(child: JobChild, result: AttemptStatus | AttemptObservation
             state="queued" if status == "queued" else "downloading",
             attempt_job_id=observed.attempt_id or child.attempt_job_id,
             attempt_backend=child.submission.backend if child.submission else child.attempt_backend,
-            attempt_service=child.attempt_service or (child.submission.service if child.submission else None),
-            attempt_title=child.attempt_title or (child.submission.title_id if child.submission else None),
+            attempt_service=child.submission.service if child.submission else child.attempt_service,
+            attempt_title=child.submission.title_id if child.submission else child.attempt_title,
             submission=None,
         )
     if status == "cancelled":
@@ -1774,8 +1774,8 @@ class JobStore:
                 state=state,
                 attempt_job_id=identifier,
                 attempt_backend=backend,
-                attempt_service=child.attempt_service or (child.submission.service if child.submission else None),
-                attempt_title=child.attempt_title or (child.submission.title_id if child.submission else None),
+                attempt_service=child.submission.service if child.submission else child.attempt_service,
+                attempt_title=child.submission.title_id if child.submission else child.attempt_title,
                 attempt_generation=next_gen,
                 failure=None,
                 submission=None,
@@ -1809,7 +1809,14 @@ class JobStore:
     def clear_child_attempt(self, job_id: str, item_id: str, attempt_job_id: str) -> DownstreamJob:
         def clear(child: JobChild, _: StoreDocument) -> JobChild:
             _require(child.attempt_job_id == attempt_job_id, "Attempt changed")
-            return replace(child, attempt_job_id=None, attempt_backend=None, state="waiting")
+            return replace(
+                child,
+                attempt_job_id=None,
+                attempt_backend=None,
+                attempt_service=None,
+                attempt_title=None,
+                state="waiting",
+            )
 
         return self._change_child(job_id, item_id, clear)
 

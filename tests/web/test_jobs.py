@@ -2194,3 +2194,95 @@ def test_attempt_generation_and_ownership_reject_stale_worker_results(store, tmp
     assert finished.children[0].state == "completed"
     with pytest.raises(jobs.AttemptConflict):
         store.complete_child(BATCH, item.id, expected_attempt_id="attempt-2", expected_generation=2)
+
+
+def test_clear_child_attempt_clears_source_and_resubmit_uses_new_submission(store, tmp_path):
+    item = jobs.episode_item(None, 30)
+    store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+
+    store.set_child_submission(BATCH, item.id, jobs.Submission("worker-a", "STAN", "stan-title", "/dl", (), now))
+    started = store.start_child_attempt(BATCH, item.id, "attempt-1", backend="worker-a")
+    assert started.children[0].attempt_service == "STAN"
+    assert started.children[0].attempt_title == "stan-title"
+
+    cleared = store.clear_child_attempt(BATCH, item.id, "attempt-1")
+    child = cleared.children[0]
+    assert child.attempt_job_id is None
+    assert child.attempt_backend is None
+    assert child.attempt_service is None
+    assert child.attempt_title is None
+    assert child.state == "waiting"
+
+    reloaded = jobs.JobStore(tmp_path / "jobs.json").get_job(BATCH)
+    assert reloaded.children[0].attempt_service is None
+    assert reloaded.children[0].attempt_title is None
+
+    # Resubmit to a different service and confirm start_child_attempt records the new coordinates.
+    store.set_child_submission(BATCH, item.id, jobs.Submission("worker-b", "ATVP", "atvp-title", "/dl", (), now))
+    restarted = store.start_child_attempt(BATCH, item.id, "attempt-2", backend="worker-b")
+    assert restarted.children[0].attempt_service == "ATVP"
+    assert restarted.children[0].attempt_title == "atvp-title"
+
+
+@pytest.mark.parametrize("via_reconcile", [False, True])
+def test_submission_source_precedes_stale_attempt_source(store, via_reconcile):
+    item = jobs.episode_item(None, 31)
+    store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+
+    # Pre-existing source coordinates on the child must not override a newer submission.
+    store.set_child_source(BATCH, item.id, "STAN", "stan-old")
+    store.set_child_submission(BATCH, item.id, jobs.Submission("worker-b", "ATVP", "atvp-new", "/dl", (), now))
+
+    if via_reconcile:
+        job = store.reconcile_child_attempt(
+            BATCH,
+            item.id,
+            None,
+            jobs.AttemptObservation("downloading", attempt_id="attempt-reconciled"),
+        )
+    else:
+        job = store.start_child_attempt(BATCH, item.id, "attempt-started", backend="worker-b")
+
+    child = job.children[0]
+    assert child.attempt_service == "ATVP"
+    assert child.attempt_title == "atvp-new"
+    assert child.submission is None
+
+
+def test_clear_then_resubmit_reconcile_uses_new_submission(store):
+    item = jobs.episode_item(None, 32)
+    store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+
+    store.set_child_submission(BATCH, item.id, jobs.Submission("worker-a", "STAN", "stan-title", "/dl", (), now))
+    store.start_child_attempt(BATCH, item.id, "attempt-1", backend="worker-a")
+    store.clear_child_attempt(BATCH, item.id, "attempt-1")
+
+    store.set_child_submission(BATCH, item.id, jobs.Submission("worker-b", "NF", "nf-title", "/dl", (), now))
+    (reconciled,) = store.reconcile_startup(lambda *_: jobs.AttemptObservation("queued", attempt_id="attempt-2"))
+    child = reconciled.children[0]
+    assert child.attempt_job_id == "attempt-2"
+    assert child.attempt_backend == "worker-b"
+    assert child.attempt_service == "NF"
+    assert child.attempt_title == "nf-title"
+
+
+def test_attempt_source_preserved_when_no_submission_present(store):
+    item = jobs.episode_item(None, 33)
+    store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
+
+    store.set_child_source(BATCH, item.id, "STAN", "stan-title")
+    started = store.start_child_attempt(BATCH, item.id, "attempt-1", backend="worker-a")
+    assert started.children[0].attempt_service == "STAN"
+    assert started.children[0].attempt_title == "stan-title"
+
+    reconciled = store.reconcile_child_attempt(
+        BATCH,
+        item.id,
+        "attempt-1",
+        jobs.AttemptObservation("downloading", attempt_id="attempt-1"),
+    )
+    assert reconciled.children[0].attempt_service == "STAN"
+    assert reconciled.children[0].attempt_title == "stan-title"

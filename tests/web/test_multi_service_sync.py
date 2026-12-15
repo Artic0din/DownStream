@@ -1791,6 +1791,68 @@ def test_combined_coverage_persisted_before_submit_cleared_on_fallthrough_and_re
     assert job_res.find_child("sonarr:102").state == "completed"
 
 
+def test_resume_pending_submission_prefers_submission_source_over_stale_attempt_source(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from downstream.web import jobs
+
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+
+    ep1 = _episode(101, 1, 1, title="Pilot")
+    monkeypatch.setattr(sync, "sonarr_get", lambda endpoint, **kw: [ep1] if endpoint == "episode" else [])
+
+    stan_url = "https://www.stan.com.au/watch/fbi"
+    atvp_url = "https://tv.apple.com/show/fbi"
+    config = {
+        "settings": {"service_priority": ["STAN", "ATVP"]},
+        "series": {
+            349464: {
+                "file_name": "FBI",
+                "ladder": "4K, then 1080p",
+                "sources": [
+                    {"service": "STAN", "title": stan_url},
+                    {"service": "ATVP", "title": atvp_url},
+                ],
+            }
+        },
+    }
+
+    store = sync.job_store()
+    batch = "batch-sub-resume"
+    assert (
+        store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 101),), {}), job_id=batch).outcome
+        == "added"
+    )
+    out_dir = sync.episode_folder(ep1)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "FBI.S01E01.ATVP.mkv").write_bytes(b"video")
+
+    # Pre-existing stale attempt source must not override a newer pending submission on resume.
+    store.set_child_source(batch, "sonarr:101", "STAN", stan_url)
+    store.set_child_submission(
+        batch,
+        "sonarr:101",
+        jobs.Submission(
+            "", "ATVP", atvp_url, str(out_dir), ("S01E01",), datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        ),
+    )
+
+    resumed_services: list[str] = []
+
+    def fake_resume(run, batch_id, child, backend):
+        resumed_services.append(run.card["service"])
+        return "downloaded"
+
+    monkeypatch.setattr(sync, "resume_durable_attempt", fake_resume)
+    monkeypatch.setattr(sync, "import_episode", lambda ep, out, replace=False, covered=None: None)
+    monkeypatch.setattr(sync, "run_job_retrying", lambda *a, **k: pytest.fail("must observe, not re-submit"))
+
+    rc = sync.run_episodes(config, {}, [ep1], manual=True, replace=False, kind="manual", batch=batch)
+    assert rc == 0
+    assert resumed_services == ["ATVP"]
+
+
 def test_strict_replacement_filters_after_season_page_resolution(tmp_path, monkeypatch):
     # Finding 3: strict replacement (replace=True, target_service=...) filters against resolved season_page service.
     sync, _ = _reload(tmp_path, monkeypatch)
