@@ -800,3 +800,108 @@ def test_source_key_and_lookup_disambiguate_same_service_urls_with_bare_fallback
         sources.lookup_source_entry(legacy, "STAN", "https://stan/any", unique_services=frozenset({"STAN"}))["count"]
         == 8
     )
+
+
+def test_series_sources_preserves_proxy_override_layers(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync as sync_mod
+
+    sync_mod = importlib.reload(sync_mod)
+    monkeypatch.setattr(sync_mod, "no_cdm", lambda *a, **k: "")
+    monkeypatch.setattr(sync_mod, "service_entry", lambda *a, **k: {})
+    stub_engine = SimpleNamespace(system=SimpleNamespace(config=lambda: SimpleNamespace(dl={})))
+
+    show = {
+        "file_name": "FBI",
+        "options": {
+            "--no-proxy": True,
+            "--no-proxy-download": True,
+            "--workers": 2,
+        },
+        "sources": [
+            {
+                "service": "STAN",
+                "title": "https://www.stan.com.au/watch/fbi",
+                "options": {
+                    "--proxy": "http://stan-proxy:8080",
+                    "--proxy-download": "http://stan-dl:8080",
+                },
+            },
+            {
+                "service": "ATVP",
+                "title": "https://tv.apple.com/show/fbi",
+                "options": {"--no-proxy": True},
+            },
+        ],
+    }
+    mat = {s["service"]: s for s in sources.series_sources(show)}
+    stan = mat["STAN"]
+    assert stan["options"] == {
+        "--workers": 2,
+        "--proxy": "http://stan-proxy:8080",
+        "--proxy-download": "http://stan-dl:8080",
+    }
+
+    config = {"defaults": {"--proxy": "http://default:8080"}}
+    dl_opts, _ = sync_mod.stacked(stan, config)
+    assert dl_opts["--proxy"] == "http://stan-proxy:8080"
+    assert dl_opts["--proxy-download"] == "http://stan-dl:8080"
+    assert "--no-proxy" not in dl_opts
+    assert "--no-proxy-download" not in dl_opts
+
+    req = sync_mod.download_request(stan, config, "S01E01", tmp_path, engine=stub_engine)
+    assert req["proxy"] == "http://stan-proxy:8080"
+    assert req["proxy_download"] == "http://stan-dl:8080"
+    assert "no_proxy" not in req
+    assert "no_proxy_download" not in req
+
+    # Reverse direction: shared --proxy overridden by source --no-proxy.
+    reverse_show = {
+        "file_name": "FBI",
+        "options": {"--proxy": "http://shared:8080"},
+        "sources": [
+            {
+                "service": "ATVP",
+                "title": "https://tv.apple.com/show/fbi",
+                "options": {"--no-proxy": True},
+            },
+        ],
+    }
+    atvp = sources.series_sources(reverse_show)[0]
+    assert atvp["options"] == {"--no-proxy": True}
+    rev_dl, _ = sync_mod.stacked(atvp, config)
+    assert rev_dl["--no-proxy"] is True
+    assert "--proxy" not in rev_dl
+    rev_req = sync_mod.download_request(atvp, config, "S01E01", tmp_path, engine=stub_engine)
+    assert rev_req["no_proxy"] is True
+    assert "proxy" not in rev_req
+
+    # Single configured layer with both opposite flags preserves the original layer for later with_options overrides.
+    single_layer_show = {
+        "file_name": "FBI",
+        "sources": [
+            {
+                "service": "STAN",
+                "title": "https://www.stan.com.au/watch/fbi",
+                "options": {
+                    "--proxy": "http://stan-proxy:8080",
+                    "--no-proxy": True,
+                    "--proxy-download": "http://stan-dl:8080",
+                    "--no-proxy-download": True,
+                },
+            },
+        ],
+    }
+    single_stan = sources.series_sources(single_layer_show)[0]
+    assert single_stan["options"] == {"--no-proxy": True, "--no-proxy-download": True}
+    re_enabled = sync_mod.with_options(
+        single_stan,
+        {"options": {"--no-proxy": False, "--no-proxy-download": False}},
+    )
+    re_dl, _ = sync_mod.stacked(re_enabled, config)
+    assert re_dl["--proxy"] == "http://stan-proxy:8080"
+    assert re_dl["--proxy-download"] == "http://stan-dl:8080"
+    assert not re_dl.get("--no-proxy")
+    assert not re_dl.get("--no-proxy-download")

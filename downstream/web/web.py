@@ -13283,7 +13283,6 @@ def upgrade_candidates(config: dict, only: set | None = None) -> list[tuple]:
         multi = sonarr_sync.is_multi_source(show)
         if multi:
             attached = sources.ordered_sources(show, config)
-            attached_tags = [s["service"] for s in attached]
             series_ladder = sonarr_sync.series_ladder_of(show, config)
             season_nums = {int(n) for src in attached for n in (src.get("season_pages") or {})}
             has_ladder = bool(series_ladder) or any(
@@ -13317,6 +13316,8 @@ def upgrade_candidates(config: dict, only: set | None = None) -> list[tuple]:
                 ladder = series_ladder or _shared_season_ladder(attached, e["seasonNumber"], config)
                 if not ladder:
                     continue
+                season_pages = [sonarr_sync.season_page(src, e["seasonNumber"]) for src in attached]
+                season_tags = [page["service"] for page in season_pages]
                 file_group = str(file.get("releaseGroup") or "")
                 track = ladder_track(file.get("mediaInfo") or {})
                 track["added"] = file.get("dateAdded") or ""
@@ -13326,19 +13327,16 @@ def upgrade_candidates(config: dict, only: set | None = None) -> list[tuple]:
                     groups_stamp = sonarr_sync.release_groups_stamp(show, config, e["seasonNumber"])
                     if groups_stamp:
                         track["ours"] = groups_stamp
-                    source_tags = [
-                        sonarr_sync.release_group_of(sonarr_sync.season_page(src, e["seasonNumber"]), config)[0]
-                        for src in attached
-                    ]
+                    source_tags = [sonarr_sync.release_group_of(page, config)[0] for page in season_pages]
                     other_group_possible = any(tag and file_group.lower() != tag.lower() for tag in source_tags)
-                current_service = sonarr_sync.file_source_service(file, attached_tags)
+                current_service = sonarr_sync.file_source_service(file, season_tags)
                 if current_service:
                     track["source_service"] = current_service
                 step = sonarr_sync.step_of(ladder, track)
                 priority_eligible = (
                     prio_upgrade_on
                     and current_service is not None
-                    and sources.priority_rank(current_service, show, config, fallback_order=attached_tags) > 0
+                    and sources.priority_rank(current_service, show, config, fallback_order=season_tags) > 0
                 )
                 if step > 0 or other_group_possible or priority_eligible:
                     work.append((serie, show, ladder, e, track, step))
@@ -13822,7 +13820,8 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
         for ep_id, st in multi_state.items():
             serie, multi_show, ladder, e, track, step = st["work"]
             upgrade_scan["done"] += 1
-            attached_tags = [s["service"] for s in st["attached"]]
+            season_pages = [sonarr_sync.season_page(src, e["seasonNumber"]) for src in st["attached"]]
+            season_tags = [page["service"] for page in season_pages]
             current_service = track.get("source_service")
             item = None
             best_step_0based: int | None = None
@@ -13833,7 +13832,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     ladder=ladder,
                     show=multi_show,
                     config=config,
-                    fallback_order=attached_tags,
+                    fallback_order=season_tags,
                     eq_height_fn=sonarr_sync.eq_height,
                 )
                 best = ranked[0]
@@ -13848,9 +13847,8 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     if winner_ours and file_group.lower() != winner_ours.lower():
                         cur_matches_own = False
                         if current_service and not sources.upgrade_by_service_priority_enabled(multi_show, config):
-                            for src in st["attached"]:
-                                if src["service"] == current_service:
-                                    cur_page = sonarr_sync.season_page(src, e["seasonNumber"])
+                            for cur_page in season_pages:
+                                if cur_page["service"] == current_service:
                                     cur_ours = sonarr_sync.release_group_of(cur_page, config)[0]
                                     if cur_ours and file_group.lower() == cur_ours.lower():
                                         cur_matches_own = True
@@ -13864,7 +13862,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     candidate_service=best_svc,
                     show=multi_show,
                     config=config,
-                    fallback_order=attached_tags,
+                    fallback_order=season_tags,
                 )
                 if not should_up and best_step_0based == step and cand_track_info.get("group"):
                     should_up, reason = True, "quality"
@@ -13888,7 +13886,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
             best_is_top = (
                 item is not None
                 and best_step_0based == 0
-                and sources.priority_rank(best_svc, multi_show, config, fallback_order=attached_tags) == 0
+                and sources.priority_rank(best_svc, multi_show, config, fallback_order=season_tags) == 0
             )
             if incomplete and not best_is_top:
                 if st["failed_sources"] > 0:
