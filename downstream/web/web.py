@@ -1927,7 +1927,14 @@ async def state(request):
         series = await sonarr_side
     except sonarr.SONARR_ERRORS as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e))
-    cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
+
+    def _load_run_cards() -> list[dict]:
+        return run_cards() if sonarr_sync.RUNS_DIR.exists() else []
+
+    def _load_state_files() -> tuple[dict | None, dict, dict]:
+        return update_info(), read_json(NEWS_FILE, {}), backups_info()
+
+    cards = await asyncio.to_thread(_load_run_cards)
     authentication_entries = await _run_ui_sync(authentication_services, service_entries)
     coord = _coordinator(request)
     config = await asyncio.to_thread(read_config, coord)  # one read: the tiles' dates and the page's config agree
@@ -1938,6 +1945,7 @@ async def state(request):
     series = [{**s, "nextAiring": scheduled[s["tvdbId"]]} if s["tvdbId"] in scheduled else s for s in series]
     others, only_there = await asyncio.to_thread(sonarrs_of_series, {s["tvdbId"] for s in series})
     series = sorted(series + only_there, key=lambda s: s["title"].lower())
+    update, news, backups = await asyncio.to_thread(_load_state_files)
     return web.json_response(
         {
             "series": series,
@@ -1951,14 +1959,14 @@ async def state(request):
             "downloader_error": downloader_error,
             "version": __version__,
             "build": BUILD,
-            "update": update_info(),
+            "update": update,
             "dl_options": await _run_ui_sync(dl_options),
             "cdm": {str(k): v for k, v in cdm.items()},
             "service_domains": domains,
             "builtin_ladders": quality.BUILTIN_LADDERS,
-            "news": read_json(NEWS_FILE, {}),
+            "news": news,
             "metadata_language": metadata_language(),
-            "backups": backups_info(),
+            "backups": backups,
             "network_services": {
                 str(s["tvdbId"]): tag for s in series if (tag := service_for_network(s.get("network"), set(services)))
             },
@@ -6963,8 +6971,18 @@ async def backup_download(request):
     """A saved backup's file, as Download a backup gives it: asked for with the password."""
     body = await json_object(request)
     await reauth(request, str(body.get("password") or ""))
-    path = saved_backup(str(body.get("name") or ""))
-    return web.json_response({"name": path.name, "text": path.read_text(encoding="utf8")})
+    name = str(body.get("name") or "")
+
+    def _read_backup_file() -> tuple[str, str]:
+        path = saved_backup(name)
+        return path.name, path.read_text(encoding="utf8")
+
+    backup_name, backup_content = await asyncio.to_thread(_read_backup_file)
+    return web.json_response({"name": backup_name, "text": backup_content})
+
+
+def _send_backup_offsite(backup_path: Path) -> dict:
+    return send_offsite(backup_path.name, backup_path.read_text(encoding="utf8"))
 
 
 async def watch_backups():
@@ -6974,7 +6992,7 @@ async def watch_backups():
             if path := await asyncio.to_thread(make_backup):
                 print(f"Backup: {path.name}", flush=True)
                 if sonarr_sync.SETTINGS.get("backup_remote"):
-                    await asyncio.to_thread(send_offsite, path.name, path.read_text(encoding="utf8"))
+                    await asyncio.to_thread(_send_backup_offsite, path)
         except Exception as e:
             print(f"Backup: {no_credentials(e)}", flush=True)
         await asyncio.sleep(3600)
@@ -8096,8 +8114,9 @@ async def answer_run(request):
     answer = str((await json_object(request)).get("response") or "").strip()
     if not answer or len(answer) > 200:
         raise web.HTTPBadRequest(text="Type the answer first")
+    card_path = _coord_runs_dir(coord) / f"{run_id}.json"
     try:
-        card = json.loads((_coord_runs_dir(coord) / f"{run_id}.json").read_text())
+        card = json.loads(await asyncio.to_thread(card_path.read_text))
     except (OSError, ValueError):
         raise web.HTTPNotFound(text=UNKNOWN_DOWNLOAD) from None
     if run_id not in _coord_active_runs(coord) or not card.get("prompt") or not card.get("job_id"):
@@ -15326,36 +15345,99 @@ async def run_diagnostic(request):
 
 
 cards_read: tuple[int, list[dict]] = (0, [])
+_cards_lock = threading.Lock()
+_cards_entries: dict[str, tuple[tuple[int, int, int, int], bytes, dict]] = {}
+_cards_dir: Path | None = None
 
 
 def cards_on_disk(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     """Every card in the history, newest first. Read again only once the folder changed (each card is
     written whole and renamed in, which changes it), and always within 2 s of a change: a coarse clock
-    may not tell two saves apart. The page and the job terminal ask for them every few seconds."""
-    global cards_read
+    may not tell two saves apart. Synchronized per coordinator with per-file inode-aware caching so
+    active downloads only re-parse the changed card instead of every historical file."""
+    global cards_read, _cards_dir
     is_default = _is_default_coord(coordinator)
     runs_dir = _coord_runs_dir(coordinator)
-    try:
-        stamp = runs_dir.stat().st_mtime_ns
-    except FileNotFoundError:
-        return []
-    cached = cards_read if is_default else coordinator._cards_cache  # type: ignore[union-attr]
-    if stamp != cached[0] or time.time_ns() - stamp < 2_000_000_000:
-        cards = []
-        for path in sorted(runs_dir.glob("*.json"), reverse=True):
-            try:
-                parsed = json.loads(path.read_text())
-                if isinstance(parsed, dict):
-                    cards.append(parsed)
-            except (OSError, ValueError):
-                continue  # gone meanwhile
-        updated = (stamp, cards)
+    lock = _cards_lock if is_default else coordinator._cards_lock  # type: ignore[union-attr]
+
+    def _store_cards(updated: tuple[int, list[dict]]) -> None:
+        global cards_read, _cards_dir
         if is_default:
             cards_read = updated
+            _cards_dir = runs_dir
         else:
             coordinator._cards_cache = updated  # type: ignore[union-attr]
+            coordinator._cards_dir = runs_dir  # type: ignore[union-attr]
+
+    with lock:
+        cached = cards_read if is_default else coordinator._cards_cache  # type: ignore[union-attr]
+        cached_dir = _cards_dir if is_default else coordinator._cards_dir  # type: ignore[union-attr]
+        entries = _cards_entries if is_default else coordinator._cards_entries  # type: ignore[union-attr]
+        try:
+            stamp = runs_dir.stat().st_mtime_ns
+        except FileNotFoundError:
+            entries.clear()
+            _store_cards((0, []))
+            return []
+        now_ns = time.time_ns()
+        if cached[0] == 0 or cached_dir != runs_dir:
+            entries.clear()
+        elif stamp == cached[0] and now_ns - stamp >= 2_000_000_000:
+            return cached[1]
+
+        try:
+            with os.scandir(runs_dir) as scan:
+                dir_entries = [entry for entry in scan if entry.name.endswith(".json")]
+        except FileNotFoundError:
+            entries.clear()
+            _store_cards((0, []))
+            return []
+
+        dir_entries.sort(key=lambda e: e.name, reverse=True)
+        seen_names: set[str] = set()
+        cards: list[dict] = []
+        for entry in dir_entries:
+            name = entry.name
+            seen_names.add(name)
+            try:
+                st = entry.stat()
+                fstamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
+            except OSError:
+                entries.pop(name, None)
+                continue
+            hit = entries.get(name)
+            if hit is not None and hit[0] == fstamp and now_ns - st.st_mtime_ns >= 2_000_000_000:
+                cards.append(hit[2])
+                continue
+            try:
+                with open(entry.path, "rb") as handle:
+                    raw = handle.read()
+            except OSError:
+                entries.pop(name, None)
+                continue
+            digest = hashlib.blake2b(raw, digest_size=16).digest()
+            if hit is not None and hit[1] == digest:
+                entries[name] = (fstamp, digest, hit[2])
+                cards.append(hit[2])
+                continue
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                entries.pop(name, None)
+                continue
+            if isinstance(parsed, dict):
+                entries[name] = (fstamp, digest, parsed)
+                cards.append(parsed)
+            else:
+                entries.pop(name, None)
+
+        if len(entries) > len(seen_names):
+            for stale in list(entries):
+                if stale not in seen_names:
+                    entries.pop(stale, None)
+
+        _store_cards((stamp, cards))
         return cards
-    return cached[1]
 
 
 def still_on_serve(
@@ -16676,25 +16758,38 @@ async def v1_notifications(request):
     )
 
 
+def _authorize_request(request, coord: JobCoordinator, is_default: bool) -> str | None:
+    auth = read_auth() if is_default else read_auth(coord)
+    store = CONFIG_STORE if is_default else coord.config_store  # type: ignore[union-attr]
+    if store.load_error and not auth.get("password"):
+        return "unavailable"
+    if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
+        return None
+    if not auth.get("password"):
+        return "forbidden"
+    if not signed_in(request, auth):
+        return "unauthorized"
+    return None
+
+
 @web.middleware
 async def password_required(request, handler):
     if request.path == sonarr_events.PATH and getattr(request, "method", None) == "POST":
         return await sonarr_webhook(request)
+    if request.path in OPEN_PATHS and request.path != "/api/login":
+        try:
+            return await handler(request)
+        except ConfigCorruptError as e:
+            raise web.HTTPServiceUnavailable(text=str(e)) from None
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    auth = read_auth() if is_default else read_auth(coord)
-    store = CONFIG_STORE if is_default else coord.config_store  # type: ignore[union-attr]
-    if store.load_error and not auth.get("password"):
-        if request.path in OPEN_PATHS and request.path != "/api/login":
-            return await handler(request)
+    denial = await asyncio.to_thread(_authorize_request, request, coord, _is_default_coord(coord))
+    if denial == "unavailable":
         raise web.HTTPServiceUnavailable(text="config.yaml could not be loaded; fix the file and reload")
+    if denial == "forbidden":
+        raise web.HTTPForbidden(text="Set Downloader up first")
+    if denial == "unauthorized":
+        raise web.HTTPUnauthorized(text="Sign in first")
     try:
-        if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
-            return await handler(request)
-        if not auth.get("password"):
-            raise web.HTTPForbidden(text="Set Downloader up first")
-        if not signed_in(request, auth):
-            raise web.HTTPUnauthorized(text="Sign in first")
         return await handler(request)
     except ConfigCorruptError as e:
         raise web.HTTPServiceUnavailable(text=str(e)) from None
@@ -16711,24 +16806,23 @@ def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
     return bool(auth.get("password")) and (logged_in(request, auth) or bool(proxied) or api_key_ok(request, auth))
 
 
-async def session(request):
-    """What the page must show first: the setup, the login, or the app."""
-    coord = _coordinator(request)
+def _session_payload(request, coord: JobCoordinator | None) -> dict:
     config = _coord_read_config(coord)
-    load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings
+    load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings  # type: ignore[union-attr]
     auth, settings = config["auth"], load(config)
     store = CONFIG_STORE if _is_default_coord(coord) else coord.config_store  # type: ignore[union-attr]
     if store.load_error and not auth.get("password"):
-        return web.json_response({"configured": True, "logged_in": False, "config_error": True})
+        return {"configured": True, "logged_in": False, "config_error": True}
     by_proxy = proxy_user(request) if auth.get("password") else ""  # the setup comes first, whatever the proxy says
-    body = {
+    has_cookie_session = logged_in(request, auth)
+    body: dict[str, object] = {
         "configured": bool(auth.get("password")),
-        "logged_in": logged_in(request, auth) or bool(by_proxy),
+        "logged_in": has_cookie_session or bool(by_proxy),
     }
     if by_proxy:
         body["proxy_user"] = by_proxy
     if body["logged_in"]:  # for Settings › Account: until when, and since when the password is the same
-        body["expires"] = read_session(request.cookies[SESSION_COOKIE])[0] if logged_in(request, auth) else None
+        body["expires"] = read_session(request.cookies[SESSION_COOKIE])[0] if has_cookie_session else None
         body["password_changed"] = auth.get("changed")
         body["api_key"] = {
             "set": bool(auth.get("api_key")),
@@ -16742,7 +16836,13 @@ async def session(request):
         }
         if not (config.get("settings") or {}).get("country"):  # not chosen yet: the page takes the time zone's country
             body["setup"]["zone_countries"] = zone_countries()
-    return web.json_response(body)
+    return body
+
+
+async def session(request):
+    """What the page must show first: the setup, the login, or the app."""
+    coord = _coordinator(request)
+    return web.json_response(await asyncio.to_thread(_session_payload, request, coord))
 
 
 def zone_countries() -> dict[str, str]:
@@ -16789,19 +16889,27 @@ async def setup_found(request):
 # A new install sees nothing as new: its options are all new to it, so none is pointed at.
 NEWS_FILE = sonarr_sync.DATA / "news_seen.json"  # {"seen": [ids], "installed": the version set up with}
 NEWS_ID = re.compile(r"[a-z0-9-]{1,40}")
+_NEWS_LOCK = threading.Lock()
 
 
 def news_installed() -> None:
-    write_atomic(NEWS_FILE, json.dumps({**read_json(NEWS_FILE, {}), "installed": __version__}))
+    with _NEWS_LOCK:
+        write_atomic(NEWS_FILE, json.dumps({**read_json(NEWS_FILE, {}), "installed": __version__}))
+
+
+def _mark_news_seen(ids: list[str]) -> dict:
+    with _NEWS_LOCK:
+        news = read_json(NEWS_FILE, {})
+        news["seen"] = sorted(set(news.get("seen") or []) | set(ids))
+        write_atomic(NEWS_FILE, json.dumps(news))
+        return news
 
 
 async def news_seen(request):
     """Mark news items seen ({"ids": [...]})."""
     body = await json_object(request)
     ids = [i for i in body.get("ids") or [] if isinstance(i, str) and NEWS_ID.fullmatch(i)][:50]
-    news = read_json(NEWS_FILE, {})
-    news["seen"] = sorted(set(news.get("seen") or []) | set(ids))
-    write_atomic(NEWS_FILE, json.dumps(news))
+    news = await asyncio.to_thread(_mark_news_seen, ids)
     return web.json_response(news)
 
 
@@ -16844,17 +16952,19 @@ def changelog() -> list[dict]:
 
 
 async def release_notes(request):
-    return web.json_response({"installed": __version__, "releases": changelog()})
+    releases = await asyncio.to_thread(changelog)
+    return web.json_response({"installed": __version__, "releases": releases})
 
 
 async def setup_backups(request):
     """The setup of a new install: the backups found in its data folder, once the setup code is given."""
     body = await json_object(request)
-    if read_config()["auth"].get("password"):
+    if (await asyncio.to_thread(read_config))["auth"].get("password"):
         raise web.HTTPForbidden(text=ALREADY_SET_UP)
     if not trusted(request, body):
         raise web.HTTPForbidden(text=WRONG_SETUP_CODE)
-    return web.json_response({"saved": backups_info()["saved"]})
+    info = await asyncio.to_thread(backups_info)
+    return web.json_response({"saved": info["saved"]})
 
 
 async def setup_restore(request):

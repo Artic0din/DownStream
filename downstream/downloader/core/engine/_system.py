@@ -252,14 +252,12 @@ class EmbeddedSystem:
 
                 if light_reload:
                     light_outcome = await self._apply_light_reload(server_runtime, resolved_path)
-                    self._runtime.invalidate_relay_cache()
                     if not light_outcome.applied:
                         return ReloadResult(
                             applied=False,
                             restart_required=light_outcome.restart_required,
                             error=redact_secrets(light_outcome.error) if light_outcome.error else None,
                         )
-                    self._runtime.proxy_refused = ""
                     return ReloadResult(
                         applied=True,
                         reloaded_at=datetime.now(UTC),
@@ -309,6 +307,33 @@ class EmbeddedSystem:
                                 f"Could not reload downstream.yaml: {redact_secrets(str(exc))}",
                             ) from None
 
+                    def _reload_services_off_loop() -> tuple[str, ...]:
+                        with services_module.RELOAD_LOCK:
+                            old_paths = {p.parent.stem: p for p in services_module.SERVICES}
+                            old_tags = set(old_paths) | set(services_module.MODULES)
+                            old_commits = dict(services_module.LOADED_COMMITS)
+                            new_paths_list, new_shadowed = services_module.discover_services()
+                            new_paths = {p.parent.stem: p for p in new_paths_list}
+                            changed_tags = (
+                                (old_tags ^ set(new_paths))
+                                | {t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]}
+                                | services_module.restart_reimports(new_paths)
+                            )
+                            repo_heads: dict[Path, str | None] = {}
+                            for tag, path in new_paths.items():
+                                source = path.parent.parent
+                                if (source / ".git").exists():
+                                    if source not in repo_heads:
+                                        repo_heads[source] = service_repo.head(source)
+                                    cur_head = repo_heads[source]
+                                    if cur_head and old_commits.get(tag) and cur_head != old_commits[tag]:
+                                        changed_tags.add(tag)
+                            services_module.SERVICES[:] = new_paths_list
+                            services_module.SHADOWED[:] = new_shadowed
+                            if changed_tags:
+                                services_module.reload_services(changed_tags)
+                            return tuple(sorted(changed_tags))
+
                     outcome: ConfigReloadOutcome
                     if reloaded is not None:
                         explicit_serve = server_runtime.options.explicit_serve_cfg
@@ -328,19 +353,30 @@ class EmbeddedSystem:
                                 explicit_serve,
                                 staged=staging.overrides,
                             )
+
                         # promote only once the config is accepted (a forced reset must not discard local
                         # edits for a rejected reload) and before it applies, so a failed promotion keeps
                         # the previous config.
-                        # shortcut: promotion's local git calls block the loop, move them off it if a
-                        # reload ever runs while requests are served
-                        try:
-                            outcome = server_runtime.apply_config_reload(
+                        def _apply_and_commit() -> tuple[ConfigReloadOutcome, tuple[str, ...]]:
+                            applied_outcome = server_runtime.apply_config_reload(
                                 reloaded,
                                 config_path=resolved_path,
                                 resolve_candidate_services=reload_services,
                                 candidate_services=candidate_services,
                                 before_apply=_promote if reload_services else None,
                             )
+                            changed_tags: tuple[str, ...] = ()
+                            if applied_outcome.applied:
+                                if reload_services:
+                                    staging.commit()
+                                self._runtime.invalidate_relay_cache()
+                                self._runtime.proxy_refused = ""
+                                if reload_services:
+                                    changed_tags = _reload_services_off_loop()
+                            return applied_outcome, changed_tags
+
+                        try:
+                            outcome, changed = await _finish_off_loop(_apply_and_commit)
                         except service_repo.PromotionError as exc:
                             raise EngineError(
                                 APIErrorCode.CONFLICT,
@@ -358,47 +394,19 @@ class EmbeddedSystem:
                                 APIErrorCode.INVALID_INPUT,
                                 f"Could not reload downstream.yaml: {redact_secrets(outcome.error or 'Invalid serve configuration')}",
                             )
-                        if reload_services:
-                            staging.commit()
                     else:
                         if resolved_path is None:
                             core_config_module.config_load_error = None
-                        outcome = server_runtime.sync_live_serve_config(clear_caches=True)
 
-                    self._runtime.invalidate_relay_cache()
-                    self._runtime.proxy_refused = ""
+                        def _sync_live_and_reload() -> tuple[ConfigReloadOutcome, tuple[str, ...]]:
+                            synced = server_runtime.sync_live_serve_config(clear_caches=True)
+                            self._runtime.invalidate_relay_cache()
+                            self._runtime.proxy_refused = ""
+                            changed_tags = _reload_services_off_loop() if reload_services else ()
+                            return synced, changed_tags
 
-                    changed: tuple[str, ...] = ()
-                    if reload_services:
+                        outcome, changed = await _finish_off_loop(_sync_live_and_reload)
 
-                        def _reload_services_off_loop() -> tuple[str, ...]:
-                            with services_module.RELOAD_LOCK:
-                                old_paths = {p.parent.stem: p for p in services_module.SERVICES}
-                                old_tags = set(old_paths) | set(services_module.MODULES)
-                                old_commits = dict(services_module.LOADED_COMMITS)
-                                new_paths_list, new_shadowed = services_module.discover_services()
-                                new_paths = {p.parent.stem: p for p in new_paths_list}
-                                changed_tags = (
-                                    (old_tags ^ set(new_paths))
-                                    | {t for t in (set(old_paths) & set(new_paths)) if old_paths[t] != new_paths[t]}
-                                    | services_module.restart_reimports(new_paths)
-                                )
-                                repo_heads: dict[Path, str | None] = {}
-                                for tag, path in new_paths.items():
-                                    source = path.parent.parent
-                                    if (source / ".git").exists():
-                                        if source not in repo_heads:
-                                            repo_heads[source] = service_repo.head(source)
-                                        cur_head = repo_heads[source]
-                                        if cur_head and old_commits.get(tag) and cur_head != old_commits[tag]:
-                                            changed_tags.add(tag)
-                                services_module.SERVICES[:] = new_paths_list
-                                services_module.SHADOWED[:] = new_shadowed
-                                if changed_tags:
-                                    services_module.reload_services(changed_tags)
-                                return tuple(sorted(changed_tags))
-
-                        changed = await _finish_off_loop(_reload_services_off_loop)
                     self._runtime.started_at = datetime.now(UTC)
                     return ReloadResult(
                         applied=True,
@@ -423,16 +431,27 @@ class EmbeddedSystem:
 
     async def _apply_light_reload(self, server_runtime: Any, resolved_path: Path | None) -> ConfigReloadOutcome:
         """Apply a config-only reload via ``ServerRuntime`` without draining jobs or staging service repos."""
+
+        def _finish_outcome(outcome: ConfigReloadOutcome) -> ConfigReloadOutcome:
+            self._runtime.invalidate_relay_cache()
+            if outcome.applied:
+                self._runtime.proxy_refused = ""
+            return outcome
+
         if resolved_path and resolved_path.is_file():
             try:
                 reloaded = await asyncio.to_thread(core_config_module.Config.from_yaml, resolved_path)
-                return server_runtime.apply_config_reload(reloaded, config_path=resolved_path)
+                return await _finish_off_loop(
+                    lambda: _finish_outcome(server_runtime.apply_config_reload(reloaded, config_path=resolved_path))
+                )
             except (Exception, SystemExit) as exc:
                 err = str(exc).removeprefix("ERROR: ")
                 log.warning("In-process config reload failed for %s: %s", resolved_path, err)
                 return ConfigReloadOutcome(applied=False, error=err)
         try:
-            return server_runtime.sync_live_serve_config(check_topology=True, clear_caches=True)
+            return await _finish_off_loop(
+                lambda: _finish_outcome(server_runtime.sync_live_serve_config(check_topology=True, clear_caches=True))
+            )
         except (Exception, SystemExit) as exc:
             err = str(exc).removeprefix("ERROR: ")
             log.warning("In-process config sync failed: %s", err)

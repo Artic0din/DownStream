@@ -441,8 +441,7 @@ class WorkerProcess:
         """The result the worker wrote; None when the file is missing, empty or not a result."""
         for attempt in range(5):
             try:
-                with open(self.paths["result"], encoding="utf-8") as handle:
-                    text = handle.read()
+                text = await asyncio.to_thread(Path(self.paths["result"]).read_text, encoding="utf-8")
                 # mkstemp makes the file empty; a worker that dies before its result leaves it so.
                 data = json.loads(text) if text.strip() else None
             except FileNotFoundError:
@@ -460,15 +459,29 @@ class WorkerProcess:
         return None
 
     async def close(self) -> None:
-        """Stop collecting the worker's output and remove its files."""
+        """Stop collecting the worker's output and remove its files off the event loop."""
         if self._output is not None and not self._output.done():
             self._output.cancel()
             with suppress(asyncio.CancelledError):
                 await self._output
-        remove_files(self.paths.values())
-        if self.directory is not None:
-            remove_job_dir(self.directory, self.lock_fd)
-            self.directory, self.lock_fd = None, -1
+        paths = tuple(self.paths.values())
+        directory, lock_fd = self.directory, self.lock_fd
+        self.directory, self.lock_fd = None, -1
+
+        def _cleanup_disk() -> None:
+            remove_files(paths)
+            if directory is not None:
+                remove_job_dir(directory, lock_fd)
+
+        cleanup_task = asyncio.ensure_future(asyncio.to_thread(_cleanup_disk))
+        cancelled = False
+        while not cleanup_task.done():
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 async def tail(stream: asyncio.StreamReader, limit: int = WORKER_STDERR_LIMIT) -> bytes:

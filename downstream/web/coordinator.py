@@ -230,6 +230,8 @@ class JobCoordinator:
         self._queue_file = queue_file
         self._upgrades_file = upgrades_file
         self._job_store_factory = job_store_factory
+        self._job_store_lock = threading.Lock()
+        self._cached_job_store: tuple[Path, jobs.JobStore] | None = None
         self._pause_all_hook = pause_all_hook
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._timezone_provider = timezone_provider
@@ -294,7 +296,10 @@ class JobCoordinator:
         self.auth_cleanup_state: dict[str, Any] = {"retry_at": 0.0, "retry_index": 0, "retry_owners": ()}
         self.busy_episodes: set[str] = set()
         self.busy_lock = threading.Condition()
+        self._cards_lock = threading.Lock()
         self._cards_cache: tuple[int, list[dict[str, Any]]] = (0, [])
+        self._cards_entries: dict[str, tuple[tuple[int, int, int, int], bytes, dict[str, Any]]] = {}
+        self._cards_dir: Path | None = None
         self._push_lock = threading.Lock()
         self._push: Push | None = None
         # Browser sign-in state: sessions revoked before their end (logged_out.json) and wrong passwords per address.
@@ -634,10 +639,28 @@ class JobCoordinator:
 
     # ---- Durable JobStore operations ----
 
+    def _terminal_job_limit(self) -> int:
+        raw_keep = self.settings_snapshot().values.get("history_keep")
+        try:
+            keep = int(raw_keep) if raw_keep is not None else 0
+        except (TypeError, ValueError):
+            keep = 0
+        return max(jobs.DEFAULT_MAX_TERMINAL_JOBS, keep)
+
+    def job_store_for_path(self, path: Path) -> jobs.JobStore:
+        """Return a persistent JobStore cached for ``path`` so snapshot reads avoid reparsing disk."""
+        with self._job_store_lock:
+            cached = self._cached_job_store
+            if cached is not None and cached[0] == path:
+                return cached[1]
+            store = jobs.JobStore(path, max_terminal_jobs=self._terminal_job_limit)
+            self._cached_job_store = (path, store)
+            return store
+
     def job_store(self) -> jobs.JobStore:
         if self._job_store_factory is not None:
             return self._job_store_factory()
-        return jobs.JobStore(self.jobs_file())
+        return self.job_store_for_path(self.jobs_file())
 
     def ensure_migrated(self, store: jobs.JobStore | None = None) -> tuple[jobs.DownstreamJob, ...]:
         active_store = store or self.job_store()
@@ -666,15 +689,19 @@ class JobCoordinator:
         store = self.job_store()
         records = self.ensure_migrated(store)
         with self.jobs_lock:
-            for job in records:
-                if job.state not in jobs.ACTIVE_JOB_STATES:
-                    continue
-                if not self.pause_all_active and job.id in self.paused_jobs and job.state == "waiting":
-                    store.set_job_paused(job.id, True)
-                if job.id in self.job_options:
-                    override = self.job_options[job.id]
-                    if job.request.runtime_options().get("options") != override:
-                        store.set_job_options(job.id, override)
+            if self.paused_jobs or self.job_options:
+                pause_all = self.pause_all_active
+                for job in records:
+                    if job.state not in jobs.ACTIVE_JOB_STATES:
+                        continue
+                    if not pause_all and job.id in self.paused_jobs and job.state == "waiting":
+                        store.set_job_paused(job.id, True)
+                    if job.id in self.job_options:
+                        override = self.job_options[job.id]
+                        if job.request.runtime_options().get("options") != override:
+                            store.set_job_options(job.id, override)
+        if (cached_text := store.snapshot_text()) is not None:
+            return cached_text
         try:
             return store.path.read_text()
         except FileNotFoundError:
@@ -694,6 +721,8 @@ class JobCoordinator:
             for child in record.children
         ):
             records = store.reconcile_startup(probe)
+        if store.prune_terminal_jobs():
+            records = store.load()
         paused_all, held = store.pause_state()
         with self.jobs_lock:
             self.pause_all_active = paused_all
@@ -1279,6 +1308,7 @@ class JobCoordinator:
         """Yield episodes in a batch while honoring pauses and dynamically added episodes."""
         index = 0
         while True:
+            paused = False
             with self.jobs_lock:
                 job = next(
                     (j for j in self.batch_jobs.get(batch or "", []) if j["episodes"] is episodes),
@@ -1288,19 +1318,32 @@ class JobCoordinator:
                     if job:
                         job["closed"] = True
                     return
-                ep: dict[str, Any] | None = episodes[index]
-                if batch in self.paused_jobs or self.pause_all_active:
-                    child = self.durable_child(batch, ep.get("id"), sonarr_name())
-                    if not (
-                        child
-                        and (child.attempt_job_id or child.submission or child.state in jobs.TERMINAL_CHILD_STATES)
-                    ):
-                        ep = None
-                if ep is not None and job:
+                ep: dict[str, Any] = episodes[index]
+                paused = batch in self.paused_jobs or self.pause_all_active
+                if not paused and job:
                     job["at"] = index + 1
-            if ep is None:
-                sleep(1)
-                continue
+            if paused:
+                child = self.durable_child(batch, ep.get("id"), sonarr_name())
+                can_proceed = bool(
+                    child and (child.attempt_job_id or child.submission or child.state in jobs.TERMINAL_CHILD_STATES)
+                )
+                if not can_proceed:
+                    sleep(1)
+                    continue
+                with self.jobs_lock:
+                    job = next(
+                        (j for j in self.batch_jobs.get(batch or "", []) if j["episodes"] is episodes),
+                        None,
+                    )
+                    if index >= len(episodes):
+                        if job:
+                            job["closed"] = True
+                        return
+                    if episodes[index] is not ep and (batch in self.paused_jobs or self.pause_all_active):
+                        continue
+                    ep = episodes[index]
+                    if job:
+                        job["at"] = index + 1
             index += 1
             yield ep
 
@@ -1356,6 +1399,7 @@ class JobCoordinator:
         """Acquire a fair per-server download slot for ``job``, honoring pauses and retry priority."""
         slot_key = job or batch or run_id or uuid.uuid4().hex
         get_limit = limit_provider or (lambda: int(self.settings_snapshot().values.get("downloads_at_once") or 0))
+        current_limit = get_limit()
         with self.slots:
             holders = self.slot_jobs.setdefault(server, [])
             if slot_key not in holders:
@@ -1381,21 +1425,37 @@ class JobCoordinator:
                             line,
                             has_job_id=has_job_id,
                             is_episode_run=is_episode_run,
-                            limit=get_limit(),
+                            limit=current_limit,
                         )
                     )[0]:
                         limit = wait[1]
                         if run_id and run_id in self.stop_waiting:
                             self.stop_waiting.discard(run_id)
                             raise cancelled_error("Stopped before it started", "cancelled")
-                        if limit and on_wait is not None and not told:
-                            on_wait(limit)
+                        notify_limit = limit if (limit and on_wait is not None and not told) else 0
+                        if notify_limit:
                             told = True
                         for other, held in self.slot_jobs.items():
                             if other != server and slot_key not in self.slot_active and slot_key in held:
                                 held.remove(slot_key)
                                 self.slots.notify_all()
+                        if notify_limit and on_wait is not None:
+                            self.slots.release()
+                            try:
+                                on_wait(notify_limit)
+                                current_limit = get_limit()
+                            finally:
+                                self.slots.acquire()
+                            continue
                         self.slots.wait(2)
+                        if run_id and run_id in self.stop_waiting:
+                            self.stop_waiting.discard(run_id)
+                            raise cancelled_error("Stopped before it started", "cancelled")
+                        self.slots.release()
+                        try:
+                            current_limit = get_limit()
+                        finally:
+                            self.slots.acquire()
                     if run_id and run_id in self.stop_waiting:
                         self.stop_waiting.discard(run_id)
                         raise cancelled_error("Stopped before it started", "cancelled")

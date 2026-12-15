@@ -213,10 +213,12 @@ class RemoteLease:
     busy: int = 0
     used: float = 0.0
     dead: bool = False
+    closed: bool = False
     setup_task: asyncio.Task[Any] | None = None
 
 
 _remote_pool: dict[tuple[Any, ...], RemoteLease] = {}
+_remote_pool_lock = threading.Lock()
 _remote_sweeper: asyncio.Task[None] | None = None
 
 
@@ -268,13 +270,21 @@ async def sweep_remote_pool() -> None:
     while True:
         await asyncio.sleep(REMOTE_SESSION_IDLE / 4)
         now = time.monotonic()
-        idle = [lease for lease in _remote_pool.values() if not lease.busy and now - lease.used > REMOTE_SESSION_IDLE]
-        for lease in idle:
-            del _remote_pool[lease.key]
-        if idle:
-            await asyncio.to_thread(close_remote_services, [lease.service for lease in idle if lease.service])
-        if not _remote_pool:
-            return
+        with _remote_pool_lock:
+            idle = [
+                lease for lease in _remote_pool.values() if not lease.busy and now - lease.used > REMOTE_SESSION_IDLE
+            ]
+            to_close: list[Any] = []
+            for lease in idle:
+                _remote_pool.pop(lease.key, None)
+                if lease.service is not None and not lease.closed:
+                    lease.closed = True
+                    to_close.append(lease.service)
+        if to_close:
+            await asyncio.to_thread(close_remote_services, to_close)
+        with _remote_pool_lock:
+            if not _remote_pool:
+                return
 
 
 def reset_remote_pool() -> None:
@@ -282,11 +292,15 @@ def reset_remote_pool() -> None:
     from downstream.downloader.core.remote_service import reset_remote_lists
 
     reset_remote_lists()
-    leases = list(_remote_pool.values())
-    _remote_pool.clear()
-    for lease in leases:
-        lease.dead = True
-    idle = [lease.service for lease in leases if lease.service is not None and not lease.busy]
+    with _remote_pool_lock:
+        leases = list(_remote_pool.values())
+        _remote_pool.clear()
+        idle: list[Any] = []
+        for lease in leases:
+            lease.dead = True
+            if lease.service is not None and not lease.busy and not lease.closed:
+                lease.closed = True
+                idle.append(lease.service)
     if idle:
         threading.Thread(target=close_remote_services, args=(idle,), name="remote-pool-reset", daemon=True).start()
 
@@ -298,10 +312,15 @@ async def end_remote_pool(app: web.Application, last: bool = False) -> None:
     logins = list(_remote_logins.values())
     for entry in logins:
         entry.bridge.cancel()
-    idle = [lease for lease in _remote_pool.values() if not lease.busy]
-    for lease in idle:
-        del _remote_pool[lease.key]
-    stop.end(*(entry.instance for entry in logins if last or not entry.done), *(lease.service for lease in idle))
+    with _remote_pool_lock:
+        idle = [lease for lease in _remote_pool.values() if not lease.busy]
+        idle_services: list[Any] = []
+        for lease in idle:
+            _remote_pool.pop(lease.key, None)
+            if lease.service is not None and not lease.closed:
+                lease.closed = True
+                idle_services.append(lease.service)
+    stop.end(*(entry.instance for entry in logins if last or not entry.done), *idle_services)
     if not last:
         asyncio.get_running_loop().call_later(LOGIN_WAIT, end_reopening, stop)
 
@@ -309,7 +328,8 @@ async def end_remote_pool(app: web.Application, last: bool = False) -> None:
 def end_reopening(stop: RelayStop) -> None:
     """End each remote session that a request in flight opens again."""
     services = [entry.instance for entry in list(_remote_logins.values())]
-    services += [lease.service for lease in _remote_pool.values() if lease.service]
+    with _remote_pool_lock:
+        services += [lease.service for lease in _remote_pool.values() if lease.service]
     stop.end(*(s for s in services if s._reopen_lock.locked() and not s.lifetime.ended))
     asyncio.get_running_loop().call_later(LOGIN_WAIT, end_reopening, stop)
 
@@ -337,8 +357,9 @@ async def lease_remote_service(
     if _remote_sweeper is None or _remote_sweeper.done():
         _remote_sweeper = asyncio.get_running_loop().create_task(sweep_remote_pool())
     key = remote_pool_key(data, server, info, profile, title_id, policy)
-    lease = _remote_pool.setdefault(key, RemoteLease(key))
-    lease.busy += 1
+    with _remote_pool_lock:
+        lease = _remote_pool.setdefault(key, RemoteLease(key))
+        lease.busy += 1
     try:
         async with lease.lock:
             if lease.error is not None:
@@ -367,36 +388,54 @@ async def lease_remote_service(
                             return
                         if svc is None:
                             return
-                        if _lease.busy == 0:
+                        with _remote_pool_lock:
+                            should_close = _lease.busy == 0
+                            if not should_close:
+                                _lease.service = svc
+                        if should_close:
                             threading.Thread(target=close_remote_services, args=([svc],), daemon=True).start()
-                        else:
-                            _lease.service = svc
 
                     lease.setup_task.add_done_callback(_finalize_setup)
-                lease.service = await asyncio.shield(lease.setup_task)
+                svc = await asyncio.shield(lease.setup_task)
+                with _remote_pool_lock:
+                    lease.service = svc
             elif fresh_titles:
                 lease.service._titles = None
     except BaseException as exc:
         if isinstance(exc, Exception):
             lease.error = exc
-        lease.busy -= 1
-        if (lease.busy == 0 or lease.error is not None) and _remote_pool.get(key) is lease:
-            del _remote_pool[key]
-        if lease.busy == 0 and lease.service is not None and _remote_pool.get(key) is not lease:
-            svc, lease.service = lease.service, None
-            threading.Thread(target=close_remote_services, args=([svc],), daemon=True).start()
+        to_close: Any = None
+        with _remote_pool_lock:
+            lease.busy -= 1
+            if (lease.busy == 0 or lease.error is not None) and _remote_pool.get(key) is lease:
+                _remote_pool.pop(key, None)
+            if (
+                lease.busy == 0
+                and lease.service is not None
+                and not lease.closed
+                and _remote_pool.get(key) is not lease
+            ):
+                lease.closed = True
+                to_close = lease.service
+        if to_close is not None:
+            threading.Thread(target=close_remote_services, args=([to_close],), daemon=True).start()
         raise
     return lease
 
 
 async def release_remote_service(lease: RemoteLease) -> None:
     """Return a lease. A broken session left the pool already and closes when its last holder returns it."""
-    lease.busy -= 1
-    lease.used = time.monotonic()
-    if lease.dead and _remote_pool.get(lease.key) is lease:
-        del _remote_pool[lease.key]
-    if lease.dead and not lease.busy and lease.service is not None:
-        await asyncio.to_thread(close_remote_services, [lease.service])
+    to_close: Any = None
+    with _remote_pool_lock:
+        lease.busy -= 1
+        lease.used = time.monotonic()
+        if lease.dead and _remote_pool.get(lease.key) is lease:
+            _remote_pool.pop(lease.key, None)
+        if lease.dead and not lease.busy and lease.service is not None and not lease.closed:
+            lease.closed = True
+            to_close = lease.service
+    if to_close is not None:
+        await asyncio.to_thread(close_remote_services, [to_close])
 
 
 async def remote_call(lease: RemoteLease, method: Callable[..., Any], *args: Any) -> Any:
