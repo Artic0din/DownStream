@@ -3492,3 +3492,24 @@ def test_identifier_and_release_pid_reject_traversal_and_query_injection() -> No
             b'<smil><head><meta name="x"/></head><body><video src="https://m.test/a.mpd"/>'
             b'<param name="trackingData" value="aid=1|pid=bad&amp;extra=1|cid=2"/></body></smil>'
         )
+
+
+@pytest.mark.parametrize("bad_expire", [float("nan"), float("inf"), float("-inf"), True, False, 1.5])
+def test_authorize_paired_device_rejects_non_finite_and_bool_expiry(bad_expire: object) -> None:
+    from downstream.services.HAYU.pairing import authorize_paired_device
+
+    session = FakeSession(
+        {
+            ("POST", "https://api.example/device/auth?platform=androidtv"): {
+                "token": "paired-playback-token",
+                "expire": bad_expire,
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match="paired playback token expiry"):
+        authorize_paired_device(
+            session,  # type: ignore[arg-type]
+            "https://api.example/device/auth?platform=androidtv",
+            {"did": "paired-device", "key": "pairing-key"},
+        )

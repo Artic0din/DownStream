@@ -1501,3 +1501,86 @@ def test_tv_fallback_retries_playback_on_the_web_device(
 
     assert asked == ["PlayReady"]
     assert service.ctx.obj.cdm is devices["web"]
+
+
+def test_authenticate_emits_cookies_once_when_paired_home_falls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authentication_observations: list[object],
+) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    service.observe_authentication = authentication_observations.append
+    service.config.update(
+        {
+            "device_type": "browser-device",
+            "endpoints": {
+                "home": "https://www.primevideo.test/",
+                "details": "https://www.primevideo.test/details",
+                "search": "https://www.primevideo.test/search",
+                "widgets": "https://www.primevideo.test/widgets",
+                "metadata": "https://www.primevideo.test/metadata",
+                "configuration": "/configuration",
+                "playback": "/playback",
+                "widevine_license": "/widevine",
+                "playready_license": "/playready",
+            },
+            "stacks": {"fe": "atv-ps-fe.primevideo.com"},
+        }
+    )
+
+    def install_pairing() -> None:
+        service._install_paired_session(AMZN._normalize_paired_session(paired_payload()))
+
+    signed_out = http_response(200, '<a data-testid="pv-nav-sign-in">Sign in</a>')
+    signed_out.url = "https://www.primevideo.com/"
+    signed_in = http_response(200, '<a data-testid="pv-nav-sign-out">Sign out</a> atv-ps-fe.primevideo.com')
+    config_response = http_response(200)
+    config_response._content = b'{"requestContext":{"marketplaceID":"marketplace"}}'
+    home_responses = iter([signed_out, signed_in])
+
+    def get(url: str, **_kwargs: object) -> requests.Response:
+        if url == "https://www.primevideo.test/":
+            return next(home_responses)
+        return config_response
+
+    service._ensure_fresh_paired_session = install_pairing  # type: ignore[method-assign]
+    service.session.get = get  # type: ignore[method-assign]
+    monkeypatch.setattr("downstream.services.AMZN.Service.authenticate", lambda *_args, **_kwargs: None)
+
+    service.authenticate(browser_cookies())
+
+    authenticated = [
+        (item.state.value, item.method) for item in authentication_observations if item.state.value == "authenticated"
+    ]
+    assert authenticated == [("authenticated", "cookies")]
+
+
+def test_amzn_closes_tv_http_on_fallback_reinstall_and_close(tmp_path: Path) -> None:
+    service = make_service(tmp_path / "amazon.json")
+    closed: list[str] = []
+
+    class TrackedHttp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    service._tv_http = TrackedHttp("first")
+    service._install_paired_session(AMZN._normalize_paired_session(paired_payload()))
+    assert closed == ["first"]
+    assert isinstance(service._tv_http, requests.Session)
+
+    second = TrackedHttp("second")
+    service._tv_http.close()
+    service._tv_http = second
+    service._retain_cookie_fallback(browser_cookies())
+    assert service._install_cookie_fallback() is True
+    assert closed == ["first", "second"]
+    assert service._tv_http is None
+
+    service._tv_http = TrackedHttp("third")
+    service.close()
+    service.close()
+    assert closed == ["first", "second", "third"]
+    assert service._tv_http is None

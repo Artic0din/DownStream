@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 import click
 import pytest
 from downstream.downloader.core.api.input_bridge import NO_USER_MESSAGE, NoUserBridge
+from downstream.downloader.core.titles import Series
 import requests
 import yaml
 from cryptography.hazmat.primitives import padding
@@ -1475,8 +1476,10 @@ class TestGetSeries:
         titles = self.make_series_service(self.episode("ep-2", "2", 1), self.episode("ep-1", 1, 1))._get_series("show")
         assert [t.id for t in titles] == ["ep-1", "ep-2"]
 
-    def test_show_without_episodes_returns_none(self) -> None:
-        assert self.make_series_service()._get_series("show") is None
+    def test_show_without_episodes_returns_empty_series(self) -> None:
+        titles = self.make_series_service()._get_series("show")
+        assert isinstance(titles, Series)
+        assert list(titles) == []
 
     def test_config_outage_raises_instead_of_returning_none(self) -> None:
         service = self.make_series_service()
@@ -1844,7 +1847,9 @@ class TestMenuOutage:
     def test_a_genuinely_empty_menu_still_returns_no_titles(self) -> None:
         service = self.make_menu_service(FakeClient(self.show_reply(), FakeResponse({"showMenu": []})))
 
-        assert service._get_series("show") is None
+        titles = service._get_series("show")
+        assert isinstance(titles, Series)
+        assert list(titles) == []
 
 
 class TestIrdetoSessionValidation:
@@ -1876,6 +1881,125 @@ class TestIrdetoSessionValidation:
             service._get_irdeto_session("cid-1")
 
         assert service._session_cache == {}
+
+    def test_cached_irdeto_jwt_refreshes_after_exp_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import base64
+        import json
+
+        def encode_jwt(exp: int) -> str:
+            header = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode("ascii").rstrip("=")
+            payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode("utf-8")).decode("ascii").rstrip("=")
+            return f"{header}.{payload}.sig"
+
+        now = 1_700_000_000.0
+        first_jwt = encode_jwt(int(now) + 120)
+        second_jwt = encode_jwt(int(now) + 3600)
+        service = make_service(
+            config={"device": {"platform": "PPINTL_AndroidApp", "app_version": "17.2.0"}},
+            region_config={
+                "base_url": "https://www.intl.paramountplus.com",
+                "endpoints": {"irdeto_session": "https://example.test/irdeto"},
+            },
+            session=FakeClient(
+                FakeResponse({"success": True, "ls_session": first_jwt}),
+                FakeResponse({"success": True, "ls_session": second_jwt}),
+            ),
+        )
+        service.endpoints = service.region_config["endpoints"]
+        monkeypatch.setattr("downstream.services.PMTP.time.time", lambda: now)
+
+        assert service._get_irdeto_session("cid-1") == first_jwt
+        assert service._get_irdeto_session("cid-1") == first_jwt
+        assert len(service.session.calls) == 1
+
+        now += 100.0
+        assert service._get_irdeto_session("cid-1") == second_jwt
+        assert len(service.session.calls) == 2
+
+    def test_already_expired_irdeto_jwt_is_rejected_and_not_cached(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import base64
+        import json
+
+        header = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode("ascii").rstrip("=")
+        payload = (
+            base64.urlsafe_b64encode(json.dumps({"exp": 1_699_999_000}).encode("utf-8")).decode("ascii").rstrip("=")
+        )
+        expired_jwt = f"{header}.{payload}.sig"
+        service = self.make_irdeto_service({"success": True, "ls_session": expired_jwt})
+        monkeypatch.setattr("downstream.services.PMTP.time.time", lambda: 1_700_000_000.0)
+
+        with pytest.raises(EnvironmentError, match="expired ls_session"):
+            service._get_irdeto_session("cid-1")
+
+        assert service._session_cache == {}
+
+    def test_close_closes_single_shot_client_idempotently(self) -> None:
+        closed: list[bool] = []
+
+        class CloseableClient:
+            def close(self) -> None:
+                closed.append(True)
+
+        service = make_service(client=CloseableClient())
+        service.close()
+        service.close()
+
+        assert closed == [True]
+
+    def test_concurrent_irdeto_session_calls_deduplicate_under_lock(self) -> None:
+        import threading
+
+        calls = 0
+        calls_lock = threading.Lock()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+
+        class BlockingIrdetoSession:
+            def __init__(self) -> None:
+                self.cookies = requests.cookies.RequestsCookieJar()
+
+            def get(self, url: str, **kwargs: object) -> FakeResponse:
+                nonlocal calls
+                with calls_lock:
+                    calls += 1
+                    current = calls
+                if current == 1:
+                    first_entered.set()
+                    release_first.wait(timeout=5)
+                return FakeResponse({"success": True, "ls_session": f"jwt-{current}"})
+
+        service = make_service(
+            config={"device": {"platform": "PPINTL_AndroidApp", "app_version": "17.2.0"}},
+            region_config={
+                "base_url": "https://www.intl.paramountplus.com",
+                "endpoints": {"irdeto_session": "https://example.test/irdeto"},
+            },
+            session=BlockingIrdetoSession(),
+        )
+        service.endpoints = service.region_config["endpoints"]
+
+        results: list[str] = []
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(4)
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=5)
+                results.append(service._get_irdeto_session("cid-shared"))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        assert first_entered.wait(timeout=5)
+        release_first.set()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        assert errors == []
+        assert calls == 1
+        assert results == ["jwt-1"] * 4
 
 
 class TestApiCallsUseTheRetryingSession:
@@ -2076,3 +2200,101 @@ class TestServiceDefaultLanguage:
 
         assert list(service.search()) == []
         assert session.calls[0][2]["params"]["locale"] == expected
+
+
+def test_pmtp_payload_edge_cases_do_not_raise_raw_key_or_type_errors() -> None:
+    search_session = FakeClient(
+        FakeResponse(
+            {
+                "terms": [
+                    "not-a-dict",
+                    {"term_type": "movie", "movie_content_id": "m1"},  # missing title
+                    {
+                        "term_type": "movie",
+                        "movie_content_id": "m2",
+                        "title": "Valid Film",
+                        "premiumFeatures": None,
+                    },
+                    {
+                        "term_type": "movie",
+                        "movie_content_id": 12345,
+                        "title": "Int ID Film",
+                        "premiumFeatures": None,
+                    },
+                    {
+                        "term_type": "movie",
+                        "movie_content_id": True,
+                        "title": "Bool ID Film",
+                    },
+                    {
+                        "term_type": "show",
+                        "path": "/shows/valid-show/",
+                        "title": "Valid Show",
+                        "premiumFeatures": ["4K", 123, None],
+                    },
+                ]
+            }
+        )
+    )
+    search_service = make_service(
+        title="valid",
+        endpoints={"search": "https://example.test/search"},
+        region_config={"base_url": "https://www.intl.paramountplus.com"},
+        session=search_session,
+    )
+    results = list(search_service.search())
+    assert [result.title for result in results] == ["Valid Film", "Int ID Film", "Valid Show"]
+    assert results[0].description == "No premium features"
+    assert results[1].url == "https://www.intl.paramountplus.com/movies/video/12345/"
+    assert results[2].description == "Available features: 4K"
+
+    for bad_movie_payload in (
+        {"success": True},
+        {"success": True, "movie": {}},
+        {"success": True, "movie": {"movieContent": {}}},
+    ):
+        movie_service = make_service(
+            endpoints={"movie": "https://example.test/movies/{title_id}.json"},
+            region_config={"base_url": "https://www.intl.paramountplus.com"},
+            session=FakeClient(FakeResponse(bad_movie_payload)),
+        )
+        with pytest.raises(EnvironmentError, match="unexpected response"):
+            movie_service._get_movie("m1")
+
+    non_str_air_date_service = make_service(
+        endpoints={"movie": "https://example.test/movies/{title_id}.json"},
+        region_config={"base_url": "https://www.intl.paramountplus.com"},
+        session=FakeClient(
+            FakeResponse(
+                {
+                    "success": True,
+                    "movie": {
+                        "title": "Film",
+                        "movieContent": {"contentId": "movie-1", "_airDateISO": 2024},
+                    },
+                }
+            )
+        ),
+    )
+    movies = non_str_air_date_service._get_movie("m1")
+    assert movies[0].year is None
+
+    single_video_bad = make_service(
+        endpoints={"single_video": "https://example.test/video/{content_id}.json"},
+        region_config={"base_url": "https://www.intl.paramountplus.com"},
+        session=FakeClient(FakeResponse({"success": True, "itemList": "not-a-list"})),
+    )
+    with pytest.raises(EnvironmentError, match="unexpected response"):
+        single_video_bad._single_video("cid-1")
+
+    ep_service = make_service()
+    assert ep_service._build_episode("not-a-dict") is None  # type: ignore[arg-type]
+    assert ep_service._build_episode({"contentId": "c1", "seriesTitle": "Show", "episodeNum": True}) is None
+    assert (
+        ep_service._build_episode({"contentId": "c1", "seriesTitle": "Show", "seasonNum": True, "episodeNum": 1})
+        is None
+    )
+    fallback_ep = ep_service._build_episode(
+        {"contentId": "cid-fallback", "seriesTitle": "Show", "seasonNum": "", "season_number": 3, "episodeNum": 1}
+    )
+    assert fallback_ep is not None and fallback_ep.season == 3

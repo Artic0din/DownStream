@@ -468,7 +468,7 @@ class MslClient:
             "token data",
         )
         sequence = token_data.get("sequencenumber")
-        if not isinstance(sequence, int):
+        if isinstance(sequence, bool) or not isinstance(sequence, int):
             raise ValueError("Netflix MSL returned an invalid token sequence")
         return compact_json(
             {

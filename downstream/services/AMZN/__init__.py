@@ -9,6 +9,7 @@ import json
 import re
 import secrets
 import string
+import threading
 import time
 import uuid
 from collections.abc import Generator
@@ -191,6 +192,7 @@ class AMZN(Service):
         self._paired_refresh_token: str | None = None
         self._tv_session: TVSession | None = None
         self._tv_http: object | None = None
+        self._tv_auth_lock = threading.Lock()
         self._paired_authentication = False
         self._account_configuration_stale = False
         self._fallback_cookies = CookieJar()
@@ -321,7 +323,10 @@ class AMZN(Service):
         configuration_url = playback_stack_url(configuration_path, "configuration")
         paired_before_configuration = self._paired_authentication
         response = self._authenticated_request(
-            "GET", configuration_url, params={"deviceTypeID": device_type, "deviceID": "Web"}
+            "GET",
+            configuration_url,
+            params={"deviceTypeID": device_type, "deviceID": "Web"},
+            emit_authenticated=False,
         )
         # Restart configuration if this request fell back to browser cookies so stack and marketplace match them.
         if paired_before_configuration and not self._paired_authentication and response.status_code in (200, 403):
@@ -388,7 +393,6 @@ class AMZN(Service):
             response.raise_for_status()
             if PAIRED_HOME_MARKER not in response.text:
                 raise EnvironmentError("Amazon authentication rejected browser cookies after paired-session fallback")
-            self._auth_lifecycle.authenticated("cookies")
             return response
 
         self._auth_lifecycle.repairing("pairing")
@@ -417,6 +421,14 @@ class AMZN(Service):
             if self._provider_cookie_domain(cookie.domain):
                 self.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
 
+    def _close_tv_http(self) -> None:
+        tv_http, self._tv_http = getattr(self, "_tv_http", None), None
+        if tv_http is not None and hasattr(tv_http, "close"):
+            tv_http.close()
+
+    def close(self) -> None:
+        self._close_tv_http()
+
     def _install_cookie_fallback(self) -> bool:
         expires_after = time.time() + COOKIE_EXPIRY_MARGIN_SECONDS
         retained = [cookie for cookie in self._fallback_cookies if not cookie.is_expired(expires_after)]
@@ -426,7 +438,7 @@ class AMZN(Service):
         for cookie in retained:
             self.session.cookies.set_cookie(copy.deepcopy(cookie))
         self._tv_session = None
-        self._tv_http = None
+        self._close_tv_http()
         self._paired_authentication = False
         self.cdm_client = "web"
         # A retried playback request reads drm_type, so the web device must be live before it.
@@ -462,7 +474,9 @@ class AMZN(Service):
             key=request_key,
         )
 
-    def _authenticated_request(self, method: str, url: str, **kwargs: object) -> Response:
+    def _authenticated_request(
+        self, method: str, url: str, *, emit_authenticated: bool = True, **kwargs: object
+    ) -> Response:
         if method == "GET":
             request = self.session.get
         elif method == "POST":
@@ -483,7 +497,7 @@ class AMZN(Service):
                 getattr(self, "_paired_authentication", False) and self._authentication_rejected(response)
             ),
             is_success=lambda response: (
-                200 <= response.status_code < 300 and not self._authentication_rejected(response)
+                emit_authenticated and 200 <= response.status_code < 300 and not self._authentication_rejected(response)
             ),
             recover=recover,  # type: ignore[arg-type]
             recovery_key=(method, url),
@@ -640,12 +654,9 @@ class AMZN(Service):
         )
         tv_http.mount("https://", manifest_adapter)
         tv_http.mount("http://", manifest_adapter)
-        self._tv_http = tv_http
-        cookies = require_list(state.get("cookies"), "saved website cookies")
-        self._clear_provider_cookies()
-        for raw_cookie in cookies:
-            cookie = require_object(raw_cookie, "saved website cookie")
-            self.session.cookies.set_cookie(
+        try:
+            cookies = require_list(state.get("cookies"), "saved website cookies")
+            parsed_cookies = [
                 create_cookie(
                     name=require_string(cookie.get("name"), "saved cookie name"),
                     value=require_string(cookie.get("value"), "saved cookie value"),
@@ -654,7 +665,18 @@ class AMZN(Service):
                     secure=bool(cookie.get("secure")),
                     expires=positive_int(cookie.get("expires"), "saved cookie expiry"),
                 )
-            )
+                for raw_cookie in cookies
+                for cookie in (require_object(raw_cookie, "saved website cookie"),)
+            ]
+        except BaseException:
+            tv_http.close()
+            raise
+        old_tv_http, self._tv_http = getattr(self, "_tv_http", None), tv_http
+        if old_tv_http is not None and hasattr(old_tv_http, "close"):
+            old_tv_http.close()
+        self._clear_provider_cookies()
+        for cookie in parsed_cookies:
+            self.session.cookies.set_cookie(cookie)
         self._paired_authentication = True
         self.cdm_client = "tv"
         self.follow_cdm_client()
@@ -1023,45 +1045,50 @@ class AMZN(Service):
             raise ValueError("Amazon returned no playback profile")
         return require_string(profile.get("profileId"), "playback profile ID")
 
-    def _tv_actor_token(self, *, force_refresh: bool = False) -> str:
-        tv = self._tv_session
-        if tv is None:
-            raise RuntimeError("Amazon paired TV playback is unavailable")
-        if not force_refresh and tv.actor_token and tv.actor_expires_at > time.time() + COOKIE_EXPIRY_MARGIN_SECONDS:
-            return tv.actor_token
+    def _tv_actor_token(self, *, force_refresh: bool = False, rejected_token: str | None = None) -> str:
+        lock = self.__dict__.setdefault("_tv_auth_lock", threading.Lock())
+        with lock:
+            tv = self._tv_session
+            if tv is None:
+                raise RuntimeError("Amazon paired TV playback is unavailable")
+            unexpired = bool(tv.actor_token) and tv.actor_expires_at > time.time() + COOKIE_EXPIRY_MARGIN_SECONDS
+            if unexpired and (not force_refresh or (rejected_token is not None and tv.actor_token != rejected_token)):
+                return tv.actor_token
 
-        device = require_object(
-            require_object(self.config.get("pairing"), "pairing configuration").get("device"), "pairing device"
-        )
-        response = self._tv_request(
-            "POST",
-            f"{API_BASE}/auth/token",
-            "actor renewal",
-            headers={"Content-Type": "application/json"},
-            json={
-                "actor_id": self._tv_profile_id(),
-                "app_name": require_string(device.get("app_name"), "pairing app name"),
-                "requested_token_type": "actor_access_token",
-                "source_token_type": "refresh_token",
-                "source_device_tokens": [
-                    {
-                        "device_type": tv.device_type,
-                        "account_refresh_token": {"token": tv.refresh_token},
-                    }
-                ],
-            },
-        )
-        self._validate_tv_response(response, "actor token request", rejection_statuses=TV_TOKEN_REJECTION_STATUSES)
-        tokens = require_list(
-            require_object(response.json(), "actor token response").get("device_tokens"), "actor tokens"
-        )
-        if not tokens:
-            raise ValueError("Amazon returned no actor token")
-        actor = require_object(require_object(tokens[0], "actor token entry").get("actor_access_token"), "actor token")
-        actor_token = require_string(actor.get("token"), "actor access token")
-        actor_expires_at = int(time.time()) + positive_int(actor.get("expires_in"), "actor token expiry")
-        tv.actor_token, tv.actor_expires_at = actor_token, actor_expires_at
-        return actor_token
+            device = require_object(
+                require_object(self.config.get("pairing"), "pairing configuration").get("device"), "pairing device"
+            )
+            response = self._tv_request(
+                "POST",
+                f"{API_BASE}/auth/token",
+                "actor renewal",
+                headers={"Content-Type": "application/json"},
+                json={
+                    "actor_id": self._tv_profile_id(),
+                    "app_name": require_string(device.get("app_name"), "pairing app name"),
+                    "requested_token_type": "actor_access_token",
+                    "source_token_type": "refresh_token",
+                    "source_device_tokens": [
+                        {
+                            "device_type": tv.device_type,
+                            "account_refresh_token": {"token": tv.refresh_token},
+                        }
+                    ],
+                },
+            )
+            self._validate_tv_response(response, "actor token request", rejection_statuses=TV_TOKEN_REJECTION_STATUSES)
+            tokens = require_list(
+                require_object(response.json(), "actor token response").get("device_tokens"), "actor tokens"
+            )
+            if not tokens:
+                raise ValueError("Amazon returned no actor token")
+            actor = require_object(
+                require_object(tokens[0], "actor token entry").get("actor_access_token"), "actor token"
+            )
+            actor_token = require_string(actor.get("token"), "actor access token")
+            actor_expires_at = int(time.time()) + positive_int(actor.get("expires_in"), "actor token expiry")
+            tv.actor_token, tv.actor_expires_at = actor_token, actor_expires_at
+            return actor_token
 
     def _living_room_playback_envelope(self, title: Title_T, *, actor_token: str) -> str | None:
         tv = self._tv_session
@@ -1283,13 +1310,15 @@ class AMZN(Service):
     # Prefer living-room DASH manifests on paired sessions to unlock EC-3 5.1 and Atmos audio omitted on web.
     def _request_living_room_playback(self, title: Title_T) -> tuple[Response, str] | None:
         # Re-fetch the playback envelope alongside actor_token on 401 because Amazon binds envelopes to that token.
+        rejected_token: str | None = None
         for refresh_actor in (False, True):
-            actor_token = self._tv_actor_token(force_refresh=refresh_actor)
+            actor_token = self._tv_actor_token(force_refresh=refresh_actor, rejected_token=rejected_token)
             try:
                 envelope = self._living_room_playback_envelope(title, actor_token=actor_token)
             except TVAuthenticationRejected:
                 if refresh_actor:
                     raise
+                rejected_token = actor_token
                 continue
             if envelope is None:
                 return None
@@ -1308,6 +1337,7 @@ class AMZN(Service):
             if response.status_code not in TV_BEARER_REJECTION_STATUSES:
                 self._validate_tv_response(response, "living-room playback request")
                 return response, envelope
+            rejected_token = actor_token
         raise TVAuthenticationRejected("Amazon rejected the paired TV authentication (playback request)")
 
     def _fallback_from_tv_authentication(self, title: Title_T) -> tuple[Response, str] | None:
@@ -1568,24 +1598,30 @@ class AMZN(Service):
             body["includeHdcpTestKey"] = True
         if playback_family == "living_room":
 
-            def request_tv_license(*, refresh_actor: bool = False) -> Response:
+            def request_tv_license(
+                *, refresh_actor: bool = False, rejected_token: str | None = None
+            ) -> tuple[Response, str]:
+                actor_token = self._tv_actor_token(force_refresh=refresh_actor, rejected_token=rejected_token)
                 tv_headers = {
                     **headers,
-                    "Authorization": f"Bearer {self._tv_actor_token(force_refresh=refresh_actor)}",
+                    "Authorization": f"Bearer {actor_token}",
                 }
-                return self._tv_request(
-                    "POST",
-                    self.endpoints[f"{system}_license"],
-                    "licence request",
-                    params=params,
-                    json=body,
-                    headers=tv_headers,
+                return (
+                    self._tv_request(
+                        "POST",
+                        self.endpoints[f"{system}_license"],
+                        "licence request",
+                        params=params,
+                        json=body,
+                        headers=tv_headers,
+                    ),
+                    actor_token,
                 )
 
             # Never fall back to web cookies during licensing because tracks are bound to their manifest family.
-            response = request_tv_license()
+            response, used_token = request_tv_license()
             if response.status_code in TV_BEARER_REJECTION_STATUSES:
-                response = request_tv_license(refresh_actor=True)
+                response, _ = request_tv_license(refresh_actor=True, rejected_token=used_token)
         else:
             response = self.session.post(
                 self.endpoints[f"{system}_license"],

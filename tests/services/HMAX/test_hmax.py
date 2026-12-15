@@ -2153,3 +2153,27 @@ def test_authenticated_request_uses_send_time_paired_mode_for_rejection() -> Non
 
     assert response.status_code == 200
     assert recovery_calls == 1
+
+
+def test_get_chapters_ignores_bool_non_finite_and_negative_annotations() -> None:
+    service = service_with("movie/movie-id", FakeSession({}))
+    title = SimpleNamespace(
+        data={
+            "annotations": [
+                {"secondaryType": "intro", "start": False, "end": True},
+                {"secondaryType": "intro", "start": float("nan"), "end": 30.0},
+                {"secondaryType": "intro", "start": 10.0, "end": float("inf")},
+                {"type": "end-credits", "start": -5.0, "end": 10.0},
+                {"type": "end-credits", "start": 1e30, "end": 1e31},
+                {"secondaryType": "intro", "start": 15.0, "end": 45.0},
+            ]
+        }
+    )
+
+    chapters = list(service.get_chapters(title))
+
+    assert [(chapter.timestamp, chapter.name) for chapter in chapters] == [
+        ("00:00:00.000", None),
+        ("00:00:15.000", "Intro"),
+        ("00:00:45.000", None),
+    ]

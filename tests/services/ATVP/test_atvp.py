@@ -2223,6 +2223,193 @@ def test_search_purchases_reports_cookie_rejection(authentication_observations: 
     assert [item.state.value for item in authentication_observations] == ["session_rejected"]
 
 
+def test_search_purchases_stops_when_a_page_repeats_only_seen_ids() -> None:
+    lookup = FakeResponse(
+        payload=lookup_payload(
+            **{
+                "111": {"id": "umc.cmc.m1", "type": "Movie", "url": None},
+            }
+        )
+    )
+    session = FakeSession({("GET", LOOKUP_URL): lookup})
+    movie_calls = 0
+
+    def get(url: str, **kwargs: object) -> FakeResponse:
+        nonlocal movie_calls
+        if url == LOOKUP_URL:
+            return lookup
+        params = kwargs["params"]
+        assert isinstance(params, dict)
+        if params["types"] == "movies":
+            movie_calls += 1
+            assert movie_calls <= 10
+            return FakeResponse(payload=purchases_payload([purchase_row("111", "movies", "Film One")], total=999))
+        return FakeResponse(payload=purchases_payload([], total=0))
+
+    service = search_service(session, title="purchases")
+
+    with patch.object(session, "get", side_effect=get):
+        results = list(service.search())
+
+    assert [result.title for result in results] == ["Film One"]
+    assert movie_calls == 2
+
+
+def test_search_purchases_enforces_page_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ATVP, "MAX_PURCHASE_PAGES", 3)
+    lookup = FakeResponse(
+        payload=lookup_payload(
+            **{f"{index}": {"id": f"umc.cmc.m{index}", "type": "Movie", "url": None} for index in range(1, 6)}
+        )
+    )
+    session = FakeSession({("GET", LOOKUP_URL): lookup})
+    movie_calls = 0
+
+    def get(url: str, **kwargs: object) -> FakeResponse:
+        nonlocal movie_calls
+        if url == LOOKUP_URL:
+            return lookup
+        params = kwargs["params"]
+        assert isinstance(params, dict)
+        if params["types"] == "movies":
+            movie_calls += 1
+            return FakeResponse(
+                payload=purchases_payload([purchase_row(str(movie_calls), "movies", f"Film {movie_calls}")], total=None)
+            )
+        return FakeResponse(payload=purchases_payload([], total=0))
+
+    service = search_service(session, title="purchases")
+
+    with patch.object(session, "get", side_effect=get):
+        results = list(service.search())
+
+    assert movie_calls == 3
+    assert [result.title for result in results] == ["Film 1", "Film 2", "Film 3"]
+
+
+def test_search_purchases_ignores_boolean_total() -> None:
+    lookup = FakeResponse(
+        payload=lookup_payload(
+            **{
+                "111": {"id": "umc.cmc.m1", "type": "Movie", "url": None},
+                "112": {"id": "umc.cmc.m2", "type": "Movie", "url": None},
+            }
+        )
+    )
+    session = FakeSession({("GET", LOOKUP_URL): lookup})
+    pages = [
+        FakeResponse(payload={"data": [purchase_row("111", "movies", "Film One")], "meta": {"total": True}}),
+        FakeResponse(payload={"data": [purchase_row("112", "movies", "Film Two")], "meta": {"total": 2}}),
+        FakeResponse(payload=purchases_payload([], total=0)),
+        lookup,
+    ]
+    service = search_service(session, title="purchases")
+
+    with patch.object(session, "get", side_effect=pages) as get:
+        results = list(service.search())
+
+    assert [result.title for result in results] == ["Film One", "Film Two"]
+    assert [result.label for result in results] == ["Purchased movie", "Purchased movie"]
+    purchase_calls = [call for call in get.call_args_list if call.args == (PURCHASES_URL,)]
+    assert [(call.kwargs["params"]["types"], call.kwargs["params"]["offset"]) for call in purchase_calls] == [
+        ("movies", "0"),
+        ("movies", "1"),
+        ("tv-shows", "0"),
+    ]
+
+
+@pytest.mark.parametrize("bad_date", [True, False, float("nan"), float("inf"), float("-inf"), 1e25])
+def test_atvp_year_rejects_bool_non_finite_and_overflow_dates(bad_date: object) -> None:
+    with pytest.raises(ValueError, match="invalid release date"):
+        ATVP._year({"releaseDate": bad_date})
+
+
+def test_atvp_rejects_bool_in_episode_count_numbering_and_licence_ids() -> None:
+    service = search_service(FakeSession({}), title="umc.cmc.show-1")
+    with pytest.raises(ValueError, match="invalid episode numbering"):
+        service._episode({"seasonNumber": True, "episodeNumber": 1})
+    with pytest.raises(ValueError, match="invalid episode numbering"):
+        service._episode({"seasonNumber": 1, "episodeNumber": False})
+    with pytest.raises(ValueError, match="adam id"):
+        service._itunes_playback(
+            {
+                "itunesMediaApiData": {
+                    "id": True,
+                    "personalizedOffers": [{"kind": "redownload", "hlsUrl": "https://cdn.apple.com/a.m3u8"}],
+                },
+                "serviceId": "svc-1",
+            }
+        )
+    service._playback["umc.cmc.show-1"] = {
+        "licence_url": "https://play.itunes.apple.com/fps",
+        "key_parameters": {"adamId": True, "svcId": "svc-1"},
+        "is_external": True,
+    }
+    with pytest.raises(ValueError, match="licence parameters"):
+        service.get_playready_license(
+            challenge=b"req",
+            title=SimpleNamespace(id="umc.cmc.show-1"),
+            track=SimpleNamespace(url="https://cdn.apple.com/media.m3u8"),
+        )
+
+
+def test_atvp_concurrent_licence_calls_do_not_corrupt_headers_or_results() -> None:
+    import threading
+
+    class ThreadSafeAtvpSession:
+        def get(self, url: str, **kwargs: object) -> FakeResponse:
+            return FakeResponse(
+                text=(
+                    "#EXTM3U\n"
+                    '#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT="com.microsoft.playready",'
+                    'URI="data:text/plain;charset=UTF-16;base64,cHNzaA=="\n'
+                ),
+                url=url,
+            )
+
+        def post(self, url: str, **kwargs: object) -> FakeResponse:
+            body = kwargs["json"]
+            assert isinstance(body, dict)
+            key_req = body["streaming-request"]["streaming-keys"][0]
+            return FakeResponse(
+                payload={
+                    "streaming-response": {"streaming-keys": [{"status": 0, "license": f"lic-{key_req['adamId']}"}]}
+                }
+            )
+
+    service = search_service(ThreadSafeAtvpSession(), title="umc.cmc.show-1")
+    for idx in range(4):
+        service._playback[f"umc.cmc.t-{idx}"] = {
+            "licence_url": "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/fpsRequest",
+            "key_parameters": {"adamId": f"adam-{idx}", "svcId": f"svc-{idx}"},
+            "is_external": True,
+        }
+
+    barrier = threading.Barrier(4)
+    results: dict[int, str] = {}
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            results[idx] = service.get_playready_license(
+                challenge=b"req",
+                title=SimpleNamespace(id=f"umc.cmc.t-{idx}"),
+                track=SimpleNamespace(url=f"https://cdn.apple.com/media-{idx}.m3u8"),
+            )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert results == {i: f"lic-adam-{i}" for i in range(4)}
+
+
 def test_get_tracks_prefers_the_entitled_playable_for_a_title() -> None:
     playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.episode-1"
     manifest_url = "https://media.example.test/master.m3u8"

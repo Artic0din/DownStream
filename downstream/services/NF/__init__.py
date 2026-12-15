@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import secrets
 from collections.abc import Generator
@@ -168,9 +169,34 @@ def require_non_empty_list(value: object, label: str) -> list[object]:
 
 
 def require_number(value: object, label: str) -> Number:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Netflix returned invalid {label}")
+    try:
+        numeric = float(value)
+    except OverflowError:
+        raise ValueError(f"Netflix returned invalid {label}") from None
+    if not math.isfinite(numeric):
         raise ValueError(f"Netflix returned invalid {label}")
     return value
+
+
+def _require_bitrate_bps(value: object, label: str) -> Number:
+    raw = require_number(value, label)
+    try:
+        bps = raw * 1000
+        bps_float = float(bps)
+    except OverflowError:
+        raise ValueError(f"Netflix returned invalid {label}") from None
+    if not math.isfinite(bps_float) or bps_float < 0:
+        raise ValueError(f"Netflix returned invalid {label}")
+    return bps
+
+
+def _optional_chapter(timestamp: int | float, name: str | None) -> Chapter | None:
+    try:
+        return Chapter(timestamp=timestamp, name=name)
+    except (OverflowError, ValueError):
+        return None
 
 
 def require_channels(value: object) -> str | Number:
@@ -494,11 +520,12 @@ class NF(Service):
         return None
 
     def _movie(self, video: JsonObject) -> Movie:
+        raw_year = video.get("year")
         return Movie(
             id_=video.get("id", int(self.title)),
             service=self.__class__,
             name=require_string(video.get("title"), "movie title"),
-            year=video.get("year") if isinstance(video.get("year"), (int, str)) else None,
+            year=raw_year if not isinstance(raw_year, bool) and isinstance(raw_year, (int, str)) else None,
             data=with_artwork(
                 video,
                 cover_url=self._video_poster(video) or self._best_image_url(video.get("stills")),
@@ -511,16 +538,17 @@ class NF(Service):
         series_title = require_string(video.get("title"), "series title")
         series_cover_url = self._video_poster(video)
         # One year for the whole show: a per-season year puts "2019" and "2022" in the file names of one series.
-        year = video.get("year") if isinstance(video.get("year"), (int, str)) else None
+        raw_year = video.get("year")
+        year = raw_year if not isinstance(raw_year, bool) and isinstance(raw_year, (int, str)) else None
         for season_value in require_list(video.get("seasons"), "seasons"):
             season = require_object(season_value, "season")
             season_number = season.get("seq")
-            if not isinstance(season_number, (int, str)):
+            if isinstance(season_number, bool) or not isinstance(season_number, (int, str)):
                 raise ValueError("Netflix returned invalid season number")
             for episode_value in require_list(season.get("episodes"), "episodes"):
                 episode = require_object(episode_value, "episode")
                 episode_number = episode.get("seq")
-                if not isinstance(episode_number, (int, str)):
+                if isinstance(episode_number, bool) or not isinstance(episode_number, (int, str)):
                     raise ValueError("Netflix returned invalid episode number")
                 episode_cover_url = self._best_image_url(episode.get("stills")) or self._best_image_url(
                     episode.get("thumbs")
@@ -823,14 +851,19 @@ class NF(Service):
                     framerate_scale = require_number(stream.get("framerate_scale"), "frame-rate scale")
                     if framerate_scale <= 0:
                         raise ValueError("Netflix returned invalid frame-rate scale")
-                    fps = require_number(stream.get("framerate_value"), "frame rate") / framerate_scale
+                    try:
+                        fps = require_number(stream.get("framerate_value"), "frame rate") / framerate_scale
+                    except OverflowError:
+                        raise ValueError("Netflix returned invalid frame rate") from None
+                    if not math.isfinite(fps):
+                        raise ValueError("Netflix returned invalid frame rate")
                 tracks.add(
                     Video(
                         id_=require_string(stream.get("downloadable_id"), "video ID"),
                         url=url,
                         codec=_video_codec(profile),
                         range_=_video_range(profile),
-                        bitrate=require_number(stream.get("bitrate"), "video bitrate") * 1000,
+                        bitrate=_require_bitrate_bps(stream.get("bitrate"), "video bitrate"),
                         width=int(require_number(stream.get("res_w"), "video width")),
                         height=int(require_number(stream.get("res_h"), "video height")),
                         fps=fps,
@@ -875,7 +908,7 @@ class NF(Service):
                         codec=_audio_codec(profile),
                         language=language,
                         is_original_lang=language.language == original_language.language,
-                        bitrate=require_number(stream.get("bitrate"), "audio bitrate") * 1000,
+                        bitrate=_require_bitrate_bps(stream.get("bitrate"), "audio bitrate"),
                         channels=require_channels(stream.get("channels")),
                         descriptive=str(audio.get("rawTrackType", "")).lower() == "assistive",
                         name="Original" if language.language == original_language.language else None,
@@ -948,7 +981,13 @@ class NF(Service):
                 if not isinstance(marker, dict):
                     continue
                 start, end = marker.get("start"), marker.get("end")
-                if not (isinstance(start, int) and isinstance(end, int) and 0 <= start < end):
+                if not (
+                    isinstance(start, int)
+                    and not isinstance(start, bool)
+                    and isinstance(end, int)
+                    and not isinstance(end, bool)
+                    and 0 <= start < end
+                ):
                     continue
                 starts.setdefault(start, []).append(name)
                 ends.add(end)
@@ -959,13 +998,24 @@ class NF(Service):
             names.setdefault(end, "Main")
         # Chapters adds its own unnamed zero chapter after the first add, then rejects an
         # explicit one, so chapters go in time order.
-        chapters = [Chapter(timestamp=timestamp, name=names[timestamp]) for timestamp in sorted(names)]
+        chapters = [
+            chapter
+            for timestamp in sorted(names)
+            if (chapter := _optional_chapter(timestamp, names[timestamp])) is not None
+        ]
         credits = data.get("creditsOffset")
-        if isinstance(credits, (int, float)) and credits > 0:
-            credits_chapter = Chapter(timestamp=float(credits), name="Credits")
-            # A chapter already at that time keeps its name: Chapters rejects a repeat.
-            if all(chapter.timestamp != credits_chapter.timestamp for chapter in chapters):
-                chapters.append(credits_chapter)
+        if isinstance(credits, (int, float)) and not isinstance(credits, bool):
+            try:
+                credits_seconds = float(credits)
+            except OverflowError:
+                credits_seconds = -1.0
+            if math.isfinite(credits_seconds) and credits_seconds > 0:
+                credits_chapter = _optional_chapter(credits_seconds, "Credits")
+                # A chapter already at that time keeps its name: Chapters rejects a repeat.
+                if credits_chapter is not None and all(
+                    chapter.timestamp != credits_chapter.timestamp for chapter in chapters
+                ):
+                    chapters.append(credits_chapter)
         return Chapters(chapters)
 
     def get_widevine_service_certificate(self, **_: object) -> str | None:

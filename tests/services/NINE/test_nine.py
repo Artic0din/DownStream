@@ -924,3 +924,27 @@ def test_show_episodes_and_get_tracks_reject_traversal_slugs_and_video_ids() -> 
     bad_episode_svc = service_with("https://www.9now.com.au/show/..%2fadmin/episode-1", FakeSession({}))
     with pytest.raises(ValueError, match="episode path"):
         bad_episode_svc.get_titles()
+
+
+def test_season_episodes_rejects_bool_identifiers_and_numbers() -> None:
+    service = service_with("https://www.9now.com.au/chances", FakeSession({}))
+    base = {
+        "tvSeries": {"name": "Chances"},
+        "season": {"seasonNumber": 1},
+        "episodes": {
+            "items": [
+                {"id": 1001, "episodeNumber": 1, "video": {"brightcoveId": "bc-1"}},
+            ]
+        },
+    }
+
+    with pytest.raises(ValueError, match="season number"):
+        service._season_episodes({**base, "season": {"seasonNumber": True}})
+    with pytest.raises(ValueError, match="episode ID"):
+        service._season_episodes(
+            {**base, "episodes": {"items": [{"id": True, "episodeNumber": 1, "video": {"brightcoveId": "bc-1"}}]}}
+        )
+    with pytest.raises(ValueError, match="episode number"):
+        service._season_episodes(
+            {**base, "episodes": {"items": [{"id": 1001, "episodeNumber": False, "video": {"brightcoveId": "bc-1"}}]}}
+        )
