@@ -8481,25 +8481,57 @@ def waits_for_hand(tvdb: int, config: dict, inst: str = "") -> bool:
     """A series downloaded only: what waits of it is for an import by hand, never deleted on its own. For another
     Sonarr, its own After the download, when it has one."""
     show = (config.get("series") or {}).get(tvdb)
-    if show and SONARRS.get(inst, {}).get("download_only") is not None:
-        return bool(SONARRS[inst]["download_only"])
+    sonarrs = _coord_sonarrs()
+    if show and sonarrs.get(inst, {}).get("download_only") is not None:
+        return bool(sonarrs[inst]["download_only"])
     return bool(show) and download_only(show, config)
 
 
 def clean_leftovers(now: float | None = None) -> list[str]:
     """Delete what has waited longer than leftovers_days: a kept file nobody came back for. A download only
     series' episodes wait for an import by hand: kept."""
-    days = float(SETTINGS.get("leftovers_days") or 0)
+    coord = current_coordinator()
+    now, config = now or time.time(), read_file(coord)
+    store = CONFIG_STORE if coord is COORDINATOR else coord.config_store
+    if store.load_error:
+        return []
+    raw_settings = config.get("settings")
+    if isinstance(raw_settings, Mapping):
+        raw_sonarrs = raw_settings.get("sonarrs")
+        if raw_sonarrs is not None and (
+            not isinstance(raw_sonarrs, list) or any(not isinstance(entry, Mapping) for entry in raw_sonarrs)
+        ):
+            return []
+    try:
+        days = float(_coord_settings(coord).get("leftovers_days") or 0)
+    except (TypeError, ValueError):
+        return []
     if days <= 0:
         return []
-    now, config = now or time.time(), read_file()
-    gone = [
-        l["folder"]
-        for l in leftovers()
-        if now - l["since"] > days * 86400 and not waits_for_hand(l["tvdbId"], config, l["instance"])
+    downloads = _coord_downloads(coord)
+    candidates = [
+        item
+        for item in leftovers()
+        if now - item["since"] > days * 86400 and not waits_for_hand(item["tvdbId"], config, item["instance"])
     ]
-    for folder in gone:
-        shutil.rmtree(DOWNLOADS / folder, ignore_errors=True)
+    gone: list[str] = []
+    for item in candidates:
+        folder = item["folder"]
+        path = downloads / folder
+        with episode_lock(path) as mine:
+            if not mine or _coord_downloads(coord) != downloads or store.load_error:
+                continue
+            if not path.is_dir() or path.is_symlink() or (path / AUDIO_ADD).exists():
+                continue
+            files = videos_in(path)
+            if not files or now - max(f.stat().st_mtime for f in files) <= days * 86400:
+                continue
+            fresh_config = read_file(coord)
+            if store.load_error or waits_for_hand(item["tvdbId"], fresh_config, item["instance"]):
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            if not path.exists():
+                gone.append(folder)
     return gone
 
 

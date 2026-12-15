@@ -2380,3 +2380,415 @@ def test_thread_constructor_failure_and_audio_handoff_handle_rollback(tmp_path: 
     assert coord.reserve_start("batch-legacy") is True
     coord.release_reserved_start("batch-legacy")
     assert "batch-legacy" not in coord.reserved_starts
+
+
+def test_clean_leftovers_acquires_episode_lock_and_uses_coordinator_sonarrs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+    import yaml
+
+    from downstream.web import sync
+
+    dl = tmp_path / "downloads"
+    dl.mkdir()
+    locked_dir = dl / "downloader-111-S01E01"
+    unlocked_dir = dl / "downloader-111-S01E02"
+    hand_dir = dl / "downloader-4k-111-S01E03"
+    now = 2_000_000_000.0
+    stale_mtime = now - 20 * 86400
+    for d in (locked_dir, unlocked_dir, hand_dir):
+        d.mkdir()
+        video = d / "Show.mkv"
+        video.write_bytes(b"video")
+        os.utime(video, (stale_mtime, stale_mtime))
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "settings": {
+                    "downloads": str(dl),
+                    "leftovers_days": 14,
+                    "sonarrs": [{"name": "4k", "url": "http://4k:8989", "api_key": "k", "download_only": True}],
+                },
+                "series": {111: {"service": "NF"}},
+            }
+        ),
+        encoding="utf8",
+    )
+    coord = JobCoordinator(
+        data_dir=tmp_path, config_store=ConfigStore(cfg_path, data_dir=tmp_path), engine=FakeEngine()
+    )
+
+    # Simulate a download/import acquiring episode_lock after leftovers() already scanned the directory.
+    real_leftovers = sync.leftovers
+
+    def leftovers_then_lock():
+        items = real_leftovers()
+        coord.busy_episodes.add(locked_dir.name)
+        return items
+
+    monkeypatch.setattr(sync, "leftovers", leftovers_then_lock)
+
+    with sync.on_coordinator(coord):
+        assert sync.waits_for_hand(111, coord.config_store.read_copy(), "4k") is True
+        gone = sync.clean_leftovers(now=now)
+
+    assert gone == ["downloader-111-S01E02"]
+    assert locked_dir.exists(), "clean_leftovers deleted an episode folder held by episode_lock"
+    assert hand_dir.exists(), "clean_leftovers deleted a folder owned by a coordinator download_only Sonarr"
+    assert not unlocked_dir.exists()
+
+    # A folder whose video was replaced with a fresh download after leftovers() scanned it must NOT be deleted.
+    refreshed_dir = dl / "downloader-111-S01E04"
+    refreshed_dir.mkdir()
+    refreshed_video = refreshed_dir / "Show.mkv"
+    refreshed_video.write_bytes(b"old")
+    os.utime(refreshed_video, (stale_mtime, stale_mtime))
+
+    def leftovers_then_refresh():
+        items = real_leftovers()
+        refreshed_video.write_bytes(b"fresh")
+        os.utime(refreshed_video, (now, now))
+        return items
+
+    monkeypatch.setattr(sync, "leftovers", leftovers_then_refresh)
+    with sync.on_coordinator(coord):
+        assert sync.clean_leftovers(now=now) == []
+    assert refreshed_dir.exists(), "clean_leftovers deleted a freshly rewritten episode folder"
+
+    # Malformed settings.sonarrs (mapping instead of list) or corrupt settings section must skip cleanup, never delete.
+    monkeypatch.setattr(sync, "leftovers", real_leftovers)
+    stale_dir = dl / "downloader-anime-111-S01E05"
+    stale_dir.mkdir()
+    stale_video = stale_dir / "Show.mkv"
+    stale_video.write_bytes(b"kept")
+    os.utime(stale_video, (stale_mtime, stale_mtime))
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "settings": {
+                    "downloads": str(dl),
+                    "leftovers_days": 14,
+                    "sonarrs": {"anime": {"url": "http://anime:8989", "api_key": "k", "download_only": True}},
+                },
+                "series": {111: {"service": "NF"}},
+            }
+        ),
+        encoding="utf8",
+    )
+    os.utime(cfg_path, (time.time() + 10, time.time() + 10))
+    with sync.on_coordinator(coord):
+        assert sync.clean_leftovers(now=now) == []
+    assert stale_dir.exists(), "clean_leftovers deleted videos when settings.sonarrs had wrong shape"
+
+    cfg_path.write_text("settings: oops\n", encoding="utf8")
+    os.utime(cfg_path, (time.time() + 12, time.time() + 12))
+    with sync.on_coordinator(coord):
+        assert sync.clean_leftovers(now=now) == []
+    assert stale_dir.exists(), "clean_leftovers deleted videos when config.yaml had load_error"
+
+
+def test_test_sonarr_rejects_embedded_credentials_in_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    coord = JobCoordinator(data_dir=tmp_path / "iso", engine=FakeEngine())
+    app = web.build_app(coordinator=coord, register_loops=False)
+
+    async def exercise():
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/api/sonarr/test",
+                json={
+                    "setup_code": web.SETUP_CODE,
+                    "sonarr_url": "http://user:secret@sonarr.local:8989",
+                    "sonarr_api_key": "k",
+                },
+                headers={"X-DownStream": "1"},
+            )
+            return resp.status, await resp.text()
+
+    status, body = asyncio.run(exercise())
+    assert status == 400
+    assert "user name or password" in body
+    assert "secret" not in body
+
+    app_ipv6 = web.build_app(coordinator=coord, register_loops=False)
+
+    async def exercise_bad_ipv6():
+        async with TestClient(TestServer(app_ipv6)) as client:
+            resp = await client.post(
+                "/api/sonarr/test",
+                json={
+                    "setup_code": web.SETUP_CODE,
+                    "sonarr_url": "http://[::1/",
+                    "sonarr_api_key": "k",
+                },
+                headers={"X-DownStream": "1"},
+            )
+            return resp.status
+
+    assert asyncio.run(exercise_bad_ipv6()) == 400
+
+
+def test_config_store_recovers_from_malformed_yaml_and_invalid_field_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from downstream.web.config_store import ConfigCorruptError
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    root = tmp_path / "iso"
+    root.mkdir()
+    cfg_path = root / "config.yaml"
+    cfg_path.write_text(
+        "auth:\n  password: " + web.hash_password("correct-horse") + "\n  secret: s1\nsettings:\n  auto_days: 7\n",
+        encoding="utf8",
+    )
+    store = ConfigStore(cfg_path, data_dir=root)
+    coord = JobCoordinator(data_dir=root, config_store=store, engine=FakeEngine())
+    app = web.build_app(coordinator=coord, register_loops=False)
+
+    # Prime the store with valid auth.
+    assert store.read_auth()["secret"] == "s1"
+
+    # Break config.yaml with a YAML syntax error: middleware must NOT 500, auth stays enforced, and write refuses to wipe it.
+    cfg_path.write_text("auth: [unclosed\n  bad: : yaml", encoding="utf8")
+    os.utime(cfg_path, (time.time() + 2, time.time() + 2))
+
+    async def exercise():
+        async with TestClient(TestServer(app)) as client:
+            sess = await client.get("/api/session")
+            prot = await client.get("/api/config")
+            assert sess.status == 200
+            assert (await sess.json())["configured"] is True
+            assert prot.status == 401
+            with pytest.raises(ConfigCorruptError):
+                store.write({"auth": {}, "settings": {}})
+
+            # PyYAML ValueError (e.g. invalid date or !!int tag) is also caught non-fatally.
+            cfg_path.write_text("settings:\n  timezone: 2026-02-30\n  auto_days: !!int abc\n", encoding="utf8")
+            os.utime(cfg_path, (time.time() + 3, time.time() + 3))
+            assert (await client.get("/api/session")).status == 200
+            assert (await client.get("/api/config")).status == 401
+
+            # Invalid field types (including proxy_auth_header list, non-str auth.secret, non-list sonarrs) stay non-fatal.
+            cfg_path.write_text(
+                "auth:\n  password: "
+                + web.hash_password("correct-horse")
+                + "\n  secret: 12345\n"
+                + "settings:\n"
+                + "  proxy_auth_from: 127.0.0.1/32\n"
+                + "  proxy_auth_header: [Remote-User]\n"
+                + "  late_warning_hours: bogus\n"
+                + "  auto_days: inf\n"
+                + "  history_keep: nope\n"
+                + "  history_days: true\n"
+                + "  timezone: Not/A_Zone\n"
+                + "  sonarrs: 5\n",
+                encoding="utf8",
+            )
+            os.utime(cfg_path, (time.time() + 4, time.time() + 4))
+
+            sess2 = await client.get("/api/session", cookies={web.SESSION_COOKIE: "9999999999.nonce.sig"})
+            prot2 = await client.get("/api/config", cookies={web.SESSION_COOKIE: "9999999999.nonce.sig"})
+            assert sess2.status == 200
+            assert (await sess2.json())["configured"] is True
+            assert prot2.status == 401
+
+            # External reload hook also survives non-list sonarrs.
+            web._apply_config_settings(store.read_copy())
+
+            # Non-ASCII auth.api_key in config must never raise TypeError in /api/v1/ auth.
+            cfg_path.write_text(
+                "auth:\n  password: " + web.hash_password("correct-horse") + "\n  secret: 12345\n  api_key: café-key\n",
+                encoding="utf8",
+            )
+            os.utime(cfg_path, (time.time() + 5, time.time() + 5))
+            assert (await client.get("/api/v1/status", headers={"X-Api-Key": "anything"})).status == 401
+
+            # Valid login with non-string auth.secret regenerates a valid secret instead of 500.
+            login_ok = await client.post(
+                "/api/login",
+                json={"password": "correct-horse"},
+                headers={"X-DownStream": "1"},
+            )
+            assert login_ok.status == 200
+            assert isinstance(store.read_auth()["secret"], str)
+
+            # While config.yaml on disk is malformed, write endpoints return 503 instead of 500 or overwriting.
+            cfg_path.write_text("auth: [broken", encoding="utf8")
+            os.utime(cfg_path, (time.time() + 6, time.time() + 6))
+            save_resp = await client.post("/api/logout-others", json={}, headers={"X-DownStream": "1"})
+            assert save_resp.status == 503
+            assert "Refusing to overwrite" in await save_resp.text()
+
+    asyncio.run(exercise())
+    assert isinstance(store.read_auth()["secret"], str)
+    snap = store.settings_snapshot()
+    assert snap.auto_days == 14.0
+    assert snap.runs_keep == 300
+    assert snap.runs_max_days == 60
+    assert snap.sonarrs == {}
+
+    # Cold-start malformed YAML reports config_error on /api/session and refuses setup & login (503) instead of overwriting.
+    cold_root = tmp_path / "cold_iso"
+    cold_root.mkdir()
+    cold_path = cold_root / "config.yaml"
+    cold_path.write_text("settings: [\nunclosed", encoding="utf8")
+    cold_store = ConfigStore(cold_path, data_dir=cold_root)
+    cold_coord = JobCoordinator(data_dir=cold_root, config_store=cold_store, engine=FakeEngine())
+    cold_app = web.build_app(coordinator=cold_coord, register_loops=False)
+
+    async def exercise_cold():
+        async with TestClient(TestServer(cold_app)) as client:
+            sess = await client.get("/api/session")
+            assert sess.status == 200
+            body = await sess.json()
+            assert body["config_error"] is True
+            assert body["configured"] is True
+            setup_resp = await client.post(
+                "/api/setup/found",
+                json={"setup_code": web.SETUP_CODE},
+                headers={"X-DownStream": "1"},
+            )
+            assert setup_resp.status == 503
+            login_resp = await client.post(
+                "/api/login",
+                json={"password": "anything"},
+                headers={"X-DownStream": "1"},
+            )
+            assert login_resp.status == 503
+
+    asyncio.run(exercise_cold())
+    with pytest.raises(ConfigCorruptError):
+        cold_store.write({"auth": {}, "settings": {}})
+
+    # Wrong-typed top-level sections normalize safely on read, surface load_error, refuse setup (503), and refuse write.
+    bad_shape_root = tmp_path / "bad_shape_iso"
+    bad_shape_root.mkdir()
+    bad_shape_path = bad_shape_root / "config.yaml"
+    bad_shape_path.write_text("auth: oops\nsettings: 123\nhidden_series: nope\n", encoding="utf8")
+    bad_shape_store = ConfigStore(bad_shape_path, data_dir=bad_shape_root)
+    assert bad_shape_store.read_auth() == {}
+    assert bad_shape_store.load_error is not None
+    norm = bad_shape_store.read_normalized()
+    assert norm["auth"] == {}
+    assert norm["settings"] == {}
+    assert norm["hidden_series"] == []
+    with pytest.raises(ConfigCorruptError):
+        bad_shape_store.write({"auth": {}, "settings": {}})
+
+    # Transient OSError refuses destructive writes while unreadable, then recovers immediately once chmod restores read.
+    if os.name != "nt" and os.geteuid() != 0:
+        perm_path = tmp_path / "perm.yaml"
+        perm_path.write_text("auth:\n  secret: ok\n", encoding="utf8")
+        perm_store = ConfigStore(perm_path, data_dir=tmp_path)
+        perm_path.chmod(0o000)
+        try:
+            assert perm_store.read_auth() == {}
+            assert perm_store.load_error is not None
+            with pytest.raises(ConfigCorruptError):
+                perm_store.write({"auth": {}, "settings": {}})
+            perm_path.chmod(0o600)
+            assert perm_store.read_auth()["secret"] == "ok"
+            assert perm_store.load_error is None
+            perm_store.write({"auth": {"secret": "ok2"}, "settings": {}})
+            assert perm_store.read_auth()["secret"] == "ok2"
+        finally:
+            perm_path.chmod(0o600)
+
+
+def test_config_store_resolves_legacy_env_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from downstream.migration import LEGACY_ENV_ALIASES
+
+    dl_alias = LEGACY_ENV_ALIASES["DOWNSTREAM_DOWNLOADS"][0]
+    cfg_alias = LEGACY_ENV_ALIASES["DOWNSTREAM_CONFIG_DIR"][-1]
+    tmp_alias = LEGACY_ENV_ALIASES["DOWNSTREAM_TEMP_DIR"][0]
+    for canonical in ("DOWNSTREAM_DOWNLOADS", "DOWNSTREAM_CONFIG_DIR", "DOWNSTREAM_TEMP_DIR"):
+        monkeypatch.delenv(canonical, raising=False)
+        for alias in LEGACY_ENV_ALIASES[canonical]:
+            monkeypatch.delenv(alias, raising=False)
+
+    monkeypatch.setenv(dl_alias, "/legacy/dl")
+    monkeypatch.setenv(cfg_alias, "/legacy/cfg")
+    monkeypatch.setenv(tmp_alias, "/legacy/tmp")
+
+    store = ConfigStore(tmp_path / "config.yaml", data_dir=tmp_path)
+    loaded = store.load_settings({})
+    assert loaded["downloader_downloads"] == "/legacy/dl"
+    assert loaded["downloader_config_dir"] == "/legacy/cfg"
+    assert loaded["downloader_temp_dir"] == "/legacy/tmp"
+
+    # Canonical DOWNSTREAM_* takes precedence over legacy aliases.
+    monkeypatch.setenv("DOWNSTREAM_DOWNLOADS", "/canonical/dl")
+    loaded2 = store.load_settings({})
+    assert loaded2["downloader_downloads"] == "/canonical/dl"
+
+
+def test_setup_paths_rate_limit_wrong_setup_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    coord = JobCoordinator(data_dir=tmp_path / "iso", engine=FakeEngine())
+    app = web.build_app(coordinator=coord, register_loops=False)
+    headers = {"X-DownStream": "1"}
+
+    async def exercise():
+        async with TestClient(TestServer(app)) as client:
+            paths = [
+                "/api/setup/found",
+                "/api/setup/backups",
+                "/api/setup",
+                "/api/sonarr/test",
+                "/api/downloader/test",
+            ]
+            for i in range(web.LOGIN_TRIES):
+                resp = await client.post(paths[i % len(paths)], json={"setup_code": f"wrong-{i}"}, headers=headers)
+                assert resp.status == 403
+            # Next attempt hits 429 even with the valid setup code.
+            blocked = await client.post("/api/setup/found", json={"setup_code": web.SETUP_CODE}, headers=headers)
+            assert blocked.status == 429
+            assert web.failed_logins == {}  # isolated to coord, not global
+
+    asyncio.run(exercise())
+
+
+def test_clear_cache_and_answer_remote_login_redact_engine_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    web = _reload_web(tmp_path / "default", monkeypatch)
+    secret_msg = "failed https://alice:topsecret@api.example/x?token=tok123"
+
+    async def boom_sync(*args, **kwargs):
+        raise web.EngineError("INTERNAL_ERROR", secret_msg)
+
+    class FailingAuth:
+        async def submit_relay_login_input(self, login: str, answer: str):
+            raise web.EngineError("INTERNAL_ERROR", secret_msg)
+
+    fake_engine = SimpleNamespace(auth=FailingAuth())
+    monkeypatch.setattr(web, "_run_ui_sync", boom_sync)
+    monkeypatch.setattr(web, "_engine", lambda request: fake_engine)
+
+    async def make_req(match_info: dict, body: dict | None = None):
+        async def _json():
+            return body or {}
+
+        return SimpleNamespace(match_info=match_info, json=_json)
+
+    async def exercise():
+        req1 = await make_req({"tag": "EXAMPLE"})
+        with pytest.raises(web.web.HTTPBadGateway) as exc1:
+            await web.clear_cache_of(req1)
+        assert "topsecret" not in exc1.value.text
+        assert "tok123" not in exc1.value.text
+
+        req2 = await make_req({"login": "l1"}, {"response": "123456"})
+        with pytest.raises(web.web.HTTPBadGateway) as exc2:
+            await web.answer_remote_login(req2)
+        assert "topsecret" not in exc2.value.text
+        assert "tok123" not in exc2.value.text
+
+    asyncio.run(exercise())

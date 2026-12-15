@@ -22,7 +22,9 @@ def test_s3_is_signed_as_aws_signs_it():
     with mock.patch.object(
         requests,
         "put",
-        lambda url, data, timeout, headers: seen.update(url=url, headers=headers) or ok,
+        lambda url, data, timeout, headers, allow_redirects=True: (
+            seen.update(url=url, headers=headers, allow_redirects=allow_redirects) or ok
+        ),
     ):
         offsite.s3_put(
             "https://s3.eu-west-3.amazonaws.com",
@@ -34,6 +36,7 @@ def test_s3_is_signed_as_aws_signs_it():
             b"hello",
             datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc),
         )
+    assert seen["allow_redirects"] is False
     assert (
         seen["url"] == "https://s3.eu-west-3.amazonaws.com/my-bucket/downstream/downstream-2026-10-08-1200%20a.yaml.enc"
     )
@@ -48,7 +51,9 @@ def _put_s3(endpoint):
     with mock.patch.object(
         requests,
         "put",
-        lambda url, data, timeout, headers: seen.update(url=url, headers=headers) or ok,
+        lambda url, data, timeout, headers, allow_redirects=True: (
+            seen.update(url=url, headers=headers, allow_redirects=allow_redirects) or ok
+        ),
     ):
         offsite.s3_put(
             endpoint,
@@ -158,3 +163,24 @@ def test_a_webdav_redirect_is_a_failed_backup(location):
 def test_a_webdav_answer_that_stored_nothing_is_a_failed_backup():
     with _webdav(207), pytest.raises(requests.HTTPError, match="207"):
         offsite.webdav_put("https://dav.example/backups", "u", "p", "b.enc", b"x")
+
+
+@pytest.mark.parametrize("location", ["https://auth.example/login?rd=x", "/login"])
+def test_an_s3_redirect_is_a_failed_backup(location):
+    def put(url, data, timeout, headers, allow_redirects=True):
+        if allow_redirects:
+            return mock.Mock(status_code=200, url=location, raise_for_status=lambda: None)
+        return mock.Mock(
+            status_code=302,
+            url=url,
+            headers={"Location": location},
+            raise_for_status=lambda: None,
+        )
+
+    with (
+        mock.patch.object(requests, "put", put),
+        pytest.raises(requests.HTTPError, match="redirected") as e,
+    ):
+        offsite.s3_put("https://s3.example", "bucket", "us-east-1", "AKID", "secret", "b.enc", b"x")
+    assert ("auth.example" if location.startswith("https") else "s3.example") in str(e.value)
+    assert "secret" not in str(e.value)

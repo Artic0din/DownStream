@@ -350,13 +350,14 @@ Both middlewares read the caller's API key through the shared `request_secret_ke
 
 ### CORS and the `Authorization` header
 
-A `cors_middleware` runs on every response in both modes (and answers `OPTIONS` preflight requests with an empty response). It emits:
+A `cors_middleware` runs on every response in both modes (and answers `OPTIONS` preflight requests with an empty response). By default it echoes `Access-Control-Allow-Origin` only for same-origin and loopback (`localhost`, `127.0.0.1`, `[::1]`) origins with `Vary: Origin`, or restricts to explicit origins listed in `serve.cors_origins` (which accepts `"*"` to opt back into wildcard CORS). It emits:
 
 ```
-Access-Control-Allow-Origin: *
+Access-Control-Allow-Origin: <matched origin>
 Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS
 Access-Control-Allow-Headers: Content-Type, X-Secret-Key, Authorization
 Access-Control-Max-Age: 3600
+Vary: Origin
 ```
 
 The REST API authenticates with `X-Secret-Key`. The middleware advertises `Authorization` because the co-hosted pywidevine / pyplayready CDM endpoints use it. `PUT` appears in the allowed-methods list, but no REST route uses it. Only `GET`, `POST`, and `DELETE` have routes.

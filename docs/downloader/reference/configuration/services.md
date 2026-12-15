@@ -229,6 +229,8 @@ is the [Server](../../dev/rest-api/index.md) section of the user guide. These ar
 | `server_accounts` | dict | `{}` | Services whose remote sessions use the server's own `credentials` and cookie files instead of the client's (see below). |
 | `devices` | list | *(auto)* | Widevine devices offered; auto-filled from `directories.wvds`. |
 | `playready_devices` | list | *(auto)* | PlayReady devices; auto-filled from `directories.prds`. |
+| `cors_origins` | list or string | *(loopback + same-origin)* | Allowed CORS `Origin` values for the REST API (`["*"]` restores wildcard CORS). |
+| `trusted_proxies` | list or string | `[]` | Reverse-proxy CIDRs whose `X-Real-IP` header is trusted for dashboard auth rate limiting. |
 
 Each entry under `users` uses that user's API key as its name, and can set its own `services`,
 `devices`, and `playready_devices` allowlists, narrowing the global ones, plus an optional

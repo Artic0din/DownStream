@@ -6,8 +6,9 @@ import asyncio
 import functools
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from aiohttp.http import SERVER_SOFTWARE
@@ -36,12 +37,72 @@ DASHBOARD_EVENTS_ROUTE = DASHBOARD_PREFIX + "events"
 SSE_QUERY_KEY_ROUTES = {JOB_EVENTS_ROUTE, DASHBOARD_EVENTS_ROUTE}
 
 CORS_HEADERS = {
-    "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, X-Secret-Key, Authorization",
     "Access-Control-Max-Age": "3600",
     "Access-Control-Expose-Headers": "Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset",
 }
+
+
+def _configured_cors_origins(request: web.Request) -> list[str] | None:
+    """Read optional ``serve.cors_origins`` from the request's runtime or global config."""
+    app = getattr(request, "app", None)
+    runtime = app.get("server_runtime") if isinstance(app, Mapping) else None
+    raw_serve = getattr(runtime, "raw_serve", None) if runtime is not None else None
+    if not isinstance(raw_serve, Mapping):
+        from downstream.downloader.core.config import config
+
+        raw_serve = config.serve if isinstance(config.serve, Mapping) else {}
+    raw = raw_serve.get("cors_origins")
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
+    if isinstance(raw, (list, tuple, set)):
+        return [str(part).strip().rstrip("/") for part in raw if isinstance(part, str) and part.strip()]
+    return []
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and parts.hostname in ("localhost", "127.0.0.1", "::1")
+        and not parts.path
+        and not parts.query
+        and not parts.fragment
+        and parts.username is None
+        and parts.password is None
+    )
+
+
+def _is_same_origin(request: web.Request, origin: str) -> bool:
+    host = getattr(request, "host", "") or ""
+    scheme = getattr(request, "scheme", "") or ""
+    return bool(host and scheme and origin.rstrip("/") == f"{scheme}://{host}")
+
+
+def cors_headers_for(request: web.Request) -> dict[str, str]:
+    """Return CORS response headers scoped to ``serve.cors_origins`` or loopback/same-origin by default."""
+    headers = dict(CORS_HEADERS)
+    origin = (request.headers.get("Origin") or "").strip()
+    configured = _configured_cors_origins(request)
+    if configured is not None:
+        if "*" in configured:
+            headers["Access-Control-Allow-Origin"] = "*"
+            return headers
+        headers["Vary"] = "Origin"
+        if origin and origin.rstrip("/") in configured:
+            headers["Access-Control-Allow-Origin"] = origin
+        return headers
+    headers["Vary"] = "Origin"
+    if origin and (_is_loopback_origin(origin) or _is_same_origin(request, origin)):
+        headers["Access-Control-Allow-Origin"] = origin
+    return headers
+
 
 MAX_LOGIN_BODY_BYTES = 8 * 1024 * 1024
 HEARTBEAT_INTERVAL = 30.0
@@ -72,14 +133,15 @@ def request_secret_key(request: KeyPolicy | web.Request) -> str | None:
 async def cors_middleware(
     request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
 ) -> web.StreamResponse:
-    """Add CORS headers to all responses."""
+    """Add origin-restricted CORS headers to API responses."""
     response: web.StreamResponse
     if request.method == "OPTIONS":
         response = web.Response()
     else:
         response = await handler(request)
 
-    response.headers.update(CORS_HEADERS)
+    if not response.prepared:
+        response.headers.update(cors_headers_for(request))
     return response
 
 
@@ -184,7 +246,7 @@ def heartbeat(handler: Handler) -> Handler:
         if done:
             return task.result()
 
-        headers = {"Content-Type": "application/json", "X-Accel-Buffering": "no", **CORS_HEADERS}
+        headers = {"Content-Type": "application/json", "X-Accel-Buffering": "no", **cors_headers_for(request)}
         response = web.StreamResponse(headers=headers)
         await response.prepare(request)
         try:

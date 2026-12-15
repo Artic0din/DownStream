@@ -95,8 +95,10 @@ const es = new EventSource(`${server}/api/dashboard/events?secret_key=${key}`);
 es.addEventListener("log", (e) => console.log(JSON.parse(e.data).msg));
 ```
 
-CORS is open (`Access-Control-Allow-Origin: *`), so a dashboard page served from another
-origin works without a proxy.
+CORS allows same-origin and loopback origins by default; to serve a dashboard page from another
+origin without a proxy, add that origin to `serve.cors_origins`. Repeated invalid dashboard keys
+from the same IP return `429 Too Many Requests` with `Retry-After` (configure `serve.trusted_proxies`
+when running behind a reverse proxy so each client IP is counted from `X-Real-IP`).
 
 ## Remote session logs
 

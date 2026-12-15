@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import base64
 import hmac
+import ipaddress
+import logging
 import re
+import time
+import weakref
 import zlib
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from http.cookiejar import CookieJar
 from typing import Any
 
@@ -23,6 +28,7 @@ from downstream.downloader.core.remote_protocol import HEALTH_ROUTE, APIErrorCod
 from downstream.downloader.core.services import CandidateServiceMetadata, Services
 
 _account_counters: dict[str, int] = {}
+log = logging.getLogger("api")
 
 
 def request_policy(request: KeyPolicy | web.Request | None) -> KeyPolicy:
@@ -67,6 +73,27 @@ def debug_api_of(request: KeyPolicy | web.Request | None) -> bool:
     return bool(request.app.get("debug_api", False)) if request is not None else False
 
 
+DASHBOARD_AUTH_FAIL_LIMIT = 5
+DASHBOARD_AUTH_EMPTY_LIMIT = 30
+DASHBOARD_AUTH_FAIL_WINDOW = 300.0
+
+
+@dataclass
+class _AuthFailureBucket:
+    wrong: list[float] = field(default_factory=list)
+    empty: list[float] = field(default_factory=list)
+
+    def prune(self, now: float, window: float) -> None:
+        self.wrong = [t for t in self.wrong if now - t < window]
+        self.empty = [t for t in self.empty if now - t < window]
+
+    def is_empty(self) -> bool:
+        return not self.wrong and not self.empty
+
+
+_dashboard_auth_failures: weakref.WeakKeyDictionary[Any, dict[str, _AuthFailureBucket]] = weakref.WeakKeyDictionary()
+
+
 def dashboard_key(serve: dict[str, Any] | None = None) -> str | None:
     """The developer dashboard key from serve.dashboard.key (of *serve*, else the live config), or None when off."""
     dashboard = ((config.serve if serve is None else serve) or {}).get("dashboard")
@@ -74,18 +101,93 @@ def dashboard_key(serve: dict[str, Any] | None = None) -> str | None:
     return str(key) if key else None
 
 
+def _trusted_proxy_networks(serve: dict[str, Any] | None = None) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    raw = ((config.serve if serve is None else serve) or {}).get("trusted_proxies")
+    if isinstance(raw, str):
+        entries = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        entries = [str(part).strip() for part in raw if isinstance(part, str) and part.strip()]
+    else:
+        return []
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in entries:
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            log.warning("Ignoring invalid serve.trusted_proxies entry: %r", entry)
+            return []
+    return networks
+
+
+def _dashboard_client_ip(request: web.Request, serve: dict[str, Any] | None = None) -> str:
+    remote = str(getattr(request, "remote", None) or "?")
+    candidate = remote
+    try:
+        peer = ipaddress.ip_address(remote)
+    except ValueError:
+        peer = None
+    if peer is not None:
+        networks = _trusted_proxy_networks(serve)
+        if any(peer in net for net in networks if net.version == peer.version):
+            real_ip = (request.headers.get("X-Real-IP") or "").strip()
+            if real_ip:
+                candidate = real_ip
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return candidate
+    if addr.version == 6 and addr.ipv4_mapped:
+        return str(addr.ipv4_mapped)
+    return str(ipaddress.ip_network(f"{addr}/64", strict=False)) if addr.version == 6 else candidate
+
+
+async def authenticate_dashboard_request(
+    request: web.Request,
+    handler: Any,
+    *,
+    serve: dict[str, Any] | None = None,
+) -> web.StreamResponse:
+    """Validate ``serve.dashboard.key`` with per-IP brute-force throttling."""
+    expected = dashboard_key(serve)
+    if not expected:
+        raise web.HTTPNotFound()
+
+    now = time.monotonic()
+    ip = _dashboard_client_ip(request, serve)
+    failures = _dashboard_auth_failures.setdefault(request.app, {})
+    for key_ip in list(failures):
+        failures[key_ip].prune(now, DASHBOARD_AUTH_FAIL_WINDOW)
+        if failures[key_ip].is_empty():
+            failures.pop(key_ip, None)
+
+    bucket = failures.get(ip)
+    if bucket is not None and (
+        len(bucket.wrong) >= DASHBOARD_AUTH_FAIL_LIMIT or len(bucket.empty) >= DASHBOARD_AUTH_EMPTY_LIMIT
+    ):
+        oldest = min(bucket.wrong if len(bucket.wrong) >= DASHBOARD_AUTH_FAIL_LIMIT else bucket.empty)
+        retry_after = max(1, int(oldest + DASHBOARD_AUTH_FAIL_WINDOW - now))
+        return web.json_response(
+            {"status": 429, "message": "Too many invalid dashboard key attempts."},
+            status=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    provided = http.request_secret_key(request)
+    if not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
+        target = failures.setdefault(ip, _AuthFailureBucket())
+        (target.wrong if provided else target.empty).append(now)
+        return web.json_response({"status": 401, "message": "Dashboard key is invalid."}, status=401)
+
+    failures.pop(ip, None)
+    return await handler(request)
+
+
 @web.middleware
 async def dashboard_authentication(request: web.Request, handler: Any) -> web.StreamResponse:
     """Gate /api/dashboard/ behind serve.dashboard.key only; user and tier keys never pass, and with no dashboard key set it answers 404."""
     if not request.path.startswith(DASHBOARD_PREFIX):
         return await handler(request)
-    expected = dashboard_key()
-    if not expected:
-        raise web.HTTPNotFound()
-    provided = http.request_secret_key(request)
-    if not provided or not hmac.compare_digest(provided, expected):
-        return web.json_response({"status": 401, "message": "Dashboard key is invalid."}, status=401)
-    return await handler(request)
+    return await authenticate_dashboard_request(request, handler)
 
 
 def rate_limit_response(secret_key: str, serve: dict[str, Any] | None = None) -> web.Response | None:
