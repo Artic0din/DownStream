@@ -714,3 +714,44 @@ def test_web_playback_v4_scopes_cad_token_and_xid_per_title() -> None:
     assert ep1_lic_call["params"][0]["xid"] == "111111111111111111"  # type: ignore[index]
     assert ep2_lic_call["common"] == {"cadToken": "cad-ep2"}
     assert ep2_lic_call["params"][0]["xid"] == "222222222222222222"  # type: ignore[index]
+
+
+def test_web_playback_v4_assigns_unique_xids_when_timestamps_collide() -> None:
+    def v4_manifest(license_href: str) -> dict[str, object]:
+        return {
+            "links": {"license": {"href": license_href}},
+            "videoTracks": [],
+            "audioTracks": [],
+            "timedtexttracks": [],
+        }
+
+    msl = FakeMsl(
+        {},
+        v4_manifest("https://license.test/shared"),
+        {},
+        v4_manifest("https://license.test/shared"),
+        {"license": "ep1-lic"},
+        {"license": "ep2-lic"},
+        commons=[{"cadToken": "cad-ep1"}, None, {"cadToken": "cad-ep2"}, None, None, None],
+    )
+    playback = WebPlayback(
+        msl=msl,  # type: ignore[arg-type]
+        esn="NFCDIE-03-TEST",
+        manifest_challenge="",
+        playready_challenge="pr-bootstrap-challenge",
+        user_auth={"scheme": "NETFLIXID", "authdata": {"netflixid": "a", "securenetflixid": "b"}},
+        config=sample_config(),
+    )
+    ep1 = SimpleNamespace(id=101, data={"id": 101})
+    ep2 = SimpleNamespace(id=202, data={"id": 202})
+
+    with patch("downstream.services.NF.playback.time.time_ns", return_value=1111111111111111119):
+        m1 = playback.request_manifest(ep1)
+        m2 = playback.request_manifest(ep2)
+
+    assert m1["_v4_xid"] != m2["_v4_xid"]
+    playback.request_license(challenge=b"c1", license_url="https://license.test/shared", xid=str(m1["_v4_xid"]))
+    playback.request_license(challenge=b"c2", license_url="https://license.test/shared", xid=str(m2["_v4_xid"]))
+
+    assert msl.calls[4][2]["common"] == {"cadToken": "cad-ep1"}
+    assert msl.calls[5][2]["common"] == {"cadToken": "cad-ep2"}

@@ -1373,3 +1373,10 @@ def test_android_cookie_dict_filters_by_netflix_domain_and_expiry() -> None:
     session.cookies.set_cookie(create_cookie("nfvdid", "good-nfvdid", domain=".netflix.com", expires=4_102_444_800))
 
     assert _cookie_dict(session) == {"nfvdid": "good-nfvdid"}
+
+    class UnscopedCookies:
+        def get_dict(self) -> dict[str, str]:
+            return {"nfvdid": "leaked"}
+
+    unscoped_session = type("Session", (), {"cookies": UnscopedCookies()})()
+    assert _cookie_dict(unscoped_session) == {}

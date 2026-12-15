@@ -394,6 +394,15 @@ class WebPlayback:
     _v4_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _v4_sessions: dict[str, tuple[str, str]] = field(default_factory=dict, init=False, repr=False)
     _v4_sessions_by_xid: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _last_v4_xid: int = field(default=0, init=False, repr=False)
+
+    def _next_v4_xid(self) -> str:
+        candidate = int(str(time.time_ns())[:18])
+        with self._v4_lock:
+            if candidate <= self._last_v4_xid:
+                candidate = self._last_v4_xid + 1
+            self._last_v4_xid = candidate
+        return str(candidate)
 
     @classmethod
     def create(
@@ -508,7 +517,7 @@ class WebPlayback:
         web flow (December 2026); the cadToken binds the session to the CDM's genuine cert,
         which is what lifts the 540p cap.
         """
-        xid = str(time.time_ns())[:18]
+        xid = self._next_v4_xid()
         parameters: JsonObject = {
             "type": "standard",
             "manifestVersion": "v4",

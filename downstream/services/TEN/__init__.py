@@ -686,14 +686,14 @@ class TEN(Service):
             for item in items:
                 if not isinstance(item, dict) or item.get("contentType") != "video":
                     continue
-                video_id = item.get("urlCode")
-                if not isinstance(video_id, str) or not video_id:
+                raw_video_id = item.get("urlCode")
+                if not isinstance(raw_video_id, str) or not raw_video_id:
                     continue
+                page_signature.append(raw_video_id)
                 try:
-                    video_id = _PAYLOAD.path_segment(video_id, "video ID")
+                    video_id = _PAYLOAD.path_segment(raw_video_id, "video ID")
                 except ValueError:
                     continue
-                page_signature.append(video_id)
                 if video_id in episodes:
                     continue
                 episode = self._episode_from_v3_item(

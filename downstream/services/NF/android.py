@@ -471,13 +471,9 @@ def _cookie_value(session: HttpSession, name: str) -> str:
 
 def _cookie_dict(session: HttpSession) -> dict[str, str]:
     cookies = getattr(session, "cookies", None)
-    if cookies is None:
+    if cookies is None or not hasattr(cookies, "__iter__"):
         return {}
-    if hasattr(cookies, "__iter__"):
-        return cookie_dict(cookies, domains=("netflix.com",))
-    if hasattr(cookies, "get_dict"):
-        return cast(dict[str, str], cookies.get_dict())
-    return {}
+    return cookie_dict(cookies, domains=("netflix.com",))
 
 
 def _handshake_headers(esn: str, user_agent: str, app_version: str, device_model: str) -> dict[str, str]:

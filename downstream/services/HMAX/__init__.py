@@ -483,12 +483,14 @@ class HMAX(Service):
         if not isinstance(extra_headers, dict):
             raise TypeError("HBO Max request headers must be a dictionary")
         sent_token: str | None = None
+        sent_paired = paired
 
         def send() -> Response:
-            nonlocal sent_token
+            nonlocal sent_token, sent_paired
             call_kwargs = dict(kwargs)
             with auth_lock:
-                sent_token = getattr(self, "_paired_token", None)
+                sent_paired = getattr(self, "_paired", False)
+                sent_token = getattr(self, "_paired_token", None) if sent_paired else None
                 headers = {**self._api_headers, **extra_headers}
                 if json_factory is not None:
                     call_kwargs["json"] = json_factory()
@@ -506,7 +508,7 @@ class HMAX(Service):
         return execute_with_auth_retry(
             self._auth_lifecycle,
             send,
-            is_rejected=lambda response: paired and self._authentication_rejected(response),
+            is_rejected=lambda response: sent_paired and self._authentication_rejected(response),
             is_success=lambda response: 200 <= response.status_code < 300,
             recover=recover,  # type: ignore[arg-type]
         )

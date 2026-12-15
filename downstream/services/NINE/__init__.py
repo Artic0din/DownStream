@@ -641,6 +641,8 @@ class NINE(Service):
         return tracks
 
     def _resolve_license_urls(self, title: Title_T | None) -> dict[str, str]:
+        if title is None:
+            return self._license_urls
         title_data = getattr(title, "data", None)
         if isinstance(title_data, dict):
             video_id = title_data.get("brightcove_id")
@@ -648,8 +650,7 @@ class NINE(Service):
                 title_license_urls = self.__dict__.get("_title_license_urls")
                 if isinstance(title_license_urls, dict) and video_id in title_license_urls:
                     return title_license_urls[video_id]
-                return {}
-        return self._license_urls
+        return {}
 
     def _request_license(
         self,

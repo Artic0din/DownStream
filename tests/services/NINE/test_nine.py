@@ -889,6 +889,9 @@ def test_interleaved_get_tracks_scopes_license_urls_per_title() -> None:
     unprepared = SimpleNamespace(data={"brightcove_id": "3333"}, language=Language.get("en-AU"))
     with pytest.raises(RuntimeError, match="licence URL"):
         service.get_widevine_license(challenge=b"c3", title=unprepared, track=SimpleNamespace(data={}))
+    missing_id_title = SimpleNamespace(data={}, language=Language.get("en-AU"))
+    with pytest.raises(RuntimeError, match="licence URL"):
+        service.get_widevine_license(challenge=b"c4", title=missing_id_title, track=SimpleNamespace(data={}))
 
 
 def test_provider_get_rejects_plain_http_for_authenticated_requests() -> None:

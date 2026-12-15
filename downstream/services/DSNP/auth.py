@@ -169,15 +169,16 @@ class DsnpAuth:
             with self.sessions.lock() as session_path:
                 session_path_box[0] = session_path
                 # Reset mutable state inside the session lock so a waiting login cannot clear _session_profile_index mid-save.
-                self._authorization = ""
-                self._device_authorization = ""
-                self._client_key = ""
-                self._session_refresh_token = None
-                self._token_expires_at = None
-                self._saved_refresh_token = None
-                self._session_method = "pairing"
-                self._session_profile_index = None
-                self._rejected_session_method = None
+                with self._token_lock:
+                    self._authorization = ""
+                    self._device_authorization = ""
+                    self._client_key = ""
+                    self._session_refresh_token = None
+                    self._token_expires_at = None
+                    self._saved_refresh_token = None
+                    self._session_method = "pairing"
+                    self._session_profile_index = None
+                    self._rejected_session_method = None
                 self._lifecycle.ready()
                 client_id, client_key = self._web_client()
                 self._client_key = client_key
@@ -221,17 +222,18 @@ class DsnpAuth:
             return device, region
 
         def finish_session(payload: JsonObject, method: AuthMethod, *, restored: bool, fresh_cred: bool) -> None:
-            self._use_token(payload)
-            self._session_method = method
-            self._store_session(
-                payload,
-                method=method,
-                account=account_label if method == "credentials" else None,
-                keep_label=restored,
-                evict_on_failure=fresh_cred,
-                session_path=session_path_box[0],
-            )
-            self._saved_refresh_token = self._file_refresh_token()
+            with self._token_lock:
+                self._use_token(payload)
+                self._session_method = method
+                self._store_session(
+                    payload,
+                    method=method,
+                    account=account_label if method == "credentials" else None,
+                    keep_label=restored,
+                    evict_on_failure=fresh_cred,
+                    session_path=session_path_box[0],
+                )
+                self._saved_refresh_token = self._file_refresh_token()
 
         def install(result: tuple[JsonObject, AuthMethod, bool, bool]) -> bool:
             payload, method, restored, fresh_cred = result
@@ -298,6 +300,7 @@ class DsnpAuth:
         ).authenticate(emit_ready=False)
 
     def headers(self, **extra: str) -> dict[str, str]:
+        pending_save: tuple[JsonObject, str, str | None] | None = None
         with self._token_lock:
             if not self._authorization:
                 raise EnvironmentError("Disney+ authentication is not initialized")
@@ -305,8 +308,11 @@ class DsnpAuth:
                 self._token_expires_at is not None
                 and time.time() >= self._token_expires_at - TOKEN_RENEWAL_MARGIN_SECONDS
             ):
-                self._renew_token()
-            return {"Authorization": self._authorization, **extra}
+                pending_save = self._renew_token_locked()
+            result = {"Authorization": self._authorization, **extra}
+        if pending_save is not None:
+            self._persist_renewed_session(*pending_save)
+        return result
 
     def _use_token(self, payload: JsonObject) -> None:
         with self._token_lock:
@@ -321,50 +327,67 @@ class DsnpAuth:
 
     def _renew_token(self) -> None:
         with self._token_lock:
-            if not self._session_refresh_token:
-                return
-            classified: BaseException | None = None
-            try:
-                renewed = self._graphql(
-                    endpoint_url(self.config, "register"),
-                    "refreshToken",
-                    REFRESH_TOKEN_QUERY,
-                    {"input": {"refreshToken": self._session_refresh_token}},
-                    self._client_key,
-                )
-                self._use_token(renewed)
-            except requests.JSONDecodeError as error:
+            pending_save = self._renew_token_locked()
+        if pending_save is not None:
+            self._persist_renewed_session(*pending_save)
+
+    def _renew_token_locked(self) -> tuple[JsonObject, str, str | None] | None:
+        if not self._session_refresh_token:
+            return None
+        classified: BaseException | None = None
+        try:
+            renewed = self._graphql(
+                endpoint_url(self.config, "register"),
+                "refreshToken",
+                REFRESH_TOKEN_QUERY,
+                {"input": {"refreshToken": self._session_refresh_token}},
+                self._client_key,
+            )
+            self._use_token(renewed)
+        except requests.JSONDecodeError as error:
+            raise ValueError("Disney+ could not renew the access token; retry the run") from error
+        except requests.RequestException as error:
+            response = getattr(error, "response", None)
+            if response is None or response.status_code in (408, 425, 429) or response.status_code >= 500:
+                # Worded without "token": the API reads that word as a sign-in failure and stops retrying.
+                # Raise outside except so __context__ does not retain the raw request URL.
+                classified = classify_error(error, service="Disney+", operation="account renewal")
+            else:
                 raise ValueError("Disney+ could not renew the access token; retry the run") from error
-            except requests.RequestException as error:
-                response = getattr(error, "response", None)
-                if response is None or response.status_code in (408, 425, 429) or response.status_code >= 500:
-                    # Worded without "token": the API reads that word as a sign-in failure and stops retrying.
-                    # Raise outside except so __context__ does not retain the raw request URL.
-                    classified = classify_error(error, service="Disney+", operation="account renewal")
-                else:
-                    raise ValueError("Disney+ could not renew the access token; retry the run") from error
-            except ValueError as error:
-                raise ValueError("Disney+ could not renew the access token; retry the run") from error
-            if classified is not None:
-                raise classified
-            # Disney issues a new refresh token on every refresh; keep the file on the newest one.
-            # The renewed token already works, so a busy or unwritable file only costs a warning.
-            try:
-                with self.sessions.lock(timeout=RENEWED_SESSION_SAVE_WAIT_SECONDS) as path:
-                    # Another run may have signed in to a different account on this file since this run
-                    # last saved it; its label and refresh token must not be overwritten.
-                    if path is not None and self._file_refresh_token() != self._saved_refresh_token:
-                        _LOG.warning(
-                            "DSNP kept the renewed session in memory: the session file was replaced by another run"
-                        )
+        except ValueError as error:
+            raise ValueError("Disney+ could not renew the access token; retry the run") from error
+        if classified is not None:
+            raise classified
+        return renewed, self._session_method, self._saved_refresh_token
+
+    def _persist_renewed_session(
+        self,
+        renewed: JsonObject,
+        session_method: str,
+        expected_saved_refresh: str | None,
+    ) -> None:
+        # Disney issues a new refresh token on every refresh; keep the file on the newest one.
+        # The renewed token already works, so a busy or unwritable file only costs a warning.
+        # Acquire sessions.lock() outside _token_lock so lock order matches authenticate().
+        try:
+            with self.sessions.lock(timeout=RENEWED_SESSION_SAVE_WAIT_SECONDS) as path:
+                # Another run may have signed in to a different account on this file since this run
+                # last saved it; its label and refresh token must not be overwritten.
+                if path is not None and self._file_refresh_token() != expected_saved_refresh:
+                    _LOG.warning(
+                        "DSNP kept the renewed session in memory: the session file was replaced by another run"
+                    )
+                    return
+                with self._token_lock:
+                    if self._saved_refresh_token != expected_saved_refresh:
                         return
-                    self._store_session(renewed, method=self._session_method, keep_label=True, session_path=path)
+                    self._store_session(renewed, method=session_method, keep_label=True, session_path=path)
                     # A failed write leaves the earlier token on disk; track that, not the renewed one.
                     self._saved_refresh_token = self._file_refresh_token()
-            except UnsafeSessionFileError:
-                raise
-            except (OSError, ValueError) as error:
-                _LOG.warning("DSNP could not save the renewed session: %s", error)
+        except UnsafeSessionFileError:
+            raise
+        except (OSError, ValueError) as error:
+            _LOG.warning("DSNP could not save the renewed session: %s", error)
 
     def _parse_stored_session(
         self,

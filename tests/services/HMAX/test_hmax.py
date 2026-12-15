@@ -2097,3 +2097,59 @@ def test_authenticated_request_serializes_concurrent_recovery() -> None:
     assert errors == []
     assert statuses == [200, 200]
     assert recovery_calls == 1
+
+
+def test_authenticated_request_uses_send_time_paired_mode_for_rejection() -> None:
+    content_url = "https://default.prd.api.hbomax.com/content"
+    recovery_calls = 0
+
+    class ModeFlipSession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get(self, url: str, **kwargs: object) -> FakeResponse:
+            del url, kwargs
+            self.calls += 1
+            if self.calls == 1:
+                response = FakeResponse()
+                response.status_code = 401
+                return response
+            return FakeResponse(content=b"ok")
+
+    session = ModeFlipSession()
+    service = service_with("show/show-id", session)
+    service._paired = False
+    service._api_headers = {"Authorization": "Bearer initial"}
+
+    real_lock = service._get_auth_lock()
+    exits = 0
+
+    class FlipAfterFirstLock:
+        def __enter__(self) -> object:
+            return real_lock.__enter__()
+
+        def __exit__(self, *args: object) -> bool | None:
+            nonlocal exits
+            exits += 1
+            result = real_lock.__exit__(*args)  # type: ignore[arg-type]
+            if exits == 1:
+                service._paired = True
+                service._paired_token = "stale-paired"
+            return result
+
+    service._auth_lock = FlipAfterFirstLock()  # type: ignore[assignment]
+
+    def fake_ensure_fresh(*, force: bool = False, rejected_token: str | None = None) -> bool:
+        nonlocal recovery_calls
+        if not force:
+            return False
+        recovery_calls += 1
+        service._paired_token = "fresh-paired"
+        return True
+
+    service._ensure_fresh_paired_session = fake_ensure_fresh  # type: ignore[method-assign]
+
+    response = service._authenticated_request("GET", content_url)
+
+    assert response.status_code == 200
+    assert recovery_calls == 1

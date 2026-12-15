@@ -2390,3 +2390,33 @@ def test_video_rejects_traversal_url_code() -> None:
     with pytest.raises(ValueError, match="video ID"):
         service._video("../admin")
     assert session.calls == []
+
+
+def test_show_catalogue_continues_pagination_past_page_with_only_rejected_url_codes() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
+    session = FakeSession()
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        (
+            "ss100000s1",
+            "Season 1",
+            [
+                FakeResponse(
+                    {
+                        "items": [v3_episode_item("../bad-ep", "Ep.1")],
+                        "pagination": {"hasMore": True},
+                    }
+                ),
+                FakeResponse(
+                    {
+                        "items": [v3_episode_item("tpv002", "Ep.2")],
+                        "pagination": {"hasMore": False},
+                    }
+                ),
+            ],
+        ),
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv002"]
