@@ -1564,14 +1564,10 @@ def test_manual_refresh_searches_other_services_and_returns_suggestions(tmp_path
     inst = {"name": "other"} if other_sonarr else None
     monkeypatch.setattr(web.sonarr_sync, "SONARRS", {"other": inst} if other_sonarr else {})
     calls = []
-    monkeypatch.setattr(
-        web,
-        "on_sonarr",
-        lambda target, fn, *args: calls.append((target, fn)) or fn(*args),
-    )
-    monkeypatch.setattr(web, "probe_series", lambda *args: dict(found))
+    monkeypatch.setattr(web, "probe_series", lambda *args, inst=None: calls.append((inst, "probe")) or dict(found))
 
-    def search(conf, serie, listing):
+    def search(conf, serie, listing, *, inst=None):
+        calls.append((inst, web.seasons_elsewhere))
         assert (conf, serie, listing) == (
             {**show, "season_map": {}},
             {"id": 10, "title": "Show"},
@@ -11281,10 +11277,15 @@ def test_another_sonarr_reads_its_own_library(monkeypatch):
         "library_local_root": "/mnt/tv4k",
     }
     assert str(sync.library_file("/tv/Show/a.mkv")) == "/mnt/tv/Show/a.mkv"
-    with sync.on_instance(four_k):
-        assert str(sync.library_file("/tv4k/Show/a.mkv")) == "/mnt/tv4k/Show/a.mkv"
-    with sync.on_instance({"name": "sonarr-2", "library_sonarr_root": "", "library_local_root": ""}):
-        assert str(sync.library_file("/tv/Show/a.mkv")) == "/mnt/tv/Show/a.mkv"  # none of its own: the main one's
+    assert str(sync.library_file("/tv4k/Show/a.mkv", inst=four_k)) == "/mnt/tv4k/Show/a.mkv"
+    assert (
+        str(
+            sync.library_file(
+                "/tv/Show/a.mkv", inst={"name": "sonarr-2", "library_sonarr_root": "", "library_local_root": ""}
+            )
+        )
+        == "/mnt/tv/Show/a.mkv"
+    )  # none of its own: the main one's
     assert _raises(lambda: web.check_library({"library_sonarr_root": "/tv4k"}, "sonarr-4k"))  # both or neither
 
 
@@ -12672,13 +12673,18 @@ def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episod
         3: 0,
         4: 90,
     }  # S01E02 replaced by Sonarr itself, the other series' S01E01 deleted
+    from downstream.web.sonarr import FakeSonarr
+
     asked = []
+    fake_sonarr = FakeSonarr()
 
-    def sonarr_get(path, **p):
-        asked.append((path, (sync.instance() or {}).get("name", ""), list(p["episodeIds"])))
-        return [{"id": i, "hasFile": bool(files_now[i]), "episodeFileId": files_now[i]} for i in p["episodeIds"]]
+    def fetch_episodes(target, *, episode_ids=None, **_kw):
+        ids = list(episode_ids or [])
+        asked.append(("episode", target.name, ids))
+        return [{"id": i, "hasFile": bool(files_now[i]), "episodeFileId": files_now[i]} for i in ids]
 
-    monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
+    fake_sonarr.on_call("episodes", fetch_episodes)
+    sync.set_sonarr(fake_sonarr)
     listed = lambda **q: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query=q))).text)
     assert listed()["items"] == [
         {**found, "running": False},
@@ -12703,10 +12709,7 @@ def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episod
         ("episode", "sonarr-4k", [3, 4]),
     ]
 
-    def down(path, **p):
-        raise web.requests.ConnectionError("Connection refused")
-
-    monkeypatch.setattr(sync, "sonarr_get", down)
+    fake_sonarr.set_error("episodes", web.requests.ConnectionError("Connection refused"))
     assert listed()["items"] == [{**i, "running": False} for i in items]  # Sonarr not reached: the finds as they were
     assert listed(tvdb="2", sonarr="sonarr-4k") == {
         "items": [{**deleted, "running": False}, {**legacy, "running": False}],
@@ -13612,8 +13615,13 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tm
     monkeypatch.setattr(sync, "SONARRS", {"sonarr-4k": {"name": "sonarr-4k"}})
     files_now = {1: 11, 2: 20}
 
-    def sonarr_get(path, **p):
-        asked.append((path, (sync.instance() or {}).get("name", ""), list(p["episodeIds"])))
+    from downstream.web.sonarr import FakeSonarr
+
+    fake_sonarr = FakeSonarr()
+
+    def fetch_episodes(target, *, episode_ids=None, **_kw):
+        ids = list(episode_ids or [])
+        asked.append(("episode", target.name, ids))
         return [
             {
                 "id": i,
@@ -13624,10 +13632,11 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tm
                 "hasFile": bool(files_now[i]),
                 "episodeFileId": files_now[i],
             }
-            for i in p["episodeIds"]
+            for i in ids
         ]
 
-    monkeypatch.setattr(sync, "sonarr_get", sonarr_get)
+    fake_sonarr.on_call("episodes", fetch_episodes)
+    sync.set_sonarr(fake_sonarr)
 
     class Request:
         def __init__(self, body):
@@ -13706,12 +13715,11 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tm
     import time
 
     monkeypatch.setattr(web, "ADMISSION_TIMEOUT", 0.2)
-    slow = sync.sonarr_get
-    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: (time.sleep(0.4), slow(path, **p))[1])
+    fake_sonarr.on_call("episodes", lambda target, **kw: (time.sleep(0.4), fetch_episodes(target, **kw))[1])
     files_now[6] = 60  # a Sonarr slower than admission's own deadline, its file still that one: replaced, not timed out
     send({"episodeIds": [6], "replace": True, "episodeFileIds": {"6": 60}})
     assert started[-1] == ([6], True)
-    monkeypatch.setattr(sync, "sonarr_get", slow)
+    fake_sonarr.on_call("episodes", fetch_episodes)
 
     asked.clear()
     send(
@@ -13732,10 +13740,7 @@ def test_replace_from_an_upgrade_find_is_refused_once_sonarr_has_another_file(tm
         with pytest.raises(web.web.HTTPBadRequest):
             send({"episodeIds": [1], "replace": True, "episodeFileIds": bad})
 
-    def down(path, **p):
-        raise web.requests.ConnectionError("Connection refused")
-
-    monkeypatch.setattr(sync, "sonarr_get", down)
+    fake_sonarr.set_error("episodes", web.requests.ConnectionError("Connection refused"))
     with pytest.raises(web.web.HTTPBadGateway) as unreached:  # not asked: not replaced
         send({"episodeIds": [5], "replace": True, "episodeFileIds": {"5": 50}})
     assert unreached.value.text.startswith("Can't reach Sonarr") and len(started) == 4
@@ -13969,8 +13974,8 @@ def test_another_sonarr_gets_its_copy_at_the_release_time_too(tmp_path, monkeypa
     monkeypatch.setattr(web, "read_config", lambda: {"series": {7: show}})
     ids = {"": 501, "4k": 9501}  # the same episode, each Sonarr its own id
 
-    def calendar(config, start, end, timeout=None):
-        name = (sync.instance() or {}).get("name", "")
+    def calendar(config, start, end, timeout=None, inst=None):
+        name = (inst or {}).get("name", "")
         return [
             {
                 "id": ids[name],
@@ -13983,7 +13988,7 @@ def test_another_sonarr_gets_its_copy_at_the_release_time_too(tmp_path, monkeypa
         ]
 
     monkeypatch.setattr(web, "calendar_episodes", calendar)
-    monkeypatch.setattr(sync, "release_slot", lambda show, ep: now - timedelta(minutes=2))
+    monkeypatch.setattr(sync, "release_slot", lambda show, ep, **_kw: now - timedelta(minutes=2))
     assert web.due_releases(now) == [501] and web.due_releases(now, four_k) == [9501]
     assert web.due_releases(now, {**four_k, "quality_ladder": ""}) == []  # no ladder chosen: nothing for it
     show["sonarrs"] = {"4k": {"off": True}}
@@ -14199,12 +14204,13 @@ def test_sonarr_reads_wait_as_long_as_a_busy_sonarr_answers(tmp_path, monkeypatc
         def json(self):
             return []
 
-    def get(url, timeout=None, **_):
+    from downstream.web import sonarr as sonarr_mod
+
+    def request(method, url, timeout=None, **_):
         waited.append(timeout)
         return Answer()
 
-    monkeypatch.setattr(web.requests, "get", get)
-    monkeypatch.setattr(web.sonarr_sync.requests, "get", get)
+    monkeypatch.setattr(sonarr_mod.requests, "request", request)
     web.sonarr_series()
     from datetime import datetime, timezone
 
@@ -14829,6 +14835,7 @@ def test_languages_judges_a_season_on_another_service_by_that_services_audio(tmp
 def test_a_series_titles_are_asked_of_sonarr_in_your_language(monkeypatch):
     # Sonarr 5: the series' metadata language set to the one where you watch (French for France); Sonarr refreshes it
     from downstream.web import web
+    from downstream.web.sonarr import FakeSonarr
 
     sync = web.sonarr_sync
     monkeypatch.setitem(sync.SETTINGS, "country", "FR")
@@ -14844,39 +14851,37 @@ def test_a_series_titles_are_asked_of_sonarr_in_your_language(monkeypatch):
         == "French"
     )
     assert web.series_entry({**serie, "images": []})["language"] == "English"
-    monkeypatch.setattr(sync, "sonarr_series", lambda wanted: {447183: serie})
-    monkeypatch.setattr(
-        sync,
-        "sonarr_get",
-        lambda path, **p: (
-            [{"id": 1, "name": "English"}, {"id": 2, "name": "French"}] if path == "language" else dict(serie)
-        ),
-    )
     put = []
-
-    class Answer:
-        def raise_for_status(self):
-            pass
-
-    monkeypatch.setattr(
-        web.requests,
-        "put",
-        lambda url, json=None, **k: put.append((url, json)) or Answer(),
+    fake_sonarr = FakeSonarr(
+        series=[serie],
+        languages=[{"id": 1, "name": "English"}, {"id": 2, "name": "French"}],
     )
+    fake_sonarr.on_call(
+        "update_series", lambda _target, sid, payload: put.append((sid, dict(payload))) or dict(payload)
+    )
+    monkeypatch.setattr(sync.COORDINATOR, "_sonarr", fake_sonarr)
     web.set_series_language(447183, "French")
-    assert put[0][0].endswith("/api/v5/series/974") and put[0][1]["language"] == {
+    assert put[0][0] == 974 and put[0][1]["language"] == {
         "id": 2,
         "name": "French",
     }
-    assert serie["language"]["name"] == "French"  # the library kept here says so too
+    assert sync.sonarr_series({447183})[447183]["language"]["name"] == "French"  # the library kept here says so too
 
 
 def test_one_series_is_asked_again_with_its_new_title(monkeypatch):
     # After its titles were asked in French, the page asks the series again: its title in French too
     import asyncio, json
     from downstream.web import web
+    from downstream.web.sonarr import FakeSonarr
 
     sync = web.sonarr_sync
+    old = {
+        "id": 974,
+        "tvdbId": 447183,
+        "title": "Shifting Gears",
+        "images": [],
+        "language": {"id": 1, "name": "English"},
+    }
     fresh = {
         "id": 974,
         "tvdbId": 447183,
@@ -14884,19 +14889,17 @@ def test_one_series_is_asked_again_with_its_new_title(monkeypatch):
         "images": [],
         "language": {"id": 2, "name": "French"},
     }
-    monkeypatch.setattr(sync, "sonarr_get", lambda path, **p: fresh if path == "series/974" else {})
-    monkeypatch.setitem(
-        sync._series_by_tvdb,
-        "",
-        (0.0, {447183: {"id": 974, "tvdbId": 447183, "title": "Shifting Gears"}}),
-    )
+    fake_sonarr = FakeSonarr(series=[old])
+    fake_sonarr.on_call("series", lambda _target, sid: fresh if sid == 974 else {})
+    monkeypatch.setattr(sync.COORDINATOR, "_sonarr", fake_sonarr)
+    assert sync.sonarr_series({447183})[447183]["title"] == "Shifting Gears"
 
     class Request:
         match_info = {"series_id": "974"}
 
     shown = json.loads(asyncio.run(web.series_fresh(Request())).body)
     assert shown["title"] == "Famille en Réparation" and shown["language"] == "French"
-    assert sync._series_by_tvdb[""][1][447183]["title"] == "Famille en Réparation"  # the sync's labels follow
+    assert sync.sonarr_series({447183})[447183]["title"] == "Famille en Réparation"  # the sync's labels follow
 
 
 def test_a_ladder_picks_the_video_over_the_bitrate_options(tmp_path, monkeypatch):
@@ -16281,7 +16284,7 @@ def episode_42_queued_in_two_sonarrs(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sync,
         "chosen_episodes",
-        lambda ids: [
+        lambda ids, inst=None: [
             {
                 "id": i,
                 "seriesId": 7,
@@ -16299,8 +16302,8 @@ def episode_42_queued_in_two_sonarrs(tmp_path, monkeypatch):
         {},
     )
 
-    def download(*_args, **_kwargs):
-        name = (sync.instance() or {}).get("name", "")
+    def download(*_args, **kwargs):
+        name = (kwargs.get("inst") or {}).get("name", "")
         threads[name] = threading.current_thread()
         reached[name].set()
         return 0 if held[name].wait(5) else 1
@@ -16857,7 +16860,7 @@ def test_missing_with_a_superscript_digit_in_days_is_a_400_not_a_500(tmp_path, m
 
     importlib.reload(downstream.web.sync)
     web = importlib.reload(downstream.web.web)
-    monkeypatch.setattr(web, "on_sonarr", lambda inst, fn, days: [])
+    monkeypatch.setattr(web, "missing_of_managed", lambda *a, **k: [])
     with pytest.raises(web.web.HTTPBadRequest):
         asyncio.run(web.missing(SimpleNamespace(query={"days": "²"})))
 
@@ -24019,7 +24022,12 @@ def test_post_probe_qualities_probes_missing_refreshes_persists_and_isolates_coo
         elsewhere={"3": {"service": "DSNP", "url": "u", "count": 4}},
     )
 
-    alt_coord = web.JobCoordinator(data_dir=tmp_path / "alt-coord")
+    from downstream.web.sonarr import FakeSonarr
+
+    alt_coord = web.JobCoordinator(
+        data_dir=tmp_path / "alt-coord",
+        sonarr=FakeSonarr(episodes=[{**e, "seriesId": 8} for e in eps]),
+    )
     alt_wanted: list[object] = []
     alt_fake = FakeEngine(services=[{"tag": "ATVP", "cli_params": []}])
     alt_fake.on_call(

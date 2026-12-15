@@ -603,39 +603,35 @@ def test_unwritable_scan_started_before_clear_cannot_repopulate_cache(tmp_path, 
 
 
 def test_sonarr_series_caches_briefly_and_invalidates(tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     web = _reload_web(tmp_path, monkeypatch)
+    clock = [1000.0]
     calls = 0
+    fake = FakeSonarr(clock=lambda: clock[0])
 
-    class Resp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return [
-                {
-                    "id": 1,
-                    "tvdbId": 100,
-                    "title": f"Show v{calls}",
-                    "monitored": True,
-                    "statistics": {},
-                }
-            ]
-
-    def fake_get(url, **kwargs):
+    def fetch_series(_target):
         nonlocal calls
         calls += 1
-        return Resp()
+        return [
+            {
+                "id": 1,
+                "tvdbId": 100,
+                "title": f"Show v{calls}",
+                "monitored": True,
+                "statistics": {},
+            }
+        ]
 
-    monkeypatch.setattr(web.requests, "get", fake_get)
+    fake.on_call("series_list", fetch_series)
+    web.sonarr_sync.set_sonarr(fake)
 
     first = web.sonarr_series()
     second = web.sonarr_series()
     assert calls == 1
     assert first[0]["title"] == "Show v1" and second[0]["title"] == "Show v1"
 
-    key, _, entries = web._sonarr_series_cache
-    expired = time.monotonic() - web.SONARR_SERIES_TTL - 1
-    monkeypatch.setattr(web, "_sonarr_series_cache", (key, expired, entries))
+    clock[0] += web.SONARR_SERIES_TTL + 1
     third = web.sonarr_series()
     assert calls == 2
     assert third[0]["title"] == "Show v2"
@@ -647,26 +643,28 @@ def test_sonarr_series_caches_briefly_and_invalidates(tmp_path, monkeypatch):
 
 
 def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     web = _reload_web(tmp_path, monkeypatch)
     web.write_config({"settings": {"sonarr_url": "http://sonarr.test", "sonarr_api_key": "old-key"}})
     web.read_config()  # Load the initial stamp before editing the file by hand.
     started, release = threading.Event(), threading.Event()
     old_calls = 0
+    fake = FakeSonarr()
 
-    def fake_get(url, *, headers, **kwargs):
+    def fetch_series(target):
         nonlocal old_calls
-        if headers["X-Api-Key"] == "old-key":
+        if target.api_key == "old-key":
             old_calls += 1
             if old_calls == 2:
                 started.set()
                 assert release.wait(5), "old fetch was never released"
-            show = {"id": 1, "tvdbId": 100, "title": "Old Library", "seasonType": "dvd"}
-        else:
-            assert headers["X-Api-Key"] == "replacement-key"
-            show = {"id": 2, "tvdbId": 100, "title": "Fresh Library"}
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [show])
+            return [{"id": 1, "tvdbId": 100, "title": "Old Library", "seasonType": "dvd"}]
+        assert target.api_key == "replacement-key"
+        return [{"id": 2, "tvdbId": 100, "title": "Fresh Library"}]
 
-    monkeypatch.setattr(web.requests, "get", fake_get)
+    fake.on_call("series_list", fetch_series)
+    web.sonarr_sync.set_sonarr(fake)
     assert web.sonarr_series()[0]["title"] == "Old Library"
     assert web.known_order(100, web.read_config()["settings"]) == "dvd"
     monkeypatch.setattr(web, "SONARR_SERIES_TTL", 0)
@@ -687,34 +685,29 @@ def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(tmp_pa
 
 @pytest.mark.parametrize("save_settings", [False, True], ids=["clear", "settings-save"])
 def test_sonarr_series_inflight_fetch_cannot_repopulate_caches(tmp_path, monkeypatch, save_settings):
+    from downstream.web.sonarr import FakeSonarr
+
     web = _reload_web(tmp_path, monkeypatch)
     old_url, new_url = "http://old-sonarr.test", "http://new-sonarr.test"
     old_settings = {"sonarr_url": old_url, "sonarr_api_key": "old-key"}
     web.write_config({"settings": old_settings})
     started, release = threading.Event(), threading.Event()
+    fake = FakeSonarr()
 
-    def fake_get(url, *, headers, **kwargs):
+    def fetch_series(target):
         if not started.is_set():
-            assert (url, headers["X-Api-Key"]) == (
-                f"{old_url}/api/v5/series",
-                "old-key",
-            )
+            assert (target.url, target.api_key) == (old_url, "old-key")
             started.set()
             assert release.wait(5), "old fetch was never released"
             title = "Old Library"
         else:
             expected_url, expected_key = (new_url, "new-key") if save_settings else (old_url, "old-key")
-            assert (url, headers["X-Api-Key"]) == (
-                f"{expected_url}/api/v5/series",
-                expected_key,
-            )
+            assert (target.url, target.api_key) == (expected_url, expected_key)
             title = "Fresh Library"
-        return SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: [{"id": 1, "tvdbId": 100, "title": title}],
-        )
+        return [{"id": 1, "tvdbId": 100, "title": title}]
 
-    monkeypatch.setattr(web.requests, "get", fake_get)
+    fake.on_call("series_list", fetch_series)
+    web.sonarr_sync.set_sonarr(fake)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
 
         def start_old_fetch():
@@ -748,29 +741,27 @@ def test_sonarr_series_inflight_fetch_cannot_repopulate_caches(tmp_path, monkeyp
 
 
 def test_sync_sonarr_series_inflight_fetch_cannot_restore_old_library(tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     web = _reload_web(tmp_path, monkeypatch)
     sync = web.sonarr_sync
     old_url, new_url = "http://old-sonarr.test", "http://new-sonarr.test"
     web.write_config({"settings": {"sonarr_url": old_url, "sonarr_api_key": "old-key"}})
     started, release = threading.Event(), threading.Event()
+    fake = FakeSonarr()
 
-    def fake_get(url, *, headers, **kwargs):
-        connection = (url, headers["X-Api-Key"])
-        if connection == (f"{old_url}/api/v5/series", "old-key"):
+    def fetch_series(target):
+        if (target.url, target.api_key) == (old_url, "old-key"):
             started.set()
             assert release.wait(5), "old fetch was never released"
             series_id = 1
         else:
-            assert connection == (f"{new_url}/api/v5/series", "new-key")
+            assert (target.url, target.api_key) == (new_url, "new-key")
             series_id = 2
-        return SimpleNamespace(
-            status_code=200,
-            content=b"",
-            raise_for_status=lambda: None,
-            json=lambda: [{"id": series_id, "tvdbId": 100}],
-        )
+        return [{"id": series_id, "tvdbId": 100}]
 
-    monkeypatch.setattr(sync.requests, "get", fake_get)
+    fake.on_call("series_list", fetch_series)
+    sync.set_sonarr(fake)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         old_fetch = pool.submit(sync.sonarr_series, {100})
         try:
@@ -785,31 +776,29 @@ def test_sync_sonarr_series_inflight_fetch_cannot_restore_old_library(tmp_path, 
 
 
 def test_an_edited_named_sonarr_does_not_reuse_its_old_library(tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     web = _reload_web(tmp_path, monkeypatch)
     sync = web.sonarr_sync
-    asked = []
+    asked: list[str] = []
+    fake = FakeSonarr()
 
-    def fake_get(url, *, headers, **kwargs):
-        asked.append(url)
-        series_id = 1 if "old-4k" in url else 2
-        return SimpleNamespace(
-            status_code=200,
-            content=b"",
-            raise_for_status=lambda: None,
-            json=lambda: [{"id": series_id, "tvdbId": 100}],
-        )
+    def fetch_series(target):
+        asked.append(target.url)
+        series_id = 1 if "old-4k" in target.url else 2
+        return [{"id": series_id, "tvdbId": 100}]
 
-    monkeypatch.setattr(sync.requests, "get", fake_get)
-    with sync.on_instance({"name": "4K", "url": "http://old-4k.test", "api_key": "k1"}):
-        assert sync.sonarr_series({100})[100]["id"] == 1
-    with sync.on_instance(
-        {"name": "4K", "url": "http://new-4k.test", "api_key": "k2"}
-    ):  # its address edited in Settings
-        assert sync.sonarr_series({100})[100]["id"] == 2
+    fake.on_call("series_list", fetch_series)
+    sync.set_sonarr(fake)
+    assert sync.sonarr_series({100}, inst={"name": "4K", "url": "http://old-4k.test", "api_key": "k1"})[100]["id"] == 1
+    # its address edited in Settings
+    assert sync.sonarr_series({100}, inst={"name": "4K", "url": "http://new-4k.test", "api_key": "k2"})[100]["id"] == 2
     assert len(asked) == 2
 
 
 def test_missing_of_managed_skips_zero_missing_only_when_stats_are_fresh_and_complete(tmp_path, monkeypatch):
+    from downstream.web.sonarr import FakeSonarr
+
     web = _reload_web(tmp_path, monkeypatch)
     now = web.datetime(2026, 10, 7, tzinfo=web.timezone.utc)
     (tmp_path / "config.yaml").write_text(
@@ -820,8 +809,21 @@ def test_missing_of_managed_skips_zero_missing_only_when_stats_are_fresh_and_com
         "  4: {service: NF, title: d}\n"
         "  5: {service: NF, title: e}\n"
     )
+    clock = [1000.0]
     library_calls = 0
-    episode_queries = []
+    episode_queries: list[int] = []
+    use_fresh = False
+
+    stale_library = [
+        {
+            "id": 10 + i,
+            "tvdbId": i,
+            "title": f"Stale{i}",
+            "monitored": True,
+            "statistics": {"episodeCount": 8, "episodeFileCount": 8},
+        }
+        for i in range(1, 6)
+    ]
 
     def fresh_library():
         return [
@@ -875,43 +877,39 @@ def test_missing_of_managed_skips_zero_missing_only_when_stats_are_fresh_and_com
             },
         ]
 
-    # Seed a STALE (120s old) cache containing all 5 managed TVDB IDs claiming show 2 has zero missing episodes.
-    web.sonarr_sync._series_by_tvdb[""] = (
-        time.monotonic() - 120.0,
-        {
-            i: {
-                "id": 10 + i,
-                "tvdbId": i,
-                "title": f"Stale{i}",
-                "monitored": True,
-                "statistics": {"episodeCount": 8, "episodeFileCount": 8},
-            }
-            for i in range(1, 6)
-        },
-    )
+    fake = FakeSonarr(clock=lambda: clock[0])
 
-    def fake_sonarr_get(path, **params):
+    def fetch_series(_target):
         nonlocal library_calls
-        if path == "series":
-            library_calls += 1
-            return fresh_library()
-        if path == "episode":
-            sid = params["seriesId"]
-            episode_queries.append(sid)
-            return [
-                {
-                    "id": sid * 100 + 1,
-                    "seasonNumber": 1,
-                    "episodeNumber": 1,
-                    "airDateUtc": "2026-10-05T10:00:00Z",
-                    "monitored": True,
-                    "hasFile": False,
-                    "title": "Ep 1",
-                }
-            ]
-        raise AssertionError(f"unexpected sonarr_get({path!r})")
+        if not use_fresh:
+            return stale_library
+        library_calls += 1
+        return fresh_library()
 
-    monkeypatch.setattr(web.sonarr_sync, "sonarr_get", fake_sonarr_get)
+    def fetch_episodes(_target, *, series_id=None, **_kw):
+        assert series_id is not None
+        sid = int(series_id)
+        episode_queries.append(sid)
+        return [
+            {
+                "id": sid * 100 + 1,
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "airDateUtc": "2026-10-05T10:00:00Z",
+                "monitored": True,
+                "hasFile": False,
+                "title": "Ep 1",
+            }
+        ]
+
+    fake.on_call("series_list", fetch_series)
+    fake.on_call("episodes", fetch_episodes)
+    web.sonarr_sync.set_sonarr(fake)
+
+    # Seed a STALE (120s old) cache containing all 5 managed TVDB IDs claiming show 2 has zero missing episodes.
+    web.sonarr_sync.sonarr_series({1, 2, 3, 4, 5})
+    clock[0] += 120.0
+    use_fresh = True
 
     items = web.missing_of_managed(30, now)
     assert library_calls == 1, "stale 1h library cache must be refreshed before skipping zero-missing series"

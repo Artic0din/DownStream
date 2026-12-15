@@ -114,7 +114,7 @@ def test_events_use_one_authoritative_sync_and_do_not_overlap_scheduled_work(tmp
     monkeypatch.setattr(sync, "read_file", lambda *a: {"series": {}})
     monkeypatch.setattr(sync, "automatic_episodes", lambda config: [{"id": 333}])
     monkeypatch.setattr(
-        sync, "sync", lambda config, settings, eps, **kw: calls.append((sync.instance(), eps, kw["kind"])) or 0
+        sync, "sync", lambda config, settings, eps, **kw: calls.append((kw.get("inst"), eps, kw["kind"])) or 0
     )
     with coord.sweep_lock:
         web.process_sonarr_events(coord)
@@ -855,16 +855,15 @@ def test_three_renames_saved_while_the_first_rehooks_reach_the_last_name(tmp_pat
 
 def test_our_hook_is_found_past_a_notification_without_headers():
     from downstream.web import web
+    from downstream.web.sonarr import FakeSonarr, SonarrTarget
 
     other = {"id": 3, "name": "Discord", "implementation": "Discord", "fields": [{"name": "headers", "value": None}]}
     ours = hook(7, "4K")
-
-    class Listed:
-        def json(self):
-            return [other, {"id": 4, "fields": None}, ours]
+    fake = FakeSonarr(connections=[other, {"id": 4, "fields": None}, ours])
+    target = SonarrTarget(name="", url="http://sonarr.test", api_key="k")
 
     assert web.hook_token(other) == ""
-    assert web.downstream_hook(lambda method: Listed(), OLD_KEY) == ours
+    assert web.downstream_hook(fake, target, OLD_KEY) == ours
 
 
 def test_event_queue_tells_replays_by_its_own_clock(tmp_path):

@@ -276,16 +276,19 @@ def stand_ins(tvdb: int, show: dict) -> list[tuple[int, dict]]:
         return []
     now = datetime.now(timezone.utc)
     ranked = []
+    client = sync._sonarr_client()
     for inst in [None, *sync._coord_sonarrs().values()]:
-        with sync.on_instance(inst):
-            connection = (sync.sonarr_url(), sync.sonarr_headers())
-            try:
-                serie = sync.sonarr_series({tvdb}).get(tvdb) or {}
-                if not serie.get("id") or (sync.sonarr_url(), sync.sonarr_headers()) != connection:
-                    continue  # not in this Sonarr, or its connection changed: its ids may not be these
-                episodes = sync.sonarr_get("episode", connection=connection, seriesId=serie["id"])
-            except (requests.RequestException, ValueError):
-                continue
+        target = sync.sonarr_target(inst)
+        resolver = (lambda: sync.sonarr_target()) if inst is None else None
+        try:
+            serie = client.series_by_tvdb(target, {tvdb}, target_resolver=resolver).get(tvdb) or {}
+            if not serie.get("id"):
+                continue  # not in this Sonarr
+            if inst is None and sync.sonarr_target().connection_key != target.connection_key:
+                continue  # its connection changed: its ids may not be these
+            episodes = client.episodes(target, series_id=serie["id"])
+        except (*sync.SONARR_ERRORS, ValueError):
+            continue
         for ep in episodes if isinstance(episodes, list) else []:
             match = isinstance(ep, dict) and kept.get(
                 f"{(inst or {}).get('name', '')}:{show['service']}:{ep.get('id')}"
@@ -352,7 +355,10 @@ def picked_controls(config: dict, before: dict) -> dict[str, tuple[list[tuple[in
 
 def series_name(tvdb: int) -> str | None:
     try:
-        return (sync.sonarr_series({tvdb}).get(tvdb) or {}).get("title")
+        target = sync.sonarr_target()
+        return (
+            sync._sonarr_client().series_by_tvdb(target, {tvdb}, target_resolver=sync.sonarr_target).get(tvdb) or {}
+        ).get("title")
     except (requests.RequestException, ValueError):
         return None
 
