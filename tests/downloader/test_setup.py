@@ -603,3 +603,29 @@ def test_install_verifies_pinned_checksum_before_extracting(
     else:
         assert ok is True
         assert binary.read_bytes() == payload
+
+
+def test_extract_leaves_no_partial_files_when_required_binary_is_missing(tmp_path: Path) -> None:
+    archive = make_zip(tmp_path / "incomplete.zip", {"pkg/helper.dll": b"dll"})
+    dest = tmp_path / "bin"
+
+    placed = setup_mod.extract(archive, dest, ("missing.exe",), extra=("*.dll",))
+
+    assert placed == []
+    assert list(dest.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks require elevation on Windows")
+def test_extract_refuses_destination_symlink_for_standalone_binary(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"original")
+    dest = tmp_path / "bin"
+    dest.mkdir()
+    (dest / "packager").symlink_to(outside)
+    download = tmp_path / "packager-linux-x64"
+    download.write_bytes(b"new-binary")
+
+    with pytest.raises(ValueError, match="symlink"):
+        setup_mod.extract(download, dest, ("packager",))
+
+    assert outside.read_bytes() == b"original"

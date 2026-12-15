@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import os
 import platform
 import shutil
 import stat
@@ -252,8 +253,9 @@ def extract(
 ) -> list[Path]:
     """Put the named files of an archive flat into dest, or move a lone binary there as files[0].
 
-    It rejects traversal/drive-qualified member paths and keeps only the base name of each member,
-    so a member path cannot write outside dest on POSIX or Windows.
+    It rejects traversal/drive-qualified member paths and stages files inside dest before
+    atomically replacing targets, so failed or partial extractions never leave half-written
+    files or write through symlinks outside dest.
     """
 
     def wanted(name: str) -> bool:
@@ -262,49 +264,64 @@ def extract(
     dest.mkdir(parents=True, exist_ok=True)
     dest_root = dest.resolve()
 
-    def target_for(name: str) -> Path:
-        candidate = dest_root / name
+    def target_for(root: Path, name: str) -> Path:
+        candidate = root / name
         if candidate.is_symlink():
             raise ValueError(f"refusing to overwrite symlink at destination: {candidate}")
         target = candidate.resolve()
-        if target.parent != dest_root:
+        if target.parent != root:
             raise ValueError(f"unsafe archive member destination: {name!r}")
         return target
 
-    written: set[str] = set()
-    if download.name.endswith(".zip"):
-        with zipfile.ZipFile(download) as zf:
-            for info in zf.infolist():
-                if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16):
-                    continue
-                name = _safe_archive_member_name(info.filename)
-                if name is None or not wanted(name):
-                    continue
-                with zf.open(info) as src, target_for(name).open("wb") as out:
-                    shutil.copyfileobj(src, out)
-                written.add(name)
-    elif download.name.endswith((".tar.gz", ".tar.xz")):
-        with tarfile.open(download, "r|*") as tf:
-            for member in tf:
-                if not member.isfile():
-                    continue
-                name = _safe_archive_member_name(member.name)
-                if name is None or not wanted(name):
-                    continue
-                data = tf.extractfile(member)
-                if data:
-                    with data, target_for(name).open("wb") as out:
-                        shutil.copyfileobj(data, out)
-                    written.add(name)
-    else:
-        shutil.move(download, dest / files[0])
-        written.add(files[0])
+    written: list[str] = []
+    with tempfile.TemporaryDirectory(dir=dest_root, prefix=".extract-") as stage_str:
+        stage_root = Path(stage_str)
+        if download.name.endswith(".zip"):
+            with zipfile.ZipFile(download) as zf:
+                for info in zf.infolist():
+                    if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16):
+                        continue
+                    name = _safe_archive_member_name(info.filename)
+                    if name is None or not wanted(name):
+                        continue
+                    with zf.open(info) as src, target_for(stage_root, name).open("wb") as out:
+                        shutil.copyfileobj(src, out)
+                    if name not in written:
+                        written.append(name)
+        elif download.name.endswith((".tar.gz", ".tar.xz")):
+            with tarfile.open(download, "r|*") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    name = _safe_archive_member_name(member.name)
+                    if name is None or not wanted(name):
+                        continue
+                    data = tf.extractfile(member)
+                    if data:
+                        with data, target_for(stage_root, name).open("wb") as out:
+                            shutil.copyfileobj(data, out)
+                        if name not in written:
+                            written.append(name)
+        else:
+            name = _safe_archive_member_name(files[0])
+            if name is None:
+                raise ValueError(f"unsafe standalone destination: {files[0]!r}")
+            shutil.move(download, target_for(stage_root, name))
+            written.append(name)
 
-    placed = [dest / name for name in files if name in written and (dest / name).is_file()]
-    if sys.platform != "win32":
-        for path in placed:
-            path.chmod(path.stat().st_mode | 0o755)
-    return placed
+        if any(name not in written for name in files):
+            return []
+
+        if sys.platform != "win32":
+            for name in files:
+                staged = stage_root / name
+                staged.chmod(staged.stat().st_mode | 0o755)
+
+        for name in written:
+            dest_target = target_for(dest_root, name)
+            os.replace(stage_root / name, dest_target)
+
+    return [dest / name for name in files if (dest / name).is_file()]
 
 
 def runs(binary: Path) -> bool:
