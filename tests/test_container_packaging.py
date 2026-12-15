@@ -86,9 +86,13 @@ def test_compose_and_env_example_have_no_secrets_or_private_ips() -> None:
 def test_verify_container_runtime_expected_services_match_wheel_manifest() -> None:
     from tools.ci import check_wheel_manifest, constants, verify_wheel_runtime
 
+    disk_services = {
+        p.name for p in (ROOT / "downstream" / "services").iterdir() if p.is_dir() and not p.name.startswith("_")
+    }
     assert vcr.EXPECTED_SERVICES is constants.EXPECTED_SERVICES
     assert check_wheel_manifest.EXPECTED_SERVICES is constants.EXPECTED_SERVICES
     assert verify_wheel_runtime.EXPECTED_SERVICES is constants.EXPECTED_SERVICES
+    assert set(constants.EXPECTED_SERVICES) == disk_services
     assert len(constants.EXPECTED_SERVICES) == 14
 
 

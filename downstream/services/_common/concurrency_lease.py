@@ -18,8 +18,6 @@ __all__ = [
     "weak_token_provider",
 ]
 
-_REFRESH_TRANSIENT_ERRORS = (requests.RequestException, ProviderRequestError, ValueError, OSError)
-
 
 def weak_token_provider(method: Callable[[], str]) -> Callable[[], str | None]:
     """Return a token provider that reaches its owner through a weak reference.
@@ -55,6 +53,12 @@ class ConcurrencyLease:
     _heartbeat_failure_message: str = "Playback lease heartbeat failed"
     _release_failure_message: str = "Playback lease release failed"
     _heartbeat_errors: tuple[type[Exception], ...] = (requests.RequestException,)
+    _refresh_errors: tuple[type[Exception], ...] = (
+        requests.RequestException,
+        ProviderRequestError,
+        ValueError,
+        OSError,
+    )
     _stop_on_status_codes: frozenset[int] = frozenset()
     _max_denials: int = 3
     _max_heartbeat_failures: int = 3
@@ -121,7 +125,7 @@ class ConcurrencyLease:
             token = self._token_provider()
         except self._defer_exception:
             deferred = True
-        except _REFRESH_TRANSIENT_ERRORS as error:
+        except self._refresh_errors as error:
             # A failed refresh must not stop the beat: the last token can remain
             # valid for up to the refresh margin, so keep using it and retry next beat.
             self._on_refresh_error(error, during_deferral=False)
@@ -147,7 +151,7 @@ class ConcurrencyLease:
                     if denials >= self._max_denials:
                         self._stopped.set()
                         return False
-                except _REFRESH_TRANSIENT_ERRORS as error:
+                except self._refresh_errors as error:
                     # A transient error must not clear deferral: the pre-rotation token
                     # is untrusted and spending it can burn the heartbeat failure budget (#219).
                     self._on_refresh_error(error, during_deferral=True)

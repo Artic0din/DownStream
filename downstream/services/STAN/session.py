@@ -42,6 +42,7 @@ class StreamLease(ConcurrencyLease):
     _heartbeat_failure_message = "Stan stream heartbeat failed; the stream may expire"
     _release_failure_message = "Stan stream release failed; the provider lock will expire"
     _heartbeat_errors = (requests.RequestException, ProviderRequestError, ValueError)
+    _refresh_errors = (requests.RequestException, ProviderRequestError, ValueError)
 
     def __init__(
         self,
