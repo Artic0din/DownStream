@@ -1180,7 +1180,7 @@ def test_a_saved_key_never_follows_a_new_url(tmp_path, monkeypatch):
     assert (
         web.check_settings({"sonarr_url": "http://evil:1", "sonarr_api_key": "new"}, cleared)["sonarr_api_key"] == "new"
     )
-    monkeypatch.setattr(web, "SERIES_FILE", tmp_path / "config.yaml")
+    monkeypatch.setattr(web.sonarr_sync, "CONFIG_FILE", tmp_path / "config.yaml")
     monkeypatch.setattr(web.sonarr_sync, "apply_settings", lambda s: None)
     web.write_config({"settings": {}})
     assert (tmp_path / "config.yaml").stat().st_mode & 0o077 == 0
@@ -6049,7 +6049,7 @@ def test_a_release_burst_stops_at_a_failure_not_at_not_out_yet(tmp_path, monkeyp
                 }
             )
         )
-        web.cards_read = (0, [])  # read afresh
+        web.COORDINATOR._cards_cache = (0, [])  # read afresh
 
     assert not web.burst_failed(9)  # no try yet
     card("unavailable")
@@ -14009,7 +14009,7 @@ def test_another_sonarr_gets_its_copy_at_the_release_time_too(tmp_path, monkeypa
             }
         )
     )
-    web.cards_read = (0, [])
+    web.COORDINATOR._cards_cache = (0, [])
     assert web.burst_failed(9501, "4k") and not web.burst_failed(9501)  # the 4K copy's failure is its own
 
 
@@ -15148,7 +15148,7 @@ def test_a_job_over_is_deleted_whole_and_one_going_on_is_not(tmp_path, monkeypat
             }
         )
     )
-    web.cards_read = (0, [])
+    web.COORDINATOR._cards_cache = (0, [])
 
     async def go():
         async with TestClient(TestServer(web.app)) as browser:
@@ -15536,8 +15536,8 @@ def test_settings_edited_by_hand_apply_without_a_restart(tmp_path, monkeypatch):
     assert "4K" in web.sonarr_sync.SONARRS
     import os, time
 
-    web.SERIES_FILE.write_text("settings:\n  sonarrs: []\n", encoding="utf8")
-    os.utime(web.SERIES_FILE, ns=(time.time_ns() + 10**9,) * 2)
+    web.sonarr_sync.CONFIG_FILE.write_text("settings:\n  sonarrs: []\n", encoding="utf8")
+    os.utime(web.sonarr_sync.CONFIG_FILE, ns=(time.time_ns() + 10**9,) * 2)
     web.read_config()
     assert "4K" not in web.sonarr_sync.SONARRS, "the Sonarr taken out of the file is gone"
 
@@ -20597,12 +20597,12 @@ def test_confirm_audio_raises_conflict_when_start_audio_pass_returns_none(tmp_pa
 
     web = review_download_setup(tmp_path, monkeypatch)
     coord = web.sonarr_sync.COORDINATOR
-    store = web._coord_store(coord)
+    store = coord.job_store()
     batch = store.admit(
         jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 1),), {"kind": "audio_add", "audio": "fr"})
     ).job_id
     assert store.stage_audio_question(batch, 1, "fr") is True
-    upgrades = web._coord_upgrades_file(coord)
+    upgrades = coord.upgrades_file()
     upgrades.write_text(json.dumps({"1": {"want": "fr", "asked": True}}))
 
     monkeypatch.setattr(web, "start_audio_pass", lambda *a, **kw: None)

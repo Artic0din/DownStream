@@ -70,7 +70,7 @@ imports_ended = 0  # each import's end, told or not: the live stream carries it,
 def radarr_setup(coord=None) -> tuple[str, str]:
     """The coordinator's Radarr URL and API key, from one settings snapshot: a save between two reads would send the
     new key to the old URL. ("", "") when no Radarr is set up."""
-    settings = sonarr_sync._coord_settings(coord)
+    settings = sonarr_sync.current_coordinator(coord).settings_snapshot().values
     return str(settings.get("radarr_url") or "").rstrip("/"), str(settings.get("radarr_api_key") or "")
 
 
@@ -138,7 +138,7 @@ def waiting(tmdb: int, downloads: Path) -> list[Path]:
 
 
 def state_path(coord) -> Path:
-    return sonarr_sync._coord_data_path(STATE_FILE, sonarr_sync.DATA / STATE_FILE, coord)
+    return coord.data_path(STATE_FILE)
 
 
 def read_state(coord, strict: bool = False) -> dict:
@@ -176,8 +176,8 @@ def configured_services(config: dict, coord) -> list[str]:
     there), and those open to anyone in the settings' country. Worker-routed services are checked inside the bounded
     parallel search so an unreachable worker never stalls unrelated services."""
     with sonarr_sync.on_coordinator(coord) as coord:
-        engine = sonarr_sync._coord_engine(coord)
-        settings = sonarr_sync._coord_settings(coord)
+        engine = coord.engine
+        settings = coord.settings()
         country = str(settings.get("country") or "AU").upper()
         cookie_files = eligibility.read_cookie_files(engine, settings.get("cookies_dir"))
         auth_profiles = eligibility.read_auth_profiles(engine)
@@ -655,7 +655,7 @@ def movie_request(
 def active_movies(coord) -> set[int]:
     """The TMDB ids a movie job still works on (waiting, running or paused)."""
     busy = set()
-    for job in sonarr_sync._coord_job_store(coord).load():
+    for job in coord.job_store().load():
         tmdb = job.request.effective_options.get("radarr_tmdb")
         if job.state in jobs.ACTIVE_JOB_STATES and isinstance(tmdb, int):
             busy.add(tmdb)
@@ -666,14 +666,14 @@ def failed_downloads(coord) -> dict[int, tuple[float, str]]:
     """Per TMDB id whose newest job failed: when it ended and why, its run's own cause (a failure before any video
     leaves nothing for Radarr, so no import tells it)."""
     newest: dict[int, jobs.DownstreamJob] = {}
-    for job in sonarr_sync._coord_job_store(coord).load():
+    for job in coord.job_store().load():
         tmdb = job.request.effective_options.get("radarr_tmdb")
         if isinstance(tmdb, int) and (tmdb not in newest or job.created_at > newest[tmdb].created_at):
             newest[tmdb] = job
     failed = {job.id: tmdb for tmdb, job in newest.items() if job.state == "failed"}
     causes: dict[str, str] = {}
     if failed:
-        for path in sorted(sonarr_sync._coord_runs_dir(coord).glob("*.json"), reverse=True):  # newest run first
+        for path in sorted(coord.runs_dir().glob("*.json"), reverse=True):  # newest run first
             card = read_json(path, {})
             batch = card.get("batch") if isinstance(card, dict) else None
             if isinstance(batch, str) and batch in failed and card.get("cause"):  # a card's batch may be anything
@@ -687,7 +687,7 @@ def failed_downloads(coord) -> dict[int, tuple[float, str]]:
 def dispatch(request: jobs.NormalizedJobRequest, coord) -> threading.Thread | None:
     """Admit the film's job and start it, as a film picked on the page is; None when it is not started now (the same
     film queued already, or no room)."""
-    result = coord.admit_download(request, jobs.generate_job_id(), store=sonarr_sync._coord_job_store(coord))
+    result = coord.admit_download(request, jobs.generate_job_id(), store=coord.job_store())
     if not isinstance(result, jobs.Added):
         if isinstance(result, jobs.Refused):
             print(f"Movie download refused: {result.message}", flush=True)
@@ -1018,7 +1018,7 @@ def sync_movies(*, coordinator=None) -> int:
 
 
 def finish_imports(missing: list[dict], url: str, key: str, coord, *, snapshot: dict | None = None) -> int:
-    downloads = sonarr_sync._coord_downloads(coord)
+    downloads = coord.downloads_dir()
     busy, failed = active_movies(coord), 0
     listed = {str(m.get("tmdbId")) for m in missing}
     source = read_state(coord) if snapshot is None else snapshot
@@ -1147,7 +1147,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
     with sonarr_sync.on_coordinator(coord) as coord:
         config = sonarr_sync.read_file(coord)
         entries = movie_entries(config)
-        state, busy, downloads = read_state(coord), active_movies(coord), sonarr_sync._coord_downloads(coord)
+        state, busy, downloads = read_state(coord), active_movies(coord), coord.downloads_dir()
         job_failures = failed_downloads(coord)
         out = []
         for m in radarr.radarr_movies(url, key):
@@ -1243,7 +1243,7 @@ def download_now(
     with sonarr_sync.on_coordinator(coord) as coord:
         url, key = connected_radarr(coord)
         norm_url = url.rstrip("/")
-        movie, downloads = radarrs_movie(url, key, tmdb), sonarr_sync._coord_downloads(coord)
+        movie, downloads = radarrs_movie(url, key, tmdb), coord.downloads_dir()
         own = read_state(coord).get(str(tmdb)) or {}
         has_waiting = bool(waiting(tmdb, downloads))
         had_file = bool(movie.get("hasFile"))

@@ -103,7 +103,7 @@ class World:
         self.coord.config_store.write({"settings": {"workers": [{"name": WORKER}]}, "service_defaults": routed})
         self.config = self.coord.config_store.config_path()
         self.config_digest = file_digest(self.config)
-        self.downloads = sync._coord_downloads(self.coord)
+        self.downloads = self.coord.downloads_dir()
         self.downloads.mkdir()
         for library in self.libraries:
             self.events.configure(library.name, library.address, library.token)
@@ -242,7 +242,7 @@ def route(world: World) -> str:
     """Where a new attempt goes, as the settings say: the service's worker, or the built-in engine."""
     name = sync.configured_worker_for_service(SERVICE, coordinator=world.coord)
     if name:
-        worker = sync._find_worker_config(name, sync._worker_configs(world.coord))
+        worker = world.coord.worker_config(name)
         assert worker is not None and worker.get("enabled") is not False, f"{SERVICE} routed to unusable {name}"
     return name
 

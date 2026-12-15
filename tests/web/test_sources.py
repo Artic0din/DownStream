@@ -646,7 +646,7 @@ def test_public_config_real_series_services_in_use_and_backup_roundtrip(tmp_path
     atvp_svc_proxy = "socks5://bob:atvpSecret88@atvp-proxy.example:1080"
 
     # Write a config.yaml with a comment to also verify comment-preserving YAML round-trip.
-    cfg_path = web.SERIES_FILE
+    cfg_path = web.sonarr_sync.CONFIG_FILE
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text("# keep this comment\nsettings:\n  country: AU\n", encoding="utf8")
 

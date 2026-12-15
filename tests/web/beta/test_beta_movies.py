@@ -291,7 +291,7 @@ def import_ends(server, monkeypatch, refused: str = ""):
 
     monkeypatch.setattr(movies, "import_movie", import_movie)
     sync = server.web.sonarr_sync
-    movies.import_and_tell(film, sync._coord_downloads(sync.COORDINATOR), "", "", sync.COORDINATOR)
+    movies.import_and_tell(film, sync.COORDINATOR.downloads_dir(), "", "", sync.COORDINATOR)
 
 
 def test_an_import_that_ends_while_the_shelf_is_open_shows_on_it_at_once(downstream, tmp_path, page: Page, monkeypatch):

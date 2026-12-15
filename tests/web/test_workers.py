@@ -1125,7 +1125,7 @@ def test_removed_worker_inflight_stop_and_post_restart_failure(tmp_path, monkeyp
         web.write_config(stored)
         web.sonarr_sync.SETTINGS["workers"] = cfg["settings"]["workers"]
         # Prime cached HTTP client before removing worker from config.yaml.
-        assert sync._engine_for_backend("eu-worker") is not None
+        assert sync.COORDINATOR.resolve_engine("eu-worker") is not None
 
         j1_id = "99999999-9999-4999-8999-999999999991"
         j2_id = "99999999-9999-4999-8999-999999999992"
