@@ -1108,8 +1108,11 @@ def picked_title(service: str, title: str | None, entry: dict, own: dict, movie:
     ):
         return title
     _, engine = sonarr_sync.resolve_worker(service, config, coordinator=coord)
-    params = sonarr_sync.serve_params({**entry, "service": service}, config, engine)
-    return find_film({"service": service, "title": title}, movie, engine, params)["title"]
+    deadline = time.monotonic() + SEARCH_TIMEOUT
+    bounded = _engine_within(engine, deadline)
+    params = sonarr_sync.serve_params({**entry, "service": service}, config, bounded)
+    bounded = _engine_within(engine, deadline)
+    return find_film({"service": service, "title": title}, movie, bounded, params)["title"]
 
 
 def download_now(tmdb: int, coord, *, service: str | None = None, title: str | None = None) -> None:

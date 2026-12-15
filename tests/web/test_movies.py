@@ -354,6 +354,11 @@ def test_global_service_priority_breaks_same_ladder_step_ties_without_outranking
     matches = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX).matches
     assert [m.service for m in matches] == ["AA", "BB", "DD", "CC"]
 
+    # Without a ladder, better picture wins first and service_priority breaks equal-picture ties.
+    set_config(sync, quality_ladders=[LADDER], settings={"service_priority": ["BB", "AA"]})
+    on_services(fake, {"AA": [video(1080, "SDR", 8000)], "BB": [video(1080, "SDR", 8000)]})
+    assert [m.service for m in movies.search_movie(603, sync.COORDINATOR, movie=MATRIX).matches] == ["BB", "AA"]
+
 
 def test_without_a_ladder_the_better_picture_comes_first_resolution_then_range_then_bitrate(env):
     sync, movies, _, fake, _ = env
@@ -1904,3 +1909,12 @@ def test_check_settings_preserves_service_priority(page):
     web, _ = page
     checked = web.check_settings({}, {"service_priority": ["ATVP", "STAN"]})
     assert checked["service_priority"] == ["ATVP", "STAN"]
+
+
+def test_worker_routed_service_without_search_is_skipped_without_calling_search(env, monkeypatch):
+    sync, movies, _, fake, _ = env
+    fake.catalogue.services = [{"tag": "REM", "has_search": False}]
+    set_config(sync, service_defaults={"REM": {"backend": "worker-a"}})
+    monkeypatch.setattr(sync, "resolve_worker", lambda *a, **kw: ("worker-a", fake.sync()))
+    assert movies.search_service("REM", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR) is None
+    assert fake.recorded("catalogue.search") == []
