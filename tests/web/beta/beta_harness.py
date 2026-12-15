@@ -399,6 +399,10 @@ class FakeDownloader:
         self.maintenance: list[str] = []  # the maintenance actions asked for, in order
         self.draining: dict[str, int] = {}  # what a drain before a restart finds running: {"downloading": 1}
         self.unsearchable: set[str] = set()  # services whose search finds nothing
+        self.films: dict[str, list[dict]] = {  # The Long Harbor's video tracks, per service that has it (#273)
+            "ATVP": [{"codec": "HEVC", "range": "DV", "width": 3840, "height": 2160, "bitrate": 15200}],
+            "DSNP": [{"codec": "AVC", "range": "SDR", "width": 1920, "height": 1080, "bitrate": 6400}],
+        }
         self.described: list[dict] | None = []  # the devices serve describes (GET /api/cdm/devices)
         self.tested: list[str] = []  # the devices serve was asked to test, then to reprovision, in order
         self.remotes: list[str] = []  # its remote_services: a listing through one may wait on a login
@@ -606,6 +610,8 @@ class FakeDownloader:
             for _, _, title, url, _ in SERIES
             if query.lower() in title.lower()
         ]
+        if service in self.films and query == FILM["title"]:
+            hits.append({"id": FILM_PAGES[service], "title": query, "type": "movie"})
         return SearchResult(results=hits, count=len(hits))
 
     async def _list_titles(
@@ -620,7 +626,7 @@ class FakeDownloader:
             ((t, s) for _, _, t, url, s in SERIES if title_id in (url, url.rsplit("/", 1)[1])),
             (None, None),
         )
-        if title_id == FILM_URL:  # a film's own page (#132): one movie, the year Radarr gives
+        if service in self.films and title_id == FILM_PAGES[service]:  # one movie, the year Radarr gives (#132)
             return TitlesResult(titles=[{"type": "movie", "name": FILM["title"], "year": FILM["year"]}])
         if title is None:
             raise self.error(404, "no such title")
@@ -641,6 +647,9 @@ class FakeDownloader:
     def _list_tracks(
         self, service: str, title_id: str, *, wanted=None, options=None, remote=None, policy=None
     ) -> TrackList:
+        if service in self.films and title_id == FILM_PAGES[service]:
+            languages = [{"language": "en"}, {"language": "fr"}]
+            return TrackList(raw={"video": self.films[service], "audio": languages, "subtitles": languages[:1]})
         keys = [wanted] if isinstance(wanted, str) else list(wanted or [])
         return TrackList(
             raw={
@@ -796,17 +805,19 @@ def configured(data: Path) -> dict:
     }
 
 
-FILM_URL = "https://tv.apple.com/movie/the-long-harbor/umc.cmc.longharbor"
+FILM_PAGES = {"ATVP": "umc.cmc.longharbor", "DSNP": "the-long-harbor"}  # the film's id on each service
 FILM = {"id": 1, "tmdbId": 700001, "title": "The Long Harbor", "year": 2021, "monitored": True, "hasFile": False}
 
 
 def with_radarr(data: Path) -> dict:
-    """configured, with Radarr set up and The Long Harbor's page pasted on it, not yet given a service."""
+    """configured, with Radarr set up, The Long Harbor's options in YAML, and a series on Disney+ too: a movie is
+    searched on both services (#273)."""
     config = configured(data)
     config["settings"].update(
         {"radarr_url": RADARR_URL, "radarr_api_key": RADARR_KEY, "radarr_downloads": "/radarr-dl"}
     )
-    config["movies"] = {FILM["tmdbId"]: {"title": FILM_URL, "options": {"--proxy": "http://user:hunter2@proxy:3128"}}}
+    config["series"][900002] = {"service": "DSNP", "title": SERIES[1][3], "file_name": SERIES[1][2]}
+    config["movies"] = {FILM["tmdbId"]: {"options": {"--proxy": "http://user:hunter2@proxy:3128"}}}
     return config
 
 

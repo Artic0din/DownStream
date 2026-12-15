@@ -1,8 +1,9 @@
-// Radarr's movies (#132): the shelf, and one movie's setup and download. Params: tmdb, for one movie.
-import { S, api, banner, busy, empty, esc, failed, field, ic, img, LATE, live, paint, say, skeleton, state, svc, turn, values } from 'app';
+// Radarr's movies (#132): the shelf, and one movie: the services that have it, best first, and its download (#273). Params: tmdb, for one movie.
+import { S, api, banner, busy, empty, esc, failed, field, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
 
-const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk', held: 'Held' };
+const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
 const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
+const best = m => m.status === 'missing' && m.search?.matches.find(h => h.ladder_fit);  // ranked: the first on its ladder is the best
 const noRadarr = () => `<div class="titlebar"><h1 class="large" id="view-h">Movies</h1></div>${empty('play', 'Radarr Isn’t Set Up', '',
   '<a class="btn primary" href="#/settings/connections">Set Up Radarr</a>')}`;
 const cantLoad = e => failed('Movies', e.status === 502 ? 'Can’t Reach Radarr' : 'Can’t Load Movies', e.message);
@@ -10,11 +11,10 @@ const ended = queue => queue.split('~')[1] || '';  // the imports ended, after t
 
 /* ---------- The shelf ---------- */
 function tile(m) {
-  const flag = m.status === 'held' ? ['warn', 'pause'] : word(m) === 'Failed' ? ['bad', 'bang'] : null;
-  const sub = [word(m), m.setup.service && svc(m.setup.service)].filter(Boolean).join(' · ');
+  const hit = best(m), sub = [word(m), hit && svc(hit.service), hit?.height && `${hit.height}p`].filter(Boolean).join(' · ');
   return `<a class="tile" href="#/movies/${m.tmdbId}">${m.poster ? `<div class="poster" aria-hidden="true">${img(m.poster)}`
     : `<div class="poster type" style="--hue:${m.tmdbId * 47}" aria-hidden="true"><span class="k">${esc(m.year || '')}</span><span class="pt">${esc(m.title)}</span>`}
-    ${flag ? `<span class="flag ${flag[0]}">${ic(flag[1])}${word(m)}</span>` : ''}</div>${m.poster ? `<div class="name ell" aria-hidden="true">${esc(m.title)}</div>` : ''}
+    ${word(m) === 'Failed' ? `<span class="flag bad">${ic('bang')}Failed</span>` : ''}</div>${m.poster ? `<div class="name ell" aria-hidden="true">${esc(m.title)}</div>` : ''}
     <span class="sr">${esc([m.title, m.year, sub].filter(Boolean).join(', '))}</span><div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }
 function shelf(root) {
@@ -25,11 +25,9 @@ function shelf(root) {
   const body = root.querySelector('[data-body]'), mine = turn;
   const draw = () => {
     const k = q.toLocaleLowerCase(), shown = movies.filter(m => m.title.toLocaleLowerCase().includes(k) && (!status || m.status === status));
-    const sec = (id, h, l) => l.length ? `<section aria-labelledby="${id}"><div class="sec"><h2 id="${id}">${h} <span class="n num" aria-hidden="true">${l.length}</span>
-      </h2></div><div class="grid">${l.map(tile).join('')}</div></section>` : '';
     body.innerHTML = !movies.length ? empty('play', 'No Movies in Radarr', 'Add a movie in Radarr and it appears here.')
       : !shown.length ? empty('search', q ? `No Results for “${q}”` : 'No Matching Movies', '', '<button class="btn" type="button" data-clear>Clear</button>')
-      : sec('managed', 'Managed', shown.filter(m => m.setup.service)) + sec('not-managed', 'Available to Manage', shown.filter(m => !m.setup.service));
+      : `<div class="grid">${shown.map(tile).join('')}</div>`;
   };
   const load = () => {
     const now = ++asked;
@@ -62,60 +60,81 @@ function shelf(root) {
 }
 
 /* ---------- One movie ---------- */
-function movie(root, m, u = m.setup) {  // u: the setup shown, what was typed when an import's end draws it again
-  const can = ['missing', 'held'].includes(m.status) && m.setup.service, retry = !!m.why, at = turn;
-  root.dataset.was = m.status + m.why;
-  const svcs = [['', 'None'], ...[...new Set([...(S?.services || []), u.service].filter(Boolean))].sort().map(t => [t, svc(t)])];
-  const ladders = [['', 'Same as Service'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
-  const sel = (name, label, choices) => `<div class="fcell"><label for="mv-${name}">${label}</label><select class="field" id="mv-${name}" name="${name}">${
-    choices.map(([v, l]) => `<option value="${esc(v)}" ${v === (u[name] || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>`;
-  const tog = (name, label) => `<label class="cell"><span>${label}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${u[name] ? 'checked' : ''}></label>`;
+const stands = m => [m.status, m.why, m.waiting, m.search?.searched_at].join();  // what a refresh draws the movie again for
+const spoken = (label, codes) => codes.length ? `${label}: ${codes.slice(0, 4).map(language).join(', ')}${codes.length > 4 ? ` +${codes.length - 4}` : ''}` : '';
+function available({ search, status, waiting }) {
+  if (!search) return '';
+  const n = search.searched.length, rows = search.matches.map((h, i) => `<div class="cell" role="listitem"><div><div class="t">${esc(svc(h.service))}</div>${
+    h.quality ? `<div class="s">${esc(h.quality)}</div>` : ''}${h.track_error ? `<div class="s bad">${esc(h.track_error)}</div>`
+    : h.step_label ? `<div class="s"><span class="qpill">Step ${h.ladder_step}: ${esc(h.step_label)}</span></div>` : ''}${
+    [spoken('Audio', h.audio), spoken('Subtitles', h.subtitles)].filter(Boolean).map(l => `<div class="s">${esc(l)}</div>`).join('')}</div><button class="btn sm"
+    type="button" data-get="${i}" aria-label="Download from ${esc(svc(h.service))}" ${status === 'missing' && !waiting && h.ladder_fit ? '' : 'disabled'}>Download</button></div>`).join('');
+  return `<section data-found aria-labelledby="mv-found"><div class="sec"><h2 id="mv-found">Available On</h2></div>${rows ? `<div class="group" role="list">${rows}</div>`
+    : n ? empty('search', 'Not Found on Configured Services', '')
+    : empty('key', 'No Services to Search', '', '<a class="btn primary" href="#/services">Connect a Service</a>')}${
+    n ? `<p class="fnote">Searched ${n} service${n === 1 ? '' : 's'} · ${when(search.searched_at * 1000)}</p>` : ''}${
+    search.failures.map(f => `<p class="fnote bad">${ic('alert')}<span>${esc(svc(f.service))}: ${esc(f.reason)}</span></p>`).join('')}</section>`;
+}
+function movie(root, m, u = m.setup) {  // u: the preferences shown, what was typed when the movie is drawn again
+  const at = turn, missing = m.status === 'missing', top = best(m), retry = missing && m.waiting;
+  root.dataset.was = stands(m);
+  const ladders = [['', 'Default'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const langs = name => [u[name] || []].flat().join(', ');  // a language alone in YAML (audio: en) is a list of one
+  const act = (attr, cls, icon, label) => `<button class="btn ${cls}" type="button" ${attr}>${ic(icon)}${label}</button>`;
+  const search = act('data-search', top ? '' : 'primary', 'search', m.search ? 'Search Again' : 'Search Services');
   paint(root, `<div class="navrow wide-only"><a class="back" href="#/movies">${ic('back')}Movies</a></div>
     <section class="stage hero" aria-labelledby="view-h"><div class="in">${m.fanart ? `<div class="art">${img(m.fanart)}</div>` : ''}
     <a class="icon-btn glass backbtn narrow-only" href="#/movies" aria-label="Back to Movies">${ic('back')}</a><div class="copy">
     <h1 class="logo" id="view-h"><span class="tt ${[...m.title].length > 24 ? 'long' : ''}">${esc(m.title)}</span></h1>
     <div class="meta">${[m.year, word(m)].filter(Boolean).map(esc).join('<span aria-hidden="true">·</span>')}</div>
-    ${m.overview ? `<p class="over clamp3">${esc(m.overview)}</p>` : ''}<div class="acts">${can ? `<button class="btn primary" type="button" data-dl>${
-    ic(retry ? 'retry' : 'down')}${retry ? 'Retry' : 'Download'}</button>` : ''}${m.status === 'downloading' ? '<a class="btn" href="#/downloads">Open Downloads</a>' : ''}
-    </div></div></div></section>${m.why ? banner('bad', 'bang', 'Last Download Failed', esc(m.why)) : ''}
-    <form data-setup novalidate><div class="sec"><h2 id="mv-setup">Setup</h2></div><div class="group" role="group" aria-labelledby="mv-setup">
-    ${sel('service', 'Service', svcs)}${field('title', 'Movie URL', { value: u.title || '', type: 'url', attrs: 'autocapitalize="off" spellcheck="false"' })}
-    ${sel('ladder', 'Quality', ladders)}${field('audio', 'Audio Languages', { value: langs('audio'), attrs: 'placeholder="en, fr"' })}
-    ${field('subtitles', 'Subtitle Languages', { value: langs('subtitles'), attrs: 'placeholder="en"' })}${tog('hold', 'Hold')}${tog('skip', 'Skip')}</div>
+    ${m.overview ? `<p class="over clamp3">${esc(m.overview)}</p>` : ''}<div class="acts">${m.status === 'downloading' ? '<a class="btn" href="#/downloads">Open Downloads</a>'
+    : retry ? act('data-dl', 'primary', 'retry', 'Retry Import') : !missing ? '' : top ? act('data-dl', 'primary', 'down', 'Download Best') + search : search}
+    </div></div></div></section>${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}${available(m)}
+    <form data-setup novalidate><div class="sec"><h2 id="mv-setup">Preferences</h2></div><div class="group" role="group" aria-labelledby="mv-setup">
+    <div class="fcell"><label for="mv-ladder">Quality</label><select class="field" id="mv-ladder" name="ladder">${
+    ladders.map(([v, l]) => `<option value="${esc(v)}" ${v === (u.ladder || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>
+    ${field('audio', 'Audio Languages', { value: langs('audio'), attrs: 'placeholder="en, fr"' })}
+    ${field('subtitles', 'Subtitle Languages', { value: langs('subtitles'), attrs: 'placeholder="en"' })}</div>
     <div class="stack"><button class="btn primary block lg">Save</button></div></form>`);
   const form = root.querySelector('form'), refuse = (after, message) => {
     root.querySelector('[data-err]')?.remove();
     after.insertAdjacentHTML('afterend', `<p class="fnote bad" data-err role="alert">${ic('alert')}${esc(message)}</p>`);
     return LATE;
   };
+  // asks the server, then draws the movie as it stands now; refused, says why after `after`
+  const ask = (button, doing, after, url, body, done, method, keep = true) => busy(button, doing, async () => {
+    let answer;
+    try { answer = await api(url, body, method); } catch (error) { return refuse(after, error.message); }
+    say(done(answer));
+    open(root, m.tmdbId, false, at, keep);
+  });
+  const get = (button, after, hit) => ask(button, retry ? 'Importing' : 'Downloading', after, `/api/movies/${m.tmdbId}/download`,
+    hit ? { service: hit.service, title: hit.title } : {}, () => retry ? `${m.title} handed to Radarr` : `${m.title} queued`);
   form.addEventListener('submit', e => {
     e.preventDefault();
-    const button = form.querySelector('.primary'), v = values(form);
-    busy(button, 'Saving', async () => {
-      try {
-        m.setup = await api(`/api/movies/${m.tmdbId}`, { ...v, hold: form.hold.checked, skip: form.skip.checked }, 'PUT');
-      } catch (error) { return refuse(button.parentElement, error.message); }
-      say('Saved');
-      open(root, m.tmdbId, false, at);
-    });
+    const button = form.querySelector('.primary');
+    ask(button, 'Saving', button.parentElement, `/api/movies/${m.tmdbId}`, values(form), () => 'Saved', 'PUT', false);
   });
-  root.querySelector('[data-dl]')?.addEventListener('click', e => busy(e.currentTarget, 'Downloading', async () => {
-    try { await api(`/api/movies/${m.tmdbId}/download`, {}); } catch (error) { return refuse(root.querySelector('.hero'), error.message); }
-    say(`${m.title} queued`);
-    open(root, m.tmdbId, false, at);
-  }));
+  root.querySelector('.hero').addEventListener('click', e => {
+    const button = e.target.closest('button');
+    if (button?.matches('[data-dl]')) get(button, e.currentTarget, retry ? null : top);
+    if (button?.matches('[data-search]')) ask(button, 'Searching', e.currentTarget, `/api/movies/${m.tmdbId}/search`, {}, ({ matches: { length } }) =>
+      length ? `Found on ${length} service${length === 1 ? '' : 's'}` : 'Not found');
+  });
+  root.querySelector('[data-found]')?.addEventListener('click', e => {
+    const button = e.target.closest('[data-get]');
+    if (button) get(button, button.closest('.group'), m.search.matches[button.dataset.get]);
+  });
 }
 let asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
-function open(root, tmdb, again, mine = turn) {  // mine: the screen's turn, not the one its Save or Download ends in
+function open(root, tmdb, again, mine = turn, keep = again) {  // mine: the screen's turn, not the one its Save or Download ends in; keep: what is typed
   const now = mine === turn ? ++asked : -1;
   return Promise.all([api('/api/movies'), state().catch(() => {})]).then(([a]) => {
     if (mine !== turn || now !== asked || !root.isConnected) return;
     const m = a.movies.find(x => x.tmdbId === +tmdb), form = root.querySelector('[data-setup]'), first = seen === null;
     seen = a.ended;
-    if (again && m && root.dataset.was === m.status + m.why) return;  // another movie's import: nothing here changed
-    const typed = again && form && { ...values(form), hold: form.hold.checked, skip: form.skip.checked };
-    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m, typed || m.setup)
+    if (again && m && root.dataset.was === stands(m)) return;  // another movie's import: nothing here changed
+    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m, keep && form ? values(form) : m.setup)
       : paint(root, failed('Movies', 'Can’t Find This Movie', 'Radarr doesn’t list it any more.'));
     if (first && last > seen) seen = last, open(root, tmdb, true);  // an import that ended as /api/movies answered, told by the stream first (#257)
   }, e => mine === turn && now === asked && !again && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
