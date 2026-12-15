@@ -672,6 +672,14 @@ class JobCoordinator:
         if (reservation := self._active_reservations.pop(batch, None)) is not None:
             reservation._active = False
 
+    def _claim_reservation_locked(self, batch: str) -> StartReservation:
+        """Issue a scoped StartReservation for ``batch``, detaching any prior handle (caller holds ``capacity_lock``)."""
+        self._adopt_reservation_locked(batch)
+        self.reserved_starts.add(batch)
+        reservation = StartReservation(self, batch)
+        self._active_reservations[batch] = reservation
+        return reservation
+
     def reserve_start(self, batch: str, limit: int | None = None) -> bool:
         cap = self.capacity_limit if limit is None else limit
         with self.capacity_lock:
@@ -679,6 +687,14 @@ class JobCoordinator:
                 return False
             self.reserved_starts.add(batch)
             return True
+
+    def reserve_start_handle(self, batch: str, limit: int | None = None) -> StartReservation | None:
+        """Reserve ``batch`` under ``capacity_lock`` and return a scoped StartReservation handle."""
+        cap = self.capacity_limit if limit is None else limit
+        with self.capacity_lock:
+            if batch in self.reserved_starts or len(self.running_jobs) + len(self.reserved_starts) >= cap:
+                return None
+            return self._claim_reservation_locked(batch)
 
     def release_reserved_start(self, batch: str) -> None:
         with self.capacity_lock:
@@ -726,20 +742,14 @@ class JobCoordinator:
             cap = self.capacity_limit if limit is None else limit
             if len(self.running_jobs) + len(self.reserved_starts) >= cap:
                 return "capacity", None
-            self.reserved_starts.add(batch)
-            reservation = StartReservation(self, batch)
-            self._active_reservations[batch] = reservation
-            return "reserved", reservation
+            return "reserved", self._claim_reservation_locked(batch)
 
     def claim_launch_slot(self, batch: str) -> StartReservation | None:
         """Atomically reserve ``batch`` for a launch pass if no worker, audio pass, or reservation exists."""
         with self.jobs_lock, self.capacity_lock:
             if batch in self.running_jobs or batch in self.audio_passes or batch in self.reserved_starts:
                 return None
-            self.reserved_starts.add(batch)
-            reservation = StartReservation(self, batch)
-            self._active_reservations[batch] = reservation
-            return reservation
+            return self._claim_reservation_locked(batch)
 
     def admit_download(
         self,
@@ -835,8 +845,7 @@ class JobCoordinator:
             with self.capacity_lock:
                 self._adopt_reservation_locked(batch)
                 if batch in self.reserved_starts:
-                    worker_reservation = StartReservation(self, batch)
-                    self._active_reservations[batch] = worker_reservation
+                    worker_reservation = self._claim_reservation_locked(batch)
 
         def run() -> None:
             try:
@@ -845,10 +854,10 @@ class JobCoordinator:
                 if worker_reservation is not None:
                     worker_reservation.release()
 
-        thread = threading.Thread(target=run, daemon=True)
         try:
+            thread = threading.Thread(target=run, daemon=True)
             thread.start()
-        except RuntimeError:
+        except Exception:
             if worker_reservation is not None:
                 worker_reservation.release()
             raise
@@ -884,10 +893,10 @@ class JobCoordinator:
                 self.reserved_starts.discard(batch)
                 self.running_jobs[batch] = worker
             self.batch_jobs[batch] = [worker]
-            thread = threading.Thread(target=target, daemon=True)
             try:
+                thread = threading.Thread(target=target, daemon=True)
                 thread.start()
-            except RuntimeError:
+            except Exception:
                 self.unregister_direct_worker(batch, store=store)
                 raise
             return thread
@@ -926,22 +935,23 @@ class JobCoordinator:
             self.batch_jobs.setdefault(batch, []).append(audio.marker)
             self.audio_passes[batch] = audio
 
-    def release_audio_pass(self, batch: str, audio: AudioPass, *, handoff: bool = False) -> bool:
-        """Release an AudioPass (caller holds ``jobs_lock``); returns True when a reservation handoff occurred."""
+    def release_audio_pass(self, batch: str, audio: AudioPass, *, handoff: bool = False) -> StartReservation | None:
+        """Release an AudioPass (caller holds ``jobs_lock``); returns the handoff StartReservation when claimed."""
         self.audio_passes.pop(batch, None)
         others = [job for job in self.batch_jobs.pop(batch, []) if job is not audio.marker]
         if others:
             self.batch_jobs[batch] = others
+        reservation: StartReservation | None = None
         with self.capacity_lock:
             if others:
                 self.running_jobs[batch] = others[-1]
             else:
                 self.running_jobs.pop(batch, None)
                 if handoff:
-                    self.reserved_starts.add(batch)
+                    reservation = self._claim_reservation_locked(batch)
         if not others and batch in self.job_order:
             self.release_slot(batch, keep_place=True)
-        return handoff and not others
+        return reservation
 
     def track_sync_thread(self, thread: threading.Thread, *, whole_sync: bool = False) -> None:
         with self.capacity_lock:

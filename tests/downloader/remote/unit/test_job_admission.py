@@ -218,6 +218,75 @@ def test_http_retry_routes_through_injected_app_engine():
     asyncio.run(exercise())
 
 
+def test_fake_engine_retry_enforces_and_assigns_caller_ownership():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from downstream.downloader.core.engine.fake import FakeEngine
+    from downstream.server import create_app
+
+    async def noop(*_args):
+        return None
+
+    async def exercise():
+        fake = FakeEngine(
+            services=[{"tag": "INJECTED", "name": "Injected"}],
+            jobs={
+                "ownerless-1": {
+                    "job_id": "ownerless-1",
+                    "service": "INJECTED",
+                    "title_id": "legacy-film",
+                    "status": "failed",
+                    "parameters": {},
+                }
+            },
+        )
+        app = create_app(
+            ui_routes=(),
+            v1_routes=(),
+            ui_middlewares=(),
+            v1_middlewares=(),
+            ui_security_headers=noop,
+            serve_cfg={"users": {"owner-a": {"server_cdm": True}, "owner-b": {"server_cdm": True}}},
+            no_key=False,
+            enable_docs=False,
+            engine=fake,
+        )
+        headers_a = {"X-Secret-Key": "owner-a"}
+        headers_b = {"X-Secret-Key": "owner-b"}
+        async with TestClient(TestServer(app)) as client:
+            started = await client.post(
+                "/api/download",
+                json={"service": "INJECTED", "title_id": "film"},
+                headers=headers_a,
+            )
+            assert started.status == 202
+            job_id = (await started.json())["job_id"]
+            assert fake._jobs.jobs[job_id]["owner_key"] == "owner-a"
+
+            cancelled = await client.delete(f"/api/download/jobs/{job_id}", headers=headers_a)
+            assert cancelled.status == 200
+
+            wrong_owner = await client.post(f"/api/download/jobs/{job_id}/retry", json={}, headers=headers_b)
+            assert wrong_owner.status == 404
+            assert (await wrong_owner.json())["error_code"] == APIErrorCode.JOB_NOT_FOUND.value
+
+            right_owner = await client.post(f"/api/download/jobs/{job_id}/retry", json={}, headers=headers_a)
+            assert right_owner.status == 202
+            retried_id = (await right_owner.json())["job_id"]
+            assert fake._jobs.jobs[retried_id]["owner_key"] == "owner-a"
+
+            claimed = await client.post("/api/download/jobs/ownerless-1/retry", json={}, headers=headers_a)
+            assert claimed.status == 202
+            claimed_id = (await claimed.json())["job_id"]
+            assert fake._jobs.jobs[claimed_id]["owner_key"] == "owner-a"
+
+            other_retry = await client.post(f"/api/download/jobs/{claimed_id}/retry", json={}, headers=headers_b)
+            assert other_retry.status == 404
+            assert (await other_retry.json())["error_code"] == APIErrorCode.JOB_NOT_FOUND.value
+
+    asyncio.run(exercise())
+
+
 def test_embedded_engine_jobs_retry_enforces_status_ownership_and_current_defaults(server, monkeypatch):
     from datetime import datetime
 

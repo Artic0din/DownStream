@@ -968,6 +968,44 @@ def test_options_resolve_dl_params_and_merge_flag_layers():
         [{"--range-priority": "", "--sub-track-name-template": {"clear": True}}],
     ) == {"range_priority": ["DV", "HDR10"], "subtitle_track_name_template": ""}
 
+    # YAML proxy filter drops empty/bool/redacted/missing-host/bad-port URLs while preserving valid selectors & URLs.
+    for bad_proxy in (
+        None,
+        False,
+        True,
+        "",
+        "   ",
+        "http://***@masked:3128",
+        "http://:8080",
+        "http://p:bad",
+        "http://p:70000",
+    ):
+        assert options.is_unusable_yaml_proxy(bad_proxy) is True
+    for ok_proxy in (
+        "http://proxy.test:8080",
+        "socks5h://u:p@proxy.test:1080",
+        "controld://abc123",
+        "nordvpn:fr",
+        "us",
+        "tunnel:home",
+    ):
+        assert options.is_unusable_yaml_proxy(ok_proxy) is False
+
+    # Service-level YAML proxy: False clears inherited proxy without clobbering inherited no_proxy: True.
+    assert options.resolve_dl_params(
+        {"proxy": "http://global:8080", "no_proxy": True, "RTLP": {"proxy": False}},
+        "RTLP",
+        [],
+    ) == {"no_proxy": True}
+    assert (
+        options.resolve_dl_params(
+            {"proxy": "http://global:8080", "RTLP": {"proxy": False}},
+            "RTLP",
+            [],
+        )
+        == {}
+    )
+
 
 def test_relay_services_cache_and_invalidation(monkeypatch):
     import asyncio

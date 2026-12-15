@@ -20519,6 +20519,41 @@ def test_resume_reclaims_slot_after_thread_start_failure_or_unadopted_worker(tmp
     asyncio.run(drive())
 
 
+def test_launch_audio_fallback_cleanup_preserves_newer_reservation_after_handoff(tmp_path, monkeypatch):
+    from downstream.web import jobs
+    from downstream.web.coordinator import AudioPass
+
+    web = review_download_setup(tmp_path, monkeypatch)
+    coord = web.sonarr_sync.COORDINATOR
+    batch = "20261021-121244-audio1"
+    audio = AudioPass(lambda: None)
+    with coord.jobs_lock:
+        coord.register_audio_pass(batch, audio)
+        handoff_slot = coord.release_audio_pass(batch, audio, handoff=True)
+    assert handoff_slot is not None and batch in coord.reserved_starts
+
+    def fake_run_sync(ids, **kw):
+        # Worker adopted and released handoff_slot, then a newer resume reserved the same batch before returning Refused.
+        coord.release_reserved_start(batch)
+        assert coord.claim_launch_slot(batch) is not None
+        return jobs.ADMISSION_CAPACITY_REFUSAL
+
+    monkeypatch.setattr(web, "run_sync", fake_run_sync)
+    with pytest.raises(web.web.HTTPException):
+        web.launch_audio_fallback(batch, [1], audio="en", reserved=handoff_slot, coordinator=coord)
+
+    assert batch in coord.reserved_starts
+    coord.release_reserved_start(batch)
+
+    # Without an external replacement, a refused audio fallback releases its own handoff handle cleanly.
+    plain_slot = coord.claim_launch_slot(batch)
+    assert plain_slot is not None
+    monkeypatch.setattr(web, "run_sync", lambda ids, **kw: jobs.ADMISSION_CAPACITY_REFUSAL)
+    with pytest.raises(web.web.HTTPException):
+        web.launch_audio_fallback(batch, [1], audio="en", reserved=plain_slot, coordinator=coord)
+    assert batch not in coord.reserved_starts
+
+
 def test_audio_add_retained_attempt_pauses_when_library_file_unavailable(tmp_path, monkeypatch):
     from pathlib import Path
     from downstream.web import jobs

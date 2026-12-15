@@ -9586,6 +9586,34 @@ def test_per_run_proxy_overrides_yaml_no_proxy_for_lookup_and_download(tmp_path,
     assert asked == [{"proxy": "nordvpn:fr"}, {"proxy": "nordvpn:fr"}]
 
 
+def test_instance_config_and_retry_clear_preserve_series_no_proxy(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    sync.set_engine(fake.sync())
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {
+            111: {
+                "service": "RTLP",
+                "title": "show-1",
+                "options": {"--no-proxy": True},
+                "sonarrs": {"sonarr-4k": {"options": {"--proxy": "http://inst.test:8080"}}},
+            }
+        },
+    }
+    inst_cfg = sync.instance_config({"name": "sonarr-4k"}, config)
+    inst_show = inst_cfg["series"][111]
+    assert sync.serve_params(inst_show, inst_cfg)["proxy"] == "http://inst.test:8080"
+    assert "no_proxy" not in sync.download_request(inst_show, inst_cfg, "S02E05", tmp_path / "ep")
+
+    retried = sync.with_options(inst_show, {"options": {"--proxy": ""}})
+    assert sync.serve_params(retried, inst_cfg) == {"no_proxy": True}
+    req = sync.download_request(retried, inst_cfg, "S02E05", tmp_path / "ep")
+    assert req.get("no_proxy") is True
+    assert "proxy" not in req
+
+
 def test_a_retry_goes_before_the_episodes_still_to_come(tmp_path, monkeypatch):
     # In its job, a retried episode is next; on its own, it gets the first slot free, the job running lending its own
     import threading, time
@@ -13091,6 +13119,99 @@ def test_sonarr_explicit_part_selection_imports_one_file(tmp_path, monkeypatch, 
     cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
     assert len(cards) == 1
     assert cards[0]["outcome"] == "downloaded"
+
+
+@responses.activate
+def test_sonarr_resumed_fallback_explicit_part_imports_without_deleting(tmp_path, monkeypatch):
+    from downstream.web import jobs
+
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    show = {
+        "service": "RTLP",
+        "title": "show-1",
+        "parts": 2,
+        "fallback": {"service": "DSNP", "title": "fallback-1", "episode_map": {"S02E05": "S02E05.1"}},
+    }
+    config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
+    store = sync.job_store()
+    item = jobs.episode_item(None, ep["id"])
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
+    store.start_child_attempt(batch, item.id, "attempt-1")
+
+    out = sync.episode_folder(ep)
+
+    def observe(job_id, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / "Show.S02E05.Part.1.mkv"
+        path.touch()
+        return {
+            "status": "completed",
+            "service": "DSNP",
+            "parameters": {"wanted": ["S02E05.1"], "output_dir": str(out)},
+            "output_files": [str(path)],
+        }
+
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("jobs.get", observe)
+    sync.set_engine(fake.sync())
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
+
+    assert len(commands()) == 1
+    assert store.get_job(batch).state == "completed"
+    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    assert len(cards) == 1
+    assert cards[0]["outcome"] == "downloaded"
+
+
+@responses.activate
+def test_sonarr_multipart_failed_partial_download_clears_folder_for_retry(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    for fn in ("notify_series", "notify", "wrong_number", "note_upgrade", "after_download"):
+        monkeypatch.setattr(sync, fn, lambda *a, **kw: None)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **kw: "")
+    monkeypatch.setattr(sync.subprocess, "run", fake_tools([], None, {}))
+
+    ep = episode(111, 2, 5)
+    config = {
+        "defaults": {},
+        "service_defaults": {},
+        "series": {111: {"service": "RTLP", "title": "show-1", "parts": 2}},
+    }
+    out = sync.episode_folder(ep)
+    attempts = {"n": 0}
+
+    def run_attempt(payload, run=None):
+        attempts["n"] += 1
+        out.mkdir(parents=True, exist_ok=True)
+        p1 = out / "Show.S02E05.Part.1.mkv"
+        p1.touch()
+        if attempts["n"] == 1:
+            raise sync.JobFailed("Part 2 failed", "failed", "Part 2 failed")
+        p2 = out / "Show.S02E05.Part.2.mkv"
+        p2.touch()
+        return [str(p1), str(p2)]
+
+    monkeypatch.setattr(sync, "run_job_retrying", run_attempt)
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual")
+    assert not out.exists()
+    first_card = json.loads(next(sync.RUNS_DIR.glob("*.json")).read_text())
+    assert first_card["outcome"] == "failed"
+
+    sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual")
+    assert attempts["n"] == 2
+    assert len(commands()) == 1
 
 
 def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):

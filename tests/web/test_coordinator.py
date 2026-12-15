@@ -2271,3 +2271,46 @@ def test_start_sync_worker_cleanup_does_not_clear_newer_reservation(tmp_path: Pa
     assert batch in coord.reserved_starts
     second_slot.release()
     assert batch not in coord.reserved_starts
+
+
+def test_thread_constructor_failure_and_audio_handoff_handle_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from downstream.web.coordinator import AudioPass
+
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine(), capacity_limit=2)
+
+    class BrokenThreadInit:
+        def __init__(self, *args, **kwargs):
+            raise ValueError("thread init failed")
+
+    # Sync and direct worker launchers roll back when Thread() construction itself raises.
+    status, slot = coord.claim_resume_slot("batch-init")
+    assert status == "reserved" and slot is not None
+    with monkeypatch.context() as patch:
+        patch.setattr("downstream.web.coordinator.threading.Thread", BrokenThreadInit)
+        with slot, pytest.raises(ValueError, match="thread init failed"):
+            coord.start_sync_worker("batch-init", lambda: None)
+        assert "batch-init" not in coord.reserved_starts
+
+        req = jobs.DirectDownloadRequest("NF", "title-init", (jobs.DirectItemRequest("item-1", None, "Film"),))
+        direct_batch = coord.job_store().admit(req.to_normalized_request(tmp_path)).job_id
+        worker = {"kind": "direct", "episodes": [], "stubs": {}, "closed": False}
+        with pytest.raises(ValueError, match="thread init failed"):
+            coord.start_direct_worker(direct_batch, worker, lambda: None)
+        assert direct_batch not in coord.running_jobs
+        assert direct_batch not in coord.batch_jobs
+        assert direct_batch not in coord.reserved_starts
+
+    # Audio handoff returns a scoped reservation handle whose late release preserves a newer reservation.
+    audio = AudioPass(lambda: None)
+    with coord.jobs_lock:
+        coord.register_audio_pass("batch-audio", audio)
+        handoff_slot = coord.release_audio_pass("batch-audio", audio, handoff=True)
+    assert handoff_slot is not None and "batch-audio" in coord.reserved_starts
+    with handoff_slot:
+        # Simulate adopting via release_reserved_start then a brand-new reservation arriving for the same batch.
+        coord.release_reserved_start("batch-audio")
+        newer_slot = coord.claim_launch_slot("batch-audio")
+        assert newer_slot is not None
+    assert "batch-audio" in coord.reserved_starts
+    newer_slot.release()
+    assert "batch-audio" not in coord.reserved_starts

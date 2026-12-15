@@ -1152,13 +1152,33 @@ def with_job_options(show: dict, batch: str | None, *, coordinator: JobCoordinat
     return with_options(show, current_coordinator(coordinator).get_job_options(batch))
 
 
+def _show_option_layers(show: Mapping[str, object]) -> tuple[Mapping[str, object] | None, ...]:
+    """Return preserved ordered flag layers when ``show['options']`` matches its merged snapshot."""
+    if isinstance(layers := show.get("_option_layers"), tuple) and show.get("options") == show.get(
+        "_option_layers_merged"
+    ):
+        return layers
+    raw = show.get("options")
+    return (raw if isinstance(raw, Mapping) else None,)
+
+
 def with_options(show: dict, extra: dict | None) -> dict:
     """The series with these options over its own: {"options", "service_options"} (false or "" turns one off)."""
     if not extra:
         return show
+    if extra_opts := extra.get("options"):
+        layers = (*_show_option_layers(show), extra_opts)
+        merged_opts = options.merge_flag_layers(*layers, clear_opposite_proxy=True)
+        option_fields: dict[str, object] = {
+            "options": merged_opts,
+            "_option_layers": layers,
+            "_option_layers_merged": merged_opts,
+        }
+    else:
+        option_fields = {}
     return {
         **show,
-        "options": options.merge_flag_layers(show.get("options"), extra.get("options"), clear_opposite_proxy=True),
+        **option_fields,
         "service_options": {
             **(show.get("service_options") or {}),
             **(extra.get("service_options") or {}),
@@ -3964,6 +3984,22 @@ def follow_job(
             run.card.pop("effective_no_mux", None)
         if isinstance(params, dict) and isinstance(params.get("output_dir"), str) and params["output_dir"]:
             run.card["reported_output_dir"] = params["output_dir"]
+        wanted = params.get("wanted") if isinstance(params, dict) else None
+        if isinstance(wanted, (list, tuple)):
+            reported_wanted = [w for w in wanted if isinstance(w, str) and w]
+        elif isinstance(wanted, str) and wanted.strip():
+            reported_wanted = [wanted.strip()]
+        else:
+            reported_wanted = []
+        if reported_wanted:
+            run.card["reported_wanted"] = reported_wanted
+        else:
+            run.card.pop("reported_wanted", None)
+        reported_service = job.get("service")
+        if isinstance(reported_service, str) and reported_service:
+            run.card["reported_service"] = reported_service
+        else:
+            run.card.pop("reported_service", None)
     if run and (made := codec_in(" ".join(Path(f).name for f in files))):  # the codec it came in, over the one asked
         run.card["tracks"] = [
             {
@@ -4812,7 +4848,8 @@ def stacked(show: dict, config: dict) -> tuple[dict, dict]:
     dl = options.merge_flag_layers(
         config.get("defaults"),
         service.get("options"),
-        show.get("options"),
+        *_show_option_layers(show),
+        clear_opposite_proxy=True,
     )
     own = {
         **(service.get("service_options") or {}),
@@ -4992,7 +5029,7 @@ def sign_in_params(show: dict, config: dict, engine: SyncEngine | None = None) -
     return options.resolve_dl_params(
         dl_config,
         show["service"],
-        (config.get("defaults"), service_opts, show.get("options")),
+        (config.get("defaults"), service_opts, *_show_option_layers(show)),
         allowed=("profile", "proxy", "no_proxy", "remote", "server"),
         yaml_allowed=("profile", "proxy", "no_proxy"),
     )
@@ -5191,7 +5228,7 @@ def download_request(
     request = options.resolve_dl_params(
         raw_dl if isinstance(raw_dl, Mapping) else {},
         show["service"],
-        (config.get("defaults"), service_opts, show.get("options")),
+        (config.get("defaults"), service_opts, *_show_option_layers(show)),
         drop_yaml_keys=("skip_existing",),
     )
     if int(show.get("parts") or 0) > 1:
@@ -7707,18 +7744,19 @@ def instance_config(inst: dict, config: dict) -> dict:
         v: dict,
     ) -> dict:  # options (dl and the service's) the series adds for that Sonarr's copies only
         per = (v.get("sonarrs") or {}).get(inst["name"]) or {}
+        extra_layers: dict[str, object] = {}
+        if per_opts := per.get("options"):
+            layers = (*_show_option_layers(v), per_opts)
+            merged_opts = options.merge_flag_layers(*layers, clear_opposite_proxy=True)
+            extra_layers["options"] = merged_opts
+            extra_layers["_option_layers"] = layers
+            extra_layers["_option_layers_merged"] = merged_opts
+        if per.get("service_options"):
+            extra_layers["service_options"] = {**(v.get("service_options") or {}), **per["service_options"]}
         return {
             **v,
             **own,
-            **{
-                level: (
-                    options.merge_flag_layers(v.get(level), per[level], clear_opposite_proxy=True)
-                    if level == "options"
-                    else {**(v.get(level) or {}), **per[level]}
-                )
-                for level in ("options", "service_options")
-                if per.get(level)
-            },
+            **extra_layers,
         }
 
     return {
@@ -9592,8 +9630,30 @@ def _run_episodes_in_context(
                     )
                     outcome = resume_durable_attempt(run, batch, durable, existing_backend)
                     if outcome == "downloaded":
+                        reported_wanted = run.card.get("reported_wanted")
+                        resumed_selector = (
+                            reported_wanted[0]
+                            if isinstance(reported_wanted, list) and reported_wanted
+                            else service_sxxeyy
+                        )
+                        reported_service = run.card.get("reported_service")
+                        if (
+                            isinstance(reported_service, str)
+                            and reported_service
+                            and reported_service != show.get("service")
+                            and (alt := fallback_show(show))
+                            and alt.get("service") == reported_service
+                        ):
+                            resumed_show = alt
+                        else:
+                            resumed_show = show
+                        resumed_service = (
+                            reported_service
+                            if isinstance(reported_service, str) and reported_service
+                            else resumed_show["service"]
+                        )
                         output_state = inspect_episode_output(
-                            show, service_sxxeyy, out, run.card.get("already_present")
+                            resumed_show, resumed_selector, out, run.card.get("already_present")
                         )
                         if output_state.status == "complete":
                             finish(run, ep, show, out, label, sxxeyy)
@@ -9609,11 +9669,11 @@ def _run_episodes_in_context(
                             if output_state.status == "incomplete":
                                 run.say(
                                     f"{label}: {output_state.found_parts} of {output_state.expected_parts} "
-                                    f"parts on {show['service']}, waiting for the rest"
+                                    f"parts on {resumed_service}, waiting for the rest"
                                 )
                             shutil.rmtree(out, ignore_errors=True)
-                            run.say(f"{label}: not on {show['service']} yet{output_state.missing_suffix}")
-                            run.finish("unavailable", f"Not on {show['service']} yet{output_state.missing_suffix}")
+                            run.say(f"{label}: not on {resumed_service} yet{output_state.missing_suffix}")
+                            run.finish("unavailable", f"Not on {resumed_service} yet{output_state.missing_suffix}")
                     if outcome != "submit":
                         continue
                     if out.exists() and not videos_in(out):
@@ -10020,6 +10080,17 @@ def _run_episodes_in_context(
                     run.finish("stopped")
                     continue
 
+                # A series whose episodes come in parts: one part out of two is not the episode.
+                # Nothing is imported, and it is tried again like an episode not out yet.
+                output_state = inspect_episode_output(asked_from, service_sxxeyy, out, run.card.get("already_present"))
+                if output_state.status == "incomplete":
+                    if not error:
+                        run.say(
+                            f"{label}: {output_state.found_parts} of {output_state.expected_parts} "
+                            f"parts on {asked_from['service']}, waiting for the rest"
+                        )
+                    shutil.rmtree(out, ignore_errors=True)
+
                 if error and any(PART.search(f.name) for f in videos_in(out)):
                     # some parts came, the rest failed: never imported as the whole episode, kept aside
                     with counted:
@@ -10051,15 +10122,7 @@ def _run_episodes_in_context(
                     )
                     continue
 
-                # A series whose episodes come in parts: one part out of two is not the episode.
-                # Nothing is imported, and it is tried again like an episode not out yet.
-                output_state = inspect_episode_output(show, service_sxxeyy, out, run.card.get("already_present"))
                 if output_state.status != "complete":
-                    if output_state.status == "incomplete" and not error:
-                        run.say(
-                            f"{label}: {output_state.found_parts} of {output_state.expected_parts} "
-                            f"parts on {show['service']}, waiting for the rest"
-                        )
                     shutil.rmtree(out, ignore_errors=True)
                     if error:
                         with counted:
@@ -10120,8 +10183,8 @@ def _run_episodes_in_context(
                         )
                     else:
                         missing = output_state.missing_suffix
-                        run.say(f"{label}: not on {show['service']} yet{missing}")
-                        run.finish("unavailable", f"Not on {show['service']} yet{missing}")
+                        run.say(f"{label}: not on {asked_from['service']} yet{missing}")
+                        run.finish("unavailable", f"Not on {asked_from['service']} yet{missing}")
                         if not instance():
                             note_availability(ep, out, False, datetime.now(timezone.utc))
                         aired = ep.get("airDateUtc")
@@ -10137,7 +10200,7 @@ def _run_episodes_in_context(
                                 settings,
                                 "warning",
                                 f"Still unavailable: {label}",
-                                f"Aired {aired[:10]}, still not on {show['service']}{missing}.",
+                                f"Aired {aired[:10]}, still not on {asked_from['service']}{missing}.",
                                 batch=batch,
                                 details=episode_details(ep, show),
                             )

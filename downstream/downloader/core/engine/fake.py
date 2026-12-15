@@ -229,6 +229,7 @@ class FakeJobs:
             "status": "queued",
             "created_time": created,
             "parameters": dict(options or {}),
+            "owner_key": policy.owner_key if policy is not None else "anonymous",
         }
         return JobStarted(job_id=job_id, status="queued", created_time=created)
 
@@ -332,7 +333,8 @@ class FakeJobs:
         if job_id not in self.jobs:
             raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
         job = self.jobs[job_id]
-        if policy is not None and job.get("owner_key") is not None and job["owner_key"] != policy.owner_key:
+        effective_owner = policy.owner_key if policy is not None else "anonymous"
+        if job.get("owner_key") is not None and job["owner_key"] != effective_owner:
             raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
         if job.get("status") not in ("completed", "failed", "cancelled"):
             raise EngineError(
@@ -343,17 +345,15 @@ class FakeJobs:
         self._seq += 1
         new_id = f"fake-job-{self._seq}"
         created = datetime.now(UTC).isoformat()
-        retried: dict[str, Any] = {
+        self.jobs[new_id] = {
             "job_id": new_id,
             "service": job["service"],
             "title_id": job["title_id"],
             "status": "queued",
             "created_time": created,
             "parameters": dict(job.get("parameters") or {}),
+            "owner_key": effective_owner,
         }
-        if "owner_key" in job:
-            retried["owner_key"] = job["owner_key"]
-        self.jobs[new_id] = retried
         return JobStarted(job_id=new_id, status="queued", created_time=created)
 
 

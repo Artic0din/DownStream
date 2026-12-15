@@ -111,9 +111,21 @@ _PROXY_PARAM_PAIRS: tuple[tuple[str, str], ...] = (
 
 
 def is_unusable_yaml_proxy(value: object) -> bool:
-    """A redacted (``http://***@host``) or malformed YAML proxy cannot be sent as a literal proxy argument."""
+    """A redacted (``http://***@host``), disabled, or malformed YAML proxy cannot be sent as a literal proxy."""
+    if value is None or isinstance(value, bool):
+        return True
+    text = str(value).strip()
+    if not text:
+        return True
     try:
-        return urlparse(str(value)).username == "***"
+        parsed = urlparse(text)
+        if parsed.username == "***":
+            return True
+        if "://" in text:
+            _ = parsed.port
+            if not parsed.hostname:
+                return True
+        return False
     except ValueError:
         return True
 
@@ -132,19 +144,26 @@ def merge_flag_layers(
 ) -> dict[str, object]:
     """Merge web ``{--flag: value}`` layers lowest-to-highest, dropping legacy blanks on explicit-empty options."""
     merged: dict[str, object] = {}
-    for index, layer in enumerate(layers):
+    winners: dict[str, str | None] = {val_flag: None for val_flag, _ in _PROXY_FLAG_PAIRS}
+    for layer in layers:
         if not isinstance(layer, Mapping):
             continue
         cleaned = drop_legacy_explicit_empty_blanks(layer)
-        if clear_opposite_proxy and index > 0:
-            for val_flag, off_flag in _PROXY_FLAG_PAIRS:
-                has_val = _has_text_value(cleaned.get(val_flag))
-                has_off = _is_enabled_flag(cleaned.get(off_flag))
-                if has_val and not has_off:
-                    merged.pop(off_flag, None)
-                elif has_off and not has_val:
-                    merged.pop(val_flag, None)
+        for val_flag, off_flag in _PROXY_FLAG_PAIRS:
+            has_val = _has_text_value(cleaned.get(val_flag))
+            has_off = _is_enabled_flag(cleaned.get(off_flag))
+            if has_off:
+                winners[val_flag] = "off"
+            elif has_val:
+                winners[val_flag] = "value"
         merged.update(cleaned)
+    if clear_opposite_proxy:
+        for val_flag, off_flag in _PROXY_FLAG_PAIRS:
+            if _has_text_value(merged.get(val_flag)) and _is_enabled_flag(merged.get(off_flag)):
+                if winners[val_flag] == "value":
+                    merged.pop(off_flag, None)
+                else:
+                    merged.pop(val_flag, None)
     return merged
 
 
@@ -193,7 +212,7 @@ def resolve_dl_params(
                     k in kinds
                     and (yaml_keys is None or k in yaml_keys)
                     and k not in drop_yaml
-                    and k not in converted
+                    and (k not in converted or converted[k] is False)
                     and v in (None, False, "")
                 ):
                     params.pop(k, None)
