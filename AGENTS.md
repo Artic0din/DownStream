@@ -18,3 +18,17 @@ Stan Android TV service discovery or device-pairing QR: read `docs/reference/sta
 - `uv run pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py tests/test_backup_secret_redaction.py tests/test_unified_in_process_runtime.py tests/test_container_packaging.py -q`
 - `uv run pytest -c pyproject.toml tests/downloader -m "process" -q`
 - `uv run pytest -c pyproject.toml -p no:asyncio -p no:aiohttp -n 2 --dist loadfile -o "pythonpath=. tests/web/beta" tests/web/beta -q`
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues (`Artic0din/DownStream`) via `gh`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five canonical triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.

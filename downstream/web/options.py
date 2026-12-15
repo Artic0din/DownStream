@@ -138,6 +138,50 @@ def _is_enabled_flag(value: object) -> bool:
     return bool(convert(value, "flag")) if value not in (None, False, "") else False
 
 
+def item_option_layers(item: Mapping[str, object] | None) -> tuple[Mapping[str, object], ...]:
+    """Return preserved ordered flag layers when ``item['options']`` matches its merged snapshot."""
+    if not isinstance(item, Mapping):
+        return ()
+    raw_layers = item.get("_option_layers")
+    if isinstance(raw_layers, tuple) and item.get("options") == item.get("_option_layers_merged"):
+        return tuple(layer for layer in raw_layers if isinstance(layer, Mapping) and layer)
+    raw = item.get("options")
+    return (raw,) if isinstance(raw, Mapping) and raw else ()
+
+
+def config_flag_layers(
+    config: Mapping[str, object] | None,
+    service: str,
+    item: Mapping[str, object] | None = None,
+) -> tuple[Mapping[str, object] | None, ...]:
+    """Ordered web flag layers for ``service`` and ``item``: defaults, service_defaults, then item layers."""
+    defaults = config.get("defaults") if isinstance(config, Mapping) else None
+    raw_service_defaults = config.get("service_defaults") if isinstance(config, Mapping) else None
+    service_entry = raw_service_defaults.get(service) if isinstance(raw_service_defaults, Mapping) and service else None
+    service_opts = service_entry.get("options") if isinstance(service_entry, Mapping) else None
+    return (
+        defaults if isinstance(defaults, Mapping) else None,
+        service_opts if isinstance(service_opts, Mapping) else None,
+        *item_option_layers(item),
+    )
+
+
+def config_service_options(
+    config: Mapping[str, object] | None,
+    service: str,
+    item: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Merged service-specific options for ``service`` and ``item`` (item overrides service_defaults)."""
+    raw_service_defaults = config.get("service_defaults") if isinstance(config, Mapping) else None
+    service_entry = raw_service_defaults.get(service) if isinstance(raw_service_defaults, Mapping) and service else None
+    svc_opts = service_entry.get("service_options") if isinstance(service_entry, Mapping) else None
+    item_opts = item.get("service_options") if isinstance(item, Mapping) else None
+    return {
+        **(dict(svc_opts) if isinstance(svc_opts, Mapping) else {}),
+        **(dict(item_opts) if isinstance(item_opts, Mapping) else {}),
+    }
+
+
 def merge_flag_layers(
     *layers: Mapping[str, object] | None,
     clear_opposite_proxy: bool = False,

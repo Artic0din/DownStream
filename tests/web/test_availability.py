@@ -115,28 +115,48 @@ def test_configured_services_filters_auth_cookies_geofence_search_and_orders_by_
         {"tag": "STALE_ATTACHED", "name": "Stale Attached", "has_search": True, "auth_methods": ["cookies"]},
         {"tag": "EXPIRED_ONLY", "name": "Expired", "has_search": True, "auth_methods": ["cookies"]},
         {"tag": "UNREADABLE_ONLY", "name": "Unreadable", "has_search": True, "auth_methods": ["cookies"]},
+        {"tag": "EMPTY_COOKIE", "name": "Empty Cookie", "has_search": True, "auth_methods": ["cookies"]},
+        {"tag": "SESSION_COOKIE", "name": "Session Cookie", "has_search": True, "auth_methods": ["cookies"]},
+        {"tag": "CRED_PROFILE", "name": "Cred Profile", "has_search": True, "auth_methods": ["credentials"]},
+        {"tag": "EMPTY_PROFILE", "name": "Empty Profile", "has_search": True, "auth_methods": ["credentials"]},
+        {"tag": "GEOBLOCKED", "name": "Geo Blocked", "has_search": True, "auth_methods": [], "geoblock": ["AU"]},
     ]
     config = {
         "settings": {"service_priority": ["ATVP", "PMTP", "BINGE", "STAN"]},
         "service_defaults": {"DSNP": {"options": {"--workers": 2}}},
     }
     cookie_files = {
-        "ATVP": [{"profile": "default", "expired": False, "unreadable": False}],
-        "EXPIRED_ONLY": [{"profile": "default", "expired": True, "unreadable": False}],
-        "UNREADABLE_ONLY": [{"profile": "default", "expired": False, "unreadable": True}],
-        "NOSEARCH": [{"profile": "default", "expired": False, "unreadable": False}],
-        "STALE_UNATTACHED": [{"profile": "default", "expired": False, "unreadable": False}],
+        "ATVP": [{"profile": "default", "expired": False, "unreadable": False, "expires": 2500000000, "session": 0}],
+        "EXPIRED_ONLY": [{"profile": "default", "expired": True, "unreadable": False, "expires": 100, "session": 0}],
+        "UNREADABLE_ONLY": [
+            {"profile": "default", "expired": False, "unreadable": True, "expires": None, "session": 0}
+        ],
+        "EMPTY_COOKIE": [{"profile": "default", "expired": False, "unreadable": False, "expires": None, "session": 0}],
+        "SESSION_COOKIE": [
+            {"profile": "default", "expired": False, "unreadable": False, "expires": None, "session": 1}
+        ],
+        "NOSEARCH": [
+            {"profile": "default", "expired": False, "unreadable": False, "expires": 2500000000, "session": 0}
+        ],
+        "STALE_UNATTACHED": [
+            {"profile": "default", "expired": False, "unreadable": False, "expires": 2500000000, "session": 0}
+        ],
     }
     auth_status = {
         "PMTP": {"state": "validated", "needs_user_action": False},
         "STALE_UNATTACHED": {"state": "needs_user_action", "needs_user_action": True},
         "STALE_ATTACHED": {"state": "needs_user_action", "needs_user_action": True},
     }
+    auth_profiles = {
+        "CRED_PROFILE": ["default"],
+        "EMPTY_PROFILE": [],
+    }
 
     selected = availability.configured_services(
         all_services,
         config=config,
         cookie_files=cookie_files,
+        auth_profiles=auth_profiles,
         auth_status=auth_status,
         used_services=["BINGE"],
         country="au",
@@ -152,13 +172,26 @@ def test_configured_services_filters_auth_cookies_geofence_search_and_orders_by_
         "STAN",
         "IVIEW",
         "ATTACHED_NOSEARCH",
+        "CRED_PROFILE",
         "DSNP",
         "FREE",
+        "SESSION_COOKIE",
         "STALE_ATTACHED",
     ]
-    # Excluded: NF (no auth/cookies/defaults/use), BBC (geofence GB != AU), NOSEARCH (has_search=False & unattached),
-    # STALE_UNATTACHED (needs_user_action & unattached), EXPIRED_ONLY & UNREADABLE_ONLY (no usable cookie).
-    for excluded in ("NF", "BBC", "NOSEARCH", "STALE_UNATTACHED", "EXPIRED_ONLY", "UNREADABLE_ONLY"):
+    # Excluded: NF (no auth/cookies/defaults/use), BBC (geofence GB != AU), GEOBLOCKED (geoblock AU == AU),
+    # NOSEARCH (has_search=False & unattached), STALE_UNATTACHED (needs_user_action & unattached),
+    # EXPIRED_ONLY, UNREADABLE_ONLY, EMPTY_COOKIE (no usable login/session cookie), EMPTY_PROFILE (no profiles).
+    for excluded in (
+        "NF",
+        "BBC",
+        "GEOBLOCKED",
+        "NOSEARCH",
+        "STALE_UNATTACHED",
+        "EXPIRED_ONLY",
+        "UNREADABLE_ONLY",
+        "EMPTY_COOKIE",
+        "EMPTY_PROFILE",
+    ):
         assert excluded not in tags
 
     by_tag = {s["tag"]: s for s in selected}
@@ -2155,3 +2188,91 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         migrated = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
         assert set(migrated["service_signatures"]) == {"ATVP", "BINGE", "PMTP", "STAN"}
         assert all(row.get("probed_at") for row in migrated["services"])
+
+
+async def test_availability_endpoint_honors_geoblock_auth_profiles_and_cookie_validity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    password = secrets.token_hex(12)
+    web_mod.write_config(
+        {
+            **web_mod.read_config(),
+            "auth": {
+                "password": web_mod.hash_password(password),
+                "secret": "avail-elig-secret",
+            },
+            "settings": {
+                **web_mod.read_config()["settings"],
+                "country": "AU",
+            },
+            "series": {},
+        }
+    )
+
+    cookies_dir = tmp_path / "cookies"
+    cookies_dir.mkdir(parents=True, exist_ok=True)
+    # Tracking-only cookie has no real login/session cookie and must not qualify NOISE.
+    (cookies_dir / "NOISE.txt").write_text(
+        "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t2500000000\t_ga\tGA1.2.1\n",
+        encoding="utf-8",
+    )
+    # Valid session cookie (expires=0) qualifies SESS.
+    (cookies_dir / "SESS.txt").write_text(
+        "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsession_id\tabc\n",
+        encoding="utf-8",
+    )
+
+    fake = FakeEngine(
+        paths=EnginePaths(
+            cookies=cookies_dir,
+            cache=tmp_path / "cache",
+            config=tmp_path / "dl_config",
+            downloads=tmp_path / "downloads",
+            temp=tmp_path / "temp",
+            wvds=tmp_path / "WVDs",
+            prds=tmp_path / "PRDs",
+        ),
+        services=[
+            {"tag": "CRED", "url": "https://cred.example", "has_search": True, "auth_methods": ["credentials"]},
+            {"tag": "SESS", "url": "https://sess.example", "has_search": True, "auth_methods": ["cookies"]},
+            {"tag": "NOISE", "url": "https://noise.example", "has_search": True, "auth_methods": ["cookies"]},
+            {
+                "tag": "BLOCKED",
+                "url": "https://blocked.example",
+                "has_search": True,
+                "auth_methods": [],
+                "geoblock": ["AU"],
+            },
+            {
+                "tag": "OPEN",
+                "url": "https://open.example",
+                "has_search": True,
+                "auth_methods": [],
+                "geofence": ["AU"],
+            },
+        ],
+    )
+    fake.auth.profiles = {"CRED": ["default"]}
+    monkeypatch.setattr(
+        web_mod,
+        "sonarr_series",
+        lambda: [{"id": 10, "tvdbId": 349422, "title": "FBI", "year": 2018}],
+    )
+
+    app = web_mod.build_app(
+        engine=fake,
+        serve_cfg={"api_secret": "dl-secret-elig"},
+        enable_docs=False,
+        enable_dashboard=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+
+    async with TestClient(TestServer(app)) as client:
+        r_login = await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        assert r_login.status == 200
+        resp = await client.get("/api/series/349422/availability")
+        assert resp.status == 200
+        data = await resp.json()
+        assert data["configured_services"] == ["CRED", "OPEN", "SESS"]

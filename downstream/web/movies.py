@@ -30,6 +30,7 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -38,7 +39,7 @@ import requests
 
 from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
-from downstream.web import cookies, jobs, options, quality, radarr
+from downstream.web import eligibility, jobs, options, quality, radarr
 from downstream.web import sync as sonarr_sync
 from downstream.web.files import file_stamp, no_credentials, read_json, write_atomic
 
@@ -170,75 +171,32 @@ def save_search_report(coord, tmdb: int, report: dict) -> None:
 # ---- The services searched ----
 
 
-def signed_in(coord, engine: SyncEngine) -> set[str]:
-    """The services with credentials in downstream.yaml, a cookie file still good, or a sign-in confirmed since it was
-    last cleared."""
-    tags = set()
-    with contextlib.suppress(EngineError):
-        tags |= {tag for tag, profiles in engine.auth.list_profiles().items() if profiles}
-    with contextlib.suppress(EngineError, OSError):
-        folder = Path(sonarr_sync._coord_settings(coord).get("cookies_dir") or engine.system.paths().cookies)
-        for tag, files in cookies.list_all(folder).items():
-            if any(
-                not f.get("expired") and not f.get("unreadable") and (f.get("expires") is not None or f.get("session"))
-                for f in files
-            ):
-                tags.add(tag)
-    clears = sonarr_sync.read_authentication_clears()
-    for backend, observed in sonarr_sync.read_authentication_observations().items():
-        cleared = clears.get(backend) or {}
-        for tag, seen in observed.items():
-            last_clear = max(cleared.get(tag, ""), cleared.get(sonarr_sync.ALL_SERVICES, ""))
-            if seen["state"] == "validated" and seen["observed_at"] > last_clear:
-                tags.add(tag)
-    return tags
-
-
-def in_use(config: dict) -> set[str]:
-    """The services a series downloads from, or that have a worker picked for them."""
-    tags = {
-        tag
-        for tag, levels in (config.get("service_defaults") or {}).items()
-        if isinstance(levels, dict) and (levels.get("worker") or levels.get("backend"))
-    }
-    for show in (config.get("series") or {}).values():
-        if isinstance(show, dict):
-            for part in (show, show.get("fallback"), *(show.get("season_pages") or {}).values()):
-                if isinstance(part, dict) and part.get("service"):
-                    tags.add(part["service"])
-    return tags
-
-
-def open_in(service: dict, country: str) -> bool:
-    """Whether a service needs no sign-in and plays in `country`."""
-    if service.get("needs_auth") is not False and service.get("auth_methods") != []:
-        return False
-    fence, block = ({str(c).upper() for c in service.get(k) or ()} for k in ("geofence", "geoblock"))
-    return (not fence or country in fence) and country not in block
-
-
 def configured_services(config: dict, coord) -> list[str]:
     """The services a movie is searched on: those set up here, wherever they play (a VPN or a worker may take them
     there), and those open to anyone in the settings' country. Worker-routed services are checked inside the bounded
     parallel search so an unreachable worker never stalls unrelated services."""
     with sonarr_sync.on_coordinator(coord) as coord:
         engine = sonarr_sync._coord_engine(coord)
-        country = str(sonarr_sync._coord_settings(coord).get("country") or "AU").upper()
-        connected = signed_in(coord, engine) | in_use(config)
-        catalogue = {s["tag"]: s for s in engine.catalogue.list_services().services if isinstance(s.get("tag"), str)}
-        worker_routed = {
-            tag
-            for tag, levels in (config.get("service_defaults") or {}).items()
-            if isinstance(levels, dict) and (levels.get("worker") or levels.get("backend"))
-        }
-        return sorted(
-            {
-                tag
-                for tag, s in catalogue.items()
-                if s.get("has_search") is not False and (tag in connected or open_in(s, country))
-            }
-            | worker_routed
+        settings = sonarr_sync._coord_settings(coord)
+        country = str(settings.get("country") or "AU").upper()
+        cookie_files = eligibility.read_cookie_files(engine, settings.get("cookies_dir"))
+        auth_profiles = eligibility.read_auth_profiles(engine)
+        validated = eligibility.validated_observed_services(
+            sonarr_sync.read_authentication_observations(),
+            sonarr_sync.read_authentication_clears(),
+            all_services_key=sonarr_sync.ALL_SERVICES,
         )
+        selected = eligibility.eligible_services(
+            engine.catalogue.list_services().services,
+            config=config,
+            cookie_files=cookie_files,
+            auth_profiles=auth_profiles,
+            validated_services=validated,
+            country=country,
+            include_worker_routed=True,
+            order="tag",
+        )
+        return [s["tag"] for s in selected]
 
 
 # ---- Matching: the film on its service ----
@@ -633,21 +591,14 @@ def movie_request(
     against its tracks."""
     tmdb = int(movie["tmdbId"])
     show = {**entry, "service": service}
-    dl, own = sonarr_sync.stacked(show, config)
-    dl_config = options.from_dl_config(engine.system.config().dl, service)  # downstream.yaml's, as for an episode
-    dl_config.pop("skip_existing", None)  # the archive would skip a film Radarr has lost since: nothing to import
-    for key in ("proxy", "proxy_download"):
-        if key in dl_config and sonarr_sync._drop_yaml_proxy(dl_config[key]):
-            dl_config.pop(key)  # its login masked (http://***@host) by the engine's config: no proxy to log in to
-    dl_specs = options.dl_specs()
-    flag_names = {s.get("name") or options.name_of(s["flag"]) for s in dl_specs if s.get("kind") == "flag"}
-    for flag, value in dl.items():
-        name = options.name_of(flag)
-        if value is False or (
-            name in flag_names and value not in (None, "") and options.convert(value, "flag") is False
-        ):  # to_params drops false flags: the movie's own off still beats downstream.yaml's on
-            dl_config.pop(name, None)
-    params = {**dl_config, **options.to_params(dl, dl_specs)}
+    raw_dl = engine.system.config().dl
+    params = options.resolve_dl_params(
+        raw_dl if isinstance(raw_dl, Mapping) else {},
+        service,
+        options.config_flag_layers(config, service, show),
+        drop_yaml_keys=("skip_existing",),
+    )
+    own = options.config_service_options(config, service, show)
     if audio := entry.get("audio"):
         params["a_lang"] = [str(a) for a in ([audio] if isinstance(audio, str) else audio)]
     if subtitles := entry.get("subtitles"):

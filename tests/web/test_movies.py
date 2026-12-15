@@ -2362,3 +2362,93 @@ def test_download_movie_api_validates_replace_and_allows_on_disk_redownload(env,
     assert rep["old"] == 5 and rep["url"] == URL
     # Once the job failed with no output file, replace permission is retired.
     assert "replace" not in movies.read_state(sync.COORDINATOR)["603"]
+
+
+def test_configured_services_includes_multi_source_series_and_source_season_pages(env, monkeypatch, tmp_path):
+    sync, movies, _, fake, _ = env
+    monkeypatch.setitem(sync.SETTINGS, "cookies_dir", str(tmp_path / "none"))
+    fake.auth.profiles = {}
+    fake.catalogue.services = [service(tag) for tag in ("STAN", "ATVP", "PMTP", "UNUSED")]
+    config = {
+        "series": {
+            349422: {
+                "sources": [
+                    {
+                        "service": "STAN",
+                        "title": "https://stan/fbi",
+                        "season_pages": {1: {"service": "PMTP", "url": "https://pmtp/s1"}},
+                    },
+                    {"service": "ATVP", "title": "https://tv.apple.com/fbi"},
+                ]
+            }
+        }
+    }
+    assert movies.configured_services(config, sync.COORDINATOR) == ["ATVP", "PMTP", "STAN"]
+
+
+def test_movie_request_resolves_proxy_precedence_and_explicit_empty_sentinels_via_resolve_dl_params(env):
+    sync, movies, downloads, fake, _ = env
+    assert not hasattr(sync, "_drop_yaml_proxy")
+
+    # 1. Movie --no-proxy overrides YAML proxy, and explicit-empty sentinels clear YAML/default lists and templates.
+    fake.system.config_data = EngineConfig(
+        dl={
+            "proxy": "http://yaml:3128",
+            "proxy_download": "http://yaml-media:3128",
+            "range_priority": ["DV", "HDR10"],
+            "sub_track_name_template": "{language}",
+            "skip_existing": True,
+        },
+        cdm={},
+    )
+    config = set_config(
+        sync,
+        defaults={
+            "--vcodec-priority": "HEVC,AVC",
+            "--acodec-priority": "EC3,AAC",
+        },
+        service_defaults={
+            "RTLP": {
+                "options": {"--workers": "4"},
+                "service_options": {"--region": "au"},
+            }
+        },
+    )
+    entry = {
+        "options": {
+            "--no-proxy": True,
+            "--no-proxy-download": True,
+            "--range-priority": {"clear": True},
+            "--vcodec-priority": {"clear": True},
+            "--acodec-priority": "",  # legacy blank string inherits defaults instead of clearing
+            "--sub-track-name-template": {"clear": True},
+        },
+        "service_options": {"--client": "tv"},
+    }
+    req = movies.movie_request(entry, MATRIX, "RTLP", "https://rtl/matrix", config, downloads, fake.sync())
+    dl = req.runtime_options()["options"]
+    own = req.runtime_options()["service_options"]
+    assert dl["--no-proxy"] is True and "--proxy" not in dl
+    assert dl["--no-proxy-download"] is True and "--proxy-download" not in dl
+    assert dl["--range-priority"] == []
+    assert dl["--vcodec-priority"] == []
+    assert dl["--acodec-priority"] == ["EC3", "AAC"]
+    assert dl["--sub-track-name-template"] == ""
+    assert dl["--workers"] == 4
+    assert "--skip-existing" not in dl
+    assert own == {"--region": "au", "--client": "tv"}
+
+    # 2. Higher-layer movie --proxy overrides lower-layer defaults --no-proxy.
+    config_no_proxy = set_config(sync, defaults={"--no-proxy": True})
+    req_proxy = movies.movie_request(
+        {"options": {"--proxy": "http://movie-own:3128"}},
+        MATRIX,
+        "RTLP",
+        "https://rtl/matrix",
+        config_no_proxy,
+        downloads,
+        fake.sync(),
+    )
+    dl_proxy = req_proxy.runtime_options()["options"]
+    assert dl_proxy["--proxy"] == "http://movie-own:3128"
+    assert "--no-proxy" not in dl_proxy

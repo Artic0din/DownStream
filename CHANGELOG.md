@@ -273,6 +273,11 @@ Every change worth knowing, newest first. The format follows
 ### Fixed
 
 - Unified HDR dynamic-range ranking (Hybrid > DV > HDR10+ > HDR10 > HLG > SDR) and audio track label formatting across series summaries, availability checks, and movie searches. (#296)
+- **Series availability and movie search now use one shared set of service eligibility and download-option rules.**
+  Movie search now includes services configured under multi-source series (`sources:`), series availability now
+  respects `geoblock`, configured `downstream.yaml` auth profiles, and cookie expiry/session validity consistently
+  with movies, and movie downloads now resolve YAML and web options through the shared option resolver (honoring
+  `--proxy` / `--no-proxy` precedence and explicit-empty overrides). (#300)
 - **Retrying every missing episode of a series is one request, and each episode keeps how it was last asked.**
   Retry on a series page asked for each episode by itself, so after 20 the rest were refused with "Too many downloads
   requested at once". It now sends them together: each is downloaded with its own last numbering, Replace anyway and
