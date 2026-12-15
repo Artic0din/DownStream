@@ -34,7 +34,12 @@ from aiohttp import web
 from downstream.downloader.core import config as core_config_module
 from downstream.downloader.core import services as services_module
 from downstream.downloader.core.api import cors_middleware, no_5xx_middleware
-from downstream.downloader.core.api.download_manager import get_download_manager, shutdown_download_manager
+from downstream.downloader.core.api.download_manager import (
+    configured_max_concurrent_downloads,
+    get_download_manager,
+    shutdown_download_manager,
+    sync_download_manager_retention,
+)
 from downstream.downloader.core.api.events import (
     close_event_streams,
     publish_refresh_events,
@@ -75,7 +80,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("downstream.server_runtime")
 
-RESTART_KEYS: tuple[str, ...] = ("remote_only", "services_refresh_interval")
+RESTART_KEYS: tuple[str, ...] = ("remote_only", "services_refresh_interval", "max_concurrent_downloads")
 """``serve.*`` keys a hot-reload cannot apply because they fix startup routes or background tasks."""
 
 WIDEVINE_DEVICE_PATTERN: str = r"(?!(?:api|js|css|playready|health)$)[^/]+"
@@ -1000,6 +1005,9 @@ class ServerRuntime:
         self._playready_config: dict[str, Any] = prepared.playready_config
         self._remote_only: bool = prepared.remote_only
         self._startup_refresh_interval: int = prepared.refresh_interval
+        self._startup_max_concurrent_downloads: int = configured_max_concurrent_downloads(
+            self._raw_serve, core_config_module.config
+        )
         self._widevine_enabled: bool = (
             False
             if self._remote_only
@@ -1234,6 +1242,12 @@ class ServerRuntime:
             blocking.append("serve.services_refresh_interval")
         if (
             not self._options.cdm_only
+            and not self._remote_only
+            and configured_max_concurrent_downloads(fresh_raw, cfg_obj) != self._startup_max_concurrent_downloads
+        ):
+            blocking.append("serve.max_concurrent_downloads")
+        if (
+            not self._options.cdm_only
             and self._root is not None
             and self._startup_refresh_interval > 0
             and "service_refresh_task" not in self._root
@@ -1442,6 +1456,7 @@ class ServerRuntime:
             new_cache_root = Path(core_config_module.config.directories.cache)
 
             old_runtime_users, new_runtime_users, _raw_old_devices, new_devices = self._swap_runtime_state(prepared)
+            sync_download_manager_retention(prepared.serve, core_config_module.config)
             if self._options.headless:
                 old_users = old_live_users
                 new_users = _configured_user_keys(prepared.serve, no_key=self._options.no_key)

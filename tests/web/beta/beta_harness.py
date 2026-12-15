@@ -582,6 +582,7 @@ class FakeDownloader:
 
             import yaml
 
+            from downstream.downloader.core.api.download_manager import configured_max_concurrent_downloads
             from downstream.downloader.core.server_runtime import RESTART_KEYS, parse_refresh_interval
 
             path = Path(config_path)
@@ -594,11 +595,16 @@ class FakeDownloader:
                 current = {
                     "remote_only": bool(serve.get("remote_only", False)),
                     "services_refresh_interval": parse_refresh_interval(serve),
+                    "max_concurrent_downloads": configured_max_concurrent_downloads(serve),
                 }
                 baseline = (
                     self._startup_restart_keys
                     if self._startup_restart_keys is not None
-                    else {"remote_only": False, "services_refresh_interval": 0}
+                    else {
+                        "remote_only": False,
+                        "services_refresh_interval": 0,
+                        "max_concurrent_downloads": 2,
+                    }
                 )
                 changed = tuple(f"serve.{k}" for k in RESTART_KEYS if current[k] != baseline[k])
                 if changed:

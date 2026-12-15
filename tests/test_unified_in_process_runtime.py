@@ -2263,10 +2263,40 @@ async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
             assert any("Widevine" in reason for reason in restart_body.get("restart_required", []))
             assert "R1SVC" in services_mod.Services.get_tags()
 
-            # 3. Saving malformed `cdm: [x]` returns HTTP 200 with saved: True, reloaded: False, reload_error (never 500).
+            # 3. serve.job_retention_hours updates the live download manager singleton;
+            #    serve.max_concurrent_downloads requires a process restart.
+            from downstream.downloader.core.api.download_manager import get_download_manager
+
+            mgr = get_download_manager()
+            ret_r = await client.put(
+                "/api/downloader/settings",
+                json={"serve": {"job_retention_hours": 48}},
+                headers=headers,
+            )
+            assert ret_r.status == 200, await ret_r.text()
+            ret_body = await ret_r.json()
+            assert ret_body["reloaded"] is True
+            assert ret_body["restart"] is False
+            assert mgr.job_retention_hours == 48
+
+            conc_r = await client.put(
+                "/api/downloader/settings",
+                json={"serve": {"max_concurrent_downloads": 6}},
+                headers=headers,
+            )
+            assert conc_r.status == 200, await conc_r.text()
+            conc_body = await conc_r.json()
+            assert conc_body["reloaded"] is False
+            assert conc_body["restart"] is True
+            assert mgr.max_concurrent_downloads != 6
+
+            # 4. Saving malformed `cdm: [x]` returns HTTP 200 with saved: True, reloaded: False, reload_error (never 500).
+            opened_after_settings = await (
+                await client.post("/api/downloader/config-file/open", json={"password": "pw-r1-test"}, headers=headers)
+            ).json()
             bad_save_r = await client.post(
                 "/api/downloader/config-file/save",
-                json={"password": "pw-r1-test", "base": svc_save["base"], "text": "cdm:\n  - x\n"},
+                json={"password": "pw-r1-test", "base": opened_after_settings["base"], "text": "cdm:\n  - x\n"},
                 headers=headers,
             )
             assert bad_save_r.status == 200, await bad_save_r.text()
@@ -2274,7 +2304,7 @@ async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
             assert bad_save["saved"] is True
             assert bad_save["reloaded"] is False
             assert bad_save["restart"] is True
-            assert bad_save["base"] != svc_save["base"]
+            assert bad_save["base"] != opened_after_settings["base"]
             assert "cdm must be a mapping" in (bad_save.get("reload_error") or "")
     finally:
         services_mod.SERVICES[:] = orig_services
