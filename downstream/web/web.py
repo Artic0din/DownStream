@@ -4146,14 +4146,19 @@ async def series_tracks(request):
     inst = sonarr_named(sonarr_name, **coord_kw)
 
     raw_episode_ids = body.get("episodeIds")
-    episode_ids_by_season: dict[int, int] = {}
+    episode_ids_by_season: dict[int, int | list[int]] = {}
     if raw_episode_ids is not None:
-        if not isinstance(raw_episode_ids, dict) or not all(
-            isinstance(k, str) and k.isascii() and k.isdigit() and len(k) < 10 and type(v) is int and v > 0
-            for k, v in raw_episode_ids.items()
-        ):
+        if not isinstance(raw_episode_ids, dict):
             raise web.HTTPBadRequest(text='"episodeIds" must map season numbers to positive episode ids')
-        episode_ids_by_season = {int(k): v for k, v in raw_episode_ids.items()}
+        for k, v in raw_episode_ids.items():
+            if not (isinstance(k, str) and k.isascii() and k.isdigit() and len(k) < 10):
+                raise web.HTTPBadRequest(text='"episodeIds" must map season numbers to positive episode ids')
+            if type(v) is int and v > 0:
+                episode_ids_by_season[int(k)] = v
+            elif isinstance(v, list) and v and all(type(item) is int and item > 0 for item in v):
+                episode_ids_by_season[int(k)] = list(dict.fromkeys(v))
+            else:
+                raise web.HTTPBadRequest(text='"episodeIds" must map season numbers to positive episode ids')
 
     config = await asyncio.to_thread(read_config if is_default else functools.partial(read_config, coord))
     if tvdb not in (config.get("series") or {}):
@@ -4258,11 +4263,41 @@ async def series_tracks(request):
                 "runtime": ep_runtime,
             }
 
-            avail_entry = svc_available.get(str(ep["id"]))
-            if isinstance(avail_entry, Mapping) and avail_entry.get("service"):
-                service_ep_code: str | None = str(avail_entry["service"])
+            ep_with_series = {**ep, "series": serie}
+            if page.get("programmes"):
+                try:
+                    prog_match = sonarr_sync.programme_for(page, ep_with_series, config, manual=True)
+                except (
+                    sonarr_sync.Unmatched,
+                    EngineError,
+                    ValueError,
+                    sonarr_sync.JobFailed,
+                    KeyError,
+                    requests.RequestException,
+                ) as err:
+                    seasons_out[str(season)] = {
+                        **base_meta,
+                        "serviceEpisode": "",
+                        **tracks.empty_tracks_payload(),
+                        "error": no_credentials(err),
+                    }
+                    continue
+                page = {**page, "title": prog_match["title"]}
+                service_ep_code: str | None = str(prog_match.get("code") or sonarr_code)
             else:
-                service_ep_code = sonarr_sync.service_episode(page, sonarr_season, sonarr_number)
+                if not page.get("title"):
+                    seasons_out[str(season)] = {
+                        **base_meta,
+                        "serviceEpisode": "",
+                        **tracks.empty_tracks_payload(),
+                        "error": f"No title configured for {svc_tag}",
+                    }
+                    continue
+                avail_entry = svc_available.get(str(ep["id"]))
+                if isinstance(avail_entry, Mapping) and avail_entry.get("service"):
+                    service_ep_code = str(avail_entry["service"])
+                else:
+                    service_ep_code = sonarr_sync.service_episode(page, sonarr_season, sonarr_number)
             if not service_ep_code:
                 seasons_out[str(season)] = {
                     **base_meta,
@@ -4273,7 +4308,6 @@ async def series_tracks(request):
                 continue
             base_meta["serviceEpisode"] = service_ep_code
 
-            ep_with_series = {**ep, "series": serie}
             try:
                 worker_name, worker_engine = sonarr_sync.resolve_worker(svc_tag, config)
                 dl_kwargs = {"engine": worker_engine} if worker_name else {}
@@ -4292,7 +4326,7 @@ async def series_tracks(request):
                     }
                     continue
                 parts = sonarr_sync.list_tracks(page, config, req, EVERY_TRACK, **dl_kwargs)
-            except (EngineError, ValueError, sonarr_sync.JobFailed) as err:
+            except (EngineError, ValueError, KeyError, sonarr_sync.Unmatched, sonarr_sync.JobFailed) as err:
                 seasons_out[str(season)] = {
                     **base_meta,
                     **tracks.empty_tracks_payload(),
@@ -12157,6 +12191,35 @@ def retried_alike(
     return picks[0] if all(p == picks[0] for p in picks) else None
 
 
+_RetryGroup = tuple[list[int], dict | None, bool, str, dict | None, str]
+
+
+def _previous_item_extra_and_service(
+    previous: jobs.DownstreamJob | None,
+    episode_id: int,
+    instance: str,
+) -> tuple[dict | None, str]:
+    if previous is None:
+        return None, ""
+    item_id = jobs.episode_item(instance or None, episode_id).id
+    eff = previous.request.runtime_options()
+    per_item = eff.get("item_options")
+    item_eff = (
+        per_item.get(item_id) if isinstance(per_item, Mapping) and isinstance(per_item.get(item_id), Mapping) else eff
+    )
+    raw_extra = item_eff.get("extra")
+    rec_extra = copy.deepcopy(dict(raw_extra)) if isinstance(raw_extra, Mapping) else None
+    raw_service = item_eff.get("service")
+    if not isinstance(raw_service, str) and isinstance(raw_extra, Mapping):
+        raw_service = raw_extra.get("service")
+    rec_service = (
+        raw_service.strip()
+        if isinstance(raw_service, str) and sources.SERVICE_TAG_RE.fullmatch(raw_service.strip())
+        else ""
+    )
+    return rec_extra, rec_service
+
+
 def _retried_groups(
     ids: list[int],
     batch: str,
@@ -12164,11 +12227,14 @@ def _retried_groups(
     numbering: dict | None,
     replace: bool,
     *,
+    previous: jobs.DownstreamJob | None = None,
+    extra: dict | None = None,
+    service: str = "",
     coordinator: JobCoordinator | None = None,
-) -> list[tuple[list[int], dict | None, bool, str]]:
-    """Group retried episodes by their preserved (numbering, replace, audio) settings."""
+) -> list[_RetryGroup]:
+    """Group retried episodes by their preserved (numbering, replace, audio, extra, service) settings."""
     is_default = _is_default_coord(coordinator)
-    grouped: dict[tuple[str, bool, str], tuple[list[int], dict | None, bool, str]] = {}
+    grouped: dict[tuple[str, bool, str, str, str], _RetryGroup] = {}
     for episode_id in ids:
         ep_num = (
             numbering
@@ -12189,9 +12255,18 @@ def _retried_groups(
             if is_default
             else retried_audio([episode_id], batch, instance, coordinator=coordinator)
         )
-        key = (json.dumps(ep_num, sort_keys=True), ep_rep, ep_aud)
+        prev_extra, prev_service = _previous_item_extra_and_service(previous, episode_id, instance)
+        ep_extra = extra if extra is not None else prev_extra
+        ep_svc = service if service else prev_service
+        key = (
+            json.dumps(ep_num, sort_keys=True),
+            ep_rep,
+            ep_aud,
+            json.dumps(ep_extra, sort_keys=True),
+            ep_svc,
+        )
         if key not in grouped:
-            grouped[key] = ([], ep_num, ep_rep, ep_aud)
+            grouped[key] = ([], ep_num, ep_rep, ep_aud, ep_extra, ep_svc)
         grouped[key][0].append(episode_id)
     return list(grouped.values())
 
@@ -12199,13 +12274,15 @@ def _retried_groups(
 def _grouped_retry_request(
     ids: list[int],
     sonarr_name: str,
-    groups: list[tuple[list[int], dict | None, bool, str]],
+    groups: list[_RetryGroup],
     extra: dict | None,
     found_for: dict[int, int],
     target_service: str = "",
 ) -> jobs.NormalizedJobRequest:
     per_item: dict[str, dict[str, object]] = {}
-    for g_ids, g_num, g_rep, g_aud in groups:
+    for g_ids, g_num, g_rep, g_aud, g_extra, g_svc in groups:
+        eff_extra = g_extra if g_extra is not None else extra
+        eff_svc = g_svc or target_service
         for episode_id in g_ids:
             item_id = jobs.episode_item(sonarr_name or None, episode_id).id
             item_req = download_request(
@@ -12215,8 +12292,8 @@ def _grouped_retry_request(
                 g_rep,
                 g_num,
                 **({"audio": g_aud} if g_aud else {}),
-                **({"extra": extra} if extra is not None else {}),
-                **({"service": target_service} if target_service else {}),
+                **({"extra": eff_extra} if eff_extra is not None else {}),
+                **({"service": eff_svc} if eff_svc else {}),
                 **({"episode_file_ids": {str(episode_id): found_for[episode_id]}} if episode_id in found_for else {}),
             )
             per_item[item_id] = item_req.runtime_options()
@@ -12486,7 +12563,7 @@ def start_admitted_download(
 
 def start_admitted_retry_groups(
     result: jobs.Added,
-    groups: list[tuple[list[int], dict | None, bool, str]],
+    groups: list[_RetryGroup],
     *,
     sonarr: str,
     extra: dict | None = None,
@@ -12500,10 +12577,12 @@ def start_admitted_retry_groups(
     previous: threading.Thread | None = None
     any_started = False
     try:
-        for g_ids, g_num, g_rep, g_aud in groups:
+        for g_ids, g_num, g_rep, g_aud, g_extra, g_svc in groups:
             after_kw = {"after": previous} if previous is not None else {}
-            extra_kw = {"extra": extra} if extra is not None else {}
-            service_kw = {"service": service} if service else {}
+            eff_extra = g_extra if g_extra is not None else extra
+            eff_svc = g_svc or service
+            extra_kw = {"extra": eff_extra} if eff_extra is not None else {}
+            service_kw = {"service": eff_svc} if eff_svc else {}
             started = run_sync(
                 g_ids,
                 replace=g_rep,
@@ -12537,7 +12616,7 @@ async def request_admission(
     *,
     check_new_job: Callable[[], None],
     coordinator: JobCoordinator | None = None,
-    retry_groups: list[tuple[list[int], dict | None, bool, str]] | None = None,
+    retry_groups: list[_RetryGroup] | None = None,
     **options,
 ) -> jobs.AdmissionResult:
     is_default = _is_default_coord(coordinator)
@@ -13311,25 +13390,42 @@ async def _submit_download(coord: JobCoordinator, body: dict):
     found_for = {int(k): v for k, v in found_for.items() if int(k) in ids}
 
     def check_new_job() -> None:
-        cdm_kw = (
-            {**coord_kw, **({"target_service": target_service} if target_service else {})}
-            if cdm_refusal is _CDM_REFUSAL_IMPL
-            else coord_kw
-        )
-        if why := on_sonarr(inst, cdm_refusal, ids, **cdm_kw):
-            raise web.HTTPBadRequest(text=why)
+        if retry_groups is not None and cdm_refusal is _CDM_REFUSAL_IMPL:
+            for g_ids, _, _, _, _, g_svc in retry_groups:
+                cdm_kw = {**coord_kw, **({"target_service": g_svc} if g_svc else {})}
+                if why := on_sonarr(inst, cdm_refusal, g_ids, **cdm_kw):
+                    raise web.HTTPBadRequest(text=why)
+        else:
+            cdm_kw = (
+                {**coord_kw, **({"target_service": target_service} if target_service else {})}
+                if cdm_refusal is _CDM_REFUSAL_IMPL
+                else coord_kw
+            )
+            if why := on_sonarr(inst, cdm_refusal, ids, **cdm_kw):
+                raise web.HTTPBadRequest(text=why)
         if why := still_on_serve(ids, sonarr_name, **coord_kw):
             raise web.HTTPConflict(text=why)
 
     retry = body.get("retry") is True
-    retry_groups: list[tuple[list[int], dict | None, bool, str]] | None = None
+    retry_groups: list[_RetryGroup] | None = None
     audio = ""
     if retry:
-        groups = await asyncio.to_thread(_retried_groups, ids, batch, sonarr_name, numbering, replace, **coord_kw)
+        groups = await asyncio.to_thread(
+            _retried_groups,
+            ids,
+            batch,
+            sonarr_name,
+            numbering,
+            replace,
+            previous=previous,
+            extra=extra,
+            service=target_service,
+            **coord_kw,
+        )
         if len(groups) > 1:
             retry_groups = groups
         else:
-            _, numbering, replace, audio = groups[0]
+            _, numbering, replace, audio, extra, target_service = groups[0]
     kind = "retry" if retry else "manual"
     normalized = (
         _grouped_retry_request(ids, sonarr_name, retry_groups, extra, found_for, target_service=target_service)
@@ -13431,7 +13527,7 @@ async def retry_download(
     *,
     service: str = "",
     coordinator: JobCoordinator | None = None,
-    retry_groups: list[tuple[list[int], dict | None, bool, str]] | None = None,
+    retry_groups: list[_RetryGroup] | None = None,
 ) -> web.Response:
     is_default = _is_default_coord(coordinator)
     active = sonarr_sync.COORDINATOR if is_default else coordinator

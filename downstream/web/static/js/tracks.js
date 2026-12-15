@@ -101,7 +101,9 @@ export function buildTrackOptions(sel, data, { bulk = false } = {}) {
     if (v) {
       if (v.height > 0) opts['--quality'] = String(v.height);
       if (v.codec) opts['--vcodec'] = v.codec;
-      if (v.range) opts['--range'] = v.range === 'HDR10P' ? 'HDR10+' : v.range;
+      const isHybrid = sel.video === data?.defaults?.video && data?.defaults?.video_range === 'HYBRID';
+      if (isHybrid) opts['--range'] = 'HYBRID';
+      else if (v.range) opts['--range'] = v.range === 'HDR10P' ? 'HDR10+' : v.range;
       const peers = videos.filter(
         t => (t.height || 0) === (v.height || 0) && (t.codec || '') === (v.codec || '') && (t.range || '') === (v.range || ''),
       );
@@ -125,12 +127,27 @@ export function buildTrackOptions(sel, data, { bulk = false } = {}) {
     if (langPool.some(t => t.atmos) && !pickedAudio.some(t => t.atmos)) opts['--noatmos'] = true;
     const pickedCodecs = [...new Set(pickedAudio.map(t => t.codec).filter(Boolean))];
     const poolCodecs = new Set(langPool.map(t => t.codec).filter(Boolean));
-    if (pickedCodecs.length === 1 && poolCodecs.size > 1) opts['--acodec'] = pickedCodecs[0];
+    if (pickedCodecs.length > 1) opts['--acodec'] = pickedCodecs.join(',');
+    else if (pickedCodecs.length === 1 && poolCodecs.size > 1) opts['--acodec'] = pickedCodecs[0];
     const pickedCh = [...new Set(pickedAudio.map(t => String(t.channels || '').trim()).filter(Boolean))];
     const poolCh = new Set(langPool.map(t => String(t.channels || '').trim()).filter(Boolean));
     if (pickedCh.length === 1 && poolCh.size > 1 && /^\d+(?:\.\d+)?$/.test(pickedCh[0])) {
       const chNum = Number(pickedCh[0]);
       if (Number.isFinite(chNum) && chNum > 0) opts['--channels'] = chNum;
+    }
+    const pickedBrs = [...new Set(pickedAudio.map(t => Number(t.bitrate) || 0))];
+    if (pickedBrs.length === 1 && pickedBrs[0] > 0) {
+      const br = pickedBrs[0];
+      const hasHigherPeer = pickedAudio.some(t => audios.some(
+        p => (p.language || '') === (t.language || '') && (p.codec || '') === (t.codec || '')
+          && String(p.channels || '').trim() === String(t.channels || '').trim()
+          && Boolean(p.atmos) === Boolean(t.atmos) && Boolean(p.descriptive) === Boolean(t.descriptive)
+          && (Number(p.bitrate) || 0) > br,
+      ));
+      if (hasHigherPeer) {
+        if (bulk) opts['--abitrate-range'] = `0-${Math.ceil(br * 1.05)}`;
+        else opts['--abitrate'] = Math.round(br);
+      }
     }
   }
   const pickedSubs = subs.filter(t => sel.subtitles.has(t.id));
@@ -174,7 +191,7 @@ const fmtBytes = bytes => !bytes || bytes <= 0 ? ''
 const fmtBitrate = (kbps, mbps = false) => !kbps || kbps <= 0 ? ''
   : mbps || kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${Math.round(kbps)} kbps`;
 
-const rangeCls = b => b === 'DV' ? 'trk-b-dv' : /HDR|HLG/i.test(b) ? 'trk-b-hdr' : '';
+const rangeCls = b => b === 'DV' || b === 'Hybrid' ? 'trk-b-dv' : /HDR|HLG/i.test(b) ? 'trk-b-hdr' : '';
 
 const trackHaystack = (kind, t) => kind === 'video'
   ? [t.label, t.resolution, t.codec, t.codec_display, t.range, t.range_display, ...(t.range_badges || []), t.drm].filter(Boolean).join(' ').toLowerCase()
@@ -192,11 +209,12 @@ const defaultSel = d => ({
 
 const hasMedia = st => Boolean(st.sel.video) || st.sel.audio.size > 0 || st.sel.subtitles.size > 0;
 
-function videoRow(v, checked) {
+function videoRow(v, checked, isHybrid = false) {
+  const rawBadges = v.range_badges?.length ? v.range_badges : [v.range_display || v.range];
+  const rangeBadges = isHybrid && !rawBadges.some(b => /hybrid/i.test(b)) ? [...rawBadges, 'Hybrid'] : rawBadges;
   const badges = [
     v.codec_display || v.codec ? `<span class="trk-badge">${esc(v.codec_display || v.codec)}</span>` : '',
-    ...(v.range_badges?.length ? v.range_badges : [v.range_display || v.range]).filter(Boolean)
-      .map(b => `<span class="trk-badge ${rangeCls(b)}">${esc(b)}</span>`),
+    ...rangeBadges.filter(Boolean).map(b => `<span class="trk-badge ${rangeCls(b)}">${esc(b)}</span>`),
   ].join('');
   const meta = [v.resolution && v.resolution.replace('x', '×'), fmtBitrate(v.bitrate, true), v.fps && `${v.fps} fps`, v.drm].filter(Boolean).join(' · ');
   const sz = fmtBytes(v.estimated_bytes), br = fmtBitrate(v.bitrate, true);
@@ -286,7 +304,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
   }
 
   async function probeSeasons(targetSeasons, service = '') {
-    const episodeIds = Object.fromEntries(targetSeasons.map(n => [String(n), seasonState.get(n).eps[0].id]));
+    const episodeIds = Object.fromEntries(targetSeasons.map(n => [String(n), seasonState.get(n).eps.map(e => e.id)]));
     const seqs = new Map();
     for (const n of targetSeasons) {
       const st = seasonState.get(n);
@@ -336,13 +354,14 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
     elBody.setAttribute('role', 'tabpanel');
     elBody.setAttribute('aria-labelledby', `trk-mt-${activeTab}`);
     const vList = filtered(st, 'video'), aList = filtered(st, 'audio'), sList = filtered(st, 'subtitles');
+    const hybridVid = st.data?.defaults?.video_range === 'HYBRID' ? st.data?.defaults?.video : null;
     const secBlock = (heading, html) => html ? `<div class="trk-sec-h">${heading}</div><div class="group trk-list">${html}</div>` : '';
     let content = '';
-    if (activeTab === 'video') content = vList.length ? `<div class="group trk-list">${vList.map(v => videoRow(v, st.sel.video === v.id)).join('')}</div>` : '';
+    if (activeTab === 'video') content = vList.length ? `<div class="group trk-list">${vList.map(v => videoRow(v, st.sel.video === v.id, v.id === hybridVid)).join('')}</div>` : '';
     else if (activeTab === 'audio') content = aList.length ? `<div class="group trk-list">${aList.map(a => audioRow(a, st.sel.audio.has(a.id))).join('')}</div>` : '';
     else if (activeTab === 'subtitles') content = sList.length ? `<div class="group trk-list">${sList.map(t => subtitleRow(t, st.sel.subtitles.has(t.id))).join('')}</div>` : '';
     else content = [
-      secBlock('Video', vList.map(v => videoRow(v, st.sel.video === v.id)).join('')),
+      secBlock('Video', vList.map(v => videoRow(v, st.sel.video === v.id, v.id === hybridVid)).join('')),
       secBlock('Audio', aList.map(a => audioRow(a, st.sel.audio.has(a.id))).join('')),
       secBlock('Subtitles', sList.map(t => subtitleRow(t, st.sel.subtitles.has(t.id))).join('')),
     ].join('');
@@ -374,7 +393,18 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
       </span>`;
   }
 
+  function focusSelector() {
+    const el = document.activeElement;
+    if (!(el instanceof HTMLElement) || !dialog.contains(el)) return null;
+    if (el.id) return `#${CSS.escape(el.id)}`;
+    if (el.dataset.trkKind) return `[data-trk-kind="${CSS.escape(el.dataset.trkKind)}"][value="${CSS.escape(el.value)}"]`;
+    const attrs = ['data-trk-chapters', 'data-trk-ch-exp', 'data-trk-svc', 'data-trk-q', 'data-trk-reset', 'data-trk-clear-all', 'data-trk-submit', 'data-trk-retry'];
+    for (const a of attrs) if (el.hasAttribute(a)) return `[${a}]`;
+    return null;
+  }
+
   function paint() {
+    const refocus = focusSelector();
     const st = seasonState.get(activeSeason);
     elSeasons.hidden = seasons.length <= 1;
     if (seasons.length > 1) {
@@ -382,7 +412,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
         const x = seasonState.get(n), on = n === activeSeason;
         const bad = !x.loading && (!!x.error || !hasMedia(x));
         return `<button class="trk-tab${on ? ' on' : ''}" id="trk-st-${n}" type="button" role="tab" aria-selected="${on}"
-          aria-controls="trk-season-panel" data-trk-season="${n}">${esc(seasonLabel(n))} · <span class="num">${plural(x.eps.length, 'ep', 'eps')}</span>${
+          tabindex="${on ? '0' : '-1'}" aria-controls="trk-season-panel" data-trk-season="${n}">${esc(seasonLabel(n))} · <span class="num">${plural(x.eps.length, 'ep', 'eps')}</span>${
           bad ? '<span class="trk-dot" aria-hidden="true"></span><span class="sr"> (needs attention)</span>' : ''}</button>`;
       }).join('')}</div>`;
       elSeasonPanel.setAttribute('role', 'tabpanel');
@@ -414,11 +444,17 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
       elTabs.innerHTML = `<div class="trk-tablist" role="tablist" aria-label="Track type">${tabs.map(([k, lbl]) => {
         const on = k === activeTab;
         return `<button class="trk-tab${on ? ' on' : ''}" id="trk-mt-${k}" type="button" role="tab" aria-selected="${on}"
-          aria-controls="trk-media-panel" data-trk-tab="${k}">${esc(lbl)}</button>`;
+          tabindex="${on ? '0' : '-1'}" aria-controls="trk-media-panel" data-trk-tab="${k}">${esc(lbl)}</button>`;
       }).join('')}</div>`;
     }
     paintBody(st);
     paintFoot(st);
+    if (refocus) {
+      const target = dialog.querySelector(refocus);
+      if (target && !target.disabled && !target.closest('[hidden]') && document.activeElement !== target) {
+        target.focus({ preventScroll: true });
+      }
+    }
   }
 
   dialog.addEventListener('change', e => {

@@ -231,6 +231,11 @@ def _stable_id(raw: Mapping[str, Any], prefix: str, index: int, seen: set[str]) 
     return fallback
 
 
+def _clean_codec(raw_val: object) -> str:
+    text = str(raw_val or "").strip()
+    return "" if text.lower() == "none" else text
+
+
 def _normalize_video_track(
     raw: Mapping[str, Any],
     track_id: str,
@@ -239,8 +244,8 @@ def _normalize_video_track(
     height = int(raw.get("height") or 0)
     width = int(raw.get("width") or 0)
     resolution = str(raw.get("resolution") or "").strip() or (f"{width}x{height}" if width and height else "")
-    codec = str(raw.get("codec") or "").strip()
-    codec_display = str(raw.get("codec_display") or "").strip() or _VIDEO_CODEC_DISPLAY.get(codec.upper(), codec)
+    codec = _clean_codec(raw.get("codec"))
+    codec_display = _clean_codec(raw.get("codec_display")) or _VIDEO_CODEC_DISPLAY.get(codec.upper(), codec)
     range_name = str(raw.get("range") or "").strip().upper() or "SDR"
     badges = _range_badges(raw)
     range_display = str(raw.get("range_display") or "").strip() or "+".join(badges)
@@ -281,9 +286,9 @@ def _normalize_audio_track(
     runtime_minutes: int | float | None,
 ) -> dict[str, Any]:
     language = str(raw.get("language") or "").strip()
-    codec = str(raw.get("codec") or "").strip()
+    codec = _clean_codec(raw.get("codec"))
     atmos = bool(raw.get("atmos"))
-    codec_display = str(raw.get("codec_display") or "").strip() or _AUDIO_CODEC_DISPLAY.get(codec.upper(), codec)
+    codec_display = _clean_codec(raw.get("codec_display")) or _AUDIO_CODEC_DISPLAY.get(codec.upper(), codec)
     if atmos and "atmos" not in codec_display.lower():
         codec_display = f"{codec_display} Atmos" if codec_display else "Atmos"
     raw_channels = raw.get("channels")
@@ -314,7 +319,7 @@ def _normalize_subtitle_track(raw: Mapping[str, Any], track_id: str) -> dict[str
         "id": track_id,
         "language": language,
         "language_name": _language_display_name(language),
-        "codec": str(raw.get("codec") or "").strip(),
+        "codec": _clean_codec(raw.get("codec")),
         "forced": forced,
         "sdh": sdh,
         "cc": cc,
@@ -404,7 +409,7 @@ def _lang_matches_any(
 
 
 def _canonical_audio_codec(code: str) -> str:
-    upper = code.strip().upper()
+    upper = _clean_codec(code).upper()
     return _AUDIO_CODEC_ALIASES.get(upper, upper)
 
 
@@ -431,7 +436,7 @@ def _match_climbed_video_id(
     target_sig = (
         int(matched_raw.get("height") or 0),
         int(matched_raw.get("width") or 0),
-        str(matched_raw.get("codec") or "").strip(),
+        _clean_codec(matched_raw.get("codec")),
         str(matched_raw.get("range") or "").strip().upper() or "SDR",
         _bitrate_kbps(matched_raw),
     )
@@ -439,7 +444,7 @@ def _match_climbed_video_id(
         item_sig = (
             int(item.get("height") or 0),
             int(item.get("width") or 0),
-            str(item.get("codec") or "").strip(),
+            _clean_codec(item.get("codec")),
             str(item.get("range") or "").strip().upper() or "SDR",
             item.get("bitrate"),
         )
@@ -453,23 +458,40 @@ def _default_video_id(
     ladder: Mapping[str, Any] | None,
     request: Mapping[str, Any],
     parts: Sequence[Mapping[str, Any]],
-) -> str | None:
+) -> tuple[str | None, str]:
     if request.get("no_video"):
-        return None
+        return None, ""
     if (request.get("audio_only") or request.get("subs_only") or request.get("chapters_only")) and not request.get(
         "video_only"
     ):
-        return None
+        return None, ""
     if not video:
-        return None
-    if isinstance(ladder, Mapping) and ladder.get("steps") and parts:
-        raw_parts = [dict(p) for p in parts if isinstance(p, Mapping)]
+        return None, ""
+    raw_parts = [dict(p) for p in parts if isinstance(p, Mapping)]
+    if isinstance(ladder, Mapping) and ladder.get("steps") and raw_parts:
         climbed = sonarr_sync.climb(dict(ladder), raw_parts, bool(request.get("generate_dv")))
         if climbed is not None:
             matched_id = _match_climbed_video_id(climbed[1], video)
             if matched_id is not None:
-                return matched_id
-    return str(video[0]["id"])
+                step = ladder["steps"][climbed[0] - 1]
+                video_range = "HYBRID" if str(step.get("range") or "").strip().upper() == "HYBRID" else ""
+                return matched_id, video_range
+    elif raw_parts:
+        filtered = sonarr_sync._filter_parts_for_request(list(raw_parts), request)
+        matched_ids = {
+            mid
+            for part in filtered
+            for raw_v in (part.get("video") or ())
+            if isinstance(raw_v, Mapping) and (mid := _match_climbed_video_id(raw_v, video)) is not None
+        }
+        if matched_ids:
+            raw_r = request.get("range") if request.get("range") is not None else request.get("range_")
+            r_tokens = {tok.upper().replace("HDR10+", "HDR10P") for tok in _normalize_tokens(raw_r)}
+            video_range = "HYBRID" if (r_tokens & sonarr_sync._HYBRID_ALIASES) else ""
+            for item in video:
+                if str(item["id"]) in matched_ids:
+                    return str(item["id"]), video_range
+    return str(video[0]["id"]), ""
 
 
 def _default_audio_ids(
@@ -759,12 +781,16 @@ def compute_default_selection(
     chapters_only_blocked = bool(
         req.get("video_only") or req.get("audio_only") or req.get("subs_only")
     ) and not req.get("chapters_only")
-    return {
-        "video": _default_video_id(video, ladder, req, raw_parts),
+    default_video, video_range = _default_video_id(video, ladder, req, raw_parts)
+    defaults: dict[str, Any] = {
+        "video": default_video,
         "audio": _default_audio_ids(audio, ladder, req, raw_parts),
         "subtitles": _default_subtitle_ids(subtitles, audio, ladder, req, raw_parts),
         "chapters": bool(chapters) and not bool(req.get("no_chapters")) and not chapters_only_blocked,
     }
+    if video_range:
+        defaults["video_range"] = video_range
+    return defaults
 
 
 def build_season_tracks(
@@ -945,24 +971,34 @@ def _episode_is_aired(ep: Mapping[str, Any], now: datetime) -> bool:
 
 def pick_representative_episode(
     season_eps: Sequence[Mapping[str, Any]],
-    requested_ep_id: int | None,
+    requested_ep_id: int | Sequence[int] | None,
     available: Mapping[str, Any],
     now: datetime,
 ) -> Mapping[str, Any] | None:
-    """Pick the representative Sonarr episode for a season: explicit id, latest aired (preferring available), else first."""
+    """Pick the representative Sonarr episode for a season.
+
+    A single requested id returns that episode directly; a list restricts candidates to the
+    selected episodes and prefers an aired/available episode among them before falling back.
+    """
     if not season_eps:
         return None
-    if requested_ep_id is not None:
+    pool: Sequence[Mapping[str, Any]] = season_eps
+    if isinstance(requested_ep_id, int) and not isinstance(requested_ep_id, bool):
         matched = next((e for e in season_eps if e.get("id") == requested_ep_id), None)
         if matched is not None:
             return matched
-    aired = [e for e in season_eps if _episode_is_aired(e, now)]
+    elif isinstance(requested_ep_id, Sequence) and not isinstance(requested_ep_id, (str, bytes)):
+        wanted = {ep_id for ep_id in requested_ep_id if isinstance(ep_id, int) and not isinstance(ep_id, bool)}
+        selected = [e for e in season_eps if e.get("id") in wanted]
+        if selected:
+            pool = selected
+    aired = [e for e in pool if _episode_is_aired(e, now)]
     aired_avail = [e for e in aired if str(e.get("id")) in available]
     if aired_avail:
         return max(aired_avail, key=lambda e: (int(e.get("episodeNumber") or 0), int(e.get("id") or 0)))
-    if aired:
-        return max(aired, key=lambda e: (int(e.get("episodeNumber") or 0), int(e.get("id") or 0)))
-    avail = [e for e in season_eps if str(e.get("id")) in available]
+    avail = [e for e in pool if str(e.get("id")) in available]
     if avail:
         return max(avail, key=lambda e: (int(e.get("episodeNumber") or 0), int(e.get("id") or 0)))
-    return min(season_eps, key=lambda e: (int(e.get("episodeNumber") or 0), int(e.get("id") or 0)))
+    if aired:
+        return max(aired, key=lambda e: (int(e.get("episodeNumber") or 0), int(e.get("id") or 0)))
+    return min(pool, key=lambda e: (int(e.get("episodeNumber") or 0), int(e.get("id") or 0)))

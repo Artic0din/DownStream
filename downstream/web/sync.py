@@ -1176,18 +1176,78 @@ _BYPASS_SUBS_FLAGS: tuple[str, ...] = (
     "--forced-s-lang",
     "--subs-only",
 )
+_MANUAL_TRACK_YAML_KEYS: frozenset[str] = frozenset(
+    {
+        "quality",
+        "vcodec",
+        "range",
+        "vbitrate",
+        "vbitrate_range",
+        "worst",
+        "no_video",
+        "video_only",
+        "a_lang",
+        "lang",
+        "v_lang",
+        "acodec",
+        "abitrate",
+        "abitrate_range",
+        "channels",
+        "no_atmos",
+        "no_audio",
+        "audio_only",
+        "audio_description",
+        "audio_description_only",
+        "require_audio",
+        "require_video",
+        "s_lang",
+        "no_subs",
+        "subs_only",
+        "forced_subs",
+        "forced_subs_only",
+        "forced_s_lang",
+        "sdh_mode",
+        "require_subs",
+        "no_chapters",
+        "chapters_only",
+    }
+)
+_MANUAL_TRACK_FLAGS: frozenset[str] = frozenset(options.flag_of(k) for k in _MANUAL_TRACK_YAML_KEYS)
+
+
+def _strip_manual_track_flags(layer: Mapping[str, object] | None) -> dict[str, object] | None:
+    if not isinstance(layer, Mapping):
+        return None
+    return {
+        k: v
+        for k, v in layer.items()
+        if k not in _MANUAL_TRACK_FLAGS and options.name_of(str(k)) not in _MANUAL_TRACK_YAML_KEYS
+    }
 
 
 def with_options(show: dict, extra: dict | None) -> dict:
     """The series with these options over its own: {"options", "service_options"} (false or "" turns one off)."""
     if not extra:
         return show
+    bypass_ladder = bool(extra.get("bypass_ladder"))
+    base_layers = (
+        tuple(_strip_manual_track_flags(layer) for layer in _show_option_layers(show))
+        if bypass_ladder
+        else _show_option_layers(show)
+    )
     if extra_opts := extra.get("options"):
-        layers = (*_show_option_layers(show), extra_opts)
+        layers = (*base_layers, extra_opts)
         merged_opts = options.merge_flag_layers(*layers, clear_opposite_proxy=True)
         option_fields: dict[str, object] = {
             "options": merged_opts,
             "_option_layers": layers,
+            "_option_layers_merged": merged_opts,
+        }
+    elif bypass_ladder:
+        merged_opts = options.merge_flag_layers(*base_layers, clear_opposite_proxy=True)
+        option_fields = {
+            "options": merged_opts,
+            "_option_layers": base_layers,
             "_option_layers_merged": merged_opts,
         }
     else:
@@ -1200,8 +1260,9 @@ def with_options(show: dict, extra: dict | None) -> dict:
             **(extra.get("service_options") or {}),
         },
     }
-    if extra.get("bypass_ladder"):
+    if bypass_ladder:
         merged["ladder"] = "off"
+        merged["_bypass_track_defaults"] = True
         raw_extra_opts = extra.get("options") if isinstance(extra.get("options"), Mapping) else {}
         if any(raw_extra_opts.get(flag) not in (None, False, "") for flag in _BYPASS_AUDIO_FLAGS):
             merged["_bypass_audio_accept"] = True
@@ -1209,7 +1270,7 @@ def with_options(show: dict, extra: dict | None) -> dict:
             merged["_bypass_subs_accept"] = True
     if isinstance(show.get("sources"), (list, tuple)):
         target_svc = str(extra.get("service") or "").strip()
-        bypass_kw = {"bypass_ladder": True} if extra.get("bypass_ladder") else {}
+        bypass_kw = {"bypass_ladder": True} if bypass_ladder else {}
         merged["sources"] = [
             with_options(
                 dict(src),
@@ -5002,9 +5063,12 @@ def stacked(show: dict, config: dict) -> tuple[dict, dict]:
     each level overrides the one before for the same flag."""
     service_tag = show.get("service") or ""
     service = ((config.get("service_defaults") or {}).get(service_tag) or {}) if service_tag else {}
+    bypass_defaults = bool(show.get("_bypass_track_defaults"))
+    defaults_layer = _strip_manual_track_flags(config.get("defaults")) if bypass_defaults else config.get("defaults")
+    service_layer = _strip_manual_track_flags(service.get("options")) if bypass_defaults else service.get("options")
     dl = options.merge_flag_layers(
-        config.get("defaults"),
-        service.get("options"),
+        defaults_layer,
+        service_layer,
         *_show_option_layers(show),
         clear_opposite_proxy=True,
     )
@@ -5387,11 +5451,15 @@ def download_request(
     service = options.to_params(own, options.service_specs(service_entry(show["service"], config, eng)))
     service_opts = ((config.get("service_defaults") or {}).get(show["service"]) or {}).get("options") or {}
     raw_dl = eng.system.config().dl
+    bypass_defaults = bool(show.get("_bypass_track_defaults"))
+    defaults_layer = _strip_manual_track_flags(config.get("defaults")) if bypass_defaults else config.get("defaults")
+    service_layer = _strip_manual_track_flags(service_opts) if bypass_defaults else service_opts
+    drop_yaml = ("skip_existing", *_MANUAL_TRACK_YAML_KEYS) if bypass_defaults else ("skip_existing",)
     request = options.resolve_dl_params(
         raw_dl if isinstance(raw_dl, Mapping) else {},
         show["service"],
-        (config.get("defaults"), service_opts, *_show_option_layers(show)),
-        drop_yaml_keys=("skip_existing",),
+        (defaults_layer, service_layer, *_show_option_layers(show)),
+        drop_yaml_keys=drop_yaml,
     )
     if int(show.get("parts") or 0) > 1:
         request.pop("skip_existing", None)

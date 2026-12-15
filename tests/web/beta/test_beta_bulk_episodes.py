@@ -524,6 +524,7 @@ def test_choose_tracks_service_switch_and_end_to_end_download_options(downstream
         "--vbitrate-range": "0-4725",
         "--a-lang": "fr,en-US",
         "--noatmos": True,
+        "--acodec": "EC3,AAC",
         "--s-lang": "en-US",
         "--sdh-mode": "instead",
         "--no-chapters": True,
@@ -589,3 +590,240 @@ def test_choose_tracks_single_episode_exact_bitrate_codec_channels_and_forced_su
         "--forced-subs-only": True,
         "--forced-s-lang": "en-US",
     }
+
+
+def test_filtered_selection_never_touches_hidden_rows(downstream, tmp_path, page: Page):
+    open_episodes(downstream, tmp_path, page, multi_season=True)
+    bar = page.get_by_role("toolbar", name="Selection")
+    bulk = page.get_by_role("group", name="Bulk selection")
+    filters = page.get_by_role("group", name="Filter by status")
+    search = page.get_by_role("searchbox", name="Filter episodes or enter range")
+
+    # Activate Missing filter: S01E01, S01E02, S02E01 (on disk) are hidden; S01E03-E04, S02E02-E03 are visible.
+    filters.get_by_role("button", name=re.compile(r"^Missing\b")).click()
+    for hidden_id in (1001, 1002, 2001):
+        expect(page.locator(f'[data-ep="{hidden_id}"]')).to_be_hidden()
+
+    # Global Select All selects ONLY the 4 visible missing episodes.
+    bulk.get_by_role("button", name="Select All").click()
+    expect(bar.get_by_role("status")).to_have_text("4 Selected")
+    expect(bar.locator("[data-spans]")).to_have_text("S01E03–E04, S02E02–E03")
+    for hidden_id in (1001, 1002, 2001):
+        expect(page.locator(f'.tick[value="{hidden_id}"]')).not_to_be_checked()
+
+    # Global Invert flips ONLY visible missing rows -> 0 Selected, never ticks hidden on-disk rows.
+    bulk.get_by_role("button", name="Invert").click()
+    expect(bar.get_by_role("status")).to_have_text("Select Episodes")
+    for hidden_id in (1001, 1002, 2001):
+        expect(page.locator(f'.tick[value="{hidden_id}"]')).not_to_be_checked()
+
+    # Per-season Select All selects ONLY the 2 missing episodes in Season 1.
+    page.get_by_role("button", name="Select All, Season 1").click()
+    expect(bar.get_by_role("status")).to_have_text("2 Selected")
+    expect(bar.locator("[data-spans]")).to_have_text("S01E03–E04")
+    expect(page.get_by_role("button", name="Deselect All, Season 1")).to_be_visible()
+    expect(page.locator('.tick[value="1001"]')).not_to_be_checked()
+    expect(page.locator('.tick[value="1002"]')).not_to_be_checked()
+
+    # Shift-click across seasons (Season 2 is above Season 1 in DOM) skips hidden S01E01/S01E02 in between.
+    bulk.get_by_role("button", name="Clear").click()
+    page.locator('.tick[value="2002"]').click()
+    page.locator('.tick[value="1004"]').click(modifiers=["Shift"])
+    expect(bar.get_by_role("status")).to_have_text("4 Selected")
+    for hidden_id in (1001, 1002, 2001):
+        expect(page.locator(f'.tick[value="{hidden_id}"]')).not_to_be_checked()
+
+    # Range expression S01 while Missing is active matches ONLY the 2 missing episodes in Season 1.
+    bulk.get_by_role("button", name="Clear").click()
+    search.fill("S01")
+    apply_btn = page.locator("[data-apply-range]")
+    expect(apply_btn).to_have_text("Select 2 matching")
+    search.press("Enter")
+    expect(bar.get_by_role("status")).to_have_text("2 Selected")
+    expect(bar.locator("[data-spans]")).to_have_text("S01E03–E04")
+    expect(page.locator('.tick[value="1001"]')).not_to_be_checked()
+    expect(page.locator('.tick[value="1002"]')).not_to_be_checked()
+
+    # Text filter + Select All selects only the visible text-matched episode.
+    bulk.get_by_role("button", name="Clear").click()
+    search.fill("Episode 3")
+    expect(page.locator('[data-ep="1004"]')).to_be_hidden()
+    bulk.get_by_role("button", name="Select All").click()
+    expect(bar.get_by_role("status")).to_have_text("1 Selected")
+    expect(bar.locator("[data-spans]")).to_have_text("S01E03")
+
+
+def test_choose_tracks_keyboard_roving_tabs_and_space_preserve_focus(downstream, tmp_path, page: Page):
+    server = open_episodes(downstream, tmp_path, page)
+    server.downloader.tracks_payload_by_source[("ATVP", ATVP_URL)] = RICH_TRACKS_S1
+
+    page.locator('.tick[value="1003"]').check()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Choose Tracks").click()
+    dlg = page.get_by_role("dialog", name="Choose Tracks")
+    m_tabs = dlg.get_by_role("tablist", name="Track type")
+    expect(m_tabs).to_be_visible()
+
+    tab_video = dlg.locator("#trk-mt-video")
+    tab_audio = dlg.locator("#trk-mt-audio")
+    tab_subs = dlg.locator("#trk-mt-subtitles")
+    expect(tab_video).to_have_attribute("tabindex", "0")
+    expect(tab_audio).to_have_attribute("tabindex", "-1")
+    expect(tab_subs).to_have_attribute("tabindex", "-1")
+
+    # ArrowRight twice moves across 3 tabs without dropping focus to BODY.
+    tab_video.focus()
+    page.keyboard.press("ArrowRight")
+    expect(tab_audio).to_be_focused()
+    expect(tab_audio).to_have_attribute("aria-selected", "true")
+    expect(tab_audio).to_have_attribute("tabindex", "0")
+    expect(tab_video).to_have_attribute("tabindex", "-1")
+
+    page.keyboard.press("ArrowRight")
+    expect(tab_subs).to_be_focused()
+    expect(tab_subs).to_have_attribute("aria-selected", "true")
+    expect(tab_subs).to_have_attribute("tabindex", "0")
+    expect(tab_audio).to_have_attribute("tabindex", "-1")
+
+    # ArrowLeft moves back to Audio tab and Space on an audio checkbox keeps focus on that checkbox.
+    page.keyboard.press("ArrowLeft")
+    expect(tab_audio).to_be_focused()
+    cb = dlg.locator('.trk-row input[value="a-en-aac"]')
+    cb.focus()
+    page.keyboard.press("Space")
+    expect(cb).to_be_checked()
+    expect(cb).to_be_focused()
+    page.keyboard.press("Space")
+    expect(cb).not_to_be_checked()
+    expect(cb).to_be_focused()
+
+
+def test_choose_tracks_multi_codec_audio_lower_bitrate_and_hybrid_range(downstream, tmp_path, page: Page):
+    cfg = configured(tmp_path)
+    cfg["quality_ladders"] = [
+        {
+            "name": "Hybrid-4K",
+            "steps": [{"codec": "HEVC", "range": "HYBRID", "min": 2160, "max": 2160}],
+        }
+    ]
+    cfg["series"][900001]["ladder"] = "Hybrid-4K"
+    server = open_episodes(downstream, tmp_path, page, cfg)
+    server.downloader.tracks_payload_by_source[("ATVP", ATVP_URL)] = {
+        "video": [
+            {
+                "id": "v-4k-dv",
+                "height": 2160,
+                "width": 3840,
+                "codec": "HEVC",
+                "range": "DV",
+                "hdr10_base": True,
+                "bitrate": 24000,
+                "fps": 23.976,
+            },
+            {
+                "id": "v-4k-hdr10",
+                "height": 2160,
+                "width": 3840,
+                "codec": "HEVC",
+                "range": "HDR10",
+                "bitrate": 22000,
+                "fps": 23.976,
+            },
+        ],
+        "audio": [
+            {
+                "id": "a-en-ec3-hi",
+                "language": "en-US",
+                "codec": "EC3",
+                "channels": "5.1",
+                "atmos": False,
+                "bitrate": 640,
+                "is_original": True,
+            },
+            {
+                "id": "a-en-ec3-lo",
+                "language": "en-US",
+                "codec": "EC3",
+                "channels": "5.1",
+                "atmos": False,
+                "bitrate": 384,
+                "is_original": True,
+            },
+            {
+                "id": "a-en-aac",
+                "language": "en-US",
+                "codec": "AAC",
+                "channels": "2.0",
+                "atmos": False,
+                "bitrate": 192,
+                "is_original": True,
+            },
+        ],
+        "subtitles": [{"id": "s-en-plain", "language": "en-US", "codec": "VTT"}],
+        "chapters": [],
+    }
+
+    page.locator('.tick[value="1003"]').check()
+    dl_requests: list[dict] = []
+    page.on("request", lambda r: r.url.endswith("/api/ui/download") and dl_requests.append(r.post_data_json))
+
+    # 1. Multi-codec audio (EC3 + AAC) + HYBRID default video -> sends --acodec EC3,AAC and --range HYBRID.
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Choose Tracks").click()
+    dlg = page.get_by_role("dialog", name="Choose Tracks")
+    expect(dlg.get_by_role("tablist", name="Track type")).to_be_visible()
+    expect(dlg.locator(".trk-row.on")).to_contain_text("Hybrid")
+    dlg.get_by_role("tab", name=re.compile(r"^Audio\b")).click()
+    dlg.locator('.trk-row input[value="a-en-aac"]').check()
+    dlg.get_by_role("button", name="Start Download (1)").click()
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+    assert len(dl_requests) == 1
+    assert dl_requests[0]["options"]["--range"] == "HYBRID"
+    assert dl_requests[0]["options"]["--acodec"] == "EC3,AAC"
+    assert "--abitrate" not in dl_requests[0]["options"]
+
+    # 2. Selecting strictly lower audio bitrate tier (384 vs 640 peer) emits --abitrate 384.
+    page.locator('.tick[value="1004"]').check()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Choose Tracks").click()
+    dlg2 = page.get_by_role("dialog", name="Choose Tracks")
+    expect(dlg2.get_by_role("tablist", name="Track type")).to_be_visible()
+    dlg2.get_by_role("tab", name=re.compile(r"^Audio\b")).click()
+    dlg2.locator('.trk-row input[value="a-en-ec3-hi"]').uncheck()
+    dlg2.locator('.trk-row input[value="a-en-ec3-lo"]').check()
+    dlg2.get_by_role("button", name="Start Download (1)").click()
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+    assert len(dl_requests) == 2
+    assert dl_requests[1]["options"]["--acodec"] == "EC3"
+    assert dl_requests[1]["options"]["--abitrate"] == 384
+
+
+def test_choose_tracks_merges_multi_season_plans_with_identical_options(downstream, tmp_path, page: Page):
+    server = open_episodes(downstream, tmp_path, page, multi_season=True)
+    server.downloader.tracks_payload_by_source[("ATVP", ATVP_URL)] = RICH_TRACKS_S1
+
+    for ep_id in (1003, 1004, 2002, 2003):
+        page.locator(f'.tick[value="{ep_id}"]').check()
+
+    tracks_requests: list[dict] = []
+    dl_requests: list[dict] = []
+    page.on(
+        "request",
+        lambda r: (
+            tracks_requests.append(r.post_data_json)
+            if r.url.endswith("/api/series/900001/tracks")
+            else dl_requests.append(r.post_data_json)
+            if r.url.endswith("/api/ui/download")
+            else None
+        ),
+    )
+
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Choose Tracks").click()
+    dlg = page.get_by_role("dialog", name="Choose Tracks")
+    expect(dlg.get_by_role("tablist", name="Track type")).to_be_visible()
+    expect(dlg.get_by_role("button", name="Start Download (4)")).to_be_enabled()
+    assert tracks_requests[-1]["episodeIds"] == {"1": [1003, 1004], "2": [2002, 2003]}
+
+    dlg.get_by_role("button", name="Start Download (4)").click()
+    expect(page.locator("#live")).to_have_text("4 episodes queued")
+    assert len(dl_requests) == 1
+    assert dl_requests[0]["episodeIds"] == [1003, 1004, 2002, 2003]
+    assert dl_requests[0]["service"] == "ATVP"
+    assert dl_requests[0]["bypass_ladder"] is True

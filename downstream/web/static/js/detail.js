@@ -1069,9 +1069,9 @@ function setUp(root, s, u) {
 const epPage = (tvdb, title = 'Series', list) => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${esc(tvdb)}">${ic('back')}${esc(title)}</a></div>
   <div class="titlebar"><h1 class="large" id="view-h">Episodes</h1></div></div>${list}<div class="selbar material" role="toolbar" aria-label="Selection">
   <span class="sel-info"><span data-count role="status">Select Episodes</span><span class="sel-spans num" data-spans hidden></span></span>
-  <span class="sel-acts"><button class="btn sm" type="button" data-clear-sel aria-label="Clear selection" hidden>Clear</button>
+  <span class="sel-acts"><button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button>
   <button class="btn" type="button" data-tracks disabled>Choose Tracks</button>
-  <button class="btn primary" type="button" data-get disabled>${ic('down')}Download</button></span></div>`;
+  <button class="btn sm" type="button" data-clear-sel aria-label="Clear selection" hidden>Clear</button></span></div>`;
 const VERBS = { miss: ['Download', 'Downloads'], disk: ['Replace', 'Replaces the file on disk of'], up: ['Upgrade', 'Upgrades the file on disk of'] };
 const EP_FILTERS = [['all', 'All'], ['miss', 'Missing'], ['disk', 'On Disk'], ['up', 'Upgrades'], ['avail', 'Available']];
 function episodes(root, s, u, watch) {
@@ -1088,9 +1088,9 @@ function episodes(root, s, u, watch) {
   };
   const epSeasons = () => [...new Set((eps || []).map(e => e.seasonNumber))].sort((a, b) => b - a);
   const selectableList = () => (eps || []).filter(e => infoOf(e).selectable);
-  const currentRange = () => parseRangeExpr(query, selectableList());
   const matchesStatus = (e, info) => statusFilter === 'all' ? true : statusFilter === 'miss' ? info.kind === 'miss'
     : statusFilter === 'disk' ? Boolean(e.hasFile) : statusFilter === 'up' ? info.kind === 'up' : info.available;
+  const currentRange = () => parseRangeExpr(query, (eps || []).filter(e => { const info = infoOf(e); return info.selectable && matchesStatus(e, info); }));
   const matchesText = (e, hasRange) => {
     const q = query.trim().toLocaleLowerCase();
     if (!q || hasRange) return true;
@@ -1120,7 +1120,15 @@ function episodes(root, s, u, watch) {
   }
   const of = k => (eps || []).filter(e => selected.has(e.id) && infoOf(e).kind === k).map(e => e.id);
   const verb = () => { const k = Object.keys(VERBS).filter(k => of(k).length); return k.length > 1 ? 'Review' : VERBS[k[0]]?.[0] || 'Download'; };
-  const visibleSelectableIds = () => [...root.querySelectorAll('.ep-sec:not([hidden]) .ep-list:not([hidden]) .tick[data-kind]')].map(x => +x.value);
+  const visibleSelectableIds = () => [...root.querySelectorAll('.ep-sec:not([hidden]) .ep-list:not([hidden]) > [data-ep]:not([hidden]) .tick[data-kind]')].map(x => +x.value);
+  const visibleSeasonIds = (sn, kind = '') => {
+    const rangeActive = currentRange() !== null;
+    return (eps || []).filter(x => {
+      if (x.seasonNumber !== sn) return false;
+      const info = infoOf(x);
+      return (kind ? info.kind === kind : info.selectable) && matchesStatus(x, info) && matchesText(x, rangeActive);
+    }).map(x => x.id);
+  };
   const pruneSelected = () => {
     const ok = new Set(selectableList().map(e => e.id));
     for (const id of [...selected]) if (!ok.has(id)) selected.delete(id);
@@ -1168,9 +1176,11 @@ function episodes(root, s, u, watch) {
         const cEl = b.querySelector('.ep-fc');
         if (cEl) cEl.textContent = String(counts[k] ?? 0);
       }
+      const rangeActive = range !== null;
       for (const secEl of root.querySelectorAll('.ep-sec')) {
         const sn = +secEl.dataset.seasonSec, sEps = eps.filter(e => e.seasonNumber === sn), sLbl = sn ? `Season ${sn}` : 'Specials';
-        const selIds = sEps.filter(e => infos.get(e.id).selectable).map(e => e.id);
+        const visEps = sEps.filter(e => matchesStatus(e, infos.get(e.id)) && matchesText(e, rangeActive));
+        const selIds = visEps.filter(e => infos.get(e.id).selectable).map(e => e.id);
         const allBtn = secEl.querySelector('[data-season-all]');
         if (allBtn) {
           const on = selIds.length > 0 && selIds.every(id => selected.has(id));
@@ -1179,7 +1189,7 @@ function episodes(root, s, u, watch) {
           allBtn.setAttribute('aria-label', `${on ? 'Deselect All' : 'Select All'}, ${sLbl}`);
         }
         for (const b of secEl.querySelectorAll('[data-season]')) {
-          const kIds = sEps.filter(e => infos.get(e.id).kind === b.dataset.kind).map(e => e.id);
+          const kIds = visEps.filter(e => infos.get(e.id).kind === b.dataset.kind).map(e => e.id);
           const on = kIds.length > 0 && kIds.every(id => selected.has(id));
           const lbl = `${on ? 'Deselect' : 'Select'} ${b.dataset.kind === 'up' ? 'Upgrades' : 'Missing'}`;
           b.hidden = !kIds.length;
@@ -1338,6 +1348,7 @@ function episodes(root, s, u, watch) {
     if (e.target.matches?.('.tick')) shiftHeld = shiftHeld || e.shiftKey;
     const t = e.target.closest('button');
     if (!t) return;
+    if (t.matches('[data-reload]')) return eps = null, load();
     if (t.matches('[data-apply-range]')) return applyRange();
     if (t.matches('[data-ep-reset-filter]')) {
       statusFilter = 'all';
@@ -1376,15 +1387,13 @@ function episodes(root, s, u, watch) {
       return syncCheckedDom();
     }
     if (t.dataset.seasonAll != null) {
-      const sn = +t.dataset.seasonAll;
-      const ids = (eps || []).filter(x => x.seasonNumber === sn && infoOf(x).selectable).map(x => x.id);
+      const ids = visibleSeasonIds(+t.dataset.seasonAll);
       const allOn = ids.length > 0 && ids.every(id => selected.has(id));
       ids.forEach(id => allOn ? selected.delete(id) : selected.add(id));
       return syncCheckedDom();
     }
     if (t.dataset.season) {
-      const sn = +t.closest('[data-season-sec]').dataset.seasonSec, k = t.dataset.kind;
-      const ids = (eps || []).filter(x => x.seasonNumber === sn && infoOf(x).kind === k).map(x => x.id);
+      const ids = visibleSeasonIds(+t.closest('[data-season-sec]').dataset.seasonSec, t.dataset.kind);
       const allOn = ids.length > 0 && ids.every(id => selected.has(id));
       ids.forEach(id => allOn ? selected.delete(id) : selected.add(id));
       return syncCheckedDom();
@@ -1393,7 +1402,7 @@ function episodes(root, s, u, watch) {
       const pickedEps = (eps || []).filter(x => selected.has(x.id) && infoOf(x).selectable);
       if (!pickedEps.length) return;
       openTrackPicker({
-        s, u, where, selectedEps: pickedEps, upgrades: U,
+        s, u, where, selectedEps: pickedEps,
         onConfirm: async plans => {
           if (!root.isConnected) return;
           const allIds = plans.flatMap(p => p.episodeIds);
@@ -1408,9 +1417,18 @@ function episodes(root, s, u, watch) {
           if (!files || !root.isConnected) return;
           const fileMap = { ...files.disk, ...files.up };
           const missSet = new Set(sel.miss), repSet = new Set([...sel.disk, ...sel.up]);
-          const asks = [];
+          const merged = new Map();
           for (const plan of plans) {
-            const base = { sonarr: where.sonarr, ...(plan.service ? { service: plan.service } : {}), options: plan.options, bypassLadder: true };
+            const opts = plan.options || {};
+            const key = `${plan.service || ''}\0${JSON.stringify(Object.entries(opts).sort(([a], [b]) => a.localeCompare(b)))}`;
+            const cur = merged.get(key);
+            if (cur) cur.episodeIds.push(...plan.episodeIds);
+            else merged.set(key, { service: plan.service || '', options: opts, episodeIds: [...plan.episodeIds] });
+          }
+          const asks = [];
+          for (const plan of merged.values()) {
+            const hasOpts = Object.keys(plan.options).length > 0;
+            const base = { sonarr: where.sonarr, ...(plan.service ? { service: plan.service } : {}), ...(hasOpts ? { options: plan.options, bypassLadder: true } : {}) };
             const pMiss = plan.episodeIds.filter(id => missSet.has(id));
             const pRep = plan.episodeIds.filter(id => repSet.has(id));
             if (pMiss.length) asks.push([pMiss, base]);

@@ -1151,3 +1151,481 @@ def test_sync_bypass_ladder_allows_manual_tracks_past_ladder_and_accept_policies
     assert sent["a_lang"] == ["ja"]
     assert sent["no_subs"] is True
     assert config["series"][321]["ladder"] == "4K-Only"
+
+
+def test_bypass_ladder_blocks_saved_and_yaml_track_defaults_from_leaking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    sync_mod = web_mod.sonarr_sync
+    fake = _seed_tracks_engine()
+    fake._system.config_data.dl.update(
+        {
+            "no_subs": True,
+            "no_atmos": True,
+            "vbitrate_range": "0-5000",
+            "acodec": "AAC",
+            "channels": 2.0,
+            "proxy": "http://yaml-proxy.test:8080",
+        }
+    )
+    sync_mod.set_engine(fake.sync())
+    monkeypatch.setattr(sync_mod, "no_cdm", lambda tag, config=None, engine=None: "")
+    monkeypatch.setattr(sync_mod, "notify", lambda *a, **k: None)
+
+    captured_requests: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        sync_mod,
+        "run_job_retrying",
+        lambda payload, run=None, **kw: captured_requests.append(dict(payload)),
+    )
+
+    config = sync_mod.read_file()
+    config["defaults"] = {"--no-chapters": True, "--workers": 4}
+    config["service_defaults"] = {"ATVP": {"options": {"--worst": True}, "service_options": {}}}
+    config["series"] = {
+        654: {
+            "service": "ATVP",
+            "title": "https://tv.apple.com/show/demo",
+            "ladder": "4K-1080p",
+            "options": {
+                "--no-subs": True,
+                "--noatmos": True,
+                "--vbitrate-range": "0-5000",
+                "--tag": "KEEPME",
+            },
+            "service_options": {},
+            "sources": [
+                {
+                    "service": "ATVP",
+                    "title": "https://tv.apple.com/show/demo",
+                    "options": {"--no-subs": True, "--noatmos": True, "--vbitrate-range": "0-5000"},
+                }
+            ],
+        }
+    }
+    ep = {
+        "id": 954,
+        "seriesId": 65,
+        "seasonNumber": 1,
+        "episodeNumber": 1,
+        "title": "Pilot",
+        "hasFile": False,
+        "monitored": True,
+        "series": {"id": 65, "tvdbId": 654, "title": "Leak Test Show"},
+    }
+
+    sync_mod.sync(
+        config,
+        {},
+        [ep],
+        manual=True,
+        kind="manual",
+        extra={
+            "options": {
+                "--quality": "1080",
+                "--vcodec": "AVC",
+                "--range": "SDR",
+                "--vbitrate": 8000,
+                "--a-lang": "en",
+                "--s-lang": "en",
+            },
+            "service_options": {},
+            "bypass_ladder": True,
+        },
+    )
+
+    assert len(captured_requests) == 1
+    sent = captured_requests[0]
+    assert sent["quality"] == [1080]
+    assert sent["vcodec"] == ["AVC"]
+    assert sent["range"] == ["SDR"]
+    assert sent["vbitrate"] == 8000
+    assert sent["a_lang"] == ["en"]
+    assert sent["s_lang"] == ["en"]
+    for leaked in ("no_subs", "no_atmos", "vbitrate_range", "acodec", "channels", "no_chapters", "worst"):
+        assert leaked not in sent, f"{leaked} leaked into manual bypass_ladder request: {sent}"
+    # Non-track defaults across YAML, global defaults, and series options are preserved.
+    assert sent["proxy"] == "http://yaml-proxy.test:8080"
+    assert sent["workers"] == 4
+    assert sent["tag"] == "KEEPME"
+
+
+def test_default_video_respects_request_constraints_without_ladder_and_preserves_hybrid():
+    parts = [
+        {
+            "video": [
+                {
+                    "id": "v-2160-dv",
+                    "height": 2160,
+                    "width": 3840,
+                    "codec": "HEVC",
+                    "range": "DV",
+                    "bitrate": 16000,
+                },
+                {
+                    "id": "v-2160-hdr10",
+                    "height": 2160,
+                    "width": 3840,
+                    "codec": "HEVC",
+                    "range": "HDR10",
+                    "bitrate": 15000,
+                },
+                {
+                    "id": "v-1080-avc",
+                    "height": 1080,
+                    "width": 1920,
+                    "codec": "AVC",
+                    "range": "SDR",
+                    "bitrate": 8000,
+                },
+                {
+                    "id": "v-720-avc",
+                    "height": 720,
+                    "width": 1280,
+                    "codec": "AVC",
+                    "range": "SDR",
+                    "bitrate": 3500,
+                },
+            ],
+            "audio": [{"id": "a-en", "language": "en", "codec": "EC3", "channels": "5.1", "bitrate": 640}],
+            "subtitles": [],
+            "chapters": [],
+        }
+    ]
+    config = {"quality_ladders": [HYBRID_LADDER], "settings": {}}
+
+    # Without a ladder, request constraints narrow default video instead of blindly picking video[0].
+    no_ladder = {"service": "ATVP", "title": "show-1", "ladder": "off"}
+    constrained_1080 = tracks.build_season_tracks(
+        parts,
+        show=no_ladder,
+        config=config,
+        request={"quality": [1080], "vcodec": ["AVC"], "range": ["SDR"]},
+    )
+    assert constrained_1080["defaults"]["video"] == "v-1080-avc"
+    assert "video_range" not in constrained_1080["defaults"]
+
+    constrained_720 = tracks.build_season_tracks(
+        parts,
+        show=no_ladder,
+        config=config,
+        request={"quality": [720]},
+    )
+    assert constrained_720["defaults"]["video"] == "v-720-avc"
+
+    # With a HYBRID ladder step matched, defaults reports video_range == "HYBRID".
+    with_hybrid = tracks.build_season_tracks(
+        parts,
+        show={"service": "ATVP", "title": "show-1", "ladder": "Hybrid-4K"},
+        config=config,
+        request={},
+    )
+    assert with_hybrid["defaults"]["video"] == "v-2160-dv"
+    assert with_hybrid["defaults"]["video_range"] == "HYBRID"
+
+    # When fallback non-HYBRID step matches, video_range is omitted.
+    sdr_only_parts = [{**parts[0], "video": [parts[0]["video"][2]]}]
+    sdr_fallback = tracks.build_season_tracks(
+        sdr_only_parts,
+        show={"service": "ATVP", "title": "show-1", "ladder": "Hybrid-4K"},
+        config=config,
+        request={},
+    )
+    assert sdr_fallback["defaults"]["video"] == "v-1080-avc"
+    assert "video_range" not in sdr_fallback["defaults"]
+
+
+def test_none_codec_string_is_treated_as_empty():
+    parts = [
+        {
+            "video": [
+                {
+                    "id": "v-none",
+                    "height": 1080,
+                    "width": 1920,
+                    "codec": "None",
+                    "codec_display": "None",
+                    "range": "SDR",
+                    "bitrate": 5000,
+                }
+            ],
+            "audio": [
+                {
+                    "id": "a-none",
+                    "language": "en",
+                    "codec": "none",
+                    "codec_display": "NONE",
+                    "channels": "2.0",
+                    "bitrate": 192,
+                },
+                {
+                    "id": "a-none-atmos",
+                    "language": "en",
+                    "codec": "None",
+                    "channels": "5.1",
+                    "atmos": True,
+                    "bitrate": 768,
+                },
+            ],
+            "subtitles": [{"id": "s-none", "language": "en", "codec": "None"}],
+            "chapters": [],
+        }
+    ]
+    res = tracks.build_season_tracks(parts)
+    assert res["video"][0]["codec"] == ""
+    assert res["video"][0]["codec_display"] == ""
+    audio_by_id = {t["id"]: t for t in res["audio"]}
+    assert audio_by_id["a-none"]["codec"] == ""
+    assert audio_by_id["a-none"]["codec_display"] == ""
+    assert audio_by_id["a-none-atmos"]["codec"] == ""
+    assert audio_by_id["a-none-atmos"]["codec_display"] == "Atmos"
+    assert res["subtitles"][0]["codec"] == ""
+
+
+async def test_series_tracks_programmes_series_and_episode_id_lists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    fake = _seed_tracks_engine()
+    fake._catalogue.tracks[("ATVP", "https://tv.apple.com/prog/ep1")] = {"episodes": _sample_parts()}
+    web_mod.sonarr_sync.set_engine(fake)
+
+    password = secrets.token_hex(12)
+    cfg = web_mod.read_config()
+    cfg["auth"] = {"password": web_mod.hash_password(password), "secret": "prog-tracks-secret"}
+    cfg["series"] = {
+        44444: {
+            "service": "ATVP",
+            "programmes": True,
+            "options": {},
+            "service_options": {},
+        },
+        44445: {
+            "service": "ATVP",
+            "title": "https://tv.apple.com/show/demo",
+            "options": {},
+            "service_options": {},
+        },
+    }
+    web_mod.write_config(cfg)
+
+    now = datetime.now(timezone.utc)
+    past1 = (now - timedelta(days=10)).isoformat().replace("+00:00", "Z")
+    past2 = (now - timedelta(days=5)).isoformat().replace("+00:00", "Z")
+    future = (now + timedelta(days=5)).isoformat().replace("+00:00", "Z")
+    episodes_by_series = {
+        44: [
+            {
+                "id": 401,
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "title": "Matched Doc",
+                "airDateUtc": past1,
+                "runtime": 52,
+            },
+            {
+                "id": 402,
+                "seasonNumber": 2,
+                "episodeNumber": 1,
+                "title": "Missing Doc",
+                "airDateUtc": past2,
+                "runtime": 50,
+            },
+        ],
+        45: [
+            {"id": 451, "seasonNumber": 1, "episodeNumber": 1, "title": "Unlisted", "airDateUtc": past1, "runtime": 45},
+            {"id": 452, "seasonNumber": 1, "episodeNumber": 2, "title": "Listed", "airDateUtc": past2, "runtime": 45},
+            {"id": 453, "seasonNumber": 1, "episodeNumber": 3, "title": "Unaired", "airDateUtc": future, "runtime": 45},
+        ],
+    }
+
+    monkeypatch.setattr(
+        web_mod.sonarr_sync,
+        "sonarr_series",
+        lambda wanted, keep=3600: {
+            44444: {"id": 44, "tvdbId": 44444, "title": "Doc Series", "runtime": 50},
+            44445: {"id": 45, "tvdbId": 44445, "title": "List Pick Show", "runtime": 45},
+        },
+    )
+    monkeypatch.setattr(
+        web_mod.sonarr_sync,
+        "sonarr_get",
+        lambda path, **kw: episodes_by_series.get(kw.get("seriesId"), []) if path == "episode" else [],
+    )
+
+    def _fake_programme_for(page, ep, config, manual=False):
+        if ep["id"] == 401:
+            return {"title": "https://tv.apple.com/prog/ep1", "code": "S01E01", "name": "Matched Doc", "how": "pasted"}
+        raise web_mod.sonarr_sync.Unmatched("No programme on ATVP is titled 'Missing Doc' yet")
+
+    monkeypatch.setattr(web_mod.sonarr_sync, "programme_for", _fake_programme_for)
+
+    # Seed service_lists.json so only ep 452 is available on ATVP for series 44445.
+    show_45 = cfg["series"][44445]
+    web_mod.SERVICE_LISTS.write_text(
+        json.dumps(
+            {
+                "44445": {
+                    "sources_signature": web_mod._sources_signature(show_45, cfg),
+                    "service": "ATVP",
+                    "available": {"452": {"service": "S01E02"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = web_mod.build_app(
+        engine=fake,
+        register_loops=False,
+        serve_cfg={"api_secret": "prog-tracks-api"},
+        enable_docs=False,
+        enable_dashboard=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+
+    hdr = {"X-DownStream": "1"}
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.post("/api/login", json={"password": password}, headers=hdr)).status == 200
+
+        # programmes=True series (no top-level title): season 1 resolves tracks, season 2 returns clean per-season error.
+        r_prog = await client.post("/api/series/44444/tracks", json={"seasons": [1, 2]}, headers=hdr)
+        assert r_prog.status == 200
+        prog_body = await r_prog.json()
+        assert "error" not in prog_body["seasons"]["1"]
+        assert len(prog_body["seasons"]["1"]["video"]) == 3
+        assert "Missing Doc" in prog_body["seasons"]["2"]["error"]
+        assert prog_body["seasons"]["2"]["video"] == []
+
+        # episodeIds list prefers the available/aired episode (452) over unlisted first episode (451).
+        r_list = await client.post(
+            "/api/series/44445/tracks",
+            json={"seasons": [1], "episodeIds": {"1": [451, 452, 453]}},
+            headers=hdr,
+        )
+        assert r_list.status == 200
+        list_body = await r_list.json()
+        assert list_body["seasons"]["1"]["episodeId"] == 452
+        assert list_body["seasons"]["1"]["episode"] == "S01E02"
+
+        # Invalid list episodeIds are rejected with 400.
+        assert (
+            await client.post("/api/series/44445/tracks", json={"seasons": [1], "episodeIds": {"1": []}}, headers=hdr)
+        ).status == 400
+        assert (
+            await client.post(
+                "/api/series/44445/tracks", json={"seasons": [1], "episodeIds": {"1": [True]}}, headers=hdr
+            )
+        ).status == 400
+
+
+async def test_plain_retry_preserves_manual_track_extra_and_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    fake = _seed_tracks_engine()
+    web_mod.sonarr_sync.set_engine(fake)
+
+    password = secrets.token_hex(12)
+    cfg = web_mod.read_config()
+    cfg["auth"] = {"password": web_mod.hash_password(password), "secret": "retry-tracks-secret"}
+    cfg["series"] = {
+        12345: {
+            "service": "ATVP",
+            "title": "https://tv.apple.com/show/demo",
+            "sources": [
+                {"service": "ATVP", "title": "https://tv.apple.com/show/demo"},
+                {"service": "STAN", "title": "https://www.stan.com.au/watch/demo"},
+            ],
+            "options": {},
+            "service_options": {},
+        }
+    }
+    web_mod.write_config(cfg)
+
+    monkeypatch.setattr(web_mod, "cdm_refusal", lambda ids, **kw: "")
+    monkeypatch.setattr(web_mod, "still_on_serve", lambda ids, sonarr_name="", **kw: "")
+
+    started: list[dict[str, Any]] = []
+
+    def _fake_start(result, ids, **kwargs):
+        started.append({"job_id": result.job_id, "ids": list(ids), **kwargs})
+        web_mod.sonarr_sync.release_reserved_start(result.job_id)
+
+    monkeypatch.setattr(web_mod, "start_admitted_download", _fake_start)
+
+    app = web_mod.build_app(
+        engine=fake,
+        register_loops=False,
+        serve_cfg={"api_secret": "retry-tracks-api"},
+        enable_docs=False,
+        enable_dashboard=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+
+    hdr = {"X-DownStream": "1"}
+    chosen_opts = {"--quality": "1080", "--vcodec": "AVC", "--a-lang": "ja", "--no-subs": True}
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.post("/api/login", json={"password": password}, headers=hdr)).status == 200
+
+        # 1. Submit manual Choose Tracks download targeting STAN with bypass_ladder.
+        r1 = await client.post(
+            "/api/ui/download",
+            json={
+                "episodeIds": [101],
+                "service": "STAN",
+                "options": chosen_opts,
+                "bypass_ladder": True,
+            },
+            headers=hdr,
+        )
+        assert r1.status == 200
+        batch_id = (await r1.json())["job_id"]
+        assert len(started) == 1
+        assert started[0]["service"] == "STAN"
+        assert started[0]["extra"]["bypass_ladder"] is True
+
+        # 2. Mark item 101 as failed in the durable job store.
+        store = web_mod.sonarr_sync.job_store()
+        item_id = web_mod.jobs.episode_item(None, 101).id
+        store.fail_child(batch_id, item_id, web_mod.jobs.FailureClassification(scope="child", code="download"))
+
+        # 3. Plain Retry (no options, no service_options, no service, no bypass_ladder).
+        r2 = await client.post(
+            "/api/ui/download",
+            json={"episodeIds": [101], "retry": True, "batch": batch_id},
+            headers=hdr,
+        )
+        assert r2.status == 200
+        assert len(started) == 2
+        retry_call = started[1]
+        assert retry_call["service"] == "STAN"
+        assert retry_call["extra"]["bypass_ladder"] is True
+        assert retry_call["extra"]["options"] == chosen_opts
+
+        # Durable job item_options also preserves extra and service across restart.
+        updated = store.get_job(batch_id)
+        assert updated is not None
+        item_eff = updated.request.options_for_item(item_id)
+        assert item_eff["service"] == "STAN"
+        assert item_eff["extra"]["bypass_ladder"] is True
+        assert dict(item_eff["extra"]["options"]) == chosen_opts
+
+        # 4. Explicit Retry With Options overrides old extra/service instead of resurrecting them.
+        store.fail_child(batch_id, item_id, web_mod.jobs.FailureClassification(scope="child", code="download"))
+        r3 = await client.post(
+            "/api/ui/download",
+            json={
+                "episodeIds": [101],
+                "retry": True,
+                "batch": batch_id,
+                "service": "ATVP",
+                "options": {"--quality": "720"},
+            },
+            headers=hdr,
+        )
+        assert r3.status == 200
+        assert len(started) == 3
+        override_call = started[2]
+        assert override_call["service"] == "ATVP"
+        assert override_call["extra"]["options"] == {"--quality": "720"}
+        assert "bypass_ladder" not in override_call["extra"]
