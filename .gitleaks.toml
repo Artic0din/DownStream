@@ -48,3 +48,13 @@ regexes = [
     '''your-secret-key-here''',
     '''your-api-secret''',
 ]
+
+[[allowlists]]
+description = "False-positive generic-api-key match on Python kwarg probe_signature=probe_signature (#274)"
+condition = "AND"
+paths = [
+    '''^downstream/web/web\.py$''',
+]
+regexes = [
+    '''probe_signature=probe_signature''',
+]
