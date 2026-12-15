@@ -9635,7 +9635,24 @@ def keep_service_list(
             else {}
         )
         if qualities is not None:
-            kept.update(qualities=qualities, qualities_checked=now)
+            merged_q = dict(kept.get("qualities") or {})
+            q_at = dict(kept.get("qualities_at") or {})
+            now_ns = time.time_ns()
+            if qualities_started:
+                for k, v in qualities.items():
+                    prev_t = q_at.get(k, 0)
+                    if isinstance(prev_t, int) and qualities_started < prev_t <= now_ns:
+                        continue
+                    merged_q[k] = v
+                    q_at[k] = qualities_started
+                for k in list(merged_q):
+                    if k not in qualities:
+                        prev_t = q_at.get(k, 0)
+                        if not (isinstance(prev_t, int) and qualities_started < prev_t <= now_ns):
+                            merged_q.pop(k, None)
+                kept.update(qualities=merged_q, qualities_checked=now, **({"qualities_at": q_at} if q_at else {}))
+            else:
+                kept.update(qualities=qualities, qualities_checked=now)
         if elsewhere is not None:
             kept.update(elsewhere=elsewhere, elsewhere_checked=now)
         lists[str(tvdb)] = {
@@ -9865,6 +9882,7 @@ def refresh_service_lists(now: datetime) -> int:
                 keep_service_list(tvdb, show, found)  # kept first: a failure asking the qualities keeps the listing
                 hit = lists.get(str(tvdb))  # its qualities only for the same service, URL and numbering
                 if not (same_listing(hit, show) and fresh(hit, "qualities_checked")):
+                    qualities_started = time.time_ns()
                     if (
                         qualities := season_qualities(
                             show,
@@ -9873,7 +9891,7 @@ def refresh_service_lists(now: datetime) -> int:
                             hit.get("qualities") if same_listing(hit, show) else None,
                         )
                     ) is not None:
-                        keep_service_list(tvdb, show, found, qualities)
+                        keep_service_list(tvdb, show, found, qualities, qualities_started=qualities_started)
                 if not (same_listing(hit, show) and fresh(hit, "elsewhere_checked")):
                     keep_service_list(
                         tvdb,

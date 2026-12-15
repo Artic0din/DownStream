@@ -67,14 +67,14 @@ const qualPill = (m, q, checking = false) => {
   const t = qualText(q);
   return t ? `<span class="qpill">${esc(svc(m.setup.service))}: ${esc(t)}</span>` : checking ? '<span class="qpill muted">Checking quality…</span>' : '';
 };
-function movie(root, m, u = m.setup, probed = new Map()) {  // u: the setup shown, what was typed when an import's end draws it again
+function movie(root, m, u = m.setup, probed = { gen: 0, entries: new Map() }) {  // u: the setup shown, what was typed when an import's end draws it again
   const can = ['missing', 'held'].includes(m.status) && m.setup.service, retry = !!m.why, at = turn;
-  const qKey = `${m.tmdbId}|${m.setup.service || ''}|${m.setup.title || ''}`, entry = probed.get(qKey);
+  const qKey = `${m.tmdbId}|${m.setup.service || ''}|${m.setup.title || ''}`, entry = probed.entries.get(qKey);
   const knownQ = m.quality || entry?.value, pending = Boolean(!knownQ && entry?.pending);
   const needProbe = Boolean(m.setup.service && !knownQ && m.status !== 'imported' && !entry);
   root.dataset.was = m.status + m.why;
   root.dataset.qkey = qKey;
-  const myGen = saveGen;
+  const myGen = probed.gen;
   const svcs = [['', 'None'], ...[...new Set([...(S?.services || []), u.service].filter(Boolean))].sort().map(t => [t, svc(t)])];
   const ladders = [['', 'Same as Service'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const sel = (name, label, choices) => `<div class="fcell"><label for="mv-${name}">${label}</label><select class="field" id="mv-${name}" name="${name}">${
@@ -96,15 +96,15 @@ function movie(root, m, u = m.setup, probed = new Map()) {  // u: the setup show
     ${field('subtitles', 'Subtitle Languages', { value: langs('subtitles'), attrs: 'placeholder="en"' })}${tog('hold', 'Hold')}${tog('skip', 'Skip')}</div>
     <div class="stack"><button class="btn primary block lg">Save</button></div></form>`);
   if (needProbe) {
-    probed.set(qKey, { pending: true, value: null });
+    probed.entries.set(qKey, { pending: true, value: null });
     api(`/api/movies/${m.tmdbId}/quality`, {}).then(q => {
-      if (at !== turn || myGen !== saveGen || root.dataset.qkey !== qKey || !root.isConnected) return;
-      probed.set(qKey, { pending: false, value: q });
+      if (myGen === probed.gen) probed.entries.set(qKey, { pending: false, value: q });
+      if (at !== turn || myGen !== probed.gen || root.dataset.qkey !== qKey || !root.isConnected) return;
       const slot = root.querySelector('[data-mq]');
       if (slot) slot.innerHTML = qualPill(m, q);
     }, () => {
-      if (at !== turn || myGen !== saveGen || root.dataset.qkey !== qKey || !root.isConnected) return;
-      probed.set(qKey, { pending: false, value: null });
+      if (myGen === probed.gen) probed.entries.set(qKey, { pending: false, value: null });
+      if (at !== turn || myGen !== probed.gen || root.dataset.qkey !== qKey || !root.isConnected) return;
       const slot = root.querySelector('[data-mq]');
       if (slot) slot.innerHTML = '';
     });
@@ -122,8 +122,8 @@ function movie(root, m, u = m.setup, probed = new Map()) {  // u: the setup show
         m.setup = await api(`/api/movies/${m.tmdbId}`, { ...v, hold: form.hold.checked, skip: form.skip.checked }, 'PUT');
       } catch (error) { return refuse(button.parentElement, error.message); }
       say('Saved');
-      saveGen++;
-      probed.clear();
+      probed.gen++;
+      probed.entries.clear();
       open(root, m.tmdbId, false, at, probed);
     });
   });
@@ -133,8 +133,8 @@ function movie(root, m, u = m.setup, probed = new Map()) {  // u: the setup show
     open(root, m.tmdbId, false, at, probed);
   }));
 }
-let asked = 0, seen = null, last = 0, saveGen = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
-function open(root, tmdb, again, mine = turn, probed = new Map()) {  // mine: the screen's turn, not the one its Save or Download ends in
+let asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
+function open(root, tmdb, again, mine = turn, probed = { gen: 0, entries: new Map() }) {  // mine: the screen's turn, not the one its Save or Download ends in
   const now = mine === turn ? ++asked : -1;
   return Promise.all([api('/api/movies'), state().catch(() => {})]).then(([a]) => {
     if (mine !== turn || now !== asked || !root.isConnected) return;
@@ -151,7 +151,7 @@ function open(root, tmdb, again, mine = turn, probed = new Map()) {  // mine: th
 export function render(root, { tmdb }) {
   if (!tmdb) return shelf(root);
   root.innerHTML = `<h1 class="sr" id="view-h">Movies</h1><div class="sk feature-sk" aria-hidden="true"></div>${skeleton(3)}`;
-  const probed = new Map();
+  const probed = { gen: 0, entries: new Map() };
   let ids = seen = null;  // ids: the runs', as the shelf has them: a download that starts, ends or fails changes where it stands (#259)
   open(root, tmdb, false, turn, probed);
   // that, or an import that ends after /api/movies answered: the movie shown as it stands now, without leaving (#257)

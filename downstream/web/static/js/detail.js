@@ -68,17 +68,18 @@ function epAvail(probe, e, u, checking, trusty) {
   if (!probe) return { kind: 'none', text: '' };
   const n = e.seasonNumber, svcName = seasonSvc(u, n), q = qualText(probe.qualities?.[String(n)]);
   const listed = String(e.id) in (probe.available || {}), failedPage = pageFailed(probe, u, n);
-  if (trusty && !listed && !failedPage) return aired(e) ? { kind: 'unavailable', text: `Not on ${svcName}` } : { kind: 'none', text: '' };
+  if (failedPage) return { kind: 'none', text: '' };
+  if (trusty && !listed) return aired(e) ? { kind: 'unavailable', text: `Not on ${svcName}` } : { kind: 'none', text: '' };
   if (q && (listed || !trusty)) return { kind: 'known', text: `Available on ${svcName}: ${q}` };
   return checking.has(n) && (listed || !trusty) ? { kind: 'checking', text: 'Checking quality…' } : { kind: 'none', text: '' };
 }
 function seasonBadge(probe, n, list, u, checking, trusty) {
   if (!probe || n <= 0) return '';
   const listed = list.some(e => String(e.id) in (probe.available || {})), q = qualText(probe.qualities?.[String(n)]);
-  const failedPage = pageFailed(probe, u, n);
+  if (pageFailed(probe, u, n)) return '';
   if (q && (listed || !trusty)) return `<span class="qpill">${esc(q)}</span>`;
   if (checking.has(n) && (listed || !trusty)) return '<span class="qpill muted" aria-hidden="true">Checking quality…</span>';
-  if (trusty && !failedPage && list.some(aired) && !listed) return `<span class="qpill muted">Not on ${esc(seasonSvc(u, n))}</span>`;
+  if (trusty && list.some(aired) && !listed) return `<span class="qpill muted">Not on ${esc(seasonSvc(u, n))}</span>`;
   return '';
 }
 function missingQualSeasons(probe, eps, trusty) {
@@ -176,21 +177,26 @@ function follow(watch, s, sent, fn) {
   });
 }
 // asks: [ids, options] in turn (Episodes: the missing, then the upgrades replacing their files); a refusal stops the rest
-const download = (asks, button, sent, done) => busy(button, 'Downloading', async () => {
-  const root = button.closest('main'), at = button.closest('.acts, .titlebar, .ep') || (button.closest('.selbar') && root.querySelector('.eptop .titlebar')) || button, queued = [];
-  let refusal = '';
-  unoops(at);
-  for (const [ids, options] of asks.filter(([ids]) => ids.length)) {
-    const a = await ask(ids, options);
-    queued.push(...a.queued), refusal = a.refusal;
-    if (refusal) break;
-  }
-  if (!root.isConnected) return LATE;  // left since: nothing to draw or say (its button may be redrawn while it is shown)
-  if (refusal) oops(at, refusal, root);
-  queued.forEach(id => sent.add(id));
-  if (queued.length) { say([`${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. '), root); done(); }
-  return LATE;
-});
+const download = (asks, button, sent, done, fallbackRoot = null) => {
+  const run = async () => {
+    const root = button?.closest('main') || fallbackRoot;
+    const at = button?.closest('.acts, .titlebar, .ep') || (button?.closest('.selbar') && root?.querySelector('.eptop .titlebar')) || button || root?.querySelector('[data-k="seasons"]');
+    const queued = [];
+    let refusal = '';
+    if (at) unoops(at);
+    for (const [ids, options] of asks.filter(([ids]) => ids.length)) {
+      const a = await ask(ids, options);
+      queued.push(...a.queued), refusal = a.refusal;
+      if (refusal) break;
+    }
+    if (!root?.isConnected) return LATE;  // left since: nothing to draw or say (its button may be redrawn while it is shown)
+    if (refusal && at?.isConnected) oops(at, refusal, root);
+    queued.forEach(id => sent.add(id));
+    if (queued.length) { say([`${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. '), root); done(); }
+    return LATE;
+  };
+  return button ? busy(button, 'Downloading', run) : run();
+};
 // A series' upgrades (GET /api/upgrades?tvdb=: its finds, and whether a check covered it) and the check going on (GET
 // /api/upgrades scan, which only the whole list gives); fn draws them. Read again every 1.5 s while a check runs, and after a
 // read that failed during one. The scan first: a check marks itself ended only once its finds are written (web.py scan_upgrades_in)
@@ -597,8 +603,8 @@ function detail(root, s, u, watch) {
       const id = +t.dataset.redl, ep = (eps || []).find(x => x.id === id), fid = ep?.episodeFileId;
       const note = replaceNote(probeData, ep ? [ep] : [], u, qt.checking, qt.trusty());
       if (!await confirmed(`Replace ${code(ep)}?`, 'Replace', `Replaces the file on disk of ${code(ep)} ${ep.title}.${note}`) || !root.isConnected) return;
-      const btn = t.isConnected ? t : root.querySelector(`[data-redl="${id}"]`) || root;
-      download([[[id], { sonarr: where.sonarr, replace: true, ...(fid ? { files: () => ({ [id]: fid }) } : {}) }]], btn, sent, refresh);
+      const btn = t.isConnected ? t : root.querySelector(`[data-redl="${id}"]`);
+      download([[[id], { sonarr: where.sonarr, replace: true, ...(fid ? { files: () => ({ [id]: fid }) } : {}) }]], btn, sent, refresh, root);
     }
     if (t?.dataset.dlSeason != null) {
       const n = +t.dataset.dlSeason;

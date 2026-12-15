@@ -666,23 +666,43 @@ def where(
 _TRACK_PARAM_KEYS = ("profile", "remote", "cdm_type", "server")
 
 
-def _quality_key(entry: dict, config: dict, coord=None, engine: SyncEngine | None = None) -> str:
+def _quality_key(
+    entry: dict,
+    config: dict,
+    coord=None,
+    engine: SyncEngine | None = None,
+    dl_cache: dict[str, dict | None] | None = None,
+) -> str:
     """Digest of movie setup and effective track-affecting options (including worker dl defaults; no secrets stored)."""
     if not entry.get("service"):
         return ""
     service = str(entry["service"])
     show = {**entry, "service": service}
-    eng = engine
-    if eng is None and coord is not None:
+    dl_raw: dict | None = None
+    if engine is not None:
+        dl_raw = engine.system.config().dl
+    elif dl_cache is not None and service in dl_cache:
+        dl_raw = dl_cache[service]
+    elif coord is not None:
         with contextlib.suppress(EngineError, sonarr_sync.JobFailed, AttributeError):
             _, eng = sonarr_sync.resolve_worker(service, config, coordinator=coord)
-    if eng is not None:
-        params, own = _movie_dl_params(show, config, eng)
-        effective = {k: params[k] for k in _TRACK_PARAM_KEYS if k in params}
+            dl_raw = eng.system.config().dl
+        if dl_cache is not None:
+            dl_cache[service] = dl_raw
+    dl, own = sonarr_sync.stacked(show, config)
+    if dl_raw is not None:
+        dl_config = options.from_dl_config(dl_raw, service)
+        dl_config.pop("skip_existing", None)
+        for key in ("proxy", "proxy_download"):
+            if key in dl_config and sonarr_sync._drop_yaml_proxy(dl_config[key]):
+                dl_config.pop(key)
+        for flag, value in dl.items():
+            if value is False:
+                dl_config.pop(options.name_of(flag), None)
+        params = {**dl_config, **options.to_params(dl, options.dl_specs())}
     else:
-        dl, own = sonarr_sync.stacked(show, config)
         params = options.to_params(dl, options.dl_specs())
-        effective = {k: params[k] for k in _TRACK_PARAM_KEYS if k in params}
+    effective = {k: params[k] for k in _TRACK_PARAM_KEYS if k in params}
     relevant = {"for": setup_key(entry), "dl": effective, "own": own}
     return hashlib.sha256(json.dumps(relevant, sort_keys=True, default=str).encode("utf8")).hexdigest()
 
@@ -699,13 +719,22 @@ def _quality_fresh(quality: dict | None, key: list[str], qkey: str = "") -> bool
     return datetime.now(timezone.utc) - checked < timedelta(days=7)
 
 
-def _public_quality(quality: dict | None, entry: dict, config: dict, coord=None) -> dict | None:
-    if not entry.get("service"):
-        return None
-    if not _quality_fresh(quality, setup_key(entry), _quality_key(entry, config, coord=coord)) or quality.get("remote"):
+def _public_quality(
+    quality: dict | None,
+    entry: dict,
+    config: dict,
+    coord=None,
+    dl_cache: dict[str, dict | None] | None = None,
+) -> dict | None:
+    if not entry.get("service") or not isinstance(quality, dict) or quality.get("remote"):
         return None
     video, audio = str(quality.get("video") or ""), str(quality.get("audio") or "")
     if not video and not audio:
+        return None
+    skey = setup_key(entry)
+    if not _quality_fresh(quality, skey):
+        return None
+    if "qkey" in quality and quality.get("qkey") != _quality_key(entry, config, coord=coord, dl_cache=dl_cache):
         return None
     return {"video": video, "audio": audio, "checked": str(quality.get("checked") or "")}
 
@@ -806,6 +835,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
         entries = movie_entries(config)
         state, busy, downloads = read_state(coord), active_movies(coord), sonarr_sync._coord_downloads(coord)
         job_failures = failed_downloads(coord)
+        dl_cache: dict[str, dict | None] = {}
         out = []
         for m in radarr.radarr_movies(url, key):
             if not isinstance(m.get("tmdbId"), int):
@@ -814,7 +844,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
             entry = entries.get(m["tmdbId"]) or {}
             own = state.get(str(m["tmdbId"])) or {}
             status, why = where(m, entry, own, busy, downloads, job_failures.get(m["tmdbId"]))
-            quality = _public_quality(own.get("quality"), entry, config, coord=coord)
+            quality = _public_quality(own.get("quality"), entry, config, coord=coord, dl_cache=dl_cache)
             out.append(
                 {
                     "tmdbId": m["tmdbId"],
