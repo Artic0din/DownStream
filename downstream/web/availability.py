@@ -1112,6 +1112,7 @@ def probe_service_availability(
                 prev_quality = prev_season.get("quality")
                 if (
                     isinstance(prev_quality, Mapping)
+                    and not prev_season.get("quality_stale")
                     and isinstance(prev_eps, int)
                     and not isinstance(prev_eps, bool)
                     and prev_eps == len(eps)
@@ -1137,6 +1138,7 @@ def probe_service_availability(
 
         quality: dict[str, Any] | None = None
         quality_ts = probed_at_iso
+        quality_stale = False
         if not auth_error:
             try:
                 parts = list_tracks_fn(probe_show, rep_key)
@@ -1163,6 +1165,7 @@ def probe_service_availability(
                             cached_checked,
                         )
                         quality_ts = prev_q_ts.isoformat() if prev_q_ts is not None else ""
+                        quality_stale = True
                     else:
                         quality = None
         season_entry: dict[str, Any] = {
@@ -1172,6 +1175,8 @@ def probe_service_availability(
         }
         if quality is not None and quality_ts:
             season_entry["quality_probed_at"] = quality_ts
+        if quality_stale:
+            season_entry["quality_stale"] = True
         seasons_out[season_key] = season_entry
 
     return {

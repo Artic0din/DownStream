@@ -1504,13 +1504,13 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     assert row_transient_no_match["status"] == "error"
     assert "Upstream 503" in row_transient_no_match["error"]
 
-    # 7. Non-auth list_tracks error during delta refresh preserves previous season quality and its older timestamp.
+    # 7. Non-auth list_tracks error on a changed sample preserves prior quality for display but keeps it eligible for retry.
     row_track_err = availability.probe_service_availability(
         {"tag": "ATVP", "name": "Apple TV+"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=search_fn,
-        list_titles_fn=lambda ps: _episode_list({1: 5}),
+        list_titles_fn=lambda ps: _episode_list({1: 6}),
         list_tracks_fn=lambda ps, ep: (_ for _ in ()).throw(RuntimeError("Manifest timeout")),
         title_key_fn=_simple_title_key,
         eq_height_fn=eq_height,
@@ -1519,11 +1519,35 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         cached_row=row,
         cached_checked=t_3d.isoformat(),
         force_tracks=False,
-        now=t_8d,
+        now=t_3d + timedelta(days=1),
     )
     assert row_track_err["status"] == "found"
+    assert row_track_err["seasons"]["1"]["episodes"] == 6
+    assert row_track_err["seasons"]["1"]["sample_episode"] == "S01E06"
     assert row_track_err["seasons"]["1"]["quality"]["video"] == "2160p HEVC DV"
-    assert row_track_err["seasons"]["1"]["quality_probed_at"] == t0.isoformat()
+    assert row_track_err["seasons"]["1"]["quality_stale"] is True
+
+    # Next delta refresh (still within 7d TTL and same S01E06) MUST retry list_tracks and clear quality_stale.
+    track_calls.clear()
+    row_track_recovered = availability.probe_service_availability(
+        {"tag": "ATVP", "name": "Apple TV+"},
+        serie,
+        ladder=FOUR_K_LADDER,
+        search_fn=search_fn,
+        list_titles_fn=lambda ps: _episode_list({1: 6}),
+        list_tracks_fn=list_tracks_fn,
+        title_key_fn=_simple_title_key,
+        eq_height_fn=eq_height,
+        climb_fn=climb,
+        track_label_fn=track_label,
+        cached_row=row_track_err,
+        cached_checked=(t_3d + timedelta(days=1)).isoformat(),
+        force_tracks=False,
+        now=t_3d + timedelta(days=2),
+    )
+    assert track_calls == ["S01E06"]
+    assert row_track_recovered["seasons"]["1"]["quality"]["video"] == "1080p AVC SDR"
+    assert "quality_stale" not in row_track_recovered["seasons"]["1"]
 
 
 def test_merge_availability_cache_entry_concurrent_disjoint_and_stale_rejection():
