@@ -12,7 +12,7 @@ import requests
 
 from tests.downloader.lang_selection.test_track_selection import episode, kept, selection, video
 from tests.downloader.tracks.test_mux_default_language import downloaded_tracks
-from downstream.downloader.core.api.handlers import scrub_track_data
+from downstream.downloader.core.api.session_handlers import scrub_track_data
 from downstream.downloader.core.config import config
 from downstream.downloader.core.tracks import Audio, Tracks
 from downstream.downloader.core.wire import apply_tracks_reply, build_title, serialize_tracks_reply

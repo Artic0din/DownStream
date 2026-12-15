@@ -14,16 +14,18 @@ import json
 import threading
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
-from aiohttp import web
 
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import auth_policy, service_launch, session_handlers
 from downstream.downloader.core.api.session_store import get_session_store
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.titles.movie import Movie
 
 pytestmark = pytest.mark.unit
+
+T = TypeVar("T")
 
 # Bounds the wait when the loop is blocked, so a regression fails the test instead of hanging.
 HANDSHAKE_TIMEOUT = 5.0
@@ -41,7 +43,7 @@ class Handshake:
         self.entered.set()
         self.loop_was_blocked = not self.resume.wait(timeout=HANDSHAKE_TIMEOUT)
 
-    async def drive(self, call: Callable[[], Awaitable[web.Response]]) -> web.Response:
+    async def drive(self, call: Callable[[], Awaitable[T]]) -> T:
         task = asyncio.create_task(call())
         # Reached only while the loop is free.
         await asyncio.to_thread(self.entered.wait, HANDSHAKE_TIMEOUT)
@@ -81,7 +83,7 @@ async def test_session_titles_leaves_the_loop_free() -> None:
     session = await store.create("EXAMPLE", BlockingTitles(handshake), session_id="loop-test-titles")
     session.presence.attached()
     try:
-        response = await handshake.drive(lambda: handlers.session_titles_handler("loop-test-titles"))
+        response = await handshake.drive(lambda: session_handlers.session_titles_handler("loop-test-titles"))
     finally:
         await store.delete("loop-test-titles")
 
@@ -93,11 +95,12 @@ async def test_session_titles_leaves_the_loop_free() -> None:
 async def test_list_tracks_leaves_the_loop_free(monkeypatch: pytest.MonkeyPatch) -> None:
     handshake = Handshake()
     service = BlockingTracks(handshake)
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: "EXAMPLE")
-    monkeypatch.setattr(handlers, "launch_served", lambda *args, **kwargs: handlers.Launched(service, None, None))
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: "EXAMPLE")
+    monkeypatch.setattr(
+        service_launch, "launch_served", lambda *args, **kwargs: service_launch.Launched(service, None, None)
+    )
 
-    data = {"service": "EXAMPLE", "title_id": "movie-0001"}
-    response = await handshake.drive(lambda: handlers.list_tracks_handler(data))
+    result = await handshake.drive(lambda: EmbeddedEngine().catalogue.list_tracks("EXAMPLE", "movie-0001"))
 
     assert not handshake.loop_was_blocked, "get_tracks blocked the event loop"
-    assert json.loads(response.body)["title"]["name"] == "Film"
+    assert result.to_dict()["title"]["name"] == "Film"

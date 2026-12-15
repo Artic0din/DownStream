@@ -9,9 +9,11 @@ import time
 
 import pytest
 
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import service_launch, session_handlers, session_licensing
 from downstream.downloader.core.api import session_store as session_store_module
+from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.session_store import SessionStore
+from downstream.downloader.core.engine import EmbeddedEngine
 
 pytestmark = pytest.mark.unit
 
@@ -53,7 +55,7 @@ async def test_a_client_delete_closes_the_service_off_the_loop(store: SessionSto
     entry = await store.create("EXAMPLE", service, session_id="sess")
     entry.presence.attached()
 
-    await handlers.session_delete_handler("sess")
+    await EmbeddedEngine().auth.close_session("sess")
     await settled(store)
 
     assert len(service.closes) == 1
@@ -121,9 +123,11 @@ async def test_the_create_handler_hands_its_login_to_the_session(
     store: SessionStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = Service()
-    monkeypatch.setattr(handlers, "launch_served", lambda *args, **kwargs: handlers.Launched(service, None, None))
+    monkeypatch.setattr(
+        service_launch, "launch_served", lambda *args, **kwargs: service_launch.Launched(service, None, None)
+    )
 
-    await handlers.session_create_handler({"service": "EXAMPLE", "title_id": "movie-0001", "session_id": SESSION_ID})
+    await EmbeddedEngine().auth.create_session("EXAMPLE", title_id="movie-0001", options={"session_id": SESSION_ID})
     entry = store.peek(SESSION_ID)
     assert entry is not None and entry.login is not None and not entry.login.done()
 
@@ -160,9 +164,11 @@ async def test_slow_login_outlasting_shutdown_still_closes_service(
 
     service = Service()
     monkeypatch.setattr(store_mod, "LOGIN_WAIT", 0.05)
-    monkeypatch.setattr(handlers, "launch_served", lambda *args, **kwargs: handlers.Launched(service, None, None))
+    monkeypatch.setattr(
+        service_launch, "launch_served", lambda *args, **kwargs: service_launch.Launched(service, None, None)
+    )
 
-    await handlers.session_create_handler({"service": "EXAMPLE", "title_id": "movie-0001", "session_id": SESSION_ID})
+    await EmbeddedEngine().auth.create_session("EXAMPLE", title_id="movie-0001", options={"session_id": SESSION_ID})
     with caplog.at_level(logging.WARNING, logger="api.session"):
         await store.close()
     assert "Timed out waiting" in caplog.text
@@ -339,10 +345,10 @@ async def test_delete_without_release_releases_active_title_as_failed_before_clo
     service = PlaybackService()
     await _session_with_titles(store, service)
 
-    resp = await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    resp = await session_handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
     assert resp.status == 200
 
-    await handlers.session_delete_handler("sess")
+    await EmbeddedEngine().auth.close_session("sess")
     await settled(store)
 
     assert service.events == [("release", "title-1", "failed"), ("close",)]
@@ -355,7 +361,7 @@ async def test_expiry_without_release_releases_active_title_as_failed_before_clo
     service = PlaybackService()
     entry = await _session_with_titles(store, service)
 
-    resp = await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    resp = await session_handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
     assert resp.status == 200
     entry.idle_since = time.monotonic() - store.ttl - 100
 
@@ -374,7 +380,7 @@ async def test_shutdown_without_release_releases_active_title_as_failed_before_c
     service = PlaybackService()
     await _session_with_titles(store, service)
 
-    resp = await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    resp = await session_handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
     assert resp.status == 200
 
     await store.close()
@@ -388,8 +394,8 @@ async def test_normal_release_clears_active_title_so_retirement_does_not_double_
     service = PlaybackService()
     await _session_with_titles(store, service)
 
-    await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
-    await handlers.session_release_handler({"title_id": "title-1", "outcome": "completed"}, "sess")
+    await session_handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    await session_licensing.session_release_handler({"title_id": "title-1", "outcome": "completed"}, "sess")
     await store.delete("sess")
     await settled(store)
 
@@ -402,8 +408,8 @@ async def test_failed_release_handler_keeps_active_title_for_retirement_retry(
     service = PlaybackService(release_errors={"title-1": RuntimeError})
     await _session_with_titles(store, service)
 
-    await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
-    await handlers.session_release_handler({"title_id": "title-1", "outcome": "completed"}, "sess")
+    await session_handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    await session_licensing.session_release_handler({"title_id": "title-1", "outcome": "completed"}, "sess")
     await store.delete("sess")
     await settled(store)
 
@@ -424,11 +430,11 @@ async def test_reused_track_id_across_episodes_does_not_reactivate_completed_epi
 
     entry.add_tracks("ep-1", Tracks([Video(id_="v1", url="https://example.invalid/1.mp4", language="en")]))
     entry.mark_track_active("v1")
-    await handlers.session_release_handler({"title_id": "ep-1", "outcome": "completed"}, "sess")
+    await session_licensing.session_release_handler({"title_id": "ep-1", "outcome": "completed"}, "sess")
 
     entry.add_tracks("ep-2", Tracks([Video(id_="v1", url="https://example.invalid/2.mp4", language="en")]))
     entry.mark_track_active("v1")
-    await handlers.session_release_handler({"title_id": "ep-2", "outcome": "completed"}, "sess")
+    await session_licensing.session_release_handler({"title_id": "ep-2", "outcome": "completed"}, "sess")
 
     await store.delete("sess")
     await settled(store)
@@ -447,8 +453,8 @@ async def test_failing_release_on_retirement_still_releases_other_titles_and_clo
     service = PlaybackService(release_errors={"title-1": error})
     await _session_with_titles(store, service, title_ids=("title-1", "title-2"))
 
-    await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
-    await handlers.session_tracks_handler({"title_id": "title-2"}, "sess")
+    await session_handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    await session_handlers.session_tracks_handler({"title_id": "title-2"}, "sess")
 
     with caplog.at_level(logging.WARNING, logger="api.session"):
         await store.delete("sess")
@@ -480,23 +486,25 @@ async def test_license_request_marks_title_active_for_retirement_release(
     entry.tracks = {"trk-1": track1, "trk-2": track2}  # type: ignore[dict-item]
     entry.tracks_by_title = {"title-1": {"trk-1": track1}, "title-2": {"trk-2": track2}}  # type: ignore[dict-item]
 
-    monkeypatch.setattr(handlers, "handle_proxy_license", lambda *a, **k: web.json_response({"license": "b2s="}))
+    monkeypatch.setattr(
+        session_licensing, "handle_proxy_license", lambda *a, **k: web.json_response({"license": "b2s="})
+    )
     monkeypatch.setattr(
         server_keys, "resolve_batch", lambda *a, **k: server_keys.BatchKeys(keys={"trk-2": {"kid": "key"}})
     )
-    monkeypatch.setattr(handlers, "request_policy", lambda _req: SimpleNamespace(allows=lambda *a: True))
 
-    handlers.license_response(
+    policy = KeyPolicy({"server_cdm": True})
+    session_licensing.license_response(
         {"track_id": "trk-1", "challenge": "Qw==", "drm_type": "widevine", "mode": "proxy"},
         entry,
         "sess",
-        None,
+        policy,
     )
-    handlers.license_response(
+    session_licensing.license_response(
         {"track_ids": ["trk-2"], "drm_type": "widevine", "mode": "server_cdm"},
         entry,
         "sess",
-        None,
+        policy,
     )
 
     await store.delete("sess")
@@ -513,7 +521,7 @@ async def test_close_service_with_active_titles_is_idempotent(store: SessionStor
     service = PlaybackService()
     entry = await _session_with_titles(store, service)
 
-    await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    await session_handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
     entry.close_service()
     entry.close_service()
 

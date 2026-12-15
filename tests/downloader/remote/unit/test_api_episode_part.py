@@ -8,13 +8,13 @@ fields, and SeasonRange.convert passing already-parsed wanted keys through.
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any
 
 import pytest
 
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import auth_policy, service_launch
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.titles.episode import Episode
 from downstream.downloader.core.utils.click_types import SEASON_RANGE
 from downstream.downloader.core.wire import build_title, serialize_title
@@ -59,16 +59,17 @@ class _FakeService:
 
 
 def run_list_tracks(monkeypatch: pytest.MonkeyPatch, titles: list[Episode], **data: Any) -> dict[str, Any]:
-    """Drive list_tracks_handler end to end with the service layer stubbed out."""
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: "FAKE")
-    monkeypatch.setattr(handlers, "launch_served", lambda *a, **kw: handlers.Launched(_FakeService(titles), None, None))
-    payload = {"service": "FAKE", "title_id": "t1", **data}
+    """Drive EmbeddedEngine.catalogue.list_tracks end to end with the service layer stubbed out."""
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: "FAKE")
+    monkeypatch.setattr(
+        service_launch, "launch_served", lambda *a, **kw: service_launch.Launched(_FakeService(titles), None, None)
+    )
     try:
-        response = asyncio.run(handlers.list_tracks_handler(payload))
+        result = asyncio.run(EmbeddedEngine().catalogue.list_tracks("FAKE", "t1", options=data))
     except APIError as e:
         # routes.py turns this into the HTTP error body; keep the fields the tests assert on
         return {"status": e.http_status, "error_code": e.error_code, "details": e.details}
-    return json.loads(response.body)
+    return result.to_dict()
 
 
 def selected(result: dict[str, Any]) -> list[str]:

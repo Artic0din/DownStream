@@ -14,7 +14,7 @@ from tests.downloader.core.key_resolver import resolver
 from tests.downloader.core.test_playready_multi_header import _drm, _wrm_header
 from tests.downloader.remote.key_source import remote_session
 from tests.downloader.remote.sessions import session_entry
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_licensing
 from downstream.downloader.core.drm import PlayReady
 from downstream.downloader.core.manifests.hls import HLS
 from downstream.downloader.core.remote_protocol import LicensingMode, Licensor
@@ -80,13 +80,13 @@ def relay(
         tracks={"vid": SimpleNamespace(id="vid", drm=drm())},
         licensing=LicensingMode(Licensor.NO_DEVICE),
     )
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda *a, **k: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda *a, **k: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, s: SimpleNamespace())
     wire: list[Any] = []
 
     def post(route: str, body: Any, **_: Any) -> Any:
         wire.append(body.get("pssh"))
-        return json.loads(cast(bytes, handlers.license_response(body, session, "sess", None).body))
+        return json.loads(cast(bytes, session_licensing.license_response(body, session, "sess", None).body))
 
     remote = remote_session(None, {})
     remote.client = cast(Any, SimpleNamespace(post=post))

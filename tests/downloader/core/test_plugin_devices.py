@@ -14,12 +14,13 @@ from tests.downloader.drm_plugins import EXAMPLE, ExampleDevice
 from tests.downloader.remote.sessions import launch_session
 from downstream.downloader.commands.dl import dl
 from downstream.downloader.core import plugins
-from downstream.downloader.core.api import handlers, key_policy
+from downstream.downloader.core.api import auth_policy, key_policy, service_launch, service_options
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.cdm import loader
 from downstream.downloader.core.config import config
 from downstream.downloader.core.plugins import load_folder
 from downstream.downloader.core.remote_protocol import Licensor
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -115,7 +116,7 @@ def local_device(cdm: dict) -> str:
 def server_device(cdm: dict) -> str:
     """The name of the device the server loads for the EXAMPLE plugin system."""
     config.cdm = cdm
-    device = handlers.load_full_cdm("EXAMPLE", None, "example")
+    device = service_launch.load_full_cdm("EXAMPLE", None, "example")
     assert isinstance(device, ExampleDevice)
     return device.path.read_bytes().decode()
 
@@ -189,14 +190,13 @@ def test_a_served_service_gets_a_device_by_system_only_where_the_server_licenses
         return SimpleNamespace(authenticate=lambda cookies, credential: None)
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *a: (None, []))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a, **_: loads.append(a[:3]))
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: SimpleNamespace())
-    monkeypatch.setattr(handlers, "instantiate_service", instantiate)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *a: (None, []))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *a, **_: loads.append(a[:3]))
+    monkeypatch.setattr(Services, "load", lambda tag: SimpleNamespace())
+    monkeypatch.setattr(service_options, "instantiate_service", instantiate)
 
-    monkeypatch.setattr(handlers, "request_policy", lambda request: KeyPolicy({"server_cdm": grant}))
     if licensor is None:
-        handlers.launch_served(handlers.LIST, {}, "EXAMPLE", "t", None)
+        service_launch.launch_served(service_launch.LIST, {}, "EXAMPLE", "t", None, KeyPolicy({"server_cdm": grant}))
     else:
         launch_session("EXAMPLE", "t", {}, licensor=licensor)
     cdm_for = seen["ctx"].obj.cdm_for

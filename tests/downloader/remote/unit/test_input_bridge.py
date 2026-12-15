@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from json import loads
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +12,7 @@ import pytest
 from downstream.downloader.core.api.input_bridge import NO_USER_MESSAGE, InputBridge, NoUserBridge
 from downstream.downloader.core.approval import ApprovalNotice
 from downstream.downloader.core.authentication import AuthenticationObservation, AuthenticationState
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import AuthStatus
 
 pytestmark = pytest.mark.unit
@@ -266,19 +266,19 @@ def test_each_authentication_change_goes_to_the_attached_channel() -> None:
 
 
 async def test_prompt_handler_returns_session_owned_approval(monkeypatch: pytest.MonkeyPatch) -> None:
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import session_handlers
 
     bridge = InputBridge()
     bridge.set_approval(ApprovalNotice("Approve this device"))
     session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATING, auth_error=None)
 
-    async def get_session(session_id: str, request=None, needs_channel: bool = True):
+    async def get_session(session_id: str, policy=None, needs_channel: bool = True):
         assert session_id == "session-a"
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", get_session)
-    response = await handlers.session_prompt_get_handler("session-a")
-    assert loads(response.text) == {
+    monkeypatch.setattr(session_handlers, "get_validated_session", get_session)
+    state = await EmbeddedEngine().auth.get_prompt("session-a")
+    assert state.to_dict() == {
         "status": "authenticating",
         "approval": {"message": "Approve this device"},
     }
@@ -286,29 +286,29 @@ async def test_prompt_handler_returns_session_owned_approval(monkeypatch: pytest
 
 async def test_prompt_handler_returns_the_approval_of_an_authenticated_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """A service can ask for a device approval after login, which the polling client must still see."""
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import session_handlers
 
     bridge = InputBridge()
     bridge.login_status = AuthStatus.AUTHENTICATED
     bridge.set_approval(ApprovalNotice("Approve this device again"))
     session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATED, auth_error=None)
 
-    async def get_session(session_id: str, request=None, needs_channel: bool = True):
+    async def get_session(session_id: str, policy=None, needs_channel: bool = True):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", get_session)
-    response = await handlers.session_prompt_get_handler("session-a")
-    assert loads(response.text)["approval"] == {"message": "Approve this device again"}
+    monkeypatch.setattr(session_handlers, "get_validated_session", get_session)
+    state = await EmbeddedEngine().auth.get_prompt("session-a")
+    assert state.to_dict()["approval"] == {"message": "Approve this device again"}
 
     bridge.set_approval(None)
-    response = await handlers.session_prompt_get_handler("session-a")
-    assert "approval" not in loads(response.text)
+    state = await EmbeddedEngine().auth.get_prompt("session-a")
+    assert "approval" not in state.to_dict()
 
 
 async def test_prompt_handler_returns_only_the_session_owned_authentication_observation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import session_handlers
 
     bridge = InputBridge()
     bridge.set_authentication_observation(
@@ -316,13 +316,13 @@ async def test_prompt_handler_returns_only_the_session_owned_authentication_obse
     )
     session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATING, auth_error=None)
 
-    async def get_session(session_id: str, request=None, needs_channel: bool = True):
+    async def get_session(session_id: str, policy=None, needs_channel: bool = True):
         assert session_id == "session-a"
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", get_session)
-    response = await handlers.session_prompt_get_handler("session-a")
-    assert loads(response.text) == {
+    monkeypatch.setattr(session_handlers, "get_validated_session", get_session)
+    state = await EmbeddedEngine().auth.get_prompt("session-a")
+    assert state.to_dict() == {
         "status": "authenticating",
         "authentication": {"state": "session_present", "method": "cookies"},
     }
@@ -336,31 +336,31 @@ def test_bridge_rejects_untyped_approval() -> None:
 
 
 def test_approval_serializer_checks_bridge_payloads() -> None:
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import relay_pool
+    from downstream.downloader.core.api.errors import APIError
 
-    assert handlers.serialize_approval({"message": "Pair", "code": " AB "}) == {"message": "Pair", "code": "AB"}
-    with pytest.raises(handlers.APIError, match="Invalid approval payload"):
-        handlers.serialize_approval({})
+    assert relay_pool.serialize_approval({"message": "Pair", "code": " AB "}) == {"message": "Pair", "code": "AB"}
+    with pytest.raises(APIError, match="Invalid approval payload"):
+        relay_pool.serialize_approval({})
 
 
 def polled_session(monkeypatch: pytest.MonkeyPatch, bridge: InputBridge) -> None:
     """Serve *bridge* as the remote session that the prompt routes find."""
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import session_handlers
 
     session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATING, auth_error=None)
 
-    async def get_session(session_id: str, request=None, needs_channel: bool = True):
+    async def get_session(session_id: str, policy=None, needs_channel: bool = True):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", get_session)
+    monkeypatch.setattr(session_handlers, "get_validated_session", get_session)
 
 
 async def poll_until(condition) -> dict:
     """The first prompt route reply that *condition* accepts."""
-    from downstream.downloader.core.api import handlers
-
+    engine = EmbeddedEngine()
     for _ in range(250):
-        reply = loads((await handlers.session_prompt_get_handler("session-a")).text)
+        reply = (await engine.auth.get_prompt("session-a")).to_dict()
         if condition(reply):
             return reply
         await asyncio.sleep(0.02)
@@ -384,8 +384,6 @@ def in_thread(call) -> tuple[threading.Thread, list]:
 async def test_a_cdm_answer_with_its_ask_id_wakes_the_cdm_caller_and_not_an_older_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from downstream.downloader.core.api import handlers
-
     bridge = InputBridge()
     polled_session(monkeypatch, bridge)
     prompt_thread, prompt_out = in_thread(lambda: bridge.request_input("Code?", timeout=5))
@@ -394,7 +392,8 @@ async def test_a_cdm_answer_with_its_ask_id_wakes_the_cdm_caller_and_not_an_olde
     call = await poll_until(lambda r: "cdm_call" in r)
     assert call["ask_id"] != prompt["ask_id"]
 
-    await handlers.session_prompt_post_handler({"response": '{"ok": 1}', "ask_id": call["ask_id"]}, "session-a")
+    engine = EmbeddedEngine()
+    await engine.auth.submit_prompt("session-a", '{"ok": 1}', ask_id=call["ask_id"])
     cdm_thread.join(5)
     assert cdm_out == [{"ok": 1}]
     assert bridge.status is AuthStatus.PENDING_INPUT
@@ -404,15 +403,13 @@ async def test_a_cdm_answer_with_its_ask_id_wakes_the_cdm_caller_and_not_an_olde
         "ask_id": prompt["ask_id"],
     }
 
-    await handlers.session_prompt_post_handler({"response": "1234", "ask_id": prompt["ask_id"]}, "session-a")
+    await engine.auth.submit_prompt("session-a", "1234", ask_id=prompt["ask_id"])
     prompt_thread.join(5)
     assert prompt_out == ["1234"]
 
 
 async def test_an_answer_without_an_ask_id_goes_to_the_oldest_served_ask(monkeypatch: pytest.MonkeyPatch) -> None:
     """An older client sends no ask id, and answers the prompt a CDM reply showed it."""
-    from downstream.downloader.core.api import handlers
-
     bridge = InputBridge()
     polled_session(monkeypatch, bridge)
     prompt_thread, prompt_out = in_thread(lambda: bridge.request_input("Code?", timeout=5))
@@ -420,7 +417,7 @@ async def test_an_answer_without_an_ask_id_goes_to_the_oldest_served_ask(monkeyp
     cdm_thread, cdm_out = in_thread(lambda: bridge.request_cdm({"op": "close"}, timeout=0.5, pickup=5))
     assert (await poll_until(lambda r: "cdm_call" in r))["prompt"] == "Code?"
 
-    await handlers.session_prompt_post_handler({"response": "1234"}, "session-a")
+    await EmbeddedEngine().auth.submit_prompt("session-a", "1234")
     prompt_thread.join(5)
     assert prompt_out == ["1234"]
     cdm_thread.join(5)
@@ -429,7 +426,6 @@ async def test_an_answer_without_an_ask_id_goes_to_the_oldest_served_ask(monkeyp
 
 @pytest.mark.parametrize("ask_id", ["0" * 32, 7])
 async def test_an_answer_for_no_waiting_ask_is_refused(monkeypatch: pytest.MonkeyPatch, ask_id: object) -> None:
-    from downstream.downloader.core.api import handlers
     from downstream.downloader.core.api.errors import APIError
     from downstream.downloader.core.remote_protocol import APIErrorCode
 
@@ -439,7 +435,7 @@ async def test_an_answer_for_no_waiting_ask_is_refused(monkeypatch: pytest.Monke
     await poll_until(lambda r: r.get("prompt") == "Code?")
 
     with pytest.raises(APIError) as caught:
-        await handlers.session_prompt_post_handler({"response": "1234", "ask_id": ask_id}, "session-a")  # type: ignore[typeddict-item]
+        await EmbeddedEngine().auth.submit_prompt("session-a", "1234", ask_id=ask_id)
     assert caught.value.error_code == APIErrorCode.INVALID_INPUT
     assert bridge.status is AuthStatus.PENDING_INPUT
     bridge.cancel()

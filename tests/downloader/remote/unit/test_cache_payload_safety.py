@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from downstream.downloader.core.api import handlers, sanitize
+from downstream.downloader.core.api import request_cache, sanitize
 from downstream.downloader.core.api.sanitize import MAX_CACHE_PAYLOAD_DEPTH, safe_cache_payload
 from downstream.downloader.core.cacher import Cacher
 from downstream.downloader.core.config import config
@@ -88,7 +88,7 @@ def save_returned(cache_map: dict) -> None:
 
 
 @pytest.mark.parametrize(
-    "write", [lambda m: handlers.write_client_cache(m, TAG), save_returned], ids=["server", "client"]
+    "write", [lambda m: request_cache.write_client_cache(m, TAG), save_returned], ids=["server", "client"]
 )
 def test_writer_skips_unsafe_entry(tmp_path, monkeypatch, write) -> None:
     monkeypatch.setattr(config.directories, "cache", tmp_path)
@@ -98,7 +98,7 @@ def test_writer_skips_unsafe_entry(tmp_path, monkeypatch, write) -> None:
 
 
 @pytest.mark.parametrize(
-    "write", [lambda m: handlers.write_client_cache(m, TAG), save_returned], ids=["server", "client"]
+    "write", [lambda m: request_cache.write_client_cache(m, TAG), save_returned], ids=["server", "client"]
 )
 def test_writer_preserves_previous_cache_if_publication_fails(tmp_path, monkeypatch, write) -> None:
     monkeypatch.setattr(config.directories, "cache", tmp_path)

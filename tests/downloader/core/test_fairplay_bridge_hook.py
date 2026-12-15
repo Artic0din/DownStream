@@ -23,7 +23,7 @@ from tests.downloader.core.test_hls_service_drm_keys import (
     playlist,
 )
 from tests.downloader.lang_selection import test_kind_only_selection as harness
-from downstream.downloader.core.api.handlers import handle_proxy_license
+from downstream.downloader.core.api.session_licensing import handle_proxy_license
 from downstream.downloader.core.cdm.detect import cdm_type_stub
 from downstream.downloader.core.drm.cenc import drm_stub
 from downstream.downloader.core.manifests.hls import HLS

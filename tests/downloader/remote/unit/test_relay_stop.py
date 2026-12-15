@@ -20,9 +20,9 @@ from aiohttp import web
 from tests.downloader.remote.process import BOUND, lasting_sessions, posix, run, settings, wait_line  # noqa: F401
 from tests.downloader.remote.unit.test_remote_loopback import KEY, StubService, count, forget, make_client, server  # noqa: F401
 from tests.downloader.remote.unit.test_session_lifetime import DEADLINE, error_code, in_thread, logins, sessions  # noqa: F401
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import auth_policy, relay_pool
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.handlers import (
+from downstream.downloader.core.api.relay_pool import (
     RemoteLease,
     RemoteLogin,
     close_remote_pool,
@@ -44,8 +44,9 @@ from downstream.downloader.core.config import config
 config.__init__(**json.loads(sys.argv[1]))
 from downstream.downloader.commands.serve import serve
 from downstream.downloader.core import remote_channel, remote_service, services
-from downstream.downloader.core.api import handlers, routes
-handlers.LOGIN_WAIT = float(sys.argv[2])
+from downstream.downloader.core.api import relay_pool, routes, session_store
+relay_pool.LOGIN_WAIT = float(sys.argv[2])
+session_store.LOGIN_WAIT = float(sys.argv[2])
 remote_channel.AUTH_POLL_INTERVAL = 0.05
 services.load_all = lambda: None
 remote_service.remote_service_list = lambda name: [{"tag": "EXAMPLE", "aliases": [], "cli_params": []}]
@@ -65,13 +66,13 @@ async def hold(app):
 
 if sys.argv[3:]:
     routes.shutdown_download_manager = hold
-reopens = handlers.end_reopening
+reopens = relay_pool.end_reopening
 
 def end_reopening(stop):
     reopens(stop)
     print("the reopens ended", flush=True)
 
-handlers.end_reopening = end_reopening
+relay_pool.end_reopening = end_reopening
 web.TCPSite.start = started
 web.Application.shutdown = shut_down
 serve(args=["-q", "-h", "127.0.0.1", "-p", "0", "--api-only"])
@@ -128,16 +129,19 @@ def relay_app() -> web.Application:
 
 @pytest.fixture
 def pool(monkeypatch: pytest.MonkeyPatch) -> dict[tuple, RemoteLease]:
-    monkeypatch.setattr(handlers, "_remote_pool", {})
-    monkeypatch.setattr(handlers, "_remote_logins", {})
-    return handlers._remote_pool
+    monkeypatch.setattr(relay_pool, "_remote_pool", {})
+    monkeypatch.setattr(relay_pool, "_remote_logins", {})
+    return relay_pool._remote_pool
 
 
 def log_in(app: web.Application, client: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Log *client* in as a list call of *app* does. With no client, the call must not build one."""
-    monkeypatch.setattr(handlers, "relay_service", lambda *args: client or pytest.fail("the relay built a service"))
+    monkeypatch.setattr(relay_pool, "relay_service", lambda *args: client or pytest.fail("the relay built a service"))
     request: Any = SimpleNamespace(app=app, headers={"X-Secret-Key": KEY})
-    return setup_remote_service({"service": "EXAMPLE"}, "test", None, "example-1", request)
+    policy = auth_policy.request_policy(request)
+    return setup_remote_service(
+        {"service": "EXAMPLE"}, "test", None, "example-1", policy=policy, relay_stop=app["relay_stop"]
+    )
 
 
 class Registry(dict[str, Any]):
@@ -164,12 +168,12 @@ def test_a_login_that_starts_as_the_relay_stops_is_refused(
     before: bool,
 ) -> None:
     app = relay_app()
-    monkeypatch.setattr(handlers, "_remote_logins", Registry(app, before))
+    monkeypatch.setattr(relay_pool, "_remote_logins", Registry(app, before))
     with pytest.raises(APIError) as refused:
         log_in(app, make_client(server.url), monkeypatch)
     assert refused.value.error_code == APIErrorCode.SERVER_DRAINING
     assert (refused.value.retryable, "\n" in refused.value.message) == (True, False)
-    assert server.seen == [] and not handlers._remote_logins
+    assert server.seen == [] and not relay_pool._remote_logins
 
 
 def test_a_request_in_flight_keeps_its_own_error(
@@ -210,7 +214,7 @@ async def test_the_last_call_ends_also_the_login_of_a_request_that_did_not_finis
     closed: list[str] = []
     login = RemoteLogin("owner", "test", "EXAMPLE", "example-1", SimpleNamespace(close=lambda: closed.append("login")))
     login.done = True
-    handlers._remote_logins[login.id] = login
+    relay_pool._remote_logins[login.id] = login
     app = relay_app()
     await end_remote_pool(app)
     assert not app["relay_stop"].ends

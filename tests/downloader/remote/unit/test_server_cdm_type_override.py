@@ -20,10 +20,19 @@ import downstream.downloader.core.cdm as cdm_mod
 import downstream.downloader.core.cdm.detect as detect_mod
 import downstream.downloader.core.drm as drm_mod
 from tests.downloader.remote.sessions import launch_session, session_entry
-from downstream.downloader.core.api import handlers, key_policy, server_keys
+from downstream.downloader.core.api import (
+    key_policy,
+    server_keys,
+    service_launch,
+    service_options,
+    session_handlers,
+    session_licensing,
+)
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import LicensingMode, Licensor
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -93,31 +102,33 @@ def env(monkeypatch):
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda name, **k: SimpleNamespace(device=name))
     monkeypatch.setattr(detect_mod, "is_widevine_cdm", lambda cdm: cdm.device.startswith("wv"))
     monkeypatch.setattr(detect_mod, "is_playready_cdm", lambda cdm: cdm.device.startswith("pr"))
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
     monkeypatch.setattr(server_keys, "cache_to_vaults", lambda keys, name, **_: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
     # the device name says what the device is, in place of the .wvd / .prd file on disk
     monkeypatch.setattr(
         server_keys, "device_system", lambda name, cfg: {"wv": "widevine", "pr": "playready"}.get(name[:2])
     )
 
 
-async def _license(monkeypatch, track, body):
+async def _license(monkeypatch, track, body, policy=None):
     session = _session(track)
 
-    async def fake_get_session(sid, req):
+    async def fake_get_session(sid, pol):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
-    resp = await handlers.session_license_handler({"track_id": "vid", "mode": "server_cdm", **body}, "sess", None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", fake_get_session)
+    resp = await session_licensing.session_license_handler(
+        {"track_id": "vid", "mode": "server_cdm", **body}, "sess", policy
+    )
     return json.loads(resp.body)
 
 
 async def test_server_type_wins_over_client_request(env, monkeypatch):
-    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE": "wv_dev"}, raising=False)
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE": "wv_dev"}, raising=False)
     monkeypatch.setattr(server_keys, "require_track_pssh", lambda track, pssh, drm_type: None)
 
     track = SimpleNamespace(id="vid", drm=[_pr_drm(), _wv_drm()])
@@ -130,7 +141,7 @@ async def test_server_type_wins_over_client_request(env, monkeypatch):
 
 async def test_playready_only_track_licenses_with_widevine_server(env, monkeypatch):
     """The batch route licenses a PlayReady-only header with the Widevine device; so must this one."""
-    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE": "wv_dev"}, raising=False)
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE": "wv_dev"}, raising=False)
 
     track = SimpleNamespace(id="vid", drm=[_pr_drm()])
     body = await _license(monkeypatch, track, {"drm_type": "playready"})
@@ -141,17 +152,16 @@ async def test_playready_only_track_licenses_with_widevine_server(env, monkeypat
 
 async def test_client_type_decides_without_server_mapping(env, monkeypatch):
     """No config.cdm entry for the service: the tier's devices answer in the client's order."""
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     tier = KeyPolicy({"server_cdm": True, "devices": ["wv_dev"], "playready_devices": ["pr_dev"]})
-    monkeypatch.setattr(handlers, "request_policy", lambda request: tier)
 
     track = SimpleNamespace(id="vid", drm=[_pr_drm(), _wv_drm()])
-    body = await _license(monkeypatch, track, {"drm_type": "playready"})
+    body = await _license(monkeypatch, track, {"drm_type": "playready"}, policy=tier)
     assert body["drm_type"] == "playready"
     assert body["keys"] == {KID.hex: "key_pr"}
 
     track = SimpleNamespace(id="vid", drm=[_pr_drm(), _wv_drm()])
-    body = await _license(monkeypatch, track, {"drm_type": "widevine"})
+    body = await _license(monkeypatch, track, {"drm_type": "widevine"}, policy=tier)
     assert body["drm_type"] == "widevine"
     assert body["keys"] == {KID.hex: "key_wv"}
 
@@ -164,7 +174,7 @@ async def test_quality_keyed_mapping_resolves_to_the_device_it_loads(env, monkey
     Widevine licence and failed with "is not a Widevine device".
     """
     monkeypatch.setattr(
-        handlers.config,
+        config,
         "cdm",
         {
             "EXAMPLE": {"<=1080": "wv_tier", ">1080": {"widevine": "wv_tier", "playready": "pr_tier"}},
@@ -182,9 +192,7 @@ async def test_quality_keyed_mapping_resolves_to_the_device_it_loads(env, monkey
 
 async def test_both_systems_mapped_follow_the_client(env, monkeypatch):
     """A mapping with a device per system settles nothing, so with no loaded device the client's choice goes first."""
-    monkeypatch.setattr(
-        handlers.config, "cdm", {"EXAMPLE": {"widevine": "wv_dev", "playready": "pr_dev"}}, raising=False
-    )
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE": {"widevine": "wv_dev", "playready": "pr_dev"}}, raising=False)
 
     track = SimpleNamespace(id="vid", drm=[_pr_drm(), _wv_drm()])
     body = await _license(monkeypatch, track, {"drm_type": "widevine"})
@@ -193,7 +201,7 @@ async def test_both_systems_mapped_follow_the_client(env, monkeypatch):
 
 
 async def test_no_candidate_header_is_a_client_error(env, monkeypatch):
-    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE": "pr_dev"}, raising=False)
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE": "pr_dev"}, raising=False)
 
     track = SimpleNamespace(id="vid", drm=[_wv_drm()])
     with pytest.raises(APIError, match="No PSSH on track"):
@@ -202,7 +210,7 @@ async def test_no_candidate_header_is_a_client_error(env, monkeypatch):
 
 async def test_track_preference_goes_first_when_the_server_has_that_device(env, monkeypatch):
     """A track that prefers PlayReady licenses with PlayReady even on a Widevine-mapped server."""
-    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE": {"widevine": "wv_dev", "default": "pr_dev"}}, raising=False)
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE": {"widevine": "wv_dev", "default": "pr_dev"}}, raising=False)
 
     track = SimpleNamespace(id="vid", drm=[_pr_drm(), _wv_drm()], drm_preference="pr")
     body = await _license(monkeypatch, track, {"drm_type": "widevine"})
@@ -213,10 +221,10 @@ async def test_track_preference_goes_first_when_the_server_has_that_device(env, 
 
 async def test_track_preference_falls_back_with_a_warning(env, monkeypatch, caplog):
     """With no PlayReady device the preference cannot be met: Widevine licenses and the client hears why."""
-    monkeypatch.setattr(handlers.config, "cdm", {"EXAMPLE": "wv_dev"}, raising=False)
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE": "wv_dev"}, raising=False)
 
     track = SimpleNamespace(id="vid", drm=[_pr_drm(), _wv_drm()], drm_preference="pr")
-    with caplog.at_level("WARNING", logger=handlers.log.name):
+    with caplog.at_level("WARNING", logger=session_licensing.log.name):
         body = await _license(monkeypatch, track, {"drm_type": "playready"})
 
     assert body["drm_type"] == "widevine"
@@ -239,13 +247,13 @@ def test_the_server_device_follows_the_client_only_when_both_systems_are_mapped(
     monkeypatch, mapping, server_cdm, wanted
 ):
     asked: list = []
-    monkeypatch.setattr(handlers.config, "cdm", mapping, raising=False)
+    monkeypatch.setattr(config, "cdm", mapping, raising=False)
     monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
     monkeypatch.setattr(
-        handlers, "load_full_cdm", lambda service, profile, cdm_type, app_config=None: asked.append(cdm_type)
+        service_launch, "load_full_cdm", lambda service, profile, cdm_type, app_config=None: asked.append(cdm_type)
     )
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: object)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(Services, "load", lambda tag: object)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *a, **k: SimpleNamespace())
 
     licensor = Licensor.SERVER_CDM if server_cdm else Licensor.NO_DEVICE
     launch_session("EXAMPLE1", "t", {"cdm_type": "playready"}, licensor=licensor)
@@ -258,8 +266,8 @@ def test_the_tracks_response_names_the_system_of_the_loaded_device(monkeypatch, 
     from downstream.downloader.core.api import session_store as store_mod
     from downstream.downloader.core.tracks import Tracks
 
-    monkeypatch.setattr(handlers.config, "cdm", BOTH, raising=False)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "cdm", BOTH, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
     monkeypatch.setattr(store_mod.bus, "publish", lambda topic, data: None)
 
     class StubService:
@@ -286,7 +294,7 @@ def test_the_tracks_response_names_the_system_of_the_loaded_device(monkeypatch, 
         entry.title_map = {"t1": "Title"}
         entry.licensing = LicensingMode(Licensor.SERVER_CDM)
         try:
-            resp = await handlers.session_tracks_handler({"title_id": "t1"}, "both")
+            resp = await session_handlers.session_tracks_handler({"title_id": "t1"}, "both")
             return json.loads(resp.body)
         finally:
             await store.delete("both")
@@ -294,7 +302,7 @@ def test_the_tracks_response_names_the_system_of_the_loaded_device(monkeypatch, 
     assert asyncio.run(run())["server_cdm_type"] == system
 
 
-def _reply_then_licence(monkeypatch, track, drm_type, loaded=None):
+def _reply_then_licence(monkeypatch, track, drm_type, loaded=None, policy=None):
     """The tracks reply's server_cdm_type, then the system the single route licenses ``track`` with for ``drm_type``."""
     from downstream.downloader.core.api import session_store as store_mod
     from downstream.downloader.core.tracks import Tracks
@@ -324,9 +332,9 @@ def _reply_then_licence(monkeypatch, track, drm_type, loaded=None):
         entry.title_map = {"t1": "Title"}
         entry.licensing = LicensingMode(Licensor.SERVER_CDM)
         try:
-            reply = json.loads((await handlers.session_tracks_handler({"title_id": "t1"}, "head")).body)
+            reply = json.loads((await session_handlers.session_tracks_handler({"title_id": "t1"}, "head", policy)).body)
             body = {"track_id": str(track.id), "mode": "server_cdm", "drm_type": drm_type}
-            licence = json.loads((await handlers.session_license_handler(body, "head")).body)
+            licence = json.loads((await session_licensing.session_license_handler(body, "head", policy)).body)
             return reply["server_cdm_type"], licence["drm_type"]
         finally:
             await store.delete("head")
@@ -353,9 +361,7 @@ def _video(*drm):
 
 
 def test_the_tracks_reply_names_the_licence_head_of_a_dual_entry_against_the_client(env, monkeypatch):
-    monkeypatch.setattr(
-        handlers.config, "cdm", {"EXAMPLE": {"widevine": "wv_dev", "playready": "pr_dev"}}, raising=False
-    )
+    monkeypatch.setattr(config, "cdm", {"EXAMPLE": {"widevine": "wv_dev", "playready": "pr_dev"}}, raising=False)
     loaded = SimpleNamespace(is_playready=True)
 
     assert _reply_then_licence(monkeypatch, _video(_pr_drm(), _wv_drm()), "widevine", loaded) == ("playready",) * 2
@@ -363,8 +369,7 @@ def test_the_tracks_reply_names_the_licence_head_of_a_dual_entry_against_the_cli
 
 def test_the_tracks_reply_names_the_licence_head_without_a_mapping_against_the_client(env, monkeypatch):
     """With no mapping a system the tracks carry goes before a client choice they do not carry."""
-    monkeypatch.setattr(handlers.config, "cdm", {}, raising=False)
+    monkeypatch.setattr(config, "cdm", {}, raising=False)
     tier = KeyPolicy({"server_cdm": True, "devices": ["wv_dev"], "playready_devices": ["pr_dev"]})
-    monkeypatch.setattr(handlers, "request_policy", lambda request: tier)
 
-    assert _reply_then_licence(monkeypatch, _video(_pr_drm()), "widevine") == ("playready",) * 2
+    assert _reply_then_licence(monkeypatch, _video(_pr_drm()), "widevine", policy=tier) == ("playready",) * 2

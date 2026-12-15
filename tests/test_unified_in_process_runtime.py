@@ -911,7 +911,7 @@ async def test_engine_autoreview_regressions(monkeypatch: pytest.MonkeyPatch):
     from aiohttp.test_utils import TestClient, TestServer
 
     from downstream.downloader.core import remote_service
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import relay_pool
     from downstream.downloader.core.api.errors import EngineError
     from downstream.downloader.core.engine import EmbeddedEngine, FakeEngine
     from downstream.downloader.core.engine.types import RelayServices
@@ -942,12 +942,12 @@ async def test_engine_autoreview_regressions(monkeypatch: pytest.MonkeyPatch):
         release.wait(timeout=5.0)
         return fake_svc
 
-    monkeypatch.setattr(handlers, "setup_remote_service", slow_setup)
-    monkeypatch.setattr(handlers, "close_remote_services", lambda svcs: closed.set() if fake_svc in svcs else None)
-    monkeypatch.setattr(handlers, "_remote_pool", {})
+    monkeypatch.setattr(relay_pool, "setup_remote_service", slow_setup)
+    monkeypatch.setattr(relay_pool, "close_remote_services", lambda svcs: closed.set() if fake_svc in svcs else None)
+    monkeypatch.setattr(relay_pool, "_remote_pool", {})
 
     task = asyncio.create_task(
-        handlers.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t1", None)
+        relay_pool.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t1", None)
     )
     await asyncio.to_thread(entered.wait, 5.0)
     task.cancel()
@@ -1067,7 +1067,7 @@ async def test_devin_review_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     import threading
     from types import SimpleNamespace
 
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import relay_pool
     from downstream.downloader.core.api.errors import EngineError
     from downstream.downloader.core.api.key_policy import KeyPolicy
     from downstream.downloader.core.engine import EmbeddedEngine
@@ -1085,20 +1085,20 @@ async def test_devin_review_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         release.wait(timeout=5.0)
         return fake_svc
 
-    monkeypatch.setattr(handlers, "setup_remote_service", slow_setup)
-    monkeypatch.setattr(handlers, "close_remote_services", lambda svcs: closed.extend(svcs))
-    monkeypatch.setattr(handlers, "_remote_pool", {})
+    monkeypatch.setattr(relay_pool, "setup_remote_service", slow_setup)
+    monkeypatch.setattr(relay_pool, "close_remote_services", lambda svcs: closed.extend(svcs))
+    monkeypatch.setattr(relay_pool, "_remote_pool", {})
 
     lease_task = asyncio.create_task(
-        handlers.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t1", None)
+        relay_pool.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t1", None)
     )
     await asyncio.to_thread(entered.wait, 5.0)
-    handlers.reset_remote_pool()
+    relay_pool.reset_remote_pool()
     release.set()
     lease = await lease_task
     assert lease.dead is True
     assert closed == []
-    await handlers.release_remote_service(lease)
+    await relay_pool.release_remote_service(lease)
     assert closed == [fake_svc]
 
     # 1b. Cancellation after setup completes on an evicted lease still closes the session.
@@ -1112,16 +1112,16 @@ async def test_devin_review_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         release2.wait(timeout=5.0)
         return fake_svc2
 
-    monkeypatch.setattr(handlers, "setup_remote_service", slow_setup2)
-    monkeypatch.setattr(handlers, "close_remote_services", lambda svcs: closed2.set() if fake_svc2 in svcs else None)
-    monkeypatch.setattr(handlers, "_remote_pool", {})
+    monkeypatch.setattr(relay_pool, "setup_remote_service", slow_setup2)
+    monkeypatch.setattr(relay_pool, "close_remote_services", lambda svcs: closed2.set() if fake_svc2 in svcs else None)
+    monkeypatch.setattr(relay_pool, "_remote_pool", {})
 
     lease_task2 = asyncio.create_task(
-        handlers.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t2", None)
+        relay_pool.lease_remote_service({"service": "AMZN"}, "srv", {"tag": "AMZN"}, None, "t2", None)
     )
     await asyncio.to_thread(entered2.wait, 5.0)
-    evicted = next(iter(handlers._remote_pool.values()))
-    handlers.reset_remote_pool()
+    evicted = next(iter(relay_pool._remote_pool.values()))
+    relay_pool.reset_remote_pool()
     # Attach cancellation right when setup_task completes (before lease_task2 resumes).
     assert evicted.setup_task is not None
     evicted.setup_task.add_done_callback(lambda _fut: lease_task2.cancel())
@@ -1212,7 +1212,7 @@ async def test_unified_reload_validates_serve_config_and_evicts_revoked_key_cach
     import logging
 
     from downstream.downloader.core import config as core_config_mod
-    from downstream.downloader.core.api.handlers import key_namespace
+    from downstream.downloader.core.api.request_cache import key_namespace
     from downstream.downloader.core.engine import EmbeddedEngine
     from downstream.downloader.core.remote_protocol import APIErrorCode
     from downstream.downloader.core.server_runtime import MaskAccessKey, install_access_key_mask
@@ -1946,7 +1946,7 @@ async def test_unified_config_reload_seam_preserves_cdm_maps_evicts_keys_and_mat
     from downstream.downloader.core import config as core_config_mod
     from downstream.downloader.core import server_runtime as server_runtime_mod
     from downstream.downloader.core.api.download_manager import get_download_manager
-    from downstream.downloader.core.api.handlers import key_namespace
+    from downstream.downloader.core.api.request_cache import key_namespace
     from downstream.downloader.core.engine import (
         EmbeddedEngine,
         FakeEngine,

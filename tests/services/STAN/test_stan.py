@@ -954,7 +954,7 @@ def test_json_license_is_decoded_and_uses_provider_header() -> None:
         data={
             "playback": {
                 "drm": {
-                    "licenseServerUrl": "https://license.example.test/widevine",
+                    "licenseServerUrl": "https://lic.drmtoday.com/widevine",
                     "customData": "synthetic-custom-data",
                 }
             }
@@ -975,17 +975,17 @@ def test_license_uses_the_selected_track_variant() -> None:
         "7777",
         STAN,
         "Example",
-        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/hevc", "customData": "hevc"}}},
+        data={"playback": {"drm": {"licenseServerUrl": "https://lic.drmtoday.com/hevc", "customData": "hevc"}}},
     )
     track = Video(
         url="https://stream.example.test/avc",
         language="en",
-        data={"stan_playback": {"drm": {"licenseServerUrl": "https://license.example.test/avc", "customData": "avc"}}},
+        data={"stan_playback": {"drm": {"licenseServerUrl": "https://lic.drmtoday.com/avc", "customData": "avc"}}},
     )
 
     instance.get_widevine_license(challenge=b"challenge", title=title, track=track)
 
-    assert instance.session.calls[0][1] == "https://license.example.test/avc"
+    assert instance.session.calls[0][1] == "https://lic.drmtoday.com/avc"
     assert instance.session.calls[0][2]["headers"] == {"dt-custom-data": "avc"}
 
 
@@ -2517,7 +2517,7 @@ def test_playready_licence_posts_the_soap_challenge_with_the_provider_header() -
         "7777",
         STAN,
         "Example",
-        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/rights", "customData": "pr"}}},
+        data={"playback": {"drm": {"licenseServerUrl": "https://lic.drmtoday.com/rights", "customData": "pr"}}},
     )
     track = Video(url="https://stream.example.test/video", language="en")
 
@@ -2527,7 +2527,7 @@ def test_playready_licence_posts_the_soap_challenge_with_the_provider_header() -
 
     assert result == licence_xml
     call = instance.session.calls[0]
-    assert call[1] == "https://license.example.test/rights"
+    assert call[1] == "https://lic.drmtoday.com/rights"
     assert call[2]["data"] == b"<soap:Envelope>challenge</soap:Envelope>"
     assert call[2]["headers"] == {
         "Content-Type": "text/xml; charset=UTF-8",
@@ -2543,7 +2543,7 @@ def test_a_refused_licence_names_the_http_status(method: str) -> None:
         "7777",
         STAN,
         "Example",
-        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/x", "customData": "secret-data"}}},
+        data={"playback": {"drm": {"licenseServerUrl": "https://lic.drmtoday.com/x", "customData": "secret-data"}}},
     )
     track = Video(url="https://stream.example.test/video", language="en")
 
@@ -4246,7 +4246,7 @@ def test_the_licence_request_carries_a_timeout() -> None:
         "7777",
         STAN,
         "Example",
-        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test", "customData": "x"}}},
+        data={"playback": {"drm": {"licenseServerUrl": "https://lic.drmtoday.com", "customData": "x"}}},
     )
     track = Video(url="https://stream.example.test/video", language="en")
 
@@ -4377,7 +4377,7 @@ def test_a_failed_pairing_store_rejects_adoption(monkeypatch: Any, tmp_path: Pat
     def failing_mkstemp(*args: object, **kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(auth_module.tempfile, "mkstemp", failing_mkstemp)
+    monkeypatch.setattr("tempfile.mkstemp", failing_mkstemp)
 
     with pytest.raises(OSError, match="could not persist the approved session"):
         instance.authenticate(None, None)
@@ -4687,10 +4687,10 @@ def test_a_crashed_recovery_write_leaves_no_truncated_file(monkeypatch: Any, tmp
     instance._auth.persisted_state = None
     instance._auth.replace_snapshot(playback_token_expiry=time.time() - 1)
 
-    def exploding_dump(*args: object, **kwargs: object) -> None:
+    def exploding_dumps(*args: object, **kwargs: object) -> None:
         raise OSError("device out of space")
 
-    monkeypatch.setattr(auth_module.json, "dump", exploding_dump)
+    monkeypatch.setattr("downstream.services._common.session_files.json.dumps", exploding_dumps)
     assert instance._playback_session() == second_renewed
     # No truncated file may remain at the final path: the temporary is
     # unlinked and the final path is only ever linked from a complete write.
@@ -4745,7 +4745,7 @@ def test_a_failed_session_store_does_not_leak_the_descriptor(monkeypatch: Any, t
         ],
     )
     captured_fds: list[int] = []
-    real_mkstemp = auth_module.tempfile.mkstemp
+    real_mkstemp = tempfile.mkstemp
 
     def capturing_mkstemp(*args: object, **kwargs: object) -> tuple[int, object]:
         fd, path = real_mkstemp(*args, **kwargs)  # type: ignore[arg-types]
@@ -4755,7 +4755,7 @@ def test_a_failed_session_store_does_not_leak_the_descriptor(monkeypatch: Any, t
     def failing_fchmod(*_args: object, **_kwargs: object) -> None:
         raise OSError("fchmod denied")
 
-    monkeypatch.setattr(auth_module.tempfile, "mkstemp", capturing_mkstemp)
+    monkeypatch.setattr(tempfile, "mkstemp", capturing_mkstemp)
     monkeypatch.setattr(auth_module.os, "fchmod", failing_fchmod)
 
     instance.authenticate(None, None)
@@ -4793,7 +4793,7 @@ def test_the_store_warning_names_the_recovery_path_for_a_first_pairing(
     def failing_mkstemp(*args: object, **kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(auth_module.tempfile, "mkstemp", failing_mkstemp)
+    monkeypatch.setattr("tempfile.mkstemp", failing_mkstemp)
 
     import logging as logging_module
 
@@ -5472,7 +5472,7 @@ def test_a_raw_licence_response_is_returned_unchanged() -> None:
         "7777",
         STAN,
         "Example",
-        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/widevine", "customData": "x"}}},
+        data={"playback": {"drm": {"licenseServerUrl": "https://lic.drmtoday.com/widevine", "customData": "x"}}},
     )
     track = Video(url="https://stream.example.test/video", language="en")
 
@@ -5495,7 +5495,7 @@ def test_an_empty_licence_response_names_the_drm_system(
         "7777",
         STAN,
         "Example",
-        data={"playback": {"drm": {"licenseServerUrl": "https://license.example.test/x", "customData": "x"}}},
+        data={"playback": {"drm": {"licenseServerUrl": "https://lic.drmtoday.com/x", "customData": "x"}}},
     )
     track = Video(url="https://stream.example.test/video", language="en")
 
@@ -6761,7 +6761,7 @@ def test_repair_pairing_holds_token_lock_across_both_store_publications(
 
 
 def test_artwork_is_populated_across_search_series_and_movie() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     search_svc = service(
         "bump",
@@ -6845,3 +6845,248 @@ def test_artwork_is_populated_across_search_series_and_movie() -> None:
     serialized_ep = serialize_title(series_svc.get_titles()[0], series_svc)
     assert serialized_ep["cover_url"] == "https://streamcoimg-a.akamaihd.net/ep1-still.jpg"
     assert serialized_ep["series_cover_url"] == "https://streamcoimg-a.akamaihd.net/series-poster.jpg"
+
+
+def test_store_session_state_locked_works_without_posix_fchmod_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(tmp_path, [])
+    state: JsonObject = {
+        "jwToken": encoded_session(int(time.time()) + 3600),
+        "profileId": "approved-profile",
+        "clientId": "paired-client",
+        "deviceID": "paired-device",
+    }
+    monkeypatch.delattr(auth_module.os, "fchmod", raising=False)
+    monkeypatch.delattr(auth_module.os, "O_DIRECTORY", raising=False)
+
+    instance._auth.store_session_state_locked(state, replace_rejected=True)
+
+    assert json.loads(session_file.read_text(encoding="utf-8")) == state
+    assert instance._auth.persisted_state == state
+
+
+def test_store_session_state_locked_rejects_symlink_target_on_replace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "outside.json"
+    target.write_text('{"keep":true}', encoding="utf-8")
+    session_file = tmp_path / "stan-session.json"
+    instance = paired_service(tmp_path, [])
+    state: JsonObject = {
+        "jwToken": encoded_session(int(time.time()) + 3600),
+        "profileId": "approved-profile",
+        "clientId": "paired-client",
+        "deviceID": "paired-device",
+    }
+
+    def link_sees_symlink(source: object, destination: object) -> None:
+        del source, destination
+        session_file.symlink_to(target)
+        raise FileExistsError("symlink appeared")
+
+    monkeypatch.setattr(auth_module.os, "link", link_sees_symlink)
+    monkeypatch.setattr(instance._auth, "_session_replacement_allowed", lambda: True)
+
+    with pytest.raises(UnsafeSessionFileError):
+        instance._auth.store_session_state_locked(state, replace_rejected=True)
+
+    assert session_file.is_symlink()
+    assert target.read_text(encoding="utf-8") == '{"keep":true}'
+
+
+def test_get_tracks_cleanup_synchronizes_with_concurrent_close() -> None:
+    stream_payload = {
+        "concurrency": {"lockID": "lock-1", "lockSequenceToken": "seq-1", "updateInterval": 60},
+        "media": {"drm": {}, "videoUrl": "https://media.example.test/manifest.mpd"},
+    }
+    # Part 1: verify _auth.lock is held while removing lease/cleanup on error.
+    lock_held_on_remove: list[bool] = []
+    guarded = service(
+        "51543",
+        [
+            StubResponse(stream_payload),
+            StubResponse({}, status_code=200),
+        ],
+    )
+    guarded._endpoints = {"concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"}}
+    guarded._auth.replace_snapshot(
+        playback_token=encoded_session(int(time.time()) + 3600),
+        playback_token_expiry=time.time() + 3600,
+        device_id="device-1",
+        paired=False,
+    )
+
+    class ObservingList(list[Any]):
+        def remove(self, item: object) -> None:
+            holder_blocked = [False]
+
+            def probe() -> None:
+                got = guarded._auth.lock.acquire(blocking=False)
+                if got:
+                    guarded._auth.lock.release()
+                else:
+                    holder_blocked[0] = True
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=2)
+            lock_held_on_remove.append(holder_blocked[0])
+            super().remove(item)
+
+    guarded._stream_cleanups = ObservingList()
+
+    def failing_load(title: Any, media: Any) -> Any:
+        del title, media
+        raise RuntimeError("manifest parse boom")
+
+    guarded._load_tracks = failing_load  # type: ignore[method-assign]
+    title = Movie("51543", STAN, "Example", data={})
+    with pytest.raises(RuntimeError, match="manifest parse boom"):
+        guarded._get_tracks_variant(title, Video.Codec.AVC, Video.Range.SDR)
+    assert lock_held_on_remove == [True]
+
+    # Part 2: concurrent close() on another thread before cleanup runs does not raise ValueError.
+    instance = service(
+        "51543",
+        [
+            StubResponse(stream_payload),
+            StubResponse({}, status_code=200),
+            StubResponse({}, status_code=200),
+        ],
+    )
+    instance._endpoints = {"concurrency": {"v1": "https://api.stan.com.au/concurrency/v1"}}
+    instance._auth.replace_snapshot(
+        playback_token=encoded_session(int(time.time()) + 3600),
+        playback_token_expiry=time.time() + 3600,
+        device_id="device-1",
+        paired=False,
+    )
+    close_done = threading.Event()
+
+    def load_tracks_with_concurrent_close(t: Any, media: Any) -> Any:
+        del t, media
+        closer = threading.Thread(target=lambda: (instance.close(), close_done.set()))
+        closer.start()
+        assert close_done.wait(timeout=5)
+        closer.join(timeout=5)
+        raise RuntimeError("manifest parse boom")
+
+    instance._load_tracks = load_tracks_with_concurrent_close  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="manifest parse boom"):
+        instance._get_tracks_variant(title, Video.Codec.AVC, Video.Range.SDR)
+
+
+def test_streamco_cookies_are_filtered_by_domain_and_expiry() -> None:
+    valid_token = encoded_session(int(time.time()) + 3600)
+    jar = CookieJar()
+    jar.set_cookie(
+        Cookie(
+            version=0,
+            name="streamco_token",
+            value=valid_token,
+            port=None,
+            port_specified=False,
+            domain=".evil.example",
+            domain_specified=True,
+            domain_initial_dot=True,
+            path="/",
+            path_specified=True,
+            secure=True,
+            expires=int(time.time()) + 3600,
+            discard=False,
+            comment=None,
+            comment_url=None,
+            rest={},
+        )
+    )
+    jar.set_cookie(
+        Cookie(
+            version=0,
+            name="streamco_token",
+            value=valid_token,
+            port=None,
+            port_specified=False,
+            domain=".stan.com.au",
+            domain_specified=True,
+            domain_initial_dot=True,
+            path="/",
+            path_specified=True,
+            secure=True,
+            expires=1,
+            discard=False,
+            comment=None,
+            comment_url=None,
+            rest={},
+        )
+    )
+
+    with pytest.raises(ValueError, match="STAN.txt"):
+        auth_module.StanSession.cookie_session_value(jar)
+
+    jar.set_cookie(stan_cookie("streamco_token", valid_token))
+    jar.set_cookie(
+        Cookie(
+            version=0,
+            name="streamco_device_id",
+            value="evil-device",
+            port=None,
+            port_specified=False,
+            domain=".evil.example",
+            domain_specified=True,
+            domain_initial_dot=True,
+            path="/",
+            path_specified=True,
+            secure=True,
+            expires=int(time.time()) + 3600,
+            discard=False,
+            comment=None,
+            comment_url=None,
+            rest={},
+        )
+    )
+    jar.set_cookie(stan_cookie("streamco_device_id", "good-device"))
+    jar.set_cookie(stan_cookie("streamco_profileid", "good-profile"))
+
+    instance = service(
+        "51543",
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": valid_token}),
+        ],
+    )
+    instance._auth.authenticate_cookies(jar, valid_token)
+    assert instance._auth.snapshot.cookie_device_id == "good-device"
+    assert instance._auth.snapshot.cookie_profile_id == "good-profile"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://evil.example/widevine",
+        "https://drmtoday.com.evil.example/widevine",
+    ],
+)
+def test_license_rejects_untrusted_host(bad_url: str) -> None:
+    instance = service("51543", [])
+    title = SimpleNamespace(data={"playback": {"drm": {"licenseServerUrl": bad_url, "customData": "custom"}}})
+    track = SimpleNamespace(data={})
+
+    with pytest.raises(ValueError, match="license URL"):
+        instance.get_widevine_license(challenge=b"req", title=title, track=track)
+
+    assert instance.session.calls == []
+
+
+def test_license_disables_redirects_and_rejects_redirect_response() -> None:
+    license_url = "https://lic.drmtoday.com/license-proxy-widevine/cenc"
+    instance = service("51543", [StubResponse({}, status_code=302, headers={"Location": "https://evil.example/steal"})])
+    title = SimpleNamespace(data={"playback": {"drm": {"licenseServerUrl": license_url, "customData": "custom"}}})
+    track = SimpleNamespace(data={})
+
+    with pytest.raises(ValueError, match="redirect|302"):
+        instance.get_widevine_license(challenge=b"req", title=title, track=track)
+
+    assert len(instance.session.calls) == 1
+    assert instance.session.calls[0][2].get("allow_redirects") is False

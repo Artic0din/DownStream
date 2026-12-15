@@ -15,7 +15,7 @@ import click
 import pytest
 import requests
 import yaml
-from downstream.downloader.core.api.handlers import instantiate_service
+from downstream.downloader.core.api.service_options import instantiate_service
 from downstream.downloader.core.config import config
 from downstream.downloader.core.service import Service
 

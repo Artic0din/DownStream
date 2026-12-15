@@ -15,7 +15,7 @@ from downstream.downloader.core import binaries
 from downstream.downloader.core import session as http_session
 from downstream.downloader.core.api import cors_middleware, no_5xx_middleware, setup_routes
 from downstream.downloader.core.api.compression import compression_middleware
-from downstream.downloader.core.api.handlers import dashboard_key, server_account_regions
+from downstream.downloader.core.api.auth_policy import dashboard_key, server_account_regions
 from downstream.downloader.core.api.stats import cdm_log_middleware, ring, stats, stats_middleware
 from downstream.downloader.core.config import config
 from downstream.downloader.core.console import console

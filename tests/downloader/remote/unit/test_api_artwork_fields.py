@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from langcodes import Language
 
-from downstream.downloader.core.api import handlers
-from downstream.downloader.core.api.handlers import list_titles_handler, search_handler
+from downstream.downloader.core.api import auth_policy, service_launch
 from downstream.downloader.core.cacher import Cacher
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_service import RemoteService
 from downstream.downloader.core.search_result import SearchResult
 from downstream.downloader.core.titles.episode import Episode
@@ -70,8 +69,8 @@ class _FakeListService:
 
 
 def _stub_launch(monkeypatch: pytest.MonkeyPatch, service: Any) -> None:
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: "FAKE")
-    monkeypatch.setattr(handlers, "launch_served", lambda *a, **kw: handlers.Launched(service, None, None))
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: "FAKE")
+    monkeypatch.setattr(service_launch, "launch_served", lambda *a, **kw: service_launch.Launched(service, None, None))
 
 
 def _stub_search_service(monkeypatch: pytest.MonkeyPatch, results: list[SearchResult]) -> None:
@@ -103,11 +102,10 @@ async def test_search_result_with_image_serializes_in_api_search(monkeypatch: py
     }
 
     _stub_search_service(monkeypatch, [sr])
-    response = await search_handler({"service": "FAKE", "query": "planet"})
-    body = json.loads(response.body)
-    assert body["count"] == 1
-    assert body["results"] == [sr.to_dict()]
-    assert body["results"][0]["image"] == poster
+    result = await EmbeddedEngine().catalogue.search("FAKE", "planet")
+    assert result.count == 1
+    assert result.results == [sr.to_dict()]
+    assert result.results[0]["image"] == poster
 
 
 @pytest.mark.parametrize("image_kwargs", [{}, {"image": None}, {"image": ""}], ids=["omitted", "none", "empty"])
@@ -127,9 +125,8 @@ async def test_search_result_without_image_serializes_exactly_as_before(
     assert "image" not in serialized
 
     _stub_search_service(monkeypatch, [sr])
-    response = await search_handler({"service": "FAKE", "query": "planet"})
-    body = json.loads(response.body)
-    assert body["results"] == [
+    result = await EmbeddedEngine().catalogue.search("FAKE", "planet")
+    assert result.results == [
         {
             "id": "12345",
             "title": "Planet Earth",
@@ -195,10 +192,9 @@ async def test_episode_with_series_cover_url_returns_it_from_list_titles(monkeyp
     assert serialized["series_cover_url"] == "https://example.com/series.jpg"
 
     _stub_launch(monkeypatch, _FakeListService([ep]))
-    response = await list_titles_handler({"service": "FAKE", "title_id": "show-1"})
-    body = json.loads(response.body)
-    assert body["titles"][0]["cover_url"] == "https://example.com/ep1.jpg"
-    assert body["titles"][0]["series_cover_url"] == "https://example.com/series.jpg"
+    result = await EmbeddedEngine().catalogue.list_titles("FAKE", "show-1")
+    assert result.titles[0]["cover_url"] == "https://example.com/ep1.jpg"
+    assert result.titles[0]["series_cover_url"] == "https://example.com/series.jpg"
 
 
 @pytest.mark.parametrize(

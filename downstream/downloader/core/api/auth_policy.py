@@ -16,7 +16,7 @@ from downstream.downloader.core import login
 from downstream.downloader.core.api import api_proxy, http
 from downstream.downloader.core.api.compression import safe_inflate
 from downstream.downloader.core.api.errors import APIError
-from downstream.downloader.core.api.http import DASHBOARD_PREFIX, request_secret_key
+from downstream.downloader.core.api.http import DASHBOARD_PREFIX
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import HEALTH_ROUTE, APIErrorCode
@@ -25,10 +25,8 @@ from downstream.downloader.core.services import CandidateServiceMetadata, Servic
 _account_counters: dict[str, int] = {}
 
 
-def request_policy(request: KeyPolicy | web.Request | None) -> KeyPolicy:
-    """The calling API key's policy; passes through a KeyPolicy directly or resolves from a web.Request."""
-    if isinstance(request, KeyPolicy):
-        return request
+def request_policy(request: web.Request | None) -> KeyPolicy:
+    """Resolve the calling API key's policy once at the HTTP edge."""
     if request is None:
         return KeyPolicy.of(None)
     headers = getattr(request, "headers", None)
@@ -46,25 +44,12 @@ def request_policy(request: KeyPolicy | web.Request | None) -> KeyPolicy:
     )
 
 
-def require_admin(request: KeyPolicy | web.Request | None) -> None:
+def require_admin(policy: KeyPolicy | None) -> None:
     """FORBIDDEN unless the calling key is the admin secret or has ``admin: true`` in ``serve.users``."""
-    if request_policy(request).admin:
+    eff = policy if policy is not None else KeyPolicy.of(None)
+    if eff.admin:
         return
     raise APIError(APIErrorCode.FORBIDDEN, "This API key may not run server maintenance.")
-
-
-def remote_addr_of(request: KeyPolicy | web.Request | None) -> str | None:
-    """Client IP address carried by a KeyPolicy or aiohttp Request."""
-    if isinstance(request, KeyPolicy):
-        return request.remote_addr
-    return request.remote if request is not None else None
-
-
-def debug_api_of(request: KeyPolicy | web.Request | None) -> bool:
-    """Whether debug_api mode is enabled for this caller."""
-    if isinstance(request, KeyPolicy):
-        return request.debug_api
-    return bool(request.app.get("debug_api", False)) if request is not None else False
 
 
 def dashboard_key(serve: dict[str, Any] | None = None) -> str | None:
@@ -128,24 +113,20 @@ async def api_key_authentication(request: web.Request, handler: Any) -> web.Stre
     return rate_limit_response(secret_key) or add_rate_limit_headers(await handler(request), secret_key)
 
 
-def caller_key(request: KeyPolicy | web.Request | None = None) -> str:
+def caller_key(policy: KeyPolicy | None = None) -> str:
     """The authenticating API key for a caller, or 'anonymous' when unauthenticated."""
-    if isinstance(request, KeyPolicy):
-        return request.owner_key
-    if not request:
-        return "anonymous"
-    return http.request_secret_key(request) or "anonymous"
+    return policy.owner_key if policy is not None else "anonymous"
 
 
-def owns_job(job: Any, request: KeyPolicy | web.Request | None = None) -> bool:
+def owns_job(job: Any, policy: KeyPolicy | None = None) -> bool:
     """Whether the calling API key owns this job."""
     owner = getattr(job, "owner_key", None)
     if owner is None:
         return True
-    return hmac.compare_digest(owner, caller_key(request))
+    return hmac.compare_digest(owner, caller_key(policy))
 
 
-def validate_service(service_tag: str, request: KeyPolicy | web.Request | None = None) -> str | None:
+def validate_service(service_tag: str, policy: KeyPolicy | None = None) -> str | None:
     """Validate and normalise the service tag, and examine the allowlist."""
     if not isinstance(service_tag, str):
         return None
@@ -154,7 +135,8 @@ def validate_service(service_tag: str, request: KeyPolicy | web.Request | None =
         service_path = Services.get_path(normalized)
         if not service_path.exists():
             return None
-        allowed = request_policy(request).services
+        eff = policy if policy is not None else KeyPolicy.of(None)
+        allowed = eff.services
         if allowed is not None and normalized not in allowed:
             return None
         return normalized
@@ -162,14 +144,11 @@ def validate_service(service_tag: str, request: KeyPolicy | web.Request | None =
         return None
 
 
-def shared_key_client(request: KeyPolicy | web.Request) -> str | None:
-    """The person behind a ``shared: true`` API key, from the ``X-Client-Id`` its gateway sets; None for other keys."""
-    policy = request_policy(request)
+def shared_key_client(policy: KeyPolicy) -> str | None:
+    """The person behind a ``shared: true`` API key, from its gateway ``X-Client-Id``; None for other keys."""
     if not policy.shared:
         return None
-    if isinstance(request, KeyPolicy):
-        return request.client_id
-    return request.headers.get("X-Client-Id", "")[:64] or None
+    return policy.client_id
 
 
 def validate_server_accounts(
@@ -333,38 +312,34 @@ def server_account_for(policy: KeyPolicy, service: str) -> bool:
     return spec is not None and policy.allows("server_accounts", service)
 
 
-def proxy_grant(request: KeyPolicy | web.Request | None = None) -> api_proxy.ProxyGrant:
+def proxy_grant(policy: KeyPolicy | None = None) -> api_proxy.ProxyGrant:
     """The proxy grant of the caller's API key."""
-    policy = request_policy(request)
+    eff = policy if policy is not None else KeyPolicy.of(None)
     return api_proxy.ProxyGrant(
-        server_proxy=policy.allows("server_proxy"),
-        local_proxy=policy.local_proxy,
-        owner=http.request_secret_key(request) if request is not None else None,
+        server_proxy=eff.allows("server_proxy"),
+        local_proxy=eff.local_proxy,
+        owner=eff.caller_key if policy is not None else None,
     )
 
 
 def resolve_handler_proxy(
     data: dict[str, Any],
     normalized_service: str,
-    request: KeyPolicy | web.Request | None = None,
+    policy: KeyPolicy | None = None,
     server_login: bool | None = None,
 ) -> api_proxy.ProxyDecision:
     """The proxy and the proxy providers for an API request, from :func:`api_proxy.decide`."""
-    internal_request = request_policy(request).is_internal
+    eff = policy if policy is not None else KeyPolicy.of(None)
     return api_proxy.decide(
-        proxy_grant(request),
+        proxy_grant(policy),
         normalized_service,
         data.get("proxy"),
         data.get("client_region"),
         data.get("no_proxy", False),
         server_account=lambda: (
             False
-            if internal_request
-            else (
-                server_account_for(request_policy(request), normalized_service)
-                if server_login is None
-                else server_login
-            )
+            if eff.is_internal
+            else (server_account_for(eff, normalized_service) if server_login is None else server_login)
         ),
     )
 
@@ -375,15 +350,12 @@ __all__ = (
     "caller_key",
     "dashboard_authentication",
     "dashboard_key",
-    "debug_api_of",
     "load_client_cookies",
     "next_server_profile",
     "owns_job",
     "proxy_grant",
     "rate_limit_response",
-    "remote_addr_of",
     "request_policy",
-    "request_secret_key",
     "require_admin",
     "resolve_handler_proxy",
     "resolve_server_account",

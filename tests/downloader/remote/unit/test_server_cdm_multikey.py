@@ -18,8 +18,9 @@ import downstream.downloader.core.cdm as cdm_mod
 import downstream.downloader.core.cdm.detect as detect_mod
 import downstream.downloader.core.drm as drm_mod
 from tests.downloader.remote.sessions import session_entry
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_handlers, session_licensing
 from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.config import config
 
 pytestmark = pytest.mark.unit
 
@@ -51,10 +52,10 @@ def playready_env(monkeypatch):
     monkeypatch.setattr(drm_mod, "PlayReady", _FakePlayReady)
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: object())
     monkeypatch.setattr(detect_mod, "is_playready_cdm", lambda cdm: True)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
 
 def test_playready_multikey_not_shortcircuited_by_vault(playready_env, monkeypatch):
@@ -96,13 +97,13 @@ def test_widevine_still_uses_vault_shortcut(monkeypatch):
 
     monkeypatch.setattr(wv_pssh_mod, "PSSH", _FakeWvPSSH)
     monkeypatch.setattr(drm_mod, "Widevine", _FakeWidevine)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(
         server_keys, "check_vaults", lambda kids, name, **_: ({kid.hex: "vaultkey"}, {kid.hex: "sqlite"})
     )
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
     sources: dict = {}
     keys = server_keys.handle_single_server_cdm(
@@ -143,8 +144,8 @@ async def test_batch_shares_full_bundle_per_pssh(monkeypatch):
         calls.append(pssh_str)
         return dict(bundle_a) if pssh_str == pssh_a else dict(bundle_b)
 
-    monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_handlers, "get_validated_session", fake_get_session)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "playready")
@@ -152,9 +153,9 @@ async def test_batch_shares_full_bundle_per_pssh(monkeypatch):
     monkeypatch.setattr(server_keys, "drm_preference_name", lambda track: None)
     monkeypatch.setattr(server_keys, "track_pssh", lambda track, drm: track_pssh[track.id])
     monkeypatch.setattr(server_keys, "handle_single_server_cdm", fake_single)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
-    resp = await handlers.session_license_handler(
+    resp = await session_licensing.session_license_handler(
         {"mode": "server_cdm", "track_ids": ["vid", "aud", "vid2"], "drm_type": "playready"},
         "sess",
         None,

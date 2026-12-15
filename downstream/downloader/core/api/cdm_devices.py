@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from aiohttp import web
 from Cryptodome.Cipher import AES
 from Cryptodome.Random import get_random_bytes
 from Cryptodome.Util import Padding
@@ -36,8 +35,8 @@ from pyplayready.system.bcert import BCertCertType, Certificate
 from pyplayready.system.pssh import PSSH as PlayReadyPSSH
 from pywidevine.pssh import PSSH as WidevinePSSH
 
+from downstream.downloader.core.api.auth_policy import require_admin
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
-from downstream.downloader.core.api.handlers import request_policy, require_admin
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.cdm import inventory as cdm_inventory
 from downstream.downloader.core.cdm.loader import load_local_cdm
@@ -112,23 +111,22 @@ def truncate_to_bytes(name: str, byte_budget: int) -> str:
     return "".join(out)
 
 
-def device_scope(request: KeyPolicy | web.Request, kind: str) -> frozenset[str] | None:
+def device_scope(policy: KeyPolicy, kind: str) -> frozenset[str] | None:
     """Capture the names the caller may use, with None meaning unrestricted.
 
     An unlisted key (the admin secret, internal policy, or any caller in no-key mode) has every device.
     A listed key is scoped to its allowlist for the kind, and like the download flow a listed key
     without one has none of that kind's devices.
     """
-    policy = request if isinstance(request, KeyPolicy) else request_policy(request)
     if policy.is_internal or not policy.configured:
         return None
     allowed = policy.devices("devices" if kind == "widevine" else "playready_devices")
     return frozenset(name for name in allowed if isinstance(name, str))
 
 
-def device_scope_allows(request: KeyPolicy | web.Request, kind: str, name: str) -> bool:
+def device_scope_allows(policy: KeyPolicy, kind: str, name: str) -> bool:
     """Whether the caller's allowlist for ``kind`` covers the device ``name``."""
-    scope = device_scope(request, kind)
+    scope = device_scope(policy, kind)
     return scope is None or name in scope
 
 
@@ -406,131 +404,3 @@ async def reprovision_cdm_device_for(
     path = device_path("playready", normalized_name, wvds=eff_wvds, prds=eff_prds)
     async with REPROVISION_LOCK:  # two at once would share backup names and a temp file
         return await asyncio.to_thread(reprovision_playready, path)
-
-
-async def list_cdm_devices(request: web.Request) -> web.Response:
-    """
-    Describe the CDM devices visible to the caller.
-    ---
-    summary: List CDM devices
-    description: >-
-      Every Widevine (.wvd) and PlayReady (.prd) device file in the server's WVDs/PRDs
-      directories, with what its certificate says (system id, level, certificate fields) and
-      whether it can be reprovisioned. A device whose file will not load is still listed, with
-      unreadable set. Needs the server_cdm grant and filters to the key's devices and
-      playready_devices allowlists. Private key material is never returned.
-    responses:
-      '200':
-        description: The devices, keyed by kind and name on the client side
-      '403':
-        description: The API key has no server_cdm grant
-    """
-    engine = request.app.get("engine") if type(request.app) is web.Application else None
-    policy = request_policy(request)
-    if engine is not None:
-        devices = await engine.cdm.list_devices(policy=policy)
-    else:
-        devices = await list_cdm_devices_for(policy)
-    return web.json_response({"devices": devices})
-
-
-async def test_cdm_device(request: web.Request) -> web.Response:
-    """
-    Test a CDM device against its DRM vendor's test server.
-    ---
-    summary: Test a CDM device
-    description: >-
-      Request a license from the DRM's own test server (Google's widevine_test endpoint for
-      Widevine, Microsoft's Tears of Steel service for PlayReady) using the named device. A
-      granted license means the certificate is healthy; revoked is set when the vendor says the
-      certificate is burnt. Needs the server_cdm grant.
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            required: [kind, name]
-            properties:
-              kind:
-                type: string
-                enum: [widevine, playready]
-              name:
-                type: string
-                description: Device file name without its extension
-    responses:
-      '200':
-        description: The verdict (ok, revoked and error or a key count)
-      '400':
-        description: Missing or unusable kind or name
-      '403':
-        description: >-
-          The API key has no server_cdm grant, or its device allowlist does not cover
-          the named device
-      '404':
-        description: No such device
-    """
-    policy = request_policy(request)
-    if not policy.allows("server_cdm"):
-        raise APIError(APIErrorCode.FORBIDDEN, "This API key may not test the server's CDM devices")
-    try:
-        body = await request.json()
-    except Exception:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Invalid JSON body") from None
-    if not isinstance(body, dict):
-        raise APIError(APIErrorCode.INVALID_INPUT, "Expected a JSON object body")
-    kind, name = str(body.get("kind") or "").lower(), str(body.get("name") or "")
-    engine = request.app.get("engine") if type(request.app) is web.Application else None
-    if engine is not None:
-        verdict = await engine.cdm.test_device(kind, name, policy=policy)
-        return web.json_response(verdict.to_dict())
-    return web.json_response(await test_cdm_device_for(kind, name, policy))
-
-
-async def reprovision_cdm_device(request: web.Request) -> web.Response:
-    """
-    Reprovision a PlayReady device from its group key.
-    ---
-    summary: Reprovision a PlayReady device
-    description: >-
-      Create a new leaf certificate and fresh encryption/signing keys for the named PlayReady
-      device from its group key. The previous file is kept next to it as a
-      .backup-<timestamp>.bak copy, whose name is returned; the .bak suffix keeps recovery
-      copies out of device discovery. Only devices with a group key (version 3) can be
-      reprovisioned. Replaces a device's credentials, so it needs the admin grant, not just
-      server_cdm. A named API key must also have this device in its playready_devices allowlist.
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            required: [name]
-            properties:
-              name:
-                type: string
-                description: Device file name without its .prd extension
-    responses:
-      '200':
-        description: The backup file name and the device's new description
-      '400':
-        description: The device cannot be reprovisioned (no group key, not provisioned)
-      '403':
-        description: The API key lacks the admin grant or its PlayReady allowlist excludes the device
-      '404':
-        description: No such PlayReady device
-    """
-    policy = request_policy(request)
-    require_admin(policy)  # replaces a device's credentials: a server_cdm grant alone is not enough
-    try:
-        body = await request.json()
-    except Exception:
-        raise APIError(APIErrorCode.INVALID_INPUT, "Invalid JSON body") from None
-    if not isinstance(body, dict):
-        raise APIError(APIErrorCode.INVALID_INPUT, "Expected a JSON object body")
-    name = str(body.get("name") or "")
-    engine = request.app.get("engine") if type(request.app) is web.Application else None
-    if engine is not None:
-        res = await engine.cdm.reprovision_playready(name, policy=policy)
-        return web.json_response(res.to_dict())
-    return web.json_response(await reprovision_cdm_device_for(name, policy))

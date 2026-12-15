@@ -2169,7 +2169,7 @@ def test_a_pairing_that_failed_to_save_is_renewed_from_the_run_tokens(
 
 
 def test_artwork_is_populated_across_search_series_and_single_episode() -> None:
-    from downstream.downloader.core.api.handlers import serialize_title
+    from downstream.downloader.core.wire import serialize_title
 
     search_session = FakeSession()
     search_session.add(
@@ -2348,3 +2348,75 @@ def test_search_result_ids_open_their_titles() -> None:
         FakeResponse({"id": "tpv260301hbrlg", "title": "Big Fish", "season": "2003"}),
     )
     assert len(make_service(title=results[1].id, session=movie_session).get_titles()) == 1
+
+
+@pytest.mark.parametrize(
+    ("source_id", "video_id"),
+    [
+        ("../evil", "video"),
+        ("source", "video?x=1"),
+        ("source/other", "video"),
+    ],
+)
+def test_get_tracks_rejects_unsafe_dai_identifiers(source_id: str, video_id: str) -> None:
+    playback_url = "https://10.com.au/api/v2/playback/123"
+    session = FakeSession()
+    session.add("GET", playback_url, FakeResponse({"dai": {"contentSourceId": source_id, "videoId": video_id}}))
+    service = make_service(session=session)
+    service.access_token = "unit-test-access"
+
+    with pytest.raises(ValueError, match="DAI"):
+        service.get_tracks(SimpleNamespace(data={"playbackApiEndpoint": playback_url}))
+
+    assert len(session.calls) == 1
+
+
+def test_get_tracks_rejects_non_https_dai_manifest_url() -> None:
+    playback_url = "https://10.com.au/api/v2/playback/123"
+    stream_url = "https://dai.google.com/ondemand/v1/hls/content/source/vid/video/stream"
+    session = FakeSession()
+    session.add("GET", playback_url, FakeResponse({"dai": {"contentSourceId": "source", "videoId": "video"}}))
+    session.add("POST", stream_url, FakeResponse({"stream_manifest": "http://insecure.example/master.m3u8"}))
+    service = make_service(session=session)
+    service.access_token = "unit-test-access"
+
+    with pytest.raises(ValueError, match="HTTPS|manifest"):
+        service.get_tracks(SimpleNamespace(data={"playbackApiEndpoint": playback_url}))
+
+
+def test_video_rejects_traversal_url_code() -> None:
+    session = FakeSession()
+    service = make_service(session=session)
+    with pytest.raises(ValueError, match="video ID"):
+        service._video("../admin")
+    assert session.calls == []
+
+
+def test_show_catalogue_continues_pagination_past_page_with_only_rejected_url_codes() -> None:
+    title_url = "https://10.com.au/show/example-show/sh100000exa"
+    session = FakeSession()
+    serve_v3_show(
+        session,
+        "sh100000exa",
+        (
+            "ss100000s1",
+            "Season 1",
+            [
+                FakeResponse(
+                    {
+                        "items": [v3_episode_item("../bad-ep", "Ep.1")],
+                        "pagination": {"hasMore": True},
+                    }
+                ),
+                FakeResponse(
+                    {
+                        "items": [v3_episode_item("tpv002", "Ep.2")],
+                        "pagination": {"hasMore": False},
+                    }
+                ),
+            ],
+        ),
+    )
+    service = make_service(title=title_url, session=session)
+
+    assert [e.id for e in service.get_titles()] == ["tpv002"]

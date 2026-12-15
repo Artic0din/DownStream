@@ -20,8 +20,9 @@ import downstream.downloader.core.cdm as cdm_mod
 import downstream.downloader.core.cdm.detect as detect_mod
 import downstream.downloader.core.drm as drm_mod
 from tests.downloader.remote.sessions import session_entry
-from downstream.downloader.core.api import handlers, server_keys
+from downstream.downloader.core.api import server_keys, session_handlers, session_licensing
 from downstream.downloader.core.api.session_log import SessionLogBuffer
+from downstream.downloader.core.config import config
 from downstream.downloader.core.drm import PlayReady
 
 pytestmark = pytest.mark.unit
@@ -81,7 +82,7 @@ PSSH = base64.b64encode(b"A").decode()
 def server_env(monkeypatch):
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: object())
     monkeypatch.setattr(detect_mod, "is_playready_cdm", lambda cdm: True)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(session_licensing, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
@@ -90,7 +91,7 @@ def server_env(monkeypatch):
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg, client=None: "playready")
     monkeypatch.setattr(server_keys, "drm_preference_name", lambda track: None)
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: None)
-    monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
+    monkeypatch.setattr(config, "serve", {"users": {}}, raising=False)
 
 
 @pytest.fixture
@@ -130,9 +131,9 @@ async def test_batch_cache_splits_on_manifest_kid(server_env, fake_playready, mo
         "vid": SimpleNamespace(id="vid", drm=[_FakePlayReady(pssh_b64=PSSH, kid=KID_A)]),
         "aud": SimpleNamespace(id="aud", drm=[_FakePlayReady(pssh_b64=PSSH, kid=KID_B)]),
     }
-    monkeypatch.setattr(handlers, "get_validated_session", _session(tracks))
+    monkeypatch.setattr(session_handlers, "get_validated_session", _session(tracks))
 
-    resp = await handlers.session_license_handler(
+    resp = await session_licensing.session_license_handler(
         {"mode": "server_cdm", "track_ids": ["vid", "aud"], "drm_type": "playready"}, "sess", None
     )
 
@@ -144,11 +145,11 @@ async def test_uncovered_kid_reaches_the_client(server_env, fake_playready, monk
     """The client only sees `session.log_buffer`, so an uncovered track KID must land there."""
     buf = SessionLogBuffer()
     track = SimpleNamespace(id="vid", drm=[_FakePlayReady(pssh_b64=PSSH, kid=KID_A)], get_key_id=lambda init: KID_B)
-    monkeypatch.setattr(handlers, "get_validated_session", _session({"vid": track}, buf))
+    monkeypatch.setattr(session_handlers, "get_validated_session", _session({"vid": track}, buf))
     monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: b"init")
     monkeypatch.setattr(server_keys, "drm_from_init_segment", lambda track, session=None, init_data=None: [])
 
-    await handlers.session_license_handler(
+    await session_licensing.session_license_handler(
         {"mode": "server_cdm", "track_ids": ["vid"], "drm_type": "playready"}, "sess", None
     )
 

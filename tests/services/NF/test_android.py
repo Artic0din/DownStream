@@ -1360,3 +1360,23 @@ def test_login_retry_logs_do_not_carry_the_password(retry_log_messages) -> None:
     assert not any(
         "fake-nf-password" in message or "fake-user" in message or "fake-netflix-id" in message for message in messages
     )
+
+
+def test_android_cookie_dict_filters_by_netflix_domain_and_expiry() -> None:
+    from requests.cookies import create_cookie
+
+    from downstream.services.NF.android import _cookie_dict
+
+    session = FakeHttpSession()
+    session.cookies.set_cookie(create_cookie("nfvdid", "evil", domain=".evil.example"))
+    session.cookies.set_cookie(create_cookie("flwssn", "expired", domain=".netflix.com", expires=1))
+    session.cookies.set_cookie(create_cookie("nfvdid", "good-nfvdid", domain=".netflix.com", expires=4_102_444_800))
+
+    assert _cookie_dict(session) == {"nfvdid": "good-nfvdid"}
+
+    class UnscopedCookies:
+        def get_dict(self) -> dict[str, str]:
+            return {"nfvdid": "leaked"}
+
+    unscoped_session = type("Session", (), {"cookies": UnscopedCookies()})()
+    assert _cookie_dict(unscoped_session) == {}

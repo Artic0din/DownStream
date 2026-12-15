@@ -416,10 +416,11 @@ async def test_session_delete_returns_nested_cache_keys(tmp_path, monkeypatch) -
     """The server harvests a session's whole cache tree and keys each file by its path
     relative to the session cache dir, so it round-trips to the same Cacher key."""
     import base64
-    import json
     import zlib
 
-    from downstream.downloader.core.api import handlers, session_store
+    from downstream.downloader.core.api import session_handlers, session_store
+    from downstream.downloader.core.config import config
+    from downstream.downloader.core.engine import EmbeddedEngine
 
     cache_tag = "_sessions/abc/sid/TESTSVC"
     cache_dir = tmp_path / cache_tag
@@ -427,20 +428,19 @@ async def test_session_delete_returns_nested_cache_keys(tmp_path, monkeypatch) -
         path = cache_dir / f"{rel}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(rel)
-    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
 
     session = session_entry(service_tag="TESTSVC", cache_tag=cache_tag, client_auth=True)
 
-    async def fake_validated(session_id, request, needs_channel):
+    async def fake_validated(session_id, policy, needs_channel):
         return session
 
-    monkeypatch.setattr(handlers, "get_validated_session", fake_validated)
+    monkeypatch.setattr(session_handlers, "get_validated_session", fake_validated)
     monkeypatch.setattr(session_store, "get_session_store", session_store.SessionStore)
 
-    response = await handlers.session_delete_handler("sid", None)
-    body = json.loads(response.body)
-    assert set(body["cache"]) == {"tokens", "session_web/abc", "MSL/web/keys", "MSL/keys.v2"}
-    assert zlib.decompress(base64.b64decode(body["cache"]["session_web/abc"])) == b"session_web/abc"
+    cache = await EmbeddedEngine().auth.close_session("sid")
+    assert set(cache) == {"tokens", "session_web/abc", "MSL/web/keys", "MSL/keys.v2"}
+    assert zlib.decompress(base64.b64decode(cache["session_web/abc"])) == b"session_web/abc"
     assert session.channel.ended
 
 
@@ -486,10 +486,11 @@ def test_resolve_manifest_data_matches_across_per_range_manifests() -> None:
 def test_write_client_cache_writes_nested_keys_and_skips_colliding_keys(tmp_path, monkeypatch) -> None:
     """A nested key gets the ``.json`` suffix appended, not substituted, and a key that collides with
     an existing file (``x`` then ``x.json/y``) is skipped instead of failing the whole write."""
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import request_cache
+    from downstream.downloader.core.config import config
 
-    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
-    handlers.write_client_cache(
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    request_cache.write_client_cache(
         {"x": blob('"flat"'), "x.json/y": blob('"collides"'), "MSL/keys.v2": blob('"dotted"')}, "t"
     )
 
@@ -501,17 +502,18 @@ def test_write_client_cache_writes_nested_keys_and_skips_colliding_keys(tmp_path
 def test_write_client_cache_refuses_a_bad_map_before_it_writes_a_file(tmp_path, monkeypatch, last) -> None:
     import base64
 
-    from downstream.downloader.core.api import handlers
+    from downstream.downloader.core.api import request_cache
     from downstream.downloader.core.api.errors import APIError, APIErrorCode
     from downstream.downloader.core.api.sanitize import MAX_SESSION_CACHE_BYTES
+    from downstream.downloader.core.config import config
 
-    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
     half = '"' + "a" * (MAX_SESSION_CACHE_BYTES // 2) + '"'
     cache = {"first": blob('"ok"'), "big1": blob(half)}
     cache["last"] = blob(half) if last == "over_total" else base64.b64encode(b"plain").decode()
 
     with pytest.raises(APIError) as e:
-        handlers.write_client_cache(cache, "t")
+        request_cache.write_client_cache(cache, "t")
     assert e.value.error_code == APIErrorCode.INVALID_INPUT
     assert ("inflate to more than" in e.value.message) is (last == "over_total")
     assert not any(tmp_path.iterdir())

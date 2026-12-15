@@ -1494,3 +1494,116 @@ def test_login_without_a_user_or_credential_does_not_register_a_device() -> None
         auth.authenticate()
 
     assert events == []
+
+
+def test_concurrent_headers_renew_rotating_refresh_token_once(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "first-refresh", "method": "pairing"},
+    )
+    auth = make_auth(FakeSession({}), session_file=session_file, authorization="Bearer first-access")
+    auth._client_key = "public-test-value"
+    auth._session_refresh_token = "first-refresh"
+    auth._saved_refresh_token = "first-refresh"
+    auth._token_expires_at = time.time() + 10
+
+    start_barrier = threading.Barrier(4)
+    refresh_calls: list[str] = []
+
+    def fake_graphql(
+        endpoint: str,
+        operation: str,
+        query: str,
+        variables: dict[str, object],
+        token: str,
+    ) -> dict[str, object]:
+        del endpoint, query, token
+        assert operation == "refreshToken"
+        refresh_token = str(variables["input"]["refreshToken"])  # type: ignore[index]
+        refresh_calls.append(refresh_token)
+        time.sleep(0.05)
+        return sdk_payload("second-access", "second-refresh", expires_in=14_400)
+
+    auth._graphql = fake_graphql  # type: ignore[method-assign]
+
+    results: list[dict[str, str]] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            start_barrier.wait(timeout=5)
+            results.append(auth.headers())
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    assert refresh_calls == ["first-refresh"]
+    assert results == [{"Authorization": "Bearer second-access"}] * 4
+
+
+def test_authenticate_and_renew_token_use_consistent_lock_order(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    session_file = session_file_config(
+        tmp_path / "dsnp-session.json",
+        {"refresh_token": "saved-refresh", "method": "pairing"},
+    )
+    auth = make_auth(FakeSession({}), session_file=session_file, authorization="Bearer first-access")
+    auth._client_key = "public-test-value"
+    auth._session_refresh_token = "first-refresh"
+    auth._saved_refresh_token = "saved-refresh"
+    auth._token_expires_at = time.time() + 10
+
+    renew_entered = threading.Event()
+    errors: list[BaseException] = []
+
+    def fake_graphql(
+        endpoint: str,
+        operation: str,
+        query: str,
+        variables: dict[str, object],
+        token: str,
+    ) -> dict[str, object]:
+        del endpoint, operation, query, variables, token
+        renew_entered.set()
+        time.sleep(0.05)
+        return sdk_payload("renewed-access", "renewed-refresh", expires_in=14_400)
+
+    def run_renew() -> None:
+        try:
+            auth.headers()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def run_authenticate() -> None:
+        try:
+            assert renew_entered.wait(timeout=5)
+            auth.authenticate()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    with (
+        patch.object(auth, "_web_client", return_value=("client-id", "client-key")),
+        patch.object(auth, "_set_bamsdk_headers"),
+        patch.object(auth, "_graphql", side_effect=fake_graphql),
+    ):
+        t_renew = threading.Thread(target=run_renew)
+        t_auth = threading.Thread(target=run_authenticate)
+        t_renew.start()
+        t_auth.start()
+        t_renew.join(timeout=5)
+        t_auth.join(timeout=5)
+
+    assert not t_renew.is_alive()
+    assert not t_auth.is_alive()
+    assert errors == []

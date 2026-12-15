@@ -7,9 +7,21 @@ from types import SimpleNamespace
 import pytest
 
 from tests.downloader.remote.sessions import stub_service_build
-from downstream.downloader.core.api import api_proxy, handlers, job_admission, key_policy
+from downstream.downloader.core.api import (
+    api_proxy,
+    auth_policy,
+    job_admission,
+    key_policy,
+    service_launch,
+    service_options,
+    session_handlers,
+)
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.api.key_policy import KeyPolicy
+from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.services import Services
 from downstream.downloader.core.utils import ip_info
 
 pytestmark = pytest.mark.unit
@@ -23,12 +35,11 @@ USERS = {
 
 @pytest.fixture(autouse=True)
 def serve_users(monkeypatch):
-    monkeypatch.setattr(handlers.config, "serve", {"users": USERS}, raising=False)
-    monkeypatch.setattr(handlers, "request_secret_key", lambda request: request.headers.get("X-Secret-Key"))
+    monkeypatch.setattr(config, "serve", {"users": USERS}, raising=False)
 
 
-def request(key):
-    return SimpleNamespace(headers={"X-Secret-Key": key} if key else {})
+def policy_for(key):
+    return KeyPolicy.of(key)
 
 
 def patch_server_region(monkeypatch, region):
@@ -46,15 +57,15 @@ def patch_server_region(monkeypatch, region):
 )
 def test_the_proxy_grant_comes_from_the_key_policy(key, grant):
     """Only a real yaml true grants server_proxy; a key with no entry is admin and may send a local proxy URI."""
-    assert handlers.proxy_grant(request(key)) == grant
+    assert auth_policy.proxy_grant(policy_for(key)) == grant
 
 
-def test_a_list_launch_threads_the_request(monkeypatch):
-    """A regression that stops passing the request through would re-open the proxy gate."""
+def test_a_list_launch_threads_the_policy(monkeypatch):
+    """A regression that stops passing the policy through would re-open the proxy gate."""
     seen = {}
 
-    def fake_resolve(data, service, request=None):
-        seen["request"] = request
+    def fake_resolve(data, service, policy=None):
+        seen["policy"] = policy
         return None, []
 
     class FakeService:
@@ -62,16 +73,16 @@ def test_a_list_launch_threads_the_request(monkeypatch):
             seen["authenticated"] = True
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda service: {})
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", fake_resolve)
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: None)
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *args: FakeService())
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", fake_resolve)
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: None)
+    monkeypatch.setattr(Services, "load", lambda service: None)
+    monkeypatch.setattr(service_options, "instantiate_service", lambda *args: FakeService())
     monkeypatch.setattr("downstream.downloader.core.login.get_cookie_jar", lambda service, profile: None)
     monkeypatch.setattr("downstream.downloader.core.login.get_credentials", lambda service, profile: None)
 
-    req = request("plainkey")
-    handlers.launch_served(handlers.LIST, {}, "EXAMPLE", "some-title", None, req)
-    assert seen["request"] is req
+    pol = policy_for("plainkey")
+    service_launch.launch_served(service_launch.LIST, {}, "EXAMPLE", "some-title", None, pol)
+    assert seen["policy"] is pol
     assert seen["authenticated"]
 
 
@@ -80,15 +91,15 @@ def test_search_reports_failed_proxy_check_as_invalid_proxy(monkeypatch):
         raise ConnectionError("Proxy check failed: no IP lookup got through the proxy.")
 
     monkeypatch.setattr(key_policy, "load_service_config", lambda service: {})
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: ("http://127.0.0.1:9", []))
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: None)
-    monkeypatch.setattr(handlers, "instantiate_service", failed_check)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args: ("http://127.0.0.1:9", []))
+    monkeypatch.setattr(service_launch, "load_full_cdm", lambda *args: None)
+    monkeypatch.setattr(Services, "load", lambda service: None)
+    monkeypatch.setattr(service_options, "instantiate_service", failed_check)
     monkeypatch.setattr("downstream.downloader.core.login.get_cookie_jar", lambda service, profile: None)
     monkeypatch.setattr("downstream.downloader.core.login.get_credentials", lambda service, profile: None)
 
     with pytest.raises(APIError) as exc_info:
-        handlers.run_service_search({}, "EXAMPLE", "query", request("plainkey"))
+        service_launch.run_service_search({}, "EXAMPLE", "query", policy_for("plainkey"))
     assert exc_info.value.error_code == APIErrorCode.INVALID_PROXY
     assert exc_info.value.retryable is False
 
@@ -99,33 +110,33 @@ class TestDownloadGates:
     @pytest.fixture(autouse=True)
     def cdm_gate_open(self, monkeypatch):
         users = {key: {**entry, "server_cdm": True} for key, entry in USERS.items()}
-        monkeypatch.setattr(handlers.config, "serve", {"users": users}, raising=False)
+        monkeypatch.setattr(config, "serve", {"users": users}, raising=False)
 
     def test_country_code_rejected_when_denied(self, monkeypatch):
         with pytest.raises(APIError) as exc_info:
-            job_admission.enforce_download_gates({"service": "EXAMPLE", "proxy": "us"}, request("plainkey"))
+            job_admission.enforce_download_gates({"service": "EXAMPLE", "proxy": "us"}, policy_for("plainkey"))
         assert exc_info.value.error_code == APIErrorCode.INVALID_PROXY
 
     def test_no_proxy_param_passes_when_denied(self):
-        job_admission.enforce_download_gates({"service": "EXAMPLE"}, request("plainkey"))
+        job_admission.enforce_download_gates({"service": "EXAMPLE"}, policy_for("plainkey"))
 
     def test_country_code_passes_when_opted_in(self, monkeypatch):
         # The gate must not even try to resolve for an opted-in key: dl resolves at run time,
         # exactly as before the gate existed.
         monkeypatch.setattr(api_proxy, "initialize_proxy_providers", lambda **_: pytest.fail("providers loaded"))
-        job_admission.enforce_download_gates({"service": "EXAMPLE", "proxy": "us"}, request("proxykey"))
+        job_admission.enforce_download_gates({"service": "EXAMPLE", "proxy": "us"}, policy_for("proxykey"))
 
     def test_region_mismatch_rejected_at_submit(self, monkeypatch):
         """A queued job reaches the same region verdict, at submission."""
         patch_server_region(monkeypatch, "IN")
         with pytest.raises(APIError) as exc_info:
-            job_admission.enforce_download_gates({"service": "EXAMPLE", "client_region": "gb"}, request("plainkey"))
+            job_admission.enforce_download_gates({"service": "EXAMPLE", "client_region": "gb"}, policy_for("plainkey"))
         assert exc_info.value.error_code == APIErrorCode.INVALID_PROXY
 
     def test_download_proxy_on_local_network_refused(self):
         with pytest.raises(APIError) as exc_info:
             job_admission.enforce_download_gates(
-                {"service": "EXAMPLE", "proxy_download": "http://127.0.0.1:9"}, request("plainkey")
+                {"service": "EXAMPLE", "proxy_download": "http://127.0.0.1:9"}, policy_for("plainkey")
             )
         assert exc_info.value.error_code == APIErrorCode.INVALID_PROXY
 
@@ -135,7 +146,7 @@ class TestDownloadEnforcement:
 
     @pytest.fixture
     def created_params(self, monkeypatch):
-        """Drive download_handler with the job machinery faked out; capture create_job params."""
+        """Drive EmbeddedEngine.jobs.start with the job machinery faked out; capture create_job params."""
         import asyncio
         from datetime import datetime
 
@@ -154,29 +165,32 @@ class TestDownloadEnforcement:
                 )
 
         monkeypatch.setattr(dm, "get_download_manager", lambda: FakeManager())
-        monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: "EXAMPLE")
-        monkeypatch.setattr(job_admission, "enforce_download_gates", lambda params, request=None: None)
-        monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace())
+        monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: "EXAMPLE")
+        monkeypatch.setattr(job_admission, "enforce_download_gates", lambda params, policy=None: None)
+        monkeypatch.setattr(Services, "load", lambda service: SimpleNamespace())
 
-        def run(body, req):
-            response = asyncio.run(handlers.download_handler(body, req))
-            assert response.status == 202
+        def run(body, pol):
+            opts = {k: v for k, v in body.items() if k not in ("service", "title_id")}
+            started = asyncio.run(
+                EmbeddedEngine().jobs.start(body["service"], body["title_id"], options=opts, policy=pol)
+            )
+            assert started.status == "queued"
             return created
 
         return run
 
     def test_client_sent_stamp_is_overwritten(self, created_params):
-        created = created_params({"service": "EXAMPLE", "title_id": "t1", "server_proxy": True}, request("plainkey"))
+        created = created_params({"service": "EXAMPLE", "title_id": "t1", "server_proxy": True}, policy_for("plainkey"))
         assert created["server_proxy"] is False
 
     def test_opted_in_key_is_stamped_true(self, created_params):
-        created = created_params({"service": "EXAMPLE", "title_id": "t1"}, request("proxykey"))
+        created = created_params({"service": "EXAMPLE", "title_id": "t1"}, policy_for("proxykey"))
         assert created["server_proxy"] is True
 
     @pytest.mark.parametrize(("key", "stamp"), [("plainkey", False), ("proxykey", True), ("adminkey", True)])
     def test_the_local_proxy_stamp_records_the_key_at_submit(self, created_params, key, stamp):
         """A key removed by a reload before the job starts reads as admin then, so the stamp keeps the submit view."""
-        created = created_params({"service": "EXAMPLE", "title_id": "t1", "local_proxy": True}, request(key))
+        created = created_params({"service": "EXAMPLE", "title_id": "t1", "local_proxy": True}, policy_for(key))
         assert created["local_proxy"] is stamp
 
     @pytest.mark.parametrize(("params", "expected"), [({}, []), ({"server_proxy": True}, ["server"])])
@@ -202,7 +216,6 @@ class TestDownloadEnforcement:
         monkeypatch.setattr(
             "downstream.downloader.core.services.Services.get_path", staticmethod(lambda service: tmp_path)
         )
-        monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
         monkeypatch.setattr(api_proxy, "initialize_proxy_providers", lambda **_: ["server"])
 
         with pytest.raises(Stop):
@@ -212,14 +225,13 @@ class TestDownloadEnforcement:
 
 def test_session_create_builds_service_off_the_event_loop(monkeypatch):
     import asyncio
-    import json
     import logging
     import threading
     import uuid
 
     seen: dict = {}
 
-    class RecordingBuffer(handlers.SessionLogBuffer):
+    class RecordingBuffer(session_handlers.SessionLogBuffer):
         def __init__(self):
             super().__init__()
             seen["buffer"] = self
@@ -229,20 +241,21 @@ def test_session_create_builds_service_off_the_event_loop(monkeypatch):
         logging.getLogger("SlowProxySvc").warning("checking proxy")
         raise ConnectionError("Proxy check failed: no IP lookup got through the proxy.")
 
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: ("http://127.0.0.1:9", []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: type("SlowProxySvc", (), {}))
-    monkeypatch.setattr(handlers, "SessionLogBuffer", RecordingBuffer)
+    monkeypatch.setattr(auth_policy, "validate_service", lambda service, policy=None: service)
+    monkeypatch.setattr(auth_policy, "resolve_handler_proxy", lambda *args: ("http://127.0.0.1:9", []))
+    monkeypatch.setattr(auth_policy, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(Services, "load", lambda service: type("SlowProxySvc", (), {}))
+    monkeypatch.setattr(session_handlers, "SessionLogBuffer", RecordingBuffer)
     stub_service_build(monkeypatch, failed_check)
 
-    response = asyncio.run(
-        handlers.session_create_handler({"service": "EXAMPLE", "title_id": "t", "session_id": str(uuid.uuid4())})
-    )
+    with pytest.raises(APIError) as exc:
+        asyncio.run(
+            EmbeddedEngine().auth.create_session("EXAMPLE", title_id="t", options={"session_id": str(uuid.uuid4())})
+        )
 
     assert seen["thread"] != threading.get_ident()
     assert [r["message"] for r in seen["buffer"].since(0)] == ["checking proxy"]
-    assert json.loads(response.body)["error_code"] == "INVALID_PROXY"
+    assert exc.value.error_code == APIErrorCode.INVALID_PROXY
 
 
 def test_a_job_refused_at_start_never_runs_the_worker(monkeypatch):

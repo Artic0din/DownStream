@@ -6,7 +6,7 @@ import asyncio
 import functools
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
@@ -18,7 +18,6 @@ from downstream.downloader.core.api.errors import (
     categorize_exception,
     handle_api_exception,
 )
-from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.remote_protocol import APIErrorCode
 
@@ -48,10 +47,8 @@ HEARTBEAT_INTERVAL = 30.0
 PROFILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
-def request_secret_key(request: KeyPolicy | web.Request) -> str | None:
-    """The caller's API key: the X-Secret-Key header, SSE secret_key query param, or KeyPolicy.caller_key."""
-    if isinstance(request, KeyPolicy):
-        return request.caller_key
+def request_secret_key(request: web.Request) -> str | None:
+    """The caller's API key: the X-Secret-Key header, or the SSE secret_key query param."""
     key = request.headers.get("X-Secret-Key")
     if not key:
         route = getattr(request.match_info, "route", None)
@@ -216,12 +213,15 @@ def request_engine(request: web.Request) -> Engine:
     """Resolve the Engine attached to *request.app*, creating one backed by app['relay_stop'] if needed."""
     from downstream.downloader.core.engine import EmbeddedEngine, get_default_engine
 
-    engine = request.app.get("engine")
-    if engine is not None:
-        return engine
-    if "relay_stop" in request.app:
-        engine = EmbeddedEngine(relay_stop=request.app["relay_stop"])
-        request.app["engine"] = engine
+    app = getattr(request, "app", None)
+    if not isinstance(app, Mapping):
+        return get_default_engine()
+    if "engine" in app and app["engine"] is not None:
+        return app["engine"]
+    if "relay_stop" in app:
+        engine = EmbeddedEngine(relay_stop=app["relay_stop"])
+        if isinstance(app, web.Application):
+            app["engine"] = engine
         return engine
     return get_default_engine()
 

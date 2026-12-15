@@ -24,7 +24,7 @@ from urllib.parse import quote
 from downstream.downloader.core.cacher import Cacher
 from downstream.downloader.core.credential import Credential
 
-from downstream.services._common.payloads import PayloadValidator
+from downstream.services._common.payloads import PayloadValidator, cookie_dict
 from downstream.services._common.session_files import ActivityBridge, SessionStore
 
 from .msl import (
@@ -257,7 +257,8 @@ def load_or_bootstrap_android_session(
 class AndroidMslClient(MslClient):
     """MSL client speaking the Android app's two-chunk payload framing."""
 
-    def _payload_segments(self, application_data: JsonObject) -> list[str]:
+    def _payload_segments(self, application_data: JsonObject, message_id: int | None = None) -> list[str]:
+        target_message_id = self.message_id if message_id is None else message_id
         compressed = base64.b64encode(gzip.compress(compact_json(application_data).encode())).decode()
         segments = []
         for sequence, data, end_of_message in (
@@ -265,7 +266,7 @@ class AndroidMslClient(MslClient):
             (2, "", True),
         ):
             chunk: JsonObject = {
-                "messageid": self.message_id,
+                "messageid": target_message_id,
                 "data": data,
                 "sequencenumber": sequence,
             }
@@ -470,9 +471,9 @@ def _cookie_value(session: HttpSession, name: str) -> str:
 
 def _cookie_dict(session: HttpSession) -> dict[str, str]:
     cookies = getattr(session, "cookies", None)
-    if cookies is None or not hasattr(cookies, "get_dict"):
+    if cookies is None or not hasattr(cookies, "__iter__"):
         return {}
-    return cast(dict[str, str], cookies.get_dict())
+    return cookie_dict(cookies, domains=("netflix.com",))
 
 
 def _handshake_headers(esn: str, user_agent: str, app_version: str, device_model: str) -> dict[str, str]:

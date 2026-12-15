@@ -108,6 +108,7 @@ class STAN(Service):
     ALIASES = ("stan",)
     AUTH_METHODS = ("pairing", "cookies")
     GEOFENCE = ("AU",)
+    LICENSE_DOMAINS = ("drmtoday.com", "stan.com.au")
     TITLE_RE = re.compile(
         r"(?:https://(?:app|play)\.stan\.com\.au/programs/)?(?P<id>\d+)(?:/play)?/?(?:\?.*)?",
         re.IGNORECASE,
@@ -142,6 +143,11 @@ class STAN(Service):
                 raise RuntimeError("Stan service was garbage-collected")
             return resolved
 
+        def has_active_leases() -> bool:
+            service_owner = owner()
+            with service_owner._auth.lock:
+                return bool(service_owner._stream_leases)
+
         return StanSession(
             store=lambda: owner()._sessions,
             http=lambda: owner().session,
@@ -151,7 +157,7 @@ class STAN(Service):
             wait_for_approval=lambda *args, **kwargs: owner().wait_for_approval(*args, **kwargs),
             apply_cookies=lambda cookies, credential: Service.authenticate(owner(), cookies, credential),
             on_identity_change=lambda: owner().close(),
-            has_active_leases=lambda: bool(owner()._stream_leases),
+            has_active_leases=has_active_leases,
             input_bridge=lambda: getattr(owner(), "_input_bridge", None),
             auth_methods=self.AUTH_METHODS,
             initial_state=initial_state,
@@ -395,8 +401,11 @@ class STAN(Service):
             return self._load_tracks(title, payload.get("media"))
         except Exception:
             cleanup.detach()
-            self._stream_cleanups.remove(cleanup)
-            self._stream_leases.remove(lease)
+            with self._auth.lock:
+                if cleanup in self._stream_cleanups:
+                    self._stream_cleanups.remove(cleanup)
+                if lease in self._stream_leases:
+                    self._stream_leases.remove(lease)
             lease.close()
             raise
 
@@ -428,7 +437,12 @@ class STAN(Service):
         track_data = require_object(track.data, "track data")
         playback = require_object(track_data.get("stan_playback", title_data.get("playback")), "playback data")
         drm = require_object(playback.get("drm"), "DRM data")
-        license_url = self._secure_url(drm.get("licenseServerUrl"), "license")
+        license_url = _PAYLOAD.https_url(
+            drm.get("licenseServerUrl"),
+            "license",
+            domains=self.LICENSE_DOMAINS,
+            message="Stan license URL is not on an allowed host",
+        )
         custom_data = require_string(drm.get("customData"), "license custom data")
         try:
             response = self.session.post(
@@ -436,16 +450,23 @@ class STAN(Service):
                 data=challenge,
                 headers={**headers, "dt-custom-data": custom_data},
                 timeout=REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False,
             )
-            response.raise_for_status()
-            if "json" in response.headers.get("Content-Type", "").lower():
-                payload = require_object(response.json(), "license response")
-                encoded = require_string(payload.get("license"), "license response")
-                return base64.b64decode(encoded, validate=True)
+            if 300 <= response.status_code < 400:
+                redirected = response.status_code
+            else:
+                redirected = None
+                response.raise_for_status()
+                if "json" in response.headers.get("Content-Type", "").lower():
+                    payload = require_object(response.json(), "license response")
+                    encoded = require_string(payload.get("license"), "license response")
+                    return base64.b64decode(encoded, validate=True)
         except requests.HTTPError as error:
             raise ValueError(f"Stan license request failed (HTTP {error.response.status_code})") from None
         except (requests.RequestException, ValueError, TypeError, binascii.Error, json.JSONDecodeError):
             raise ValueError("Stan license request failed") from None
+        if redirected is not None:
+            raise ValueError(f"Stan refused the {drm_system} license request redirect (HTTP {redirected})")
         # A blank body is no licence for either system; the CDM would only fail later with a vague parse error.
         if not response.content.strip():
             raise ValueError(f"Stan {drm_system} license request failed: empty licence response")

@@ -6,10 +6,9 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
-from aiohttp import web
 
 from tests.downloader.admission import refusal
-from downstream.downloader.core.api import handlers
+from downstream.downloader.core.api import auth_policy
 from downstream.downloader.core.api.download_manager import (
     DownloadJob,
     JobStatus,
@@ -18,7 +17,10 @@ from downstream.downloader.core.api.download_manager import (
     secret_values,
 )
 from downstream.downloader.core.api.errors import APIError
+from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.services import Services
 
 pytestmark = pytest.mark.unit
 
@@ -82,47 +84,58 @@ class _PastGate(Exception):
 @pytest.fixture
 def stub_handler(monkeypatch):
     """Make the service valid and make the first call after the gate (get_download_manager) explode, so a
-    forbidden request raises APIError and the handler returns an allowed one as an error response."""
+    forbidden request raises FORBIDDEN and an allowed request reaches the download manager."""
     from downstream.downloader.core.api import download_manager
 
-    monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: tag)
-    monkeypatch.setattr(handlers.Services, "load", lambda tag: object())
+    monkeypatch.setattr(auth_policy, "validate_service", lambda tag, policy=None: tag)
+    monkeypatch.setattr(Services, "load", lambda tag: object())
+
+    reached: list[bool] = []
 
     def boom(*_args, **_kwargs):
+        reached.append(True)
         raise _PastGate()
 
     monkeypatch.setattr(download_manager, "get_download_manager", boom)
-    return monkeypatch
+    return monkeypatch, reached
 
 
 async def test_cdm_override_forbidden_by_default(stub_handler):
-    stub_handler.setattr(handlers.config, "serve", {})
+    mp, reached = stub_handler
+    mp.setattr(config, "serve", {})
     with pytest.raises(APIError) as ei:
-        await handlers.download_handler({"service": "EXAMPLE", "title_id": "t", "cdm": "dev"})
+        await EmbeddedEngine().jobs.start("EXAMPLE", "t", options={"cdm": "dev"})
     assert ei.value.error_code == APIErrorCode.FORBIDDEN
+    assert not reached
 
 
 async def test_cdm_override_allowlist_permits_only_named_device(stub_handler):
-    stub_handler.setattr(handlers.config, "serve", {"cdm_overrides": ["good"]})
-    assert isinstance(
-        await handlers.download_handler({"service": "EXAMPLE", "title_id": "t", "cdm": "good"}), web.Response
-    )
+    mp, reached = stub_handler
+    mp.setattr(config, "serve", {"cdm_overrides": ["good"]})
+    with pytest.raises(APIError):
+        await EmbeddedEngine().jobs.start("EXAMPLE", "t", options={"cdm": "good"})
+    assert len(reached) == 1
     with pytest.raises(APIError) as ei:
-        await handlers.download_handler({"service": "EXAMPLE", "title_id": "t", "cdm": "other"})
+        await EmbeddedEngine().jobs.start("EXAMPLE", "t", options={"cdm": "other"})
     assert ei.value.error_code == APIErrorCode.FORBIDDEN
+    assert len(reached) == 1
 
 
 async def test_credential_forbidden_by_default(stub_handler):
-    stub_handler.setattr(handlers.config, "serve", {})
+    mp, reached = stub_handler
+    mp.setattr(config, "serve", {})
     with pytest.raises(APIError) as ei:
-        await handlers.download_handler({"service": "EXAMPLE", "title_id": "t", "credential": "u:p"})
+        await EmbeddedEngine().jobs.start("EXAMPLE", "t", options={"credential": "u:p"})
     assert ei.value.error_code == APIErrorCode.FORBIDDEN
+    assert not reached
 
 
 async def test_credential_allowed_when_enabled(stub_handler):
-    stub_handler.setattr(handlers.config, "serve", {"allow_job_credentials": True})
-    resp = await handlers.download_handler({"service": "EXAMPLE", "title_id": "t", "credential": "u:p"})
-    assert isinstance(resp, web.Response)
+    mp, reached = stub_handler
+    mp.setattr(config, "serve", {"allow_job_credentials": True})
+    with pytest.raises(APIError):
+        await EmbeddedEngine().jobs.start("EXAMPLE", "t", options={"credential": "u:p"})
+    assert len(reached) == 1
 
 
 def test_range_validation_rejects_unknown_and_lists_hdr10p():

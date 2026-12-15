@@ -15,7 +15,7 @@ from downstream.downloader.commands import serve as serve_cmd
 from downstream.downloader.core import config as config_module
 from downstream.downloader.core.api.download_manager import DownloadQueueManager
 from downstream.downloader.core.api.events import bus
-from downstream.downloader.core.api.handlers import dashboard_authentication
+from downstream.downloader.core.api.auth_policy import dashboard_authentication
 from downstream.downloader.core.api.routes import setup_routes
 from downstream.downloader.core.api.session_store import SessionStore
 from downstream.downloader.core.config import config
@@ -194,7 +194,7 @@ def test_autoreview_r1_reload_and_runtime_edge_cases(
     """Regression coverage for Candidate 2 autoreview R1 findings (validation, topology, cache move, CWD precedence)."""
     import time
 
-    from downstream.downloader.core.api.handlers import key_namespace
+    from downstream.downloader.core.api.request_cache import key_namespace
     from downstream.downloader.core.server_runtime import (
         ServerRuntime,
         ServerRuntimeOptions,
@@ -455,8 +455,7 @@ def test_autoreview_r1_reload_and_runtime_edge_cases(
     assert sanitized.serve_config["users"]["u1"]["playready_devices"] == []
 
     # 16. Empty explicit serve_cfg override does not fall back to global config.serve in job_admission or server_account_for.
-    from downstream.downloader.core.api import handlers as api_handlers
-    from downstream.downloader.core.api import job_admission
+    from downstream.downloader.core.api import auth_policy, job_admission
     from downstream.downloader.core.api.errors import APIError
     from downstream.downloader.core.api.key_policy import KeyPolicy
 
@@ -466,7 +465,7 @@ def test_autoreview_r1_reload_and_runtime_edge_cases(
         {"cdm_overrides": True, "allow_job_credentials": True, "server_accounts": {"NF": True}},
     )
     empty_policy = KeyPolicy.of("k", serve={})
-    assert api_handlers.server_account_for(empty_policy, "NF") is False
+    assert auth_policy.server_account_for(empty_policy, "NF") is False
     with pytest.raises(APIError, match="Per-request credentials"):
         job_admission.enforce_download_gates({"service": "NF", "credential": "u:p"}, empty_policy)
     with pytest.raises(APIError, match="requested CDM"):

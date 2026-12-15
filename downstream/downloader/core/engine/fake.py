@@ -203,6 +203,7 @@ class FakeJobs:
         self._core = core
         self.jobs: dict[str, dict[str, Any]] = dict(jobs or {})
         self.inputs: list[tuple[str, str]] = []
+        self._global_speed_limit: float | None = None
         self._seq = 0
 
     @staticmethod
@@ -374,6 +375,97 @@ class FakeJobs:
             "owner_key": effective_owner,
         }
         return JobStarted(job_id=new_id, status="queued", created_time=created)
+
+    async def prioritize(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]:
+        res = self._core.record("jobs.prioritize", job_id, policy=policy)
+        if res is not _UNSET:
+            return res
+        if job_id not in self.jobs or not self._owns(self.jobs[job_id], policy):
+            raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+        if self.jobs[job_id].get("status") != "queued":
+            raise EngineError(
+                APIErrorCode.CONFLICT,
+                "Only queued jobs can be prioritized",
+                details={"job_id": job_id, "status": self.jobs[job_id].get("status")},
+            )
+        return {"job_id": job_id, "position": "front"}
+
+    async def get_speed_limits(
+        self,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, float | None]:
+        res = self._core.record("jobs.get_speed_limits", policy=policy)
+        if res is not _UNSET:
+            return res
+        return {"global_speed_limit": self._global_speed_limit, "job_speed_limit": self._global_speed_limit}
+
+    async def set_speed_limit(
+        self,
+        data: Mapping[str, Any],
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, float | None]:
+        from downstream.downloader.core.api.job_handlers import requested_speed_limit
+
+        res = self._core.record("jobs.set_speed_limit", dict(data), policy=policy)
+        if res is not _UNSET:
+            return res
+        self._global_speed_limit = requested_speed_limit(dict(data))
+        return {"global_speed_limit": self._global_speed_limit, "job_speed_limit": self._global_speed_limit}
+
+    async def set_job_speed_limit(
+        self,
+        job_id: str,
+        data: Mapping[str, Any],
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]:
+        from downstream.downloader.core.api.job_handlers import requested_speed_limit
+
+        res = self._core.record("jobs.set_job_speed_limit", job_id, dict(data), policy=policy)
+        if res is not _UNSET:
+            return res
+        rate = requested_speed_limit(dict(data))
+        if job_id not in self.jobs:
+            raise EngineError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+        status = self.jobs[job_id].get("status")
+        if status in ("completed", "failed", "cancelled"):
+            raise EngineError(
+                APIErrorCode.CONFLICT,
+                "Only a queued or running job takes a speed limit",
+                details={"job_id": job_id, "status": status},
+            )
+        self.jobs[job_id]["speed_limit"] = rate
+        return {"job_id": job_id, "speed_limit": rate}
+
+    async def list_history(
+        self,
+        *,
+        limit: Any = None,
+        service: str | None = None,
+        policy: KeyPolicy | None = None,
+    ) -> dict[str, Any]:
+        res = self._core.record("jobs.list_history", limit=limit, service=service, policy=policy)
+        if res is not _UNSET:
+            return res
+        return {"history": [], "count": 0}
+
+    async def delete_history(
+        self,
+        job_id: str,
+        *,
+        policy: KeyPolicy | None = None,
+    ) -> None:
+        res = self._core.record("jobs.delete_history", job_id, policy=policy)
+        if res is not _UNSET:
+            return
+        raise EngineError(APIErrorCode.NOT_FOUND, "History entry not found", details={"job_id": job_id})
 
 
 class FakeAuth:

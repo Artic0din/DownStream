@@ -1,5 +1,9 @@
+import hashlib
+import hmac
+import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -7,7 +11,7 @@ import tempfile
 import zipfile
 from fnmatch import fnmatch
 from functools import partial
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import click
@@ -21,6 +25,8 @@ from downstream.downloader.core.console import console
 from downstream.downloader.core.constants import context_settings
 from downstream.downloader.core.downloaders import requests
 from downstream.downloader.core.session import session
+from downstream.downloader.core.utils.atomic_io import PRIVATE, write_atomic
+from downstream.services._common import windows_files
 
 GITHUB = "https://github.com"
 BTBN = GITHUB + "/BtbN/FFmpeg-Builds/releases/download/{v}/ffmpeg-master-latest"
@@ -31,6 +37,7 @@ BENTO4 = "https://www.bok.net/Bento4/binaries/Bento4-SDK-{dashed}"
 SECONV = GITHUB + "/SubtitleEdit/subtitleedit/releases/download/v{v}/SeConv"
 CCX = GITHUB + "/CCExtractor/ccextractor/releases/download/v{v}"
 
+# Keep `sha256` entries in sync whenever a pinned tool `version` or URL changes.
 TOOLS: dict[str, dict[str, Any]] = {
     "FFmpeg": {
         "version": "latest",
@@ -50,6 +57,9 @@ TOOLS: dict[str, dict[str, Any]] = {
         "urls": {
             "win32-x86_64": "https://mkvtoolnix.download/windows/releases/{v}/mkvtoolnix-64-bit-{v}.zip",
         },
+        "sha256": {
+            "win32-x86_64": "c02e918900f6d945d9307b426237e456378b79a200589ac6928de39064409a44",
+        },
         "hint": "install the mkvtoolnix package (apt, dnf or pacman), or see https://mkvtoolnix.download/downloads.html",
     },
     "shaka-packager": {
@@ -61,6 +71,11 @@ TOOLS: dict[str, dict[str, Any]] = {
             "linux-x86_64": SHAKA + "-linux-x64",
             "linux-aarch64": SHAKA + "-linux-arm64",
             "win32-x86_64": SHAKA + "-win-x64.exe",
+        },
+        "sha256": {
+            "linux-x86_64": "328317e8f12dbcf9a5a172704699c2da51e54feb68cec5787666c2ab07b2c88d",
+            "linux-aarch64": "ebeed27e7c1546ca85c08effd45ef2a95b64255228385526868194dcfea0750d",
+            "win32-x86_64": "0b2511f123a7c84eb9510c9eab4c0b0858f7b7a604d2e55a0e9ce2d74a26f584",
         },
         "hint": GITHUB + "/shaka-project/shaka-packager/releases/tag/v{v}",
     },
@@ -74,6 +89,11 @@ TOOLS: dict[str, dict[str, Any]] = {
             "linux-aarch64": DOVI + "-aarch64-unknown-linux-musl.tar.gz",
             "win32-x86_64": DOVI + "-x86_64-pc-windows-msvc.zip",
         },
+        "sha256": {
+            "linux-x86_64": "1844258e13c26607b32224bf1fa82b595d3b35949f5467405fda560daad32b3f",
+            "linux-aarch64": "b4f22a7db56954efe4ed8d02276d0f991799e84602f3584711be6c9df950cb15",
+            "win32-x86_64": "0d9733d311dfe49f9dca0c350f7e6d978182673d333c6f07f7365daf9e6c81eb",
+        },
         "hint": GITHUB + "/quietvoid/dovi_tool/releases",
     },
     "HDR10Plus_tool": {
@@ -86,6 +106,11 @@ TOOLS: dict[str, dict[str, Any]] = {
             "linux-aarch64": HDR10PLUS + "-aarch64-unknown-linux-musl.tar.gz",
             "win32-x86_64": HDR10PLUS + "-x86_64-pc-windows-msvc.zip",
         },
+        "sha256": {
+            "linux-x86_64": "06385f37a639d61ba21d4be3150c863846933bc3b58110e094d8fc8f1c2249f2",
+            "linux-aarch64": "5fb90607cd94296640f1fc2355207b8107b67baac96d37481423d08a9fce437d",
+            "win32-x86_64": "82b2d560073941b14c6511a431f429e33e134e5caefb60d7e8f6f6e6da8e16ba",
+        },
         "hint": GITHUB + "/quietvoid/hdr10plus_tool/releases",
     },
     "mp4decrypt": {
@@ -96,6 +121,10 @@ TOOLS: dict[str, dict[str, Any]] = {
         "urls": {
             "linux-x86_64": BENTO4 + ".x86_64-unknown-linux.zip",
             "win32-x86_64": BENTO4 + ".x86_64-microsoft-win32.zip",
+        },
+        "sha256": {
+            "linux-x86_64": "d48dc6b164941212e5614237b4d9aeff81d4d111ee8b1508892764078a0870e8",
+            "win32-x86_64": "6916a390f75878872594be74554b8b54ab220bb29812424441a8e1ecc9a6ac5e",
         },
         "hint": "https://www.bento4.com/downloads/",
     },
@@ -109,6 +138,11 @@ TOOLS: dict[str, dict[str, Any]] = {
             "linux-aarch64": SECONV + "-Linux-ARM64.tar.gz",
             "win32-x86_64": SECONV + "-Windows-x64.zip",
         },
+        "sha256": {
+            "linux-x86_64": "54cc660132e6fed2c24eeca8e869a65b99ff5d3195ac34a962b7e749f1dede7a",
+            "linux-aarch64": "6316965ccbf9378468e939749ace34c7c8e1dabdfeede0d8f1c28be46b1674e5",
+            "win32-x86_64": "14c8b467815dd04847e0e7b1e633d222d9c14c6a307acadc03e21112803780b7",
+        },
         "hint": GITHUB + "/SubtitleEdit/subtitleedit/releases",
     },
     "CCExtractor": {
@@ -119,6 +153,10 @@ TOOLS: dict[str, dict[str, Any]] = {
         "urls": {
             "linux-x86_64": CCX + "/ccextractor-minimal-x86_64.AppImage",
             "win32-x86_64": CCX + "/CCExtractor.{v}_win_portable.zip",
+        },
+        "sha256": {
+            "linux-x86_64": "16ed9dfce2976ef73839ca6ba89f5f6083e461c04209b760b1b2553eb723b83e",
+            "win32-x86_64": "c9b14cd356c7ada66b294426ba25c52d7654396a31b8b115b789e4d5e73f62bc",
         },
         "win32": {
             "bins": ("ccextractorwinfull",),
@@ -159,12 +197,55 @@ def label(tool: str, system: str | None = None) -> str:
     return f"{text}, {spec['size']}" if spec.get("size") else text
 
 
-def asset_url(tool: str, system: str | None = None, machine: str | None = None) -> str | None:
-    """Return the download URL of a tool for a platform, or None when it has no portable build."""
+def _platform_key(system: str | None = None, machine: str | None = None) -> str:
     machine = (machine or platform.machine()).lower()
     machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-    url = TOOLS[tool]["urls"].get(f"{system or sys.platform}-{machine}")
+    return f"{system or sys.platform}-{machine}"
+
+
+def asset_url(tool: str, system: str | None = None, machine: str | None = None) -> str | None:
+    """Return the download URL of a tool for a platform, or None when it has no portable build."""
+    url = TOOLS[tool]["urls"].get(_platform_key(system, machine))
     return versioned(tool, url) if url else None
+
+
+def asset_sha256(tool: str, url: str) -> str | None:
+    """Return the pinned SHA-256 hex digest matching a tool's download URL, or None when unpinned."""
+    spec = TOOLS[tool]
+    checksums: dict[str, str] = spec.get("sha256", {})
+    if not checksums:
+        return None
+    for plat_key, template in spec["urls"].items():
+        if versioned(tool, template) == url:
+            return checksums.get(plat_key)
+    return None
+
+
+def verify_sha256(path: Path, expected: str) -> None:
+    """Verify path matches the expected SHA-256 hex digest, raising ValueError on mismatch."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    if not hmac.compare_digest(actual.lower(), expected.lower()):
+        raise ValueError(f"checksum mismatch: expected {expected.lower()}, got {actual.lower()}")
+
+
+def _safe_archive_member_name(raw_name: str) -> str | None:
+    """Return a flat, traversal-free basename for an archive member, or None to skip it."""
+    if not raw_name or "\x00" in raw_name or raw_name.endswith(("/", "\\")):
+        return None
+    normalized = raw_name.replace("\\", "/")
+    if PureWindowsPath(normalized).drive:
+        return None
+    parts = [part for part in normalized.split("/") if part]
+    if not parts or ".." in parts:
+        return None
+    name = parts[-1]
+    if name in (".", "..") or ":" in name:
+        return None
+    return name
 
 
 def extract(
@@ -172,36 +253,75 @@ def extract(
 ) -> list[Path]:
     """Put the named files of an archive flat into dest, or move a lone binary there as files[0].
 
-    It keeps only the base name of each member, so a member path cannot write outside dest.
+    It rejects traversal/drive-qualified member paths and stages files inside dest before
+    atomically replacing targets, so failed or partial extractions never leave half-written
+    files or write through symlinks outside dest.
     """
 
     def wanted(name: str) -> bool:
         return name in files or (any(fnmatch(name, p) for p in extra) and not any(fnmatch(name, p) for p in exclude))
 
     dest.mkdir(parents=True, exist_ok=True)
-    if download.name.endswith(".zip"):
-        with zipfile.ZipFile(download) as zf:
-            for info in zf.infolist():
-                name = PurePosixPath(info.filename).name
-                if wanted(name) and not info.is_dir():
-                    with zf.open(info) as src, (dest / name).open("wb") as out:
-                        shutil.copyfileobj(src, out)
-    elif download.name.endswith((".tar.gz", ".tar.xz")):
-        with tarfile.open(download, "r|*") as tf:
-            for member in tf:
-                name = PurePosixPath(member.name).name
-                data = tf.extractfile(member) if member.isfile() and wanted(name) else None
-                if data:
-                    with data, (dest / name).open("wb") as out:
-                        shutil.copyfileobj(data, out)
-    else:
-        shutil.move(download, dest / files[0])
+    dest_root = dest.resolve()
 
-    placed = [dest / name for name in files if (dest / name).is_file()]
-    if sys.platform != "win32":
-        for path in placed:
-            path.chmod(path.stat().st_mode | 0o755)
-    return placed
+    def target_for(root: Path, name: str) -> Path:
+        candidate = root / name
+        if candidate.is_symlink():
+            raise ValueError(f"refusing to overwrite symlink at destination: {candidate}")
+        target = candidate.resolve()
+        if target.parent != root:
+            raise ValueError(f"unsafe archive member destination: {name!r}")
+        return target
+
+    written: list[str] = []
+    with tempfile.TemporaryDirectory(dir=dest_root, prefix=".extract-") as stage_str:
+        stage_root = Path(stage_str)
+        if download.name.endswith(".zip"):
+            with zipfile.ZipFile(download) as zf:
+                for info in zf.infolist():
+                    if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16):
+                        continue
+                    name = _safe_archive_member_name(info.filename)
+                    if name is None or not wanted(name):
+                        continue
+                    with zf.open(info) as src, target_for(stage_root, name).open("wb") as out:
+                        shutil.copyfileobj(src, out)
+                    if name not in written:
+                        written.append(name)
+        elif download.name.endswith((".tar.gz", ".tar.xz")):
+            with tarfile.open(download, "r|*") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    name = _safe_archive_member_name(member.name)
+                    if name is None or not wanted(name):
+                        continue
+                    data = tf.extractfile(member)
+                    if data:
+                        with data, target_for(stage_root, name).open("wb") as out:
+                            shutil.copyfileobj(data, out)
+                        if name not in written:
+                            written.append(name)
+        else:
+            name = _safe_archive_member_name(files[0])
+            if name is None:
+                raise ValueError(f"unsafe standalone destination: {files[0]!r}")
+            shutil.move(download, target_for(stage_root, name))
+            written.append(name)
+
+        if any(name not in written for name in files):
+            return []
+
+        if sys.platform != "win32":
+            for name in files:
+                staged = stage_root / name
+                staged.chmod(staged.stat().st_mode | 0o755)
+
+        for name in written:
+            dest_target = target_for(dest_root, name)
+            os.replace(stage_root / name, dest_target)
+
+    return [dest / name for name in files if (dest / name).is_file()]
 
 
 def runs(binary: Path) -> bool:
@@ -236,6 +356,9 @@ def install(tool: str, url: str, dest: Path) -> bool:
                 downloaded = event.get("file_downloaded") or downloaded
             if downloaded is None:
                 raise RuntimeError("the download did not finish")
+            expected_sha256 = asset_sha256(tool, url=url)
+            if expected_sha256 is not None:
+                verify_sha256(downloaded, expected_sha256)
             placed = extract(downloaded, dest, files, spec.get("extra", ()), spec.get("exclude", ()))
         if len(placed) != len(files):
             raise RuntimeError(f"the archive does not contain {', '.join(files)}")
@@ -301,8 +424,8 @@ def write_config(path: Path, downloads: Path, data_root: Path | None) -> dict[st
 
 
 def dump_config(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    opener = windows_files.create_new if sys.platform == "win32" else None
+    write_atomic(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True), mode=PRIVATE, opener=opener)
 
 
 DOCS_URL = "https://docs.downstream.dev/reference/configuration/"

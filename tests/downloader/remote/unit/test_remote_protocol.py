@@ -13,7 +13,7 @@ from downstream.downloader.core import remote_channel, remote_lifetime
 from downstream.downloader.core import remote_protocol as protocol
 from downstream.downloader.core import remote_service
 from downstream.downloader.core.api import openapi, routes
-from downstream.downloader.core.api.handlers import SESSION_TRANSPORT_KEYS
+from downstream.downloader.core.api.service_options import SESSION_TRANSPORT_KEYS
 
 ROUTE_NAMES = {name for name in vars(protocol) if name.endswith("_ROUTE")}
 CLIENT_METHODS = {
