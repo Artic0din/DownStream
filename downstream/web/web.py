@@ -8,6 +8,7 @@ for by a login page.
 import asyncio
 import base64
 import collections
+import contextvars
 import copy
 import dataclasses
 import difflib
@@ -86,8 +87,6 @@ from downstream.web.config_store import ConfigCorruptError, ConfigStore, _freeze
 from downstream.web.coordinator import DEFAULT_ASKED_AT_ONCE, AudioPass, JobCoordinator, StartReservation
 
 HERE = Path(__file__).parent
-SERIES_FILE = sonarr_sync.CONFIG_FILE
-_DEFAULT_SERIES_FILE = SERIES_FILE
 COORDINATOR: JobCoordinator = sonarr_sync.COORDINATOR
 CONFIG_STORE: ConfigStore = sonarr_sync.CONFIG_STORE
 
@@ -98,43 +97,7 @@ def _coordinator(request: web.Request | None = None) -> JobCoordinator:
         app_map = getattr(request, "app", None)
         if isinstance(app_map, Mapping) and isinstance(explicit := app_map.get("_coordinator"), JobCoordinator):
             return explicit
-    return sonarr_sync.COORDINATOR
-
-
-def _is_default_coord(coord: JobCoordinator | None) -> bool:
-    return coord is None or coord is sonarr_sync.COORDINATOR or coord is COORDINATOR
-
-
-def _coord_store(coord: JobCoordinator | None = None) -> jobs.JobStore:
-    return sonarr_sync.job_store() if _is_default_coord(coord) else coord.job_store()  # type: ignore[union-attr]
-
-
-def _coord_runs_dir(coord: JobCoordinator | None = None) -> Path:
-    return sonarr_sync.RUNS_DIR if _is_default_coord(coord) else coord.runs_dir()  # type: ignore[union-attr]
-
-
-def _coord_active_runs(coord: JobCoordinator | None = None) -> set[str]:
-    return sonarr_sync.EpisodeRun.active if _is_default_coord(coord) else coord.active_runs  # type: ignore[union-attr]
-
-
-def _coord_engine(coord: JobCoordinator | None = None):
-    return sonarr_sync.ENGINE if _is_default_coord(coord) else coord.engine  # type: ignore[union-attr]
-
-
-def _coord_upgrades_file(coord: JobCoordinator | None = None) -> Path:
-    return sonarr_sync.UPGRADES_FILE if _is_default_coord(coord) else coord.upgrades_file()  # type: ignore[union-attr]
-
-
-def _coord_sonarrs(coord: JobCoordinator | None = None):
-    return sonarr_sync.SONARRS if _is_default_coord(coord) else coord.settings_snapshot().sonarrs  # type: ignore[union-attr]
-
-
-def _coord_settings(coord: JobCoordinator | None = None):
-    return sonarr_sync.SETTINGS if _is_default_coord(coord) else coord.settings_snapshot().values  # type: ignore[union-attr]
-
-
-def _coord_downloads_dir(coord: JobCoordinator | None = None) -> Path:
-    return sonarr_sync.DOWNLOADS if _is_default_coord(coord) else coord.settings_snapshot().downloads  # type: ignore[union-attr]
+    return sonarr_sync.current_coordinator()
 
 
 # Sized like configure_executor's default pool, which these SyncEngine bridge callers used to share with the Engine.
@@ -147,10 +110,10 @@ _DEFAULT_ALL_SERVICES = sonarr_sync.all_services
 def _engine(request: web.Request | None = None) -> Engine:
     """Return the active async Engine for a request (explicitly injected app engine or process default)."""
     if request is not None:
-        explicit = request.app.get("_explicit_engine")
-        if explicit is not None:
+        app_map = getattr(request, "app", None)
+        if isinstance(app_map, Mapping) and (explicit := app_map.get("_explicit_engine")) is not None:
             return explicit
-    return sonarr_sync.async_engine()
+    return _coordinator(request).async_engine
 
 
 def _engine_for_backend_async(
@@ -162,32 +125,25 @@ def _engine_for_backend_async(
 ) -> Engine:
     """Return the active async Engine for optional worker ``backend_name`` (or built-in engine)."""
     coord = _coordinator(request)
-    if job_id and (bound := coord.attempt_engine(job_id)) is not None:
-        return bound.async_engine
-    name = str(backend_name or "").strip()
-    if not name:
-        return _engine(request)
-    cfg = sonarr_sync._find_worker_config(name, sonarr_sync._worker_configs(coord))
-    lowered = name.lower()
-    has_override = name in coord._worker_overrides or any(k.lower() == lowered for k in coord._worker_overrides)
-    has_cached = allow_cached and coord.has_cached_worker_engine(name)
-    if cfg is None and not has_override and not has_cached:
-        if name == "serve":
-            return _engine(request)
-        if allow_cached:
-            raise web.HTTPBadGateway(text=f"Worker {name!r} is not configured")
-        raise web.HTTPNotFound(text=f"Unknown worker: {name}")
     try:
-        return coord.worker_engine(name, worker_cfg=cfg, allow_cached=allow_cached).async_engine
+        return coord.resolve_async_engine(
+            backend_name,
+            job_id=job_id,
+            allow_cached=allow_cached,
+            fallback_engine=_engine(request),
+        )
     except EngineError as exc:
+        if not allow_cached and exc.code == APIErrorCode.NOT_FOUND:
+            raise web.HTTPNotFound(text=f"Unknown worker: {str(backend_name or '').strip()}") from exc
         raise web.HTTPBadGateway(text=no_credentials(exc)) from exc
 
 
 async def _run_ui_sync(fn: Callable[..., object], *args: object, **kwargs: object):
     """Run sync UI helpers that may bridge back through SyncEngine on a dedicated pool, never the default executor."""
     loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
     call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
-    return await loop.run_in_executor(_UI_BRIDGE_EXECUTOR, call)
+    return await loop.run_in_executor(_UI_BRIDGE_EXECUTOR, ctx.run, call)
 
 
 async def _async_all_services(request: web.Request | None = None) -> list[dict]:
@@ -215,11 +171,7 @@ sonarr_status = sonarr.sonarr_status
 def _sonarr_status(url: str, key: str, *, name: str = "", coordinator: JobCoordinator | None = None) -> str:
     coord = sonarr_sync.current_coordinator(coordinator)
     client = coord.sonarr
-    if (
-        coord is sonarr_sync.COORDINATOR
-        and isinstance(client, sonarr.HttpSonarrClient)
-        and sonarr_status is not sonarr.sonarr_status
-    ):
+    if isinstance(client, sonarr.HttpSonarrClient) and sonarr_status is not sonarr.sonarr_status:
         return sonarr_status(url, key)
     return client.status(sonarr.SonarrTarget(url=url, api_key=key, name=name))
 
@@ -533,11 +485,6 @@ def service_for_network(network: str, installed: set[str]) -> str | None:
     return next((t for t in network_services(network) if t in installed), None)
 
 
-sync_threads: list[threading.Thread] = COORDINATOR.sync_threads  # every run_sync still going, for the cap on threads
-whole_syncs: list[threading.Thread] = COORDINATOR.whole_syncs  # the ones of every missing episode: "a sync is running"
-last_sync: datetime | None = None
-
-
 # A site's streaming brand, for services whose help names only their site (or an old brand). Extend per country.
 def service_domains(services: list[dict] | None = None) -> dict[str, str]:
     """Map each site to the installed service for it: what the services name in their help (e.g. "https://crave.ca")
@@ -563,6 +510,16 @@ def service_domains(services: list[dict] | None = None) -> dict[str, str]:
         if site not in domains and (tag := next((t for t in tags if t in installed), None)):
             domains[site] = tag
     return domains
+
+
+_DEFAULT_SERVICE_DOMAINS = service_domains
+
+
+async def _service_domains_async(request: web.Request | None = None) -> dict[str, str]:
+    """Compute site->service domains directly on the event loop unless tests monkeypatched ``service_domains``."""
+    if service_domains is not _DEFAULT_SERVICE_DOMAINS:
+        return await _run_ui_sync(service_domains)
+    return service_domains(await _async_all_services(request))
 
 
 def on_site(url: str, *sites: str) -> bool:
@@ -1023,8 +980,8 @@ def _merge_json_cache(
 
 
 def _load_config_cached() -> Mapping[str, object]:
-    """Read-only view of the single ConfigStore snapshot (reparsed only when path or stamp changes)."""
-    return CONFIG_STORE.read_raw()
+    """Read-only view of the active ConfigStore snapshot (reparsed only when path or stamp changes)."""
+    return sonarr_sync.current_coordinator().config_store.read_raw()
 
 
 def _read_config_raw() -> Mapping[str, object]:
@@ -1036,18 +993,17 @@ def _read_config_raw() -> Mapping[str, object]:
 
 def read_auth(coordinator: JobCoordinator | None = None) -> dict:
     """Read-only shallow copy of auth settings for per-request middleware without deep-copying all series."""
-    if _is_default_coord(coordinator):
-        if read_config is not _READ_CONFIG_IMPL:
+    active = sonarr_sync.current_coordinator(coordinator)
+    if read_config is not _READ_CONFIG_IMPL:
+        with sonarr_sync.on_coordinator(active):
             return dict(read_config().get("auth") or {})
-        return CONFIG_STORE.read_auth()
-    return coordinator.config_store.read_auth()  # type: ignore[union-attr]
+    return active.config_store.read_auth()
 
 
 def read_config(coordinator: JobCoordinator | None = None) -> dict:
     """The whole config, secrets included: only for the server's own use. Parsed again only when the
     file changed (every request reads it), a copy each time: callers change what they get."""
-    store = CONFIG_STORE if _is_default_coord(coordinator) else coordinator.config_store  # type: ignore[union-attr]
-    return store.read_normalized(ladders_fn=sonarr_sync.ladders)
+    return sonarr_sync.current_coordinator(coordinator).config_store.read_normalized(ladders_fn=sonarr_sync.ladders)
 
 
 _READ_CONFIG_IMPL = read_config
@@ -1464,7 +1420,7 @@ def tmdb_error(e: requests.RequestException) -> str:
 
 
 def tmdb_key() -> str:
-    return _coord_settings(sonarr_sync.current_coordinator()).get("tmdb_api_key") or ""
+    return sonarr_sync.current_coordinator().settings().get("tmdb_api_key") or ""
 
 
 CONFIG_LOCK = CONFIG_STORE.lock  # a Save and the sync's own writes (a learned release time) read and write it whole
@@ -1561,68 +1517,19 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
     return yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
 
 
-def write_config(config: dict) -> None:
+def write_config(config: dict, coordinator: JobCoordinator | None = None) -> None:
     clear_unwritable_cache()
     # the session secret, the password hash and the API keys: its owner only, whatever it was before
-    CONFIG_STORE.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
-
-
-def _coord_config_lock(coord: JobCoordinator | None = None):
-    return CONFIG_LOCK if _is_default_coord(coord) else coord.config_store.lock  # type: ignore[union-attr]
-
-
-def _coord_read_config(coord: JobCoordinator | None = None) -> dict:
-    return read_config() if _is_default_coord(coord) else read_config(coord)
-
-
-def _coord_write_config(coord: JobCoordinator | None, config: dict) -> None:
-    if _is_default_coord(coord):
-        write_config(config)
-    else:
-        coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)  # type: ignore[union-attr]
-
-
-def _apply_config_settings(config: dict) -> None:
-    prev_main = (sonarr_sync.SONARR, sonarr_sync.HEADERS.get("X-Api-Key", ""))
-    prev_others = {
-        name: (str(entry.get("url") or ""), str(entry.get("api_key") or ""))
-        for name, entry in sonarr_sync.SONARRS.items()
-    }
-    loaded = sonarr_sync.load_settings(config)
-    new_main = (str(loaded["sonarr_url"]).rstrip("/"), str(loaded["sonarr_api_key"]))
-    raw_sonarrs = loaded.get("sonarrs")
-    new_others = {
-        item["name"]: (str(item.get("url") or "").rstrip("/"), str(item.get("api_key") or ""))
-        for item in (raw_sonarrs if isinstance(raw_sonarrs, (list, tuple)) else ())
-        if isinstance(item, Mapping) and isinstance(item.get("name"), str) and item.get("name")
-    }
-    invalidated = [name for name, conn in prev_others.items() if new_others.get(name) != conn]
-    expire_ui: list[str] = []
-    if prev_main != new_main:
-        invalidated.append("")
-    else:
-        expire_ui.append("")
-    sonarr_sync._coord_sonarr().reconfigure(
-        lambda: sonarr_sync.apply_settings(loaded),
-        invalidated_names=invalidated,
-        expire_ui_names=expire_ui,
+    sonarr_sync.current_coordinator(coordinator).config_store.write(
+        config, writer=write_atomic, serializer=_dump_config_preserving_comments
     )
-
-
-CONFIG_STORE.configure_hooks(
-    config_path=lambda: SERIES_FILE if SERIES_FILE != _DEFAULT_SERIES_FILE else sonarr_sync.CONFIG_FILE,
-    resolve_read_path=sonarr_sync.resolve_web_config_read_path,
-    on_external_reload=_apply_config_settings,
-    on_write=_apply_config_settings,
-    ladders_fn=sonarr_sync.ladders,
-)
 
 
 SONARR_SERIES_TTL = sonarr.SERIES_UI_TTL
 
 
 def clear_sonarr_series_cache(coordinator: JobCoordinator | None = None) -> None:
-    sonarr_sync._coord_sonarr(coordinator).expire_series_ui_cache("")
+    sonarr_sync.current_coordinator(coordinator).sonarr.expire_series_ui_cache("")
 
 
 def sonarr_series(coordinator: JobCoordinator | None = None) -> list[dict]:
@@ -1650,7 +1557,7 @@ def known_order(tvdb: int, settings: dict, *, coordinator: JobCoordinator | None
             if isinstance(item, Mapping) and item.get("name")
         ),
     ]
-    return sonarr_sync._coord_sonarr(coordinator).known_order(tvdb, targets)
+    return sonarr_sync.current_coordinator(coordinator).sonarr.known_order(tvdb, targets)
 
 
 def series_entry(s: dict) -> dict:
@@ -1919,7 +1826,7 @@ async def state(request):
     except sonarr.SONARR_ERRORS as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e))
     cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
-    authentication_entries = await _run_ui_sync(authentication_services, service_entries)
+    authentication_entries = authentication_services(service_entries)
     coord = _coordinator(request)
     config = await asyncio.to_thread(read_config, coord)  # one read: the tiles' dates and the page's config agree
     try:  # a series with its own schedule: its next airing by it, the day the sync releases from
@@ -1943,7 +1850,7 @@ async def state(request):
             "version": __version__,
             "build": BUILD,
             "update": update_info(),
-            "dl_options": await _run_ui_sync(dl_options),
+            "dl_options": await asyncio.to_thread(dl_options),
             "cdm": {str(k): v for k, v in cdm.items()},
             "service_domains": domains,
             "builtin_ladders": quality.BUILTIN_LADDERS,
@@ -1959,29 +1866,53 @@ async def state(request):
     )
 
 
-def with_remote(tag: str, specs: list[dict]) -> list[dict]:
-    """A service's options, plus those its servers in remote_services declare for it (NF's
-    --server-identity, say), for a download with --remote; marked with the server's name."""
+def _merge_remote_specs(tag: str, specs: list[dict], relays: Sequence[object]) -> list[dict]:
     have = {s["flag"] for s in specs}
-    specs = list(specs)
-    for server in sonarr_sync.ENGINE.catalogue.list_relay_services():
-        entry = next((s for s in server.services if s.get("tag") == tag), None)
+    merged = list(specs)
+    for server in relays:
+        entry = next((s for s in server.services if s.get("tag") == tag), None)  # type: ignore[attr-defined]
         for spec in options.service_specs(entry) if entry else []:
             if spec["flag"] not in have:
                 have.add(spec["flag"])
-                specs.append(
+                merged.append(
                     {
                         **spec,
-                        "remote": server.name,
-                        "help": f"On {server.name} (--remote). {spec['help']}".strip(),
+                        "remote": server.name,  # type: ignore[attr-defined]
+                        "help": f"On {server.name} (--remote). {spec['help']}".strip(),  # type: ignore[attr-defined]
                     }
                 )
-    return specs
+    return merged
+
+
+def with_remote(tag: str, specs: list[dict]) -> list[dict]:
+    """A service's options, plus those its servers in remote_services declare for it (NF's
+    --server-identity, say), for a download with --remote; marked with the server's name."""
+    relays = sonarr_sync.current_coordinator().engine.catalogue.list_relay_services()
+    return _merge_remote_specs(tag, specs, relays)
 
 
 def specs_of(tag: str) -> list[dict]:
-    entry = next((s for s in sonarr_sync.ENGINE.catalogue.list_services().services if s["tag"] == tag), None)
+    eng = sonarr_sync.current_coordinator().engine
+    entry = next((s for s in eng.catalogue.list_services().services if s["tag"] == tag), None)
     specs = with_remote(tag, options.service_specs(entry) if entry else [])
+    if entry is None and not specs:
+        raise web.HTTPNotFound(text="Unknown service. Reload the page or check Services.")
+    return specs
+
+
+_DEFAULT_SPECS_OF = specs_of
+_DEFAULT_WITH_REMOTE = with_remote
+
+
+async def _specs_of_async(tag: str, request: web.Request | None = None) -> list[dict]:
+    if specs_of is not _DEFAULT_SPECS_OF or with_remote is not _DEFAULT_WITH_REMOTE:
+        with sonarr_sync.on_coordinator(_coordinator(request)):
+            return await _run_ui_sync(specs_of, tag)
+    eng = _engine(request)
+    services = (await eng.catalogue.list_services()).services
+    entry = next((s for s in services if s["tag"] == tag), None)
+    relays = await eng.catalogue.list_relay_services()
+    specs = _merge_remote_specs(tag, options.service_specs(entry) if entry else [], relays)
     if entry is None and not specs:
         raise web.HTTPNotFound(text="Unknown service. Reload the page or check Services.")
     return specs
@@ -1989,7 +1920,7 @@ def specs_of(tag: str) -> list[dict]:
 
 async def service_options(request):
     try:
-        return web.json_response(await _run_ui_sync(specs_of, request.match_info["tag"]))
+        return web.json_response(await _specs_of_async(request.match_info["tag"], request))
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
 
@@ -2072,14 +2003,35 @@ def check_options(opts: dict, specs: list[dict] | None, where: str, free: bool =
 
 def known_services() -> dict[str, list[dict]] | None:
     try:
-        config = sonarr_sync.read_file()
-        return {
-            s["tag"]: with_remote(
-                s["tag"],
-                options.service_specs(sonarr_sync.service_entry(s["tag"], config)),
-            )
-            for s in sonarr_sync.all_services()
-        }
+        services = sonarr_sync.all_services()
+        if with_remote is not _DEFAULT_WITH_REMOTE:
+            return {s["tag"]: with_remote(s["tag"], options.service_specs(s)) for s in services}
+        relays = sonarr_sync.current_coordinator().engine.catalogue.list_relay_services()
+        return {s["tag"]: _merge_remote_specs(s["tag"], options.service_specs(s), relays) for s in services}
+    except EngineError:
+        return None
+
+
+_DEFAULT_KNOWN_SERVICES = known_services
+
+
+async def _known_services_async(
+    request: web.Request | None = None,
+    coord: JobCoordinator | None = None,
+) -> dict[str, list[dict]] | None:
+    active = coord or _coordinator(request)
+    if (
+        known_services is not _DEFAULT_KNOWN_SERVICES
+        or sonarr_sync.all_services is not _DEFAULT_ALL_SERVICES
+        or with_remote is not _DEFAULT_WITH_REMOTE
+    ):
+        with sonarr_sync.on_coordinator(active):
+            return await _run_ui_sync(known_services)
+    eng = _engine(request) if request is not None else active.async_engine
+    try:
+        services = (await eng.catalogue.list_services()).services
+        relays = await eng.catalogue.list_relay_services()
+        return {s["tag"]: _merge_remote_specs(s["tag"], options.service_specs(s), relays) for s in services}
     except EngineError:
         return None
 
@@ -2096,12 +2048,14 @@ def check_service(service: str, known: dict | None, where: str) -> list[dict] | 
 
 async def series_search(request):
     """A series looked up by name on its service, with its profile and proxy, for its URL; nothing downloaded."""
+    coord = _coordinator(request)
     body = await json_object(request)
     show, query = body.get("show") or {}, str(body.get("query") or "").strip()[:200]
     if not show.get("service") or not query:
         raise web.HTTPBadRequest(text="Pick a service and type a name first")
     try:
-        params = await _run_ui_sync(sonarr_sync.sign_in_params, show, read_config())
+        with sonarr_sync.on_coordinator(coord):
+            params = await _run_ui_sync(sonarr_sync.sign_in_params, show, read_config())
         found = await _engine(request).catalogue.search(show["service"], query, options=params)
     except EngineError as e:
         if re.search(r"not (supported|implemented)|NotImplemented", str(e), re.IGNORECASE):
@@ -2146,19 +2100,23 @@ async def service_profiles(request):
 async def saved_config(request):
     """The config and the backups as /api/state gives them, without asking Sonarr: Settings opens to put a wrong Sonarr
     address right, and Backups to restore what broke. A backups folder it cannot list is Backups' to say, not Settings'."""
-    try:
-        backups = await asyncio.to_thread(backups_info)
-    except OSError as e:
-        backups = {"error": f"Can’t read the backups folder {BACKUPS_DIR}: {e.strerror or e}"}
+    coord = _coordinator(request)
+    with sonarr_sync.on_coordinator(coord):
+        try:
+            backups = await asyncio.to_thread(backups_info)
+        except OSError as e:
+            backups = {"error": f"Can’t read the backups folder {coord.data_path('backups')}: {e.strerror or e}"}
     try:
         entries = await _async_all_services(request)
         services = sorted(s["tag"] for s in entries)
         service_names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
     except EngineError:
         services, service_names = [], {}
+    with sonarr_sync.on_coordinator(coord):
+        cfg = await asyncio.to_thread(read_config)
     return web.json_response(
         {
-            "config": public_config(await asyncio.to_thread(read_config)),
+            "config": public_config(cfg),
             "backups": backups,
             "dl_options": options.dl_specs(),
             "services": services,
@@ -2172,7 +2130,7 @@ def _worker_has_active_attempt(coord: JobCoordinator, worker_name: str) -> bool:
     target = str(worker_name or "").strip().lower()
     if not target:
         return False
-    store = _coord_store(coord)
+    store = coord.job_store()
     for job in store.load():
         if job.state not in jobs.ACTIVE_JOB_STATES:
             continue
@@ -2182,8 +2140,8 @@ def _worker_has_active_attempt(coord: JobCoordinator, worker_name: str) -> bool:
             owner = str(child.attempt_backend or (child.submission.backend if child.submission else "") or "").strip()
             if owner.lower() == target and (child.attempt_job_id or child.submission):
                 return True
-    runs_dir = _coord_runs_dir(coord)
-    for run_id in list(_coord_active_runs(coord)):
+    runs_dir = coord.runs_dir()
+    for run_id in list(coord.active_runs):
         try:
             card = json.loads((runs_dir / f"{run_id}.json").read_text())
         except (OSError, ValueError):
@@ -2232,10 +2190,14 @@ async def save_config(request):
     body = await json_object(request)
     if reauthed := "password" in body:  # sent only with a change of signing in through a reverse proxy (below)
         await reauth(request, str(body.pop("password") or ""))
-    known = await _run_ui_sync(known_services)  # waited on first: a save from another tab meanwhile is read below
+    known = await _known_services_async(
+        request, coord
+    )  # waited on first: a save from another tab meanwhile is read below
 
     def _apply_save() -> dict:
-        with CONFIG_LOCK:  # read, merged, checked and written at once: nothing saved in between is written over
+        with (
+            coord.config_store.lock
+        ):  # read, merged, checked and written at once: nothing saved in between is written over
             previous = read_config()
             merge_page_changes(body, public_config(previous))
             real_config(body, previous)  # the secrets the browser only saw masked
@@ -2286,7 +2248,8 @@ async def save_config(request):
             upgrade_pending.update(newly_set_up(config["series"], previous.get("series") or {}))
         return public_config(read_config())
 
-    return web.json_response(await asyncio.to_thread(_apply_save))
+    with sonarr_sync.on_coordinator(coord):
+        return web.json_response(await asyncio.to_thread(_apply_save))
 
 
 def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
@@ -3326,6 +3289,7 @@ def check_settings(body: dict, previous: dict) -> dict:
 
 async def hide_series(request):
     """Hide a series from the Schedule, or show it again: saved at once, no Save needed."""
+    coord = _coordinator(request)
     body = await json_object(request)
     try:
         tvdb_id = int(body.get("tvdbId"))
@@ -3334,7 +3298,7 @@ async def hide_series(request):
     hide = bool(body.get("hidden"))
 
     def _apply_hide() -> list[int]:
-        with CONFIG_LOCK:  # not between a Save's read and its write
+        with coord.config_store.lock:  # not between a Save's read and its write
             config = read_config()
             hidden = set(config["hidden_series"])
             hidden.add(tvdb_id) if hide else hidden.discard(tvdb_id)
@@ -3342,7 +3306,8 @@ async def hide_series(request):
             write_config(config)
             return config["hidden_series"]
 
-    return web.json_response(await asyncio.to_thread(_apply_hide))
+    with sonarr_sync.on_coordinator(coord):
+        return web.json_response(await asyncio.to_thread(_apply_hide))
 
 
 async def movie_list(request):
@@ -3396,8 +3361,8 @@ async def save_movie(request):
     body, coord = await json_object(request), _coordinator(request)
 
     def _apply() -> dict:
-        with _coord_config_lock(coord):  # not between a Save's read and its write
-            config = _coord_read_config(coord)
+        with sonarr_sync.on_coordinator(coord), coord.config_store.lock:  # not between a Save's read and its write
+            config = read_config()
             setup = checked_movie(body, config.get("quality_ladders") or [], tmdb)
             films, kept = dict(config.get("movies") or {}), {}  # a key that is no TMDB id stays as it is
             for same in [k for k in films if str(k) == str(tmdb)]:  # 603 and '603' are one film: merged, none lost
@@ -3406,7 +3371,7 @@ async def save_movie(request):
             if entry := {**kept, **setup}:
                 films[tmdb] = entry
             config["movies"] = films
-            _coord_write_config(coord, config)
+            write_config(config)
             return setup
 
     return web.json_response(await asyncio.to_thread(_apply))
@@ -3447,10 +3412,10 @@ async def download_movie(request):
     if not isinstance(retry, bool):
         raise web.HTTPBadRequest(text="retry must be a boolean")
     if service:
-        known = await _run_ui_sync(_known_services_for_coord, coord)
+        known = await _known_services_async(request, coord)
         if known is not None and service not in known:
             with sonarr_sync.on_coordinator(coord):
-                cfg = _coord_read_config(coord)
+                cfg = read_config()
                 if sonarr_sync.configured_worker_for_service(service, cfg, coordinator=coord):
                     known = None
         check_service(service, known, f"movie {tmdb}")
@@ -3510,9 +3475,8 @@ async def test_notification(request):
 
 async def sent_notifications(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    sent_file = sonarr_sync.SENT_FILE if is_default else coord.data_dir() / sonarr_sync.SENT_FILE.name
-    held_file = sonarr_sync.HELD_FILE if is_default else coord.data_dir() / sonarr_sync.HELD_FILE.name
+    sent_file = coord.data_path(sonarr_sync.SENT_FILE.name)
+    held_file = coord.data_path(sonarr_sync.HELD_FILE.name)
     return web.json_response(
         {
             "sent": read_json(sent_file, []),
@@ -3557,7 +3521,7 @@ async def suggest(request):
         # Only links checked for the saved countries may stand in for a failed lookup: another region's mislead.
         kept = hit if hit and hit.get("countries") == countries else None
         try:
-            domains = await _run_ui_sync(service_domains)
+            domains = await _service_domains_async(request)
             found = await asyncio.gather(*(asyncio.to_thread(tmdb_links, int(tmdb_id), c, domains) for c in countries))
         except EngineError as e:
             if not kept:
@@ -3581,7 +3545,7 @@ async def suggest(request):
             # Read and merge off the event loop under lock: concurrent lookups never overwrite each other.
             await asyncio.to_thread(_merge_json_cache, TMDB_CACHE, TMDB_CACHE_LOCK, {tmdb_id: hit})
     try:
-        domains = await _run_ui_sync(service_domains)
+        domains = await _service_domains_async(request)
     except EngineError:
         domains = {}
     lookups = _network_lookups.get(asyncio.get_running_loop())
@@ -3809,7 +3773,6 @@ def _merge_availability_cache(
 async def series_availability(request):
     """Live multi-service season & quality availability for one Sonarr series, cached 24 hours."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     tvdb_str = request.match_info["tvdb"]
     tvdb = int(tvdb_str)
 
@@ -3841,11 +3804,12 @@ async def series_availability(request):
             raise web.HTTPBadRequest(text="Invalid refresh parameter")
 
     snapshot_started = time.time_ns()
-    config = await asyncio.to_thread(read_config if is_default else functools.partial(read_config, coord))
+    with sonarr_sync.on_coordinator(coord):
+        config = await asyncio.to_thread(read_config)
     show = (config.get("series") or {}).get(tvdb) or {}
 
     def _lookup_serie() -> dict | None:
-        with sonarr_sync.on_coordinator(None if is_default else coord):
+        with sonarr_sync.on_coordinator(coord):
             entries = sonarr_series()
             found = next((s for s in entries if int(s.get("tvdbId") or 0) == tvdb), None)
             if found is not None:
@@ -3870,37 +3834,30 @@ async def series_availability(request):
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e)) from None
 
-    auth_profiles: dict[str, list[str]] = {}
-    if is_default:
-        try:
-            auth_profiles = await _engine(request).auth.list_profiles()
-        except EngineError:
-            auth_profiles = {}
+    try:
+        auth_profiles = await _engine(request).auth.list_profiles()
+    except EngineError:
+        auth_profiles = {}
 
-    def _gather_service_context() -> tuple[dict, list[str], dict[str, dict], dict[str, list[str]]]:
-        with sonarr_sync.on_coordinator(None if is_default else coord):
-            if is_default:
-                try:
-                    c_state = cookie_state()
-                    c_files = c_state.get("files") or {}
-                    used = list(c_state.get("used") or ())
-                except (EngineError, cdm.CdmError, OSError):
-                    c_files = {}
-                    used = services_in_use()
-                profiles = auth_profiles
-            else:
-                c_files = eligibility.read_cookie_files(_coord_engine(coord), _coord_settings(coord).get("cookies_dir"))
-                used = eligibility.series_used_services(config)
-                profiles = eligibility.read_auth_profiles(_coord_engine(coord))
-            runs_dir = _coord_runs_dir(coord)
-            cards = (run_cards() if is_default else run_cards(coordinator=coord)) if runs_dir.exists() else []
-            auth = authentication_status(cards, service_entries, service_entries)
-            return c_files, used, auth, profiles
+    try:
+        c_state = await _cookie_state_async(request)
+        cookie_files = c_state.get("files") or {}
+        used_services = list(c_state.get("used") or ())
+    except (EngineError, cdm.CdmError, OSError):
+        cookie_files = {}
+        with sonarr_sync.on_coordinator(coord):
+            used_services = await asyncio.to_thread(services_in_use)
 
-    cookie_files, used_services, auth_status, auth_profiles = await _run_ui_sync(_gather_service_context)
+    def _gather_auth_status() -> dict[str, dict]:
+        with sonarr_sync.on_coordinator(coord):
+            runs_dir = coord.runs_dir()
+            cards = run_cards() if runs_dir.exists() else []
+            return authentication_status(cards, service_entries, service_entries)
+
+    auth_status = await asyncio.to_thread(_gather_auth_status)
 
     settings = config.get("settings") or {}
-    country = str(settings.get("country") or _coord_settings(coord).get("country") or "")
+    country = str(settings.get("country") or coord.settings().get("country") or "")
     attached_sources = sources.series_sources(show)
     extra_services = [src["service"] for src in attached_sources]
 
@@ -3938,10 +3895,10 @@ async def series_availability(request):
         config,
         cookie_files,
         auth_status,
-        coordinator=None if is_default else coord,
+        coordinator=coord,
     )
 
-    cache_path = AVAILABILITY_CACHE if is_default else coord.data_dir() / "availability_cache.json"
+    cache_path = coord.data_path("availability_cache.json")
     cache = await asyncio.to_thread(read_json_cached, cache_path, {})
     raw_hit = cache.get(tvdb_str)
     cached_entry = raw_hit if isinstance(raw_hit, Mapping) else None
@@ -3963,7 +3920,7 @@ async def series_availability(request):
     ladder = _series_ladder(show, config)
 
     def _run_in_context(fn):
-        with sonarr_sync.on_coordinator(None if is_default else coord):
+        with sonarr_sync.on_coordinator(coord):
             return fn()
 
     def _generate_dv_for(service_tag: str) -> bool:
@@ -4114,8 +4071,6 @@ _TRACKS_MAX_SEASONS = 50
 async def series_tracks(request):
     """Probe representative episode tracks per requested season for manual track selection."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    coord_kw = {} if is_default else {"coordinator": coord}
     tvdb = int(request.match_info["tvdb"])
     body = await json_object(request)
 
@@ -4138,7 +4093,7 @@ async def series_tracks(request):
         sonarr_name = ""
     if not isinstance(sonarr_name, str):
         raise web.HTTPBadRequest(text="Choose a Sonarr instance by name")
-    inst = sonarr_named(sonarr_name, **coord_kw)
+    inst = sonarr_named(sonarr_name, coordinator=coord)
 
     raw_episode_ids = body.get("episodeIds")
     episode_ids_by_season: dict[int, int | list[int]] = {}
@@ -4155,7 +4110,8 @@ async def series_tracks(request):
             else:
                 raise web.HTTPBadRequest(text='"episodeIds" must map season numbers to positive episode ids')
 
-    config = await asyncio.to_thread(read_config if is_default else functools.partial(read_config, coord))
+    with sonarr_sync.on_coordinator(coord):
+        config = await asyncio.to_thread(read_config)
     if tvdb not in (config.get("series") or {}):
         raise web.HTTPNotFound(text=f"Series {tvdb} is not managed by DownStream")
     if inst:
@@ -4176,7 +4132,7 @@ async def series_tracks(request):
         pass
     services_list = [{"tag": tag, "name": service_names.get(tag, tag)} for tag in configured_tags]
 
-    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    lists_path = coord.data_path("service_lists.json")
     ordered = sources.ordered_sources(show, config)
     unique_tags = sources.unique_service_tags(ordered)
 
@@ -4368,7 +4324,7 @@ async def series_tracks(request):
         return {"services": services_list, "seasons": seasons_out}
 
     def _run_scoped() -> dict:
-        with sonarr_sync.on_coordinator(None if is_default else coord):
+        with sonarr_sync.on_coordinator(coord):
             return _work()
 
     try:
@@ -4533,7 +4489,7 @@ def search_series_url(service: str, title: str, limited_raises: bool = False) ->
     query = TITLE_QUALIFIER.sub("", title)
     try:
         params = sonarr_sync.sign_in_params({"service": service}, read_config())
-        found = sonarr_sync.ENGINE.catalogue.search(service, query, options=params)
+        found = sonarr_sync.current_coordinator().engine.catalogue.search(service, query, options=params)
     except EngineError as e:
         if limited_raises and e.retry_after:
             raise
@@ -4934,12 +4890,11 @@ def add_or_download(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> None:
+    active = sonarr_sync.current_coordinator(coordinator)
     outcome = normalize_audio_outcome(try_add_audio(episode_id, want, anyway), episode_id)
     if outcome not in ("added", "asked"):
-        if _is_default_coord(coordinator):
-            run_sync([episode_id], replace=True, kind="upgrade")
-        else:
-            run_sync([episode_id], replace=True, kind="upgrade", coordinator=coordinator)
+        with sonarr_sync.on_coordinator(active):
+            run_sync([episode_id], replace=True, kind="upgrade", coordinator=active)
 
 
 audio_passes: dict[str, AudioPass] = COORDINATOR.audio_passes
@@ -4975,15 +4930,12 @@ def durable_audio_question(owner: jobs.DownstreamJob, child: jobs.JobChild, watc
 
 
 def dismiss_audio_question(watched: dict, episode_id: int, *, coordinator: JobCoordinator | None = None) -> None:
-    is_default = _is_default_coord(coordinator)
-    upgrades_path = _coord_upgrades_file(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
+    upgrades_path = active.upgrades_file()
     if watched.get(str(episode_id), {}).pop("asked", None) is not None:
         write_atomic(upgrades_path, json.dumps(watched))
-    if is_default:
+    with sonarr_sync.on_coordinator(active):
         sonarr_sync.close_question(f"audio:{episode_id}")
-    else:
-        with sonarr_sync.on_coordinator(coordinator):
-            sonarr_sync.close_question(f"audio:{episode_id}")
 
 
 def add_audio_soon(
@@ -4994,12 +4946,8 @@ def add_audio_soon(
     anyway: bool = False,
     coordinator: JobCoordinator | None = None,
 ) -> threading.Thread:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     with active.jobs_lock:
-        if is_default:
-            return start_audio_pass(episode_ids, lang, batch=batch, anyway=anyway)
         return start_audio_pass(episode_ids, lang, batch=batch, anyway=anyway, coordinator=active)
 
 
@@ -5013,26 +4961,20 @@ def start_audio_pass(
     coordinator: JobCoordinator | None = None,
 ) -> threading.Thread | None:
     """Start or extend a batch's audio pass with jobs_lock held."""
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     passes = active.audio_passes
     if existing := passes.get(batch):
         existing.pending.extend((episode_id, lang, anyway) for episode_id in episode_ids)
         return existing.thread
 
-    store = _coord_store(active)
+    store = active.job_store()
 
     def release(*, handoff: bool = False) -> StartReservation | None:
         return active.release_audio_pass(batch, audio, handoff=handoff)
 
     def wait_for_pending_episode(episode_id: int) -> bool:
         def pending() -> bool:
-            return (
-                sonarr_sync.durable_work_pending(batch, episode_id, None)
-                if is_default
-                else active.durable_work_pending(batch, episode_id, None)
-            )
+            return active.durable_work_pending(batch, episode_id, None)
 
         def paused() -> bool:
             return batch in active.paused_jobs or active.pause_all_active
@@ -5050,7 +4992,7 @@ def start_audio_pass(
         failures: dict[int, str] = {}
         fallback_groups: dict[str, list[int]] = {}
         reserved_slot: StartReservation | None = None
-        with sonarr_sync.on_coordinator(None if is_default else active):
+        with sonarr_sync.on_coordinator(active):
             try:
                 while True:
                     with active.jobs_lock:
@@ -5104,7 +5046,7 @@ def start_audio_pass(
                             elif outcome == "fallback":
                                 failures[episode_id] = language
                     if pause_retained:
-                        (sonarr_sync.pause_job if is_default else active.pause_job)(batch, True)
+                        sonarr_sync.pause_job(batch, True)
             except jobs.JobStoreError as error:
                 print(f"Could not update the audio job: {no_credentials(error)}", flush=True)
             finally:
@@ -5116,14 +5058,9 @@ def start_audio_pass(
                     fallback_stack.enter_context(reserved_slot)
                 previous = None
                 for language, ids in fallback_groups.items():
-                    if is_default:
-                        previous = launch_audio_fallback(
-                            batch, ids, audio=language, reserved=reserved_slot, after=previous
-                        )
-                    else:
-                        previous = launch_audio_fallback(
-                            batch, ids, audio=language, reserved=reserved_slot, after=previous, coordinator=active
-                        )
+                    previous = launch_audio_fallback(
+                        batch, ids, audio=language, reserved=reserved_slot, after=previous, coordinator=active
+                    )
                     reserved_slot = None
 
     audio = AudioPass(work)
@@ -5148,9 +5085,7 @@ def launch_audio_fallback(
     after: threading.Thread | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> threading.Thread | None:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     slot = reserved if isinstance(reserved, StartReservation) else None
     has_reserved = bool(reserved)
     worker = None
@@ -5158,44 +5093,42 @@ def launch_audio_fallback(
         if slot is not None:
             stack.enter_context(slot)
         try:
-            coord_kw = {} if is_default else {"coordinator": active}
-            worker = run_sync(
-                episode_ids,
-                replace=True,
-                kind="upgrade",
-                audio=audio,
-                batch=batch,
-                reserved_start=batch if has_reserved else None,
-                reserved_slot=slot,
-                after=after,
-                **coord_kw,
-            )
+            with sonarr_sync.on_coordinator(active):
+                worker = run_sync(
+                    episode_ids,
+                    replace=True,
+                    kind="upgrade",
+                    audio=audio,
+                    batch=batch,
+                    reserved_start=batch if has_reserved else None,
+                    reserved_slot=slot,
+                    after=after,
+                )
             if isinstance(worker, jobs.Refused):
                 raise admission_refusal(worker)
             return worker
         finally:
             if reserved is True and not isinstance(worker, threading.Thread):
-                (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
+                active.release_reserved_start(batch)
 
 
 async def confirm_audio(request):
     """The bell's answer for a file from another source: add the audio to it anyway, or download the whole episode."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     episode_id = int(request.match_info["episode_id"])
     choice = (await json_object(request)).get("choice")
     if choice not in ("add", "whole"):
         raise web.HTTPBadRequest(text="Choose to add the audio or to download the whole episode")
 
     def answer():
-        store = _coord_store(coord)
-        upgrades_path = _coord_upgrades_file(coord)
+        store = coord.job_store()
+        upgrades_path = coord.upgrades_file()
         passes = coord.audio_passes
         reserved_slot: StartReservation | None = None
         batch = None
         want = ""
         try:
-            with ExitStack() as stack:
+            with sonarr_sync.on_coordinator(coord), ExitStack() as stack:
                 with coord.upgrades_lock:
                     with coord.jobs_lock:
                         waiting = waiting_audio_child(store.load(), episode_id)
@@ -5203,8 +5136,7 @@ async def confirm_audio(request):
                         if waiting is not None:
                             owner, child = waiting
                             if not durable_audio_question(owner, child, watched, episode_id):
-                                with sonarr_sync.on_coordinator(None if is_default else coord):
-                                    sonarr_sync.close_question(f"audio:{episode_id}")
+                                sonarr_sync.close_question(f"audio:{episode_id}")
                                 raise web.HTTPNotFound(text="That episode no longer waits for an answer")
                             options = owner.request.options_for_item(child.request.id)
                             want = options.get("audio") or owner.request.effective_options.get("audio")
@@ -5223,28 +5155,16 @@ async def confirm_audio(request):
                             )
                             if not staged:
                                 raise web.HTTPConflict(text="That episode no longer waits for an answer")
-                            if is_default:
-                                dismiss_audio_question(watched, episode_id)
-                            else:
-                                dismiss_audio_question(watched, episode_id, coordinator=coord)
+                            dismiss_audio_question(watched, episode_id, coordinator=coord)
                             if choice == "add":
-                                if is_default:
-                                    started = start_audio_pass(
-                                        [episode_id],
-                                        want,
-                                        batch=batch,
-                                        anyway=True,
-                                        reserved_slot=reserved_slot,
-                                    )
-                                else:
-                                    started = start_audio_pass(
-                                        [episode_id],
-                                        want,
-                                        batch=batch,
-                                        anyway=True,
-                                        reserved_slot=reserved_slot,
-                                        coordinator=coord,
-                                    )
+                                started = start_audio_pass(
+                                    [episode_id],
+                                    want,
+                                    batch=batch,
+                                    anyway=True,
+                                    reserved_slot=reserved_slot,
+                                    coordinator=coord,
+                                )
                                 if started is None:
                                     raise web.HTTPConflict(text="Could not start audio pass for this job")
                                 reserved_slot = None
@@ -5254,37 +5174,24 @@ async def confirm_audio(request):
                                 return
                     if batch is None:
                         if not audio_confirmation_pending(watched, episode_id):
-                            with sonarr_sync.on_coordinator(None if is_default else coord):
-                                sonarr_sync.close_question(f"audio:{episode_id}")
+                            sonarr_sync.close_question(f"audio:{episode_id}")
                             raise web.HTTPNotFound(text="That episode no longer waits for an answer")
                         want = watched[str(episode_id)]["want"]
                         if choice == "whole":
-                            coord_kw = {} if is_default else {"coordinator": coord}
-                            result = run_sync([episode_id], replace=True, kind="upgrade", audio=want, **coord_kw)
+                            result = run_sync([episode_id], replace=True, kind="upgrade", audio=want)
                             if isinstance(result, jobs.Refused):
                                 raise admission_refusal(result)
-                        if is_default:
-                            dismiss_audio_question(watched, episode_id)
-                        else:
-                            dismiss_audio_question(watched, episode_id, coordinator=coord)
+                        dismiss_audio_question(watched, episode_id, coordinator=coord)
                 if batch is not None:
-                    if is_default:
-                        launch_audio_fallback(batch, [episode_id], audio=want, reserved=reserved_slot)
-                    else:
-                        launch_audio_fallback(
-                            batch, [episode_id], audio=want, reserved=reserved_slot, coordinator=coord
-                        )
+                    launch_audio_fallback(batch, [episode_id], audio=want, reserved=reserved_slot, coordinator=coord)
                     reserved_slot = None
                 elif choice == "add":
-                    if is_default:
-                        threading.Thread(target=add_or_download, args=(episode_id, want, True), daemon=True).start()
-                    else:
 
-                        def _run_add(ep_id: int, lang: str, anyway: bool) -> None:
-                            with sonarr_sync.on_coordinator(coord):
-                                add_or_download(ep_id, lang, anyway, coordinator=coord)
+                    def _run_add(ep_id: int, lang: str, anyway: bool) -> None:
+                        with sonarr_sync.on_coordinator(coord):
+                            add_or_download(ep_id, lang, anyway, coordinator=coord)
 
-                        threading.Thread(target=_run_add, args=(episode_id, want, True), daemon=True).start()
+                    threading.Thread(target=_run_add, args=(episode_id, want, True), daemon=True).start()
         except jobs.JobStoreError:
             raise admission_refusal(jobs.ADMISSION_PERSISTENCE_FAILURE) from None
 
@@ -5348,14 +5255,60 @@ async def watch_releases():
 # ---- Health: Downloader and Sonarr, checked in the background for the header's lights ----
 
 HEALTH_EVERY = 120  # seconds
-health: dict = {"downloader": {"ok": None}, "sonarr": {"ok": None}, "radarr": {"ok": None}}
+health: dict = COORDINATOR.health
 failures_in_a_row = {"downloader": 0, "sonarr": 0}
+
+
+def _format_downloader_jobs(current_jobs: Sequence[Mapping[str, object]]) -> tuple[dict[str, int], list[dict]]:
+    queue_counts = {s: sum(j["status"] == s for j in current_jobs) for s in ("downloading", "queued")}
+    active_jobs = [
+        {
+            "id": j["job_id"],
+            "service": j.get("service"),
+            "title": j.get("current_title") or j.get("title") or j.get("title_id"),
+            "status": j["status"],
+            "progress": round(float(j.get("progress") or 0)),
+        }
+        for j in current_jobs
+        if j["status"] in ("queued", "downloading")
+    ]
+    return queue_counts, active_jobs
+
+
+def _format_downloader_tools(env_checks: Sequence[object]) -> list[dict]:
+    return [d.to_dict() for d in env_checks] + [  # type: ignore[attr-defined]
+        {
+            "name": f"{name} (for DownStream)",
+            "installed": bool(shutil.which(name)),
+            "required": True,
+        }
+        for name in ("mkvmerge", "mkvpropedit")
+    ]
+
+
+def _build_downloader_caps(health: dict, dashboard: bool, keyed: bool, *, remote: bool, logins: bool) -> list[dict]:
+    after = "Needs Downloader after 6.0.0"
+    major = re.match(r"(\d+)", str(health.get("version") or ""))
+    return [
+        {
+            "name": "Download questions",
+            "ok": bool(major and int(major[1]) >= 6),
+            "why": "Needs Downloader 6",
+        },
+        {"name": "--remote", "ok": remote, "why": after},
+        {"name": "Remote logins", "ok": logins, "why": after},
+        {
+            "name": "Dashboard",
+            "ok": dashboard,
+            "why": "Wrong serve: dashboard: key:" if keyed else "Needs serve: dashboard: key:",
+        },
+    ]
 
 
 def downloader_health(full: bool = False, jobs: bool = False, *, coordinator: JobCoordinator | None = None) -> dict:
     """Whether Downloader answers, and what the page shows about it. `full` adds tools;
     `full` or `jobs` adds the queue without rerunning tool diagnostics."""
-    eng = _coord_engine(coordinator)
+    eng = sonarr_sync.current_coordinator(coordinator).engine
     state: dict = {
         "mode": "local",
         "ok": False,
@@ -5374,19 +5327,7 @@ def downloader_health(full: bool = False, jobs: bool = False, *, coordinator: Jo
         if eng.system.proxy_refused:
             state["proxy_refused"] = eng.system.proxy_refused
         if full or jobs:
-            current_jobs = eng.jobs.list()
-            state["queue"] = {s: sum(j["status"] == s for j in current_jobs) for s in ("downloading", "queued")}
-            state["jobs"] = [
-                {
-                    "id": j["job_id"],
-                    "service": j.get("service"),
-                    "title": j.get("current_title") or j.get("title") or j.get("title_id"),
-                    "status": j["status"],
-                    "progress": round(float(j.get("progress") or 0)),
-                }
-                for j in current_jobs
-                if j["status"] in ("queued", "downloading")
-            ]
+            state["queue"], state["jobs"] = _format_downloader_jobs(eng.jobs.list())
         if full:
             status_data = eng.system.status() or {}
             state["errors"] = {
@@ -5400,14 +5341,78 @@ def downloader_health(full: bool = False, jobs: bool = False, *, coordinator: Jo
                 if isinstance(x, dict)
             ]
             state["caps"] = downloader_caps(h.to_dict(), bool(status_data), False)
-            state["tools"] = [d.to_dict() for d in eng.system.env_check()] + [
-                {
-                    "name": f"{name} (for DownStream)",
-                    "installed": bool(shutil.which(name)),
-                    "required": True,
-                }
-                for name in ("mkvmerge", "mkvpropedit")
+            state["tools"] = _format_downloader_tools(eng.system.env_check())
+    except EngineError as e:
+        state["error"] = no_credentials(e)
+    return state
+
+
+_DEFAULT_DOWNLOADER_HEALTH = downloader_health
+
+
+async def _downloader_caps_async(health: dict, dashboard: bool, keyed: bool, *, engine: Engine) -> list[dict]:
+    if downloader_caps is not _DEFAULT_DOWNLOADER_CAPS:
+        return await _run_ui_sync(downloader_caps, health, dashboard, keyed)
+    try:
+        remote = isinstance((await engine.system.config()).remote_services, list)
+    except EngineError:
+        remote = False
+    try:
+        await engine.auth.list_relay_logins()
+        logins = True
+    except EngineError:
+        logins = False
+    return _build_downloader_caps(health, dashboard, keyed, remote=remote, logins=logins)
+
+
+async def _downloader_health_async(
+    full: bool = False,
+    jobs: bool = False,
+    *,
+    request: web.Request | None = None,
+    coordinator: JobCoordinator | None = None,
+) -> dict:
+    active = coordinator or _coordinator(request)
+    if downloader_health is not _DEFAULT_DOWNLOADER_HEALTH:
+        with sonarr_sync.on_coordinator(active):
+            if jobs:
+                return await _run_ui_sync(downloader_health, full, jobs)
+            return await _run_ui_sync(downloader_health, full)
+    eng = _engine(request) if request is not None else active.async_engine
+    state: dict = {
+        "mode": "local",
+        "ok": False,
+        "address": "in-process",
+    }
+    try:
+        h = await eng.system.health()
+        update = h.update_check or {}
+        catalogue = await eng.catalogue.list_services()
+        state.update(
+            ok=True,
+            version=h.version,
+            latest=update.get("latest_version") if update.get("update_available") else None,
+            services=service_count(catalogue.services),
+            since=eng.system.started_at.isoformat(),
+        )
+        if eng.system.proxy_refused:
+            state["proxy_refused"] = eng.system.proxy_refused
+        if full or jobs:
+            state["queue"], state["jobs"] = _format_downloader_jobs(await eng.jobs.list())
+        if full:
+            status_data = await eng.system.status() or {}
+            state["errors"] = {
+                svc: sum(codes.values())
+                for svc, codes in (status_data.get("errors") or {}).items()
+                if isinstance(codes, dict)
+            }
+            state["sessions"] = [
+                {k: x.get(k) for k in ("owner", "service", "title", "title_id")}
+                for x in await eng.system.sessions()
+                if isinstance(x, dict)
             ]
+            state["caps"] = await _downloader_caps_async(h.to_dict(), bool(status_data), False, engine=eng)
+            state["tools"] = _format_downloader_tools(await eng.system.env_check())
     except EngineError as e:
         state["error"] = no_credentials(e)
     return state
@@ -5576,10 +5581,12 @@ CDM_TEST_EVERY = timedelta(days=1)
 def check_alerts(now: datetime | None = None) -> None:
     """Cookies about to expire or expired, and CDM devices in use that fail their test (tested once a day):
     each told once, told again only if it changes."""
+    coord = sonarr_sync.current_coordinator()
     now = now or datetime.now(timezone.utc)
     settings = read_config()["notifications"]
     events = settings.get("events") or {}
-    told, problems = read_json(ALERTS_FILE, {}), {}
+    alerts_path = coord.data_path("alerts.json")
+    told, problems = read_json(alerts_path, {}), {}
     unknown = []  # what could not be checked now: what was told of it stands, never told twice
     if events.get("disk", True) and (full := sonarr_sync.free_space_problem()):
         problems["disk"] = (
@@ -5587,8 +5594,9 @@ def check_alerts(now: datetime | None = None) -> None:
             "The downloads folder is almost full",
             f"{full}. Make room.",
         )
-    if events.get("disk", True) and sonarr_sync.SONARR:  # Sonarr's library folders too: where the files end up
-        keep = float(sonarr_sync.SETTINGS.get("min_free_gb") or 0)
+    snap = coord.settings_snapshot()
+    if events.get("disk", True) and snap.sonarr_url:  # Sonarr's library folders too: where the files end up
+        keep = float(snap.values.get("min_free_gb") or 0)
         full_roots = [
             str(r["path"]).rstrip("/")
             for r in sonarr_sync.root_folders()
@@ -5651,7 +5659,7 @@ def check_alerts(now: datetime | None = None) -> None:
                 before_secrets = _current_cdm_secrets()
                 try:
                     wvds_dir, prds_dir = _resolve_cdm_dirs()
-                    result = sonarr_sync.ENGINE.cdm.test_device(
+                    result = coord.engine.cdm.test_device(
                         d["kind"].lower(), d["name"], wvds=wvds_dir, prds=prds_dir
                     ).to_dict()
                 except (EngineError, cdm.CdmError):
@@ -5684,113 +5692,73 @@ def check_alerts(now: datetime | None = None) -> None:
                 service=service[0] if service else None,
             )
     kept = {key: title for key, title in told.items() if key.startswith(tuple(unknown))} if unknown else {}
-    write_atomic(ALERTS_FILE, json.dumps(kept | {key: p[1] for key, p in problems.items()}))
+    write_atomic(alerts_path, json.dumps(kept | {key: p[1] for key, p in problems.items()}))
 
 
 async def watch_alerts(coordinator: JobCoordinator | None = None):
     """Every minute, what the quiet hours kept; every hour, cookies and CDM devices."""
-    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
     last = None
     while True:
         try:
-            if is_default:
-                if read_config()["auth"] and sonarr_sync.SONARR:
-                    await asyncio.to_thread(sonarr_sync.send_held, read_config()["notifications"])
+            with sonarr_sync.on_coordinator(active):
+                cfg = read_config()
+                if cfg["auth"] and active.settings_snapshot().sonarr_url:
+                    await asyncio.to_thread(sonarr_sync.send_held, cfg["notifications"])
                     if not last or datetime.now(timezone.utc) - last > timedelta(hours=1):
                         last = datetime.now(timezone.utc)
                         await _run_ui_sync(check_alerts)
-            else:
-                assert coordinator is not None
-                cfg = read_config(coordinator)
-                if cfg["auth"] and coordinator.settings_snapshot().sonarr_url:
-
-                    def _flush_held():
-                        with sonarr_sync.on_coordinator(coordinator):
-                            sonarr_sync.send_held(cfg["notifications"])
-
-                    await asyncio.to_thread(_flush_held)
         except Exception as e:
             print(f"Alerts: {e}", flush=True)
         await asyncio.sleep(60)
 
 
+_DEFAULT_AUTHENTICATION_SETUPS = sonarr_sync.authentication_setups
+
+
+async def _authentication_setups_async(coord: JobCoordinator) -> list[dict]:
+    with sonarr_sync.on_coordinator(coord):
+        if sonarr_sync.authentication_setups is _DEFAULT_AUTHENTICATION_SETUPS:
+            if not await asyncio.to_thread(sonarr_sync.has_pending_authentication_setups):
+                return []
+        return await _run_ui_sync(sonarr_sync.authentication_setups)
+
+
 async def status(request):
     """The header's lights; ?full=1 checks Downloader afresh, tools and queue included."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     full = request.query.get("full")
-    if is_default:
-        if full:
-            health["downloader"] = {
-                **await _run_ui_sync(downloader_health, True),
-                "checked": datetime.now(timezone.utc).isoformat(),
-            }
-        result = dict(health)
-        if request.query.get("auth") and not full:
-            result["downloader"] = await _run_ui_sync(downloader_health, jobs=True)
-    else:
-        result = {"downloader": {"ok": None}, "sonarr": {"ok": None}, "radarr": {"ok": None}}
-        if full:
-            result["downloader"] = {
-                **await _run_ui_sync(functools.partial(downloader_health, True, coordinator=coord)),
-                "checked": datetime.now(timezone.utc).isoformat(),
-            }
-        elif request.query.get("auth"):
-            result["downloader"] = await _run_ui_sync(
-                functools.partial(downloader_health, jobs=True, coordinator=coord)
-            )
+    if full:
+        coord.health["downloader"] = {
+            **await _downloader_health_async(True, request=request, coordinator=coord),
+            "checked": datetime.now(timezone.utc).isoformat(),
+        }
+    result = dict(coord.health)
+    if request.query.get("auth") and not full:
+        result["downloader"] = await _downloader_health_async(jobs=True, request=request, coordinator=coord)
     if full or request.query.get("auth"):
         try:
             main_services = await _async_all_services(request)
         except EngineError:
             main_services = []
-        services = await _run_ui_sync(authentication_services, main_services)
-        runs_dir = _coord_runs_dir(coord)
-        cards = (
-            await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
-            if runs_dir.exists()
-            else []
-        )
-        if is_default:
-            result["authentication"] = authentication_status(cards, services, main_services)
+        services = authentication_services(main_services)
+        runs_dir = coord.runs_dir()
+        with sonarr_sync.on_coordinator(coord):
+            cards = await asyncio.to_thread(run_cards) if runs_dir.exists() else []
+            result["authentication"] = await asyncio.to_thread(authentication_status, cards, services, main_services)
             result["authentication_methods"] = authentication_methods(services)
-            result["authentication_setups"] = await _run_ui_sync(sonarr_sync.authentication_setups)
-        else:
-
-            def _scoped_auth_status():
-                with sonarr_sync.on_coordinator(coord):
-                    return authentication_status(cards, services, main_services)
-
-            def _scoped_auth_setups():
-                with sonarr_sync.on_coordinator(coord):
-                    return sonarr_sync.authentication_setups()
-
-            result["authentication"] = await _run_ui_sync(_scoped_auth_status)
-            result["authentication_methods"] = authentication_methods(services)
-            result["authentication_setups"] = await _run_ui_sync(_scoped_auth_setups)
+        result["authentication_setups"] = await _authentication_setups_async(coord)
     return web.json_response(result)
 
 
 async def start_authentication_setup(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     body = await json_object(request)
     backend = str(body.get("backend") or "")
     service = request.match_info["service"]
     try:
-        if is_default:
-            result = await _run_ui_sync(
-                sonarr_sync.start_authentication_setup,
-                service,
-                backend,
-            )
-        else:
-
-            def _start():
-                with sonarr_sync.on_coordinator(coord):
-                    return sonarr_sync.start_authentication_setup(service, backend)
-
-            result = await _run_ui_sync(_start)
+        with sonarr_sync.on_coordinator(coord):
+            result = await _run_ui_sync(sonarr_sync.start_authentication_setup, service, backend)
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error)) from None
     except EngineError as e:
@@ -5802,26 +5770,13 @@ async def start_authentication_setup(request):
 
 async def answer_authentication_setup(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     body = await json_object(request)
     backend = str(body.get("backend") or "")
     response = body.get("response")
     service = request.match_info["service"]
     try:
-        if is_default:
-            result = await _run_ui_sync(
-                sonarr_sync.answer_authentication_setup,
-                service,
-                response,
-                backend,
-            )
-        else:
-
-            def _answer():
-                with sonarr_sync.on_coordinator(coord):
-                    return sonarr_sync.answer_authentication_setup(service, response, backend)
-
-            result = await _run_ui_sync(_answer)
+        with sonarr_sync.on_coordinator(coord):
+            result = await _run_ui_sync(sonarr_sync.answer_authentication_setup, service, response, backend)
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error)) from None
     except EngineError as e:
@@ -5833,24 +5788,12 @@ async def answer_authentication_setup(request):
 
 async def cancel_authentication_setup(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     body = await json_object(request)
     backend = str(body.get("backend") or "")
     service = request.match_info["service"]
     try:
-        if is_default:
-            result = await _run_ui_sync(
-                sonarr_sync.cancel_authentication_setup,
-                service,
-                backend,
-            )
-        else:
-
-            def _cancel():
-                with sonarr_sync.on_coordinator(coord):
-                    return sonarr_sync.cancel_authentication_setup(service, backend)
-
-            result = await _run_ui_sync(_cancel)
+        with sonarr_sync.on_coordinator(coord):
+            result = await _run_ui_sync(sonarr_sync.cancel_authentication_setup, service, backend)
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error)) from None
     except EngineError as e:
@@ -5862,31 +5805,20 @@ async def cancel_authentication_setup(request):
 
 def downloader_caps(health: dict, dashboard: bool, keyed: bool) -> list[dict]:
     """What this Downloader lets DownStream do, asked to it: each with what is missing when it cannot."""
-    after = "Needs Downloader after 6.0.0"
+    eng = sonarr_sync.current_coordinator().engine
     try:
-        remote = isinstance(sonarr_sync.ENGINE.system.config().remote_services, list)
+        remote = isinstance(eng.system.config().remote_services, list)
     except EngineError:
         remote = False
     try:
-        sonarr_sync.ENGINE.auth.list_relay_logins()
+        eng.auth.list_relay_logins()
         logins = True
     except EngineError:
         logins = False
-    major = re.match(r"(\d+)", str(health.get("version") or ""))
-    return [
-        {
-            "name": "Download questions",
-            "ok": bool(major and int(major[1]) >= 6),
-            "why": "Needs Downloader 6",
-        },
-        {"name": "--remote", "ok": remote, "why": after},
-        {"name": "Remote logins", "ok": logins, "why": after},
-        {
-            "name": "Dashboard",
-            "ok": dashboard,
-            "why": "Wrong serve: dashboard: key:" if keyed else "Needs serve: dashboard: key:",
-        },
-    ]
+    return _build_downloader_caps(health, dashboard, keyed, remote=remote, logins=logins)
+
+
+_DEFAULT_DOWNLOADER_CAPS = downloader_caps
 
 
 def remote_unsupported(config: dict) -> list[str]:
@@ -5897,7 +5829,7 @@ def remote_unsupported(config: dict) -> list[str]:
     if not shows:
         return []
     try:
-        if isinstance(sonarr_sync.ENGINE.system.config().remote_services, list):
+        if isinstance(sonarr_sync.current_coordinator().engine.system.config().remote_services, list):
             return []
     except EngineError:
         return []  # down: told apart
@@ -5905,6 +5837,7 @@ def remote_unsupported(config: dict) -> list[str]:
 
 
 async def restart_downloader(request):
+    coord = _coordinator(request)
     try:
         result = await _engine(request).system.reload()
     except EngineError as e:
@@ -5916,11 +5849,11 @@ async def restart_downloader(request):
             else (result.error or "Could not reload downstream.yaml")
         )
         raise web.HTTPBadGateway(text=no_credentials(detail))
-    health["downloader"] = {
-        **await _run_ui_sync(downloader_health, True),
+    coord.health["downloader"] = {
+        **await _downloader_health_async(True, request=request, coordinator=coord),
         "checked": datetime.now(timezone.utc).isoformat(),
     }
-    payload = dict(health["downloader"])
+    payload = dict(coord.health["downloader"])
     if result.restart_required:
         payload["restart_required"] = list(result.restart_required)
     return web.json_response(payload)
@@ -5988,22 +5921,24 @@ def _check_embedded_yaml(conf: Path) -> None:
 def _is_embedded_config_dir(conf: Path) -> bool:
     """True when conf points at the live embedded engine's active config file."""
     try:
-        live_conf = sonarr_sync.ENGINE.system.paths().config
+        live_conf = sonarr_sync.current_coordinator().engine.system.paths().config
         return live_conf.resolve() == conf.resolve()
     except (EngineError, OSError, AttributeError):
         return False
 
 
 def cookies_folder() -> Path:
-    if sonarr_sync.SETTINGS.get("cookies_dir"):
-        return Path(sonarr_sync.SETTINGS["cookies_dir"])
-    if raw_dir := sonarr_sync.SETTINGS.get("downloader_config_dir"):
+    coord = sonarr_sync.current_coordinator()
+    settings = coord.settings()
+    if settings.get("cookies_dir"):
+        return Path(settings["cookies_dir"])
+    if raw_dir := settings.get("downloader_config_dir"):
         conf = _configured_downloader_yaml(str(raw_dir))
         if _is_embedded_config_dir(conf):
             _check_embedded_yaml(conf)
-            return sonarr_sync.ENGINE.system.paths().cookies
+            return coord.engine.system.paths().cookies
         return cdm.directory(conf, "cookies", "Cookies")
-    return sonarr_sync.ENGINE.system.paths().cookies
+    return coord.engine.system.paths().cookies
 
 
 def services_in_use() -> list[str]:
@@ -6018,7 +5953,7 @@ def cookie_state() -> dict:
     try:
         wants = {
             s["tag"]
-            for s in sonarr_sync.ENGINE.catalogue.list_services().services
+            for s in sonarr_sync.current_coordinator().engine.catalogue.list_services().services
             if "cookies" in (s.get("auth_methods") or [])
         }
     except EngineError:
@@ -6029,6 +5964,35 @@ def cookie_state() -> dict:
         "used": used,
         "wants": sorted(wants),
         "unwritable": cached_unwritable_files(folder),
+    }
+
+
+_DEFAULT_COOKIE_STATE = cookie_state
+
+
+async def _cookie_state_async(request: web.Request | None = None) -> dict:
+    coord = _coordinator(request)
+    if cookie_state is not _DEFAULT_COOKIE_STATE:
+        with sonarr_sync.on_coordinator(coord):
+            return await _run_ui_sync(cookie_state)
+
+    def _scan_local() -> tuple[Path, dict, list[str], list[str]]:
+        folder = cookies_folder()
+        return folder, cookies.list_all(folder), services_in_use(), cached_unwritable_files(folder)
+
+    with sonarr_sync.on_coordinator(coord):
+        folder, cookie_files, used, unwritable = await asyncio.to_thread(_scan_local)
+    try:
+        services = (await _engine(request).catalogue.list_services()).services
+        wants = {s["tag"] for s in services if "cookies" in (s.get("auth_methods") or [])}
+    except EngineError:
+        wants = set()
+    return {
+        "folder": str(folder),
+        "files": cookie_files,
+        "used": used,
+        "wants": sorted(wants),
+        "unwritable": unwritable,
     }
 
 
@@ -6091,16 +6055,19 @@ def unwritable_files(cookies_dir: Path, most: int = 20) -> list[str]:
     return out
 
 
-async def list_cookies(_):
+async def list_cookies(request):
+    coord = _coordinator(request)
     try:
-        return web.json_response(await _run_ui_sync(cookie_state))
+        return web.json_response(await _cookie_state_async(request))
     except (EngineError, cdm.CdmError) as e:
+        with sonarr_sync.on_coordinator(coord):
+            used = await asyncio.to_thread(services_in_use)
         return web.json_response(
             {
                 "folder": None,
                 "error": no_credentials(e),
                 "files": {},
-                "used": await _run_ui_sync(services_in_use),
+                "used": used,
                 "wants": [],
             }
         )
@@ -6165,14 +6132,16 @@ def dl_options() -> list[dict]:
 
 def cdm_paths() -> tuple[Path, Path, Path]:
     """downstream.yaml, and the WVDs and PRDs folders, as DownStream sees them."""
-    if raw_dir := sonarr_sync.SETTINGS.get("downloader_config_dir"):
+    coord = sonarr_sync.current_coordinator()
+    settings = coord.settings()
+    if raw_dir := settings.get("downloader_config_dir"):
         conf = _configured_downloader_yaml(str(raw_dir))
         if _is_embedded_config_dir(conf):
             _check_embedded_yaml(conf)
-            found = sonarr_sync.ENGINE.system.paths()
+            found = coord.engine.system.paths()
             return conf, found.wvds, found.prds
         return (conf, *cdm.folders(conf))
-    found = sonarr_sync.ENGINE.system.paths()
+    found = coord.engine.system.paths()
     if str(found.config) not in ("", "."):
         return found.config, found.wvds, found.prds
     raise EngineError(APIErrorCode.SERVICE_UNAVAILABLE, "This Downloader has no downstream.yaml yet")
@@ -6195,38 +6164,41 @@ def _resolve_cdm_dirs() -> tuple[Path, Path]:
 CDM_TESTS = (
     sonarr_sync.DATA / "cdm_tests.json"
 )  # each device's last test: "Widevine:name": {at, ok, revoked, error, keys}
+_DEFAULT_CDM_TESTS = CDM_TESTS
 cdm_tests_lock = threading.Lock()
 
 
+def _cdm_tests_path() -> Path:
+    if CDM_TESTS != _DEFAULT_CDM_TESTS:
+        return CDM_TESTS
+    return sonarr_sync.current_coordinator().data_path("cdm_tests.json")
+
+
 def cdm_tests() -> dict:
-    return read_json(CDM_TESTS, {})
+    return read_json(_cdm_tests_path(), {})
 
 
 def note_cdm_test(key: str, result: dict | None) -> None:
+    path = _cdm_tests_path()
     with cdm_tests_lock:
-        tests = cdm_tests()
+        tests = read_json(path, {})
         if result is None:
             tests.pop(key, None)
         else:
             tests[key] = result
-        write_atomic(CDM_TESTS, json.dumps(tests))
+        write_atomic(path, json.dumps(tests))
 
 
-def cdm_state() -> dict:
-    with cdm.ROUTE_LOCK:
-        conf, wvds, prds = cdm_paths()
-        snapshot = cdm.snapshot_config(conf)
-    details_error: str | None = None
-    try:
-        local_devices = sonarr_sync.ENGINE.cdm.inventory(wvds=wvds, prds=prds)
-    except EngineError as e:
-        details_error = no_credentials(e)
-        local_devices = scan_local_devices(wvds, prds, inspect=False)
+def _assemble_cdm_state(
+    conf: Path,
+    wvds: Path,
+    prds: Path,
+    snapshot: object,
+    local_devices: list[dict],
+    services: list[str],
+    details_error: str | None,
+) -> dict:
     state, secrets = cdm.state_from_snapshot(snapshot, wvds, prds, local_devices=local_devices)
-    try:
-        services = sorted(s["tag"] for s in sonarr_sync.ENGINE.catalogue.list_services().services)
-    except EngineError:
-        services = []
     tests = cdm_tests()
     diagnostic_secrets = secrets
     if details_error or any(test.get("error") for test in tests.values() if isinstance(test, dict)):
@@ -6251,71 +6223,111 @@ def cdm_state() -> dict:
     }
 
 
+def cdm_state() -> dict:
+    eng = sonarr_sync.current_coordinator().engine
+    with cdm.ROUTE_LOCK:
+        conf, wvds, prds = cdm_paths()
+        snapshot = cdm.snapshot_config(conf)
+    details_error: str | None = None
+    try:
+        local_devices = eng.cdm.inventory(wvds=wvds, prds=prds)
+    except EngineError as e:
+        details_error = no_credentials(e)
+        local_devices = scan_local_devices(wvds, prds, inspect=False)
+    try:
+        services = sorted(s["tag"] for s in eng.catalogue.list_services().services)
+    except EngineError:
+        services = []
+    return _assemble_cdm_state(conf, wvds, prds, snapshot, local_devices, services, details_error)
+
+
+_DEFAULT_CDM_STATE = cdm_state
+
+
+def _snapshot_cdm_locked() -> tuple[Path, Path, Path, object]:
+    with cdm.ROUTE_LOCK:
+        conf, wvds, prds = cdm_paths()
+        snapshot = cdm.snapshot_config(conf)
+    return conf, wvds, prds, snapshot
+
+
+async def _cdm_state_async(request: web.Request | None = None) -> dict:
+    coord = _coordinator(request)
+    if cdm_state is not _DEFAULT_CDM_STATE:
+        with sonarr_sync.on_coordinator(coord):
+            return await _run_ui_sync(cdm_state)
+    with sonarr_sync.on_coordinator(coord):
+        conf, wvds, prds, snapshot = await asyncio.to_thread(_snapshot_cdm_locked)
+    eng = _engine(request)
+    details_error: str | None = None
+    try:
+        local_devices = await eng.cdm.inventory(wvds=wvds, prds=prds)
+    except EngineError as e:
+        details_error = no_credentials(e)
+        local_devices = await asyncio.to_thread(scan_local_devices, wvds, prds, inspect=False)
+    try:
+        services = sorted(s["tag"] for s in (await eng.catalogue.list_services()).services)
+    except EngineError:
+        services = []
+    with sonarr_sync.on_coordinator(coord):
+        return await asyncio.to_thread(
+            _assemble_cdm_state, conf, wvds, prds, snapshot, local_devices, services, details_error
+        )
+
+
 async def cdm_test(request):
     """A test license from the DRM's own test server, remembered for the page."""
+    coord = _coordinator(request)
     body = await json_object(request)
     kind, name = str(body.get("kind") or ""), str(body.get("name") or "")
     if kind not in ("Widevine", "PlayReady"):
         raise web.HTTPBadRequest(text="The kind is Widevine or PlayReady")
 
-    before_secrets = await _run_ui_sync(_current_cdm_secrets)
-    try:
-        wvds, prds = await _run_ui_sync(_resolve_cdm_dirs)
-        tested = await _engine(request).cdm.test_device(kind.lower(), name, wvds=wvds, prds=prds)
-    except (EngineError, cdm.CdmError) as e:
-        secrets = before_secrets | await _run_ui_sync(_current_cdm_secrets)
-        raise web.HTTPBadGateway(text=cdm.mask_diagnostic(str(e), secrets))
-    raw = tested.to_dict()
-    result = {k: raw.get(k) for k in ("ok", "revoked", "error", "keys")} | {
-        "at": datetime.now(timezone.utc).isoformat()
-    }
-    if result["error"]:
-        secrets = before_secrets | await _run_ui_sync(_current_cdm_secrets)
-        result["error"] = cdm.mask_diagnostic(str(result["error"]), secrets)
-    await asyncio.to_thread(note_cdm_test, f"{kind}:{name}", result)
-    return web.json_response(result)
+    with sonarr_sync.on_coordinator(coord):
+        before_secrets = await asyncio.to_thread(_current_cdm_secrets)
+        try:
+            wvds, prds = await asyncio.to_thread(_resolve_cdm_dirs)
+            tested = await _engine(request).cdm.test_device(kind.lower(), name, wvds=wvds, prds=prds)
+        except (EngineError, cdm.CdmError) as e:
+            secrets = before_secrets | await asyncio.to_thread(_current_cdm_secrets)
+            raise web.HTTPBadGateway(text=cdm.mask_diagnostic(str(e), secrets))
+        raw = tested.to_dict()
+        result = {k: raw.get(k) for k in ("ok", "revoked", "error", "keys")} | {
+            "at": datetime.now(timezone.utc).isoformat()
+        }
+        if result["error"]:
+            secrets = before_secrets | await asyncio.to_thread(_current_cdm_secrets)
+            result["error"] = cdm.mask_diagnostic(str(result["error"]), secrets)
+        await asyncio.to_thread(note_cdm_test, f"{kind}:{name}", result)
+        return web.json_response(result)
 
 
 async def cdm_reprovision(request):
+    coord = _coordinator(request)
     body = await json_object(request)
     name = str(body.get("name") or "")
-    before_secrets = await _run_ui_sync(_current_cdm_secrets)
-    try:
-        wvds, prds = await _run_ui_sync(_resolve_cdm_dirs)
-        done = await _engine(request).cdm.reprovision_playready(name, wvds=wvds, prds=prds)
-    except (EngineError, cdm.CdmError) as e:
-        secrets = before_secrets | await _run_ui_sync(_current_cdm_secrets)
-        raise web.HTTPBadRequest(text=cdm.mask_diagnostic(str(e), secrets))
-    await asyncio.to_thread(
-        note_cdm_test, f"PlayReady:{name}", None
-    )  # a new certificate: its old test says nothing now
-    return web.json_response({"backup": done.backup, "state": await _run_ui_sync(cdm_state)})
+    with sonarr_sync.on_coordinator(coord):
+        before_secrets = await asyncio.to_thread(_current_cdm_secrets)
+        try:
+            wvds, prds = await asyncio.to_thread(_resolve_cdm_dirs)
+            done = await _engine(request).cdm.reprovision_playready(name, wvds=wvds, prds=prds)
+        except (EngineError, cdm.CdmError) as e:
+            secrets = before_secrets | await asyncio.to_thread(_current_cdm_secrets)
+            raise web.HTTPBadRequest(text=cdm.mask_diagnostic(str(e), secrets))
+        await asyncio.to_thread(
+            note_cdm_test, f"PlayReady:{name}", None
+        )  # a new certificate: its old test says nothing now
+    return web.json_response({"backup": done.backup, "state": await _cdm_state_async(request)})
 
 
-async def list_cdm(_):
+async def list_cdm(request):
     try:
-        return web.json_response(await _run_ui_sync(cdm_state))
+        return web.json_response(await _cdm_state_async(request))
     except (EngineError, cdm.CdmError) as e:
         return web.json_response({"folder": None, "error": no_credentials(e)})
 
 
-def cdm_routes() -> dict:
-    with cdm.ROUTE_LOCK:
-        conf, wvds, prds = cdm_paths()
-        snapshot = cdm.snapshot_config(conf)
-    try:
-        local_devices = sonarr_sync.ENGINE.cdm.inventory(wvds=wvds, prds=prds)
-    except EngineError:
-        local_devices = scan_local_devices(wvds, prds, inspect=False)
-    state, _ = cdm.state_from_snapshot(snapshot, wvds, prds, local_devices=local_devices)
-    return cdm_routes_payload(state)
-
-
-def cdm_routes_payload(state: dict, *, include_map: bool = False) -> dict:
-    try:
-        services = sorted(s["tag"] for s in sonarr_sync.ENGINE.catalogue.list_services().services)
-    except EngineError:
-        services = []
+def _build_cdm_routes_payload(state: dict, services: list[str], *, include_map: bool = False) -> dict:
     devices = []
     for remote, group in ((False, state["devices"]), (True, state["remote"])):
         for device in group:
@@ -6354,9 +6366,65 @@ def cdm_routes_payload(state: dict, *, include_map: bool = False) -> dict:
     return result
 
 
-async def list_cdm_routes(_):
+def cdm_routes() -> dict:
+    eng = sonarr_sync.current_coordinator().engine
+    with cdm.ROUTE_LOCK:
+        conf, wvds, prds = cdm_paths()
+        snapshot = cdm.snapshot_config(conf)
     try:
-        return web.json_response(await _run_ui_sync(cdm_routes))
+        local_devices = eng.cdm.inventory(wvds=wvds, prds=prds)
+    except EngineError:
+        local_devices = scan_local_devices(wvds, prds, inspect=False)
+    state, _ = cdm.state_from_snapshot(snapshot, wvds, prds, local_devices=local_devices)
+    return cdm_routes_payload(state)
+
+
+def cdm_routes_payload(state: dict, *, include_map: bool = False) -> dict:
+    try:
+        services = sorted(s["tag"] for s in sonarr_sync.current_coordinator().engine.catalogue.list_services().services)
+    except EngineError:
+        services = []
+    return _build_cdm_routes_payload(state, services, include_map=include_map)
+
+
+_DEFAULT_CDM_ROUTES = cdm_routes
+_DEFAULT_CDM_ROUTES_PAYLOAD = cdm_routes_payload
+
+
+async def _cdm_routes_payload_async(
+    state: dict,
+    *,
+    request: web.Request | None = None,
+    include_map: bool = False,
+) -> dict:
+    if cdm_routes_payload is not _DEFAULT_CDM_ROUTES_PAYLOAD:
+        return await _run_ui_sync(cdm_routes_payload, state, include_map=include_map)
+    try:
+        services = sorted(s["tag"] for s in (await _engine(request).catalogue.list_services()).services)
+    except EngineError:
+        services = []
+    return _build_cdm_routes_payload(state, services, include_map=include_map)
+
+
+async def _cdm_routes_async(request: web.Request | None = None) -> dict:
+    coord = _coordinator(request)
+    if cdm_routes is not _DEFAULT_CDM_ROUTES or cdm_routes_payload is not _DEFAULT_CDM_ROUTES_PAYLOAD:
+        with sonarr_sync.on_coordinator(coord):
+            return await _run_ui_sync(cdm_routes)
+    with sonarr_sync.on_coordinator(coord):
+        _conf, wvds, prds, snapshot = await asyncio.to_thread(_snapshot_cdm_locked)
+    eng = _engine(request)
+    try:
+        local_devices = await eng.cdm.inventory(wvds=wvds, prds=prds)
+    except EngineError:
+        local_devices = await asyncio.to_thread(scan_local_devices, wvds, prds, inspect=False)
+    state, _ = await asyncio.to_thread(cdm.state_from_snapshot, snapshot, wvds, prds, local_devices=local_devices)
+    return await _cdm_routes_payload_async(state, request=request)
+
+
+async def list_cdm_routes(request):
+    try:
+        return web.json_response(await _cdm_routes_async(request))
     except (EngineError, cdm.CdmError) as e:
         raise web.HTTPBadRequest(text=no_credentials(e))
 
@@ -6446,7 +6514,7 @@ async def cdm_action(request):
             await asyncio.to_thread(note_cdm_test, f"{body.get('kind')}:{body.get('name')}", None)
         if saved is not None:
             saved_route, saved_state = saved
-            routes = await _run_ui_sync(cdm_routes_payload, saved_state, include_map=True)
+            routes = await _cdm_routes_payload_async(saved_state, request=request, include_map=True)
             return web.json_response(
                 {**routes, "route": saved_route.to_dict(), **({"restart": True} if needs_restart else {})}
             )
@@ -6456,7 +6524,7 @@ async def cdm_action(request):
         raise web.HTTPBadGateway(
             text=f"Could not save Downloader's files ({no_credentials(e)}). Check that DownStream can write to Downloader's config and CDM folders, then try again."
         )
-    state = await _run_ui_sync(cdm_state)
+    state = await _cdm_state_async(request)
     return web.json_response({**state, **({"restart": True} if needs_restart else {})})
 
 
@@ -6747,13 +6815,15 @@ def backup_text(config: dict) -> str:
 
 async def backup(request):
     """Portable settings YAML with all credentials/secrets redacted: asked for with the password."""
+    coord = _coordinator(request)
     await reauth(request, str((await json_object(request)).get("password") or ""))
-    return web.json_response(
-        {
-            "name": f"downstream-{datetime.now(sonarr_sync.LOCAL):%Y-%m-%d}.yaml",
-            "text": backup_text(read_config()),
-        }
-    )
+    with sonarr_sync.on_coordinator(coord):
+        return web.json_response(
+            {
+                "name": f"downstream-{datetime.now(coord.local_timezone()):%Y-%m-%d}.yaml",
+                "text": backup_text(read_config()),
+            }
+        )
 
 
 def backup_data(text: str, passphrase: str = "") -> dict:
@@ -6761,7 +6831,7 @@ def backup_data(text: str, passphrase: str = "") -> dict:
     from downstream.migration import strip_legacy_web_keys
 
     if offsite.is_encrypted(text):
-        passphrase = passphrase or sonarr_sync.SETTINGS.get("backup_passphrase") or ""
+        passphrase = passphrase or sonarr_sync.current_coordinator().settings().get("backup_passphrase") or ""
         if not passphrase:
             raise web.HTTPBadRequest(text="This backup is encrypted: type its passphrase")
         try:
@@ -6811,16 +6881,18 @@ def backup_data(text: str, passphrase: str = "") -> dict:
 
 async def restore(request):
     """A backup in place of the settings, keeping password, session, and excluded local secrets intact."""
+    coord = _coordinator(request)
     body = await json_object(request)
     await reauth(request, str(body.get("password") or ""))
-    # Parse and validate backup YAML off the event loop BEFORE acquiring CONFIG_LOCK (never hold a threading.Lock across await).
-    data = await asyncio.to_thread(backup_data, str(body.get("text") or ""), str(body.get("passphrase") or ""))
+    # Parse and validate backup YAML off the event loop BEFORE acquiring config lock (never hold a threading.Lock across await).
+    with sonarr_sync.on_coordinator(coord):
+        data = await asyncio.to_thread(backup_data, str(body.get("text") or ""), str(body.get("passphrase") or ""))
 
     def _apply_restore() -> None:
-        with CONFIG_LOCK:  # a sync's write in between would put the old settings back
+        with coord.config_store.lock:  # a sync's write in between would put the old settings back
             current = read_config()
             merged = _merge_preserved_secrets(data, current)
-            write_atomic(BEFORE_RESTORE, _rollback_snapshot_text(current), PRIVATE)
+            write_atomic(coord.data_path("config-before-restore.yaml"), _rollback_snapshot_text(current), PRIVATE)
             write_config(
                 {
                     **{k: merged[k] for k in BACKUP_KEYS if merged.get(k) is not None},
@@ -6828,7 +6900,8 @@ async def restore(request):
                 }
             )
 
-    await asyncio.to_thread(_apply_restore)
+    with sonarr_sync.on_coordinator(coord):
+        await asyncio.to_thread(_apply_restore)
     return web.json_response({"series": len(data.get("series") or {})})
 
 
@@ -6840,30 +6913,35 @@ BACKUP_NAME = re.compile(r"downstream-\d{4}-\d{2}-\d{2}-\d{4}\.yaml")
 
 def saved_backups() -> list[Path]:
     """The automatic backups, newest first."""
-    found = [p for p in BACKUPS_DIR.iterdir() if BACKUP_NAME.fullmatch(p.name)] if BACKUPS_DIR.is_dir() else []
+    backups_dir = sonarr_sync.current_coordinator().data_path("backups")
+    found = [p for p in backups_dir.iterdir() if BACKUP_NAME.fullmatch(p.name)] if backups_dir.is_dir() else []
     return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def make_backup(now: datetime | None = None) -> Path | None:
     """A backup once the newest is backup_every_days old (0: never), then only the newest backup_keep kept. No
     password: the server writes its own file, its owner only."""
-    every = float(sonarr_sync.SETTINGS.get("backup_every_days") or 0)
+    coord = sonarr_sync.current_coordinator()
+    settings = coord.settings()
+    every = float(settings.get("backup_every_days") or 0)
     if not every or not read_config()["auth"].get("password"):  # nothing to keep before the setup
         return None
-    now = now or datetime.now(sonarr_sync.LOCAL)
+    now = now or datetime.now(coord.local_timezone())
     saved = saved_backups()
     if saved and now.timestamp() - saved[0].stat().st_mtime < every * 86400 - 600:  # slack for the hourly check
         return None
-    BACKUPS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = BACKUPS_DIR / f"downstream-{now:%Y-%m-%d-%H%M}.yaml"
+    backups_dir = coord.data_path("backups")
+    backups_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = backups_dir / f"downstream-{now:%Y-%m-%d-%H%M}.yaml"
     write_atomic(path, backup_text(read_config()), PRIVATE)
-    for old in saved_backups()[max(1, int(sonarr_sync.SETTINGS.get("backup_keep") or 14)) :]:
+    for old in saved_backups()[max(1, int(settings.get("backup_keep") or 14)) :]:
         old.unlink(missing_ok=True)
     return path
 
 
 def backups_info() -> dict:
     """What Account lists: names, times and sizes only (the files hold secrets: the password opens them)."""
+    coord = sonarr_sync.current_coordinator()
     saved = [
         {
             "name": p.name,
@@ -6874,10 +6952,10 @@ def backups_info() -> dict:
     ]
     return {
         "count": len(saved),
-        "folder": str(BACKUPS_DIR),
+        "folder": str(coord.data_path("backups")),
         "latest": saved[0]["at"] if saved else None,
         "saved": saved,
-        "offsite": read_json(OFFSITE_FILE, {}),
+        "offsite": read_json(coord.data_path("backup_offsite.json"), {}),
     }
 
 
@@ -6886,7 +6964,8 @@ OFFSITE_FILE = sonarr_sync.DATA / "backup_offsite.json"  # the last backup sent 
 
 def send_offsite(name: str, text: str) -> dict:
     """A backup sent, encrypted, where Settings say; how it went kept for Account, and a failure notified."""
-    settings = sonarr_sync.SETTINGS
+    coord = sonarr_sync.current_coordinator()
+    settings = coord.settings()
     try:
         sent = {"ok": True, "name": offsite.send(settings, name, text)}
     except (requests.RequestException, ValueError, KeyError) as e:
@@ -6898,39 +6977,41 @@ def send_offsite(name: str, text: str) -> dict:
             sent["error"],
         )
     sent["at"] = datetime.now(timezone.utc).isoformat()
-    write_atomic(OFFSITE_FILE, json.dumps(sent))
+    write_atomic(coord.data_path("backup_offsite.json"), json.dumps(sent))
     return sent
 
 
 async def backup_offsite(request):
     """Where backups are sent, saved with the password (they hold every key: a session alone must not send them to
     another place), then a backup sent there at once to test it."""
+    coord = _coordinator(request)
     body = await json_object(request)
     await reauth(request, str(body.get("password") or ""))
 
     def _save_offsite() -> dict:
-        with CONFIG_LOCK:
+        with coord.config_store.lock:
             config = read_config()
             config["settings"] = {
                 **config["settings"],
-                **check_offsite(body.get("settings") or {}, sonarr_sync.load_settings(config)),
+                **check_offsite(body.get("settings") or {}, coord.config_store.load_settings(config)),
             }
             write_config(config)
             return config
 
-    config = await asyncio.to_thread(_save_offsite)
-    sent = {}
-    if config["settings"]["backup_remote"]:
-        name = f"downstream-{datetime.now(sonarr_sync.LOCAL):%Y-%m-%d-%H%M}.yaml"
-        sent = await asyncio.to_thread(lambda: send_offsite(name, backup_text(config)))
-    return web.json_response(
-        {"sent": sent, "settings": public_config(await asyncio.to_thread(read_config))["settings"]}
-    )
+    with sonarr_sync.on_coordinator(coord):
+        config = await asyncio.to_thread(_save_offsite)
+        sent = {}
+        if config["settings"]["backup_remote"]:
+            name = f"downstream-{datetime.now(coord.local_timezone()):%Y-%m-%d-%H%M}.yaml"
+            sent = await asyncio.to_thread(lambda: send_offsite(name, backup_text(config)))
+        return web.json_response(
+            {"sent": sent, "settings": public_config(await asyncio.to_thread(read_config))["settings"]}
+        )
 
 
 def saved_backup(name: str) -> Path:
     """One of the automatic backups, by its name only: never a path."""
-    path = BACKUPS_DIR / name
+    path = sonarr_sync.current_coordinator().data_path("backups") / name
     if not BACKUP_NAME.fullmatch(name) or not path.is_file():
         raise web.HTTPNotFound(text=f"No backup named {name}. Reload the page to refresh the backup list.")
     return path
@@ -7352,23 +7433,15 @@ async def downloader_maintenance(request):
 
 
 def cache_folder() -> Path:
-    if sonarr_sync.SETTINGS.get("cache_dir"):
-        return Path(sonarr_sync.SETTINGS["cache_dir"])
-    return sonarr_sync.ENGINE.system.paths().cache
+    coord = sonarr_sync.current_coordinator()
+    settings = coord.settings()
+    if settings.get("cache_dir"):
+        return Path(settings["cache_dir"])
+    return coord.engine.system.paths().cache
 
 
-def clear_service_cache(tag: str) -> int:
-    """Empty one service's folder of Downloader's cache (its logins, tokens and sessions): the bytes freed."""
-    services = {s["tag"]: s for s in sonarr_sync.ENGINE.catalogue.list_services().services}
-    if tag not in services:
-        raise web.HTTPNotFound(text="Unknown service. Reload the page or check Services.")
-    if any(
-        j.get("service") == tag and j.get("status") in ("queued", "downloading") for j in sonarr_sync.ENGINE.jobs.list()
-    ):
-        raise web.HTTPConflict(
-            text=f"{sonarr_sync.service_name(services[tag])} is downloading: clear its cache once it is done"
-        )
-    folder = cache_folder() / tag
+def _delete_service_cache_dir(tag: str, base_folder: Path | None = None) -> int:
+    folder = (base_folder if base_folder is not None else cache_folder()) / tag
     freed, deleting, done = 0, False, False
     try:
         for item in folder.iterdir() if folder.is_dir() else []:
@@ -7387,9 +7460,48 @@ def clear_service_cache(tag: str) -> int:
     return freed
 
 
+def clear_service_cache(tag: str) -> int:
+    """Empty one service's folder of Downloader's cache (its logins, tokens and sessions): the bytes freed."""
+    eng = sonarr_sync.current_coordinator().engine
+    services = {s["tag"]: s for s in eng.catalogue.list_services().services}
+    if tag not in services:
+        raise web.HTTPNotFound(text="Unknown service. Reload the page or check Services.")
+    if any(j.get("service") == tag and j.get("status") in ("queued", "downloading") for j in eng.jobs.list()):
+        raise web.HTTPConflict(
+            text=f"{sonarr_sync.service_name(services[tag])} is downloading: clear its cache once it is done"
+        )
+    return _delete_service_cache_dir(tag)
+
+
+_DEFAULT_CLEAR_SERVICE_CACHE = clear_service_cache
+_DEFAULT_CACHE_FOLDER = cache_folder
+
+
+async def _clear_service_cache_async(tag: str, request: web.Request) -> int:
+    coord = _coordinator(request)
+    if clear_service_cache is not _DEFAULT_CLEAR_SERVICE_CACHE:
+        with sonarr_sync.on_coordinator(coord):
+            return await _run_ui_sync(clear_service_cache, tag)
+    eng = _engine(request)
+    services = {s["tag"]: s for s in (await eng.catalogue.list_services()).services}
+    if tag not in services:
+        raise web.HTTPNotFound(text="Unknown service. Reload the page or check Services.")
+    if any(j.get("service") == tag and j.get("status") in ("queued", "downloading") for j in await eng.jobs.list()):
+        raise web.HTTPConflict(
+            text=f"{sonarr_sync.service_name(services[tag])} is downloading: clear its cache once it is done"
+        )
+    if cache_folder is not _DEFAULT_CACHE_FOLDER:
+        base_folder = None
+    else:
+        settings = coord.settings()
+        base_folder = Path(settings["cache_dir"]) if settings.get("cache_dir") else Path(eng.system.paths().cache)
+    with sonarr_sync.on_coordinator(coord):
+        return await asyncio.to_thread(_delete_service_cache_dir, tag, base_folder)
+
+
 async def clear_cache_of(request):
     try:
-        freed = await _run_ui_sync(clear_service_cache, request.match_info["tag"])
+        freed = await _clear_service_cache_async(request.match_info["tag"], request)
     except EngineError as e:
         raise web.HTTPBadGateway(text=no_credentials(e))
     clear_unwritable_cache()
@@ -7440,23 +7552,22 @@ async def downloader_log(request):
 
 async def stop_run(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     run_id = request.match_info["run_id"]
     if not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
     try:
-        path = _coord_runs_dir(coord) / f"{run_id}.json"
+        path = coord.runs_dir() / f"{run_id}.json"
         parsed = json.loads(await asyncio.to_thread(path.read_text))
         card = parsed if isinstance(parsed, dict) else {}
     except (OSError, ValueError):
         card = {}
     job_id = card.get("job_id")
-    if run_id not in _coord_active_runs(coord):
+    if run_id not in coord.active_runs:
         raise web.HTTPConflict(text="This download has already finished. Reload the page to see its result.")
     # marked whatever it does now: it ends where it waits for a slot, or before its next download reaches serve
     # (between two tries, a later episode of its job, a fallback try)
-    stop_waiting = sonarr_sync.stop_waiting_runs if is_default else coord.stop_waiting_runs
-    await asyncio.to_thread(stop_waiting, [run_id])
+    with sonarr_sync.on_coordinator(coord):
+        await asyncio.to_thread(sonarr_sync.stop_waiting_runs, [run_id])
     if not job_id or (card.get("live") or {}).get("status") in sonarr_sync.TERMINAL:  # no job, or an ended try's
         return web.json_response({"stopping": True})
     eng = _engine_for_backend_async(request, str(card.get("backend") or ""), allow_cached=True, job_id=str(job_id))
@@ -7477,64 +7588,43 @@ async def stop_job(request):
     """Stop a job: the one downloading is cancelled and its queued episodes are, as each one's cross does;
     one being joined, named or imported finishes (half an import in Sonarr is worse than one more episode)."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     batch = request.match_info["batch"]
     if not BATCH_ID.fullmatch(batch):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
-    do_pause = sonarr_sync.pause_job if is_default else coord.pause_job
-    do_take = sonarr_sync.take_out if is_default else coord.take_out
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
-    await asyncio.to_thread(do_pause, batch, True)
-    for card_id, card in list(waiting_map.items()):
-        if card.get("batch") == batch and (taken := await asyncio.to_thread(do_take, card_id)):
-            if is_default:
+    with sonarr_sync.on_coordinator(coord):
+        await asyncio.to_thread(sonarr_sync.pause_job, batch, True)
+        for card_id, card in list(coord.waiting.items()):
+            if card.get("batch") == batch and (taken := await asyncio.to_thread(sonarr_sync.take_out, card_id)):
                 await asyncio.to_thread(sonarr_sync.cancel_queued, taken)
-            else:
-                await asyncio.to_thread(sonarr_sync.cancel_queued, taken, runs_dir=coord.runs_dir())
-    cancelled = 0
-    active_attempts: set[str] = set()
-    failed_attempts: dict[str, web.HTTPBadGateway] = {}
-    failed_items: set[str] = set()
-    cards = [
-        card
-        for card in await asyncio.to_thread(
-            run_cards if is_default else functools.partial(run_cards, coordinator=coord)
-        )
-        if card.get("batch") == batch and card["outcome"] == "running" and not card.get("waiting")
-    ]
-    stoppable = [card for card in cards if not card.get("job_id") or card.get("step") in ("queued", "downloading")]
-    active_items = {
-        jobs.episode_item(card.get("instance"), card["episodeId"]).id for card in stoppable if card.get("episodeId")
-    }
-    active_items.update(c["childId"] for c in stoppable if c.get("childId"))
-    for c in cards:
-        if c.get("job_id"):
-            active_attempts.add(c["job_id"])
-            if c.get("step") not in ("queued", "downloading"):
-                continue
-            try:
-                if is_default:
-                    await _run_ui_sync(cancel_stop_attempt, c.get("backend"), c["job_id"])
+        cancelled = 0
+        active_attempts: set[str] = set()
+        failed_attempts: dict[str, web.HTTPBadGateway] = {}
+        failed_items: set[str] = set()
+        cards = [
+            card
+            for card in await asyncio.to_thread(run_cards)
+            if card.get("batch") == batch and card["outcome"] == "running" and not card.get("waiting")
+        ]
+        stoppable = [card for card in cards if not card.get("job_id") or card.get("step") in ("queued", "downloading")]
+        active_items = {
+            jobs.episode_item(card.get("instance"), card["episodeId"]).id for card in stoppable if card.get("episodeId")
+        }
+        active_items.update(c["childId"] for c in stoppable if c.get("childId"))
+        for c in cards:
+            if c.get("job_id"):
+                active_attempts.add(c["job_id"])
+                if c.get("step") not in ("queued", "downloading"):
+                    continue
+                try:
+                    await _cancel_stop_attempt_async(request, c.get("backend"), c["job_id"])
+                except web.HTTPBadGateway as error:
+                    failed_attempts[c["job_id"]] = error
+                    if c.get("childId"):
+                        failed_items.add(c["childId"])
+                    if c.get("episodeId"):
+                        failed_items.add(jobs.episode_item(c.get("instance"), c["episodeId"]).id)
                 else:
-                    await _run_ui_sync(cancel_stop_attempt, c.get("backend"), c["job_id"], coordinator=coord)
-            except web.HTTPBadGateway as error:
-                failed_attempts[c["job_id"]] = error
-                if c.get("childId"):
-                    failed_items.add(c["childId"])
-                if c.get("episodeId"):
-                    failed_items.add(jobs.episode_item(c.get("instance"), c["episodeId"]).id)
-            else:
-                cancelled += 1
-    if is_default:
-        cancelled += await _run_ui_sync(
-            stop_durable_children,
-            batch,
-            active_items,
-            active_attempts,
-            failed_attempts,
-            failed_items,
-        )
-    else:
+                    cancelled += 1
         cancelled += await _run_ui_sync(
             stop_durable_children,
             batch,
@@ -7544,11 +7634,10 @@ async def stop_job(request):
             failed_items,
             coordinator=coord,
         )
-    if failed_attempts:
-        raise next(iter(failed_attempts.values()))
-    stop_waiting = sonarr_sync.stop_waiting_runs if is_default else coord.stop_waiting_runs
-    await asyncio.to_thread(stop_waiting, [card["id"] for card in stoppable])
-    await asyncio.to_thread(do_pause, batch, False)
+        if failed_attempts:
+            raise next(iter(failed_attempts.values()))
+        await asyncio.to_thread(sonarr_sync.stop_waiting_runs, [card["id"] for card in stoppable])
+        await asyncio.to_thread(sonarr_sync.pause_job, batch, False)
     return web.json_response({"cancelled": cancelled})
 
 
@@ -7558,8 +7647,9 @@ def cancel_stop_attempt(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> None:
+    coord = sonarr_sync.current_coordinator(coordinator)
     try:
-        eng = sonarr_sync._engine_for_backend(str(backend_name or ""), coordinator, allow_cached=True)
+        eng = coord.resolve_engine(str(backend_name or ""), job_id=attempt_id, allow_cached=True)
     except EngineError as error:
         raise web.HTTPBadGateway(text=no_credentials(error) or STOP_UNCONFIRMED) from error
     try:
@@ -7569,6 +7659,43 @@ def cancel_stop_attempt(
             return
         try:
             status = eng.jobs.get(attempt_id).get("status")
+            if status in ("completed", "failed", "cancelled"):
+                return
+        except EngineError as probe_error:
+            if probe_error.http_status == 404:
+                return
+        raise web.HTTPBadGateway(text=no_credentials(error) or STOP_UNCONFIRMED) from error
+
+
+_DEFAULT_CANCEL_STOP_ATTEMPT = cancel_stop_attempt
+
+
+async def _cancel_stop_attempt_async(
+    request: web.Request,
+    backend_name: str | None,
+    attempt_id: str,
+) -> None:
+    coord = _coordinator(request)
+    if cancel_stop_attempt is not _DEFAULT_CANCEL_STOP_ATTEMPT:
+        with sonarr_sync.on_coordinator(coord):
+            await _run_ui_sync(cancel_stop_attempt, backend_name, attempt_id)
+        return
+    try:
+        eng = coord.resolve_async_engine(
+            str(backend_name or ""),
+            job_id=attempt_id,
+            allow_cached=True,
+            fallback_engine=_engine(request),
+        )
+    except EngineError as error:
+        raise web.HTTPBadGateway(text=no_credentials(error) or STOP_UNCONFIRMED) from error
+    try:
+        await eng.jobs.cancel(attempt_id)
+    except EngineError as error:
+        if error.http_status == 404:
+            return
+        try:
+            status = (await eng.jobs.get(attempt_id)).get("status")
             if status in ("completed", "failed", "cancelled"):
                 return
         except EngineError as probe_error:
@@ -7588,23 +7715,18 @@ def finish_stopped_child(
     stopped: bool,
     coordinator: JobCoordinator | None = None,
 ) -> None:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     finish = store.stop_child if stopped else store.cancel_child
     episode_id = child.request.sonarr_episode_id
     if episode_id is None or record.request.effective_options.get("kind") != "audio_add":
         finish(record.id, child.id)
         return
-    upgrades_path = _coord_upgrades_file(active)
+    upgrades_path = active.upgrades_file()
     with active.upgrades_lock, active.jobs_lock:
         updated = finish(record.id, child.id)
         watched = read_json(upgrades_path, {})
         if durable_audio_question(updated, child, watched, episode_id):
-            if is_default:
-                dismiss_audio_question(watched, episode_id)
-            else:
-                dismiss_audio_question(watched, episode_id, coordinator=active)
+            dismiss_audio_question(watched, episode_id, coordinator=active)
 
 
 def stop_durable_children(
@@ -7616,77 +7738,47 @@ def stop_durable_children(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> int:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    store = _coord_store(active)
-    runs_dir = _coord_runs_dir(active)
+    active = sonarr_sync.current_coordinator(coordinator)
+    store = active.job_store()
+    runs_dir = active.runs_dir()
     record = store.get_job(batch)
     if not record or record.state not in jobs.ACTIVE_JOB_STATES:
         return 0
     cancelled = 0
-    for child in record.children:
-        if child.state not in jobs.ACTIVE_CHILD_STATES:
-            continue
-        if attempt := child.attempt_job_id:
-            if attempt in active_attempts:
+    with sonarr_sync.on_coordinator(active):
+        for child in record.children:
+            if child.state not in jobs.ACTIVE_CHILD_STATES:
                 continue
-            name = child.attempt_backend
-            if name is None and runs_dir.exists():
-                disk_cards = cards_on_disk() if is_default else cards_on_disk(coordinator=active)
-                name = next(
-                    (card.get("backend") for card in disk_cards if card.get("job_id") == attempt),
-                    None,
-                )
-            if is_default:
-                cancel_stop_attempt(name, attempt)
-                finish_stopped_child(store, record, child, stopped=True)
-            else:
-                cancel_stop_attempt(name, attempt, coordinator=active)
-                finish_stopped_child(store, record, child, stopped=True, coordinator=active)
-            cancelled += 1
-        elif submission := child.submission:
-            observed = (
-                sonarr_sync.recover_submission(submission, child)
-                if is_default
-                else sonarr_sync.recover_submission(
-                    submission,
-                    child,
-                    store=store,
-                    runs_dir=runs_dir,
-                    engine=active.engine if sonarr_sync._is_builtin_backend(submission.backend, active) else None,
-                    coordinator=active,
-                )
-            )
-            if observed.status == "unreachable":
-                raise web.HTTPBadGateway(text=STOP_UNCONFIRMED)
-            if attempt := observed.attempt_id:
-                try:
-                    store.start_child_attempt(batch, child.id, attempt, backend=submission.backend)
-                except jobs.AttemptConflict as error:
-                    raise web.HTTPBadGateway(text=STOP_UNCONFIRMED) from error
-                if attempt in failed_attempts:
+            if attempt := child.attempt_job_id:
+                if attempt in active_attempts:
                     continue
-                if observed.status in ("queued", "downloading") and attempt not in active_attempts:
-                    if is_default:
-                        cancel_stop_attempt(submission.backend, attempt)
-                    else:
-                        cancel_stop_attempt(submission.backend, attempt, coordinator=active)
-                    cancelled += 1
-            if child.request.id in failed_items or child.id in failed_items:
-                continue
-            if is_default:
-                finish_stopped_child(store, record, child, stopped=True)
-            else:
+                name = child.attempt_backend
+                if name is None and runs_dir.exists():
+                    disk_cards = cards_on_disk()
+                    name = next(
+                        (card.get("backend") for card in disk_cards if card.get("job_id") == attempt),
+                        None,
+                    )
+                cancel_stop_attempt(name, attempt)
                 finish_stopped_child(store, record, child, stopped=True, coordinator=active)
-        else:
-            if is_default:
-                finish_stopped_child(
-                    store,
-                    record,
-                    child,
-                    stopped=child.request.id in active_items or child.id in active_items,
-                )
+                cancelled += 1
+            elif submission := child.submission:
+                observed = sonarr_sync.recover_submission(submission, child)
+                if observed.status == "unreachable":
+                    raise web.HTTPBadGateway(text=STOP_UNCONFIRMED)
+                if attempt := observed.attempt_id:
+                    try:
+                        store.start_child_attempt(batch, child.id, attempt, backend=submission.backend)
+                    except jobs.AttemptConflict as error:
+                        raise web.HTTPBadGateway(text=STOP_UNCONFIRMED) from error
+                    if attempt in failed_attempts:
+                        continue
+                    if observed.status in ("queued", "downloading") and attempt not in active_attempts:
+                        cancel_stop_attempt(submission.backend, attempt)
+                        cancelled += 1
+                if child.request.id in failed_items or child.id in failed_items:
+                    continue
+                finish_stopped_child(store, record, child, stopped=True, coordinator=active)
             else:
                 finish_stopped_child(
                     store,
@@ -7699,10 +7791,9 @@ def stop_durable_children(
 
 
 def unqueue_audio_question(episode_id: int, *, coordinator: JobCoordinator | None = None) -> bool:
-    is_default = coordinator is None or coordinator is sonarr_sync.COORDINATOR
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    store = sonarr_sync.job_store() if is_default else active.job_store()
-    upgrades_path = sonarr_sync.UPGRADES_FILE if is_default else active.upgrades_file()
+    active = sonarr_sync.current_coordinator(coordinator)
+    store = active.job_store()
+    upgrades_path = active.upgrades_file()
     with active.upgrades_lock, active.jobs_lock:
         waiting = waiting_audio_child(store.load(), episode_id)
         if waiting is None:
@@ -7712,46 +7803,39 @@ def unqueue_audio_question(episode_id: int, *, coordinator: JobCoordinator | Non
         if not durable_audio_question(owner, child, watched, episode_id):
             return False
         store.cancel_child(owner.id, child.id)
-        if is_default:
-            dismiss_audio_question(watched, episode_id)
-        elif watched.get(str(episode_id), {}).pop("asked", None) is not None:
-            write_atomic(upgrades_path, json.dumps(watched))
+        dismiss_audio_question(watched, episode_id, coordinator=active)
         return True
 
 
 async def unqueue(request):
     """Take an episode out of its job's queue: it is skipped when its turn comes. ?sonarr=: another Sonarr's episode."""
     coord = _coordinator(request)
-    is_default = coord is sonarr_sync.COORDINATOR
     episode_id, sonarr = (
         int(request.match_info["episode_id"]),
         request.query.get("sonarr", ""),
     )
-    take = sonarr_sync.take_out if is_default else coord.take_out
-    card = await asyncio.to_thread(take, sonarr_sync.queued_id(sonarr, episode_id))
-    if card is None:
-        if sonarr or not await asyncio.to_thread(
-            unqueue_audio_question, episode_id, coordinator=None if is_default else coord
-        ):  # audio questions are the main Sonarr's
-            raise web.HTTPConflict(text="This episode has already started")
-    elif is_default:
-        await asyncio.to_thread(sonarr_sync.cancel_queued, card)
-    else:
-        await asyncio.to_thread(sonarr_sync.cancel_queued, card, runs_dir=coord.runs_dir())
+    with sonarr_sync.on_coordinator(coord):
+        card = await asyncio.to_thread(sonarr_sync.take_out, sonarr_sync.queued_id(sonarr, episode_id))
+        if card is None:
+            if sonarr or not await asyncio.to_thread(
+                unqueue_audio_question, episode_id, coordinator=coord
+            ):  # audio questions are the main Sonarr's
+                raise web.HTTPConflict(text="This episode has already started")
+        else:
+            await asyncio.to_thread(sonarr_sync.cancel_queued, card)
     return web.json_response({"unqueued": episode_id})
 
 
 def job_base_options(batch: str, *, coordinator: JobCoordinator | None = None) -> dict:
     """The options a job's episodes download with before its own: the defaults, its service's, its series' (for another
     Sonarr, with that Sonarr's own); empty when the job is over."""
-    is_default = coordinator is None or coordinator is sonarr_sync.COORDINATOR
-    running_map = sonarr_sync.running_jobs if is_default else coordinator.running_jobs
-    job = running_map.get(batch) or {}
+    active = sonarr_sync.current_coordinator(coordinator)
+    job = active.running_jobs.get(batch) or {}
     if not job.get("episodes"):
         return {}
-    config = sonarr_sync.read_file() if is_default else coordinator.config_store.read_copy()
-    sonarrs_map = sonarr_sync.SONARRS if is_default else coordinator.settings_snapshot().sonarrs
-    inst = sonarrs_map.get(job.get("sonarr") or "")
+    with sonarr_sync.on_coordinator(active):
+        config = sonarr_sync.read_file()
+    inst = active.sonarrs().get(job.get("sonarr") or "")
     config = sonarr_sync.instance_config(inst, config) if inst else config
     show = (config.get("series") or {}).get(job["episodes"][0]["series"]["tvdbId"])
     if not show or not show.get("service"):
@@ -7764,7 +7848,6 @@ async def job_options(request):
     """A job's own download options (GET), or new ones (POST) for its episodes still to come: over the series' options,
     the series left as it is."""
     coord = _coordinator(request)
-    is_default = coord is sonarr_sync.COORDINATOR
     batch = request.match_info["batch"]
     if not BATCH_ID.fullmatch(batch):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
@@ -7773,7 +7856,7 @@ async def job_options(request):
         source = overrides if isinstance(overrides, dict) else {}
         return {key: masked_options(source.get(key)) for key in ("options", "service_options")}
 
-    store = await asyncio.to_thread(sonarr_sync.job_store if is_default else coord.job_store)
+    store = await asyncio.to_thread(coord.job_store)
     job = await asyncio.to_thread(store.get_job, batch)
     if job and job.request.direct:
         if request.method == "GET":
@@ -7784,9 +7867,7 @@ async def job_options(request):
         return web.json_response(
             {
                 **shown(stored if job else coord.job_options.get(batch)),
-                "base": shown(
-                    await asyncio.to_thread(job_base_options, batch, coordinator=None if is_default else coord)
-                ),
+                "base": shown(await asyncio.to_thread(job_base_options, batch, coordinator=coord)),
             }
         )
     if (job and job.state not in jobs.ACTIVE_JOB_STATES) or (not job and batch not in coord.running_jobs):
@@ -7794,7 +7875,7 @@ async def job_options(request):
     body = await json_object(request)
     service = str(body.get("service") or "")
     was = (stored if isinstance(stored, dict) else coord.job_options.get(batch)) or {}
-    known = await _run_ui_sync(known_services)
+    known = await _known_services_async(request, coord)
     opts = check_options(
         real_options(
             body.get("options") if isinstance(body.get("options"), dict) else {},
@@ -7826,57 +7907,44 @@ async def job_options(request):
 async def pause_job(request):
     """Pause a job (the download going on ends, the next one waits) or let it go on."""
     coord = _coordinator(request)
-    is_default = coord is sonarr_sync.COORDINATOR
     batch = request.match_info["batch"]
     if not BATCH_ID.fullmatch(batch):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
-    get_store = sonarr_sync.job_store if is_default else coord.job_store
-    job = await asyncio.to_thread(lambda: get_store().get_job(batch))
+    job = await asyncio.to_thread(lambda: coord.job_store().get_job(batch))
     if (job and job.state not in jobs.ACTIVE_JOB_STATES) or (not job and batch not in coord.running_jobs):
         raise web.HTTPConflict(text=JOB_OVER)
     pausing = request.match_info["action"] == "pause"
 
     def apply():
-        do_pause = sonarr_sync.pause_job if is_default else coord.pause_job
-        if pausing or coord.pause_all_active:
-            do_pause(batch, pausing)
-            return
-        with ExitStack() as stack:
-            current = get_store().get_job(batch)
-            slot: StartReservation | None = None
-            if (
-                current is not None
-                and current.state in jobs.ACTIVE_JOB_STATES
-                and not coord.has_worker_or_reservation(batch)
-                and (
-                    current.request.direct
-                    or _durable_record_groups(current, None, set(), coordinator=None if is_default else coord)[0]
-                )
-            ):
-                status, slot = coord.claim_resume_slot(batch, limit=_capacity_limit_for(coord))
-                if status == "capacity":
-                    raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
-                if slot is not None:
-                    stack.enter_context(slot)
-            do_pause(batch, False)
-            if not coord.pause_all_active:
-                updated = get_store().get_job(batch)
+        with sonarr_sync.on_coordinator(coord):
+            if pausing or coord.pause_all_active:
+                sonarr_sync.pause_job(batch, pausing)
+                return
+            with ExitStack() as stack:
+                current = coord.job_store().get_job(batch)
+                slot: StartReservation | None = None
                 if (
-                    updated is not None
-                    and updated.state in ("waiting", "running")
-                    and not coord.has_worker_or_reservation(batch, allow_reserved=slot)
-                    and (
-                        updated.request.direct
-                        or _durable_record_groups(updated, None, set(), coordinator=None if is_default else coord)[0]
-                    )
+                    current is not None
+                    and current.state in jobs.ACTIVE_JOB_STATES
+                    and not coord.has_worker_or_reservation(batch)
+                    and (current.request.direct or _durable_record_groups(current, None, set(), coordinator=coord)[0])
                 ):
-                    if is_default:
-                        launch_durable_records(
-                            (updated,),
-                            mark_paused=False,
-                            reserved_slot=slot,
+                    status, slot = coord.claim_resume_slot(batch, limit=_capacity_limit_for(coord))
+                    if status == "capacity":
+                        raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
+                    if slot is not None:
+                        stack.enter_context(slot)
+                sonarr_sync.pause_job(batch, False)
+                if not coord.pause_all_active:
+                    updated = coord.job_store().get_job(batch)
+                    if (
+                        updated is not None
+                        and updated.state in ("waiting", "running")
+                        and not coord.has_worker_or_reservation(batch, allow_reserved=slot)
+                        and (
+                            updated.request.direct or _durable_record_groups(updated, None, set(), coordinator=coord)[0]
                         )
-                    else:
+                    ):
                         launch_durable_records(
                             (updated,),
                             mark_paused=False,
@@ -7890,24 +7958,21 @@ async def pause_job(request):
 
 async def pause_all_jobs(request):
     coord = _coordinator(request)
-    is_default = coord is sonarr_sync.COORDINATOR
     paused = request.path == "/api/jobs/pause-all"
 
     def apply():
-        if paused:
-            (sonarr_sync.pause_all if is_default else coord.pause_all)()
-            return
-        (sonarr_sync.resume_all if is_default else coord.resume_all)()
-        if not coord.pause_all_active:
-            pending = [
-                record
-                for record in _coord_store(coord).load()
-                if record.state in ("waiting", "running") and not coord.has_worker_or_reservation(record.id)
-            ]
-            if pending:
-                if is_default:
-                    launch_durable_records(pending, mark_paused=False)
-                else:
+        with sonarr_sync.on_coordinator(coord):
+            if paused:
+                sonarr_sync.pause_all()
+                return
+            sonarr_sync.resume_all()
+            if not coord.pause_all_active:
+                pending = [
+                    record
+                    for record in coord.job_store().load()
+                    if record.state in ("waiting", "running") and not coord.has_worker_or_reservation(record.id)
+                ]
+                if pending:
                     launch_durable_records(pending, mark_paused=False, coordinator=coord)
 
     await _run_ui_sync(apply)
@@ -7924,19 +7989,16 @@ async def join_job(
     coordinator: JobCoordinator | None = None,
 ) -> bool:
     """The episode at the end of its running job's queue (or in its place, if cancelled before its turn); first: next."""
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    running_map = sonarr_sync.running_jobs if is_default else active.running_jobs
-    if batch not in running_map:
+    active = sonarr_sync.current_coordinator(coordinator)
+    if batch not in active.running_jobs:
         return False
-    sonarrs_map = _coord_sonarrs(active)
+    sonarrs_map = active.sonarrs()
     inst = sonarrs_map.get(sonarr) if sonarr else None
     if sonarr and not inst:
         return False
 
     def chosen():
-        with sonarr_sync.on_coordinator(None if is_default else active):
+        with sonarr_sync.on_coordinator(active):
             inst_kw = {"inst": inst} if inst is not None else {}
             return sonarr_sync.chosen_episodes([episode_id], **inst_kw)
 
@@ -7944,27 +8006,22 @@ async def join_job(
         ep = (await asyncio.to_thread(chosen))[0]
     except (*sonarr_sync.SONARR_ERRORS, IndexError):
         return False
-    show = (read_config() if is_default else read_config(active))["series"].get(ep["series"]["tvdbId"]) or {}
     inst_kw = {"inst": inst} if inst is not None else {}
-    with sonarr_sync.on_coordinator(None if is_default else active):
-        if is_default:
-            return bool(show.get("service")) and sonarr_sync.add_to_job(batch, ep, show, replace, first, **inst_kw)
-        return bool(show.get("service")) and sonarr_sync.add_to_job(
-            batch, ep, show, replace, first, **inst_kw, coordinator=active
-        )
+    with sonarr_sync.on_coordinator(active):
+        show = read_config()["series"].get(ep["series"]["tvdbId"]) or {}
+        return bool(show.get("service")) and sonarr_sync.add_to_job(batch, ep, show, replace, first, **inst_kw)
 
 
 async def requeue(request):
     """A cancelled episode queued again: back in its job's queue while the job takes episodes, else it starts
     on its own in that job."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     episode_id = int(request.match_info["episode_id"])
     body = await json_object(request)
     batch, run_id = str(body.get("batch") or ""), str(body.get("run") or "")
     if not BATCH_ID.fullmatch(batch) or not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
-    card = _coord_runs_dir(coord) / f"{run_id}.json"
+    card = coord.runs_dir() / f"{run_id}.json"
     try:
         cancelled = json.loads(await asyncio.to_thread(card.read_text))
     except (OSError, ValueError):
@@ -7987,7 +8044,7 @@ async def requeue(request):
     audio = (
         cancelled.get("audio_override") if isinstance(cancelled.get("audio_override"), str) else ""
     )  # audio language
-    store = await asyncio.to_thread(sonarr_sync.job_store if is_default else coord.job_store)
+    store = await asyncio.to_thread(coord.job_store)
     if await asyncio.to_thread(store.get_job, batch):
         try:
             await asyncio.to_thread(
@@ -8002,13 +8059,9 @@ async def requeue(request):
                 text="This episode is no longer cancelled. Reload the page to see its latest state."
             ) from None
     await asyncio.to_thread(card.unlink, missing_ok=True)
-    joined = (
-        await join_job(batch, episode_id, replace, sonarr)
-        if is_default
-        else await join_job(batch, episode_id, replace, sonarr, coordinator=coord)
-    )
+    with sonarr_sync.on_coordinator(coord):
+        joined = await join_job(batch, episode_id, replace, sonarr)
     if not joined:  # its job took its last episode: it starts on its own, in that job
-        coord_kw = {} if is_default else {"coordinator": coord}
         await run_sync_http(
             [episode_id],
             kind="manual",
@@ -8018,7 +8071,7 @@ async def requeue(request):
             **({"video": video} if video else {}),
             **({"audio": audio} if audio else {}),
             **({"sonarr": sonarr} if sonarr else {}),
-            **coord_kw,
+            coordinator=coord,
         )
     return web.json_response({"queued": episode_id})
 
@@ -8028,8 +8081,9 @@ def forget_runs(keep, *, coordinator: JobCoordinator | None = None) -> int:
 
     A card with no end that is not running was cut off by a restart: it goes like a finished one.
     """
-    runs_dir = _coord_runs_dir(coordinator)
-    active_runs = _coord_active_runs(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
+    runs_dir = active.runs_dir()
+    active_runs = active.active_runs
     gone = 0
     for card in runs_dir.glob("*.json"):
         try:
@@ -8048,19 +8102,21 @@ def forget_runs(keep, *, coordinator: JobCoordinator | None = None) -> int:
 
 def forget_runs_and_retries(keep, coord: JobCoordinator | None = None) -> int:
     """forget_runs, and the Retry Later of each episode left with no card: a retry with nothing to show it is not run."""
+    active = sonarr_sync.current_coordinator(coord)
     gone: set[tuple[str, object]] = set()
     kept: set[tuple[str, object]] = set()
-    running = _coord_active_runs(coord)
+    running = active.active_runs
 
     def noting(card: dict) -> bool:
         stays = keep(card)
         (kept if stays or card.get("id") in running else gone).add((card.get("instance") or "", card.get("episodeId")))
         return stays
 
-    deleted = forget_runs(noting) if _is_default_coord(coord) else forget_runs(noting, coordinator=coord)
+    with sonarr_sync.on_coordinator(active):
+        deleted = forget_runs(noting)
     if gone - kept:
         with suppress(OSError, ValueError):  # the cards are gone all the same; the retry then runs when due
-            _keep_deferred(coord, lambda e: (e.get("sonarr") or "", e.get("episode")) not in gone - kept)
+            _keep_deferred(active, lambda e: (e.get("sonarr") or "", e.get("episode")) not in gone - kept)
     return deleted
 
 
@@ -8074,10 +8130,10 @@ async def answer_run(request):
     if not answer or len(answer) > 200:
         raise web.HTTPBadRequest(text="Type the answer first")
     try:
-        card = json.loads((_coord_runs_dir(coord) / f"{run_id}.json").read_text())
+        card = json.loads((coord.runs_dir() / f"{run_id}.json").read_text())
     except (OSError, ValueError):
         raise web.HTTPNotFound(text=UNKNOWN_DOWNLOAD) from None
-    if run_id not in _coord_active_runs(coord) or not card.get("prompt") or not card.get("job_id"):
+    if run_id not in coord.active_runs or not card.get("prompt") or not card.get("job_id"):
         raise web.HTTPConflict(
             text="This download is no longer waiting for input. Reload the page to see its latest state."
         )
@@ -8093,31 +8149,25 @@ async def answer_run(request):
 told_logins: dict[str, str] = {}  # remote login id -> the question told, once each
 
 
-def check_remote_logins() -> None:
-    """What a remote server's login waits on (an OTP, a PIN) while a listing goes through it: in the bell, with a
-    field to answer; done once it asks nothing."""
-    if not sonarr_sync.ENGINE.catalogue.list_relay_services():
-        return
-    try:
-        asking = {str(lg.id): lg for lg in sonarr_sync.ENGINE.auth.list_relay_logins() if lg.prompt}
-    except EngineError:
-        return
+def _apply_remote_login_prompts(asking: dict[str, object]) -> None:
     for lid, lg in asking.items():
-        if told_logins.get(lid) != lg.prompt:
-            told_logins[lid] = lg.prompt or ""
-            service = lg.service or "The service"
+        prompt = lg.prompt  # type: ignore[attr-defined]
+        if told_logins.get(lid) != prompt:
+            told_logins[lid] = prompt or ""
+            service = lg.service or "The service"  # type: ignore[attr-defined]
+            remote = str(lg.remote or "")  # type: ignore[attr-defined]
             sonarr_sync.notify(
                 read_config()["notifications"],
                 "warning",
                 f"{service} asks you something",
-                f"{lg.prompt}\nAnswer in DownStream, for the remote server {lg.remote}.",
+                f"{prompt}\nAnswer in DownStream, for the remote server {remote}.",
                 action={
                     "kind": "input",
                     "id": f"rl-{lid}",
-                    "text": lg.prompt,
+                    "text": prompt,
                     "service": service,
                     "login": lid,
-                    "remote": str(lg.remote or ""),
+                    "remote": remote,
                 },
             )  # the series screens name the server asking
     for lid in [k for k in told_logins if k not in asking]:
@@ -8133,11 +8183,44 @@ def check_remote_logins() -> None:
             sonarr_sync.inbox_resolve(action["id"])
 
 
+def check_remote_logins() -> None:
+    """What a remote server's login waits on (an OTP, a PIN) while a listing goes through it: in the bell, with a
+    field to answer; done once it asks nothing."""
+    eng = sonarr_sync.current_coordinator().engine
+    if not eng.catalogue.list_relay_services():
+        return
+    try:
+        asking = {str(lg.id): lg for lg in eng.auth.list_relay_logins() if lg.prompt}
+    except EngineError:
+        return
+    _apply_remote_login_prompts(asking)
+
+
+_DEFAULT_CHECK_REMOTE_LOGINS = check_remote_logins
+
+
+async def _check_remote_logins_async(coordinator: JobCoordinator | None = None) -> None:
+    coord = sonarr_sync.current_coordinator(coordinator)
+    if check_remote_logins is not _DEFAULT_CHECK_REMOTE_LOGINS:
+        with sonarr_sync.on_coordinator(coord):
+            await _run_ui_sync(check_remote_logins)
+        return
+    eng = coord.async_engine
+    if not await eng.catalogue.list_relay_services():
+        return
+    try:
+        asking = {str(lg.id): lg for lg in await eng.auth.list_relay_logins() if lg.prompt}
+    except EngineError:
+        return
+    with sonarr_sync.on_coordinator(coord):
+        await asyncio.to_thread(_apply_remote_login_prompts, asking)
+
+
 async def watch_remote_logins():
     while True:
         try:
             if read_config()["auth"]:
-                await _run_ui_sync(check_remote_logins)
+                await _check_remote_logins_async()
         except Exception as e:
             print(f"Remote logins: {no_credentials(e)}", flush=True)
         await asyncio.sleep(3)
@@ -8161,7 +8244,7 @@ async def delete_run(request):
     run_id = request.match_info["run_id"]
     if not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
-    if run_id in _coord_active_runs(coord):
+    if run_id in coord.active_runs:
         raise web.HTTPConflict(text="This download is running: stop it first")
     deleted = await forget_runs_and_retries_async(lambda c: c["id"] != run_id, coord)
     if not deleted:
@@ -8175,13 +8258,13 @@ async def delete_job(request):
     """A job over, out of the history: every attempt of it, as each one's Delete does. One still running or queued in it:
     stop the job first."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     batch = request.match_info["batch"]
     if not BATCH_ID.fullmatch(batch):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
-    record = await asyncio.to_thread(lambda: _coord_store(coord).get_job(batch))
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
-    cards = await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
+    record = await asyncio.to_thread(lambda: coord.job_store().get_job(batch))
+    waiting_map = coord.waiting
+    with sonarr_sync.on_coordinator(coord):
+        cards = await asyncio.to_thread(run_cards)
     if (
         (record and record.state in jobs.ACTIVE_JOB_STATES)
         or any(c.get("batch") == batch for c in waiting_map.values())
@@ -8192,20 +8275,15 @@ async def delete_job(request):
     if not deleted:
         raise web.HTTPNotFound(text="This job is no longer in the history. Reload the page to see the current history.")
     if record and record.request.effective_options.get("kind") == "audio_add":
-        if is_default:
-            await asyncio.to_thread(dismiss_deleted_audio_questions, record.id)
-        else:
-            await asyncio.to_thread(dismiss_deleted_audio_questions, record.id, coordinator=coord)
+        await asyncio.to_thread(dismiss_deleted_audio_questions, record.id, coordinator=coord)
     return web.json_response({"deleted": deleted})
 
 
 def dismiss_deleted_audio_questions(batch: str, *, coordinator: JobCoordinator | None = None) -> None:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    upgrades_path = _coord_upgrades_file(active)
+    active = sonarr_sync.current_coordinator(coordinator)
+    upgrades_path = active.upgrades_file()
     with active.upgrades_lock, active.jobs_lock:
-        records = _coord_store(active).load()
+        records = active.job_store().load()
         record = next((job for job in records if job.id == batch), None)
         if record is None or record.state in jobs.ACTIVE_JOB_STATES:
             return
@@ -8217,10 +8295,7 @@ def dismiss_deleted_audio_questions(batch: str, *, coordinator: JobCoordinator |
                 and waiting_audio_child(records, episode_id) is None
                 and durable_audio_question(record, child, watched, episode_id)
             ):
-                if is_default:
-                    dismiss_audio_question(watched, episode_id)
-                else:
-                    dismiss_audio_question(watched, episode_id, coordinator=active)
+                dismiss_audio_question(watched, episode_id, coordinator=active)
 
 
 async def clear_runs(request):
@@ -8576,7 +8651,7 @@ async def networks(request):
         }
     logos = await asyncio.to_thread(brand_logos, country) if tmdb_key() else {}
     try:
-        domains = await _run_ui_sync(service_domains)
+        domains = await _service_domains_async(request)
     except EngineError:
         domains = {}
     return web.json_response(
@@ -8601,12 +8676,7 @@ async def networks(request):
 
 def running(coordinator: JobCoordinator | None = None) -> bool:
     """A sync of every missing episode going; a download asked by hand, by the API, a retry or an upgrade is not one."""
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    return active.is_whole_sync_running() or (
-        is_default and COORDINATOR is not active and COORDINATOR.is_whole_sync_running()
-    )
+    return sonarr_sync.current_coordinator(coordinator).is_whole_sync_running()
 
 
 ASKED_AT_ONCE = 20  # downloads asked by hand or by the API and not over yet: each is a thread
@@ -8621,9 +8691,7 @@ def fail_unstarted_downloads(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> None:
-    active = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
-    assert active is not None
-    active.fail_unstarted(batch, episode_ids, sonarr, cause, error_code)
+    sonarr_sync.current_coordinator(coordinator).fail_unstarted(batch, episode_ids, sonarr, cause, error_code)
 
 
 def run_sync(
@@ -8646,9 +8714,7 @@ def run_sync(
 ) -> threading.Thread | jobs.Refused | None:
     """A sync in the background: every missing episode, or the ones given. Each episode has
     its own lock, so these runs never download the same one twice."""
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     if episode_ids and not batch and kind in ("manual", "retry", "upgrade"):
         overrides: dict[str, object] = {}
         if proxy:
@@ -8661,18 +8727,12 @@ def run_sync(
             overrides["extra"] = extra
         if service:
             overrides["service"] = service
-        store = _coord_store(active)
+        store = active.job_store()
         try:
-            if is_default:
-                sonarr_sync.ensure_durable_store_migrated(store)
-            else:
-                active.ensure_migrated(store)
+            active.ensure_migrated(store)
             request = download_request(episode_ids, sonarr, kind, replace, numbering, **overrides)
             if reserved_start is None:
-                if is_default:
-                    result = admit_download(store, request, jobs.generate_job_id())
-                else:
-                    result = admit_download(store, request, jobs.generate_job_id(), coordinator=active)
+                result = admit_download(store, request, jobs.generate_job_id(), coordinator=active)
             else:
                 result = store.admit(request, job_id=reserved_start)
         except jobs.LegacyQueueConversionError:
@@ -8690,84 +8750,64 @@ def run_sync(
         with active.jobs_lock:
             if active.pause_all_active:
                 active.paused_jobs.add(batch)
-        if is_default:
-            sonarr_sync.number_job(batch, kind == "retry")
-        else:
-            active.number_job(batch, retry=kind == "retry")
+        active.number_job(batch, retry=kind == "retry")
 
     def work():
-        global last_sync
         try:
             if after is not None:
                 after.join()
-            coord_kw = {} if is_default else {"coordinator": active}
-            sonarr_sync.main(
-                episode_ids,
-                replace=replace,
-                kind=kind,
-                numbering=numbering,
-                batch=batch,
-                sonarr=sonarr,
-                proxy=proxy,
-                video=video,
-                audio=audio,
-                extra=extra,
-                **({"service": service} if service else {}),
-                **coord_kw,
-            )
+            with sonarr_sync.on_coordinator(active):
+                sonarr_sync.main(
+                    episode_ids,
+                    replace=replace,
+                    kind=kind,
+                    numbering=numbering,
+                    batch=batch,
+                    sonarr=sonarr,
+                    proxy=proxy,
+                    video=video,
+                    audio=audio,
+                    extra=extra,
+                    coordinator=active,
+                    **({"service": service} if service else {}),
+                )
         except Exception as e:
             cause = no_credentials(e)
             print(f"Sync stopped: {type(e).__name__}: {cause}", flush=True)
             if batch and episode_ids:
                 try:
-                    if is_default:
-                        fail_unstarted_downloads(batch, episode_ids, sonarr, cause, getattr(e, "error_code", ""))
-                    else:
-                        fail_unstarted_downloads(
-                            batch,
-                            episode_ids,
-                            sonarr,
-                            cause,
-                            getattr(e, "error_code", ""),
-                            coordinator=active,
-                        )
+                    fail_unstarted_downloads(
+                        batch,
+                        episode_ids,
+                        sonarr,
+                        cause,
+                        getattr(e, "error_code", ""),
+                        coordinator=active,
+                    )
                 except jobs.JobStoreError as error:
                     print(
                         f"Could not record download startup failure: {no_credentials(error)}",
                         flush=True,
                     )
         finally:
-            now_ts = datetime.now(timezone.utc)
-            active.last_sync = now_ts
-            if is_default:
-                if COORDINATOR is not active:
-                    COORDINATOR.last_sync = now_ts
-                last_sync = now_ts
-                clear_sonarr_series_cache()
+            active.last_sync = datetime.now(timezone.utc)
+            clear_sonarr_series_cache()
 
-    thread = active.start_sync_worker(
+    return active.start_sync_worker(
         batch,
         work,
         whole_sync=episode_ids is None,
         reservation=reserved_slot,
         adopt_reservation=after is None,
     )
-    if thread is None:
-        return None
-    if is_default and COORDINATOR is not active:
-        COORDINATOR.track_sync_thread(thread, whole_sync=episode_ids is None)
-    return thread
 
 
 async def start_sync(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    if running() if is_default else running(coord):
+    if running(coord):
         raise web.HTTPConflict(text="A sync is already running")
-    if is_default:
+    with sonarr_sync.on_coordinator(coord):
         run_sync()
-    else:
-        run_sync(coordinator=coord)
     return web.json_response({"running": True})
 
 
@@ -8960,7 +9000,7 @@ def sonarr_named(name: str, *, coordinator: JobCoordinator | None = None) -> dic
     """The other Sonarr a request names (?sonarr= or "sonarr"); None: the main one."""
     if not name:
         return None
-    sonarrs_map = _coord_sonarrs(coordinator)
+    sonarrs_map = sonarr_sync.current_coordinator(coordinator).sonarrs()
     if name not in sonarrs_map:
         raise web.HTTPBadRequest(text=f"No Sonarr named {name}")
     return dict(sonarrs_map[name])
@@ -9117,7 +9157,7 @@ def follow_sonarr_hooks(before: list, after: list, coord: JobCoordinator) -> lis
 def unhook_sonarr(old: dict, key: str, coord: JobCoordinator | None = None) -> str | None:
     """Remove the webhook this DownStream left in a Sonarr (the one sending its entry's key, whichever name it calls: a
     later Save's change may run first), and give the DownStream address it called."""
-    client = sonarr_sync._coord_sonarr(coord)
+    client = sonarr_sync.current_coordinator(coord).sonarr
     target = sonarr.SonarrTarget.from_instance(old)
     try:
         hook = downstream_hook(client, target, key) if key else None
@@ -9181,7 +9221,9 @@ def process_sonarr_events(coord: JobCoordinator) -> bool:
     had_failure = False
     for name, generation in queue.pending().items():
         if event_address(name, coord) != generation[0]:
-            with CONFIG_LOCK:  # a Save writes a Sonarr's change and moves its entry at once: never judged in between
+            with (
+                coord.config_store.lock
+            ):  # a Save writes a Sonarr's change and moves its entry at once: never judged in between
                 if event_address(name, coord) != generation[0]:
                     queue.complete(name, generation)
             continue
@@ -9199,10 +9241,9 @@ def process_sonarr_events(coord: JobCoordinator) -> bool:
                     settings = config.get("notifications") or {}
                     if inst:
                         sonarr_sync.sync_instance(inst, config, settings, coordinator=coord)
-                        failed_map = (
-                            sonarr_sync.instance_failed if coord is sonarr_sync.COORDINATOR else coord.instance_failed
+                        instance_error = not sonarr_sync.unset_ladder(inst) and bool(
+                            coord.instance_failed.get(inst["name"])
                         )
-                        instance_error = not sonarr_sync.unset_ladder(inst) and bool(failed_map.get(inst["name"]))
                     else:
                         sonarr_sync.sync(
                             config, settings, sonarr_sync.automatic_episodes(config), kind="auto", coordinator=coord
@@ -9492,7 +9533,7 @@ def tmdb_episodes(tmdb_id: int) -> list[dict]:
     languages = dict.fromkeys(
         [
             show.get("original_language") or "en",
-            COUNTRY_LANGUAGE.get(_coord_settings(sonarr_sync.current_coordinator()).get("country", ""), "en"),
+            COUNTRY_LANGUAGE.get(sonarr_sync.current_coordinator().settings().get("country", ""), "en"),
             "en",
         ]
     )
@@ -9636,12 +9677,11 @@ def tvdb_titles(tvdb_id: int) -> dict[str, str]:
     shows its English titles whatever language is asked. Sonarr's own come in the series' language: English, unless set
     otherwise in Sonarr 5. Nothing found, or SkyHook unreachable: nothing, never worse than without."""
     coord = sonarr_sync.current_coordinator()
-    is_default = _is_default_coord(coord)
-    settings = _coord_settings(coord)
+    settings = coord.settings()
     language = TVDB_LANGUAGES.get(COUNTRY_LANGUAGE.get(settings.get("country", ""), ""))
     if not language:
         return {}
-    cache_path = TVDB_TITLES if is_default else coord.data_dir() / "tvdb_titles.json"
+    cache_path = coord.data_path("tvdb_titles.json")
     cache = read_json(cache_path, {})
     key = f"{tvdb_id}:{language}:skyhook"  # since the website stopped giving translations
     hit = cache.get(key)
@@ -10111,9 +10151,8 @@ def match_by_title(service_eps: list[dict], sonarr_eps: list[dict], tmdb_eps: li
 def list_titles(show: dict) -> list[dict]:
     """The series' titles on its service, with its profile, proxy and service options: nothing downloaded."""
     coord = sonarr_sync.current_coordinator()
-    is_default = _is_default_coord(coord)
-    cfg = read_config() if is_default else read_config(coord)
-    eng = _coord_engine(coord)
+    cfg = read_config()
+    eng = coord.engine
     params = sonarr_sync.serve_params(show, cfg, eng)
     return eng.catalogue.list_titles(show["service"], str(show["title"]), options=params).titles
 
@@ -10172,7 +10211,7 @@ def page_of_season(show: dict, name: str, aired: int) -> dict | None:
     series' own page, whose listing holds at least half of the season's aired episodes in one of its seasons."""
     try:
         params = sonarr_sync.sign_in_params(show, read_config())
-        found = sonarr_sync.ENGINE.catalogue.search(show["service"], name, options=params)
+        found = sonarr_sync.current_coordinator().engine.catalogue.search(show["service"], name, options=params)
     except EngineError as e:
         print(f"Search {show['service']} for {name!r}: {no_credentials(e)}", flush=True)
         return None
@@ -10814,8 +10853,7 @@ def keep_service_list(
     """The listing, each season's best quality there (season_qualities) and the seasons found on other services
     (seasons_elsewhere): a listing without them keeps the last ones for the same service and URL."""
     coord = sonarr_sync.current_coordinator()
-    is_default = _is_default_coord(coord)
-    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    lists_path = coord.data_path("service_lists.json")
     with service_lists_lock:
         lists = read_json(lists_path, {})
         now = datetime.now(timezone.utc).isoformat()
@@ -10854,7 +10892,7 @@ def keep_service_list(
         if started and started < (was or {}).get("probe_started", 0) <= time.time_ns():
             return None  # another probe began later and already saved its result
         multi = sonarr_sync.is_multi_source(show)
-        cfg = (_read_config_raw() if is_default else coord.config_store.read_copy()) if multi else None
+        cfg = _read_config_raw() if multi else None
         if expected_checked is not None and (
             not same_listing(was, show, config=cfg) or was.get("checked") != expected_checked
         ):
@@ -10943,8 +10981,7 @@ def _update_multi_service_list_source(
 ) -> None:
     """Refresh only ``single_show`` inside an existing combined multi-source ``service_lists.json`` entry."""
     coord = sonarr_sync.current_coordinator()
-    is_default = _is_default_coord(coord)
-    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    lists_path = coord.data_path("service_lists.json")
     ordered = sources.ordered_sources(saved_show, cfg)
     svc = str(single_show.get("service") or "").strip()
     ttl = str(single_show.get("title") or "").strip()
@@ -10997,9 +11034,7 @@ def title_matches(show: dict, ep: dict, *, inst: Mapping | None = None) -> dict:
     found = probe_series(show, ep["seriesId"], ep["series"]["title"], **inst_kw)
     if not inst and not show.get("page_of"):  # the page's list holds the main Sonarr's episode ids
         tvdb = ep["series"]["tvdbId"]
-        coord = sonarr_sync.current_coordinator()
-        is_default = _is_default_coord(coord)
-        cfg = _read_config_raw() if is_default else coord.config_store.read_copy()
+        cfg = _read_config_raw()
         saved_show = (cfg.get("series") or {}).get(tvdb)
         if sonarr_sync.is_multi_source(saved_show) and not sonarr_sync.is_multi_source(show):
             _update_multi_service_list_source(tvdb, saved_show, show, found, cfg)
@@ -11023,20 +11058,15 @@ def release_learned(tvdb: int, at: str, day: int, zone: str = "") -> bool:
     """A release time the sync learnt (release_learn) on the clock of `zone`, the series' zone when it read it: in the
     series' settings, as if typed on its page. Whether it wrote it."""
     coord = sonarr_sync.current_coordinator()
-    is_default = _is_default_coord(coord)
-    lock = CONFIG_LOCK if is_default else coord.config_store.lock
-    with lock:
-        config = read_config() if is_default else read_config(coord)
+    with coord.config_store.lock:
+        config = read_config()
         show = config["series"].get(tvdb)
         if not show or show.get("release_time") or str(show.get("release_zone") or "") != zone:
             return False  # gone, set meanwhile (never over one by hand), or another zone now: learnt on its clock
         show["release_time"] = at
         if day:
             show["release_day"] = day
-        if is_default:
-            write_config(config)
-        else:
-            coord.config_store.write(config, writer=write_atomic, serializer=_dump_config_preserving_comments)
+        write_config(config)
     return True
 
 
@@ -11100,12 +11130,12 @@ async def service_list(request):
     """The series' last check of what its service has, whatever its age (the page says it), for the service and
     URL it has now: the weekly refresh keeps it current."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     tvdb = request.match_info["tvdb"]
-    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    lists_path = coord.data_path("service_lists.json")
     lists = await asyncio.to_thread(read_json_cached, lists_path, {})
     hit = lists.get(tvdb)
-    cfg = _read_config_raw() if is_default else coord.config_store.read_copy()
+    with sonarr_sync.on_coordinator(coord):
+        cfg = _read_config_raw()
     show = (cfg.get("series") or {}).get(int(tvdb)) or {}
     return web.json_response(hit if same_listing(hit, show, config=cfg) else None)
 
@@ -11546,7 +11576,6 @@ async def start_service_check(_):
 
 async def probe(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     body = await json_object(request)
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
@@ -11555,7 +11584,8 @@ async def probe(request):
     # page found by the Sonarr list it sends. Set Up's Check names it by savedTvdbId alone: a tvdbId also keeps the
     # listing and searches the other services
     saved = body.get("tvdbId") or body.get("savedTvdbId")
-    config = read_config() if is_default else read_config(coord)
+    with sonarr_sync.on_coordinator(coord):
+        config = read_config()
     real_series(
         show,
         config["series"].get(int(saved)) if saved else None,
@@ -11590,19 +11620,12 @@ async def probe(request):
         **({"fallback": norm_fallback} if norm_fallback is not None else {}),
     }
     inst = None
-    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
-
-    def _run_scoped(fn, *args, **kwargs):
-        with sonarr_sync.on_coordinator(None if is_default else coord):
-            return fn(*args, **kwargs)
+    lists_path = coord.data_path("service_lists.json")
 
     try:
-        inst = sonarr_named(
-            str(body.get("sonarr") or ""),
-            **({} if is_default else {"coordinator": coord}),
-        )  # a series in another Sonarr only: its episodes there
-        inst_kw = {"inst": inst} if inst is not None else {}
-        if is_default:
+        with sonarr_sync.on_coordinator(coord):
+            inst = sonarr_named(str(body.get("sonarr") or ""), coordinator=coord)
+            inst_kw = {"inst": inst} if inst is not None else {}
             found = await _run_ui_sync(
                 lambda: probe_series(
                     show,
@@ -11612,41 +11635,21 @@ async def probe(request):
                     **inst_kw,
                 )
             )
-        else:
-            found = await _run_ui_sync(
-                _run_scoped,
-                lambda: probe_series(
-                    show,
-                    int(body.get("seriesId") or 0),
-                    str(body.get("title") or ""),
-                    True,
-                    **inst_kw,
-                ),
-            )
-        if body.get("tvdbId"):
-            if is_default:
+            saved_qualities = {}
+            if body.get("tvdbId"):
                 checked = await asyncio.to_thread(keep_service_list, int(body["tvdbId"]), show, found)
-            else:
-                checked = await asyncio.to_thread(_run_scoped, keep_service_list, int(body["tvdbId"]), show, found)
-            try:
                 elsewhere_series = {
                     "id": int(body.get("seriesId") or 0),
                     "title": str(body.get("title") or ""),
                 }
-                if is_default:
+                try:
                     found["elsewhere"] = await _run_ui_sync(
                         lambda: seasons_elsewhere(show, elsewhere_series, found, **inst_kw)
                     )
+                except (EngineError, requests.RequestException, ValueError) as err:
+                    found["elsewhere_error"] = no_credentials(err)
+                    found["elsewhere"] = read_json(lists_path, {}).get(str(body["tvdbId"]), {}).get("elsewhere", {})
                 else:
-                    found["elsewhere"] = await _run_ui_sync(
-                        _run_scoped,
-                        lambda: seasons_elsewhere(show, elsewhere_series, found, **inst_kw),
-                    )
-            except (EngineError, requests.RequestException, ValueError) as err:
-                found["elsewhere_error"] = no_credentials(err)
-                found["elsewhere"] = read_json(lists_path, {}).get(str(body["tvdbId"]), {}).get("elsewhere", {})
-            else:
-                if is_default:
                     await asyncio.to_thread(
                         keep_service_list,
                         int(body["tvdbId"]),
@@ -11655,21 +11658,9 @@ async def probe(request):
                         elsewhere=found["elsewhere"],
                         expected_checked=checked,
                     )
-                else:
-                    await asyncio.to_thread(
-                        _run_scoped,
-                        keep_service_list,
-                        int(body["tvdbId"]),
-                        show,
-                        found,
-                        elsewhere=found["elsewhere"],
-                        expected_checked=checked,
-                    )
-        saved_qualities = {}
-        if body.get("tvdbId"):
-            saved_hit = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
-            if same_listing(saved_hit, show):
-                saved_qualities = {k: saved_hit[k] for k in ("qualities", "qualities_checked") if k in saved_hit}
+                saved_hit = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
+                if same_listing(saved_hit, show):
+                    saved_qualities = {k: saved_hit[k] for k in ("qualities", "qualities_checked") if k in saved_hit}
         found.pop("_probe_started", None)
         return web.json_response({**found, **saved_qualities, "checked": datetime.now(timezone.utc).isoformat()})
     except EngineError as e:
@@ -11681,7 +11672,6 @@ async def probe(request):
 async def probe_qualities(request):
     """Best video and audio for listed seasons of a series, probing missing or refreshed seasons on demand."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     body = await json_object(request)
 
     def _int_field(val, name: str, *, min_value: int = 1) -> int:
@@ -11703,7 +11693,8 @@ async def probe_qualities(request):
     saved = (
         tvdb if tvdb is not None else (_int_field(raw_saved, "savedTvdbId") if raw_saved not in (None, "") else None)
     )
-    config = read_config() if is_default else read_config(coord)
+    with sonarr_sync.on_coordinator(coord):
+        config = read_config()
     if "show" in body and body["show"] is not None:
         if not isinstance(body["show"], dict):
             raise web.HTTPBadRequest(text="show must be a JSON object")
@@ -11763,11 +11754,8 @@ async def probe_qualities(request):
     raw_series_id = body.get("seriesId")
     req_series_id = _int_field(raw_series_id, "seriesId", min_value=0) if raw_series_id not in (None, "") else 0
     refresh = bool(body.get("refresh"))
-    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
-    inst = sonarr_named(
-        str(body.get("sonarr") or ""),
-        **({} if is_default else {"coordinator": coord}),
-    )
+    lists_path = coord.data_path("service_lists.json")
+    inst = sonarr_named(str(body.get("sonarr") or ""), coordinator=coord)
     if inst:
         show = sonarr_sync.instance_config(inst, {**config, "series": {0: show}})["series"][0]
 
@@ -11894,7 +11882,7 @@ async def probe_qualities(request):
         }
 
     def _run_scoped() -> dict:
-        with sonarr_sync.on_coordinator(None if is_default else coord):
+        with sonarr_sync.on_coordinator(coord):
             return _work()
 
     try:
@@ -11921,23 +11909,14 @@ async def release_seen(request):
 async def list_leftovers(request):
     """What waits in the downloads folder, with why: the last run of that episode says it."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-
-    def _leftovers():
-        with sonarr_sync.on_coordinator(None if is_default else coord):
-            return sonarr_sync.leftovers()
-
-    items = await asyncio.to_thread(sonarr_sync.leftovers if is_default else _leftovers)
-    config = read_config() if is_default else read_config(coord)
-    runs_dir = _coord_runs_dir(coord)
-    cards = (
-        await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
-        if runs_dir.exists()
-        else []
-    )
-    downloads = sonarr_sync.DOWNLOADS if is_default else coord.settings_snapshot().downloads
-    sonarrs_map = _coord_sonarrs(coord)
-    settings = _coord_settings(coord)
+    with sonarr_sync.on_coordinator(coord):
+        items = await asyncio.to_thread(sonarr_sync.leftovers)
+        config = read_config()
+        runs_dir = coord.runs_dir()
+        cards = await asyncio.to_thread(run_cards) if runs_dir.exists() else []
+    downloads = coord.downloads_dir()
+    sonarrs_map = coord.sonarrs()
+    settings = coord.settings()
     for item in items:
         last = next(
             (
@@ -11950,7 +11929,7 @@ async def list_leftovers(request):
             ),
             None,
         )
-        with sonarr_sync.on_coordinator(None if is_default else coord):
+        with sonarr_sync.on_coordinator(coord):
             sonarr_path = sonarr_sync.seen_by(
                 "sonarr_downloads",
                 downloads / item["folder"],
@@ -11971,14 +11950,13 @@ async def list_leftovers(request):
 
 async def leftover_action(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     body = await json_object(request)
     folder = str(body.get("folder") or "")
     delete = request.match_info["action"] == "delete"
 
     def act() -> bool:
         """False: a download uses the folder now (Sonarr emptied it, a new one started into it): left alone."""
-        with sonarr_sync.on_coordinator(None if is_default else coord):
+        with sonarr_sync.on_coordinator(coord):
             path = sonarr_sync.leftover_path(folder)
             with sonarr_sync.episode_lock(path) as mine:
                 if not mine:
@@ -12003,7 +11981,7 @@ async def leftover_action(request):
 
 async def push_key(request):
     coord = _coordinator(request)
-    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
+    push = coord.push()
     return web.json_response(
         {
             "key": await asyncio.to_thread(push.public_key),
@@ -12014,7 +11992,7 @@ async def push_key(request):
 
 async def push_status(request):
     coord = _coordinator(request)
-    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
+    push = coord.push()
     endpoint = str((await json_object(request)).get("endpoint") or "")
     subs = push.subscriptions()
     return web.json_response(
@@ -12027,23 +12005,23 @@ async def push_status(request):
 
 async def push_subscribe(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    push = sonarr_sync.PUSH if is_default else coord.push()
-    lock = CONFIG_LOCK if is_default else coord.config_store.lock
+    push = coord.push()
+    lock = coord.config_store.lock
     body = await json_object(request)
     sub = body.get("subscription") or {}
 
     def _subscribe() -> int:
         push.check(sub)  # it resolves the endpoint's name: outside the lock, so a slow resolver holds up no Save
         with lock:
-            auth = read_auth() if is_default else read_auth(coord)
+            auth = read_auth()
             if auth.get("password") and not signed_in(request, auth):
                 raise web.HTTPUnauthorized(text="Sign in required")
             push.add(sub, str(body.get("label") or ""))
             return len(push.subscriptions())
 
     try:
-        devices = await asyncio.to_thread(_subscribe)
+        with sonarr_sync.on_coordinator(coord):
+            devices = await asyncio.to_thread(_subscribe)
     except ValueError as e:
         raise web.HTTPBadRequest(text=no_credentials(e))
     except OSError as e:
@@ -12053,7 +12031,7 @@ async def push_subscribe(request):
 
 async def push_unsubscribe(request):
     coord = _coordinator(request)
-    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
+    push = coord.push()
     try:
         await asyncio.to_thread(
             push.unsubscribe,
@@ -12069,13 +12047,8 @@ async def push_unsubscribe(request):
 
 async def inbox(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-
-    def _read():
-        with sonarr_sync.on_coordinator(None if is_default else coord):
-            return sonarr_sync.read_inbox()
-
-    box = await asyncio.to_thread(sonarr_sync.read_inbox if is_default else _read)
+    with sonarr_sync.on_coordinator(coord):
+        box = await asyncio.to_thread(sonarr_sync.read_inbox)
     read_at = box.get("read_at") or ""
     return web.json_response(
         {
@@ -12088,7 +12061,6 @@ async def inbox(request):
 
 async def inbox_action(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     if request.match_info["action"] == "read":
         change = lambda box: box.update(read_at=datetime.now(timezone.utc).isoformat())
     else:  # clear
@@ -12109,21 +12081,14 @@ async def inbox_action(request):
                 )
             ]
 
-    if is_default:
+    with sonarr_sync.on_coordinator(coord):
         await asyncio.to_thread(sonarr_sync.change_inbox, change)
-    else:
-
-        def _mutate():
-            with sonarr_sync.on_coordinator(coord):
-                sonarr_sync.change_inbox(change)
-
-        await asyncio.to_thread(_mutate)
     return await inbox(request)
 
 
 async def push_test(request):
     coord = _coordinator(request)
-    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
+    push = coord.push()
     endpoint = str((await json_object(request)).get("endpoint") or "")
     sent = await asyncio.to_thread(
         push.send,
@@ -12141,10 +12106,12 @@ async def push_test(request):
 def last_attempts(ids: list[int], batch: str, instance: str, *, coordinator: JobCoordinator | None = None):
     """The cards of the episodes' last attempts in that Sonarr ("" the main one; its episode ids are its own),
     newest first: each episode's last one decides."""
-    if not _coord_runs_dir(coordinator).exists():
+    active = sonarr_sync.current_coordinator(coordinator)
+    if not active.runs_dir().exists():
         return
     seen = set()
-    disk_cards = cards_on_disk() if _is_default_coord(coordinator) else cards_on_disk(coordinator=coordinator)
+    with sonarr_sync.on_coordinator(active):
+        disk_cards = cards_on_disk()
     for card in disk_cards:
         episode = card.get("episodeId")
         if (
@@ -12206,21 +12173,16 @@ def retried_alike(
 ) -> tuple[dict | None, bool, str] | None:
     """The numbering, Replace anyway and audio language an API retry repeats: its episodes' own last attempts',
     None when they differ (episodes of different jobs: one's numbering can't stand for another's)."""
-    is_default = _is_default_coord(coordinator)
-    picks = [
-        (
-            retried_numbering([i], "", instance)
-            if is_default
-            else retried_numbering([i], "", instance, coordinator=coordinator),
-            retried_replace([i], "", instance)
-            if is_default
-            else retried_replace([i], "", instance, coordinator=coordinator),
-            retried_audio([i], "", instance)
-            if is_default
-            else retried_audio([i], "", instance, coordinator=coordinator),
-        )
-        for i in ids
-    ]
+    active = sonarr_sync.current_coordinator(coordinator)
+    with sonarr_sync.on_coordinator(active):
+        picks = [
+            (
+                retried_numbering([i], "", instance, coordinator=active),
+                retried_replace([i], "", instance, coordinator=active),
+                retried_audio([i], "", instance, coordinator=active),
+            )
+            for i in ids
+        ]
     return picks[0] if all(p == picks[0] for p in picks) else None
 
 
@@ -12266,41 +12228,30 @@ def _retried_groups(
     coordinator: JobCoordinator | None = None,
 ) -> list[_RetryGroup]:
     """Group retried episodes by their preserved (numbering, replace, audio, extra, service) settings."""
-    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
     grouped: dict[tuple[str, bool, str, str, str], _RetryGroup] = {}
-    for episode_id in ids:
-        ep_num = (
-            numbering
-            if numbering is not None
-            else (
-                retried_numbering([episode_id], batch, instance)
-                if is_default
-                else retried_numbering([episode_id], batch, instance, coordinator=coordinator)
+    with sonarr_sync.on_coordinator(active):
+        for episode_id in ids:
+            ep_num = (
+                numbering
+                if numbering is not None
+                else retried_numbering([episode_id], batch, instance, coordinator=active)
             )
-        )
-        ep_rep = replace or (
-            retried_replace([episode_id], batch, instance)
-            if is_default
-            else retried_replace([episode_id], batch, instance, coordinator=coordinator)
-        )
-        ep_aud = (
-            retried_audio([episode_id], batch, instance)
-            if is_default
-            else retried_audio([episode_id], batch, instance, coordinator=coordinator)
-        )
-        prev_extra, prev_service = _previous_item_extra_and_service(previous, episode_id, instance)
-        ep_extra = extra if extra is not None else prev_extra
-        ep_svc = service if service else prev_service
-        key = (
-            json.dumps(ep_num, sort_keys=True),
-            ep_rep,
-            ep_aud,
-            json.dumps(ep_extra, sort_keys=True),
-            ep_svc,
-        )
-        if key not in grouped:
-            grouped[key] = ([], ep_num, ep_rep, ep_aud, ep_extra, ep_svc)
-        grouped[key][0].append(episode_id)
+            ep_rep = replace or retried_replace([episode_id], batch, instance, coordinator=active)
+            ep_aud = retried_audio([episode_id], batch, instance, coordinator=active)
+            prev_extra, prev_service = _previous_item_extra_and_service(previous, episode_id, instance)
+            ep_extra = extra if extra is not None else prev_extra
+            ep_svc = service if service else prev_service
+            key = (
+                json.dumps(ep_num, sort_keys=True),
+                ep_rep,
+                ep_aud,
+                json.dumps(ep_extra, sort_keys=True),
+                ep_svc,
+            )
+            if key not in grouped:
+                grouped[key] = ([], ep_num, ep_rep, ep_aud, ep_extra, ep_svc)
+            grouped[key][0].append(episode_id)
     return list(grouped.values())
 
 
@@ -12347,8 +12298,7 @@ def _cdm_check_engine(
     coordinator: JobCoordinator | None = None,
 ) -> tuple[bool, object]:
     """Return ``(routed_to_worker, engine)`` for admission-time CDM validation of ``service``."""
-    coord = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
-    assert coord is not None
+    coord = sonarr_sync.current_coordinator(coordinator)
     worker_name = sonarr_sync.configured_worker_for_service(service, config, coordinator=coord)
     if worker_name:
         raw_workers = (
@@ -12356,20 +12306,15 @@ def _cdm_check_engine(
             if isinstance(config, Mapping) and isinstance(config.get("settings"), Mapping)
             else None
         )
-        worker_map = (
-            {
-                str(w.get("name") or "").strip(): dict(w)
-                for w in raw_workers
-                if isinstance(w, Mapping) and str(w.get("name") or "").strip()
-            }
+        cfg = (
+            coord.worker_config(worker_name, workers=raw_workers)
             if isinstance(raw_workers, list)
-            else sonarr_sync._worker_configs(coord)
+            else coord.worker_config(worker_name)
         )
-        cfg = sonarr_sync._find_worker_config(worker_name, worker_map)
         if cfg is not None and cfg.get("enabled") is not False:
-            return True, coord.worker_engine(worker_name, worker_cfg=cfg)
+            return True, coord.resolve_engine(worker_name, worker_cfg=cfg)
         return True, None
-    return False, _coord_engine(coordinator)
+    return False, coord.engine
 
 
 def cdm_refusal(
@@ -12381,8 +12326,9 @@ def cdm_refusal(
 ) -> str:
     """Why these episodes can't be downloaded: a service among theirs has no CDM at all. Sonarr is asked
     which series they belong to only when a series' service lacks one."""
-    is_default = _is_default_coord(coordinator)
-    config = read_config() if is_default else read_config(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
+    with sonarr_sync.on_coordinator(active):
+        config = read_config()
     shows: dict = {}
     for tvdb, raw_show in config["series"].items():
         if sonarr_sync.is_multi_source(raw_show):
@@ -12413,21 +12359,18 @@ def cdm_refusal(
     if target:
         services.add(target)
     lacking: dict[str, str] = {}
-    for svc in services:
-        routed, target_eng = _cdm_check_engine(svc, config, coordinator=coordinator)
-        if routed and target_eng is None:
-            continue
-        why = (
-            sonarr_sync.no_cdm(svc, config, engine=target_eng)
-            if (routed or not is_default)
-            else sonarr_sync.no_cdm(svc, config)
-        )
-        if why:
-            lacking[svc] = why
+    with sonarr_sync.on_coordinator(active):
+        for svc in services:
+            routed, target_eng = _cdm_check_engine(svc, config, coordinator=active)
+            if routed and target_eng is None:
+                continue
+            why = sonarr_sync.no_cdm(svc, config, engine=target_eng) if routed else sonarr_sync.no_cdm(svc, config)
+            if why:
+                lacking[svc] = why
     if not lacking:
         return ""
     try:
-        with sonarr_sync.on_coordinator(None if is_default else coordinator):
+        with sonarr_sync.on_coordinator(active):
             inst_kw = {"inst": inst} if inst is not None else {}
             episodes = sonarr_sync.chosen_episodes(ids, **inst_kw)
     except sonarr.SONARR_ERRORS as e:
@@ -12530,7 +12473,7 @@ def admit_download(
     check_new_job: Callable[[], None] | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> jobs.AdmissionResult:
-    active = coordinator or sonarr_sync.COORDINATOR
+    active = sonarr_sync.current_coordinator(coordinator)
     return active.admit_download(
         request,
         candidate,
@@ -12550,26 +12493,18 @@ def start_admitted_direct_download(
     reserved_slot: StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> bool:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     try:
         start_kw = {"reservation": reserved_slot} if reserved_slot is not None else {}
-        thread = (
-            sonarr_sync.start_direct_worker(result.job_id, **start_kw)
-            if is_default
-            else sonarr_sync.start_direct_worker(result.job_id, coordinator=active, **start_kw)
-        )
+        thread = sonarr_sync.start_direct_worker(result.job_id, coordinator=active, **start_kw)
         if thread is not None:
             active.track_sync_thread(thread)
-            if is_default and COORDINATOR is not active:
-                COORDINATOR.track_sync_thread(thread)
         return thread is not None
     finally:
         if reserved_slot is not None:
             reserved_slot.release()
         else:
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
+            active.release_reserved_start(result.job_id)
 
 
 def start_admitted_download(
@@ -12579,21 +12514,19 @@ def start_admitted_download(
     coordinator: JobCoordinator | None = None,
     **options,
 ) -> None:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    coord_kw = {} if is_default else {"coordinator": active}
+    active = sonarr_sync.current_coordinator(coordinator)
     thread = None
     try:
-        if options.get("kind") == "audio_add":
-            thread = add_audio_soon(ids, options["audio"], batch=result.job_id, **coord_kw)
-        else:
-            thread = run_sync(ids, batch=result.job_id, **options, **coord_kw)
+        with sonarr_sync.on_coordinator(active):
+            if options.get("kind") == "audio_add":
+                thread = add_audio_soon(ids, options["audio"], batch=result.job_id)
+            else:
+                thread = run_sync(ids, batch=result.job_id, **options)
         if isinstance(thread, jobs.Refused):
             raise admission_refusal(thread)
     finally:
         if not isinstance(thread, threading.Thread):
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
+            active.release_reserved_start(result.job_id)
 
 
 def start_admitted_retry_groups(
@@ -12605,42 +12538,39 @@ def start_admitted_retry_groups(
     service: str = "",
     coordinator: JobCoordinator | None = None,
 ) -> None:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    coord_kw = {} if is_default else {"coordinator": active}
+    active = sonarr_sync.current_coordinator(coordinator)
     previous: threading.Thread | None = None
     any_started = False
     try:
-        for g_ids, g_num, g_rep, g_aud, g_extra, g_svc in groups:
-            after_kw = {"after": previous} if previous is not None else {}
-            eff_extra = g_extra if g_extra is not None else extra
-            eff_svc = g_svc or service
-            extra_kw = {"extra": eff_extra} if eff_extra is not None else {}
-            service_kw = {"service": eff_svc} if eff_svc else {}
-            started = run_sync(
-                g_ids,
-                replace=g_rep,
-                kind="retry",
-                numbering=g_num,
-                batch=result.job_id,
-                sonarr=sonarr,
-                audio=g_aud,
-                **extra_kw,
-                **service_kw,
-                **after_kw,
-                **coord_kw,
-            )
-            if isinstance(started, jobs.Refused):
-                raise admission_refusal(started)
-            if isinstance(started, threading.Thread):
-                any_started = True
-                previous = started
-            else:
-                previous = None
+        with sonarr_sync.on_coordinator(active):
+            for g_ids, g_num, g_rep, g_aud, g_extra, g_svc in groups:
+                after_kw = {"after": previous} if previous is not None else {}
+                eff_extra = g_extra if g_extra is not None else extra
+                eff_svc = g_svc or service
+                extra_kw = {"extra": eff_extra} if eff_extra is not None else {}
+                service_kw = {"service": eff_svc} if eff_svc else {}
+                started = run_sync(
+                    g_ids,
+                    replace=g_rep,
+                    kind="retry",
+                    numbering=g_num,
+                    batch=result.job_id,
+                    sonarr=sonarr,
+                    audio=g_aud,
+                    **extra_kw,
+                    **service_kw,
+                    **after_kw,
+                )
+                if isinstance(started, jobs.Refused):
+                    raise admission_refusal(started)
+                if isinstance(started, threading.Thread):
+                    any_started = True
+                    previous = started
+                else:
+                    previous = None
     finally:
         if not any_started:
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(result.job_id)
+            active.release_reserved_start(result.job_id)
 
 
 async def request_admission(
@@ -12654,10 +12584,9 @@ async def request_admission(
     retry_groups: list[_RetryGroup] | None = None,
     **options,
 ) -> jobs.AdmissionResult:
-    is_default = _is_default_coord(coordinator)
-    coord_kw = {} if is_default else {"coordinator": coordinator}
+    active = sonarr_sync.current_coordinator(coordinator)
     launch = (
-        functools.partial(start_admitted_direct_download, **coord_kw)
+        functools.partial(start_admitted_direct_download, coordinator=active)
         if normalized.direct
         else functools.partial(
             start_admitted_retry_groups,
@@ -12665,10 +12594,10 @@ async def request_admission(
             sonarr=str(options.get("sonarr") or ""),
             extra=options.get("extra"),
             service=str(options.get("service") or ""),
-            **coord_kw,
+            coordinator=active,
         )
         if retry_groups
-        else functools.partial(start_admitted_download, ids=ids, **coord_kw, **options)
+        else functools.partial(start_admitted_download, ids=ids, coordinator=active, **options)
     )
     started_at = datetime.now(timezone.utc)
     candidate = batch or jobs.generate_job_id(started_at)
@@ -12685,7 +12614,7 @@ async def request_admission(
                 deadline=deadline,
                 cancel_event=cancelled,
                 check_new_job=check_new_job,
-                **coord_kw,
+                coordinator=active,
             ),
             timeout=ADMISSION_TIMEOUT,
         )
@@ -12714,8 +12643,9 @@ async def request_admission(
 
 
 async def run_sync_http(ids: list[int], *, coordinator: JobCoordinator | None = None, **options) -> None:
-    coord_kw = {} if _is_default_coord(coordinator) else {"coordinator": coordinator}
-    result = await _run_ui_sync(run_sync, ids, **options, **coord_kw)
+    active = sonarr_sync.current_coordinator(coordinator)
+    with sonarr_sync.on_coordinator(active):
+        result = await _run_ui_sync(run_sync, ids, **options)
     if isinstance(result, jobs.Refused):
         raise admission_refusal(result)
 
@@ -12743,26 +12673,21 @@ async def admit_v1_download(
     coordinator: JobCoordinator | None = None,
     **options,
 ) -> dict[str, str]:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    coord_kw = {} if is_default else {"coordinator": active}
+    active = sonarr_sync.current_coordinator(coordinator)
     normalized = v1_download_request(ids, options)
     try:
-        store = await asyncio.to_thread(sonarr_sync.job_store if is_default else active.job_store)
-        await asyncio.to_thread(
-            sonarr_sync.ensure_durable_store_migrated if is_default else active.ensure_migrated,
-            store,
-        )
+        store = await asyncio.to_thread(active.job_store)
+        await asyncio.to_thread(active.ensure_migrated, store)
         if run_sync is _durable_run_sync:
             result = await request_admission(
-                store, normalized, "", ids, check_new_job=check_new_job, **coord_kw, **options
+                store, normalized, "", ids, check_new_job=check_new_job, coordinator=active, **options
             )
         else:
             result = await asyncio.to_thread(store.check_admission, normalized)
             if result is None:
-                await _run_ui_sync(check_new_job)
-                result = await _run_ui_sync(run_sync, ids, **options, **coord_kw)
+                with sonarr_sync.on_coordinator(active):
+                    await _run_ui_sync(check_new_job)
+                    result = await _run_ui_sync(run_sync, ids, **options)
     except jobs.LegacyQueueConversionError:
         raise admission_refusal(jobs.ADMISSION_MIGRATION_REFUSAL) from None
     except jobs.JobStoreError:
@@ -12783,10 +12708,7 @@ def admit_v1_grouped_downloads(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> dict:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    coord_kw = {} if is_default else {"coordinator": active}
+    active = sonarr_sync.current_coordinator(coordinator)
     if audio_add is not None and add_audio_soon is _durable_add_audio_soon:
         ids, audio = audio_add
         groups = [*groups, (ids, {"kind": "audio_add", "audio": audio})]
@@ -12856,9 +12778,9 @@ def admit_v1_grouped_downloads(
         pending.update(slots)
 
     try:
-        store = _coord_store(active) if requests else None
+        store = active.job_store() if requests else None
         if store is not None:
-            snapshot = sonarr_sync.ensure_durable_store_migrated(store) if is_default else active.ensure_migrated(store)
+            snapshot = active.ensure_migrated(store)
             results.extend(result for result in check(snapshot) if result is not None)
         if audio_add or len(results) != len(requests):
             try:
@@ -12873,16 +12795,17 @@ def admit_v1_grouped_downloads(
         for (ids, options), result in zip(groups, results):
             if isinstance(result, jobs.Added):
                 pending.remove(result.job_id)
-                start_admitted_download(result, ids, **coord_kw, **options)
+                start_admitted_download(result, ids, coordinator=active, **options)
         if audio_add is not None and audio_batch is not None:
-            add_audio_soon(*audio_add, batch=audio_batch, **coord_kw)
+            with sonarr_sync.on_coordinator(active):
+                add_audio_soon(*audio_add, batch=audio_batch)
     except jobs.LegacyQueueConversionError:
         raise admission_refusal(jobs.ADMISSION_MIGRATION_REFUSAL) from None
     except jobs.JobStoreError:
         raise admission_refusal(jobs.ADMISSION_PERSISTENCE_FAILURE) from None
     finally:
         for job_id in pending:
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(job_id)
+            active.release_reserved_start(job_id)
 
     if len(results) <= 1:
         return {"outcome": results[0].outcome, "job_id": results[0].job_id} if results else {}
@@ -12900,8 +12823,7 @@ async def admit_v1_audio_groups(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> dict:
-    is_default = _is_default_coord(coordinator)
-    coord_kw = {} if is_default else {"coordinator": coordinator}
+    active = sonarr_sync.current_coordinator(coordinator)
     durable = run_sync is _durable_run_sync and add_audio_soon is _durable_add_audio_soon
     if audio_add or (len(groups) > 1 and run_sync is _durable_run_sync):
         cancelled = threading.Event()
@@ -12914,7 +12836,7 @@ async def admit_v1_audio_groups(
                 deadline,
                 cancelled,
                 audio_add,
-                **coord_kw,
+                coordinator=active,
             )
         )
         try:
@@ -12928,7 +12850,7 @@ async def admit_v1_audio_groups(
                 await operation
             raise
         return result if durable else {}
-    results = [await admit_v1_download(ids, check_new_job, **coord_kw, **options) for ids, options in groups]
+    results = [await admit_v1_download(ids, check_new_job, coordinator=active, **options) for ids, options in groups]
     return results[0] if len(results) == 1 else {}
 
 
@@ -13065,15 +12987,16 @@ def direct_request(body: dict, *, coordinator: JobCoordinator | None = None) -> 
         ):
             raise web.HTTPBadRequest(text="Invalid direct item")
         items.append(jobs.DirectItemRequest(identifier, selector, label))
+    active = sonarr_sync.current_coordinator(coordinator)
     try:
         selected = jobs.DirectDownloadRequest(service, title, tuple(items), output_dir=body.get("outputDir"))
-        normalized = selected.to_normalized_request(_coord_downloads_dir(coordinator))
+        normalized = selected.to_normalized_request(active.downloads_dir())
     except jobs.DirectRequestValidationError as error:
         raise web.HTTPBadRequest(text=str(error)) from error
     dl = direct_options(body.get("options", {}), options.dl_specs())
     if "--server" in dl and dl.get("--remote") is not True:
         raise web.HTTPBadRequest(text="--server requires --remote")
-    eng = _coord_engine(coordinator)
+    eng = active.engine
     if dl.get("--remote") is True:
         configured = list(eng.system.config().remote_services)
         target = dl.get("--server") or (configured[0] if len(configured) == 1 else None)
@@ -13110,37 +13033,31 @@ def direct_request(body: dict, *, coordinator: JobCoordinator | None = None) -> 
 
 
 def check_direct_job(request: jobs.NormalizedJobRequest, *, coordinator: JobCoordinator | None = None) -> None:
-    is_default = _is_default_coord(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
     dl = request.effective_options["options"]
-    if request.service and isinstance(dl, Mapping) and "--cdm" not in dl and dl.get("--remote") is not True:
-        cfg = read_config() if is_default else read_config(coordinator)
-        routed, target_eng = _cdm_check_engine(request.service, cfg, coordinator=coordinator)
-        if not routed or target_eng is not None:
-            why = (
-                sonarr_sync.no_cdm(request.service, engine=target_eng)
-                if (routed or not is_default)
-                else sonarr_sync.no_cdm(request.service)
-            )
-            if why:
-                raise web.HTTPBadRequest(text=why)
-    why = (
-        still_on_serve([], direct=request)
-        if is_default
-        else still_on_serve([], direct=request, coordinator=coordinator)
-    )
+    with sonarr_sync.on_coordinator(active):
+        if request.service and isinstance(dl, Mapping) and "--cdm" not in dl and dl.get("--remote") is not True:
+            cfg = read_config()
+            routed, target_eng = _cdm_check_engine(request.service, cfg, coordinator=active)
+            if not routed or target_eng is not None:
+                why = (
+                    sonarr_sync.no_cdm(request.service, engine=target_eng)
+                    if routed
+                    else sonarr_sync.no_cdm(request.service)
+                )
+                if why:
+                    raise web.HTTPBadRequest(text=why)
+        why = still_on_serve([], direct=request)
     if why:
         raise web.HTTPConflict(text=why)
 
 
 def direct_retry(body: dict, *, coordinator: JobCoordinator | None = None) -> jobs.Added | jobs.AlreadyQueued:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    coord_kw = {} if is_default else {"coordinator": active}
+    active = sonarr_sync.current_coordinator(coordinator)
     batch = body.get("batch")
     if body.keys() - {"batch", "retry", "itemIds"} or not isinstance(batch, str) or not BATCH_ID.fullmatch(batch):
         raise web.HTTPBadRequest(text="Invalid direct retry")
-    store = _coord_store(active)
+    store = active.job_store()
     record = store.get_job(batch)
     if not record or not record.request.direct:
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
@@ -13160,44 +13077,38 @@ def direct_retry(body: dict, *, coordinator: JobCoordinator | None = None) -> jo
     normalized = dataclasses.replace(record.request, items=tuple(c.request for c in children))
     if jobs.activity_retry_duplicate(record, normalized):
         return jobs.AlreadyQueued(batch)
-    check_direct_job(normalized, **coord_kw)
-    staged = stage_activity_retry(store, batch, normalized, **coord_kw)
+    check_direct_job(normalized, coordinator=active)
+    staged = stage_activity_retry(store, batch, normalized, coordinator=active)
     if isinstance(staged, jobs.AlreadyQueued):
         return staged
     reserved, before, updated = staged
     added = jobs.Added(batch)
     try:
-        start_admitted_direct_download(added, **coord_kw)
+        start_admitted_direct_download(added, coordinator=active)
     except Exception:
-        rollback_activity_retry(store, before, updated, {i.id for i in normalized.items}, **coord_kw)
+        rollback_activity_retry(store, before, updated, {i.id for i in normalized.items}, coordinator=active)
         raise
     finally:
         if reserved:
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
+            active.release_reserved_start(batch)
     return added
 
 
 async def direct_download(body: dict, *, coordinator: JobCoordinator | None = None) -> web.Response:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    coord_kw = {} if is_default else {"coordinator": active}
+    active = sonarr_sync.current_coordinator(coordinator)
     if body.get("retry") is True:
-        result = await _run_ui_sync(direct_retry, body, **coord_kw)
+        result = await _run_ui_sync(direct_retry, body, coordinator=active)
     else:
-        normalized = await _run_ui_sync(direct_request, body, **coord_kw)
-        store = await asyncio.to_thread(sonarr_sync.job_store if is_default else active.job_store)
-        await asyncio.to_thread(
-            sonarr_sync.ensure_durable_store_migrated if is_default else active.ensure_migrated,
-            store,
-        )
+        normalized = await _run_ui_sync(direct_request, body, coordinator=active)
+        store = await asyncio.to_thread(active.job_store)
+        await asyncio.to_thread(active.ensure_migrated, store)
         result = await request_admission(
             store,
             normalized,
             "",
             [],
-            check_new_job=functools.partial(check_direct_job, normalized, **coord_kw),
-            **coord_kw,
+            check_new_job=functools.partial(check_direct_job, normalized, coordinator=active),
+            coordinator=active,
         )
     if isinstance(result, jobs.Refused):
         raise admission_refusal(result)
@@ -13343,12 +13254,10 @@ async def _download(request):
 
 
 async def _submit_download(coord: JobCoordinator, body: dict):
-    is_default = _is_default_coord(coord)
-    coord_kw = {} if is_default else {"coordinator": coord}
     if DIRECT_ONLY_KEYS.intersection(body) and SONARR_KEYS.intersection(body):
         raise web.HTTPBadRequest(text="Choose a direct or a Sonarr download")
     if not SONARR_KEYS.intersection(body) and (DIRECT_KEYS.intersection(body) or body.get("retry") is True):
-        return await direct_download(body, **coord_kw)
+        return await direct_download(body, coordinator=coord)
     ids = body.get("episodeIds")
     if not isinstance(ids, list) or not ids or not all(type(i) is int and i > 0 for i in ids):
         raise web.HTTPBadRequest(text="Pick at least one episode")
@@ -13393,9 +13302,7 @@ async def _submit_download(coord: JobCoordinator, body: dict):
     if isinstance(raw_options, dict) or isinstance(
         raw_service_options, dict
     ):  # Retry with options: this download's own
-        known = await _run_ui_sync(
-            (lambda: known_services()) if is_default else (lambda: _known_services_for_coord(coord))
-        )
+        known = await _known_services_async(None, coord)
         checked_options = check_options(real_options(raw_options or {}, {}), options.dl_specs(), "this download")
         if bypass_ladder and not checked_options:
             raise web.HTTPBadRequest(text="bypass_ladder requires explicit options")
@@ -13409,15 +13316,12 @@ async def _submit_download(coord: JobCoordinator, body: dict):
             ),
             **({"bypass_ladder": True} if bypass_ladder else {}),
         }
-    store = await asyncio.to_thread(sonarr_sync.job_store if is_default else coord.job_store)
-    await asyncio.to_thread(
-        sonarr_sync.ensure_durable_store_migrated if is_default else coord.ensure_migrated,
-        store,
-    )
+    store = await asyncio.to_thread(coord.job_store)
+    await asyncio.to_thread(coord.ensure_migrated, store)
     previous = await asyncio.to_thread(store.get_job, batch) if batch else None
     if previous and previous.request.direct:
         raise web.HTTPBadRequest(text="Use itemIds to retry a direct download")
-    inst = sonarr_named(sonarr_name, **coord_kw)
+    inst = sonarr_named(sonarr_name, coordinator=coord)
     found_for = body.get("episodeFileIds", {})  # Replace from upgrade finds: the file each was checked against (#535)
     if not isinstance(found_for, dict) or not all(
         k.isascii() and k.isdigit() and len(k) < 16 and type(v) is int and v > 0 for k, v in found_for.items()
@@ -13434,21 +13338,22 @@ async def _submit_download(coord: JobCoordinator, body: dict):
             )
         )
         inst_kw = {"inst": inst} if inst is not None and accepts_inst else {}
-        if retry_groups is not None and cdm_refusal is _CDM_REFUSAL_IMPL:
-            for g_ids, _, _, _, _, g_svc in retry_groups:
-                cdm_kw = {**coord_kw, **inst_kw, **({"target_service": g_svc} if g_svc else {})}
-                if why := cdm_refusal(g_ids, **cdm_kw):
+        with sonarr_sync.on_coordinator(coord):
+            if retry_groups is not None and cdm_refusal is _CDM_REFUSAL_IMPL:
+                for g_ids, _, _, _, _, g_svc in retry_groups:
+                    cdm_kw = {**inst_kw, **({"target_service": g_svc} if g_svc else {})}
+                    if why := cdm_refusal(g_ids, **cdm_kw):
+                        raise web.HTTPBadRequest(text=why)
+            else:
+                cdm_kw = (
+                    {**inst_kw, **({"target_service": target_service} if target_service else {})}
+                    if cdm_refusal is _CDM_REFUSAL_IMPL
+                    else dict(inst_kw)
+                )
+                if why := cdm_refusal(ids, **cdm_kw):
                     raise web.HTTPBadRequest(text=why)
-        else:
-            cdm_kw = (
-                {**coord_kw, **inst_kw, **({"target_service": target_service} if target_service else {})}
-                if cdm_refusal is _CDM_REFUSAL_IMPL
-                else {**coord_kw, **inst_kw}
-            )
-            if why := cdm_refusal(ids, **cdm_kw):
-                raise web.HTTPBadRequest(text=why)
-        if why := still_on_serve(ids, sonarr_name, **coord_kw):
-            raise web.HTTPConflict(text=why)
+            if why := still_on_serve(ids, sonarr_name):
+                raise web.HTTPConflict(text=why)
 
     retry = body.get("retry") is True
     retry_groups: list[_RetryGroup] | None = None
@@ -13464,7 +13369,7 @@ async def _submit_download(coord: JobCoordinator, body: dict):
             previous=previous,
             extra=extra,
             service=target_service,
-            **coord_kw,
+            coordinator=coord,
         )
         if len(groups) > 1:
             retry_groups = groups
@@ -13498,7 +13403,7 @@ async def _submit_download(coord: JobCoordinator, body: dict):
         try:
 
             def _check_file_changed() -> str:
-                with sonarr_sync.on_coordinator(None if is_default else coord):
+                with sonarr_sync.on_coordinator(coord):
                     inst_kw = {"inst": inst} if inst is not None else {}
                     return file_changed(found_for, **inst_kw)
 
@@ -13523,7 +13428,7 @@ async def _submit_download(coord: JobCoordinator, body: dict):
                 audio,
                 extra,
                 service=target_service,
-                coordinator=coord if not is_default else None,
+                coordinator=coord,
                 retry_groups=retry_groups,
             )
         )
@@ -13547,16 +13452,11 @@ async def _submit_download(coord: JobCoordinator, body: dict):
         **({"extra": extra} if extra is not None else {}),
         **({"service": target_service} if target_service else {}),
         retry_groups=retry_groups,
-        **coord_kw,
+        coordinator=coord,
     )
     if isinstance(result, jobs.Refused):
         raise admission_refusal(result)
     return web.json_response({"running": True, "outcome": result.outcome, "job_id": result.job_id})
-
-
-def _known_services_for_coord(coord: JobCoordinator) -> dict | None:
-    with sonarr_sync.on_coordinator(coord):
-        return known_services()
 
 
 async def retry_download(
@@ -13574,11 +13474,8 @@ async def retry_download(
     coordinator: JobCoordinator | None = None,
     retry_groups: list[_RetryGroup] | None = None,
 ) -> web.Response:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    coord_kw = {} if is_default else {"coordinator": active}
-    staged = await asyncio.to_thread(stage_activity_retry, store, batch, normalized, **coord_kw)
+    active = sonarr_sync.current_coordinator(coordinator)
+    staged = await asyncio.to_thread(stage_activity_retry, store, batch, normalized, coordinator=active)
     if isinstance(staged, jobs.AlreadyQueued):
         return web.json_response({"running": True, "outcome": staged.outcome, "job_id": batch})
     reserved, before, updated = staged
@@ -13586,7 +13483,7 @@ async def retry_download(
     try:
         if retry_groups:
             if not reserved:
-                reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
+                reserved = await asyncio.to_thread(reserve_activity_retry, batch, coordinator=active)
             reserved = False
             await _run_ui_sync(
                 start_admitted_retry_groups,
@@ -13595,22 +13492,19 @@ async def retry_download(
                 sonarr=sonarr_name,
                 extra=extra,
                 service=service,
-                **coord_kw,
+                coordinator=active,
             )
         else:
             remaining = []
-            for i in reversed(ids):
-                if (
-                    extra is None
-                    and not service
-                    and await join_job(batch, i, replace, sonarr_name, first=True, **coord_kw)
-                ):
-                    unstarted.discard(jobs.episode_item(sonarr_name or None, i).id)
-                else:
-                    remaining.append(i)
+            with sonarr_sync.on_coordinator(active):
+                for i in reversed(ids):
+                    if extra is None and not service and await join_job(batch, i, replace, sonarr_name, first=True):
+                        unstarted.discard(jobs.episode_item(sonarr_name or None, i).id)
+                    else:
+                        remaining.append(i)
             if remaining:
                 if not reserved:
-                    reserved = await asyncio.to_thread(reserve_activity_retry, batch, **coord_kw)
+                    reserved = await asyncio.to_thread(reserve_activity_retry, batch, coordinator=active)
                 reserved = False
                 await _run_ui_sync(
                     start_admitted_download,
@@ -13623,26 +13517,23 @@ async def retry_download(
                     audio=audio,
                     **({"extra": extra} if extra is not None else {}),
                     **({"service": service} if service else {}),
-                    **coord_kw,
+                    coordinator=active,
                 )
     except Exception:
-        await asyncio.to_thread(rollback_activity_retry, store, before, updated, unstarted, **coord_kw)
+        await asyncio.to_thread(rollback_activity_retry, store, before, updated, unstarted, coordinator=active)
         raise
     finally:
         if reserved:
-            (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
+            active.release_reserved_start(batch)
     return web.json_response({"running": True, "outcome": "added", "job_id": batch})
 
 
 def reserve_activity_retry(batch: str, *, coordinator: JobCoordinator | None = None) -> bool:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     with active.jobs_lock:
         if batch in active.running_jobs:
             return False
-        reserve = sonarr_sync.reserve_start if is_default else active.reserve_start
-        if not reserve(batch, _capacity_limit_for(active)):
+        if not active.reserve_start(batch, _capacity_limit_for(active)):
             raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
         return True
 
@@ -13654,16 +13545,13 @@ def stage_activity_retry(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> tuple[bool, jobs.DownstreamJob, jobs.DownstreamJob] | jobs.AlreadyQueued:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     reserved = False
 
     def reserve() -> None:
         nonlocal reserved
         if batch not in active.running_jobs:
-            res = sonarr_sync.reserve_start if is_default else active.reserve_start
-            if not res(batch, _capacity_limit_for(active)):
+            if not active.reserve_start(batch, _capacity_limit_for(active)):
                 raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
             reserved = True
 
@@ -13672,7 +13560,7 @@ def stage_activity_retry(
             staged = store.stage_activity_retry(batch, normalized, reserve=reserve)
         except Exception as error:
             if reserved:
-                (sonarr_sync.release_reserved_start if is_default else active.release_reserved_start)(batch)
+                active.release_reserved_start(batch)
             if not isinstance(error, jobs.JobStoreError) or not isinstance(error.__cause__, ValueError):
                 raise
             raise admission_refusal(
@@ -13700,9 +13588,7 @@ def rollback_activity_retry(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> None:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
+    active = sonarr_sync.current_coordinator(coordinator)
     with active.jobs_lock:
         restored = store.rollback_activity_retry(before, staged, item_ids)
         if restored is not None and restored.state in jobs.TERMINAL_JOB_STATES:
@@ -15082,13 +14968,12 @@ async def missing(request):
     if days and not (days.isascii() and days.isdigit()):
         raise web.HTTPBadRequest(text="days is a number of days")
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    inst = sonarr_named(request.query.get("sonarr", ""), coordinator=None if is_default else coord)
+    inst = sonarr_named(request.query.get("sonarr", ""), coordinator=coord)
     try:
         days_arg = int(days) if days else None
         inst_kw = {"inst": inst} if inst is not None else {}
-        coord_kw = {} if is_default else {"coordinator": coord}
-        items = await asyncio.to_thread(lambda: missing_of_managed(days_arg, **inst_kw, **coord_kw))
+        with sonarr_sync.on_coordinator(coord):
+            items = await asyncio.to_thread(lambda: missing_of_managed(days_arg, **inst_kw))
     except sonarr.SONARR_ERRORS as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else ""))
     return web.json_response({"items": items})
@@ -15302,21 +15187,17 @@ async def run_diagnostic(request):
     )
 
 
-cards_read: tuple[int, list[dict]] = (0, [])
-
-
 def cards_on_disk(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     """Every card in the history, newest first. Read again only once the folder changed (each card is
     written whole and renamed in, which changes it), and always within 2 s of a change: a coarse clock
     may not tell two saves apart. The page and the job terminal ask for them every few seconds."""
-    global cards_read
-    is_default = _is_default_coord(coordinator)
-    runs_dir = _coord_runs_dir(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
+    runs_dir = active.runs_dir()
     try:
         stamp = runs_dir.stat().st_mtime_ns
     except FileNotFoundError:
         return []
-    cached = cards_read if is_default else coordinator._cards_cache  # type: ignore[union-attr]
+    cached = active._cards_cache
     if stamp != cached[0] or time.time_ns() - stamp < 2_000_000_000:
         cards = []
         for path in sorted(runs_dir.glob("*.json"), reverse=True):
@@ -15326,11 +15207,7 @@ def cards_on_disk(*, coordinator: JobCoordinator | None = None) -> list[dict]:
                     cards.append(parsed)
             except (OSError, ValueError):
                 continue  # gone meanwhile
-        updated = (stamp, cards)
-        if is_default:
-            cards_read = updated
-        else:
-            coordinator._cards_cache = updated  # type: ignore[union-attr]
+        active._cards_cache = (stamp, cards)
         return cards
     return cached[1]
 
@@ -15343,15 +15220,14 @@ def still_on_serve(
     coordinator: JobCoordinator | None = None,
 ) -> str | None:
     """An unconfirmed cancellation can leave an earlier download running or completed in the same folder."""
-    is_default = _is_default_coord(coordinator)
-    runs_dir = _coord_runs_dir(coordinator)
-    eng = _coord_engine(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
+    runs_dir = active.runs_dir()
+    eng = active.engine
     latest: dict[int | str | None, dict] = {}
     targets = {i.selector for i in direct.items} if direct else set()
     title_prefix = direct.items[0].id.rsplit(":", 1)[0] + ":" if direct else ""
-    disk_cards = (
-        (cards_on_disk() if is_default else cards_on_disk(coordinator=coordinator)) if runs_dir.exists() else []
-    )
+    with sonarr_sync.on_coordinator(active):
+        disk_cards = cards_on_disk() if runs_dir.exists() else []
     for c in disk_cards:  # newest first: keep the latest attempt per item
         if direct and (c.get("childId") or "").startswith(f"{c.get('batch')}:{title_prefix}"):
             selector = c.get("selector")
@@ -15388,9 +15264,10 @@ def still_on_serve(
 
 def run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     """Download attempts, newest first; one without an end that no run follows was cut off."""
-    is_default = _is_default_coord(coordinator)
-    active_runs = _coord_active_runs(coordinator)
-    disk_cards = cards_on_disk() if is_default else cards_on_disk(coordinator=coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
+    active_runs = active.active_runs
+    with sonarr_sync.on_coordinator(active):
+        disk_cards = cards_on_disk()
     cards = [
         card
         if card.get("ended")
@@ -15400,7 +15277,7 @@ def run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
         }
         for card in disk_cards
     ]
-    queued = sonarr_sync.queued_cards() if is_default else coordinator.queued_cards()  # type: ignore[union-attr]
+    queued = active.queued_cards()
     return queued + cards  # picked with others, waiting their turn
 
 
@@ -15586,8 +15463,7 @@ async def stats(_):
 
 def audio_questions(coordinator: JobCoordinator | None = None) -> int:
     """The audio questions (sync.py ask_audio) not answered yet: the page's Downloads badge counts them."""
-    is_default = _is_default_coord(coordinator)
-    with sonarr_sync.on_coordinator(None if is_default else coordinator):
+    with sonarr_sync.on_coordinator(coordinator):
         items = sonarr_sync.read_inbox()["items"]
     return sum(
         1 for i in items if (i.get("action") or {}).get("kind") == "confirm-audio" and not i["action"].get("done")
@@ -15602,21 +15478,17 @@ async def counts(request):
     """What the page's navigation counts, asked on every view and as downloads go on. Unlike /api/busy it asks Downloader
     nothing and reads no sign-in's result: that is given once, to the screen that follows the sign-in."""
     coord = _coordinator(request)
-    is_default = coord is sonarr_sync.COORDINATOR
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
-    running_count = len(sonarr_sync.EpisodeRun.active) if is_default else _coordinator_running_count(coord)
-    questions = await asyncio.to_thread(audio_questions if is_default else functools.partial(audio_questions, coord))
-
-    def _box():
-        with sonarr_sync.on_coordinator(None if is_default else coord):
-            return sonarr_sync.read_inbox()
-
-    box = await asyncio.to_thread(_box)
+    waiting_map = coord.waiting
+    running_count = _coordinator_running_count(coord)
+    with sonarr_sync.on_coordinator(coord):
+        questions = await asyncio.to_thread(audio_questions)
+        box = await asyncio.to_thread(sonarr_sync.read_inbox)
+        approvals = sonarr_sync.EpisodeRun.approvals()
     return web.json_response(
         {
             "running": running_count,
             "queued": len(waiting_map),
-            "approvals": sonarr_sync.EpisodeRun.approvals() if is_default else coord.run_approvals(),
+            "approvals": approvals,
             "audio_questions": questions,
             "unread": sum(1 for i in box["items"] if i["at"] > (box.get("read_at") or "")),
         }
@@ -15626,9 +15498,8 @@ async def counts(request):
 async def busy(request):
     """How many downloads run and wait now: the menu's Activity says so, whatever page is open."""
     coord = _coordinator(request)
-    is_default = coord is sonarr_sync.COORDINATOR
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
-    running_count = len(sonarr_sync.EpisodeRun.active) if is_default else _coordinator_running_count(coord)
+    waiting_map = coord.waiting
+    running_count = _coordinator_running_count(coord)
 
     async def _relay_logins():
         try:
@@ -15636,15 +15507,14 @@ async def busy(request):
         except EngineError:
             return []
 
-    def _scoped_setups():
-        with sonarr_sync.on_coordinator(coord):
-            return sonarr_sync.authentication_setups()
-
-    remote_logins, setups, questions = await asyncio.gather(
-        _relay_logins(),
-        _run_ui_sync(sonarr_sync.authentication_setups if is_default else _scoped_setups),
-        asyncio.to_thread(audio_questions if is_default else functools.partial(audio_questions, coord)),
-    )
+    with sonarr_sync.on_coordinator(coord):
+        remote_logins, setups, questions = await asyncio.gather(
+            _relay_logins(),
+            _authentication_setups_async(coord),
+            asyncio.to_thread(audio_questions),
+        )
+        run_approvals = sonarr_sync.EpisodeRun.approvals()
+        run_authentications = sonarr_sync.EpisodeRun.authentications()
     remote_approvals = [
         {"service": login.service[:64], "message": login.approval_message[:2000]}
         for login in remote_logins
@@ -15655,12 +15525,8 @@ async def busy(request):
         for setup in setups
         if setup.get("approval")
     ]
-    approvals = (
-        (sonarr_sync.EpisodeRun.approvals() if is_default else coord.run_approvals())
-        + remote_approvals
-        + setup_approvals
-    )
-    authentication = (sonarr_sync.EpisodeRun.authentications() if is_default else coord.run_authentications()) + [
+    approvals = run_approvals + remote_approvals + setup_approvals
+    authentication = run_authentications + [
         {"service": login.service[:64], "observation": login.authentication.to_dict()}
         for login in remote_logins
         if login.service and login.authentication is not None
@@ -15685,10 +15551,10 @@ async def health_of_series(_):
 
 def live_run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     """Queued and active running cards only, without reading completed history files."""
-    is_default = _is_default_coord(coordinator)
-    waiting_map = sonarr_sync.waiting if is_default else coordinator.waiting  # type: ignore[union-attr]
-    runs_dir = _coord_runs_dir(coordinator)
-    active_runs = _coord_active_runs(coordinator)
+    active_coord = sonarr_sync.current_coordinator(coordinator)
+    waiting_map = active_coord.waiting
+    runs_dir = active_coord.runs_dir()
+    active_runs = active_coord.active_runs
     queued = [c for c in list(waiting_map.values()) if c.get("outcome") == "running"]
     active = []
     if runs_dir.exists():
@@ -15710,23 +15576,15 @@ def live_run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
 async def runs(request):
     """The history's cards; ?live=1: only those going on (a series' page asks every few seconds)."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    active_runs = _coord_active_runs(coord)
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
-    runs_dir = _coord_runs_dir(coord)
-    if request.query.get("live") and run_cards is _RUN_CARDS_IMPL:
-        if not active_runs and not waiting_map:
-            return web.json_response([])
-        return web.json_response(
-            await asyncio.to_thread(
-                live_run_cards if is_default else functools.partial(live_run_cards, coordinator=coord)
-            )
-        )
-    cards = (
-        await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
-        if runs_dir.exists() or waiting_map or active_runs
-        else []
-    )
+    active_runs = coord.active_runs
+    waiting_map = coord.waiting
+    runs_dir = coord.runs_dir()
+    with sonarr_sync.on_coordinator(coord):
+        if request.query.get("live") and run_cards is _RUN_CARDS_IMPL:
+            if not active_runs and not waiting_map:
+                return web.json_response([])
+            return web.json_response(await asyncio.to_thread(live_run_cards))
+        cards = await asyncio.to_thread(run_cards) if runs_dir.exists() or waiting_map or active_runs else []
     if request.query.get("live"):
         cards = [c for c in cards if c.get("outcome") == "running"]
     elif cards and (later := await asyncio.to_thread(deferred_retries, coord)):  # Retry Later's time on its cards
@@ -15737,19 +15595,20 @@ async def runs(request):
     return web.json_response(cards)
 
 
-async def _stream_signed_in(request, coord: JobCoordinator | None, is_default: bool, by_proxy: str) -> bool:
+async def _stream_signed_in(request, coord: JobCoordinator | None, by_proxy: str) -> bool:
     """Re-check a streaming request's auth off the event loop."""
-    return await asyncio.to_thread(
-        lambda: signed_in(request, read_auth() if is_default else read_auth(coord), by_proxy)
-    )
+    active = sonarr_sync.current_coordinator(coord)
+
+    def _check() -> bool:
+        with sonarr_sync.on_coordinator(active):
+            return signed_in(request, read_auth(), by_proxy)
+
+    return await asyncio.to_thread(_check)
 
 
 async def runs_live(request):
     """The downloads going on now, pushed as they change (server-sent events): Activity's bars move in real time."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    active_runs = _coord_active_runs(coord)
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
     response = web.StreamResponse(
         headers={
             "Content-Type": "text/event-stream",
@@ -15764,43 +15623,41 @@ async def runs_live(request):
     )  # the queue's mark the browser has, which it sends back on reconnecting
     by_proxy = proxy_user(request)  # whom the proxy vouched for as it let the stream in: "" for none
     try:
-        while True:
-            if (
-                unchecked >= 5
-            ):  # signed out, expired or a new password since it opened: the stream ends with the sign-in
-                if not await _stream_signed_in(request, coord, is_default, by_proxy):
-                    break
-                unchecked = 0.0
-            live = (
-                await asyncio.to_thread(live_cards if is_default else functools.partial(live_cards, coordinator=coord))
-                if active_runs
-                else []
-            )  # idle: no thread
-            data = json.dumps(live)
-            # The waiting queue, which the cards leave out, as the message's id: a page reads the queue again when it
-            # changes (an episode queued or taken out in another tab, #569). A hash: short, for the browser to send back
-            ids = ",".join(sorted(waiting_map))
-            mark = hashlib.sha256(ids.encode()).hexdigest()[:16] if ids else ""
-            # then, after a "~", the movie imports ended: the Movies screens load again once Radarr has the file (#257)
-            mark += f"~{movies.imports_ended}" if movies.imports_ended else ""
-            if data != last or mark != queue:
-                head = f"id: {mark}\n" if mark != queue else ""
-                await response.write(f"{head}data: {data}\n\n".encode())
-                last, queue, quiet = data, mark, 0.0
-            elif quiet >= 15:
-                await response.write(b": still here\n\n")  # keeps proxies from closing an idle stream
-                quiet = 0.0
-            await asyncio.sleep(0.5)
-            quiet += 0.5
-            unchecked += 0.5
+        with sonarr_sync.on_coordinator(coord):
+            while True:
+                if (
+                    unchecked >= 5
+                ):  # signed out, expired or a new password since it opened: the stream ends with the sign-in
+                    if not await _stream_signed_in(request, coord, by_proxy):
+                        break
+                    unchecked = 0.0
+                live = await asyncio.to_thread(live_cards) if coord.active_runs else []  # idle: no thread
+                data = json.dumps(live)
+                # The waiting queue, which the cards leave out, as the message's id: a page reads the queue again when it
+                # changes (an episode queued or taken out in another tab, #569). A hash: short, for the browser to send back
+                ids = ",".join(sorted(coord.waiting))
+                mark = hashlib.sha256(ids.encode()).hexdigest()[:16] if ids else ""
+                # then, after a "~", the movie imports ended: the Movies screens load again once Radarr has the file (#257)
+                mark += f"~{movies.imports_ended}" if movies.imports_ended else ""
+                if data != last or mark != queue:
+                    head = f"id: {mark}\n" if mark != queue else ""
+                    await response.write(f"{head}data: {data}\n\n".encode())
+                    last, queue, quiet = data, mark, 0.0
+                elif quiet >= 15:
+                    await response.write(b": still here\n\n")  # keeps proxies from closing an idle stream
+                    quiet = 0.0
+                await asyncio.sleep(0.5)
+                quiet += 0.5
+                unchecked += 0.5
     except (ConnectionResetError, asyncio.CancelledError):
         pass
     return response
 
 
 def live_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
-    runs_dir = _coord_runs_dir(coordinator)
-    active_runs = _coord_active_runs(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
+    runs_dir = active.runs_dir()
+    active_runs = active.active_runs
     cards = []
     for run_id in sorted(active_runs, reverse=True):
         try:
@@ -15858,8 +15715,9 @@ async def send_log(
 ) -> bool:
     """One attempt's log down the socket, raw ANSI and all: live while it runs, whole once done.
     Returns False when session_ok reports the session was revoked, True otherwise."""
-    runs_dir = _coord_runs_dir(coordinator)
-    active_runs = _coord_active_runs(coordinator)
+    active = sonarr_sync.current_coordinator(coordinator)
+    runs_dir = active.runs_dir()
+    active_runs = active.active_runs
     log, card = (
         runs_dir / f"{run_id}.log",
         runs_dir / f"{run_id}.json",
@@ -15901,7 +15759,6 @@ async def terminal(request):
     """Stream an attempt's log (?run=), or a job's: the logs of the episodes picked together (?batch=),
     one after the other as they come, until the last is done."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     origin = urlparse(request.headers.get("Origin", "")).netloc
     if origin != request.host:  # other sites open in the browser must not read it
         raise web.HTTPForbidden(
@@ -15913,8 +15770,8 @@ async def terminal(request):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
-    running_jobs = sonarr_sync.running_jobs if is_default else coord.running_jobs
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
+    running_jobs = coord.running_jobs
+    waiting_map = coord.waiting
     by_proxy = proxy_user(request)  # whom the proxy vouched for as it let the stream in: "" for none
     unchecked = 0.0
     last_checked = time.monotonic()
@@ -15928,51 +15785,46 @@ async def terminal(request):
             return True
         unchecked = 0.0
         last_checked = now
-        return await _stream_signed_in(request, coord, is_default, by_proxy)
+        return await _stream_signed_in(request, coord, by_proxy)
 
     try:
-        authorized = True
-        if run_id:
-            if is_default:
-                authorized = await send_log(ws, run_id, session_ok=session_ok)
-            else:
+        with sonarr_sync.on_coordinator(coord):
+            authorized = True
+            if run_id:
                 authorized = await send_log(ws, run_id, coordinator=coord, session_ok=session_ok)
-        sent: set[str] = set()
-        over = False  # the job seen ended: one more read, its last card may have come since the one before
-        slept = 0.0
-        while authorized and batch and not ws.closed:
-            if not await session_ok(slept):
-                break
+            sent: set[str] = set()
+            over = False  # the job seen ended: one more read, its last card may have come since the one before
             slept = 0.0
-            disk_cards = await asyncio.to_thread(
-                run_cards if is_default else functools.partial(run_cards, coordinator=coord)
-            )
-            cards = sorted(
-                (
-                    c
-                    for c in disk_cards
-                    if c.get("batch") == batch and not c.get("waiting") and c["outcome"] != "cancelled"
-                ),
-                key=lambda c: c["id"],
-            )
-            todo = [c for c in cards if c["id"] not in sent]
-            if todo:
-                if not await session_ok():
+            while authorized and batch and not ws.closed:
+                if not await session_ok(slept):
                     break
-                c = todo[0]
-                await ws.send_bytes(f"\r\n\x1b[1;36m━━━ {c['series']} {c['sxxeyy']} ━━━\x1b[0m\r\n".encode())
-                if is_default:
-                    authorized = await send_log(ws, c["id"], session_ok=session_ok)
-                else:
+                slept = 0.0
+                disk_cards = await asyncio.to_thread(run_cards)
+                cards = sorted(
+                    (
+                        c
+                        for c in disk_cards
+                        if c.get("batch") == batch and not c.get("waiting") and c["outcome"] != "cancelled"
+                    ),
+                    key=lambda c: c["id"],
+                )
+                todo = [c for c in cards if c["id"] not in sent]
+                if todo:
+                    if not await session_ok():
+                        break
+                    c = todo[0]
+                    await ws.send_bytes(f"\r\n\x1b[1;36m━━━ {c['series']} {c['sxxeyy']} ━━━\x1b[0m\r\n".encode())
                     authorized = await send_log(ws, c["id"], coordinator=coord, session_ok=session_ok)
-                sent.add(c["id"])
-            elif batch in running_jobs or any(w.get("batch") == batch for w in list(waiting_map.values())):
-                await asyncio.sleep(0.5)  # the next one has not started yet (out of the queue, its log not yet made)
-                slept = 0.5
-            elif not over:
-                over = True
-            else:
-                break
+                    sent.add(c["id"])
+                elif batch in running_jobs or any(w.get("batch") == batch for w in list(waiting_map.values())):
+                    await asyncio.sleep(
+                        0.5
+                    )  # the next one has not started yet (out of the queue, its log not yet made)
+                    slept = 0.5
+                elif not over:
+                    over = True
+                else:
+                    break
         await ws.close()
     except ConnectionResetError:
         # A viewer can disconnect after ws.closed was checked; its job still runs.
@@ -15982,11 +15834,10 @@ async def terminal(request):
 
 async def sync_log(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    updated = last_sync if is_default else coord.last_sync
+    updated = coord.last_sync
     return web.json_response(
         {
-            "running": running() if is_default else running(coord),
+            "running": running(coord),
             "updated": updated.isoformat() if updated else None,
         }
     )
@@ -16027,7 +15878,7 @@ SETUP_PATHS = {
     "/api/sonarr/test",
     "/api/downloader/test",
 }  # open only until a password exists
-failed_logins: dict[str, list[float]] = {}
+failed_logins: dict[str, list[float]] = COORDINATOR.failed_logins
 
 
 def hash_password(password: str, salt: str | None = None) -> str:
@@ -16068,7 +15919,7 @@ def from_proxy(request) -> bool:
         peer = ipaddress.ip_address(getattr(request, "remote", None) or "")
     except ValueError:
         return False
-    settings = _coord_settings(_coordinator(request))
+    settings = _coordinator(request).settings()
     return any(peer in n for n in proxy_networks(settings.get("proxy_auth_from")) if n.version == peer.version)
 
 
@@ -16082,7 +15933,7 @@ def proxy_networks(sources) -> list:
 
 def proxy_user(request) -> str:
     """The user a reverse proxy vouches for: its header, only on a connection from the proxy. Empty otherwise."""
-    header = _coord_settings(_coordinator(request)).get("proxy_auth_header")
+    header = _coordinator(request).settings().get("proxy_auth_header")
     return (
         request.headers.get(header, "").strip()[:200]
         if isinstance(header, str) and header and from_proxy(request)
@@ -16106,8 +15957,9 @@ def logged_in(request, auth: dict) -> bool:
 def revoked_sessions(coord: JobCoordinator | None = None) -> dict | None:
     """The sessions closed before their end, or None when the list can't be read or makes no sense: then none is
     trusted (logged_in), and the next login with the password starts afresh (login)."""
+    active = sonarr_sync.current_coordinator(coord)
     try:
-        return read_json_cached(_coord_logged_out(coord)[0], {}, strict=True, invalid_raises=True)
+        return read_json_cached(active.logged_out_file(), {}, strict=True, invalid_raises=True)
     except OSError:
         return None
 
@@ -16121,7 +15973,7 @@ def setup_code_try(request, body: dict) -> bool:
     """Check the setup code under login's per-IP failure limit so setup endpoints cannot be brute-forced."""
     ip, now = client_ip(request), time.time()
     coord = _coordinator(request)
-    failed = _coord_failed_logins(coord)
+    failed = coord.failed_logins
     recent_failures(ip, now, coord, message="Too many wrong setup codes: wait 5 minutes")
     if setup_code_ok(body):
         failed.pop(ip, None)
@@ -16132,15 +15984,10 @@ def setup_code_try(request, body: dict) -> bool:
     return False
 
 
-LOGGED_OUT_FILE = sonarr_sync.DATA / "logged_out.json"  # sessions closed before their end: {signature: expires}
-LOGGED_OUT_LOCK = threading.Lock()  # two logouts at once each read, then write the whole list: one would drop the other
-
-
-def _coord_logged_out(coord: JobCoordinator | None = None) -> tuple[Path, threading.Lock]:
-    """The revoked-session list and its lock: the module's for the default app, the coordinator's own otherwise."""
-    if _is_default_coord(coord):
-        return LOGGED_OUT_FILE, LOGGED_OUT_LOCK
-    return coord.logged_out_file(), coord.logged_out_lock  # type: ignore[union-attr]
+LOGGED_OUT_FILE = COORDINATOR.logged_out_file()  # sessions closed before their end: {signature: expires}
+LOGGED_OUT_LOCK = (
+    COORDINATOR.logged_out_lock
+)  # two logouts at once each read, then write the whole list: one would drop the other
 
 
 def forget_session(value: str, coord: JobCoordinator | None = None) -> None:
@@ -16149,7 +15996,8 @@ def forget_session(value: str, coord: JobCoordinator | None = None) -> None:
     if not session:
         return
     expires, _, signature = session
-    path, lock = _coord_logged_out(coord)
+    active = sonarr_sync.current_coordinator(coord)
+    path, lock = active.logged_out_file(), active.logged_out_lock
     with lock:
         closed = {
             sig: until
@@ -16178,10 +16026,6 @@ LOGIN_TRIES = 5  # per address, in 5 minutes
 FAILED_LOGIN_MAX_IPS = 4096
 
 
-def _coord_failed_logins(coord: JobCoordinator | None = None) -> dict[str, list[float]]:
-    return failed_logins if _is_default_coord(coord) else coord.failed_logins  # type: ignore[union-attr]
-
-
 def recent_failures(
     ip: str,
     now: float,
@@ -16191,7 +16035,7 @@ def recent_failures(
 ) -> list[float]:
     """This address's wrong passwords of the last 5 minutes, or a 429 when there were too many. Per address only:
     a cap on all addresses together would let anyone lock the owner out."""
-    failed = _coord_failed_logins(coord)
+    failed = sonarr_sync.current_coordinator(coord).failed_logins
     for key in [k for k, times in failed.items() if not any(now - t < 300 for t in times)]:
         failed.pop(key, None)  # forgotten after 5 minutes: the table never grows
     recent = [t for t in failed.get(ip, []) if now - t < 300]
@@ -16208,7 +16052,7 @@ async def password_try(request, password: str) -> bool:
     once count all the same, and a right password forgives this address's tries."""
     ip, now = client_ip(request), time.time()
     coord = _coordinator(request)
-    failed = _coord_failed_logins(coord)
+    failed = coord.failed_logins
     recent_failures(ip, now, coord)  # 429 when there were too many
     if ip not in failed and len(failed) >= FAILED_LOGIN_MAX_IPS:
         failed.pop(next(iter(failed)), None)
@@ -16275,8 +16119,8 @@ async def api_key_action(request):
     coord = _coordinator(request)
 
     def _apply_api_key() -> tuple[str | None, str | None]:
-        with _coord_config_lock(coord):  # a sync's write in between would bring a revoked key back
-            config = _coord_read_config(coord)
+        with coord.config_store.lock:  # a sync's write in between would bring a revoked key back
+            config = read_config()
             for k in ("api_key", "api_key_created"):
                 config["auth"].pop(k, None)
             key = None
@@ -16286,10 +16130,11 @@ async def api_key_action(request):
                     api_key=hashlib.sha256(key.encode()).hexdigest(),
                     api_key_created=datetime.now(timezone.utc).isoformat(),
                 )
-            _coord_write_config(coord, config)
+            write_config(config)
             return key, config["auth"].get("api_key_created")
 
-    key, created = await asyncio.to_thread(_apply_api_key)
+    with sonarr_sync.on_coordinator(coord):
+        key, created = await asyncio.to_thread(_apply_api_key)
     return web.json_response({"key": key, "created": created})
 
 
@@ -16313,29 +16158,24 @@ def v1_download(card: dict) -> dict:
 
 async def v1_status(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-
-    def _read_box():
-        with sonarr_sync.on_coordinator(None if is_default else coord):
-            return sonarr_sync.read_inbox()
-
-    box = await asyncio.to_thread(sonarr_sync.read_inbox if is_default else _read_box)
+    with sonarr_sync.on_coordinator(coord):
+        box = await asyncio.to_thread(sonarr_sync.read_inbox)
     read_at = box.get("read_at") or ""
-    last_ran = last_sync if is_default else coord.last_sync
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
+    last_ran = coord.last_sync
+    waiting_map = coord.waiting
     return web.json_response(
         {
             "version": __version__,
             **{
-                name: {"ok": health[name].get("ok"), "error": health[name].get("error")}
+                name: {"ok": coord.health[name].get("ok"), "error": coord.health[name].get("error")}
                 for name in ("sonarr", "downloader")
             },
             "sync": {
-                "running": running() if is_default else running(coord),
+                "running": running(coord),
                 "last": last_ran.isoformat() if last_ran else None,
             },
             "downloads": {
-                "running": len(_coord_active_runs(coord)),
+                "running": len(coord.active_runs),
                 "queued": len(waiting_map),
             },
             "unread": sum(1 for i in box["items"] if i["at"] > read_at),
@@ -16352,14 +16192,10 @@ def limit_of(request, default: int = 50) -> int:
 
 async def v1_downloads(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     limit = limit_of(request)
-    waiting_map = sonarr_sync.waiting if is_default else coord.waiting
-    cards = (
-        await asyncio.to_thread(run_cards if is_default else functools.partial(run_cards, coordinator=coord))
-        if _coord_runs_dir(coord).exists()
-        else list(waiting_map.values())
-    )
+    waiting_map = coord.waiting
+    with sonarr_sync.on_coordinator(coord):
+        cards = await asyncio.to_thread(run_cards) if coord.runs_dir().exists() else list(waiting_map.values())
     return web.json_response([v1_download(c) for c in cards[:limit]])
 
 
@@ -16392,8 +16228,7 @@ def sonarr_codes_of_service(tvdb: int, codes: list[str]) -> tuple[dict[str, str]
     listing on the service first (an episode found there by its very title), else by its numbering read backwards.
     ({service code: Sonarr code}, the codes no Sonarr episode answers to, or more than one)."""
     coord = sonarr_sync.current_coordinator()
-    is_default = _is_default_coord(coord)
-    show = (read_config() if is_default else read_config(coord))["series"].get(tvdb) or {}
+    show = read_config()["series"].get(tvdb) or {}
     client = sonarr_sync._sonarr_client(coord)
     target = sonarr_sync.sonarr_target(coordinator=coord)
     series = client.series_lookup(target, tvdb_id=tvdb)
@@ -16403,7 +16238,7 @@ def sonarr_codes_of_service(tvdb: int, codes: list[str]) -> tuple[dict[str, str]
         e for e in client.episodes(target, series_id=series[0]["id"]) if e["seasonNumber"] > 0 or e.get("episodeNumber")
     ]
     code_of = {e["id"]: f"S{e['seasonNumber']:02}E{e['episodeNumber']:02}" for e in eps}
-    lists_path = SERVICE_LISTS if is_default else coord.data_dir() / "service_lists.json"
+    lists_path = coord.data_path("service_lists.json")
     hit = read_json(lists_path, {}).get(str(tvdb)) or {}
     # of the series' service, URL and numbering now: a listing kept from before a numbering change maps the old way
     compatible = same_listing(hit, show) and hit.get("v") == SERVICE_LIST_FORMAT
@@ -16485,8 +16320,6 @@ async def v1_start_download(request):
     file is downloaded, one whose file has it downloaded again (the service's is better), one whose file lacks it gets
     it as the audio upgrade setting says (the track added, or the episode again)."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    coord_kw = {} if is_default else {"coordinator": coord}
     body = await json_object(request)
     replace = body.get("replace") is True
     audio = str(body.get("audio") or "").strip().lower()
@@ -16502,44 +16335,33 @@ async def v1_start_download(request):
         raise web.HTTPBadRequest(text='"proxy" is a proxy provider and a region, such as "nordvpn:fr"')
     video = video_override(body)
     ids, tvdb = body.get("episodeIds"), body.get("tvdbId")
-    inst = sonarr_named(str(body.get("sonarr") or ""), **coord_kw)  # None: the main Sonarr (by mj23au, #10)
+    inst = sonarr_named(str(body.get("sonarr") or ""), coordinator=coord)  # None: the main Sonarr (by mj23au, #10)
     names = [str(x).upper() for x in body.get("episodes") or []] if isinstance(body.get("episodes"), list) else []
     if type(tvdb) is int and names and all(re.fullmatch(r"S\d+E\d+", x) for x in names):
-        cfg = read_config() if is_default else read_config(coord)
-        if not (cfg["series"].get(tvdb) or {}).get("service"):
-            raise web.HTTPNotFound(
-                text=f"DownStream downloads no series with TVDB id {tvdb}: set it up on its page first"
-            )
-        names = [f"S{int(m[1]):02}E{int(m[2]):02}" for m in (re.fullmatch(r"S(\d+)E(\d+)", x) for x in names)]
-        failed_sonarr = ""
-        try:
-            if (
-                by_service
-            ):  # the service's codes, as the main Sonarr numbers them (its listing holds the main one's ids)
-
-                def _service_codes():
-                    with sonarr_sync.on_coordinator(None if is_default else coord):
-                        return sonarr_codes_of_service(tvdb, names)
-
-                found, missing = await asyncio.to_thread(
-                    (lambda: sonarr_codes_of_service(tvdb, names)) if is_default else _service_codes
+        with sonarr_sync.on_coordinator(coord):
+            cfg = read_config()
+            if not (cfg["series"].get(tvdb) or {}).get("service"):
+                raise web.HTTPNotFound(
+                    text=f"DownStream downloads no series with TVDB id {tvdb}: set it up on its page first"
                 )
-                if missing:
-                    svc = ((read_config() if is_default else read_config(coord))["series"].get(tvdb) or {}).get(
-                        "service"
-                    ) or "the service"
-                    raise web.HTTPNotFound(text=f"No episode of Sonarr is {svc}'s {', '.join(missing)} for this series")
-                names = [found[x] for x in names]
-            failed_sonarr = inst["name"] if inst else ""
-
-            def _resolve_episode_ids():
-                with sonarr_sync.on_coordinator(None if is_default else coord):
-                    inst_kw = {"inst": inst} if inst is not None else {}
-                    return episode_ids_of(tvdb, names, **inst_kw, **coord_kw)
-
-            ids = await asyncio.to_thread(_resolve_episode_ids)
-        except sonarr.SONARR_ERRORS as e:
-            raise web.HTTPBadGateway(text=sonarr_failure(e, failed_sonarr))
+            names = [f"S{int(m[1]):02}E{int(m[2]):02}" for m in (re.fullmatch(r"S(\d+)E(\d+)", x) for x in names)]
+            failed_sonarr = ""
+            try:
+                if (
+                    by_service
+                ):  # the service's codes, as the main Sonarr numbers them (its listing holds the main one's ids)
+                    found, missing = await asyncio.to_thread(sonarr_codes_of_service, tvdb, names)
+                    if missing:
+                        svc = (read_config()["series"].get(tvdb) or {}).get("service") or "the service"
+                        raise web.HTTPNotFound(
+                            text=f"No episode of Sonarr is {svc}'s {', '.join(missing)} for this series"
+                        )
+                    names = [found[x] for x in names]
+                failed_sonarr = inst["name"] if inst else ""
+                inst_kw = {"inst": inst} if inst is not None else {}
+                ids = await asyncio.to_thread(lambda: episode_ids_of(tvdb, names, **inst_kw))
+            except sonarr.SONARR_ERRORS as e:
+                raise web.HTTPBadGateway(text=sonarr_failure(e, failed_sonarr))
     if not ids or not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
         raise web.HTTPBadRequest(text='Give "episodeIds", or "tvdbId" and "episodes" such as ["S01E02"]')
     if len(ids) > 100:
@@ -16549,16 +16371,17 @@ async def v1_start_download(request):
     @functools.cache
     def check_new_job() -> None:
         inst_kw = {"inst": inst} if inst is not None and cdm_refusal is _CDM_REFUSAL_IMPL else {}
-        if why := cdm_refusal(ids, **inst_kw, **coord_kw):
-            raise web.HTTPBadRequest(text=no_credentials(why))
-        if why := still_on_serve(ids, sonarr_name, **coord_kw):
-            raise web.HTTPConflict(text=no_credentials(why))
+        with sonarr_sync.on_coordinator(coord):
+            if why := cdm_refusal(ids, **inst_kw):
+                raise web.HTTPBadRequest(text=no_credentials(why))
+            if why := still_on_serve(ids, sonarr_name):
+                raise web.HTTPConflict(text=no_credentials(why))
 
     numbering = None
     if (
         body.get("retry") is True
     ):  # the same numbering, and Replace anyway, as the attempt it retries: as the page's Retry
-        if not (alike := await asyncio.to_thread(retried_alike, ids, sonarr_name, **coord_kw)):
+        if not (alike := await asyncio.to_thread(retried_alike, ids, sonarr_name, coordinator=coord)):
             raise web.HTTPBadRequest(
                 text="These episodes were last tried with different numbering, Replace anyway, or audio language. Retry them separately."
             )
@@ -16572,13 +16395,13 @@ async def v1_start_download(request):
     }
     if not audio:
         result = await admit_v1_download(
-            ids, check_new_job, **coord_kw, **common, **({"replace": True} if replace else {})
+            ids, check_new_job, coordinator=coord, **common, **({"replace": True} if replace else {})
         )
         return web.json_response({"queued": len(ids), **result})
 
     # that language just came on the service: DownStream decides per episode from the file Sonarr has
     def _fetch_episodes():
-        with sonarr_sync.on_coordinator(None if is_default else coord):
+        with sonarr_sync.on_coordinator(coord):
             target = sonarr_sync.sonarr_target(inst, coordinator=coord)
             return sonarr_sync._sonarr_client(coord).episodes(
                 target,
@@ -16595,13 +16418,13 @@ async def v1_start_download(request):
         groups.append((fresh, common))
     if again:
         groups.append((again, {**common, "replace": True}))
-    add_track = (
-        lacking and _coord_settings(coord).get("upgrade_mode") == "add_track" and not inst and not video and not proxy
-    )
+    add_track = lacking and coord.settings().get("upgrade_mode") == "add_track" and not inst and not video and not proxy
     if lacking and not add_track:
         kind = "retry" if body.get("retry") is True else "upgrade"
         groups.append((lacking, {**common, "replace": True, "kind": kind}))
-    admission = await admit_v1_audio_groups(groups, check_new_job, (lacking, audio) if add_track else None, **coord_kw)
+    admission = await admit_v1_audio_groups(
+        groups, check_new_job, (lacking, audio) if add_track else None, coordinator=coord
+    )
     return web.json_response(
         {
             "queued": len(ids),
@@ -16616,31 +16439,22 @@ async def v1_start_download(request):
 async def v1_stop(request):
     """Stop a download: one running is cancelled, one still queued leaves the queue."""
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     if m := re.fullmatch(r"waiting-(?:([0-9a-f]+)-)?(\d+)", request.match_info["run_id"]):  # a queued card (queued_id)
         card_id = f"waiting-{m.group(1)}-{int(m.group(2))}" if m.group(1) else f"waiting-{int(m.group(2))}"
-        take = sonarr_sync.take_out if is_default else coord.take_out
-        card = await asyncio.to_thread(take, card_id)
-        if card is None:
-            raise web.HTTPConflict(text="This download has already started")
-        if is_default:
+        with sonarr_sync.on_coordinator(coord):
+            card = await asyncio.to_thread(sonarr_sync.take_out, card_id)
+            if card is None:
+                raise web.HTTPConflict(text="This download has already started")
             await asyncio.to_thread(sonarr_sync.cancel_queued, card)
-        else:
-            await asyncio.to_thread(sonarr_sync.cancel_queued, card, runs_dir=coord.runs_dir())
         return web.json_response({"stopping": True})
     return await stop_run(request)
 
 
 async def v1_notifications(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     limit = limit_of(request)
-
-    def _read():
-        with sonarr_sync.on_coordinator(None if is_default else coord):
-            return sonarr_sync.read_inbox()
-
-    box = await asyncio.to_thread(sonarr_sync.read_inbox if is_default else _read)
+    with sonarr_sync.on_coordinator(coord):
+        box = await asyncio.to_thread(sonarr_sync.read_inbox)
     read_at = box.get("read_at") or ""
     return web.json_response(
         {
@@ -16655,26 +16469,25 @@ async def v1_notifications(request):
 
 @web.middleware
 async def password_required(request, handler):
-    if request.path == sonarr_events.PATH and getattr(request, "method", None) == "POST":
-        return await sonarr_webhook(request)
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    auth = read_auth() if is_default else read_auth(coord)
-    store = CONFIG_STORE if is_default else coord.config_store  # type: ignore[union-attr]
-    if store.load_error and not auth.get("password"):
-        if request.path in OPEN_PATHS and request.path != "/api/login":
+    with sonarr_sync.on_coordinator(coord):
+        if request.path == sonarr_events.PATH and getattr(request, "method", None) == "POST":
+            return await sonarr_webhook(request)
+        auth = read_auth()
+        if coord.config_store.load_error and not auth.get("password"):
+            if request.path in OPEN_PATHS and request.path != "/api/login":
+                return await handler(request)
+            raise web.HTTPServiceUnavailable(text="config.yaml could not be loaded; fix the file and reload")
+        try:
+            if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
+                return await handler(request)
+            if not auth.get("password"):
+                raise web.HTTPForbidden(text="Set Downloader up first")
+            if not signed_in(request, auth):
+                raise web.HTTPUnauthorized(text="Sign in first")
             return await handler(request)
-        raise web.HTTPServiceUnavailable(text="config.yaml could not be loaded; fix the file and reload")
-    try:
-        if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
-            return await handler(request)
-        if not auth.get("password"):
-            raise web.HTTPForbidden(text="Set Downloader up first")
-        if not signed_in(request, auth):
-            raise web.HTTPUnauthorized(text="Sign in first")
-        return await handler(request)
-    except ConfigCorruptError as e:
-        raise web.HTTPServiceUnavailable(text=str(e)) from None
+        except ConfigCorruptError as e:
+            raise web.HTTPServiceUnavailable(text=str(e)) from None
 
 
 def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
@@ -16691,11 +16504,10 @@ def signed_in(request, auth: dict, by_proxy: str | None = None) -> bool:
 async def session(request):
     """What the page must show first: the setup, the login, or the app."""
     coord = _coordinator(request)
-    config = _coord_read_config(coord)
-    load = sonarr_sync.load_settings if _is_default_coord(coord) else coord.config_store.load_settings
-    auth, settings = config["auth"], load(config)
-    store = CONFIG_STORE if _is_default_coord(coord) else coord.config_store  # type: ignore[union-attr]
-    if store.load_error and not auth.get("password"):
+    with sonarr_sync.on_coordinator(coord):
+        config = read_config()
+    auth, settings = config["auth"], coord.config_store.load_settings(config)
+    if coord.config_store.load_error and not auth.get("password"):
         return web.json_response({"configured": True, "logged_in": False, "config_error": True})
     by_proxy = proxy_user(request) if auth.get("password") else ""  # the setup comes first, whatever the proxy says
     body = {
@@ -16737,12 +16549,15 @@ def zone_countries() -> dict[str, str]:
 async def setup_found(request):
     """What the environment already says for the setup (a key only as "found"), once the setup code is
     given: before, anyone who reaches a fresh install would learn its addresses and folders."""
+    coord = _coordinator(request)
     body = await json_object(request)
-    if read_config()["auth"].get("password"):
-        raise web.HTTPForbidden(text=ALREADY_SET_UP)
-    if not trusted(request, body):
-        raise web.HTTPForbidden(text=WRONG_SETUP_CODE)
-    settings = sonarr_sync.load_settings(read_config())
+    with sonarr_sync.on_coordinator(coord):
+        config = read_config()
+        if config["auth"].get("password"):
+            raise web.HTTPForbidden(text=ALREADY_SET_UP)
+        if not trusted(request, body):
+            raise web.HTTPForbidden(text=WRONG_SETUP_CODE)
+        settings = coord.config_store.load_settings(config)
     return web.json_response(
         {
             **{
@@ -16826,19 +16641,23 @@ async def release_notes(request):
 
 async def setup_backups(request):
     """The setup of a new install: the backups found in its data folder, once the setup code is given."""
+    coord = _coordinator(request)
     body = await json_object(request)
-    if read_config()["auth"].get("password"):
-        raise web.HTTPForbidden(text=ALREADY_SET_UP)
-    if not trusted(request, body):
-        raise web.HTTPForbidden(text=WRONG_SETUP_CODE)
-    return web.json_response({"saved": backups_info()["saved"]})
+    with sonarr_sync.on_coordinator(coord):
+        if read_config()["auth"].get("password"):
+            raise web.HTTPForbidden(text=ALREADY_SET_UP)
+        if not trusted(request, body):
+            raise web.HTTPForbidden(text=WRONG_SETUP_CODE)
+        return web.json_response({"saved": backups_info()["saved"]})
 
 
 async def setup_restore(request):
     """The setup of a new install from a backup (one found in backups/, or a file): the setup code, a new password
     (a backup never holds one), then the backup's settings. Sonarr and Downloader are tested with the addresses it
     brings, and said how it went, but the restore is done either way: in a rebuild, one may not be back yet."""
-    config = read_config()
+    coord = _coordinator(request)
+    with sonarr_sync.on_coordinator(coord):
+        config = read_config()
     if config["auth"].get("password"):
         raise web.HTTPForbidden(text=ALREADY_SET_UP)
     body = await json_object(request)
@@ -16847,18 +16666,19 @@ async def setup_restore(request):
     password = str(body.get("password") or "")
     if len(password) < 8:
         raise web.HTTPBadRequest(text="Password must be at least 8 characters")
-    if body.get("name"):
-        text = await asyncio.to_thread(lambda: saved_backup(str(body["name"])).read_text(encoding="utf8"))
-    else:
-        text = str(body.get("text") or "")
-    data = await asyncio.to_thread(backup_data, text, str(body.get("passphrase") or ""))
+    with sonarr_sync.on_coordinator(coord):
+        if body.get("name"):
+            text = await asyncio.to_thread(lambda: saved_backup(str(body["name"])).read_text(encoding="utf8"))
+        else:
+            text = str(body.get("text") or "")
+        data = await asyncio.to_thread(backup_data, text, str(body.get("passphrase") or ""))
     if isinstance(data.get("settings"), dict):
         if data["settings"].get("backup_remote") and not data["settings"].get("backup_passphrase"):
             data["settings"]["backup_remote"] = ""
     hashed = await asyncio.to_thread(hash_password, password)
 
     def _finish_setup_restore() -> tuple[dict, dict]:
-        with CONFIG_LOCK:
+        with coord.config_store.lock:
             latest = read_config()
             if latest["auth"].get("password"):
                 raise web.HTTPForbidden(text=ALREADY_SET_UP)
@@ -16869,9 +16689,10 @@ async def setup_restore(request):
             }
             write_config({**{k: data[k] for k in BACKUP_KEYS if data.get(k) is not None}, "auth": auth})
         news_installed()
-        return auth, sonarr_sync.load_settings(read_config())
+        return auth, coord.config_store.load_settings(read_config())
 
-    auth, settings = await asyncio.to_thread(_finish_setup_restore)
+    with sonarr_sync.on_coordinator(coord):
+        auth, settings = await asyncio.to_thread(_finish_setup_restore)
     checks = {}
     coord = _coordinator(request)
     try:
@@ -16893,24 +16714,27 @@ async def setup_restore(request):
 
 async def login(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     password = str((await json_object(request)).get("password") or "")
     if not await password_try(request, password):
         raise web.HTTPUnauthorized(text="Wrong password")
-    auth = read_auth() if is_default else read_auth(coord)
+    with sonarr_sync.on_coordinator(coord):
+        auth = read_auth()
     if revoked_sessions(coord) is None or not isinstance(auth.get("secret"), str) or not auth.get("secret"):
         # revoked list lost or secret damaged: a fresh secret ends every old session and restores sign-in
         await asyncio.to_thread(restart_sessions, coord)
-        auth = read_auth() if is_default else read_auth(coord)
+        with sonarr_sync.on_coordinator(coord):
+            auth = read_auth()
     return with_session(request, web.json_response({"logged_in": True}), auth)
 
 
 def restart_sessions(coord: JobCoordinator | None = None) -> None:
-    with _coord_config_lock(coord):
-        config = _coord_read_config(coord)
-        config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
-        _coord_write_config(coord, config)
-    path, lock = _coord_logged_out(coord)
+    active = sonarr_sync.current_coordinator(coord)
+    with sonarr_sync.on_coordinator(active):
+        with active.config_store.lock:
+            config = read_config()
+            config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
+            write_config(config)
+    path, lock = (active.logged_out_file(), active.logged_out_lock)
     with lock:
         write_atomic(path, "{}", PRIVATE)
         _invalidate_json_cache(path)
@@ -16924,8 +16748,8 @@ LOGOUT_NOT_SAVED = (
 
 async def logout(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
-    auth = read_auth() if is_default else read_auth(coord)
+    with sonarr_sync.on_coordinator(coord):
+        auth = read_auth()
     saved = True
     if logged_in(request, auth):
         try:
@@ -16942,7 +16766,7 @@ async def logout(request):
                     body = None
                 endpoint = body.get("endpoint") if isinstance(body, dict) else None
                 if isinstance(endpoint, str) and endpoint:
-                    push = sonarr_sync.PUSH if is_default else coord.push()
+                    push = coord.push()
                     try:
                         await asyncio.to_thread(push.unsubscribe, endpoint)
                     except OSError as e:
@@ -16974,7 +16798,8 @@ def trusted(request, body: dict) -> bool:
     """Signed in, as password_required accepts it, or holding the setup code. The proxy counts only once a
     password exists: the setup comes first, whatever the proxy says."""
     coord = _coordinator(request)
-    auth = read_auth() if _is_default_coord(coord) else read_auth(coord)
+    with sonarr_sync.on_coordinator(coord):
+        auth = read_auth()
     if logged_in(request, auth) or bool(auth.get("password") and proxy_user(request)):
         return True
     return setup_code_try(request, body)
@@ -17036,7 +16861,7 @@ async def check_downloader_async(engine: Engine | None = None) -> int:
 
 def check_downloader(_settings: dict | None = None) -> int:
     """Synchronous probe of the in-process Engine's installed Service count (excluding EXAMPLE)."""
-    return service_count(sonarr_sync.ENGINE.catalogue.list_services().services)
+    return service_count(sonarr_sync.current_coordinator().engine.catalogue.list_services().services)
 
 
 async def test_downloader(request):
@@ -17061,11 +16886,11 @@ async def test_downloader(request):
 
 async def test_worker(request):
     coord = _coordinator(request)
-    is_default = _is_default_coord(coord)
     body = await json_object(request)
-    cfg = await asyncio.to_thread(read_config if is_default else (lambda: read_config(coord)))
-    saved_workers = [w for w in (sonarr_sync.load_settings(cfg).get("workers") or []) if isinstance(w, dict)]
-    local_downloads = sonarr_sync.DOWNLOADS if is_default else coord.settings_snapshot().downloads
+    with sonarr_sync.on_coordinator(coord):
+        cfg = await asyncio.to_thread(read_config)
+    saved_workers = [w for w in (coord.config_store.load_settings(cfg).get("workers") or []) if isinstance(w, dict)]
+    local_downloads = coord.downloads_dir()
     raw_name = str(body.get("name") or "").strip()
     raw_url = str(body.get("url") or "").strip()
     service = str(body.get("service") or "").strip() or None
@@ -17120,7 +16945,9 @@ def announce_setup_code() -> None:
 
 async def setup(request):
     """First run: the password, Downloader and Sonarr, in one go."""
-    config = read_config()
+    coord = _coordinator(request)
+    with sonarr_sync.on_coordinator(coord):
+        config = read_config()
     if config["auth"].get("password"):
         raise web.HTTPForbidden(text=ALREADY_SET_UP)
     body = await json_object(request)
@@ -17130,7 +16957,7 @@ async def setup(request):
     if len(password) < 8:
         raise web.HTTPBadRequest(text="Password must be at least 8 characters")
     typed = {"sonarr_api_key": str(body.get("sonarr_api_key") or "").strip()}
-    settings = check_settings({**sonarr_sync.load_settings(config), **body, **typed}, {})
+    settings = check_settings({**coord.config_store.load_settings(config), **body, **typed}, {})
     settings["sonarr_api_key"] = typed["sonarr_api_key"] or stored_key_for(settings["sonarr_url"])
     if not settings["sonarr_api_key"]:
         raise web.HTTPBadRequest(text="Enter Sonarr's API key")
@@ -17152,7 +16979,7 @@ async def setup(request):
     hashed = await asyncio.to_thread(hash_password, password)
 
     def _finish_setup() -> dict:
-        with CONFIG_LOCK:
+        with coord.config_store.lock:
             latest = read_config()
             if latest["auth"].get("password"):
                 raise web.HTTPForbidden(text=ALREADY_SET_UP)
@@ -17167,7 +16994,8 @@ async def setup(request):
         news_installed()  # a new install: nothing is "new" to it
         return auth
 
-    auth = await asyncio.to_thread(_finish_setup)
+    with sonarr_sync.on_coordinator(coord):
+        auth = await asyncio.to_thread(_finish_setup)
     return with_session(request, web.json_response({"logged_in": True}), auth)
 
 
@@ -17179,12 +17007,13 @@ async def set_language(request):
     coord = _coordinator(request)
 
     def _save_language() -> None:
-        with _coord_config_lock(coord):
-            config = _coord_read_config(coord)
+        with coord.config_store.lock:
+            config = read_config()
             config.setdefault("settings", {})["language"] = lang
-            _coord_write_config(coord, config)
+            write_config(config)
 
-    await asyncio.to_thread(_save_language)
+    with sonarr_sync.on_coordinator(coord):
+        await asyncio.to_thread(_save_language)
     return web.json_response({"ok": True})
 
 
@@ -17200,11 +17029,11 @@ async def change_password(request):
     hashed = await asyncio.to_thread(hash_password, new)  # scrypt off the event loop and before the lock
 
     coord = _coordinator(request)
-    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
+    push = coord.push()
 
     def _save_password() -> dict:
-        with _coord_config_lock(coord):  # a sync's write in between would bring the old password back
-            config = _coord_read_config(coord)
+        with coord.config_store.lock:  # a sync's write in between would bring the old password back
+            config = read_config()
             try:
                 push.unsubscribe_all()
             except OSError as e:
@@ -17215,21 +17044,22 @@ async def change_password(request):
                 secret=secrets.token_hex(32),
                 changed=datetime.now(timezone.utc).isoformat(),
             )
-            _coord_write_config(coord, config)
+            write_config(config)
             return config["auth"]
 
-    auth = await asyncio.to_thread(_save_password)
+    with sonarr_sync.on_coordinator(coord):
+        auth = await asyncio.to_thread(_save_password)
     return with_session(request, web.json_response({"ok": True}), auth)
 
 
 async def logout_others(request):
     """A new session secret, the password kept: every device but this one logs in again."""
     coord = _coordinator(request)
-    push = sonarr_sync.PUSH if _is_default_coord(coord) else coord.push()
+    push = coord.push()
 
     def _rotate_secret() -> dict:
-        with _coord_config_lock(coord):
-            config = _coord_read_config(coord)
+        with coord.config_store.lock:
+            config = read_config()
             if request.cookies.get(SESSION_COOKIE) and not logged_in(request, config["auth"]):
                 raise web.HTTPUnauthorized(text="Sign in required")
             try:
@@ -17237,10 +17067,11 @@ async def logout_others(request):
             except OSError as e:
                 raise web.HTTPServiceUnavailable(text=f"Could not revoke push devices: {no_credentials(e)}") from None
             config["auth"] = {**config["auth"], "secret": secrets.token_hex(32)}
-            _coord_write_config(coord, config)
+            write_config(config)
             return config["auth"]
 
-    auth = await asyncio.to_thread(_rotate_secret)
+    with sonarr_sync.on_coordinator(coord):
+        auth = await asyncio.to_thread(_rotate_secret)
     return with_session(request, web.json_response({"ok": True}), auth)
 
 
@@ -17286,7 +17117,7 @@ def _batch_has_worker_or_reservation(
     allow_reserved: str | StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> bool:
-    active = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
+    active = sonarr_sync.current_coordinator(coordinator)
     assert active is not None
     return active.has_worker_or_reservation(batch, allow_reserved=allow_reserved)
 
@@ -17298,9 +17129,9 @@ def _durable_record_groups(
     *,
     coordinator: JobCoordinator | None = None,
 ) -> tuple[list[tuple[dict, list[int]]], dict | None]:
-    active = sonarr_sync.COORDINATOR if _is_default_coord(coordinator) else coordinator
+    active = sonarr_sync.current_coordinator(coordinator)
     assert active is not None
-    upgrades_path = _coord_upgrades_file(active)
+    upgrades_path = active.upgrades_file()
     effective = record.request.runtime_options()
     per_item = effective.pop("item_options", {})
     groups: list[tuple[dict, list[int]]] = []
@@ -17338,12 +17169,9 @@ def launch_durable_records(
     reserved_slot: StartReservation | None = None,
     coordinator: JobCoordinator | None = None,
 ) -> int:
-    is_default = _is_default_coord(coordinator)
-    active = sonarr_sync.COORDINATOR if is_default else coordinator
-    assert active is not None
-    coord_kw = {} if is_default else {"coordinator": active}
+    active = sonarr_sync.current_coordinator(coordinator)
     passes = active.audio_passes
-    upgrades_path = _coord_upgrades_file(active)
+    upgrades_path = active.upgrades_file()
     count = 0
     grouped_jobs = []
     watched = None
@@ -17354,7 +17182,7 @@ def launch_durable_records(
         if mark_paused and (record.state == "paused" or active.pause_all_active):
             active.paused_jobs.add(record.id)
         record_slot = reserved_slot if reserved_slot is not None and reserved_slot.batch == record.id else None
-        if _batch_has_worker_or_reservation(record.id, allow_reserved=record_slot, **coord_kw):
+        if _batch_has_worker_or_reservation(record.id, allow_reserved=record_slot, coordinator=active):
             continue
         if record.request.direct:
             with ExitStack() as direct_stack:
@@ -17364,20 +17192,17 @@ def launch_durable_records(
                     if direct_slot is None:
                         continue
                     direct_stack.enter_context(direct_slot)
-                if start_admitted_direct_download(jobs.Added(record.id), reserved_slot=direct_slot, **coord_kw):
+                if start_admitted_direct_download(jobs.Added(record.id), reserved_slot=direct_slot, coordinator=active):
                     count += sum(c.state in jobs.ACTIVE_CHILD_STATES for c in record.children)
             continue
         effective = record.request.runtime_options()
         if isinstance(override := effective.get("options"), dict):
             active.job_options[record.id] = override
-        groups, watched = _durable_record_groups(record, watched, answered_audio, **coord_kw)
+        groups, watched = _durable_record_groups(record, watched, answered_audio, coordinator=active)
         if groups:
             first_kind = groups[0][0].get("kind")
             if first_kind != "audio_add":
-                if is_default:
-                    sonarr_sync.number_job(record.id, first_kind == "retry")
-                else:
-                    active.number_job(record.id, retry=first_kind == "retry")
+                active.number_job(record.id, retry=first_kind == "retry")
             grouped_jobs.append((record.id, groups))
     if answered_audio:
         with active.upgrades_lock:
@@ -17385,7 +17210,7 @@ def launch_durable_records(
             for episode_id in answered_audio:
                 (watched.get(str(episode_id)) or {}).pop("asked", None)
             write_atomic(upgrades_path, json.dumps(watched))
-        with sonarr_sync.on_coordinator(None if is_default else active):
+        with sonarr_sync.on_coordinator(active):
             for episode_id in answered_audio:
                 sonarr_sync.close_question(f"audio:{episode_id}")
     for batch, groups in grouped_jobs:
@@ -17394,12 +17219,12 @@ def launch_durable_records(
             if slot is not None:
                 batch_stack.enter_context(slot)
             previous = None
-            if _batch_has_worker_or_reservation(batch, allow_reserved=slot, **coord_kw):
+            if _batch_has_worker_or_reservation(batch, allow_reserved=slot, coordinator=active):
                 continue
             audio_groups = [(group, ids) for group, ids in groups if group.get("kind") == "audio_add"]
             if audio_groups:
                 with active.jobs_lock:
-                    if _batch_has_worker_or_reservation(batch, allow_reserved=slot, **coord_kw):
+                    if _batch_has_worker_or_reservation(batch, allow_reserved=slot, coordinator=active):
                         continue
                     for group, ids in audio_groups:
                         previous = start_audio_pass(
@@ -17408,7 +17233,7 @@ def launch_durable_records(
                             batch=batch,
                             anyway=group.get("anyway") is True,
                             reserved_slot=slot,
-                            **coord_kw,
+                            coordinator=active,
                         )
                         if previous is None:
                             break
@@ -17459,9 +17284,9 @@ def launch_durable_records(
                         video=group.get("video"),
                         audio=group.get("audio") or "",
                         after=previous,
+                        coordinator=active,
                         **extra_kw,
                         **service_kw,
-                        **coord_kw,
                     )
                 else:
                     slot_kw = {"reserved_slot": slot} if slot is not None else {}
@@ -17475,10 +17300,10 @@ def launch_durable_records(
                         proxy=group.get("proxy") or "",
                         video=group.get("video"),
                         audio=group.get("audio") or "",
+                        coordinator=active,
                         **slot_kw,
                         **extra_kw,
                         **service_kw,
-                        **coord_kw,
                     )
                 previous = started if isinstance(started, threading.Thread) else None
                 count += len(ids)
@@ -17486,15 +17311,15 @@ def launch_durable_records(
 
 
 def resume_queue(coordinator: JobCoordinator | None = None) -> int:
-    active = coordinator or sonarr_sync.COORDINATOR
-    is_default = active is sonarr_sync.COORDINATOR
+    active = sonarr_sync.current_coordinator(coordinator)
     backends: dict[str, str] | None = None
 
     def probe(_job: jobs.DownstreamJob, child: jobs.JobChild) -> jobs.AttemptObservation:
         nonlocal backends
         if backends is None:
             backends = {}
-            disk_cards = cards_on_disk() if is_default else cards_on_disk(coordinator=active)
+            with sonarr_sync.on_coordinator(active):
+                disk_cards = cards_on_disk()
             for card in disk_cards:
                 if not isinstance(card, dict):
                     continue
@@ -17509,16 +17334,8 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
             or backends.get(child.attempt_job_id or "")
             or ""
         )
-        if is_default:
+        with sonarr_sync.on_coordinator(active):
             return sonarr_sync.probe_attempt(child, backend_name)
-        return sonarr_sync.probe_attempt(
-            child,
-            backend_name,
-            store=active.job_store(),
-            runs_dir=active.runs_dir(),
-            engine=active.engine if sonarr_sync._is_builtin_backend(backend_name, active) else None,
-            coordinator=active,
-        )
 
     try:
         records = active.reconcile_startup(probe)
@@ -17528,29 +17345,21 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
 
     # Before relaunching: a publish killed part way whose worker forgot the attempt has no run left to settle it.
     sonarr_sync.settle_publish_journals(records, active)
-    if is_default:
-        return launch_durable_records(records, mark_paused=True)
     return launch_durable_records(records, mark_paused=True, coordinator=active)
 
 
 async def restore_queue(app):
     coordinator = app.get("_coordinator") if app is not None else None
-    if coordinator is None or coordinator is sonarr_sync.COORDINATOR:
+    with sonarr_sync.on_coordinator(coordinator):
         await _run_ui_sync(resume_queue)
-    else:
-        await _run_ui_sync(resume_queue, coordinator)
 
 
 async def watch_queue(coordinator: JobCoordinator | None = None):
-    save = (
-        sonarr_sync.save_queue
-        if coordinator is None or coordinator is sonarr_sync.COORDINATOR
-        else coordinator.save_queue
-    )
+    active = sonarr_sync.current_coordinator(coordinator)
     last = None
     while True:
         try:
-            last = await asyncio.to_thread(save, last)
+            last = await asyncio.to_thread(active.save_queue, last)
         except (OSError, jobs.LegacyQueueConversionError) as e:
             print(f"Could not keep the queue: {no_credentials(e)}", flush=True)
         await asyncio.sleep(5)
@@ -17813,10 +17622,10 @@ def build_app(**options) -> web.Application:
             explicit_coordinator.loops.register(
                 "watch_deferred_retries", functools.partial(watch_deferred_retries, explicit_coordinator)
             )
-    explicit_engine = options.get("engine")
-    if explicit_engine is None and explicit_coordinator is not None:
-        explicit_engine = explicit_coordinator.async_engine
-    built = _create_unified_app(
+    scoped_engine = (
+        explicit_coordinator.async_engine if (explicit_coordinator is not None and "engine" not in options) else None
+    )
+    return _create_unified_app(
         ui_routes=UI_ROUTES,
         v1_routes=V1_ROUTES,
         ui_middlewares=[same_origin_only, password_required],
@@ -17824,21 +17633,10 @@ def build_app(**options) -> web.Application:
         ui_security_headers=security_headers,
         ui_cleanup_ctx=_build_cleanup_ctx(coordinator) if explicit_coordinator is not None else UI_CLEANUP_CTX,
         ui_on_startup=[restore_queue],
+        coordinator=coordinator,
+        app_engine=scoped_engine,
         **options,
     )
-    target_apps: list[web.Application] = [built]
-    for sub in getattr(built, "_subapps", ()):
-        if sub not in target_apps:
-            target_apps.append(sub)
-    for sub_key in ("ui_app", "v1_app", "api_app"):
-        if (sub := built.get(sub_key)) is not None and sub not in target_apps:
-            target_apps.append(sub)
-    for target in target_apps:
-        target["_coordinator"] = coordinator
-        if explicit_engine is not None:
-            target["_explicit_engine"] = explicit_engine
-            target["engine"] = explicit_engine
-    return built
 
 
 _DEFAULT_APP: web.Application | None = None
@@ -17858,6 +17656,12 @@ def get_default_app() -> web.Application:
 def __getattr__(name: str):
     if name == "app":
         return get_default_app()
+    if name == "sync_threads":
+        return sonarr_sync.COORDINATOR.sync_threads
+    if name == "whole_syncs":
+        return sonarr_sync.COORDINATOR.whole_syncs
+    if name == "last_sync":
+        return sonarr_sync.COORDINATOR.last_sync
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

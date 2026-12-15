@@ -867,7 +867,7 @@ def test_127_in_process_downloader_config_reloads_immediately_without_restart(tm
     core_config_module.config.__dict__.update(loaded.__dict__)
     core_config_module.config_path = dl_yaml
     monkeypatch.setattr(web_sync, "DATA", tmp_path)
-    monkeypatch.setattr(web_mod, "SERIES_FILE", tmp_path / "config.yaml")
+    monkeypatch.setattr(web_sync, "CONFIG_FILE", tmp_path / "config.yaml")
     monkeypatch.setattr(web_mod, "CONFIG_HISTORY", tmp_path / "yaml-history")
     monkeypatch.setattr(web_sync, "SETTINGS", {**web_sync.SETTINGS_DEFAULTS, "downloader_config_dir": str(tmp_path)})
     engine = EmbeddedEngine()

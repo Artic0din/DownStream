@@ -277,7 +277,7 @@ def stand_ins(tvdb: int, show: dict) -> list[tuple[int, dict]]:
     now = datetime.now(timezone.utc)
     ranked = []
     client = sync._sonarr_client()
-    for inst in [None, *sync._coord_sonarrs().values()]:
+    for inst in [None, *sync.current_coordinator().sonarrs().values()]:
         target = sync.sonarr_target(inst)
         resolver = (lambda: sync.sonarr_target()) if inst is None else None
         try:
@@ -442,7 +442,9 @@ def run_check(now: datetime | None = None, reserved: bool = False) -> dict | Non
         for tag, (picks, ring, why) in picked_controls(config, before).items():
             try:
                 results[tag] = (
-                    check_service(tag, sync.ENGINE, picks, ring, config, now) if picks else skipped(now, why, "")
+                    check_service(tag, sync.current_coordinator().engine, picks, ring, config, now)
+                    if picks
+                    else skipped(now, why, "")
                 )
             except Exception as e:  # one service's unexpected failure must not stop the others or the save
                 # a service with no series to try stays skipped: nothing of it ran, so nothing of it failed

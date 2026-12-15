@@ -180,6 +180,8 @@ def create_app(
     wvd_devices: Sequence[Path] | None = None,
     prd_devices: Sequence[Path] | None = None,
     engine: Engine | None = None,
+    coordinator: Any | None = None,
+    app_engine: Engine | None = None,
 ) -> web.Application:
     """Assemble the unified thin-root aiohttp Application with isolated sibling sub-apps."""
     runtime = ServerRuntime(
@@ -274,6 +276,7 @@ def create_app(
         return await handler(request)
 
     root = web.Application(middlewares=[shared_compress, family_dispatch])
+    mounted_apps: list[web.Application] = [root]
     root.on_response_prepare.append(_root_response_prepare)
     root.update(shared_dl_state)
     root["_route_families"] = route_families
@@ -302,6 +305,7 @@ def create_app(
     ]
     v1_app.add_routes(v1_defs)
     root.add_subapp("/api/v1", v1_app)
+    mounted_apps.append(v1_app)
     root["_subapp_families"]["/api/v1"] = "v1"
 
     # 3. Mount Downloader REST prefix sub-apps (each isolated with CORS + no_5xx + X-Secret-Key).
@@ -326,6 +330,7 @@ def create_app(
         for method, sub_path, handler in entries:
             sub.router.add_route(method, sub_path, handler)
         root.add_subapp(prefix, sub)
+        mounted_apps.append(sub)
         root["_subapp_families"][prefix] = "downloader_api"
 
     # 4. Optional /api/dashboard sibling sub-app (serve.dashboard.key; returns 404 when no key is configured).
@@ -346,6 +351,7 @@ def create_app(
         for method, path, handler, _remote in DASHBOARD_ROUTES:
             dash_app.router.add_route(method, path[len(dash_prefix) :] or "/", handler)
         root.add_subapp(dash_prefix, dash_app)
+        mounted_apps.append(dash_app)
         root["_subapp_families"][dash_prefix] = "dashboard"
 
     # 5. Optional /api/docs sibling sub-app (Swagger UI + OpenAPI spec).
@@ -353,12 +359,15 @@ def create_app(
         docs_app = _make_docs_subapp(active_dl_routes, dl_middlewares, shared_dl_state)
         docs_app["_subapp_prefix"] = "/api/docs"
         root.add_subapp("/api/docs", docs_app)
+        mounted_apps.append(docs_app)
         root["_subapp_families"]["/api/docs"] = "docs"
 
     # 6. Optional /playready sibling sub-app (PlayReady CDM endpoints).
     playready_app: web.Application | None = None
     if runtime.playready_enabled:
         playready_app = mount_playready_subapp(root, runtime.playready_config, no_key=no_key, isolated=True)
+        if playready_app is not None:
+            mounted_apps.append(playready_app)
         root["_subapp_families"]["/playready"] = "playready_cdm"
 
     # 7. Root-level single-segment Downloader REST routes (/api/health, /api/services, /api/download, /api/config, ...).
@@ -389,4 +398,11 @@ def create_app(
         ui_cleanup_ctx=ui_cleanup_ctx,
         logger=log,
     )
+    scoped_engine = app_engine if app_engine is not None else (resolved_engine if engine is not None else None)
+    for target in mounted_apps:
+        if coordinator is not None:
+            target["_coordinator"] = coordinator
+        if scoped_engine is not None:
+            target["_explicit_engine"] = scoped_engine
+            target["engine"] = scoped_engine
     return root

@@ -215,6 +215,7 @@ class JobCoordinator:
         clock: Callable[[], datetime] | None = None,
         timezone_provider: Callable[[], ZoneInfo] | None = None,
         sonarr: SonarrClient | None = None,
+        sonarr_client_adapter: Callable[[SonarrClient], SonarrClient] | None = None,
         tmdb: Any = None,
         runs_dir: Path | Callable[[], Path] | None = None,
         jobs_file: Path | Callable[[], Path] | None = None,
@@ -222,6 +223,10 @@ class JobCoordinator:
         upgrades_file: Path | Callable[[], Path] | None = None,
         job_store_factory: Callable[[], jobs.JobStore] | None = None,
         pause_all_hook: tuple[Callable[[], bool], Callable[[bool], None]] | None = None,
+        engine_hook: tuple[Callable[[], SyncEngine], Callable[[SyncEngine], None]] | None = None,
+        settings_provider: Callable[[], SettingsSnapshot] | None = None,
+        active_runs_provider: Callable[[], set[str]] | None = None,
+        waiting_provider: Callable[[], dict[Any, Any]] | None = None,
         capacity_limit: int = DEFAULT_ASKED_AT_ONCE,
     ) -> None:
         self._data_dir = data_dir
@@ -231,10 +236,15 @@ class JobCoordinator:
         self._upgrades_file = upgrades_file
         self._job_store_factory = job_store_factory
         self._pause_all_hook = pause_all_hook
+        self._engine_hook = engine_hook
+        self._settings_provider = settings_provider
+        self._active_runs_provider = active_runs_provider
+        self._waiting_provider = waiting_provider
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._timezone_provider = timezone_provider
         self._sonarr_lock = threading.Lock()
         self._sonarr: SonarrClient = sonarr if sonarr is not None else HttpSonarrClient()
+        self._sonarr_client_adapter = sonarr_client_adapter
         self.tmdb = tmdb
         self.capacity_limit = capacity_limit
 
@@ -264,7 +274,7 @@ class JobCoordinator:
         self.slots = threading.Condition()
 
         # Queue & worker execution tables (guarded by jobs_lock / capacity_lock).
-        self.waiting: dict[str, dict[str, Any]] = {}
+        self._waiting: dict[Any, Any] = {}
         self.unqueued: set[tuple[str | None, str]] = set()
         self.running_jobs: dict[str, dict[str, Any]] = {}
         self.batch_jobs: dict[str, list[dict[str, Any]]] = {}
@@ -277,9 +287,10 @@ class JobCoordinator:
         self.sync_threads: list[threading.Thread] = []
         self.whole_syncs: list[threading.Thread] = []
         self.last_sync: datetime | None = None
+        self.health: dict[str, Any] = {"downloader": {"ok": None}, "sonarr": {"ok": None}, "radarr": {"ok": None}}
 
         # Per-coordinator active EpisodeRun tracking and sweep isolation.
-        self.active_runs: set[str] = set()
+        self._active_runs: set[str] = set()
         self._approvals: dict[str, dict[str, str]] = {}
         self._approval_lock = threading.Lock()
         self._authentications: dict[str, dict[str, Any]] = {}
@@ -318,6 +329,29 @@ class JobCoordinator:
     def data_dir(self) -> Path:
         return self._data_dir() if callable(self._data_dir) else self._data_dir
 
+    def data_path(self, filename: str) -> Path:
+        return self.data_dir() / filename
+
+    @property
+    def active_runs(self) -> set[str]:
+        if self._active_runs_provider is not None:
+            return self._active_runs_provider()
+        return self._active_runs
+
+    @active_runs.setter
+    def active_runs(self, value: set[str]) -> None:
+        self._active_runs = value
+
+    @property
+    def waiting(self) -> dict[Any, Any]:
+        if self._waiting_provider is not None:
+            return self._waiting_provider()
+        return self._waiting
+
+    @waiting.setter
+    def waiting(self, value: dict[Any, Any]) -> None:
+        self._waiting = value
+
     def runs_dir(self) -> Path:
         if self._runs_dir is not None:
             return self._runs_dir() if callable(self._runs_dir) else self._runs_dir
@@ -352,7 +386,21 @@ class JobCoordinator:
         return self.config_store.settings_snapshot().timezone
 
     def settings_snapshot(self) -> SettingsSnapshot:
+        if self._settings_provider is not None:
+            return self._settings_provider()
         return self.config_store.settings_snapshot()
+
+    def settings(self) -> Mapping[str, Any]:
+        return self.settings_snapshot().values
+
+    def downloads_dir(self) -> Path:
+        return self.settings_snapshot().downloads
+
+    def sonarrs(self) -> Mapping[str, Mapping[str, Any]]:
+        return self.settings_snapshot().sonarrs
+
+    def auto_days(self) -> float:
+        return self.settings_snapshot().auto_days
 
     def push(self) -> Push:
         """Return this coordinator's scoped web-push subscription store."""
@@ -365,6 +413,11 @@ class JobCoordinator:
     def sonarr(self) -> SonarrClient:
         with self._sonarr_lock:
             return self._sonarr
+
+    def sonarr_client(self) -> SonarrClient:
+        """Return the active SonarrClient, applying any coordinator-scoped adapter."""
+        client = self.sonarr
+        return self._sonarr_client_adapter(client) if self._sonarr_client_adapter is not None else client
 
     def set_sonarr(self, client: SonarrClient) -> SonarrClient:
         """Bind the active SonarrClient adapter (HttpSonarrClient or test FakeSonarr)."""
@@ -398,6 +451,8 @@ class JobCoordinator:
 
     @property
     def engine(self) -> SyncEngine:
+        if self._engine_hook is not None:
+            return self._engine_hook[0]()
         with self._engine_lock:
             if self._engine is None:
                 self._engine = SyncEngine(get_default_engine(), bridge=get_default_loop_bridge())
@@ -410,6 +465,12 @@ class JobCoordinator:
     def set_engine(self, engine: Engine | SyncEngine) -> SyncEngine:
         """Bind the active Engine adapter (live EmbeddedEngine or test FakeEngine)."""
         wrapped = engine if isinstance(engine, SyncEngine) else SyncEngine(engine, bridge=get_default_loop_bridge())
+        if self._engine_hook is not None:
+            previous = self._engine_hook[0]()
+            self._engine_hook[1](wrapped)
+            with self._engine_lock:
+                self._engine = wrapped
+            return previous
         with self._engine_lock:
             previous = self._engine
             self._engine = wrapped
@@ -429,17 +490,41 @@ class JobCoordinator:
         with contextlib.suppress(Exception):
             get_default_loop_bridge().run(client.close(), timeout=2.0)
 
-    def worker_config(self, name: str) -> dict[str, Any] | None:
+    def worker_configs(self) -> dict[str, dict[str, Any]]:
+        """Return all configured remote worker entries keyed by stripped name."""
+        raw = self.settings_snapshot().values.get("workers") or ()
+        configs: dict[str, dict[str, Any]] = {}
+        for entry in raw:
+            if isinstance(entry, Mapping):
+                worker_name = str(entry.get("name") or "").strip()
+                if worker_name:
+                    configs[worker_name] = dict(entry)
+        return configs
+
+    def worker_config(
+        self,
+        name: str,
+        *,
+        workers: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
         """Return a copy of configured worker entry ``name``, or None when absent."""
         wanted = str(name or "").strip()
         if not wanted:
             return None
-        workers = self.settings_snapshot().values.get("workers") or ()
-        for entry in workers:
+        if isinstance(workers, Mapping):
+            if wanted in workers:
+                return dict(workers[wanted])
+            lowered = wanted.lower()
+            for key, entry in workers.items():
+                if str(key).strip().lower() == lowered:
+                    return dict(entry)
+            return None
+        entries = workers if workers is not None else (self.settings_snapshot().values.get("workers") or ())
+        for entry in entries:
             if isinstance(entry, Mapping) and str(entry.get("name") or "").strip() == wanted:
                 return dict(entry)
         lowered = wanted.lower()
-        for entry in workers:
+        for entry in entries:
             if isinstance(entry, Mapping) and str(entry.get("name") or "").strip().lower() == lowered:
                 return dict(entry)
         return None
@@ -456,6 +541,53 @@ class JobCoordinator:
                 or worker_name in self._worker_overrides
                 or any(k.lower() == cache_key for k in self._worker_overrides)
             )
+
+    def is_builtin_backend(self, backend_name: str = "") -> bool:
+        """Return whether ``backend_name`` targets this coordinator's built-in engine."""
+        name = str(backend_name or "").strip()
+        if not name:
+            return True
+        if self.has_cached_worker_engine(name):
+            return False
+        return name == "serve" and self.worker_config(name) is None
+
+    def resolve_engine(
+        self,
+        backend_name: str = "",
+        *,
+        job_id: str | None = None,
+        allow_cached: bool = False,
+        worker_cfg: Mapping[str, Any] | None = None,
+    ) -> SyncEngine:
+        """Resolve the SyncEngine for ``backend_name`` (attempt binding -> override -> configured/cached -> built-in)."""
+        if job_id and (bound := self.attempt_engine(job_id)) is not None:
+            return bound
+        name = str(backend_name or "").strip()
+        if not name:
+            return self.engine
+        if worker_cfg is None and self.is_builtin_backend(name):
+            return self.engine
+        return self.worker_engine(name, worker_cfg=worker_cfg, allow_cached=allow_cached)
+
+    def resolve_async_engine(
+        self,
+        backend_name: str = "",
+        *,
+        job_id: str | None = None,
+        allow_cached: bool = False,
+        worker_cfg: Mapping[str, Any] | None = None,
+        fallback_engine: Engine | None = None,
+    ) -> Engine:
+        """Resolve the async Engine for ``backend_name`` using the same rules as :meth:`resolve_engine`."""
+        resolved = self.resolve_engine(
+            backend_name,
+            job_id=job_id,
+            allow_cached=allow_cached,
+            worker_cfg=worker_cfg,
+        )
+        if fallback_engine is not None and resolved is self.engine:
+            return fallback_engine
+        return resolved.async_engine
 
     def cached_worker_downloads(self, name: str) -> str | None:
         """Return the last seen worker-local downloads path for ``name``, or None if uncached."""
@@ -539,7 +671,7 @@ class JobCoordinator:
                 if worker_name == "serve":
                     return self.engine
                 raise EngineError(
-                    APIErrorCode.SERVICE_UNAVAILABLE,
+                    APIErrorCode.SERVICE_UNAVAILABLE if allow_cached else APIErrorCode.NOT_FOUND,
                     f"Worker {worker_name!r} is not configured",
                     retryable=False,
                 )

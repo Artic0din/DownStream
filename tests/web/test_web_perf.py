@@ -672,7 +672,9 @@ def test_hand_edited_config_invalidates_sonarr_library_and_inflight_fetch(tmp_pa
         old_fetch = pool.submit(web.sonarr_series)
         try:
             assert started.wait(5), "old fetch never started"
-            web.SERIES_FILE.write_text("settings: {sonarr_url: 'http://sonarr.test', sonarr_api_key: replacement-key}")
+            web.sonarr_sync.CONFIG_FILE.write_text(
+                "settings: {sonarr_url: 'http://sonarr.test', sonarr_api_key: replacement-key}"
+            )
             assert web.read_config()["settings"]["sonarr_api_key"] == "replacement-key"
             assert web.known_order(100, web.read_config()["settings"]) == "official"
         finally:
