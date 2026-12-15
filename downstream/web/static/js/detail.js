@@ -69,14 +69,14 @@ function epAvail(probe, e, u, checking, trusty) {
   const n = e.seasonNumber, svcName = seasonSvc(u, n), q = qualText(probe.qualities?.[String(n)]);
   const listed = String(e.id) in (probe.available || {}), failedPage = pageFailed(probe, u, n);
   if (trusty && !listed && !failedPage) return aired(e) ? { kind: 'unavailable', text: `Not on ${svcName}` } : { kind: 'none', text: '' };
-  if (q && (listed || !trusty || failedPage)) return { kind: 'known', text: `Available on ${svcName}: ${q}` };
+  if (q && (listed || !trusty)) return { kind: 'known', text: `Available on ${svcName}: ${q}` };
   return checking.has(n) && (listed || !trusty) ? { kind: 'checking', text: 'Checking quality…' } : { kind: 'none', text: '' };
 }
 function seasonBadge(probe, n, list, u, checking, trusty) {
   if (!probe || n <= 0) return '';
   const listed = list.some(e => String(e.id) in (probe.available || {})), q = qualText(probe.qualities?.[String(n)]);
   const failedPage = pageFailed(probe, u, n);
-  if (q && (listed || !trusty || failedPage)) return `<span class="qpill">${esc(q)}</span>`;
+  if (q && (listed || !trusty)) return `<span class="qpill">${esc(q)}</span>`;
   if (checking.has(n) && (listed || !trusty)) return '<span class="qpill muted" aria-hidden="true">Checking quality…</span>';
   if (trusty && !failedPage && list.some(aired) && !listed) return `<span class="qpill muted">Not on ${esc(seasonSvc(u, n))}</span>`;
   return '';
@@ -596,8 +596,9 @@ function detail(root, s, u, watch) {
     if (t?.matches('[data-redl]')) {
       const id = +t.dataset.redl, ep = (eps || []).find(x => x.id === id), fid = ep?.episodeFileId;
       const note = replaceNote(probeData, ep ? [ep] : [], u, qt.checking, qt.trusty());
-      if (!await confirmed(`Replace ${code(ep)}?`, 'Replace', `Replaces the file on disk of ${code(ep)} ${ep.title}.${note}`) || !t.isConnected) return;
-      download([[[id], { sonarr: where.sonarr, replace: true, ...(fid ? { files: () => ({ [id]: fid }) } : {}) }]], t, sent, refresh);
+      if (!await confirmed(`Replace ${code(ep)}?`, 'Replace', `Replaces the file on disk of ${code(ep)} ${ep.title}.${note}`) || !root.isConnected) return;
+      const btn = t.isConnected ? t : root.querySelector(`[data-redl="${id}"]`) || root;
+      download([[[id], { sonarr: where.sonarr, replace: true, ...(fid ? { files: () => ({ [id]: fid }) } : {}) }]], btn, sent, refresh);
     }
     if (t?.dataset.dlSeason != null) {
       const n = +t.dataset.dlSeason;

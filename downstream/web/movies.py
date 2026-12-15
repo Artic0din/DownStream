@@ -663,20 +663,27 @@ def where(
     return "missing", why
 
 
-_TRACK_DL_FLAGS = ("--profile", "--remote", "--cdm-type", "--server")
+_TRACK_PARAM_KEYS = ("profile", "remote", "cdm_type", "server")
 
 
-def _quality_key(entry: dict, config: dict) -> str:
-    """Digest of movie setup and effective track-affecting options (no raw option values or secrets stored)."""
+def _quality_key(entry: dict, config: dict, coord=None, engine: SyncEngine | None = None) -> str:
+    """Digest of movie setup and effective track-affecting options (including worker dl defaults; no secrets stored)."""
     if not entry.get("service"):
         return ""
-    show = {**entry, "service": str(entry["service"])}
-    dl, own = sonarr_sync.stacked(show, config)
-    relevant = {
-        "for": setup_key(entry),
-        "dl": {flag: dl.get(flag) for flag in _TRACK_DL_FLAGS if flag in dl},
-        "own": own,
-    }
+    service = str(entry["service"])
+    show = {**entry, "service": service}
+    eng = engine
+    if eng is None and coord is not None:
+        with contextlib.suppress(EngineError, sonarr_sync.JobFailed, AttributeError):
+            _, eng = sonarr_sync.resolve_worker(service, config, coordinator=coord)
+    if eng is not None:
+        params, own = _movie_dl_params(show, config, eng)
+        effective = {k: params[k] for k in _TRACK_PARAM_KEYS if k in params}
+    else:
+        dl, own = sonarr_sync.stacked(show, config)
+        params = options.to_params(dl, options.dl_specs())
+        effective = {k: params[k] for k in _TRACK_PARAM_KEYS if k in params}
+    relevant = {"for": setup_key(entry), "dl": effective, "own": own}
     return hashlib.sha256(json.dumps(relevant, sort_keys=True, default=str).encode("utf8")).hexdigest()
 
 
@@ -692,10 +699,10 @@ def _quality_fresh(quality: dict | None, key: list[str], qkey: str = "") -> bool
     return datetime.now(timezone.utc) - checked < timedelta(days=7)
 
 
-def _public_quality(quality: dict | None, entry: dict, config: dict) -> dict | None:
+def _public_quality(quality: dict | None, entry: dict, config: dict, coord=None) -> dict | None:
     if not entry.get("service"):
         return None
-    if not _quality_fresh(quality, setup_key(entry), _quality_key(entry, config)) or quality.get("remote"):
+    if not _quality_fresh(quality, setup_key(entry), _quality_key(entry, config, coord=coord)) or quality.get("remote"):
         return None
     video, audio = str(quality.get("video") or ""), str(quality.get("audio") or "")
     if not video and not audio:
@@ -703,12 +710,14 @@ def _public_quality(quality: dict | None, entry: dict, config: dict) -> dict | N
     return {"video": video, "audio": audio, "checked": str(quality.get("checked") or "")}
 
 
-def _save_quality_if_current(coord, tmdb: int, skey: list[str], qkey: str, started: int, stored: dict) -> None:
+def _save_quality_if_current(
+    coord, tmdb: int, skey: list[str], qkey: str, started: int, stored: dict, engine: SyncEngine
+) -> None:
     """Persist quality only if the movie's setup hasn't changed and no newer probe won while this one ran."""
     with coord.jobs_lock:
         current_config = sonarr_sync.read_file(coord)
         current_entry = movie_entries(current_config).get(tmdb) or {}
-        if setup_key(current_entry) != skey or _quality_key(current_entry, current_config) != qkey:
+        if setup_key(current_entry) != skey or _quality_key(current_entry, current_config, engine=engine) != qkey:
             return
         state = read_state(coord, strict=True)
         own = dict(state.get(str(tmdb)) or {})
@@ -744,7 +753,8 @@ def probe_quality(tmdb: int, coord, *, refresh: bool = False) -> dict:
         entry = movie_entries(config).get(tmdb) or {}
         if not entry.get("service"):
             raise NotNow("Pick a service for this movie first")
-        skey, qkey = setup_key(entry), _quality_key(entry, config)
+        _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
+        skey, qkey = setup_key(entry), _quality_key(entry, config, engine=engine)
         own = read_state(coord).get(str(tmdb)) or {}
         if not refresh and _quality_fresh(own.get("quality"), skey, qkey):
             q = own["quality"]
@@ -759,7 +769,6 @@ def probe_quality(tmdb: int, coord, *, refresh: bool = False) -> dict:
         if len(found) != 1:
             raise NotNow(f"Radarr has no movie with TMDB id {tmdb}")
         movie = found[0]
-        _, engine = sonarr_sync.resolve_worker(str(entry["service"]), config, coordinator=coord)
         match = matched(entry, movie, config, coord, engine, manual=True, record_miss=False)
         show = {**entry, "service": str(entry["service"])}
         asked = _movie_track_request(entry, match, config, engine)
@@ -774,7 +783,7 @@ def probe_quality(tmdb: int, coord, *, refresh: bool = False) -> dict:
                 "qkey": qkey,
                 "started": started,
             }
-            _save_quality_if_current(coord, tmdb, skey, qkey, started, stored)
+            _save_quality_if_current(coord, tmdb, skey, qkey, started, stored, engine)
             return {"video": "", "audio": "", "remote": True, "checked": now}
         tracks = sonarr_sync.list_tracks(show, config, asked, sonarr_sync.EVERY_TRACK, engine)
         summary = sonarr_sync.summarize_tracks(tracks) or {"video": "", "audio": ""}
@@ -786,7 +795,7 @@ def probe_quality(tmdb: int, coord, *, refresh: bool = False) -> dict:
             "qkey": qkey,
             "started": started,
         }
-        _save_quality_if_current(coord, tmdb, skey, qkey, started, stored)
+        _save_quality_if_current(coord, tmdb, skey, qkey, started, stored, engine)
         return {"video": summary["video"], "audio": summary["audio"], "checked": now}
 
 
@@ -805,7 +814,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
             entry = entries.get(m["tmdbId"]) or {}
             own = state.get(str(m["tmdbId"])) or {}
             status, why = where(m, entry, own, busy, downloads, job_failures.get(m["tmdbId"]))
-            quality = _public_quality(own.get("quality"), entry, config)
+            quality = _public_quality(own.get("quality"), entry, config, coord=coord)
             out.append(
                 {
                     "tmdbId": m["tmdbId"],

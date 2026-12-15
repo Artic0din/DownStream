@@ -23899,6 +23899,10 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
             bad_float = await client.post("/api/probe/qualities", json={"tvdbId": 7.9}, headers=h)
             bad_season = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [1.5]}, headers=h)
             bad_str = await client.post("/api/probe/qualities", json={"tvdbId": "inf"}, headers=h)
+            bad_long = await client.post("/api/probe/qualities", json={"tvdbId": "9" * 5000}, headers=h)
+            bad_saved = await client.post(
+                "/api/probe/qualities", json={"show": show, "seriesId": 8, "savedTvdbId": "not-an-id"}, headers=h
+            )
             # Failed probe on season 2 does not advance qualities_checked.
             r_fail = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [2]}, headers=h)
             b_fail = await r_fail.json()
@@ -23919,13 +23923,34 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
                 qualities_patch={"3": {"video": "720p AVC SDR", "audio": ""}},
             )
             r_s2 = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [2]}, headers=h)
-            return bad_float.status, bad_season.status, bad_str.status, b_fail, b_remote, await r_s2.json()
+            # Older per-season write timestamp must not overwrite a newer season quality.
+            older_t = 1
+            web.keep_service_list(
+                7,
+                show,
+                {"available": {}, "titles": []},
+                qualities_patch={"2": {"video": "480p AVC SDR", "audio": ""}},
+                qualities_started=older_t,
+            )
+            after_older = json.loads(web.SERVICE_LISTS.read_text())["7"]["qualities"]
+            return (
+                bad_float.status,
+                bad_season.status,
+                bad_str.status,
+                bad_long.status,
+                bad_saved.status,
+                b_fail,
+                b_remote,
+                await r_s2.json(),
+                after_older,
+            )
 
-    st_f, st_s, st_i, b_fail, b_remote, b_s2 = asyncio.run(go())
-    assert (st_f, st_s, st_i) == (400, 400, 400)
+    st_f, st_s, st_i, st_l, st_sv, b_fail, b_remote, b_s2, after_older = asyncio.run(go())
+    assert (st_f, st_s, st_i, st_l, st_sv) == (400, 400, 400, 400, 400)
     assert b_fail["qualities_checked"] == old_checked
     assert "1" not in b_remote["qualities"]
     assert b_s2["qualities"] == {
         "2": {"video": "2160p HEVC DV", "audio": ""},
         "3": {"video": "720p AVC SDR", "audio": ""},
     }
+    assert after_older["2"] == {"video": "2160p HEVC DV", "audio": ""}
