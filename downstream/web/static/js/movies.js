@@ -31,8 +31,7 @@ function shelf(root) {
     ${Object.entries({ '': 'All', ...STATUS }).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></div><div data-body>${skeleton(3)}</div>`;
   const body = root.querySelector('[data-body]'), mine = turn, sc = root.closest('.scroll');
   const search = root.querySelector('input'), show = root.querySelector('select');
-  search.value = savedShelf.query;
-  show.value = savedShelf.status;
+  search.value = savedShelf.query, show.value = savedShelf.status;
   const draw = () => {
     const q = search.value.trim(), status = show.value;
     const k = q.toLocaleLowerCase(), shown = movies.filter(m => m.title.toLocaleLowerCase().includes(k) && (!status || m.status === status));
@@ -45,22 +44,23 @@ function shelf(root) {
     api('/api/movies').then(a => {
       if (now !== asked || !root.isConnected) return;
       if (!a.radarr) return paint(root, noRadarr());
-      const first = seen === null;
-      const returning = first && root.querySelector('h1:focus');
-      const href = returning ? savedShelf.href : body.querySelector('a:focus')?.hash;
+      const first = seen === null, heading = first && root.querySelector('h1:focus');
+      const href = heading ? savedShelf.href : body.querySelector('a:focus')?.hash;
       seen = a.ended, movies = a.movies;
       draw();
-      if (returning) sc.scrollTop = savedShelf.scroll;
+      if (heading) sc.scrollTop = savedShelf.scroll;
       const link = href && body.querySelector(`a[href="${href}"]`);
       if (link) link.focus({ preventScroll: !first });
-      else if (href) {
-        let partial;
-        const visible = returning && [search, ...body.querySelectorAll('a')].find(el => {
+      else if (href || (heading && heading.getBoundingClientRect().bottom <= 0)) {
+        const style = getComputedStyle(sc), start = parseFloat(style.scrollPaddingTop), end = innerHeight - parseFloat(style.scrollPaddingBottom);
+        let visible, partial;
+        const target = [search, ...body.querySelectorAll('a')].find(el => {
           const { top, bottom } = el.getBoundingClientRect();
           if (top < innerHeight && bottom > 0) partial ??= el;
-          return top >= 0 && bottom <= innerHeight;
+          if (top >= 0 && bottom <= innerHeight) visible ??= el;
+          return visible === search || (top >= start && bottom <= end);
         });
-        (visible || partial || search).focus({ preventScroll: true });
+        (target || visible || partial || search).focus({ preventScroll: true });
       }
       if (first && last > seen) seen = last, load();  // an import that ended as /api/movies answered, told by the stream first (#257)
     }, e => now === asked && mine === turn && !movies && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows

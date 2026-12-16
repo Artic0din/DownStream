@@ -94,6 +94,37 @@ def add_harbor_movies(server):
     )
 
 
+def assert_tab_stays_on_the_shelf(page: Page, top: int):
+    scroll = page.locator(".scroll")
+    expect(scroll).to_have_js_property("scrollTop", top)
+    focused = page.get_by_role("main").locator("a:focus")
+    expect(focused).to_be_in_viewport()
+    href = focused.get_attribute("href")
+    page.keyboard.press("Tab")
+    expect(focused).to_be_in_viewport()
+    expect(focused).not_to_have_attribute("href", href)
+    expect(scroll).to_have_js_property("scrollTop", top)
+
+
+def test_returning_from_series_keeps_the_keyboard_on_the_scrolled_movies(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 1280, "height": 800})
+    server = shelf(downstream, tmp_path, page)
+    add_harbor_movies(server)
+    movies_link(page).click()
+    main = page.get_by_role("main")
+    movie = main.get_by_role("link", name="Harbor 34, 2021, Missing")
+    expect(movie).to_be_visible()
+    expect(main.get_by_role("heading", name="Movies", exact=True)).to_be_focused()
+    movie.evaluate("el => el.scrollIntoView({ block: 'end' })")
+    top = page.locator(".scroll").evaluate("el => el.scrollTop")
+    assert top > 0
+    page.get_by_role("navigation").first.get_by_role("link", name=re.compile(r"^Series\b")).click()
+    expect(main.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    movies_link(page).click()
+
+    assert_tab_stays_on_the_shelf(page, top)
+
+
 @pytest.mark.parametrize("back", ["Back to Movies", "browser"])
 @pytest.mark.parametrize("change, height", [("none", None), ("resize", None), ("import", None), ("import", 300)])
 def test_back_to_the_scrolled_movie_shelf_restores_the_filters_and_focus(
@@ -394,9 +425,12 @@ def test_an_import_that_ends_while_the_shelf_is_open_shows_on_it_at_once(downstr
     page.goto(f"{server.url}/#/movies")
     main = page.get_by_role("main")
     expect(main.get_by_role("link", name=re.compile(r"^The Long Harbor, 2021, Downloading"))).to_be_visible()
+    show = main.get_by_role("combobox", name="Show")
+    show.focus()
     page.evaluate("window.kept = 1")  # gone if the page loads again
     import_ends(server, monkeypatch)
     expect(main.get_by_role("link", name=re.compile(r"^The Long Harbor, 2021, On Disk"))).to_be_visible()
+    expect(show).to_be_focused()
     assert page.evaluate("window.kept") == 1
 
 
@@ -417,6 +451,26 @@ def test_a_refresh_that_removes_the_focused_movie_returns_focus_to_search(downst
     expect(search).to_be_focused()
     expect(search).to_have_value("Harbor")
     expect(show).to_have_value("downloading")
+
+
+def test_a_refresh_that_removes_a_movie_keeps_focus_in_the_scrolled_results(downstream, tmp_path, page, monkeypatch):
+    page.set_viewport_size({"width": 1280, "height": 800})
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    add_harbor_movies(server)
+    page.goto(f"{server.url}/#/movies")
+    show = page.get_by_role("combobox", name="Show")
+    show.select_option(label="Missing")
+    movie = page.get_by_role("link", name="Harbor 34, 2021, Missing")
+    movie.focus()
+    movie.evaluate("el => el.scrollIntoView({ block: 'center' })")
+    top = page.locator(".scroll").evaluate("el => el.scrollTop")
+    assert top > 0
+    next(m for m in server.sonarr.radarr if m["title"] == "Harbor 34")["hasFile"] = True
+    import_ends(server, monkeypatch)
+
+    expect(movie).to_have_count(0)
+    expect(show).to_have_value("missing")
+    assert_tab_stays_on_the_shelf(page, top)
 
 
 @pytest.mark.parametrize("renamed", [False, True])
@@ -440,7 +494,12 @@ def test_a_refresh_does_not_move_the_shelf_after_scrolling_away(downstream, tmp_
     if renamed:
         server.sonarr.radarr[0]["title"] = "The Long Harbour"
     import_ends(server, monkeypatch)
-    expect(search if renamed else page.get_by_role("link", name="The Long Harbor, 2021, On Disk")).to_be_focused()
+    if renamed:
+        expect(movie).to_have_count(0)
+        expect(page.get_by_role("main").locator("a:focus")).to_be_in_viewport()
+    else:
+        expect(page.get_by_role("link", name="The Long Harbor, 2021, On Disk")).to_be_focused()
+    expect(search).to_have_value("Harbor")
     expect(scroll).to_have_js_property("scrollTop", top)
 
 
