@@ -78,7 +78,7 @@ export async function copy(text) {
   await navigator.clipboard.writeText(text);
   say('Copied');
 }
-const primary = (label, attrs = '') => `<button class="btn primary block lg" ${attrs}>${label}</button>`;
+const primary = label => `<button class="btn primary block lg">${label}</button>`;
 const LOGO = '<span class="wordmark" role="img" aria-label="DownStream"></span>';
 function seat() {
   const host = [...app.querySelectorAll(':scope > dialog[open]')].at(-1) || document.body;
@@ -210,7 +210,8 @@ function auth(title, body, { submit, act, input } = {}, at = '') {
 function modal(kind, title) {
   let d = app.querySelector(`:scope > dialog.${kind}`);
   if (!d) {
-    d = app.appendChild(Object.assign(document.createElement('dialog'), { className: kind }));
+    d = app.appendChild(document.createElement('dialog'));
+    d.className = kind;
     d.onclose = () => {
       seat();
       if (document.activeElement === document.body) focusOn(app.querySelector('main h1'));
@@ -224,10 +225,11 @@ function modal(kind, title) {
 
 export function sheet(title, body, { action = '', cancel = 'Cancel', submit, protect } = {}) {
   const d = modal('sheet', title);
-  d.innerHTML = `<div class="grab" aria-hidden="true"></div><form novalidate><div class="bar-h"><span>${cancel
+  d.innerHTML = `<div class="grab"></div><form novalidate><div class="bar-h"><span>${cancel
     ? `<button class="btn sm" type="button" data-close>${esc(cancel)}</button>` : ''}</span><h2 tabindex="-1">${esc(title)}</h2>
     <span>${action ? `<button class="btn sm primary">${esc(action)}</button>` : ''}</span></div>${body}</form>`;
   seat();
+  import('./drag.js').then(m => m.drag(d));
   const f = d.querySelector('form'), clear = () => f.querySelector('#sheet-err')?.remove();
   const dismiss = protect?.(d, f, send);
   f.onclick = e => {
@@ -274,13 +276,13 @@ export function confirmed(title, action, text = '', danger = true) {
 export function withPassword(title, action, work, before = '') {
   const ask = (value = '', err = '') => {
     const d = sheet(title, `${before}<div class="group">${field('password', 'Password', { type: 'password', value, err,
-      attrs: 'autocomplete="current-password"' })}</div><div class="stack"><button class="btn primary block lg">${esc(action)}</button></div>`, {
+      attrs: 'autocomplete="current-password"' })}</div><div class="stack">${primary(esc(action))}</div>`, {
       submit: async form => {
         const typed = form.password.value;
         try { await work(typed); } catch (e) { if (e.status !== 403) throw e; ask(typed, e.message); }
       } });
-    const pw = d.querySelector('[name="password"]'), go = d.querySelector('.primary'), check = () => go.setAttribute('aria-disabled', String(!pw.value));
-    pw.addEventListener('input', check);
+    const pw = d.querySelector('[name="password"]'), go = d.querySelector('.primary'), check = () => go.ariaDisabled = !pw.value;
+    pw.oninput = check;
     d.addEventListener('close', () => pw.remove(), { once: true });
     check();
     if (err) pw.select();

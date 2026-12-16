@@ -33,8 +33,9 @@ OWN_CODE = {
 # branches that each add an entry merge without a conflict; the budget is their sum.
 LINE_BUDGET = Path(__file__).parent / "line_budget"
 MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
-# 100 KB decoded first load on desktop, including /wordmark.svg (#111, #115).
-MAX_FIRST_LOAD = 100 * 1024
+# The 100 KiB decoded desktop budget includes /wordmark.svg (#111, #115).
+# The project owner approved 9 extra bytes for #357.
+MAX_FIRST_LOAD = 102_409
 
 
 def rich_install(downstream, tmp_path, page: Page):
@@ -101,7 +102,7 @@ def test_the_new_ui_keeps_to_its_line_budget():
 
 
 @pytest.mark.parametrize("navigation_api", [True, False], ids=["native", "fallback"])
-def test_the_first_load_is_at_most_100_kb(downstream, tmp_path, page: Page, navigation_api):
+def test_signed_in_first_load_is_at_most_102409_decoded_bytes(downstream, tmp_path, page: Page, navigation_api):
     if not navigation_api:
         page.add_init_script("Object.defineProperty(window, 'navigation', {value: undefined})")
     server = downstream(configured(tmp_path))
