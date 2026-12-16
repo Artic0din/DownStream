@@ -94,8 +94,13 @@ def add_harbor_movies(server):
     )
 
 
-@pytest.mark.parametrize("back", ["Back to Movies", "browser", "resize then Back"])
-def test_back_to_the_scrolled_movie_shelf_restores_the_filters_and_focus(downstream, tmp_path, screen, back):
+@pytest.mark.parametrize("back", ["Back to Movies", "browser"])
+@pytest.mark.parametrize("change, height", [("none", None), ("resize", None), ("import", None), ("import", 300)])
+def test_back_to_the_scrolled_movie_shelf_restores_the_filters_and_focus(
+    downstream, tmp_path, screen, back, change, height
+):
+    if height:
+        screen.set_viewport_size({**screen.viewport_size, "height": height})
     server = shelf(downstream, tmp_path, screen)
     add_harbor_movies(server)
     movies_link(screen).click()
@@ -112,8 +117,10 @@ def test_back_to_the_scrolled_movie_shelf_restores_the_filters_and_focus(downstr
     assert top > 0
     screen.keyboard.press("Enter")
     expect(main.get_by_role("heading", name="Harbor 34", exact=True)).to_be_visible()
-    if back == "resize then Back":
+    if change == "resize":
         screen.set_viewport_size({"width": 390 if screen.viewport_size["width"] == 1280 else 1280, "height": 800})
+    elif change == "import":
+        next(m for m in server.sonarr.radarr if m["title"] == "Harbor 34")["hasFile"] = True
     if back == "Back to Movies":
         main.get_by_role("link", name=re.compile(r"^(Back to )?Movies$")).click()
     else:
@@ -121,10 +128,15 @@ def test_back_to_the_scrolled_movie_shelf_restores_the_filters_and_focus(downstr
 
     expect(search).to_have_value("Harbor")
     expect(show).to_have_value("missing")
-    expect(movie).to_be_focused()
-    expect(movie).to_be_in_viewport()
-    if back != "resize then Back":
+    if change != "resize":
         expect(scroll).to_have_js_property("scrollTop", top)
+    if change == "import":
+        expect(main.get_by_role("link")).to_have_count(39)
+        expect(movie).to_have_count(0)
+        expect(main.locator("a:focus")).to_be_in_viewport()
+    else:
+        expect(movie).to_be_focused()
+        expect(movie).to_be_in_viewport()
     expect(main.get_by_role("link", name=re.compile("Harbor 10|Quiet Coast"))).to_have_count(0)
 
 

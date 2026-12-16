@@ -51,7 +51,17 @@ function shelf(root) {
       seen = a.ended, movies = a.movies;
       draw();
       if (returning) sc.scrollTop = savedShelf.scroll;
-      if (href) (body.querySelector(`a[href="${href}"]`) || search).focus({ preventScroll: !first });
+      const link = href && body.querySelector(`a[href="${href}"]`);
+      if (link) link.focus({ preventScroll: !first });
+      else if (href) {
+        let partial;
+        const visible = returning && [search, ...body.querySelectorAll('a')].find(el => {
+          const { top, bottom } = el.getBoundingClientRect();
+          if (top < innerHeight && bottom > 0) partial ??= el;
+          return top >= 0 && bottom <= innerHeight;
+        });
+        (visible || partial || search).focus({ preventScroll: true });
+      }
       if (first && last > seen) seen = last, load();  // an import that ended as /api/movies answered, told by the stream first (#257)
     }, e => now === asked && mine === turn && !movies && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
   };
