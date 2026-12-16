@@ -201,6 +201,22 @@ def test_back_after_a_movie_leaves_the_results_keeps_the_filters_until_cleared(d
     expect(show).to_have_value("on")
 
 
+@pytest.mark.browser_context_args(timezone_id="America/Los_Angeles")
+def test_movie_details_show_release_dates_without_a_timezone_shift(downstream, tmp_path, screen):
+    server = shelf(downstream, tmp_path, screen)
+    server.sonarr.radarr[0] = {
+        **FILM,
+        "inCinemas": "2024-02-29T00:00:00Z",
+        "digitalRelease": "2024-03-01T00:00:00+11:00",
+        "physicalRelease": "2025-01-01",
+    }
+    movie_page(server, screen)
+    dates = screen.get_by_role("region", name="Release Dates")
+    expect(dates.locator(".cell")).to_have_text(["Theatrical 29 Feb 2024", "Digital 1 Mar 2024", "Physical 1 Jan 2025"])
+    movie_page(server, screen, NOWHERE)
+    expect(dates.locator(".cell")).to_have_text(["Theatrical Unknown", "Digital Unknown", "Physical Unknown"])
+
+
 def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_names_the_best(
     downstream, tmp_path, screen
 ):

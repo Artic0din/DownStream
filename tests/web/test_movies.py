@@ -1055,6 +1055,27 @@ PROXY = "http://user:hunter2@proxy:3128"
 
 
 @responses.activate
+def test_movie_release_dates_keep_radarrs_calendar_day_or_are_unknown(env):
+    sync, movies, *_ = env
+    radarr_list(
+        [
+            {
+                **MATRIX,
+                "inCinemas": "2024-02-29",
+                "digitalRelease": "2024-03-01T00:00:00+11:00",
+                "physicalRelease": "2024-12-31T23:59:59.999Z",
+            },
+            {**THING, "inCinemas": "2023-02-29", "digitalRelease": "2024-01-08Tbad", "physicalRelease": 20240101},
+            {"tmdbId": 604, "title": "Undated", "digitalRelease": None},
+        ]
+    )
+    assert {
+        m["tmdbId"]: (m["inCinemas"], m["digitalRelease"], m["physicalRelease"])
+        for m in movies.listing(URL, KEY, sync.COORDINATOR)
+    } == {603: ("2024-02-29", "2024-03-01", "2024-12-31"), 1091: (None, None, None), 604: (None, None, None)}
+
+
+@responses.activate
 def test_the_page_lists_each_movie_where_it_stands_without_its_options(env, monkeypatch):
     sync, movies, downloads, _, _ = env
     set_config(

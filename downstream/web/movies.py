@@ -34,6 +34,7 @@ import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 import langcodes
@@ -1164,6 +1165,16 @@ def last_search(own: dict, entry: dict, config: dict, movie: dict | None = None)
     return report
 
 
+def _release_date(value: object) -> str | None:
+    """Radarr's calendar day, even when it supplies a timestamp with an offset."""
+    if not isinstance(value, str) or not re.match(r"\d{4}-\d{2}-\d{2}(?:T|$)", value):
+        return None
+    try:
+        return datetime.fromisoformat(value).date().isoformat()
+    except ValueError:
+        return None
+
+
 def listing(url: str, key: str, coord) -> list[dict]:
     """Every movie Radarr has, with its art, its preferences, its last search and where it stands, by title."""
     with sonarr_sync.on_coordinator(coord) as coord:
@@ -1184,6 +1195,9 @@ def listing(url: str, key: str, coord) -> list[dict]:
                     "tmdbId": m["tmdbId"],
                     "title": str(m.get("title") or ""),
                     "year": m.get("year") or None,
+                    "inCinemas": _release_date(m.get("inCinemas")),
+                    "digitalRelease": _release_date(m.get("digitalRelease")),
+                    "physicalRelease": _release_date(m.get("physicalRelease")),
                     "overview": str(m.get("overview") or ""),
                     "poster": art.get("poster"),
                     "fanart": art.get("fanart"),

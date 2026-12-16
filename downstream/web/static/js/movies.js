@@ -1,5 +1,5 @@
 // Radarr's movies (#132): the shelf, and one movie: the services that have it, best first, and its download (#273). Params: tmdb, for one movie.
-import { S, api, banner, busy, empty, esc, failed, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
+import { S, api, banner, busy, day, empty, esc, failed, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
 import { qualityName, serviceLogo, serviceLogos } from './availability.js';
 
 const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
@@ -85,7 +85,7 @@ function shelf(root) {
 }
 
 /* ---------- One movie ---------- */
-const stands = m => [m.status, m.why, m.waiting, m.search?.searched_at].join();  // what a refresh draws the movie again for
+const stands = m => [m.status, m.why, m.waiting, m.search?.searched_at, m.inCinemas, m.digitalRelease, m.physicalRelease].join();
 const spoken = (label, codes) => codes.length ? `${label}: ${codes.slice(0, 4).map(language).join(', ')}${codes.length > 4 ? ` +${codes.length - 4}` : ''}` : '';
 function available({ search, status, waiting }, verb = status === 'imported' ? 'Redownload' : 'Download') {
   if (!search) return '';
@@ -115,6 +115,10 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     : retry ? act('data-dl', 'primary', 'retry', 'Retry Import') : top ? act('data-dl', 'primary', 'down', imported ? 'Redownload Best' : 'Download Best') + search : search}
     ${serviceLogos(m.search?.matches.map(h => h.service) || [])}</div></div></div></section>
     ${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}${available(m)}
+    <section aria-labelledby="mv-dates"><div class="sec"><h2 id="mv-dates">Release Dates</h2></div><div class="group">${[
+      ['Theatrical', m.inCinemas], ['Digital', m.digitalRelease], ['Physical', m.physicalRelease]
+    ].map(([label, date]) => `<div class="cell"><span>${label}</span>
+      <span class="trail num">${date ? day(date, { timeZone: 'UTC', dateStyle: 'medium' }) : 'Unknown'}</span></div>`).join('')}</div></section>
     <form data-setup novalidate><div class="sec"><h2 id="mv-setup">Preferences</h2></div><div class="group" role="group" aria-labelledby="mv-setup">
     <div class="fcell"><label for="mv-ladder">Quality</label><select class="field" id="mv-ladder" name="ladder">${
     ladders.map(([v, l]) => `<option value="${esc(v)}" ${v === (u.ladder || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div></div>
