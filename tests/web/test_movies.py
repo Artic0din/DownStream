@@ -1040,6 +1040,55 @@ PROXY = "http://user:hunter2@proxy:3128"
 
 
 @responses.activate
+def test_listing_shows_only_the_current_radarr_files_display_details(env):
+    sync, movies, *_ = env
+    file = {
+        "id": 5,
+        "path": "/private/movies/film.mkv",
+        "relativePath": "film.mkv",
+        "size": 12_500_000_000,
+        "releaseGroup": "NTb",
+        "mediaInfo": {
+            "resolution": "3840x1600",
+            "videoCodec": "HEVC",
+            "videoDynamicRangeType": "DV HDR10",
+            "videoBitrate": 18_500_000,
+            "audioCodec": "EAC3",
+            "audioChannels": 5.1,
+            "audioLanguages": "eng/fre/eng/und",
+            "subtitles": "eng/spa",
+            "other": "private",
+        },
+    }
+    radarr_list([{**MATRIX, "hasFile": True, "movieFile": file}, {**THING, "hasFile": False, "movieFile": file}])
+    matrix, thing = movies.listing(URL, KEY, sync.COORDINATOR)
+    assert len(responses.calls) == 1
+    assert "private" not in json.dumps(matrix) and "film.mkv" not in json.dumps(matrix)
+    assert thing.get("file") is None
+    details = matrix["file"]
+    assert details["height"] == 2160 and details["track"]["range"] == "DV"
+    assert details["videoBitrate"] == 18_500_000
+    assert details["audioLanguages"] == ["en", "fr"] and details["subtitles"] == ["en", "es"]
+    assert (details["size"], details["releaseGroup"]) == (12_500_000_000, "NTb")
+
+
+@responses.activate
+def test_listing_uses_dimensions_and_average_bitrate_and_skips_unknown_details(env):
+    sync, movies, *_ = env
+    info = {"width": 1920, "height": 800, "videoBitrate": 0, "runTime": "2:00:00"}
+    radarr_list(
+        [
+            {**MATRIX, "hasFile": True, "movieFile": {"size": 9_000_000_000, "mediaInfo": info}},
+            {**THING, "hasFile": True, "movieFile": {"id": 3, "mediaInfo": None}},
+        ]
+    )
+    matrix, thing = movies.listing(URL, KEY, sync.COORDINATOR)
+    assert matrix["file"]["height"] == 1080
+    assert matrix["file"]["averageBitrate"] == 10_000_000
+    assert thing["status"] == "imported" and thing.get("file") is None
+
+
+@responses.activate
 def test_the_page_lists_each_movie_where_it_stands_without_its_options(env, monkeypatch):
     sync, movies, downloads, _, _ = env
     set_config(

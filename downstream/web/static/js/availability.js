@@ -19,6 +19,18 @@ export function qualityName(text = '') {
     .replace(/\b(?:E-?AC-?3|EC-?3|DDP)\b|\bDD\+/gi, 'Dolby Digital+').replace(/\bAC-?3\b|\bDD\b/gi, 'Dolby Digital')
     .replace(/\batmos\b/gi, 'ATMOS').replace(/\bDV\b/g, 'Dolby Vision').replace(/\bHDR10P\b/g, 'HDR10+');
 }
+export function fullFile(f) {
+  if (!f) return '';
+  const hdr = f.track?.range && f.track.range !== 'SDR' ? f.track.range : '';
+  const br = f.videoBitrate || f.averageBitrate;
+  const mbps = br ? `${(br / 1e6).toFixed(1)} Mbps` : '';
+  const aud = [f.audio, f.channels].filter(Boolean).join(' ');
+  const al = f.audioLanguages?.length ? f.audioLanguages.join('/') : '';
+  const sl = f.subtitles?.length ? `Subs: ${f.subtitles.slice(0, 3).join('/')}` : '';
+  const gb = f.size ? `${(f.size / 1e9).toFixed(1)} GB` : '';
+  const parts = [f.height && `${f.height}p`, qualityName(f.video), qualityName(hdr), mbps, qualityName(aud), al, sl, gb, f.releaseGroup].filter(Boolean);
+  return parts.join(' · ');
+}
 const qualityText = q => qualityName([q?.video || (q?.height && `${q.height}p`), q?.audio].filter(Boolean).join(' · '));
 export function resolutionOf(text) {
   return text?.match(/\b\d+p\b/i)?.[0];
