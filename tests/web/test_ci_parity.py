@@ -15,8 +15,13 @@ PYPROJECT = ROOT / "pyproject.toml"
 
 
 @pytest.fixture(scope="module")
-def github_jobs():
-    return yaml.safe_load(GITHUB_CI.read_text(encoding="utf8"))["jobs"]
+def github_ci():
+    return yaml.safe_load(GITHUB_CI.read_text(encoding="utf8"))
+
+
+@pytest.fixture(scope="module")
+def github_jobs(github_ci):
+    return github_ci["jobs"]
 
 
 def _job_uv_commands(steps: list[dict]) -> list[str]:
@@ -55,6 +60,45 @@ def test_github_checkout_is_pinned_to_one_commit(github_jobs):
     assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", next(iter(pins)))
 
 
+def test_ci_event_routing(github_ci, github_jobs):
+    # PyYAML parses the unquoted workflow key "on" as True.
+    assert github_ci[True] == {
+        "push": {"branches": ["main"], "tags": ["v*"]},
+        "pull_request": None,
+        "schedule": [{"cron": "17 16 * * *"}],
+        "workflow_dispatch": None,
+    }
+    assert github_ci["concurrency"]["group"] == "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+    assert github_ci["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert "if" not in github_jobs["lint-and-security"]
+    security = github_jobs["lint-and-security"]["steps"]
+    assert any(
+        step.get("run")
+        == "uv run pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py "
+        "tests/test_backup_secret_redaction.py -q"
+        and "if" not in step
+        and not step.get("continue-on-error")
+        for step in security
+    )
+    for name in ("test-unit", "test-playwright"):
+        assert github_jobs[name]["if"] == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+
+    smoke = github_jobs["docker-build-and-smoke"]
+    publish = github_jobs["docker-publish"]
+    assert smoke["needs"] == publish["needs"] == ["lint-and-security"]
+    assert smoke["if"] == "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'"
+    assert publish["if"] == (
+        "github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))"
+    )
+    steps = publish["steps"]
+    verify = "python3 tools/ci/verify_container_runtime.py downstream-ci:smoke --user 1026:100"
+    smoke_index = next(i for i, step in enumerate(steps) if step.get("run") == verify)
+    assert "if" not in steps[smoke_index]
+    assert not steps[smoke_index].get("continue-on-error")
+    push_index = next(i for i, step in enumerate(steps) if "docker push " in step.get("run", ""))
+    assert smoke_index < push_index
+
+
 def test_downstream_console_scripts_declared():
     pyproject_text = PYPROJECT.read_text(encoding="utf8")
     scripts_section = re.search(r"(?ms)^\[project\.scripts\]\s*\n(.*?)(?:^\[|\Z)", pyproject_text)
@@ -77,6 +121,7 @@ def test_local_checks_require_media_tools(missing):
 
 def test_local_checks_match_github_ci(monkeypatch, tmp_path, github_jobs):
     monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("DOWNSTREAM_BASELINE_OUT", "inherited.json")
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
 
     def build_wheel(args, **kwargs):
@@ -88,35 +133,40 @@ def test_local_checks_match_github_ci(monkeypatch, tmp_path, github_jobs):
     with patch("shutil.which", return_value="/bin/tool"), patch("subprocess.run", side_effect=build_wheel) as run:
         check_local.main()
     assert os.environ["TZ"] == "UTC"
+    assert os.environ["DOWNSTREAM_BASELINE_OUT"] == "inherited.json"
     commands = [item.args[0] for item in run.call_args_list]
     output = next(args[-1] for args in commands if args[:2] == ["uv", "build"])
     assert not Path(output).exists()
+    unit_envs = []
     for item in run.call_args_list:
         assert item.kwargs["cwd"] == ROOT
         assert item.kwargs["check"] is True
-        if "pytest" in item.args[0]:
-            assert item.kwargs["env"]["TZ"] == "Australia/Melbourne"
-            assert item.kwargs["env"]["PATH"] == os.environ["PATH"]
-    ci_only_prefixes = (
-        "uv sync ",
-        "uv run python -c ",
-        "uv run python tools/ci/check_baseline_parity.py",
-    )
-    reverse_order_unit_cmd = (
-        "uv run --group test pytest -c pyproject.toml -n auto --dist loadfile "
-        "tests/services tests/web tests/downloader "
-        '--ignore=tests/web/beta -m "not live and not slow and not process" -q'
-    )
-    ci_cmds = [
-        cmd.replace(" -p tools.ci.baseline_plugin", "")
-        .replace("uv run pytest ", "uv run --group test pytest ")
-        .replace("playwright install --with-deps", "playwright install --only-shell")
-        for job_name in ("lint-and-security", "test-unit", "test-playwright")
-        for cmd in _job_uv_commands(github_jobs[job_name]["steps"])
+        env = item.kwargs["env"]
+        assert env["PATH"] == os.environ["PATH"]
+        if "tools.ci.baseline_plugin" in item.args[0]:
+            unit_envs.append(env)
+        else:
+            assert env["TZ"] == "Australia/Melbourne"
+            assert "DOWNSTREAM_BASELINE_OUT" not in env
+    assert [env["TZ"] for env in unit_envs] == ["Australia/Melbourne", "UTC"]
+    paths = [Path(env["DOWNSTREAM_BASELINE_OUT"]) for env in unit_envs]
+    assert len(set(paths)) == 2
+    assert all(path.parent.parent == tmp_path and not path.parent.exists() for path in paths)
+    ci_units = [
+        step["env"] for step in github_jobs["test-unit"]["steps"] if "--ignore=tests/web/beta" in step.get("run", "")
     ]
-    expected_local = [
-        shlex.split(cmd) for cmd in ci_cmds if not cmd.startswith(ci_only_prefixes) and cmd != reverse_order_unit_cmd
-    ]
+    assert [env["TZ"] for env in ci_units] == ["Australia/Melbourne", "UTC"]
+    baselines = {env["DOWNSTREAM_BASELINE_OUT"]: str(path) for env, path in zip(ci_units, paths, strict=True)}
+    expected_local = []
+    for name in ("lint-and-security", "test-unit", "test-playwright"):
+        for cmd in _job_uv_commands(github_jobs[name]["steps"]):
+            if cmd.startswith(("uv sync ", "uv run python -c ")):
+                continue
+            if "--ignore=tests/web/beta" not in cmd:
+                cmd = cmd.replace(" -p tools.ci.baseline_plugin", "")
+            cmd = cmd.replace("uv run pytest ", "uv run --group test pytest ")
+            cmd = cmd.replace("playwright install --with-deps", "playwright install --only-shell")
+            expected_local.append([baselines.get(arg, arg) for arg in shlex.split(cmd)])
     for args in expected_local:
         if args == ["uv", "build", "--wheel"]:
             args.extend(["--out-dir", output])
