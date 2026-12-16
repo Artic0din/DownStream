@@ -470,7 +470,9 @@ export const failed = (label, title, message) => `<div class="titlebar"><h1 clas
   `<button class="btn primary" type="button" data-reload>Try Again</button>${label === 'Settings'
     ? '<button class="btn" type="button" data-signout>Sign Out</button>' : ''}`, true)}`;
 
-const DEPS = { 'movies.css': ['series.css', 'detail.css'] }, stylesheets = new Map();
+const actions = ['actions.css'];
+const DEPS = { 'movies.css': ['series.css', 'detail.css'], 'detail.css': actions, 'downloads.css': actions,
+  'catchup.css': actions, 'languages.css': actions, 'upgrades.css': actions }, stylesheets = new Map();
 const styleNames = n => n ? [...(DEPS[n] || []), n] : [];
 function loadStyle(name) {
   if (!stylesheets.has(name)) {

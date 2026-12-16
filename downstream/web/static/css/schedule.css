@@ -5,6 +5,10 @@
 .pager .icon-btn { width: 44px; height: 44px; } .pager .fwd { scale: -1 1; }
 .upnext { margin-bottom: var(--s2); }
 .upnext:has(.band) .status { color: color-mix(in oklch, var(--label) 86%, transparent); } .upnext:has(.band) .status .glyph { background: oklch(1 0 0 / 0.42); }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .upnext:has(.band) .status { color: var(--label); }
+  .upnext:has(.band) .status .glyph { background: var(--control); color: var(--on-control); }
+}
 .sched { display: grid; gap: 0 var(--s7); }
 .airs { display: grid; gap: var(--s4); }
 .air { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: var(--s3); align-items: center; min-width: 0; border-radius: var(--r-thumb); }
