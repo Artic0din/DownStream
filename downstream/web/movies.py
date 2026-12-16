@@ -3,13 +3,14 @@
 A movie belongs to no service: a search asks every service set up (configured_services) at once, matches the film by its
 TMDB or IMDb id when the service lists one, else by its title and Radarr's very year, so a remake or another film of the
 same name is never taken for it, and reads its tracks there. The matches are ranked by the quality ladder's steps, then
-by their picture, and kept in movies.json for the page. config.yaml holds only a movie's own preferences, by TMDB id:
+by their picture, and kept in movies.json for the page. In config.yaml, languages apply to all movies:
 
+    settings:
+      movie_audio: "en, fr"          # Downloader's --a-lang, in order
+      movie_subtitles: "en"         # --s-lang
     movies:
       603:
         ladder: 1080p                # its quality ladder (off: none); else the settings'
-        audio: [en, fr]              # audio languages asked for, in order (Downloader's --a-lang)
-        subtitles: [en]              # subtitle languages (--s-lang)
         options: {--quality: 2160}   # over defaults and service_defaults, as a series' own; only here, never on the page
         service_options: {}
 
@@ -36,6 +37,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
+import langcodes
 import requests
 
 from downstream.downloader.core.engine import EngineError, SyncEngine
@@ -584,11 +586,32 @@ def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchR
 # ---- The download: one direct job per film ----
 
 
+MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
+
+
+def movie_language(code: str) -> bool:
+    """Downloader accepts language tags, orig, all and best. A leading '-' excludes a tag or orig."""
+    tag = code.removeprefix("-")
+    if tag in ("orig", "all", "best"):
+        return tag == code or tag == "orig"
+    return bool(MOVIE_LANGUAGE.fullmatch(tag)) and langcodes.tag_is_valid(tag) and not tag.lower().startswith("und")
+
+
+def movie_languages(settings: dict, kind: str) -> list[str]:
+    """Read the same ordered language codes from the Settings form and hand-edited config.yaml."""
+    value = settings.get(f"movie_{kind}", "")
+    if isinstance(value, str):
+        codes = list(dict.fromkeys(c for c in re.split(r"[,\s]+", value) if c))
+        if all(movie_language(c) for c in codes):
+            return codes
+    raise ValueError(f"Movie {kind.removesuffix('s')} languages must be codes like en, fr (-es leaves one out)")
+
+
 def movie_request(
     entry: dict, movie: dict, service: str, title_id: str, config: dict, downloads: Path, engine: SyncEngine
 ) -> jobs.NormalizedJobRequest:
     """The film's direct job: one item with no selector, so Downloader is sent no `wanted`. Its options:
-    downstream.yaml's dl:, the defaults, the service's and its own, its audio and subtitles, then its quality ladder
+    downstream.yaml's dl:, the defaults, the service's and its own, the movie language settings, then its quality ladder
     against its tracks."""
     tmdb = int(movie["tmdbId"])
     show = {**entry, "service": service}
@@ -600,10 +623,11 @@ def movie_request(
         drop_yaml_keys=("skip_existing",),
     )
     own = options.config_service_options(config, service, show)
-    if audio := entry.get("audio"):
-        params["a_lang"] = [str(a) for a in ([audio] if isinstance(audio, str) else audio)]
-    if subtitles := entry.get("subtitles"):
-        params["s_lang"] = [str(s) for s in ([subtitles] if isinstance(subtitles, str) else subtitles)]
+    settings = sonarr_sync.load_settings(config)
+    if audio := movie_languages(settings, "audio"):
+        params["a_lang"] = audio
+    if subtitles := movie_languages(settings, "subtitles"):
+        params["s_lang"] = subtitles
     if ladder := movie_ladder(entry, config):
         asked = {
             **params,
@@ -1066,7 +1090,7 @@ def finish_imports(missing: list[dict], url: str, key: str, coord, *, snapshot: 
 
 # ---- The page: Radarr's movies with where each stands, and a download asked for by hand (#132, #273) ----
 
-SETUP = ("ladder", "audio", "subtitles")  # what the page sets; options stay in YAML
+SETUP = ("ladder",)
 
 
 class NotNow(RuntimeError):
@@ -1074,10 +1098,8 @@ class NotNow(RuntimeError):
 
 
 def setup_of(entry: dict) -> dict:
-    """A movie's preferences as the page edits them: never its options, which may hold a proxy's login. A language given
-    alone (audio: en) is a list of one, as movie_request takes it."""
-    setup = {k: entry[k] for k in SETUP if entry.get(k) not in (None, "", [])}
-    return {k: [v] if k in ("audio", "subtitles") and isinstance(v, str) else v for k, v in setup.items()}
+    """Only what the page edits, never options that may hold a proxy's login."""
+    return {k: entry[k] for k in SETUP if entry.get(k)}
 
 
 def where(

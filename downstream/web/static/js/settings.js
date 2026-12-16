@@ -272,7 +272,10 @@ export function render(root, { part }) {
       downloads: [`<section aria-labelledby="set-ds">${sec('set-ds', 'DownStream')}<div class="group">${put('downloads', 'Downloads Folder', { of: 'DownStream' })}
         ${put('min_free_gb', 'Minimum Free Disk (GB)', { type: 'number', attrs: 'min="0" max="100000"' })}
         ${key('tmdb_api_key', '', 'TMDB API Key')}${put('country', 'Country', { attrs: 'maxlength="2" placeholder="AU"' })}
-        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}</div></section>`,
+        ${put('timezone', 'Time Zone', { attrs: 'placeholder="Australia/Melbourne"' })}</div></section>
+      <section aria-labelledby="set-movies">${sec('set-movies', 'Movies')}<div class="group">
+        ${put('movie_audio', 'Audio Languages', { attrs: 'placeholder="en, fr"' })}
+        ${put('movie_subtitles', 'Subtitle Languages', { attrs: 'placeholder="en"' })}</div></section>`,
       `<section aria-labelledby="set-dl">${sec('set-dl', 'Downloading')}<div class="group">
         ${goRow('#/settings/quality', 'Quality', `<span class="ell">${esc(quality(C))}</span>`)}
         ${goRow('#/settings/audio', 'Audio', `<span class="ell">${esc(audio(C))}</span>`)}
