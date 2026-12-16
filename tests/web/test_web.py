@@ -5921,7 +5921,12 @@ def test_a_newer_release_is_told_and_github_out_of_reach_keeps_the_last_answer(t
             self.headers = {"Location": f"https://github.com/o/r/releases/tag/{tag}"}
 
     for tag, told in (("v1.9.0", None), ("v1.8.3", None), ("v1.10.0", "1.10.0")):
-        monkeypatch.setattr(web.requests, "get", lambda *a, tag=tag, **k: Answer(tag))
+
+        def latest(url, *, tag=tag, **kwargs):
+            assert url == "https://github.com/threadalus/DownStream/releases/latest"
+            return Answer(tag)
+
+        monkeypatch.setattr(web.requests, "get", latest)
         web.check_update()
         assert (web.update_info() or {}).get("version") == told, tag
 
