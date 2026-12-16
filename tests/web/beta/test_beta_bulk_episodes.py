@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from datetime import timedelta
 
-from playwright.sync_api import Page, expect
+import pytest
+from playwright.sync_api import Locator, Page, expect
 
 from beta_harness import (
     NOW,
@@ -208,6 +209,73 @@ def open_episodes(downstream, tmp_path, page: Page, config: dict | None = None, 
     page.goto(f"{server.url}/#/series/900001/episodes")
     expect(page.get_by_role("heading", name="Season 1", exact=True)).to_be_visible()
     return server
+
+
+def assert_separate(*items: Locator) -> None:
+    boxes = []
+    for item in items:
+        expect(item).to_be_in_viewport(ratio=1)
+        assert item.evaluate("""el => {
+            const r = el.getBoundingClientRect(), text = document.createRange();
+            text.selectNodeContents(el);
+            const label = text.getBoundingClientRect();
+            return label.left >= r.left && label.right <= r.right
+                && (getComputedStyle(el).overflowY === 'visible' || el.scrollHeight <= el.clientHeight)
+                && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        }"""), item
+        box = item.bounding_box()
+        for other in boxes:
+            assert any(
+                box[axis] + box[size] <= other[axis] or other[axis] + other[size] <= box[axis]
+                for axis, size in (("x", "width"), ("y", "height"))
+            ), (item, box, other)
+        boxes.append(box)
+
+
+@pytest.mark.parametrize("width", [390, 799, 800, 900, 1024, 1280])
+def test_episodes_heading_and_series_link_stay_clear_of_selection(downstream, tmp_path, page: Page, width):
+    page.set_viewport_size({"width": width, "height": 844})
+    server = open_episodes(downstream, tmp_path, page)
+    heading = page.get_by_role("heading", name="Episodes", level=1, exact=True)
+    back = page.get_by_role("link", name="Harbor Lights", exact=True)
+    bar = page.get_by_role("toolbar", name="Selection")
+    count = bar.get_by_role("status")
+    select = page.get_by_role("group", name="Bulk selection").get_by_role("button", name="Select All", exact=True)
+    clear = bar.get_by_role("button", name="Clear selection")
+    tracks = bar.get_by_role("button", name="Choose Tracks")
+    review = bar.get_by_role("button", name="Review 4 Episodes")
+
+    def check_header():
+        page.wait_for_function(SETTLED)
+        expect(back).to_have_attribute("href", "#/series/900001")
+        assert_separate(heading, back, bar)
+
+    expect(count).to_have_text("Select Episodes")
+    check_header()
+    select.click()
+    expect(count).to_have_text("4 Selected")
+    check_header()
+    assert_separate(count, bar.get_by_text("S01E01–E04"), review, tracks, clear)
+    expect(review).to_be_enabled()
+    expect(tracks).to_be_enabled()
+    clear.click()
+    expect(count).to_have_text("Select Episodes")
+    check_header()
+
+    for keyboard in (False, True):
+        select.click()
+        expect(count).to_have_text("4 Selected")
+        if keyboard:
+            page.keyboard.press("Shift+Tab")
+            page.keyboard.press("Shift+Tab")
+            expect(back).to_be_focused()
+            page.keyboard.press("Enter")
+        else:
+            back.click()
+        expect(page).to_have_url(f"{server.url}/#/series/900001")
+        expect(page.get_by_role("heading", name="Harbor Lights", level=1)).to_be_visible()
+        if not keyboard:
+            page.go_back()
 
 
 def test_bulk_select_all_invert_clear_and_compact_spans(downstream, tmp_path, screen: Page):
