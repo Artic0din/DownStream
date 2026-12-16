@@ -7,6 +7,7 @@ import socket
 import ssl
 import threading
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -337,8 +338,9 @@ def test_pinned_port_relays_over_verified_tls(
         c.sendall(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
         assert c.recv(65536) == b"CONNECT example.com:443 HTTP/1.1\r\n\r\n"
 
-    # a hostname the certificate does not name fails the TLS check, and the client sees the connection close
+    # A hostname mismatch can close or reset the local connection.
     with socket.create_connection(("127.0.0.1", surfsharkvpn.pinned("127.0.0.1", "evil.example.com"))) as c:
         c.settimeout(5)
         c.sendall(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
-        assert c.recv(65536) == b""
+        with suppress(ConnectionResetError):
+            assert c.recv(65536) == b""
