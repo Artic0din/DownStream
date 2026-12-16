@@ -57,6 +57,7 @@ from downstream.web import (
     movies,
     offsite,
     options,
+    profiles as stream_profiles,
     quality,
     radarr,
     recheck,
@@ -1483,6 +1484,7 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
                     "tmdb_countries",
                     "hidden_series",
                     "quality_ladders",
+                    "scoring_rules",
                 }
 
                 def _set_key(target: dict, key, value) -> None:
@@ -2274,7 +2276,22 @@ async def save_config(request):
 def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     """The config a Save writes: the page's, merged and unmasked, each value checked (400 on the first bad one)."""
     dl_specs = options.dl_specs()
-    ladders = check_ladders(body.get("quality_ladders"), previous.get("quality_ladders") or ())
+    try:
+        rules = stream_profiles.checked_rules(body.get("scoring_rules", previous.get("scoring_rules", [])))
+    except ValueError as e:
+        raise web.HTTPBadRequest(text=str(e)) from None
+    ladders = check_ladders(body.get("quality_ladders"), previous.get("quality_ladders") or (), rules)
+    films = copy.deepcopy(previous.get("movies") or {})
+    if rename := body.get("rename_ladder"):
+        if not isinstance(rename, list) or len(rename) != 2 or not all(isinstance(n, str) for n in rename):
+            raise web.HTTPBadRequest(text="Invalid profile rename")
+        old, new = rename
+        if old not in {x["name"] for x in sonarr_sync.ladders(previous)} or old in {x["name"] for x in ladders}:
+            raise web.HTTPConflict(text="Profile changed. Reload before renaming.")
+        check_ladder_name(new, ladders, "Rename")
+        for film in films.values():
+            if isinstance(film, dict) and film.get("ladder") == old:
+                film["ladder"] = new
     settings = check_settings(
         body.get("settings") or {}, previous["settings"]
     )  # first: the orders below are its Sonarrs'
@@ -2380,6 +2397,13 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             series[int(key)]["download_only"] = show["download_only"]
         if ladder := check_ladder_name(show.get("ladder"), ladders, str(key)):
             series[int(key)]["ladder"] = ladder
+        seasons = show.get("season_ladders", {})
+        if not isinstance(seasons, dict) or not all(re.fullmatch(r"0|[1-9][0-9]{0,4}", str(n)) for n in seasons):
+            raise web.HTTPBadRequest(text="Season overrides need season numbers")
+        if seasons:
+            series[int(key)]["season_ladders"] = {
+                str(n): check_ladder_name(v, ladders, f"Season {n}") for n, v in seasons.items() if v
+            }
         if show.get("skip_upgrades") is True:  # left out of Activity, Upgrades
             series[int(key)]["skip_upgrades"] = True
         if per := check_series_sonarrs(show.get("sonarrs"), body, dl_specs, str(key), service_specs):
@@ -2441,6 +2465,11 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             allowed.update(eligibility.worker_routed_services({"service_defaults": service_defaults}))
         if settings[key] != previous["settings"].get(key, []) and not allowed.issuperset(settings[key]):
             raise web.HTTPBadRequest(text="Choose installed services for availability checks")
+    settings["movie_quality_ladder"] = check_ladder_name(
+        (body.get("settings") or {}).get("movie_quality_ladder", previous["settings"].get("movie_quality_ladder")),
+        ladders,
+        "Movie default",
+    )
     settings["quality_ladder"] = check_ladder_name(settings.get("quality_ladder"), ladders, "the settings")
     for other in settings[
         "sonarrs"
@@ -2461,7 +2490,8 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         },
         "tmdb_countries": countries or [sonarr_sync.load_settings(previous)["country"]],
         "hidden_series": previous["hidden_series"],  # saved at once by hide_series, never by Save
-        "movies": previous.get("movies") or {},  # set in config.yaml, never by Save: the page sees them masked
+        "movies": films,
+        **({"scoring_rules": rules} if rules or "scoring_rules" in previous else {}),
         "quality_ladders": ladders,
     }
     return config
@@ -2633,11 +2663,22 @@ def check_sources(
     return out
 
 
-def check_ladders(given, saved=()) -> list[dict]:
+def check_ladders(given, saved=(), rules=()) -> list[dict]:
     """Quality ladders: each a name and its steps, in order: a codec and a range (empty: any), a height from min to max (0: no limit),
     a highest bitrate in kbps (0: none)."""
     out = []
     for ladder in given if isinstance(given, list) else quality.BUILTIN_LADDERS:
+        if (
+            not isinstance(ladder, dict)
+            or not isinstance(ladder.get("steps"), list)
+            or not all(isinstance(step, dict) for step in ladder["steps"])
+        ):
+            raise web.HTTPBadRequest(text="Each quality ladder needs a list of steps")
+        if "profile" in ladder:
+            try:
+                stream_profiles.validate(ladder, rules)
+            except ValueError as e:
+                raise web.HTTPBadRequest(text=str(e)) from None
         name = str(ladder.get("name") or "").strip()
         if not name or len(name) > 40 or name == "off":
             raise web.HTTPBadRequest(text="Give each quality ladder a name")
@@ -2672,6 +2713,7 @@ def check_ladders(given, saved=()) -> list[dict]:
                     "min": low,
                     "max": high,
                     **({"max_kbps": kbps} if kbps else {}),
+                    **({"tier": step["tier"], "min_kbps": step.get("min_kbps", 0)} if "profile" in ladder else {}),
                 }
             )
         if not steps:
@@ -2699,6 +2741,7 @@ def check_ladders(given, saved=()) -> list[dict]:
                 "name": name,
                 "steps": steps,
                 **orders,
+                **({"profile": ladder["profile"]} if "profile" in ladder else {}),
                 **({"blind": True} if ladder.get("blind") is True else {}),
             }
         )
@@ -3411,6 +3454,142 @@ async def _movie_call(work: Callable[..., object], *args: object, **kwargs: obje
         raise web.HTTPBadGateway(text=no_credentials(e))
 
 
+def profile_episode(
+    show: dict,
+    ep: dict,
+    config: dict,
+    coord: JobCoordinator,
+    *,
+    file: dict | None = None,
+    service: str = "",
+    numbering: Mapping | None = None,
+) -> dict:
+    ranked, errors, absent, complete = sonarr_sync._probe_and_rank_episode_sources(
+        show,
+        ep,
+        config,
+        coord.downloads_dir(),
+        target_service=service,
+        strict_target=bool(service),
+        numbering=numbering,
+        coordinator=coord,
+        manual=True,
+    )
+    matches = []
+    for candidate in ranked:
+        if decision := candidate.get("decision"):
+            if file is not None:
+                ladder = candidate["ladder"]
+                current = stream_profiles.disk(ladder, file)
+                decision["comparison"] = stream_profiles.compare(ladder, current, decision)
+            matches.append(decision)
+    return {
+        "id": ep["id"],
+        "code": f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}",
+        "matches": matches,
+        "complete": complete,
+        "failures": [{"service": page["service"], "reason": no_credentials(error)} for page, _, error in errors]
+        + [{"service": tag, "reason": "Episode unavailable"} for tag in absent],
+    }
+
+
+def profile_episodes(
+    coord: JobCoordinator,
+    ids: list[int],
+    inst: dict | None,
+    *,
+    extra: dict | None = None,
+    service: str = "",
+    draft: dict | None = None,
+    numbering: Mapping | None = None,
+    include_current: bool = True,
+) -> list[dict]:
+    with sonarr_sync.on_coordinator(coord):
+        config = sonarr_sync.read_file(coord)
+        if inst:
+            config = sonarr_sync.instance_config(inst, config)
+        if draft:
+            combined = {rule["id"]: rule for rule in config.get("scoring_rules", [])}
+            combined.update({rule["id"]: rule for rule in draft["_rules"]})
+            config = {
+                **config,
+                "quality_ladders": [draft, *sonarr_sync.ladders(config)],
+                "scoring_rules": list(combined.values()),
+            }
+        results = []
+        files = {}
+        for ep in sonarr_sync.chosen_episodes(ids, inst=inst):
+            tvdb = ep["series"]["tvdbId"]
+            show = config["series"].get(tvdb) or config["series"].get(str(tvdb))
+            if not show:
+                continue
+            if draft:
+                show = {**show, "ladder": draft["name"], "season_ladders": {}}
+            if "profile" not in (
+                sonarr_sync.series_ladder_of(sonarr_sync.season_page(show, ep["seasonNumber"]), config) or {}
+            ):
+                continue
+            show = sonarr_sync.with_options(show, {**extra, "service": service} if extra else None)
+            current = None
+            if include_current and ep.get("hasFile"):
+                sid = ep["seriesId"]
+                if sid not in files:
+                    library = sonarr_sync._sonarr_client(coord).episodes(
+                        sonarr_sync.sonarr_target(inst), series_id=sid, include_subresources="episodeFile"
+                    )
+                    files[sid] = {e["id"]: e["episodeFile"] for e in library if e.get("episodeFile")}
+                current = files[sid].get(ep["id"], {})
+            results.append(profile_episode(show, ep, config, coord, file=current, service=service, numbering=numbering))
+        return results
+
+
+async def profile_preview(request: web.Request) -> web.Response:
+    body = await json_object(request)
+    if body.get("templates") is True:
+        return web.json_response(stream_profiles.templates())
+    coord = _coordinator(request)
+    draft = None
+    if "ladder" in body:
+        try:
+            rules = stream_profiles.checked_rules(body.get("scoring_rules"))
+        except ValueError as e:
+            raise web.HTTPBadRequest(text=str(e)) from None
+        ladder = check_ladders([body["ladder"]], (), rules)[0]
+        if "profile" not in ladder:
+            raise web.HTTPBadRequest(text="Choose a streaming profile")
+        draft = stream_profiles.resolve(ladder, {"scoring_rules": rules})
+    if draft and type(body.get("tmdb")) is int and 0 < body["tmdb"] < 10**9:
+        report = await _movie_call(movies.search_movie, body["tmdb"], coord, draft=draft)
+        return web.json_response(
+            [
+                {
+                    "matches": [m.decision for m in report.matches if m.ladder_fit],
+                    "failures": [
+                        {"service": m.service, "reason": m.track_error} for m in report.matches if not m.ladder_fit
+                    ]
+                    + [failure.to_public() for failure in report.failures],
+                }
+            ]
+        )
+    ids = body.get("episodeIds")
+    if not isinstance(ids, list) or not ids or not all(type(i) is int and i > 0 for i in ids):
+        raise web.HTTPBadRequest(text="Choose an episode to test")
+    service = body.get("service", "")
+    if not isinstance(service, str) or not isinstance(body.get("sonarr", ""), str):
+        raise web.HTTPBadRequest(text="Choose a service and Sonarr instance by name")
+    inst = sonarr_named(body.get("sonarr", ""), coordinator=coord)
+    extra = None
+    if "options" in body:
+        if not isinstance(body["options"], dict):
+            raise web.HTTPBadRequest(text="Expected download options")
+        extra = {
+            "options": check_options(real_options(body["options"], {}), options.dl_specs(), "preview"),
+            "bypass_ladder": body.get("bypass_ladder") is True,
+        }
+    result = await _run_ui_sync(profile_episodes, coord, ids, inst, draft=draft, service=service, extra=extra)
+    return web.json_response(result)
+
+
 async def search_movie(request):
     """A movie looked for now on every service set up: the matches, best first, and the services that failed."""
     report = await _movie_call(movies.search_movie, int(request.match_info["tmdb"]), _coordinator(request))
@@ -3442,7 +3621,14 @@ async def download_movie(request):
     if title and not service:
         raise web.HTTPBadRequest(text="Pick the service this title is on")
     await _movie_call(
-        movies.download_now, tmdb, coord, service=service or None, title=title or None, replace=replace, retry=retry
+        movies.download_now,
+        tmdb,
+        coord,
+        service=service or None,
+        title=title or None,
+        replace=replace,
+        retry=retry,
+        **({"profile_stamp": body["profile_stamp"]} if body.get("profile_stamp") else {}),
     )
     return web.json_response({"queued": True})
 
@@ -3609,7 +3795,7 @@ def _series_ladder(show: Mapping[str, object] | None, config: Mapping[str, objec
     )
     if not name or name == "off":
         return None
-    return next((lad for lad in sonarr_sync.ladders(dict(config)) if lad.get("name") == name), None)
+    return sonarr_sync.ladder_of({"ladder": name}, dict(config))
 
 
 def _availability_service_signatures(
@@ -3624,6 +3810,7 @@ def _availability_service_signatures(
 ) -> tuple[str, dict[str, str], str]:
     """Deterministic SHA-256 signatures for the full probe, each service, and pre-#283 legacy caches."""
     attached_by_tag = availability.attached_source_by_service(sources.series_sources(show))
+    profile_stamp = profile_fingerprint(show, config)
     serie_title = str(serie.get("title") or "")
     serie_year = serie.get("year")
     per_service = []
@@ -3668,6 +3855,7 @@ def _availability_service_signatures(
             "tag": tag,
             "title": str(src.get("title") or "") if src is not None else "",
             "options_hash": opt_hash,
+            **({"profile_stamp": profile_stamp} if profile_stamp else {}),
             "worker": worker_backend,
             "cookies": c_entries,
             "auth_state": str(auth_info.get("state") or ""),
@@ -4492,6 +4680,8 @@ async def series_tracks(request):
                 }
                 continue
 
+            shared = sonarr_sync.series_ladder_of(sonarr_sync.season_page(show, season), config)
+            page = sonarr_sync.profile_page(page, shared, config)
             normalized = tracks.build_season_tracks(
                 parts,
                 runtime_minutes=ep_runtime,
@@ -6737,6 +6927,7 @@ BACKUP_KEYS = (
     "tmdb_countries",
     "hidden_series",
     "quality_ladders",
+    "scoring_rules",
 )
 BEFORE_RESTORE = sonarr_sync.DATA / "config-before-restore.yaml"  # the settings a restore replaced, its owner only
 
@@ -6755,6 +6946,7 @@ def backup_problem(data) -> str | None:
         "tmdb_countries": list,
         "hidden_series": list,
         "quality_ladders": list,
+        "scoring_rules": list,
     }
     for key, kind in kinds.items():
         if data.get(key) is not None and not isinstance(data[key], kind):
@@ -11113,7 +11305,8 @@ def keep_service_list(
         if started and started < (was or {}).get("probe_started", 0) <= time.time_ns():
             return None  # another probe began later and already saved its result
         multi = sonarr_sync.is_multi_source(show)
-        cfg = _read_config_raw() if multi else None
+        cfg = _read_config_raw()
+        profile_stamp = profile_fingerprint(show, cfg)
         kept = (
             {
                 k: was[k]
@@ -11172,6 +11365,7 @@ def keep_service_list(
             "service": primary_service,
             "title": primary_title,
             "numbering": listing_numbering(eff_show),
+            **({"profile_stamp": profile_stamp} if profile_stamp else {}),
             "pages": {
                 k: {"url": v["url"], "count": v["count"]} for k, v in (found.get("pages") or {}).items() if "count" in v
             },  # listed, even empty
@@ -11328,9 +11522,28 @@ def listing_numbering(show: Mapping) -> str:
     )  # season numbers as text, as read back from the file
 
 
+def profile_fingerprint(show: Mapping, config: Mapping) -> str:
+    if not any("profile" in lad for lad in config.get("quality_ladders") or ()):
+        return ""
+    pages = [dict(show), *sources.series_sources(show)]
+    configs = {}
+    for season in ("", *(str(s) for s in show.get("season_ladders") or {})):
+        for i, page in enumerate(pages):
+            current = sonarr_sync.season_page(page, int(season)) if season else page
+            ladder = sonarr_sync.series_ladder_of(current, dict(config))
+            if ladder and "profile" in ladder:
+                source = sonarr_sync.profile_source(current, dict(config))
+                configs[f"{season}/{i}"] = [ladder, source["audio_accept"], source["subs_accept"]]
+    if not configs:
+        return ""
+    return hashlib.sha256(json.dumps(_plain_json(configs), sort_keys=True).encode()).hexdigest()
+
+
 def same_listing(hit: dict | None, show: dict, config: Mapping | None = None) -> bool:
     """A kept listing that is of the service, URL and numbering the series has now."""
     if not hit:
+        return False
+    if hit.get("profile_stamp", "") != profile_fingerprint(show, config if config is not None else _read_config_raw()):
         return False
     if sonarr_sync.is_multi_source(show):
         return hit.get("sources_signature") == _sources_signature(show, config)
@@ -11377,7 +11590,6 @@ def _season_qualities_multi(
     config = sonarr_sync.read_file()
     ordered = sources.ordered_sources(show, config)
     fallback_order = [s["service"] for s in ordered]
-    series_ladder = sonarr_sync.series_ladder_of(show, config)
     episodes = sonarr_sync._sonarr_client().episodes(sonarr_sync.sonarr_target(inst), series_id=serie["id"])
     per_source_found = found.get("sources") or {}
 
@@ -11410,6 +11622,7 @@ def _season_qualities_multi(
     asked, failed = 0, 0
     gap = SERVICE_LIST_PAUSE if pause is None else pause
     for season in sorted(all_seasons):
+        series_ladder = sonarr_sync.series_ladder_of(sonarr_sync.season_page(show, season), config)
         season_candidates: list[dict] = []
         for src in ordered:
             tag = src["service"]
@@ -11445,10 +11658,24 @@ def _season_qualities_multi(
                 if gap:
                     time.sleep(gap)
             best_audio = quality.best_audio_track(parts)
+            estimate = None
+            if series_ladder and "profile" in series_ladder:
+                page = sonarr_sync.profile_page(page, series_ladder, config)
+                choice = stream_profiles.select(
+                    series_ladder, tag, parts, request, sonarr_sync.profile_source(page, config)
+                )
+                if choice.reasons:
+                    continue
+                best_audio = choice.parts[0]["audio"]
+                estimate = choice.public()
             climbed = (
-                quality.climb(series_ladder, parts, bool(request.get("generate_dv")))
-                if series_ladder is not None
-                else None
+                (choice.tier, choice.parts[0]["video"])
+                if estimate
+                else (
+                    quality.climb(series_ladder, parts, bool(request.get("generate_dv")))
+                    if series_ladder is not None
+                    else None
+                )
             )
             available_video = quality.best_video_track(parts)
             step_num, selected_video = climbed if climbed is not None else (None, available_video)
@@ -11462,6 +11689,7 @@ def _season_qualities_multi(
                     "video": quality.track_label(selected_video),
                     "available_video": quality.track_label(available_video),
                     "audio": audio_str,
+                    **({"decision": estimate} if estimate else {}),
                 }
             )
         if not season_candidates:
@@ -11481,7 +11709,12 @@ def _season_qualities_multi(
         for cand in ranked:
             by_service.setdefault(
                 cand["service"],
-                {"video": cand["available_video"], "audio": cand["audio"], "step": cand["ladder_step"]},
+                {
+                    "video": cand["video"] if cand.get("decision") else cand["available_video"],
+                    "audio": cand["audio"],
+                    "step": cand["ladder_step"],
+                    **({"estimate": cand["decision"]} if cand.get("decision") else {}),
+                },
             )
         winner = ranked[0]
         if len(ranked) == 1:
@@ -11501,7 +11734,8 @@ def _season_qualities_multi(
             "audio": winner["audio"],
             "service": winner["service"],
             "step": winner["ladder_step"],
-            "reason": reason,
+            "reason": "Season estimate" if winner.get("decision") else reason,
+            **({"estimate": winner["decision"]} if winner.get("decision") else {}),
             "by_service": by_service,
         }
         out[str(season)] = entry_val
@@ -11586,7 +11820,18 @@ def season_qualities(
         finally:
             if wait > 0:
                 time.sleep(wait)
-        summary = quality.summarize_tracks(parts) or {"video": "", "audio": ""}
+        summary: dict = quality.summarize_tracks(parts) or {"video": "", "audio": ""}
+        ladder = sonarr_sync.ladder_of(page, config)
+        if ladder and "profile" in ladder:
+            choice = stream_profiles.select(
+                ladder, page["service"], parts, request, sonarr_sync.profile_source(page, config)
+            )
+            part = choice.parts[0] if not choice.reasons else {}
+            summary = {
+                "video": quality.track_label(part.get("video")),
+                "audio": quality.audio_label(part.get("audio")),
+                "estimate": choice.public(),
+            }
         if outcomes is not None:
             outcomes[str(season)] = "ok"
         if partial is not None:
@@ -13548,6 +13793,37 @@ async def _submit_download(coord: JobCoordinator, body: dict):
     if previous and previous.request.direct:
         raise web.HTTPBadRequest(text="Use itemIds to retry a direct download")
     inst = sonarr_named(sonarr_name, coordinator=coord)
+    profile_upgrade = body.get("profile_upgrade", False)
+    if not isinstance(profile_upgrade, bool):
+        raise web.HTTPBadRequest(text="Expected an upgrade flag")
+    stamps = body.get("profile_stamps", {})
+    if not isinstance(stamps, dict) or not all(
+        k in {str(i) for i in ids} and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+        for k, v in stamps.items()
+    ):
+        raise web.HTTPBadRequest(text="Invalid profile choices")
+    if stamps or any("profile" in ladder for ladder in sonarr_sync.ladders(dict(_read_config_raw()))):
+        reports = await _run_ui_sync(
+            profile_episodes,
+            coord,
+            ids,
+            inst,
+            service=target_service,
+            extra=extra,
+            numbering=numbering,
+            include_current=profile_upgrade,
+        )
+        by_id = {str(r["id"]): r["matches"] for r in reports}
+        if any(not choices for choices in by_id.values()) or any(
+            not any(d["stamp"] == stamp for d in by_id.get(k, [])) for k, stamp in stamps.items()
+        ):
+            raise web.HTTPConflict(text="No matching tracks remain. Review the download again.")
+        if profile_upgrade and any(not choices[0].get("comparison", {}).get("upgrade") for choices in by_id.values()):
+            raise web.HTTPConflict(text="The replacement no longer meets the upgrade policy. Check upgrades again.")
+        if target_service:
+            stamps = {k: values[0]["stamp"] for k, values in by_id.items()}
+        if stamps:
+            extra = {**(extra or {}), "profile_stamps": stamps}
     found_for = body.get("episodeFileIds", {})  # Replace from upgrade finds: the file each was checked against (#535)
     if not isinstance(found_for, dict) or not all(
         k.isascii() and k.isdigit() and len(k) < 16 and type(v) is int and v > 0 for k, v in found_for.items()
@@ -13903,7 +14179,7 @@ def upgrades_file(name: str = "") -> Path:
 
 
 UPGRADE_PAUSE = 2.0  # seconds between two episodes asked of a service
-upgrade_scan = {
+upgrade_scan: dict = {
     "running": False,
     "done": 0,
     "total": 0,
@@ -13953,7 +14229,7 @@ def upgrade_candidates(
     }
     client = sonarr_sync._sonarr_client()
     target = sonarr_sync.sonarr_target(inst)
-    work = []
+    work: list[tuple] = []
     for tvdb, serie in client.series_by_tvdb(target, set(shows)).items():
         if only and tvdb not in only:
             continue
@@ -13968,13 +14244,15 @@ def upgrade_candidates(
             has_ladder = bool(series_ladder) or any(
                 _shared_season_ladder(attached, n, config) is not None for n in season_nums
             )
-            if not has_ladder:
+            if not has_ladder and not show.get("season_ladders"):
                 continue
             prio_upgrade_on = sources.upgrade_by_service_priority_enabled(show, config)
         else:
             show = sources.materialize_single_source(show)
             pages = {n: sonarr_sync.season_page(show, int(n)) for n in show.get("season_pages") or {}}
-            if not any(sonarr_sync.ladder_of(p, config) for p in [show, *pages.values()]):
+            if not show.get("season_ladders") and not any(
+                sonarr_sync.ladder_of(p, config) for p in [show, *pages.values()]
+            ):
                 continue  # no ladder for any of its services: Sonarr not asked
         every = client.episodes(target, series_id=serie["id"], include_subresources="episodeFile")  # one call, not two
         files = {e["episodeFile"]["id"]: e["episodeFile"] for e in every if e.get("episodeFile")}
@@ -13990,8 +14268,17 @@ def upgrade_candidates(
             ):
                 continue
             file = files[e["episodeFileId"]]
+            effective = sonarr_sync.season_page(show, e["seasonNumber"])
+            active = sonarr_sync.series_ladder_of(effective, config)
+            if active and "profile" in active:
+                if active["profile"].get("upgrades"):
+                    track = ladder_track(file.get("mediaInfo") or {})
+                    work.append((serie, show, active, {**e, "episodeFile": file}, track, None))
+                continue
             if multi:
-                ladder = series_ladder or _shared_season_ladder(attached, e["seasonNumber"], config)
+                if effective.get("ladder") == "off":
+                    continue
+                ladder = active or _shared_season_ladder(attached, e["seasonNumber"], config)
                 if not ladder:
                     continue
                 season_pages = [sonarr_sync.season_page(src, e["seasonNumber"]) for src in attached]
@@ -14073,8 +14360,10 @@ def upgrade_item(
     if not best:
         return None
     number, have = best
-    if step is not None and (
-        number > step or (number == step and not track.get("group") and upgrade_reason != "service")
+    if (
+        "profile" not in ladder
+        and step is not None
+        and (number > step or (number == step and not track.get("group") and upgrade_reason != "service"))
     ):
         return None
     label = file_label(track)
@@ -14210,6 +14499,67 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
         numbers = {}
         for w in work:
             e = w[3]
+            if "profile" in w[2]:
+                if upgrade_scan["stop"]:
+                    break
+                serie, show, ladder, _, track, _ = w
+                upgrade_scan["series"] = serie["title"]
+                stamp = sonarr_sync.ladder_stamp(ladder, show, config)
+                fingerprint = profile_fingerprint(show, config)
+                file_stamp = stream_profiles.disk(ladder, e["episodeFile"])["stamp"]
+                hit = seen.get(str(e["id"]))
+                if (
+                    keep_days
+                    and hit
+                    and hit.get("file") == e["episodeFileId"]
+                    and hit.get("ladder") == stamp
+                    and hit.get("profile_stamp") == fingerprint
+                    and hit.get("file_stamp") == file_stamp
+                    and now - datetime.fromisoformat(hit["checked"]) < timedelta(days=kept_days(e["id"], keep_days))
+                ):
+                    if hit.get("item"):
+                        found.append(hit["item"])
+                        reused[e["id"]] = hit["checked"]
+                    upgrade_scan["done"] += 1
+                    continue
+                report = profile_episode(
+                    show, {**e, "series": serie}, config, sonarr_sync.current_coordinator(), file=e["episodeFile"]
+                )
+                item = None
+                if decision := next((d for d in report["matches"] if d["comparison"]["upgrade"]), None):
+                    comparison = decision["comparison"]
+                    item = upgrade_item(
+                        serie,
+                        ladder,
+                        e,
+                        track,
+                        comparison["current"]["tier"],
+                        (decision["tier"], decision["parts"][0]["video"]),
+                        service=decision["service"],
+                        upgrade_reason=comparison["upgrade"],
+                        current_service=comparison["current"]["service"],
+                    )
+                    if item:
+                        item["decision"] = decision
+                        item["profile_stamp"] = fingerprint
+                        found.append(item)
+                if report["complete"]:
+                    seen[str(e["id"])] = {
+                        "checked": now.isoformat(),
+                        "file": e["episodeFileId"],
+                        "item": item,
+                        "ladder": stamp,
+                        "file_stamp": file_stamp,
+                        "profile_stamp": fingerprint,
+                    }
+                else:
+                    failed.add(e["id"])
+                    upgrade_scan["errors"] += 1
+                    seen.pop(str(e["id"]), None)
+                upgrade_scan["done"] += 1
+                if UPGRADE_PAUSE:
+                    time.sleep(UPGRADE_PAUSE)
+                continue
             # Validate against the combined listing before reusing an earlier upgrade suggestion.
             show = shows.get(w[0]["tvdbId"], w[1])
             if sonarr_sync.is_multi_source(show):
@@ -15062,6 +15412,16 @@ async def upgrades(request):
         for i in last.get("items") or []
         if ended.get((i["tvdbId"], i["sxxeyy"]), "") <= since(i)
     ]
+    if any(i.get("decision") for i in items):
+        config = read_config()
+        if inst:
+            config = sonarr_sync.instance_config(inst, config)
+        items = [
+            i
+            for i in items
+            if not i.get("decision")
+            or i.get("profile_stamp") == profile_fingerprint(config["series"].get(i["tvdbId"], {}), config)
+        ]
     tvdb = request.query.get("tvdb", "")
     if one := tvdb.isascii() and tvdb.isdigit():  # a series' Episodes: its finds only
         items = [i for i in items if i["tvdbId"] == int(tvdb)]
@@ -17733,6 +18093,7 @@ UI_ROUTES = [
     web.get("/api/ui/config", saved_config),
     web.put("/api/ui/config", save_config),
     web.post("/api/hidden", hide_series),
+    web.post("/api/profiles/preview", profile_preview),
     web.get("/api/movies", movie_list),
     web.put(r"/api/movies/{tmdb:\d{1,9}}", save_movie),
     web.post(r"/api/movies/{tmdb:\d{1,9}}/search", search_movie),

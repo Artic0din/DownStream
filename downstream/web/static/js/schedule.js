@@ -1,5 +1,6 @@
 import { S, api, banner, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet, skeleton, state, time } from 'app';
-import { amb, ask, logo, weekday } from './series.js';
+import { ask } from './profile-preview.js';
+import { amb, logo, weekday } from './series.js';
 
 /* ---------- Days ---------- */
 // A day's key, YYYY-MM-DD in local time; a key's own moment is UTC midnight, formatted in UTC so offsets never drift

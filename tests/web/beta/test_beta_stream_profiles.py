@@ -1,0 +1,215 @@
+from playwright.sync_api import expect
+
+from beta_harness import SERIES, configured, jobs_for, on_screen, wait_until
+from downstream.web.profiles import templates
+
+
+def server_with_tracks(downstream, tmp_path, page, route, *, active=False):
+    cfg = configured(tmp_path)
+    if active:
+        cfg.update(templates())
+        cfg["settings"]["quality_ladder"] = "1080p Quality HDR"
+    server = downstream(cfg)
+    server.downloader.tracks_payload_by_source["ATVP", SERIES[0][3]] = {
+        "video": [{"codec": "HEVC", "range": "HDR10", "height": 1080, "width": 1920, "bitrate": 9000}],
+        "audio": [
+            {"language": "en", "is_original": True, "channels": "5.1", "atmos": True, "codec": "EC3", "bitrate": 768}
+        ],
+        "subtitles": [{"language": "en"}],
+    }
+    server.log_in(page)
+    page.goto(f"{server.url}/#/{route}")
+    return server
+
+
+def test_try_profile_and_save(downstream, tmp_path, screen):
+    page = screen
+    server = server_with_tracks(downstream, tmp_path, page, "settings/quality/new")
+    page.get_by_label("Start from").select_option(label="1080p Quality HDR")
+    expect(page.get_by_role("button", name="Test Profile", exact=True)).to_be_disabled()
+    page.get_by_label("HEVC points", exact=True).fill("150")
+    page.get_by_label("Test title").select_option(label="Harbor Lights")
+    page.get_by_label("Test episode").select_option(value="1003")
+    page.get_by_role("button", name="Test Profile").click()
+    expect(on_screen(page, "1,650 points", exact=False)).to_be_visible()
+    expect(page.get_by_role("button", name="Test Profile", exact=True)).to_be_enabled()
+    page.get_by_label("HEVC points", exact=True).fill("100")
+    page.get_by_role("button", name="Test Profile", exact=True).click()
+    expect(on_screen(page, "1,600 points", exact=False)).to_be_visible()
+    assert not server.downloader.jobs and not server.config().get("scoring_rules")
+    page.get_by_role("button", name="Create", exact=True).click()
+    wait_until(lambda: bool(server.config().get("scoring_rules")))
+    page.get_by_label("Movies", exact=True).select_option(label="1080p Quality HDR")
+    page.get_by_role("button", name="Save", exact=True).click()
+    wait_until(lambda: server.config()["settings"].get("movie_quality_ladder") == "1080p Quality HDR")
+
+
+def test_preview_and_queue_agree(downstream, tmp_path, page):
+    server = server_with_tracks(downstream, tmp_path, page, "series/900001/episodes", active=True)
+    page.locator('.tick[value="1003"]').check()
+    page.locator("[data-get]").click()
+    dialog = page.get_by_role("dialog", name="Review Download")
+    expect(dialog.get_by_text("1,600 points", exact=False)).to_be_visible()
+    expect(dialog.get_by_text("EC3", exact=False)).to_be_visible()
+    assert not server.downloader.jobs
+    dialog.get_by_role("button", name="Download", exact=True).click()
+    wait_until(lambda: jobs_for(server, "S01E03"), 15)
+    job = server.downloader.job_options[jobs_for(server, "S01E03")[0]["job_id"]]
+    assert job["vbitrate"] == 9000 and job["acodec"] == ["EC3"] and job["a_lang"] == ["en"]
+
+
+def test_same_tier_audio_upgrade_waits_for_approval(downstream, tmp_path, page, monkeypatch):
+    import beta_harness
+
+    monkeypatch.setattr(
+        beta_harness,
+        "FILE_MEDIA",
+        {
+            "sourceService": "ATVP",
+            "resolution": "1920x1080",
+            "videoCodec": "HEVC",
+            "videoDynamicRangeType": "HDR10",
+            "videoBitrate": 9000000,
+            "audioStreams": [{"language": "en", "codec": "EC3", "channels": "5.1", "isOriginal": True, "atmos": False}],
+            "subtitleStreams": [{"language": "en"}],
+        },
+    )
+    server = server_with_tracks(downstream, tmp_path, page, "downloads/upgrades", active=True)
+    server.web.UPGRADE_PAUSE = 0
+    page.get_by_role("button", name="Check for Upgrades").click()
+    expect(on_screen(page, "Audio improvement · +500 points", exact=False).first).to_be_visible(timeout=6000)
+    assert not server.downloader.jobs
+    page.locator(".tick").first.check()
+    page.get_by_role("button", name="Download", exact=True).click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade", exact=True).click()
+    dialog = page.get_by_role("dialog", name="Review Redownload")
+    expect(dialog.get_by_text("On disk", exact=False)).to_be_visible()
+    dialog.get_by_role("button", name="Redownload", exact=True).click()
+    wait_until(lambda: bool(server.downloader.jobs), 10)
+
+
+def test_movie_manual_choice_rechecks_tracks(downstream, tmp_path, page):
+    from beta_harness import FILM, FILM_PAGES, with_radarr
+
+    cfg = {**with_radarr(tmp_path), **templates()}
+    cfg["settings"]["movie_quality_ladder"] = "1080p Quality HDR"
+    server = downstream(cfg)
+    server.sonarr.radarr = [FILM]
+    for tag, title in FILM_PAGES.items():
+        server.downloader.films[tag] = [
+            {"codec": "HEVC", "range": "HDR10", "width": 1920, "height": 1080, "bitrate": 5000}
+        ]
+        server.downloader.tracks_payload_by_source[tag, title] = {
+            "audio": [{"language": "fr", "is_original": True, "channels": "5.1", "atmos": False, "codec": "EC3"}],
+        }
+    server.log_in(page)
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    page.get_by_role("button", name="Search Services").click()
+    expect(on_screen(page, "Recommended · Tier 1 · 950 points")).to_be_visible()
+    pick = page.get_by_role("button", name="Download from Disney+")
+    server.downloader.films["DSNP"][0]["bitrate"] = 4200
+    pick.click()
+    expect(on_screen(page, "Selected tracks changed", exact=False).first).to_be_visible()
+    assert not server.downloader.jobs
+    page.get_by_role("button", name="Search Again").click()
+    expect(on_screen(page, "4200 kbps", exact=False)).to_be_visible()
+    pick.click()
+    wait_until(lambda: bool(server.downloader.jobs))
+    key = next(iter(server.downloader.jobs))
+    assert server.downloader.jobs[key]["service"] == "DSNP"
+    assert server.downloader.job_options[key]["vbitrate"] == 4200
+
+
+def test_manual_episode_source_survives_revalidation(downstream, tmp_path, page):
+    cfg = {**configured(tmp_path), **templates()}
+    cfg["settings"]["quality_ladder"] = "1080p Quality HDR"
+    cfg["series"][900001]["sources"] = [
+        {"service": "ATVP", "title": SERIES[0][3]},
+        {"service": "DSNP", "title": "harbor"},
+    ]
+    server = downstream(cfg)
+    for tag, title in (("ATVP", SERIES[0][3]), ("DSNP", "harbor")):
+        server.downloader.tracks_payload_by_source[tag, title] = {
+            "video": [{"codec": "HEVC", "range": "HDR10", "height": 1080, "bitrate": 5000}],
+            "audio": [{"language": "en", "is_original": True, "channels": "5.1", "atmos": False, "codec": "EC3"}],
+            "subtitles": [{"language": "en"}],
+        }
+    server.log_in(page)
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    page.locator('.tick[value="1003"]').check()
+    page.locator("[data-get]").click()
+    dialog = page.get_by_role("dialog", name="Review Download")
+    expect(dialog.get_by_text("Recommended · Tier 1 · 950 points")).to_be_visible()
+    dialog.get_by_label("Source").select_option(label="Disney+")
+    dialog.get_by_role("button", name="Download", exact=True).click()
+    wait_until(lambda: jobs_for(server, "S01E03"), 10)
+    assert jobs_for(server, "S01E03")[0]["service"] == "DSNP"
+
+
+def test_manual_redownload_explains_unknown_disk_without_claiming_an_upgrade(downstream, tmp_path, page):
+    import re
+
+    server = server_with_tracks(downstream, tmp_path, page, "series/900001", active=True)
+    page.get_by_role("button", name="Season 1").click()
+    page.get_by_role("button", name=re.compile(r"^Redownload Harbor Lights")).first.click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Replace", exact=True).click()
+    dialog = page.get_by_role("dialog", name="Review Redownload")
+    expect(dialog.get_by_text("On disk · Score unknown")).to_be_visible()
+    expect(dialog.get_by_text("Insufficient evidence")).to_be_visible()
+    assert not server.downloader.jobs
+    dialog.get_by_role("button", name="Redownload", exact=True).click()
+    wait_until(lambda: bool(server.downloader.jobs), 5)
+
+
+def test_rename_moves_season_service_and_movie_references_together(downstream, tmp_path, page):
+    cfg = {**configured(tmp_path), **templates()}
+    old, new = "1080p Balanced", "Balanced TV"
+    cfg["settings"].update(quality_ladder=old, movie_quality_ladder=old)
+    cfg["movies"] = {777: {"ladder": old}}
+    cfg["series"][900001].update(ladder=old, season_ladders={"1": old})
+    cfg["service_defaults"] = {"ATVP": {"ladder": old}}
+    server = downstream(cfg)
+    server.log_in(page)
+    page.goto(f"{server.url}/#/settings/quality/3")
+    page.get_by_label("Name", exact=True).fill(new)
+    page.get_by_role("button", name="Save", exact=True).click()
+    wait_until(lambda: server.config()["settings"].get("quality_ladder") == new, 6)
+    saved = server.config()
+    assert saved["settings"]["movie_quality_ladder"] == new
+    assert saved["movies"][777]["ladder"] == new
+    assert saved["series"][900001]["season_ladders"]["1"] == new
+    assert saved["series"][900001]["ladder"] == new
+    assert saved["service_defaults"]["ATVP"]["ladder"] == new
+    page.get_by_role("link", name="Balanced TV", exact=False).first.click()
+    page.get_by_role("button", name="Duplicate").click()
+    wait_until(lambda: server.config()["quality_ladders"][-1]["name"] == "Balanced TV Copy", 6)
+    assert server.config()["settings"]["quality_ladder"] == new
+
+
+def test_unsaved_movie_rule_does_not_change_the_saved_search(downstream, tmp_path, page):
+    from beta_harness import FILM, FILM_PAGES, with_radarr
+
+    server = downstream(with_radarr(tmp_path))
+    server.sonarr.radarr = [FILM]
+    for tag, title in FILM_PAGES.items():
+        server.downloader.films[tag] = [
+            {"codec": "HEVC", "range": "HDR10", "width": 1920, "height": 1080, "bitrate": 5000}
+        ]
+        server.downloader.tracks_payload_by_source[tag, title] = {
+            "audio": [{"language": "fr", "is_original": True, "channels": "5.1", "atmos": False, "codec": "EC3"}],
+        }
+    server.log_in(page)
+    page.goto(f"{server.url}/#/settings/quality/new")
+    page.get_by_label("Start from").select_option(label="1080p Quality HDR")
+    page.get_by_label("Apple TV+ points").fill("-300")
+    page.get_by_label("Test title").select_option(label="The Long Harbor")
+    page.get_by_role("button", name="Test Profile").click()
+    expect(page.locator("[data-results] h3").first).to_have_text("Disney+")
+    expect(page.get_by_role("button", name="Test Profile", exact=True)).to_be_enabled()
+    page.get_by_label("Apple TV+ points", exact=True).fill("100")
+    page.get_by_role("button", name="Test Profile", exact=True).click()
+    expect(page.locator("[data-results] h3").first).to_have_text("Apple TV+")
+    assert not server.downloader.jobs and not server.config().get("scoring_rules")
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    expect(page.get_by_role("button", name="Search Services")).to_be_visible()
+    expect(page.locator("[data-found]")).to_have_count(0)

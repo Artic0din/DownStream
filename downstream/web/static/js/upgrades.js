@@ -1,8 +1,9 @@
 // Upgrades (#458): every episode whose file is below its ladder where the service now has better, across the series of the
 // main Sonarr, and the check that finds them. The ticked ones download again, replacing their file.
 import { S, LATE, api, busy, confirmed, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
+import { ask, decisionView } from './profile-preview.js';
 import { resolutionOf, upgradeDescription } from './availability.js';
-import { amb, ask, fill, ladderOf, mini, pages, plural } from './series.js';
+import { amb, fill, ladderOf, mini, pages, plural } from './series.js';
 
 const BACK = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const head = (acts = '') => `<div class="titlebar pg sub"><h1 class="large" id="view-h" tabindex="-1">Upgrades</h1><div class="tb-acts" data-k="acts">${acts}</div></div>`;
@@ -19,7 +20,7 @@ export function render(root) {
     const label = upgradeDescription(i);
     const disk = resolutionOf(i.file);
     const body = `<div><div class="t"><span class="sr">${esc(i.series)} </span>${esc(i.title || i.sxxeyy)}</div><div class="s">${esc(i.sxxeyy)}${disk ? ` · ${esc(disk)} on disk` : ''}</div>
-      <div class="up"><span>${esc(label)}</span></div></div>`;
+      <div class="up"><span>${esc(label)}</span></div>${i.decision ? decisionView(i.decision) : ''}</div>`;
     return free(i) ? `<label class="cell lead pickrow"><input class="tick" type="checkbox" value="${i.episodeId}" ${picked.has(i.episodeId) ? 'checked' : ''}>${body}<span></span></label>`
       : `<div class="cell lead pickrow"><span class="tick-ph"></span>${body}<span class="trail">${i.running ? spin('Downloading') : '<span class="status">Queued</span>'}</span></div>`;
   }
@@ -58,7 +59,7 @@ export function render(root) {
       <div class="s">${esc(refused)}</div></div><span></span></div></div>` : '');
     keep('list', U.items.length ? `<div class="scards">${bySeries().map(card).join('')}</div>` : sc.running ? ''
       : U.stopped || partial ? empty('up', U.stopped ? 'Check Stopped' : 'Check Incomplete')  // not every file was asked
-      : U.checked ? empty('check', 'No Upgrades', 'Every file is on the best step its service has.')
+      : U.checked ? empty('check', 'No Upgrades', 'No confirmed improvements for the files checked.')
       : empty('up', 'Not Checked Yet', '', '<button class="btn primary" type="button" data-check>Check for Upgrades</button>'));
     keep('skipped', list.length ? `<section aria-labelledby="up-sk"><div class="sec"><h2 id="up-sk">Not Checked <span class="n num">${list.length}</span></h2></div>
       <div class="group">${list.map(([s, why]) => `<a class="cell lead go" href="#/settings/quality">${mini(s)}<div><div class="t ell">${esc(s.title)}</div>
@@ -129,7 +130,7 @@ export function render(root) {
       let refusal = '';
       for (const list of groups) {
         const svcTag = list[0].service || '';
-        const a = await ask(list.map(i => i.episodeId), { replace: true, files, ...(svcTag ? { service: svcTag } : {}) });
+        const a = await ask(list.map(i => i.episodeId), { replace: true, files, upgrade: true, ...(svcTag ? { service: svcTag } : {}) });
         queued.push(...a.queued);
         if ((refusal = a.refusal)) break;
       }

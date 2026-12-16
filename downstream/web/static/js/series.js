@@ -8,7 +8,8 @@ export function ladderOf(C, u = {}) {
   const n = u.ladder || (u.sources || [u]).map(x => x.ladder || C.service_defaults[x.service]?.ladder).find(Boolean) || C.settings.quality_ladder || '';
   return n !== 'off' && C.quality_ladders.some(l => l.name === n) ? n : '';
 }
-export const pages = u => (u?.sources?.length ? u.sources.map(x => ({ ...u, ...x })) : [u])
+export const pages = u => [...(u?.sources?.length ? u.sources.map(x => ({ ...u, ...x })) : [u]),
+  ...Object.values(u?.season_ladders || {}).filter(ladder => ladder && ladder !== 'off').map(ladder => ({ ...u, ladder }))]
   .flatMap(r => [r, ...Object.values(r?.season_pages || {}).filter(p => p.url).map(p => ({ ...r, service: p.service || r.service }))]);
 const uses = u => u ? pages(u).map(p => p.service) : [];
 export const progress = c => Number(c.live?.progress) || 0;
@@ -50,21 +51,6 @@ export function episodesOf(s) {
   if (sonarr) query.set('sonarr', sonarr);
   if (Object.keys(S.config.series[s.tvdbId]?.episode_map || {}).length) query.set('tvdb', s.tvdbId);
   return api(`/api/series/${id}/episodes${String(query) ? '?' + query : ''}`);
-}
-export async function ask(ids, { sonarr = '', retry = false, replace = false, files, service = '', options, bypassLadder = false } = {}) {
-  const queued = [];
-  let refusal = '', job;
-  for (const episodeIds of Array.isArray(ids[0]) ? ids : [ids]) {
-    const body = {
-      episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}),
-      ...(service ? { service } : {}), ...(options ? { options } : {}), ...(bypassLadder ? { bypass_ladder: true } : {}),
-      ...(files && { episodeFileIds: files(episodeIds) }),
-    };
-    const error = await api('/api/ui/download', body).then(a => void (job = a?.job_id), e => e);
-    if (error) { refusal = error.message; break; }
-    queued.push(...episodeIds);
-  }
-  return { queued, job, refusal, words: [queued.length && `${plural(queued.length, 'episode', 'episodes')} queued`, refusal].filter(Boolean).join('. ') };
 }
 export const logo = (s, tag, art = true) => `<${tag} class="logo" id="${tag === 'h1' ? 'view-h' : 'ft-h'}">${art && s.clearlogo ? img(s.clearlogo, s.title)
   : `<span class="tt ${[...s.title].length > 24 ? 'long' : ''}">${esc(s.title)}</span>`}</${tag}>`;
@@ -274,7 +260,7 @@ export function render(root) {
       episodesOf(s).then(eps => {
         const sn = home(s).sonarr, active = new Set(cards.filter(c => (c.instance || '') === sn).map(c => c.episodeId));
         const ids = eps.filter(x => x.seasonNumber > 0 && x.monitored && !x.hasFile && aired(x) && !active.has(x.id)).map(x => x.id);
-        return ids.length ? ask(ids, { sonarr: sn }).then(a => say(a.words)) : say('Nothing missing');
+        return ids.length ? import('./profile-preview.js').then(m => m.ask(ids, { sonarr: sn })).then(a => say(a.words)) : say('Nothing missing');
       }, err => say(err.message)).finally(() => t.isConnected && t.removeAttribute('aria-disabled'));
       return;
     }

@@ -393,7 +393,9 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
       <button class="btn sm" type="button" data-trk-ch-exp aria-expanded="${chaptersOpen}" aria-controls="trk-ch-list">Chapters (${ch.length})</button></div>
       <ol class="trk-ch-list" id="trk-ch-list"${chaptersOpen ? '' : ' hidden'}>${ch.map(c =>
         `<li><span class="num">${esc(c.timestamp || '')}</span><span>${esc(c.name || '')}</span></li>`).join('')}</ol></div>` : '';
-    elBody.innerHTML = `${content}${chHtml}`;
+    const estimate = st.data?.defaults?.estimate;
+    const note = estimate && (estimate.reasons.join(', ') || (estimate.score == null ? 'Score unknown' : estimate.score + ' points'));
+    elBody.innerHTML = (note ? `<p class="fnote">Season estimate · ${esc(note)}</p>` : '') + content + chHtml;
   }
 
   function paintFoot(st) {

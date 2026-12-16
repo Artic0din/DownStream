@@ -2,6 +2,7 @@
 import { S, api, banner, busy, day, empty, esc, failed, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
 import { fullFile, qualityName, serviceLogo, serviceLogos } from './availability.js';
 
+import { decisionView } from './profile-preview.js';
 const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
 const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
 const best = m => m.status !== 'downloading' && m.search?.matches.find(h => h.ladder_fit);  // ranked: the first on its ladder is the best
@@ -91,7 +92,8 @@ function available({ search, status, waiting }, verb = status === 'imported' ? '
   if (!search) return '';
   const n = search.searched.length, rows = search.matches.map((h, i) => `<div class="cell lead" role="listitem">${serviceLogo(h.service)}<div><div class="t">${esc(svc(h.service))}</div>${
     h.quality ? `<div class="s">${esc(qualityName(h.quality))}</div>` : ''}${h.track_error ? `<div class="s bad">${esc(h.track_error)}</div>`
-    : h.step_label ? `<div class="s"><span class="qpill">Step ${esc(h.ladder_step)}: ${esc(qualityName(h.step_label))}</span></div>` : ''}${
+    : h.decision ? decisionView(h.decision, h === search.matches.find(x => x.ladder_fit)) : h.step_label
+      ? `<div class="s"><span class="qpill">Step ${esc(h.ladder_step)}: ${esc(qualityName(h.step_label))}</span></div>` : ''}${
     [spoken('Audio', h.audio), spoken('Subtitles', h.subtitles)].filter(Boolean).map(l => `<div class="s">${esc(l)}</div>`).join('')}</div><button class="btn sm"
     type="button" data-get="${i}" aria-label="${verb} from ${esc(svc(h.service))}" ${status !== 'downloading' && !waiting && h.ladder_fit ? '' : 'disabled'}>${verb}</button></div>`).join('');
   return `<section data-found aria-labelledby="mv-found"><div class="sec"><h2 id="mv-found">Available On</h2></div>${rows ? `<div class="group" role="list">${rows}</div>`
@@ -139,7 +141,8 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     open(root, m.tmdbId, false, at, keep);
   });
   const get = (button, where, hit) => ask(button, retry ? 'Importing' : 'Downloading', where, `/api/movies/${m.tmdbId}/download`,
-    { ...(hit ? { service: hit.service, title: hit.title } : imported && { retry: true }), ...(imported && { replace: true }) }, () => `${m.title} ${retry ? 'handed to Radarr' : 'queued'}`);
+    { ...(hit ? { service: hit.service, title: hit.title, profile_stamp: hit.decision?.stamp } : imported && { retry: true }), ...(imported && { replace: true }) },
+    () => `${m.title} ${retry ? 'handed to Radarr' : 'queued'}`);
   form.addEventListener('submit', e => {
     e.preventDefault();
     const button = form.querySelector('.primary');

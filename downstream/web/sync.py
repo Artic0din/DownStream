@@ -111,7 +111,7 @@ from downstream.downloader.core.engine import (
 )
 from downstream.downloader.core.placement import fit_utf8_name, stage_beside
 from downstream.migration import legacy_web_config_path, resolve_env
-from downstream.web import i18n, jobs, options, quality, sources
+from downstream.web import i18n, jobs, options, profiles, quality, sources
 from downstream.web.cdm import NO_CDM
 from downstream.web.config_store import (
     SETTINGS_DEFAULTS as SETTINGS_DEFAULTS,
@@ -1299,6 +1299,7 @@ def with_options(show: dict, extra: dict | None) -> dict:
         },
     }
     if bypass_ladder:
+        merged["_before_manual"] = show.get("_before_manual", show.get("ladder") or "")
         merged["ladder"] = "off"
         merged["_bypass_track_defaults"] = True
         merged["_bypass_generate_dv"] = strip_gen_dv
@@ -5599,6 +5600,9 @@ def season_page(show: dict, season: int) -> dict:
     (1 unless set); else the series as set. The series' own numbering (season and episode offsets) and fallback are the
     main page's and stay with it (by mj23au). A page on another service (its `service`) is asked of that service,
     without the series' own options for its service."""
+    overrides = show.get("season_ladders") or {}
+    if override := overrides.get(str(season)) or overrides.get(season):
+        show = {**show, "ladder": override, **({"_before_manual": override} if "_before_manual" in show else {})}
     pages = show.get("season_pages") or {}
     page = pages.get(season) or pages.get(str(season))
     if not page or not page.get("url"):
@@ -5972,26 +5976,7 @@ def finalize(
     return max(len(parts), 1)
 
 
-# Two- and three-letter codes of the same language, as mkvmerge may write them (fre/fra/fr).
-# mkvmerge's older three-letter language codes, as the two-letter ones --a-lang and the page use
-LANGS = {
-    "fre": "fr",
-    "fra": "fr",
-    "eng": "en",
-    "ger": "de",
-    "deu": "de",
-    "spa": "es",
-    "ita": "it",
-    "jpn": "ja",
-    "por": "pt",
-    "dut": "nl",
-    "nld": "nl",
-    "kor": "ko",
-    "chi": "zh",
-    "zho": "zh",
-    "rus": "ru",
-    "swe": "sv",
-}
+LANGS = quality.LANGS
 
 
 def wanted_audio(show: dict, config: dict) -> str | None:
@@ -6857,8 +6842,16 @@ def ladders(config: dict) -> list[dict]:
 def ladder_of(show: dict, config: dict) -> dict | None:
     """The series' ladder, else its service's, else the settings' one; "off" at a level: none. A download asked
     with its own codec and height (asked_video): one step of them, in place of the ladder's, its languages kept."""
+    if "_before_manual" in show:
+        before = {k: v for k, v in show.items() if k != "_before_manual"}
+        before["ladder"] = show["_before_manual"]
+        prior = ladder_of(before, config)
+        if prior and "profile" in prior:
+            return prior
     if asked := show.get("asked_video"):
         own = ladder_of({k: v for k, v in show.items() if k != "asked_video"}, config) or {}
+        if "profile" in own:
+            return own
         step = {
             "codec": asked.get("vcodec") or "",
             "range": "",
@@ -6877,7 +6870,11 @@ def ladder_of(show: dict, config: dict) -> dict | None:
         or (config.get("settings") or {}).get("quality_ladder")
         or ""
     )
-    return next((lad for lad in ladders(config) if lad["name"] == name), None) if name != "off" else None
+    return (
+        profiles.resolve(next((lad for lad in ladders(config) if lad["name"] == name), None), config)
+        if name != "off"
+        else None
+    )
 
 
 def release_groups_stamp(show: dict, config: dict, season: int | None = None) -> str:
@@ -6899,7 +6896,7 @@ def series_ladder_of(show: dict, config: dict) -> dict | None:
         return ladder_of(show, config)
     settings_name = (config.get("settings") or {}).get("quality_ladder") or ""
     if settings_name and settings_name != "off":
-        return next((lad for lad in ladders(config) if lad["name"] == settings_name), None)
+        return ladder_of({"ladder": settings_name}, config)
     attached = sources.series_sources(show)
     resolved = [ladder_of(src, config) for src in attached]
     non_null = [lad for lad in resolved if lad is not None]
@@ -6933,7 +6930,7 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
             if eff_lad is not None and any(step.get("range") == "HYBRID" for step in eff_lad["steps"]):
                 any_hybrid = True
             src_lad_sig: object = (
-                [eff_lad["name"], eff_lad["steps"]]
+                [eff_lad["name"], eff_lad if "profile" in eff_lad else eff_lad["steps"]]
                 if eff_lad is not None
                 else ["off", json.dumps(stacked(src, config)[0], sort_keys=True, default=str)]
             )
@@ -6952,7 +6949,7 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
         )
         judged = [
             ladder["name"],
-            ladder["steps"],
+            ladder if "profile" in ladder else ladder["steps"],
             source_sig,
             sources.effective_service_priority(show, config),
             sources.upgrade_by_service_priority_enabled(show, config),
@@ -6965,7 +6962,7 @@ def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: boo
     )
     judged = [
         ladder["name"],
-        ladder["steps"],
+        ladder if "profile" in ladder else ladder["steps"],
         show["service"],
         backend,
         str(show.get("title")),
@@ -6997,6 +6994,31 @@ def generate_dv_of(show: dict, config: dict, *, engine: SyncEngine | None = None
         return False
 
 
+def profile_page(page: dict, ladder: dict | None, config: dict) -> dict:
+    """Score every source on the same scale, retaining that page's own compatibility limits."""
+    if not ladder or "profile" not in ladder:
+        return page
+    own = ladder_of(page, config)
+    if own and own["name"] == ladder["name"]:
+        return page
+    return {
+        **page,
+        "ladder": ladder["name"],
+        "_source_ladder": own,
+        **({"_before_manual": ladder["name"]} if "_before_manual" in page else {}),
+    }
+
+
+def profile_source(show: dict, config: dict) -> dict:
+    settings = config.get("settings") or {}
+    return {
+        **show,
+        "_manual_profile": "_before_manual" in show,
+        "audio_accept": show.get("audio_accept") or settings.get("audio_accept"),
+        "subs_accept": show.get("subs_accept") or settings.get("subs_accept"),
+    }
+
+
 def apply_ladder(
     show: dict,
     config: dict,
@@ -7017,8 +7039,12 @@ def apply_ladder(
             **({"vcodec": [asked["vcodec"]]} if asked.get("vcodec") else {}),
         )
     episodes = listing() if listing else list_tracks(show, config, request, ladder, engine)
+    if not episodes and "profile" in ladder:
+        raise ValueError("Cannot verify the tracks required by this profile")
     if not episodes:  # ponytail: not on the service (yet): the download finds nothing either, and says so as usual
         return None
+    if "profile" in ladder:
+        show = profile_source(show, config)
     return apply_ladder_tracks(show, request, ladder, episodes, listed_fallback)
 
 
@@ -7068,7 +7094,7 @@ def _probe_and_rank_episode_sources(
         ]
     else:
         ordered_pairs = resolved_pairs
-    series_ladder = series_ladder_of(show, config)
+    series_ladder = series_ladder_of(season_page(show, ep["seasonNumber"]), config)
     base_sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     candidates: list[dict] = []
     probe_errors: list[tuple[dict, str, Exception]] = []
@@ -7129,6 +7155,7 @@ def _probe_and_rank_episode_sources(
                         continue
                     ep_code = wrong["service"]
                     wrong_match = wrong
+        page = profile_page(page, series_ladder, config)
         src_ladder = ladder_of(page, config)
         try:
             backend_name, active_engine = resolve_worker(page["service"], config, coordinator=coord)
@@ -7142,6 +7169,9 @@ def _probe_and_rank_episode_sources(
             probe_errors.append((page, ep_code, err))
             continue
 
+        if req.get("remote") and src_ladder and "profile" in src_ladder:
+            probe_errors.append((page, ep_code, ValueError("Cannot verify remote tracks")))
+            continue
         if req.get("remote"):
             transient_probe_error = True
             candidates.append(
@@ -7202,7 +7232,14 @@ def _probe_and_rank_episode_sources(
         gen_dv = bool(req.get("generate_dv"))
         step: int | None = None
         track: dict | None = None
-        if src_ladder is not None:
+        decision = None
+        if src_ladder and "profile" in src_ladder:
+            choice = profiles.select(src_ladder, page["service"], parts, req, profile_source(page, config))
+            if choice.reasons:
+                probe_errors.append((page, ep_code, ValueError(", ".join(choice.reasons))))
+                continue
+            step, track, decision = choice.tier, choice.parts[0]["video"], choice.public()
+        elif src_ladder is not None:
             climbed = quality.climb(src_ladder, parts, gen_dv)
             if climbed is None:
                 blind = quality.blind_step(src_ladder, parts, None)
@@ -7256,6 +7293,7 @@ def _probe_and_rank_episode_sources(
                 **({"wrong_match": wrong_match} if wrong_match is not None else {}),
                 **({"wrong_checked": True} if wrong_checked else {}),
                 "cached_parts": parts,
+                **({"decision": decision} if decision else {}),
                 "step": step,
                 "ladder_step": step,
                 "track": track,
@@ -7266,14 +7304,17 @@ def _probe_and_rank_episode_sources(
 
     ranked = sorted(
         candidates,
-        key=lambda c: sources.candidate_rank_key(
-            c["service"],
-            ladder_step=c["step"],
-            ladder=series_ladder,
-            track=c["track"],
-            show=show,
-            config=config,
-            fallback_order=fallback_order,
+        key=lambda c: (
+            profiles.rank(c.get("decision"))
+            + sources.candidate_rank_key(
+                c["service"],
+                ladder_step=c["step"],
+                ladder=series_ladder,
+                track=c["track"],
+                show=show,
+                config=config,
+                fallback_order=fallback_order,
+            )
         ),
     )
     if target and not strict_target:
@@ -7325,6 +7366,19 @@ def missing_video_codec(error: JobFailed | EngineError) -> bool:
 def apply_ladder_tracks(
     show: dict, request: dict, ladder: dict, episodes: list, listed_fallback: dict | None = None
 ) -> int:
+    if "profile" in ladder:
+        choice = profiles.select(ladder, show["service"], episodes, request, show)
+        if choice.reasons or not choice.tier:
+            raise ValueError(", ".join(choice.reasons))
+        if show.get("_profile_stamp") and choice.public()["stamp"] != show["_profile_stamp"]:
+            raise ValueError("Selected tracks changed. Review this download again.")
+        for key in (
+            _MANUAL_TRACK_YAML_KEYS
+            - {"no_chapters", "require_video", "require_audio", "require_subs", "audio_description_only", "sdh_mode"}
+        ) | {"generate_dv", "best_available", "range_fallback", "range_priority", "acodec_priority", "vcodec_priority"}:
+            request.pop(key, None)
+        request.update(choice.options)
+        return choice.tier
     found = quality.climb(ladder, episodes, bool(request.get("generate_dv")))
     blind = quality.blind_step(ladder, episodes, found)
     if blind and found and listed_fallback is not None:
@@ -8580,8 +8634,8 @@ def instance_config(inst: dict, config: dict) -> dict:
     """The config as another Sonarr downloads by: the same series, with its own ladder and After the download
     when it sets them (over the series' own: a 4K Sonarr wants 4K whatever the series says)."""
     ladder = inst.get("quality_ladder") or ""
-    own = {
-        **({"ladder": ladder} if ladder and ladder != SAME_AS_SERIES else {}),
+    own: dict = {
+        **({"ladder": ladder, "season_ladders": {}} if ladder and ladder != SAME_AS_SERIES else {}),
         **({"download_only": bool(inst["download_only"])} if inst.get("download_only") is not None else {}),
     }
 
@@ -10477,6 +10531,7 @@ def _run_episodes_in_context(
                     and (
                         replace
                         or multi_show.get("_bypass_track_defaults")
+                        or bool((extra or {}).get("profile_stamps"))
                         or multi_show.get("_strict_target_service") == target_service
                     )
                 )
@@ -10865,6 +10920,10 @@ def _run_episodes_in_context(
                             request["output_dir"] = seen_by_worker(backend_name, out, coord)
                         if profile:  # a fallback profile, its login refused with the series' own
                             request["profile"] = profile
+                        if stamps := (extra or {}).get("profile_stamps"):
+                            use = {**use, "_profile_stamp": stamps.get(str(ep["id"]))}
+                            if use["_profile_stamp"] and "profile" not in (ladder_of(use, config) or {}):
+                                raise ValueError("Profile changed. Review this download again.")
                         listing = listed_once(
                             use,
                             config,
@@ -11101,6 +11160,7 @@ def _run_episodes_in_context(
                         and (
                             replace
                             or multi_show.get("_bypass_track_defaults")
+                            or bool((extra or {}).get("profile_stamps"))
                             or multi_show.get("_strict_target_service") == target_service
                         )
                     )
@@ -11853,6 +11913,7 @@ def _run_episodes_in_context(
                             and (
                                 replace
                                 or multi_show.get("_bypass_track_defaults")
+                                or bool((extra or {}).get("profile_stamps"))
                                 or multi_show.get("_strict_target_service") == target_service
                             )
                             else (

@@ -34,7 +34,9 @@ SCREENS = {
     "drag": "sheet_drag",
     "inbox": "navigation",
     "options": "audio_languages quality_upgrades",
-    "quality": "quality_upgrades",
+    "quality": "quality_upgrades stream_profiles",
+    "profiles": "stream_profiles",
+    "profile-preview": "stream_profiles movies bulk_episodes schedule catchup_stats parity_and_layout",
     "upgrades": "quality_upgrades series_upgrades",
     "series": "series series_holds series_upgrades bulk_episodes poster_press",
     "services": "services_settings",
@@ -44,6 +46,7 @@ SCREENS = {
 }
 SHARED = "shared navigation core_paths screen_styles parity_and_layout sidebar display_preferences keyboard_motion"
 WEB_MODULES = {
+    "profiles": "stream_profiles quality movies sources",
     "cdm": "modules",
     "cookies": "modules",
     "files": "modules file_stamp",

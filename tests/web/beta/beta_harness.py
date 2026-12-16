@@ -448,6 +448,7 @@ class FakeDownloader:
     """FakeEngine-backed test Engine: downloads wait on JOB_PROMPT until answered and run until stopped; sign-ins wait on SIGN_IN_PROMPT."""
 
     def __init__(self, data_dir: Path | None = None):
+        self.job_options: dict[str, dict] = {}
         self.jobs: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
         self.answers: list[str] = []
@@ -754,7 +755,14 @@ class FakeDownloader:
     ) -> TrackList:
         if service in self.films and title_id == FILM_PAGES[service]:
             languages = [{"language": "en"}, {"language": "fr"}]
-            return TrackList(raw={"video": self.films[service], "audio": languages, "subtitles": languages[:1]})
+            return TrackList(
+                raw={
+                    "video": self.films[service],
+                    "audio": languages,
+                    "subtitles": languages[:1],
+                    **self.tracks_payload_by_source.get((service, title_id), {}),
+                }
+            )
         keys = [wanted] if isinstance(wanted, str) else list(wanted or [])
         video = self.tracks_by_source.get((service, title_id), SERVICE_VIDEO)
         episodes_out = []
@@ -780,6 +788,7 @@ class FakeDownloader:
     def _start_job(self, service: str, title_id: str, *, options=None, remote=None, policy=None) -> JobStarted:
         body = options or {}
         job_id = uuid.uuid4().hex
+        self.job_options[job_id] = dict(body)
         self.jobs[job_id] = {
             "job_id": job_id,
             "status": "downloading",

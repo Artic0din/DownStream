@@ -11,6 +11,27 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+# Two- and three-letter codes of the same language, as mkvmerge may write them (fre/fra/fr).
+# mkvmerge's older three-letter language codes, as the two-letter ones --a-lang and the page use
+LANGS = {
+    "fre": "fr",
+    "fra": "fr",
+    "eng": "en",
+    "ger": "de",
+    "deu": "de",
+    "spa": "es",
+    "ita": "it",
+    "jpn": "ja",
+    "por": "pt",
+    "dut": "nl",
+    "nld": "nl",
+    "kor": "ko",
+    "chi": "zh",
+    "zho": "zh",
+    "rus": "ru",
+    "swe": "sv",
+}
+
 CODECS: tuple[str, ...] = ("AVC", "HEVC", "AV1", "VP9", "VP8", "VC1")
 RANGES: tuple[str, ...] = (
     "SDR",

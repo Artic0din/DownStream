@@ -1,7 +1,8 @@
 // Catch-Up (#461): the missing episodes of the series DownStream manages, in the main Sonarr (GET /api/missing), by series,
 // aired within some days or ever; the picked ones downloaded together.
 import { S, api, busy, day, empty, esc, failed, glyph, ic, img, LATE, paint, say, skeleton, state } from 'app';
-import { amb, ask, fill, liveRuns, plural } from './series.js';
+import { ask } from './profile-preview.js';
+import { amb, fill, liveRuns, plural } from './series.js';
 
 const DAYS = [['', 'All Time'], ['7', 'Last 7 Days'], ['30', 'Last 30 Days'], ['90', 'Last 90 Days']];
 const back = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
