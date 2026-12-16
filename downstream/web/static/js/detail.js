@@ -5,7 +5,7 @@ import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph,
 import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, upcoming, weekday } from './series.js';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, syncExplicitEmpty } from './options.js';
-import { availLine, qualityName, seasonPills, seriesAvailability, serviceLogo, serviceLogos, upgradeDescription } from './availability.js';
+import { availLine, fullFile, qualityName, seasonPills, seriesAvailability, serviceLogo, serviceLogos, upgradeDescription } from './availability.js';
 import { formatEpisodeSpans, openTrackPicker, parseRangeExpr } from './tracks.js';
 
 // Out: aired and its release time gone (aired 07:00 but out 09:30 is still next, not missing)
@@ -50,18 +50,6 @@ function more(root) {
 const still = (e, s) => e.still ? `<div class="thumb">${img(e.still)}</div>` : s.fanart ? `<div class="thumb alt">${img(s.fanart)}</div>`
   : `<div class="thumb none" aria-hidden="true">${ic('series')}</div>`;
 const epMeta = e => `${esc(e.combined || code(e))}${e.airDateUtc ? ` · ${day(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
-function fullFile(f) {
-  if (!f) return '';
-  const hdr = f.track?.range && f.track.range !== 'SDR' ? f.track.range : '';
-  const br = f.videoBitrate || f.averageBitrate;
-  const mbps = br ? `${(br / 1e6).toFixed(1)} Mbps` : '';
-  const aud = [f.audio, f.channels].filter(Boolean).join(' ');
-  const al = f.audioLanguages?.length ? f.audioLanguages.join('/') : '';
-  const sl = f.subtitles?.length ? `Subs: ${f.subtitles.slice(0, 3).join('/')}` : '';
-  const gb = f.size ? `${(f.size / 1e9).toFixed(1)} GB` : '';
-  const parts = [f.height && `${f.height}p`, qualityName(f.video), qualityName(hdr), mbps, qualityName(aud), al, sl, gb, f.releaseGroup].filter(Boolean);
-  return parts.join(' · ');
-}
 function effectiveOrder(list, prio = []) {
   const order = prio?.length ? prio : S.config.settings.service_priority || [];
   const rank = tag => { const i = order.indexOf(tag); return i >= 0 ? i : order.length; };

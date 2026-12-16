@@ -35,6 +35,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Movie file details.** Movie pages now show the quality, audio, subtitles, size and release group of the file
+  on disk above the available downloads.
 - **Services lists every service, and Series remembers how you left it.** Services shows what is connected and the services
   you can add cookies or sign in to; Series keeps its search, filters, list view and place, and says "3 missing". (#194)
 - **Optional independent download workers.** Keep using the built-in downloader by default, or add external Downloader worker instances under **Settings › Workers**, test their health and capabilities, and route individual services to them with shared path mapping, atomic staging, stale-result rejection, and restart recovery. (#169)

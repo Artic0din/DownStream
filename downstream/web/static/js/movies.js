@@ -1,6 +1,6 @@
 // Radarr's movies (#132): the shelf, and one movie: the services that have it, best first, and its download (#273). Params: tmdb, for one movie.
 import { S, api, banner, busy, day, empty, esc, failed, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
-import { qualityName, serviceLogo, serviceLogos } from './availability.js';
+import { fullFile, qualityName, serviceLogo, serviceLogos } from './availability.js';
 
 const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
 const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
@@ -85,7 +85,7 @@ function shelf(root) {
 }
 
 /* ---------- One movie ---------- */
-const stands = m => [m.status, m.why, m.waiting, m.search?.searched_at, m.inCinemas, m.digitalRelease, m.physicalRelease].join();
+const stands = m => JSON.stringify([m.status, m.why, m.waiting, m.search?.searched_at, m.inCinemas, m.digitalRelease, m.physicalRelease, m.file]);
 const spoken = (label, codes) => codes.length ? `${label}: ${codes.slice(0, 4).map(language).join(', ')}${codes.length > 4 ? ` +${codes.length - 4}` : ''}` : '';
 function available({ search, status, waiting }, verb = status === 'imported' ? 'Redownload' : 'Download') {
   if (!search) return '';
@@ -102,19 +102,22 @@ function available({ search, status, waiting }, verb = status === 'imported' ? '
 }
 function movie(root, m, u = m.setup) {  // u: the preferences shown, what was typed when the movie is drawn again
   const at = turn, imported = m.status === 'imported', top = best(m), retry = m.status !== 'downloading' && m.waiting;
+  const disk = fullFile(m.file);
   root.dataset.was = stands(m);
   const ladders = [['', 'Default'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const act = (attr, cls, icon, label) => `<button class="btn ${cls}" type="button" ${attr}>${ic(icon)}${label}</button>`;
-  const search = act('data-search', top ? '' : 'primary', 'search', m.search ? 'Search Again' : 'Search Services');
+  const search = m.search ? `<button class="icon-btn" type="button" data-search aria-label="Search Again" title="Search Again">${ic('search')}</button>`
+    : act('data-search', 'primary', 'search', 'Search Services');
   paint(root, `<div class="navrow wide-only"><a class="back" href="#/movies">${ic('back')}Movies</a></div>
     <section class="stage hero" aria-labelledby="view-h"><div class="in">${m.fanart ? `<div class="art">${img(m.fanart)}</div>` : ''}
     <a class="icon-btn glass backbtn narrow-only" href="#/movies" aria-label="Back to Movies">${ic('back')}</a><div class="copy">
     <h1 class="logo" id="view-h"><span class="tt ${[...m.title].length > 24 ? 'long' : ''}">${esc(m.title)}</span></h1>
-    <div class="meta">${[m.year, word(m)].filter(Boolean).map(esc).join('<span aria-hidden="true">·</span>')}</div>
+    <div class="meta">${[m.year, !(imported && disk) && word(m)].filter(Boolean).map(esc).join('<span aria-hidden="true">·</span>')}</div>
     ${m.overview ? `<p class="over clamp3">${esc(m.overview)}</p>` : ''}<div class="acts">${m.status === 'downloading' ? '<a class="btn" href="#/downloads">Open Downloads</a>'
     : retry ? act('data-dl', 'primary', 'retry', 'Retry Import') : top ? act('data-dl', 'primary', 'down', imported ? 'Redownload Best' : 'Download Best') + search : search}
     ${serviceLogos(m.search?.matches.map(h => h.service) || [])}</div></div></div></section>
-    ${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}${available(m)}
+    ${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}
+    ${disk ? `<p class="sec qmeta"><strong>On disk</strong> · ${esc(disk)}</p>` : ''}${available(m)}
     <section aria-labelledby="mv-dates"><div class="sec"><h2 id="mv-dates">Release Dates</h2></div><div class="group">${[
       ['Theatrical', m.inCinemas], ['Digital', m.digitalRelease], ['Physical', m.physicalRelease]
     ].map(([label, date]) => `<div class="cell"><span>${label}</span>

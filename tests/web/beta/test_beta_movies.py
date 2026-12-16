@@ -242,7 +242,13 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     expect(rows.nth(1)).to_contain_text(re.compile(r"Disney\+.*1080p H\.264 SDR · 6\.4 Mbps"))
     expect(found).to_contain_text(re.compile(r"Searched 2 services · \d\d:\d\d"))
     expect(screen.get_by_role("button", name="Download Best")).to_be_enabled()
-    expect(screen.get_by_role("button", name="Search Again")).to_be_enabled()
+    again = screen.get_by_role("button", name="Search Again")
+    expect(again).to_be_enabled()
+    expect(again).to_have_text("")
+    expect(again.locator("svg")).to_be_visible()
+    with screen.expect_request(f"**/movies/{FILM['tmdbId']}/search"):
+        again.click()
+    expect(again).to_be_enabled()
     expect(screen.get_by_role("button", name="Search Services")).to_have_count(0)
     assert not server.downloader.jobs  # a search alone downloads nothing
     assert_accessible(screen)
@@ -642,6 +648,36 @@ def test_a_refresh_that_fails_keeps_the_shelf_shown(downstream, tmp_path, page: 
     expect(downloading).to_be_visible()
 
 
+def test_on_disk_details_refresh_after_replacement_without_losing_edits(downstream, tmp_path, screen, monkeypatch):
+    server = shelf(downstream, tmp_path, screen)
+    info = {
+        "resolution": "3840x1600",
+        "videoCodec": "HEVC",
+        "videoDynamicRangeType": "DV HDR10",
+        "videoBitrate": 18_500_000,
+        "audioCodec": "EAC3",
+        "audioChannels": 5.1,
+        "audioLanguages": "eng/fre",
+        "subtitles": "spa",
+    }
+    file = {"id": 5, "size": 12_500_000_000, "releaseGroup": "NTb", "mediaInfo": info}
+    server.sonarr.radarr = [{**FILM, "hasFile": True, "movieFile": file}]
+    movie_page(server, screen)
+    disk = screen.locator(".qmeta")
+    expect(disk).to_have_text(
+        "On disk · 2160p · H.265 · Dolby Vision · 18.5 Mbps · Dolby Digital+ 5.1 · en/fr · Subs: es · 12.5 GB · NTb"
+    )
+    expect(screen.locator(".hero .meta")).not_to_contain_text("On Disk")
+    found = search_services(screen)
+    assert disk.bounding_box()["y"] < found.bounding_box()["y"]
+    assert disk.evaluate("el => el.scrollWidth <= el.clientWidth")
+    screen.get_by_label("Quality").select_option("off")
+    server.sonarr.radarr[0]["movieFile"] = {"id": 9, "mediaInfo": {"width": 1920, "height": 800, "videoCodec": "x264"}}
+    import_ends(server, monkeypatch)
+    expect(disk).to_have_text("On disk · 1080p · H.264")
+    expect(screen.get_by_label("Quality")).to_have_value("off")
+
+
 def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, tmp_path, page: Page):
     server = downstream(with_radarr(tmp_path))
     on_disk = {**FILM, "hasFile": True, "movieFile": {"id": 5}}
@@ -649,6 +685,7 @@ def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, t
     server.log_in(page)
     movie_page(server, page, on_disk)
     expect(page.locator(".hero .meta")).to_contain_text("On Disk")
+    expect(page.locator(".qmeta")).to_have_count(0)
 
     found = search_services(page)
     expect(page.locator("#live")).to_have_text("Found on 2 services")

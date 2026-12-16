@@ -19,6 +19,14 @@ export function qualityName(text = '') {
     .replace(/\b(?:E-?AC-?3|EC-?3|DDP)\b|\bDD\+/gi, 'Dolby Digital+').replace(/\bAC-?3\b|\bDD\b/gi, 'Dolby Digital')
     .replace(/\batmos\b/gi, 'ATMOS').replace(/\bDV\b/g, 'Dolby Vision').replace(/\bHDR10P\b/g, 'HDR10+');
 }
+export function fullFile(f) {
+  if (!f) return '';
+  const br = f.videoBitrate || f.averageBitrate;
+  return [f.height && `${f.height}p`, qualityName(f.video), f.track?.range !== 'SDR' && qualityName(f.track?.range),
+    br && `${(br / 1e6).toFixed(1)} Mbps`, qualityName([f.audio, f.channels].filter(Boolean).join(' ')), f.audioLanguages?.join('/'),
+    f.subtitles?.length && `Subs: ${f.subtitles.slice(0, 3).join('/')}`, f.size && `${(f.size / 1e9).toFixed(1)} GB`, f.releaseGroup
+  ].filter(Boolean).join(' · ');
+}
 const qualityText = q => qualityName([q?.video || (q?.height && `${q.height}p`), q?.audio].filter(Boolean).join(' · '));
 export function resolutionOf(text) {
   return text?.match(/\b\d+p\b/i)?.[0];
