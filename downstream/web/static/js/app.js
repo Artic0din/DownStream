@@ -244,8 +244,8 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
       clear();
       try {
         if (await submit(f) === LATE) return LATE;
-      } catch (error) {
-        (b.closest('.bar-h') || b).insertAdjacentHTML('afterend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
+      } catch (e) {
+        (b.closest('.bar-h') || b).insertAdjacentHTML('afterend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(e.message)}</p>`);
         focusOn(b);
         b.scrollIntoView({ block: 'center' });
         return LATE;
@@ -536,6 +536,9 @@ async function signOut(button) {
   });
 }
 
+for (const type of ['pointerdown', 'pointerup', 'pointercancel']) app.addEventListener(type, e => {
+  if (e.pointerType === 'touch' && e.isPrimary) e.target.closest('.tile')?.classList.toggle('pressed', type === 'pointerdown');
+});
 app.addEventListener('click', e => {
   if (!e.target.closest('button, a')?.matches('[aria-disabled="true"], [aria-busy="true"]')) return;
   e.preventDefault();
