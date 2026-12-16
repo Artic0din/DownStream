@@ -1413,6 +1413,75 @@ def test_a_poster_is_named_by_what_it_shows(downstream, tmp_path, page):
     expect(page.get_by_role("link", name="The Long Field", exact=True)).to_be_visible()
 
 
+ILLEGIBLE_LABELS = """poster => {
+  const bounds = poster.getBoundingClientRect();
+  const labels = [...poster.querySelectorAll('.k, .pt, .count, .flag')];
+  return labels.filter(el => {
+    if (!el.checkVisibility({opacityProperty: true})) return true;
+    const box = el.getBoundingClientRect();
+    if (el.scrollWidth > el.clientWidth || el.scrollHeight > Math.ceil(box.height)) return true;
+    if (box.left < bounds.left || box.top < bounds.top || box.right > bounds.right || box.bottom > bounds.bottom)
+      return true;
+    return labels.some(other => {
+      const b = other.getBoundingClientRect();
+      return other !== el && box.left < b.right && box.right > b.left && box.top < b.bottom && box.bottom > b.top;
+    });
+  }).map(el => el.innerText);
+}"""
+
+
+@pytest.mark.parametrize("missing, badge", [(0, "Unmonitored"), (2, ""), (123, "Needs Sign-In")])
+def test_fallback_poster_keeps_the_year_title_and_badges_legible(downstream, tmp_path, page, missing, badge):
+    config = configured(tmp_path)
+    config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3], "file_name": SERIES[1][2]}
+    server = signed_in(downstream, tmp_path, page, config)
+
+    title = (
+        "Harbor Lights Beyond the Midnight Horizon and the Search for the Last Lighthouse on the Forgotten Coast"
+        if badge == "Needs Sign-In"
+        else "Harbor Lights"
+    )
+
+    def posters(state):
+        for series in state["series"]:
+            series.update(missing=missing, year=2026, monitored=badge != "Unmonitored")
+            if series["tvdbId"] == 900001:
+                series.update(title=title, network="Australian Broadcasting Corporation" if badge else "")
+            if series["tvdbId"] == 900002:
+                series["poster"] = "/apple-touch-icon.png"
+        if badge == "Needs Sign-In":
+            state["authentication"]["ATVP"] = {"needs_user_action": True}
+
+    _with_state(page, server, posters)
+    page.goto(f"{server.url}/#/series")
+    count = f", {missing} missing episodes" if missing else ""
+    flag = f", {badge}" if badge else ""
+    fallback = page.get_by_role("link", name=f"{title}{count}{flag}, Apple TV+", exact=True).locator(".poster")
+    artwork = page.get_by_role("link", name=f"The Long Field{count}{flag}, Apple TV+", exact=True)
+    image = artwork.locator(".poster img")
+    expect(image).to_have_js_property("complete", True)
+    assert image.evaluate("img => img.naturalWidth > 0")
+
+    for width in (390, 320, 1280):
+        page.set_viewport_size({"width": width, "height": 844})
+        for size in ("100%", "150%", "200%"):
+            page.evaluate("size => document.documentElement.style.fontSize = size", size)
+            expect(fallback.get_by_text(re.compile(r"\b2026\b"))).to_be_visible()
+            expect(fallback.get_by_text(title, exact=True)).to_be_visible()
+            expect(image).to_be_visible()
+            expect(artwork.get_by_text("The Long Field", exact=True)).to_be_visible()
+            for poster in (fallback, artwork.locator(".poster")):
+                if missing:
+                    expect(poster.get_by_text(f"{missing} missing", exact=True)).to_be_visible()
+                else:
+                    expect(poster.locator(".count")).to_have_count(0)
+                if badge:
+                    expect(poster.get_by_text(badge, exact=True)).to_be_visible()
+                assert poster.evaluate(ILLEGIBLE_LABELS) == [], (width, size, poster)
+            fallback.scroll_into_view_if_needed()
+            assert_accessible(page)
+
+
 def test_a_check_is_said_in_one_sentence(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "/900001")
     page.get_by_role("button", name="Check").click()
