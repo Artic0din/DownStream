@@ -34,6 +34,7 @@ export function resolutionOf(text) {
   return text?.match(/\b\d+p\b/i)?.[0];
 }
 function upgradeChange(up) {
+  if (up.decision) return `${up.decision.comparison.reason} · +${up.decision.comparison.gain} points`;
   if (up.upgrade_reason === 'service') return 'Preferred service';
   const next = resolutionOf(up.better), before = resolutionOf(up.file);
   if (next && (!before || parseInt(next, 10) > parseInt(before, 10))) return `Upgrade to ${next}`;
@@ -97,7 +98,8 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
     }
   };
   const addSource = (n, tag, sample, titles) => {
-    for (const display of catalogs(tag, n)) addSeason(n, display, sample, titles && catalogEps.has(`${n}:${display}`) ? null : titles);
+    const list = catalogs(tag, n), one = list.length === 1;
+    for (const d of list) addSeason(n, d, sample && (one || !season(n).samples.has(d)) ? sample : null, one ? titles : null);
   };
   const failed = (listing, config, n) => listing?.error || listing?.pages?.[n]?.error
     || (config.season_pages?.[n]?.url && !Object.hasOwn(listing?.pages?.[n] || {}, 'count'));
@@ -187,6 +189,8 @@ export function seasonPills(season, checking) {
   const q = qualityText(season.samples.get(season.winner));
   if (!q) return checking ? '<span class="qpill muted" aria-hidden="true">Checking quality…</span>' : '';
   const tokens = (q.match(/Dolby Digital\+?|Dolby Vision|\S+/g) || []).filter(x => !['·', '+', '?', '?p'].includes(x));
+  const estimate = season.samples.get(season.winner)?.estimate;
+  if (estimate) tokens.unshift('Season estimate · ' + (estimate.score == null ? 'Score unknown' : estimate.score + ' points'));
   const label = esc(`Season sample from ${svc(season.winner)}`);
   return `<span class="season-quality" role="group" aria-label="${label}" title="${label}">${tokens.map(x => `<span class="qpill">${esc(x)}</span>`).join('')}</span>`;
 }

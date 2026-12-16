@@ -142,7 +142,14 @@ export function render(root) {
     const episodeFileIds = Object.fromEntries(picked.filter(i => i.episodeFileId).map(i => [i.episodeId, i.episodeFileId]));  // the files seen: none newer replaced
     if (kind !== 'preferred' && (!await confirmed(`Replace ${plural(picked.length, 'Episode', 'Episodes')}?`, 'Replace',
       `Replaces the file on disk of ${picked.map(i => `${i.series} ${i.sxxeyy}`).join(', ')}.`) || !alive)) return;
-    const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : () => api('/api/ui/download', { episodeIds, replace: true, episodeFileIds });
+    let groups = [{ episodeIds, replace: true, episodeFileIds }];
+    if (kind !== 'preferred' && library?.config.quality_ladders.some(l => l.profile)) {
+      try { groups = await (await import('./profile-preview.js')).reviewDownload(groups[0]); } catch (e) { return say(e.message); }
+      if (!groups.length || !alive) return;
+    }
+    const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : async () => {
+      for (const group of groups) await api('/api/ui/download', group);
+    };
     press(button, kind === 'preferred' ? 'Watching' : 'Queuing', call, error => {
       if (error) {
         err.go = { title: kind === 'preferred' ? 'Not Watched' : 'Not Queued', text: error.message };

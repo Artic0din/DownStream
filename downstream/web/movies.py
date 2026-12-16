@@ -42,7 +42,7 @@ import requests
 
 from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
-from downstream.web import eligibility, jobs, options, quality, radarr, recheck, sources
+from downstream.web import eligibility, jobs, options, profiles, quality, radarr, recheck, sources
 from downstream.web import sync as sonarr_sync
 from downstream.web.files import file_stamp, no_credentials, read_json, write_atomic
 
@@ -95,7 +95,8 @@ def movie_entries(config: dict) -> dict[int, dict]:
 
 def movie_ladder(entry: dict, config: dict) -> dict | None:
     """The movie's own ladder, else the settings' ("off": none). Never a service's: one ladder ranks them all."""
-    return sonarr_sync.ladder_of({"service": "", "ladder": entry.get("ladder")}, config)
+    name = entry.get("ladder") or (config.get("settings") or {}).get("movie_quality_ladder")
+    return sonarr_sync.ladder_of({"service": "", "ladder": name}, config)
 
 
 def ladder_fingerprint(ladder: dict | None, config: dict | None = None) -> str:
@@ -103,10 +104,13 @@ def ladder_fingerprint(ladder: dict | None, config: dict | None = None) -> str:
     priority = service_priority_map(config) if config is not None else {}
     if not ladder and not priority:
         return ""
+    if ladder and "profile" in ladder:
+        settings = (config or {}).get("settings") or {}
+        ladder = {**ladder, "movie_languages": [settings.get("movie_audio"), settings.get("movie_subtitles")]}
     raw = json.dumps(
         [
             ladder.get("name") if ladder else "",
-            ladder.get("steps") if ladder else [],
+            ladder if ladder and "profile" in ladder else ladder.get("steps") if ladder else [],
             bool(ladder.get("blind")) if ladder else False,
             sorted(priority.items(), key=lambda kv: kv[1]),
         ],
@@ -294,7 +298,13 @@ def find_film(entry: dict, movie: dict, engine: SyncEngine, params: dict) -> dic
                 f"The title picked is {film.get('name')} ({listed_year or '?'}) on {service}, "
                 f"not {describe(movie)}: another film of that title?"
             )
-        return {"title": str(picked), "name": film.get("name"), "year": listed_year, "how": "picked"}
+        return {
+            "title": str(picked),
+            "name": film.get("name"),
+            "year": listed_year,
+            "how": "picked",
+            **({"availability": film["availability"]} if film.get("availability") else {}),
+        }
     return _search_films(service, movie, engine, params)[0][1]
 
 
@@ -362,7 +372,13 @@ def _match_film(service: str, movie: dict, results: list[dict], engine: SyncEngi
             raise unlisted from None
         raise
     how = "id" if same_ids(film, movie) else "title and year"
-    return {"title": film["page"], "name": film.get("name") or film.get("title"), "year": year_of(film), "how": how}
+    return {
+        "title": film["page"],
+        "name": film.get("name") or film.get("title"),
+        "year": year_of(film),
+        "how": how,
+        **({"availability": film["availability"]} if film.get("availability") else {}),
+    }
 
 
 # ---- The search: every service at once, the matches ranked ----
@@ -391,6 +407,8 @@ class MovieCandidate:
     display_service: str = ""
     catalog: str = ""
 
+    decision: dict | None = None
+
     @property
     def quality_label(self) -> str:
         picture = " ".join(filter(None, (f"{self.height}p" if self.height else "", self.codec, self.video_range)))
@@ -409,8 +427,8 @@ class MovieCandidate:
 
     def rank_for(self, priority: dict[str, int], *, has_ladder: bool) -> tuple[int | str, ...]:
         """Best first: ladder step, then settings.service_priority at the same step, then picture."""
-        prio = priority.get(self.service, len(priority))
-        return quality.candidate_rank_key(
+        prio = priority.get(self.service, len(priority)) if priority else 0
+        return profiles.rank(self.decision) + quality.candidate_rank_key(
             ladder_step=self.ladder_step,
             has_ladder=has_ladder,
             track=self._rank_track(),
@@ -426,6 +444,8 @@ class MovieCandidate:
             del public["display_service"]
         if not self.catalog:
             del public["catalog"]
+        if self.decision is None:
+            public.pop("decision")
         return {**public, "title": public.pop("title_id"), "quality": self.quality_label}
 
 
@@ -468,13 +488,27 @@ class MovieSearchReport:
         }
 
 
-def judged(film: MovieCandidate, ladder: dict | None, parts: list[dict], generate_dv: bool) -> MovieCandidate:
+def judged(
+    film: MovieCandidate, ladder: dict | None, parts: list[dict], generate_dv: bool, request: dict | None = None
+) -> MovieCandidate:
     """The film with the picture its ladder would take there, or the service's best when there is none to take."""
+    if ladder and "profile" in ladder:
+        choice = profiles.select(ladder, film.service, parts, request)
+        film = replace(film, decision=choice.public(film.title_id))
+        if choice.reasons:
+            return replace(film, track_error=", ".join(choice.reasons))
+        parts = [
+            {"video": [p["video"]], "audio": [p["audio"], *p["other_audio"]], "subtitles": p["subtitles"]}
+            for p in choice.parts
+        ]
     video = quality.best_video_track(parts)
     if video is None:
         return replace(film, ladder_fit=not ladder, track_error="The service listed no video")
     number, step, label, error = None, {}, "", ""
-    if ladder:
+    if film.decision:
+        number = film.decision["tier"]
+        label = f"Tier {number}"
+    elif ladder:
         climbed = quality.climb(ladder, parts, generate_dv)
         if climbed:
             number, video = climbed
@@ -507,7 +541,8 @@ def judged(film: MovieCandidate, ladder: dict | None, parts: list[dict], generat
         codec=str(video.get("codec") or ""),
         video_range="HYBRID" if step.get("range") == "HYBRID" else str(video.get("range") or ""),
         bitrate=int(video.get("bitrate") or 0),
-        **languages,
+        audio=languages["audio"],
+        subtitles=languages["subtitles"],
     )
 
 
@@ -541,6 +576,12 @@ def search_service(
         except sonarr_sync.Unmatched:
             return []
 
+        base_params = (
+            {**movie_params(show, config, _engine_within(engine, deadline)), **params}
+            if ladder and "profile" in ladder
+            else params
+        )
+
         def judge(display: sources.DisplayService | None, found: dict) -> MovieCandidate:
             film = MovieCandidate(
                 service,
@@ -551,8 +592,10 @@ def search_service(
                 display_service=display.tag if display else "",
                 catalog=sources.offer_catalog(service, display),
             )
+            if ladder and "profile" in ladder and (why := profiles.access_error(found)):
+                return replace(film, track_error=why)
             request = {
-                **_catalog_params(params, film.catalog),
+                **_catalog_params(base_params, film.catalog),
                 "service": service,
                 "title_id": film.title_id,
                 "wanted": None,
@@ -569,7 +612,13 @@ def search_service(
             except EngineError as e:
                 return replace(film, ladder_fit=not ladder, track_error=no_credentials(e))
             dv = bool(ladder) and sonarr_sync.generate_dv_of(show, config, engine=_engine_within(engine, deadline))
-            return judged(film, ladder, parts, dv)
+            result = judged(film, ladder, parts, dv, request)
+            if result.decision and ladder and movie.get("hasFile"):
+                file = movie.get("movieFile") or {}
+                current = profiles.disk(ladder, file)
+                result.decision["comparison"] = profiles.compare(ladder, current, result.decision)
+                result.decision["movieFileId"] = file.get("id")
+            return result
 
         judged_matches: list[MovieCandidate] = []
         for display, found in matches:
@@ -640,7 +689,7 @@ def service_priority_map(config: dict) -> dict[str, int]:
     return {tag: i for i, tag in enumerate(dict.fromkeys(order))}
 
 
-def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchReport:
+def search_movie(tmdb: int, coord, *, movie: dict | None = None, draft: dict | None = None) -> MovieSearchReport:
     """The movie looked for on every service set up, the matches best first, kept for the page. movie: Radarr's, when
     it was just read."""
     with sonarr_sync.on_coordinator(coord) as coord:
@@ -649,7 +698,9 @@ def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchR
         config = sonarr_sync.read_file(coord)
         services = configured_services(config, coord)
         entry = movie_entries(config).get(tmdb) or {}
-        report = _search_report(movie, coord, config, entry, services, started)
+        report = _search_report(movie, coord, config, entry, services, started, draft=draft)
+        if draft is not None:
+            return report
         saved = report.to_public()
         saved["service_signatures"] = _search_signatures(movie, entry, config, services, coord)
         save_search_report(coord, tmdb, saved)
@@ -657,10 +708,10 @@ def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchR
 
 
 def _search_report(
-    movie: dict, coord, config: dict, entry: dict, services: list[str], started: float
+    movie: dict, coord, config: dict, entry: dict, services: list[str], started: float, *, draft: dict | None = None
 ) -> MovieSearchReport:
     tmdb = movie["tmdbId"]
-    ladder = movie_ladder(entry, config)
+    ladder = draft or movie_ladder(entry, config)
     priority = service_priority_map(config)
     matches, failures = search_services(services, entry, movie, config, ladder, coord)
     return MovieSearchReport(
@@ -782,6 +833,22 @@ def movie_languages(settings: dict, kind: str) -> list[str]:
     raise ValueError(f"Movie {kind.removesuffix('s')} languages must be codes like en, fr (-es leaves one out)")
 
 
+def movie_params(show: dict, config: dict, engine: SyncEngine) -> dict:
+    service = show["service"]
+    raw_dl = engine.system.config().dl
+    params = options.resolve_dl_params(
+        raw_dl if isinstance(raw_dl, Mapping) else {},
+        service,
+        options.config_flag_layers(config, service, show),
+        drop_yaml_keys=("skip_existing",),
+    )
+    settings = sonarr_sync.load_settings(config)
+    for key, kind in (("a_lang", "audio"), ("s_lang", "subtitles")):
+        if codes := movie_languages(settings, kind):
+            params[key] = codes
+    return params
+
+
 def movie_request(
     entry: dict,
     movie: dict,
@@ -801,18 +868,7 @@ def movie_request(
     own = options.config_service_options(config, service, show)
     own.update(sources.catalog_service_options(service, catalog))
     show["service_options"] = own
-    raw_dl = engine.system.config().dl
-    params = options.resolve_dl_params(
-        raw_dl if isinstance(raw_dl, Mapping) else {},
-        service,
-        options.config_flag_layers(config, service, show),
-        drop_yaml_keys=("skip_existing",),
-    )
-    settings = sonarr_sync.load_settings(config)
-    if audio := movie_languages(settings, "audio"):
-        params["a_lang"] = audio
-    if subtitles := movie_languages(settings, "subtitles"):
-        params["s_lang"] = subtitles
+    params = movie_params(show, config, engine)
     if ladder := movie_ladder(entry, config):
         asked = {
             **params,
@@ -1347,6 +1403,13 @@ def last_search(own: dict, entry: dict, config: dict, movie: dict | None = None)
         return None
     if (report.get("ladder_stamp") or "") != ladder_fingerprint(ladder, config):
         return None
+    if movie is not None and ladder and "profile" in ladder:
+        current = profiles.disk(ladder, movie.get("movieFile") or {})["stamp"] if movie.get("hasFile") else None
+        for match in report.get("matches", ()):
+            if match.get("ladder_fit"):
+                comparison = (match.get("decision") or {}).get("comparison") or {}
+                if (comparison.get("current") or {}).get("stamp") != current:
+                    return None
     if movie is not None and report.get("movie_title"):
         if report.get("movie_title") != str(movie.get("title") or "") or report.get("movie_year") != (
             movie.get("year") or None
@@ -1503,6 +1566,7 @@ def picked_title(
     if (
         title
         and cached
+        and "profile" not in (movie_ladder(entry, config) or {})
         and any(
             (m.get("service"), m.get("title")) == (service, title) and (not catalog or m.get("catalog") == catalog)
             for m in cached.get("matches") or []
@@ -1515,9 +1579,12 @@ def picked_title(
     params = sonarr_sync.serve_params({**entry, "service": service}, config, bounded)
     bounded = _engine_within(engine, deadline)
     if catalog and not title:
-        return _search_films(service, movie, bounded, params, selected=catalog)[0][1]["title"]
-    params = _catalog_params(params, catalog or "")
-    return find_film({"service": service, "title": title}, movie, bounded, params)["title"]
+        match = _search_films(service, movie, bounded, params, selected=catalog)[0][1]
+    else:
+        match = find_film({"service": service, "title": title}, movie, bounded, _catalog_params(params, catalog or ""))
+    if "profile" in (movie_ladder(entry, config) or {}) and (why := profiles.access_error(match)):
+        raise NotNow(why)
+    return match["title"]
 
 
 def download_now(
@@ -1529,6 +1596,9 @@ def download_now(
     catalog: str | None = None,
     replace: bool = False,
     retry: bool = False,
+    profile_stamp: str = "",
+    reviewed_file: int | None = None,
+    profile_upgrade: bool = False,
 ) -> None:
     """The movie downloaded now, asked for by hand: from the service picked, else from the best match on its ladder.
     What waits for it is handed to Radarr instead. `replace=True` allows redownloading a movie already on disk;
@@ -1542,6 +1612,8 @@ def download_now(
         has_waiting = bool(waiting(tmdb, downloads))
         had_file = bool(movie.get("hasFile"))
         old_file = (movie.get("movieFile") or {}).get("id") if had_file else None
+        if profile_stamp and replace and (type(reviewed_file) is not int or reviewed_file != old_file):
+            raise NotNow("Radarr changed the file on disk. Search again before replacing it.")
         if had_file and not replace:
             raise NotNow(f"Radarr already has {describe(movie)}")
         if had_file and old_file is None:
@@ -1570,6 +1642,16 @@ def download_now(
             )
         config = sonarr_sync.read_file(coord)
         entry = movie_entries(config).get(tmdb) or {}
+        active = "profile" in (movie_ladder(entry, config) or {})
+        if profile_stamp and not active:
+            raise NotNow("Profile changed. Search again.")
+        if active and service:
+            if service not in configured_services(config, coord):
+                raise NotNow("This service is no longer available")
+            if profile_stamp:
+                entry = {**entry, "_profile_stamp": profile_stamp}
+                if profile_upgrade:
+                    entry["_upgrade_file"] = movie["movieFile"]
         if service:
             title_id = picked_title(service, title, entry, own, movie, config, coord, catalog=catalog)
         else:

@@ -324,6 +324,7 @@ def test_split_apple_offers_scope_itunes_coverage_and_upgrade_pill(downstream, t
 
     ep2 = page.locator("label", has_text="Episode 2").first.locator(".qavail")
     expect(ep2.get_by_role("img", name="Apple TV+")).to_be_visible()
+    expect(ep2).to_contain_text("2160p")
     expect(ep2.locator(".service-logo")).to_have_count(1)
     expect(ep2.get_by_role("img", name="iTunes")).to_have_count(0)
     assert_accessible(page)

@@ -26,18 +26,30 @@ let uid = 0;
 
 function usedBy(C, name) {
   const n = Object.values(C.series).filter(u => u.ladder === name).length;
-  return [C.settings.quality_ladder === name && 'Default', ...Object.entries(C.service_defaults).filter(([, d]) => d.ladder === name).map(([t]) => svc(t)),
+  const movies = Object.values(C.movies || {}).filter(f => f?.ladder === name).length;
+  const seasons = Object.values(C.series).flatMap(s => Object.values(s.season_ladders || {})).filter(v => v === name).length;
+  return [C.settings.quality_ladder === name && 'Default', C.settings.movie_quality_ladder === name && 'Movies',
+    movies && plural(movies, 'Movie', 'Movies'), seasons && plural(seasons, 'Season', 'Seasons'), ...Object.entries(C.service_defaults).filter(([, d]) => d.ladder === name).map(([t]) => svc(t)),
     n && plural(n, 'Series', 'Series'), ...(C.settings.sonarrs || []).filter(o => onLadder(o, name)).map(o => `Sonarr ${o.name}`)].filter(Boolean);
 }
 // Every unit that names a ladder, naming another (to, '' for none) in the same save: the server refuses a name it doesn't have
 function renamed(C, from, to) {
   const units = {}, set = {}, swap = (d, key) => { const { [key]: _, ...rest } = d; return to ? { ...rest, [key]: to } : rest; };
+  if (C.settings.movie_quality_ladder === from) set.movie_quality_ladder = to;
   if (C.settings.quality_ladder === from) set.quality_ladder = to;
   if (C.settings.sonarrs?.some(o => onLadder(o, from))) set.sonarrs = C.settings.sonarrs.map(o => onLadder(o, from) ? { ...o, quality_ladder: to } : o);
   if (Object.keys(set).length) units.settings = set;
   const tags = Object.entries(C.service_defaults).filter(([, d]) => d.ladder === from);
   if (tags.length) units.service_defaults = Object.fromEntries(tags.map(([t, d]) => [t, swap(d, 'ladder')]));
-  for (const [k, u] of Object.entries(C.series)) if (u.ladder === from) units[`series:${k}`] = { ladder: to };
+  for (const [k, u] of Object.entries(C.series)) {
+    const patch = {};
+    if (u.ladder === from) patch.ladder = to;
+    if (u.sources?.some(s => s.ladder === from)) patch.sources = u.sources.map(s => s.ladder === from ? swap(s, 'ladder') : s);
+    if (Object.values(u.season_ladders || {}).includes(from)) {
+      patch.season_ladders = Object.fromEntries(Object.entries(u.season_ladders).map(([s, n]) => [s, n === from ? to : n]));
+    }
+    if (Object.keys(patch).length) units[`series:${k}`] = patch;
+  }
   return units;
 }
 // What Delete says: what stops using it, and another Sonarr left without one downloads nothing until one is chosen (sync.py)
@@ -62,13 +74,17 @@ function num(name, text, value, unit, max, zero = '') {
 // A refused save: the server's sentence over the form as it is; changed elsewhere (409), a Reload
 const notSaved = e => `<div class="group callout" role="alert" tabindex="-1"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Saved</div>
   <div class="s">${esc(e.message)}</div></div>${e.status === 409 ? '<button type="button" class="btn sm" data-reload>Reload</button>' : '<span></span>'}</div></div>`;
-const rungs = steps => `<ol class="rungs">${steps.map((st, i) => `<li><span class="rn num" aria-hidden="true">${i + 1}</span><span>${esc(stepLabel(st))}</span></li>`).join('')}</ol>`;
+const rungs = steps => `<ol class="rungs">${steps.map((st, i) => `<li><span class="rn num" aria-hidden="true">${esc(st.tier || i + 1)}</span><span>${esc(stepLabel(st))}</span></li>`).join('')}</ol>`;
 function ladderCard(C, l, i) {
   const u = usedBy(C, l.name);
   return `<a class="lad" href="#/settings/quality/${i}">
     <div class="lad-h"><h3>${esc(l.name)}</h3>${ic('chev', 'chev')}</div>${rungs(l.steps)}<div class="lad-u ${u.length ? '' : 'none'}">${u.length ? esc(u.join(' · ')) : 'Not Used'}</div></a>`;
 }
 
+function seasonRow(C, n = '', name = '') {
+  return `<div class="cell"><input type="number" min="0" max="99999" aria-label="Season number" class="field inline" value="${esc(n)}">${inline('Season profile',
+    [['', 'Same as Series'], ['off', 'Off'], ...C.quality_ladders.map(l => [l.name, l.name])], name, '')}</div>`;
+}
 function quality(C, groups) {
   const names = C.quality_ladders.map(l => [l.name, l.name]), choices = inherit => [['', inherit], ['off', 'Off'], ...names];
   const services = [...(S.services || [])].sort((a, b) => svc(a).localeCompare(svc(b))), series = managed(C), title = id => S.series.find(s => s.tvdbId === id)?.title ?? id;
@@ -78,7 +94,10 @@ function quality(C, groups) {
     return `<div class="cell lead serrow">${mini(s)}<div><div class="t ell">${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${esc(eff || 'Off')}</div>`}
       <div class="ser-ctl">${inline(`Quality Priority for ${s.title}`, choices(u.sources?.length > 1 ? 'Same as Service / Default' : `Same as ${svc(u.service)}`),
         u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"
-      type="checkbox" data-up="${s.tvdbId}" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div></div></div>`; }).join('');
+      type="checkbox" data-up="${s.tvdbId}" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div>
+        <details><summary>Season overrides</summary><div data-seasons="${s.tvdbId}">
+          ${Object.entries(u.season_ladders || {}).map(([season, name]) => seasonRow(C, season, name)).join('')}</div>
+          <button class="btn sm" type="button" data-season="${s.tvdbId}">Add Season</button></details></div></div>`; }).join('');
   const groupRows = groups.groups.map(g => `<div class="cell"><div><div class="t mt">${esc(g.group)}</div>${g.where ? `<div class="s">${esc(g.where)}</div>` : ''}
     <div class="s clamp2">${esc(g.series.map(title).join(', '))}</div></div><span class="trail num">${g.series.length}</span></div>`).join('')
     + (groups.none.length ? `<div class="cell"><div><div class="t">No Group</div><div class="s clamp2">${esc(groups.none.map(title).join(', '))}</div></div>
@@ -92,7 +111,9 @@ function quality(C, groups) {
         toggleOn(C, k, d) ? 'checked' : ''}></label>`).join('')}
     </div></section></div><div>
     <section aria-labelledby="q-d">${sec('q-d', 'Used By')}<div class="group"><div class="fcell"><label for="q-def">Default</label><select class="field" id="q-def"
-      name="quality_ladder">${opts([['', 'None'], ...names], C.settings.quality_ladder)}</select></div></div>
+      name="quality_ladder">${opts([['', 'None'], ...names], C.settings.quality_ladder)}</select></div>
+      <div class="fcell"><label for="q-film">Movies</label><select class="field" id="q-film" name="movie_quality_ladder">
+        ${opts(choices('Same as TV Default'), C.settings.movie_quality_ladder)}</select></div></div>
       ${svcRows ? `<h3 class="subh" id="q-sv">Services</h3><div class="group" role="group" aria-labelledby="q-sv">${svcRows}</div>` : ''}
       ${serRows ? `<h3 class="subh" id="q-se">Series</h3><div class="group" role="group" aria-labelledby="q-se">${serRows}</div>` : ''}</section>
     ${groupRows ? `<section aria-labelledby="q-g">${sec('q-g', 'Release Groups')}<div class="group">${groupRows}</div></section>` : ''}</div></div></form>`;
@@ -102,6 +123,7 @@ function edits(form, C) {
   const units = {}, set = {}, defaults = {}, of = (d, v) => { const { ladder: _, ...rest } = d || {}; return v ? { ...rest, ladder: v } : rest; };
   for (const [k] of NUMBERS) if (+form[k].value !== +(C.settings[k] || 0)) set[k] = +form[k].value;
   for (const [k, , d] of TOGGLES) if (form[k].checked !== toggleOn(C, k, d)) set[k] = form[k].checked;
+  if (form.movie_quality_ladder.value !== (C.settings.movie_quality_ladder || '')) set.movie_quality_ladder = form.movie_quality_ladder.value;
   if (form.quality_ladder.value !== (C.settings.quality_ladder || '')) set.quality_ladder = form.quality_ladder.value;
   if (Object.keys(set).length) units.settings = set;
   for (const el of form.querySelectorAll('[data-svc]')) if (el.value !== (C.service_defaults[el.dataset.svc]?.ladder || '')) {
@@ -110,7 +132,15 @@ function edits(form, C) {
   if (Object.keys(defaults).length) units.service_defaults = defaults;
   for (const el of form.querySelectorAll('[data-ser]')) {
     const k = el.dataset.ser, u = C.series[k], up = form.querySelector(`[data-up="${k}"]`).checked;
-    if (el.value !== (u.ladder || '') || up === !!u.skip_upgrades) units[`series:${k}`] = { ladder: el.value, skip_upgrades: !up };
+    const patch = {}, seasons = {};
+    for (const row of form.querySelectorAll(`[data-seasons="${k}"] .cell`)) {
+      const n = row.querySelector('input').value, name = row.querySelector('select').value;
+      row.querySelector('input').setCustomValidity(name && n in seasons ? 'Choose each season once' : '');
+      if (name) seasons[n] = name;
+    }
+    if (JSON.stringify(seasons) !== JSON.stringify(u.season_ladders || {})) patch.season_ladders = seasons;
+    if (el.value !== (u.ladder || '') || up === !!u.skip_upgrades) Object.assign(patch, { ladder: el.value, skip_upgrades: !up });
+    if (Object.keys(patch).length) units[`series:${k}`] = patch;
   }
   return units;
 }
@@ -149,8 +179,8 @@ export function render(root, { ladder }) {
     slot.firstElementChild.focus();
   };
   // A save: refused, the form stays as typed under the server's words; saved, onward
-  const saving = (button, units, words, then) => busy(button, words, async () => {
-    const saved = await save(C, units).catch(e => e);
+  const saving = (button, units, words, then, extra) => busy(button, words, async () => {
+    const saved = await save(C, units, undefined, extra).catch(e => e);
     if (!(saved instanceof Error)) S.config = saved;  // saved, whether or not the screen is still open
     if (gone) return LATE;
     if (saved instanceof Error) {
@@ -164,12 +194,20 @@ export function render(root, { ladder }) {
   function page(groups) {
     paint(root, quality(C, groups));
     const form = root.querySelector('form'), button = root.querySelector('[form="f-quality"]');
+    form.addEventListener('click', e => {
+      if (e.target.matches('[data-season]')) {
+        const list = e.target.previousElementSibling;
+        list.insertAdjacentHTML('beforeend', seasonRow(C));
+        list.lastElementChild.querySelector('input').focus();
+      }
+    });
     form.addEventListener('input', () => {
       root.querySelector('[data-refused]').replaceChildren();
       button.disabled = !Object.keys(edits(form, C)).length;
     });
     form.addEventListener('submit', e => {
       e.preventDefault();
+      if ([...form.querySelectorAll('[data-seasons] input')].some(el => !el.reportValidity())) return;
       hold(form, button);
       saving(button, edits(form, C), 'Saving', () => {
         page(groups);
@@ -184,9 +222,25 @@ export function render(root, { ladder }) {
       history.replaceState(history.state, '', '#/settings/quality');
       return redraw();
     }
+    let presets;
+    const templates = () => presets ??= api('/api/profiles/preview', { templates: true });
+    const openProfile = preset => import('./profiles.js').then(m => !gone && m.editProfile(root, C, i, preset,
+      { CODECS, RANGES, saving, renamed, refuse, opts, head, back, templates, gone: () => gone })).catch(e => !gone && refuse(e));
+    if (was.profile) return openProfile();
     const steps = was.steps.map(norm), original = JSON.stringify(steps);
     paint(root, ladderPage(C, i, was));
     const form = root.querySelector('form'), button = root.querySelector('[form="f-ladder"]'), ol = form.querySelector('.lsteps');
+    if (fresh) {
+      templates().then(({ quality_ladders }) => {
+        if (gone) return;
+        form.querySelector('.group').insertAdjacentHTML('afterbegin', `<label class="cell">Start from${inline('Start from',
+          [['', 'Empty Ladder'], ...quality_ladders.map(l => [l.name, l.name])], '', 'data-preset')}</label>`);
+        form.querySelector('[data-preset]').onchange = e => openProfile(e.target.value);
+      }).catch(e => !gone && refuse(e));
+    } else {
+      form.querySelector('.group').insertAdjacentHTML('beforeend', '<button type="button" class="cell" data-convert>Convert to Download Profile</button>');
+      form.querySelector('[data-convert]').onclick = () => openProfile();
+    }
     const name = () => form.elements.name.value.trim();
     const dirty = () => { button.disabled = !name() || !fresh && name() === was.name && JSON.stringify(steps.map(norm)) === original; };
     const draw = focus => {
@@ -231,7 +285,7 @@ export function render(root, { ladder }) {
         saving(b, { ...renamed(C, was.name, ''), quality_ladders: C.quality_ladders.filter((_, k2) => k2 !== i) }, 'Deleting', () => {
           location.hash = '#/settings/quality';
           say(`${was.name} deleted`);
-        });
+        }, { rename_ladder: [was.name, ''] });
       }
     });
     form.addEventListener('submit', e => {
@@ -242,7 +296,7 @@ export function render(root, { ladder }) {
       saving(button, { ...(fresh || mine.name === was.name ? {} : renamed(C, was.name, mine.name)), quality_ladders: ladders }, 'Saving', () => {
         location.hash = '#/settings/quality';
         say(`${mine.name} saved`);
-      }).finally(() => { form.inert = false; });
+      }, !fresh && mine.name !== was.name ? { rename_ladder: [was.name, mine.name] } : {}).finally(() => { form.inert = false; });
     });
   }
 

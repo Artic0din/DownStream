@@ -59,7 +59,8 @@ Compare acceptable copies in order, using each successive criterion only to brea
 
 | Quality ladder | Ranking order |
 | --- | --- |
-| Set | Ladder step, service priority, resolution, dynamic range, bitrate |
+| Streaming profile | Quality tier, then stream score (or score first when selected), then service priority, resolution, dynamic range and bitrate |
+| Existing ladder | Ladder step, service priority, resolution, dynamic range, bitrate |
 | Unset | Resolution, dynamic range, service priority, bitrate |
 
 An empty priority list gives every service equal priority. Use alphabetical service order for any remaining tie between services.
@@ -72,10 +73,13 @@ If the user explicitly chose a source for this download, stop on failure and off
 
 Discover upgrades automatically and always ask before replacing a file.
 
-- With a quality ladder, suggest a quality upgrade for a better ladder step.
+- With a [streaming profile](../web/streaming-profiles.md), compare verified tracks with the file on disk.
+  Honour the profile's targets, minimum gain and audio-only and service-only switches, including within a tier.
+  Missing evidence cannot justify replacing a file.
+- With an existing quality ladder, suggest a quality upgrade for a better ladder step.
 - Without a ladder, suggest a higher resolution or, at equal resolution, a better dynamic range.
 
-For equal quality, suggest a service change only if the user enabled service upgrades and explicitly prefers the new service.
+Without a streaming profile, for equal quality, suggest a service change only if the user enabled service upgrades and explicitly prefers the new service.
 Equal quality means the same ladder step or, without a ladder, the same resolution and dynamic range.
 Bitrate alone and alphabetical order can break a tie for a first download. Neither justifies a replacement.
 
@@ -83,4 +87,4 @@ Bitrate alone and alphabetical order can break a tie for a first download. Neith
 
 An existing file can have a release name and group that a streaming listing lacks.
 Keep future release scoring separate from the quality ladder and service priority. A missing score says nothing about quality.
-This decision introduces no release parser or scoring rules.
+Streaming profiles score listed tracks and services. They use no release parser or release scoring rules.

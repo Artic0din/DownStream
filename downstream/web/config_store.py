@@ -30,7 +30,7 @@ from downstream.web.files import PRIVATE, file_stamp, write_atomic
 log = logging.getLogger("downstream.web.config_store")
 
 _DICT_SECTIONS = frozenset({"settings", "auth", "defaults", "service_defaults", "series", "movies", "notifications"})
-_LIST_SECTIONS = frozenset({"tmdb_countries", "hidden_series", "quality_ladders"})
+_LIST_SECTIONS = frozenset({"tmdb_countries", "hidden_series", "quality_ladders", "scoring_rules"})
 
 
 class ConfigCorruptError(RuntimeError):
@@ -109,6 +109,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "debug": False,
     "download_only": False,
     "quality_ladder": "",
+    "movie_quality_ladder": "",
     "service_priority": [],
     "upgrade_by_service_priority": True,
     "workers": [],
@@ -638,6 +639,7 @@ class ConfigStore:
             else [self.load_settings(config)["country"]],
             "hidden_series": hidden_series if isinstance(hidden_series, list) else [],
             "quality_ladders": quality_ladders,
+            **({"scoring_rules": config["scoring_rules"]} if "scoring_rules" in config else {}),
         }
 
     def write(

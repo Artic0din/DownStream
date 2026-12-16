@@ -54,3 +54,13 @@ select.field.inline { width: auto; field-sizing: content; min-width: 88px; max-w
 }
 @container main (width < 320px) { .step-h { grid-template-columns: auto minmax(0, 1fr); } .step-a { grid-column: 2; } }
 @media (prefers-reduced-motion: reduce) { .switch, .switch::after { transition: none; } }
+#f-profile .step-h { grid-template-columns: minmax(0, 1fr) auto; padding: var(--s2) var(--s3); }
+#f-profile .step-h .cell { padding-inline: 0; }
+#f-profile .step-h input[type=number] { width: 88px; }
+#f-profile .step-h label { font-weight: 600; overflow-wrap: anywhere; }
+#f-profile input.field, [data-seasons] input.field { max-width: min(42vw, 200px); text-align: end; }
+#f-profile summary, .serrow summary { padding: var(--s3) var(--s4); font: 500 var(--t-foot)/1.4 var(--font); cursor: pointer; color: var(--label-2); }
+#f-profile details[open] summary { color: var(--label); }
+#f-profile .step-f .cell { grid-template-columns: minmax(0, 1fr) auto; }
+#f-profile .step-f .field { max-width: min(44vw, 200px); }
+@container main (width < 420px) { #f-profile [data-rule] .step-h { grid-template-columns: minmax(0, 1fr); gap: 0; } }

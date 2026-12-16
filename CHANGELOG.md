@@ -37,6 +37,8 @@ Every change worth knowing, newest first. The format follows
 
 - **Movie file details.** Movie pages now show the quality, audio, subtitles, size and release group of the file
   on disk above the available downloads.
+- **Streaming profiles.** Added editable video tiers and scoring rules for movies and TV, with a preview of
+  the selected tracks, alternatives and possible upgrades before downloading. (#397)
 - **Services lists every service, and Series remembers how you left it.** Services shows what is connected and the services
   you can add cookies or sign in to; Series keeps its search, filters, list view and place, and says "3 missing". (#194)
 - **Optional independent download workers.** Keep using the built-in downloader by default, or add external Downloader worker instances under **Settings › Workers**, test their health and capabilities, and route individual services to them with shared path mapping, atomic staging, stale-result rejection, and restart recovery. (#169)
