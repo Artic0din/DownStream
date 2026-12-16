@@ -48,3 +48,50 @@ def test_local_hit_skips_remote() -> None:
 
 def test_miss_everywhere() -> None:
     assert make(FakeVault("a", None), FakeVault("b", "0" * 32)).get_key("kid") == (None, None)
+
+
+def test_remote_calls_share_the_same_worker_pool(monkeypatch) -> None:
+    from downstream.downloader.core import vaults
+
+    pools = []
+    executor = vaults.ThreadPoolExecutor
+
+    def create(**kwargs):
+        pool = executor(**kwargs)
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(vaults, "ThreadPoolExecutor", create)
+    with make(FakeVault("remote", None)) as stores:
+        assert not pools
+        stores.get_key("kid")
+        stores.add_key("kid", "aa" * 16)
+        stores.add_keys({"kid": "aa" * 16})
+    assert len(pools) == 1
+
+
+def test_close_waits_for_a_push(monkeypatch) -> None:
+    remote = FakeVault("remote", None)
+    stores = make(remote)
+    closed = threading.Event()
+    monkeypatch.setattr(remote, "close", closed.set)
+
+    def push(*args):
+        stores.close()
+        return not closed.is_set()
+
+    monkeypatch.setattr(remote, "add_key", push)
+    assert stores.add_key("kid", "aa" * 16) == 1
+    assert closed.is_set()
+
+
+def test_slow_vault_does_not_stall_fast_vault() -> None:
+    slow = FakeVault("slow", None, delay=0.5)
+    fast = FakeVault("fast", "bb" * 16, delay=0.005)
+    with make(slow, fast) as stores:
+        for i in range(20):
+            start = time.monotonic()
+            key, source = stores.get_key(f"kid-{i}")
+            elapsed = time.monotonic() - start
+            assert (key, source) == ("bb" * 16, fast)
+            assert elapsed < 0.25, f"lookup {i} stalled for {elapsed:.3f}s behind slow vault"

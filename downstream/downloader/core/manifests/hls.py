@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
@@ -701,13 +702,14 @@ class HLS:
             )
         hls_data["unwanted_segments"] = [s.absolute_uri for s in unwanted_segments]
 
+        unwanted_segment_ids = {id(s) for s in unwanted_segments}
         if config.sample:
-            content = [segment for segment in master.segments if segment not in unwanted_segments]
+            content = [segment for segment in master.segments if id(segment) not in unwanted_segment_ids]
             starts = list(accumulate((segment.duration or 0 for segment in content[:-1]), initial=0.0))
             del content[track.sample_slice(starts, window=config.sample)]
-            unwanted_segments += content
+            unwanted_segment_ids.update(map(id, content))
 
-        wanted_segments = [seg for seg in master.segments if seg not in unwanted_segments]
+        wanted_segments = [seg for seg in master.segments if id(seg) not in unwanted_segment_ids]
         packed = isinstance(track, Audio) and not any(segment.init_section for segment in wanted_segments)
         if ctx.on_segments:
             ctx.on_segments(track, wanted_segments)
@@ -746,7 +748,7 @@ class HLS:
             and (session_drm is None or isinstance(session_drm, (Widevine, PlayReady)) or use_segment_decrypt)
         )
 
-        total_segments = len(master.segments) - len(unwanted_segments)
+        total_segments = len(wanted_segments)
         progress(total=total_segments)
 
         urls: list[dict[str, Any]] = []
@@ -760,7 +762,7 @@ class HLS:
             else:
                 byte_range = None
 
-            if segment in unwanted_segments:
+            if id(segment) in unwanted_segment_ids:
                 continue
 
             segment_durations.append(int(segment.duration))
@@ -910,9 +912,18 @@ class HLS:
                     else:
                         with open(file, "rb") as segment:
                             shutil.copyfileobj(segment, x, 1024 * 1024)
-                    x.flush()
                     if delete:
                         file.unlink()
+
+        # Downloads are complete. Consume numbered files in order and keep only the current block's spans.
+        remaining = deque(sorted(file for file in segment_save_dir.iterdir() if file.stem.isdigit()))
+        spans: list[Path] = []
+
+        def take_segments(last: int) -> list[Path]:
+            batch = []
+            while remaining and int(remaining[0].stem) <= last:
+                batch.append(remaining.popleft())
+            return batch
 
         def decrypt(include_this_segment: bool) -> Path | None:
             """
@@ -934,12 +945,11 @@ class HLS:
             nonlocal map_data
             assert encryption_data is not None
             drm = encryption_data[1]
-            first_segment_i = next(
-                (int(file.stem) for file in sorted(segment_save_dir.iterdir()) if file.stem.isdigit()), None
-            )
             last_segment_i = max(0, i - int(not include_this_segment))
-            if first_segment_i is None or first_segment_i > last_segment_i:
+            files = take_segments(last_segment_i)
+            if not files:
                 return None
+            first_segment_i = int(files[0].stem)
             range_len = (last_segment_i - first_segment_i) + 1
 
             segment_range = f"{str(first_segment_i).zfill(name_len)}-{str(last_segment_i).zfill(name_len)}"
@@ -947,16 +957,10 @@ class HLS:
             merged_path = segment_save_dir / f"{segment_range}{ext}"
             decrypted_path = segment_save_dir / f"{merged_path.stem}_decrypted{merged_path.suffix}"
 
-            files = [
-                file
-                for file in sorted(segment_save_dir.iterdir())
-                if file.stem.isdigit() and first_segment_i <= int(file.stem) <= last_segment_i
-            ]
-            if not files:
-                raise ValueError(f"None of the segment files for {segment_range} exist...")
-            elif len(files) != range_len:
+            if len(files) != range_len:
                 raise ValueError(f"Missing {range_len - len(files)} segment files for {segment_range}...")
 
+            output = merged_path
             if isinstance(drm, (Widevine, PlayReady)):
                 if segment_decrypter:
                     if not map_data:
@@ -966,11 +970,11 @@ class HLS:
                 merge(to=merged_path, via=files, delete=True, include_map_data=True, raw=not segment_decrypter)
                 decrypt_track(drm, merged_path, license_widevine, decrypt=not segment_decrypter, track=track)
                 check_decrypted(track, merged_path, drm)
-                merged_path.rename(decrypted_path)
+                output = merged_path.rename(decrypted_path)
             elif isinstance(drm, CustomDRM) and drm.plugin.mode == "track":
                 merge(to=merged_path, via=files, delete=True, include_map_data=True, raw=True)
                 decrypt_track(drm, merged_path, license_widevine, track=track)
-                merged_path.rename(decrypted_path)
+                output = merged_path.rename(decrypted_path)
             elif segment_decrypter:
                 merge(to=merged_path, via=files, delete=True, include_map_data=True)
             else:
@@ -992,6 +996,7 @@ class HLS:
                     drm.decrypt(file)
                 merge(to=merged_path, via=files, delete=True, include_map_data=True)
 
+            spans.append(output)
             events.emit(events.Types.TRACK_DECRYPTED, track=track, drm=drm, segment=decrypted_path)
 
             return decrypted_path
@@ -1004,19 +1009,19 @@ class HLS:
             discontinuity ends on the same one: a decrypted span starts with the init segment
             that the decrypter wrote, and the clear fragments after it read that one.
             """
-            files = sorted(segment_save_dir.iterdir())
-            clear = [file for file in files if file.stem.isdigit() and int(file.stem) <= last_segment_i]
+            clear = take_segments(last_segment_i)
             if not clear:
                 return
             first_segment_i = int(clear[0].stem)
             # a merged file holds earlier segments of this discontinuity, so first_segment_i is above 0
             same_init = (
                 map_data is not None
-                and any(not file.stem.isdigit() for file in files)
+                and bool(spans)
                 and wanted_segments[first_segment_i - 1].init_section == map_data[0]
             )
             clear_path = segment_save_dir / f"{clear[0].stem}-{clear[-1].stem}{clear[-1].suffix}"
             merge(to=clear_path, via=clear, delete=True, include_map_data=not same_init)
+            spans.append(clear_path)
 
         def merge_discontinuity(include_this_segment: bool) -> None:
             """
@@ -1035,15 +1040,10 @@ class HLS:
             last_segment_i = max(0, i - int(not include_this_segment))
             merge_clear(last_segment_i)
 
-            files = [
-                file
-                for file in sorted(segment_save_dir.iterdir())
-                if int(file.stem.replace("_decrypted", "").split("-")[-1]) <= last_segment_i
-            ]
             # FFmpeg reads only the first moov of a file, so a span with another codec configuration gets its own file
             parts: list[list[Path]] = []
             codec = None
-            for file in files:
+            for file in spans:
                 this = HLS.codec_config(file) if isinstance(track, (Video, Audio)) else None
                 if not parts or this not in (None, codec):
                     parts.append([])
@@ -1057,6 +1057,7 @@ class HLS:
                     # the next file goes on where the playlist does, not where FFmpeg reads the end of this one
                     part_durations[to_path.name] = sum(segment.duration or 0 for segment in wanted_segments[start:end])
                 discon_i += 1
+            spans.clear()
 
         # a span starts at each new key tag and at each new init segment, also on a track with no key tag
         span_starts = {span.start for span in plan.spans}
@@ -1065,7 +1066,7 @@ class HLS:
             is_last_segment = (real_i + 1) == len(master.segments)
             new_span = False
 
-            if segment not in unwanted_segments:
+            if id(segment) not in unwanted_segment_ids:
                 i += 1
                 new_span = i in span_starts
                 key = plan.keys.get(i)
@@ -1186,10 +1187,11 @@ class HLS:
                 with open(save_path, "wb") as f:
                     for discontinuity_file in segments_to_merge:
                         append(f, discontinuity_file)
-                        f.flush()
-                        os.fsync(f.fileno())
-                        with suppress(OSError):
-                            discontinuity_file.unlink()
+                    f.flush()
+                    os.fsync(f.fileno())
+                for discontinuity_file in segments_to_merge:
+                    with suppress(OSError):
+                        discontinuity_file.unlink()
 
         store.complete()
 

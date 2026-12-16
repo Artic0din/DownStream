@@ -322,7 +322,7 @@ def explicit_empty_value(kind: str) -> list[str] | str:
     return [] if kind in ("list", "int_list") else ""
 
 
-def dl_specs() -> list[dict]:
+def _build_dl_specs() -> list[dict]:
     return [
         {
             "flag": flag_of(n),
@@ -335,6 +335,13 @@ def dl_specs() -> list[dict]:
         }
         for n, k, h, c in DL_OPTIONS
     ]
+
+
+_DL_SPECS = _build_dl_specs()
+
+
+def dl_specs() -> list[dict]:
+    return [{**spec, "choices": spec["choices"].copy()} for spec in _DL_SPECS]
 
 
 def service_specs(service: dict) -> list[dict]:
@@ -367,7 +374,7 @@ def convert(value, kind: str):
         if isinstance(value, str):
             return value.strip().lower() not in ("false", "0", "no", "off", "")
         return bool(value)
-    if kind in ("list", "int_list") and isinstance(value, list):
+    if kind in ("list", "int_list") and isinstance(value, (list, tuple)):
         items = [part.strip() for v in value for part in str(v).split(",") if part.strip()]
         return [int(v.rstrip("pP")) for v in items] if kind == "int_list" else items
     text = str(value).strip()

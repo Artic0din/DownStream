@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import copy
 import functools
+from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -19,9 +19,15 @@ from downstream.downloader.core import __version__
 OPENAPI_SPEC_PATH = Path(__file__).with_name("openapi.yaml")
 
 
+def _safe_yaml_load(data: str | bytes) -> Any:
+    if hasattr(yaml, "CSafeLoader"):
+        return yaml.load(data, Loader=yaml.CSafeLoader)
+    return yaml.safe_load(data)
+
+
 @functools.lru_cache(maxsize=1)
 def _load_openapi_document() -> dict[str, Any]:
-    raw = yaml.safe_load(OPENAPI_SPEC_PATH.read_text(encoding="utf-8"))
+    raw = _safe_yaml_load(OPENAPI_SPEC_PATH.read_bytes())
     return raw if isinstance(raw, dict) else {}
 
 
@@ -39,11 +45,45 @@ def _operation_spec(path: str, method: str) -> dict[str, Any] | None:
     op = path_ops.get(method)
     if op is None and method == "head":
         op = path_ops.get("get")
-    return copy.deepcopy(op) if isinstance(op, dict) else None
+    return op.copy() if isinstance(op, dict) else None
+
+
+@functools.cache
+def _schema_validator() -> Any:
+    # aiohttp-swagger3 compiles the same OpenAPI meta-schema for every application.
+    return SwaggerDocs(web.Application(), validate=False).spec_validate
 
 
 class DownStreamSwaggerDocs(SwaggerDocs):
     """``SwaggerDocs`` that resolves operation specs from ``openapi.yaml`` with docstring fallback."""
+
+    def __init__(
+        self,
+        app: web.Application,
+        *,
+        validate: bool = True,
+        info: SwaggerInfo | None = None,
+        swagger_ui_settings: SwaggerUiSettings | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if validate or kwargs:
+            super().__init__(app, validate=validate, info=info, swagger_ui_settings=swagger_ui_settings, **kwargs)
+            return
+
+        # Documentation-only apps need neither request handlers nor an eagerly compiled schema.
+        self._app = app
+        self.validate = False
+        self.request_key = "data"
+        self.handlers = defaultdict(dict)
+        self.spec_validate = lambda spec: _schema_validator()(spec)
+        self.spec = {
+            "openapi": "3.0.0",
+            "info": (info or SwaggerInfo(title="OpenAPI3", version="1.0.0")).to_json(),
+            "paths": defaultdict(dict),
+        }
+        if swagger_ui_settings is not None:
+            self._register_ui(swagger_ui_settings)
+        app[_SWAGGER_SPECIFICATION] = self.spec
 
     def _wrap_handler(
         self,
@@ -57,12 +97,18 @@ class DownStreamSwaggerDocs(SwaggerDocs):
         normalized_path = _PATH_VAR_REGEX.sub(r"{\1}\2", path)
         method_spec = _operation_spec(normalized_path, method)
         if method_spec is None:
-            return super()._wrap_handler(method, path, handler, is_method=is_method, validate=validate)
+            if validate:
+                return super()._wrap_handler(method, path, handler, is_method=is_method, validate=True)
+            doc = handler.__doc__ or ""
+            if "---" not in doc:
+                return handler
+            method_spec = _safe_yaml_load(doc.rsplit("---", 1)[1])
         if self.spec["paths"].get(normalized_path, {}).get(method) is not None:
             raise Exception(f"{method} {normalized_path} already exists")
         self.spec["paths"][normalized_path][method] = method_spec
         try:
-            self.spec_validate(self.spec)
+            if validate:
+                self.spec_validate(self.spec)
         except fastjsonschema.exceptions.JsonSchemaException as exc:
             fn_name = getattr(handler, "__name__", repr(handler))
             raise Exception(
@@ -92,4 +138,5 @@ def build_openapi_spec(routes: Sequence[tuple[str, str, Any, bool]]) -> dict[str
     sw = swagger_docs(scratch)
     for method, path, handler, _remote in routes:
         getattr(sw, f"add_{method.lower()}")(path, handler)
+    sw.spec_validate(sw.spec)
     return dict(sw.spec)

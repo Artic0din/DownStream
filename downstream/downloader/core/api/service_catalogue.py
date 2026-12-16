@@ -12,7 +12,7 @@ from typing import Any
 
 import click
 
-from downstream.downloader.core import __version__
+from downstream.downloader.core import __version__, services
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.update_checker import UpdateChecker
 from downstream.downloader.core.utils.redact import REDACTED, URL_USERINFO_RE
@@ -166,6 +166,23 @@ def service_details(tag: str) -> dict[str, Any]:
 
     SERVICE_DETAILS[tag] = (service_module, service_data)
     return service_data
+
+
+_SERVICE_CATALOGUE_IMPL = service_catalogue
+_SERVICE_DETAILS_IMPL = service_details
+
+
+def cached_catalogue(tags: list[str]) -> dict[str, dict[str, Any]] | None:
+    """Return only already-loaded details. Imports and reloads belong in the worker thread."""
+    if service_catalogue is not _SERVICE_CATALOGUE_IMPL or service_details is not _SERVICE_DETAILS_IMPL:
+        return None
+    entries = {}
+    for tag in tags:
+        hit = SERVICE_DETAILS.get(tag)
+        if hit is None or hit[0] is not services.MODULES.get(tag):
+            return None
+        entries[tag] = hit[1]
+    return entries
 
 
 def redact_config(value: Any) -> Any:

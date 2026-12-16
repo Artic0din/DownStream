@@ -668,3 +668,33 @@ async def test_domain_module_settings_take_effect_at_request_time(
     # 3. launch_served and run_service_search keep their request_cache keyword parameter.
     assert "request_cache" in inspect.signature(service_launch.launch_served).parameters
     assert "request_cache" in inspect.signature(service_launch.run_service_search).parameters
+
+
+def test_openapi_validation_rejects_invalid_yaml_operations(monkeypatch):
+    from downstream.downloader.core.api import openapi
+
+    async def handler(request):
+        return web.Response()
+
+    monkeypatch.setattr(openapi, "openapi_paths", lambda: {"/broken": {"get": {"responses": 42}}})
+    docs = openapi.DownStreamSwaggerDocs(web.Application(), validate=True)
+    with pytest.raises(Exception, match="Invalid schema for handler"):
+        docs.add_route("GET", "/broken", handler)
+
+
+def test_documentation_only_routes_do_not_validate_the_growing_spec(monkeypatch):
+    from downstream.downloader.core.api import openapi
+
+    async def handler(request):
+        """---
+        responses:
+          "200":
+            description: OK
+        """
+        return web.Response()
+
+    docs = openapi.DownStreamSwaggerDocs(web.Application(), validate=False)
+    monkeypatch.setattr(docs, "spec_validate", lambda spec: pytest.fail("validation during route registration"))
+    docs.add_route("GET", "/from-docstring", handler)
+    docs.add_route("GET", "/api/health", handler)
+    assert docs.spec["paths"]["/from-docstring"]["get"]["responses"]["200"]["description"] == "OK"

@@ -198,6 +198,18 @@ class LoopSupervisor:
         return _context
 
 
+@dataclass(frozen=True)
+class RunSummary:
+    """Derived history for one disk snapshot, set of running downloads and service catalogue."""
+
+    disk: list[dict]
+    active: frozenset
+    health: dict
+    auth_key: tuple | None
+    authentication: dict
+    validated_services: set[str]
+
+
 class JobCoordinator:
     """Deep module owning web scheduler queue state, locks, config snapshots, and loop orchestration.
 
@@ -297,6 +309,7 @@ class JobCoordinator:
 
         # Per-coordinator active EpisodeRun tracking and sweep isolation.
         self._active_runs: set[str] = set()
+        self.active_run_cards: dict[str, dict] = {}
         self._approvals: dict[str, dict[str, str]] = {}
         self._approval_lock = threading.Lock()
         self._authentications: dict[str, dict[str, Any]] = {}
@@ -311,6 +324,14 @@ class JobCoordinator:
         self.auth_cleanup_state: dict[str, Any] = {"retry_at": 0.0, "retry_index": 0, "retry_owners": ()}
         self.busy_episodes: set[str] = set()
         self.busy_lock = threading.Condition()
+        self._movies_cache: tuple[Path, tuple, dict] | None = None
+        self._public_config_cache: tuple[tuple, Mapping, dict] | None = None
+        self._backups_cache: tuple[tuple, dict] | None = None
+        self._run_summary_cache: RunSummary | None = None
+        self._series_entries: tuple[list[dict], list[dict]] | None = None
+        self._used_services: tuple[Mapping, list[str]] | None = None
+        self._config_response: tuple[dict, dict, tuple, bytes] | None = None
+        self._runs_response: tuple[list[dict], frozenset, list[dict], dict, bytes] | None = None
         self._cards_lock = threading.Lock()
         self._cards_cache: tuple[int, list[dict[str, Any]]] = (0, [])
         self._cards_entries: dict[str, tuple[tuple[int, int, int, int], bytes, dict[str, Any]]] = {}

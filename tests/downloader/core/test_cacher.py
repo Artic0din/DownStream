@@ -394,3 +394,47 @@ def test_a_cache_name_at_the_filesystem_limit_still_writes(tmp_path: Path) -> No
     cacher.write_cache_file(target, b"data")
 
     assert target.read_bytes() == b"data"
+
+
+def test_cacher_rejects_escaped_jsonpickle_keys(cache: Cacher) -> None:
+    entry = cache.get("escaped")
+    entry.set({"nested": [{"py/object": "bad"}]})
+    assert not cache.get("escaped")
+    raw = entry.path.read_bytes()
+    entry.path.write_bytes(raw.replace(b"py/object", rb"p\u0079\/object"))
+    assert not cache.get("escaped")
+
+
+def test_native_renewal_preserves_disk_format_and_rechecks_changed_data(cache: Cacher) -> None:
+    payload = {"shows": [{"id": 1, "title": "Example"}]}
+    entry = cache.get("renewed")
+    for duration in (30, 60):
+        entry.set(payload, expiration=duration)
+        disk = json.loads(entry.path.read_bytes())
+        checksum = disk.pop("crc32")
+        assert disk["data"] == payload
+        assert checksum == cacher.zlib.crc32(json.dumps(disk, sort_keys=True, separators=(",", ":")).encode())
+        loaded = cache.get("renewed")
+        loaded.data["shows"].clear()
+        assert cache.get("renewed").data == payload
+
+    payload["shows"][0]["title"] = "Changed"
+    entry.set(payload)
+    assert cache.get("renewed").data == payload
+    entry.path.write_bytes(entry.path.read_bytes().replace(b"Changed", b"Damaged"))
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        cache.get("renewed")
+
+
+def test_native_renewals_keep_legacy_markers_and_nonfinite_values_distinct(cache: Cacher) -> None:
+    import math
+
+    entry = cache.get("renewed")
+    entry.set({"number": None})
+    entry.set({"number": float("nan")})
+    assert math.isnan(cache.get("renewed").data["number"])
+    entry.set(({"py/object": "bad"},))
+    assert not cache.get("renewed")
+    tagged = {"__downstream_type__": "not a type", "title": "Café"}
+    entry.set(tagged)
+    assert cache.get("renewed").data == tagged

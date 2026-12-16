@@ -1,5 +1,5 @@
 // Radarr's movies (#132): the shelf, and one movie: the services that have it, best first, and its download (#273). Params: tmdb, for one movie.
-import { S, api, banner, busy, day, empty, esc, failed, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
+import { S, cache, api, banner, busy, day, empty, esc, failed, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
 import { fullFile, qualityName, serviceLogo, serviceLogos } from './availability.js';
 
 import { decisionView } from './profile-preview.js';
@@ -19,7 +19,6 @@ const movieIds = (cards, tmdb = '') => cards
   .map(c => c.id).sort().join();
 
 /* ---------- The shelf ---------- */
-let savedShelf = { query: '', status: '', scroll: 0 };
 
 function tile(m) {
   const hit = best(m), sub = [upgrade(hit) ? 'Upgrade available' : word(m), hit && svc(display(hit)), hit?.height && `${hit.height}p`].filter(Boolean).join(' · ');
@@ -29,6 +28,7 @@ function tile(m) {
     <span class="sr">${esc([m.title, m.year, sub].filter(Boolean).join(', '))}</span><div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }
 function shelf(root) {
+  const savedShelf = cache.shelf || { query: '', status: '', scroll: 0 };
   let movies = null, asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h">Movies</h1></div><div class="fbar"><form class="search" role="search">${ic('search')}
     <input type="search" aria-label="Search Movies" placeholder="Search" autocomplete="off" spellcheck="false"></form><select class="btn sm" data-f aria-label="Show">
@@ -43,18 +43,21 @@ function shelf(root) {
       : !shown.length ? empty('search', q ? `No Results for “${q}”` : 'No Matching Movies', '', '<button class="btn" type="button" data-clear>Clear</button>')
       : `<div class="grid">${shown.map(tile).join('')}</div>`;
   };
-  const load = () => {
+  const load = (snapshot = null) => {
     const now = ++asked;
-    api('/api/movies').then(a => {
+    (snapshot ? Promise.resolve(snapshot) : api('/api/movies')).then(a => {
       if (now !== asked || !root.isConnected) return;
+      cache.movies = a;
       if (!a.radarr) return paint(root, noRadarr());
-      const first = seen === null, heading = first && root.querySelector('h1:focus');
+      const first = seen === null, heading = !movies && root.querySelector('h1:focus');
       const href = heading ? savedShelf.href : body.querySelector('a:focus')?.hash;
-      seen = a.ended, movies = a.movies;
-      draw();
+      if (!snapshot) seen = a.ended;
+      const same = movies && JSON.stringify(movies) === JSON.stringify(a.movies);
+      movies = a.movies;
+      if (!same) draw();
       if (heading) sc.scrollTop = savedShelf.scroll;
       const link = href && body.querySelector(`a[href="${href}"]`);
-      if (link) link.focus({ preventScroll: !first });
+      if (link) link.focus({ preventScroll: !heading });
       else if (href || (heading && heading.getBoundingClientRect().bottom <= 0)) {
         const style = getComputedStyle(sc), start = parseFloat(style.scrollPaddingTop), end = innerHeight - parseFloat(style.scrollPaddingBottom);
         let visible, partial;
@@ -66,6 +69,7 @@ function shelf(root) {
         });
         (target || visible || partial || search).focus({ preventScroll: true });
       }
+      if (snapshot) return load();
       if (first && last > seen) seen = last, load();  // an import that ended as /api/movies answered, told by the stream first (#257)
     }, e => now === asked && mine === turn && !movies && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
   };
@@ -80,10 +84,10 @@ function shelf(root) {
   let ids = null;  // the movie runs' ids: a download that starts or ends changes where a movie stands, as does an import that ends
   const stop = live((cards, queue) => { const now = movieIds(cards), more = (last = +ended(queue)) !== (seen ?? last);
     if (more || ids !== null && now !== ids) { if (more) seen = last; load(); } ids = now; });
-  load();
+  load(cache.movies?.radarr ? cache.movies : null);
   return () => {
     const opened = body.querySelector(`a[href="${CSS.escape(location.hash)}"]`);
-    savedShelf = { query: search.value, status: show.value, scroll: sc.scrollTop, href: opened?.hash };
+    cache.shelf = { query: search.value, status: show.value, scroll: sc.scrollTop, href: opened?.hash };
     stop();
   };
 }
@@ -111,7 +115,7 @@ function available({ search, status, waiting }, verb = status === 'imported' ? '
 function movie(root, m, u = m.setup) {  // u: the preferences shown, what was typed when the movie is drawn again
   const at = turn, imported = m.status === 'imported', top = best(m), retry = m.status !== 'downloading' && m.waiting;
   const disk = fullFile(m.file);
-  root.dataset.was = stands(m);
+  root.dataset.was = stands(m), root.dataset.prefs = JSON.stringify(m.setup);
   const ladders = [['', 'Default'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const act = (attr, cls, icon, label) => `<button class="btn ${cls}" type="button" ${attr}>${ic(icon)}${label}</button>`;
   const search = m.search ? `<button class="icon-btn" type="button" data-search aria-label="Search Again" title="Search Again">${ic('search')}</button>`
@@ -173,10 +177,12 @@ function open(root, tmdb, again, mine = turn, keep = again) {  // mine: the scre
   const now = mine === turn ? ++asked : -1;
   return Promise.all([api('/api/movies'), S ? Promise.resolve() : state().catch(() => {})]).then(([a]) => {
     if (mine !== turn || now !== asked || !root.isConnected) return;
+    cache.movies = a;
     const m = a.movies.find(x => x.tmdbId === +tmdb), form = root.querySelector('[data-setup]'), first = seen === null;
     seen = a.ended;
-    if (again && m && root.dataset.was === stands(m)) return;  // another movie's import: nothing here changed
-    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m, keep && form ? values(form) : m.setup)
+    const hold = typeof keep === 'function' ? keep() : keep;
+    if (again && m && root.dataset.was === stands(m) && (hold || root.dataset.prefs === JSON.stringify(m.setup))) { if (first && last > seen) open(root, tmdb, true); return; }
+    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m, hold && form ? values(form) : m.setup)
       : paint(root, failed('Movies', 'Can’t Find This Movie', 'Radarr doesn’t list it any more.'));
     if (first && last > seen) seen = last, open(root, tmdb, true);  // an import that ended as /api/movies answered, told by the stream first (#257)
   }, e => mine === turn && now === asked && !again && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
@@ -184,10 +190,13 @@ function open(root, tmdb, again, mine = turn, keep = again) {  // mine: the scre
 
 export function render(root, { tmdb }) {
   if (!tmdb) return shelf(root);
-  root.innerHTML = `<h1 class="sr" id="view-h">Movies</h1><div class="sk feature-sk" aria-hidden="true"></div>${skeleton(3)}`;
-  let ids = seen = null;  // ids: this movie's runs, as the shelf has them: a download that starts, ends or fails changes where it stands (#259)
+  const m = cache.movies?.radarr && cache.movies.movies.find(x => x.tmdbId === +tmdb);
+  if (m) movie(root, m);
+  else root.innerHTML = `<h1 class="sr" id="view-h">Movies</h1><div class="sk feature-sk" aria-hidden="true"></div>${skeleton(3)}`;
+  let ids = seen = null, dirty = false;
+  if (m) root.addEventListener('input', () => { dirty = true; }, { capture: true, once: true });
   last = 0;
-  open(root, tmdb);
+  open(root, tmdb, !!m, turn, () => dirty || !!root.querySelector('form:focus-within'));
   // that, or an import that ends after /api/movies answered: the movie shown as it stands now, without leaving (#257)
   return live((cards, queue) => { const now = movieIds(cards, tmdb), more = (last = +ended(queue)) !== (seen ?? last);
     if (more || ids !== null && now !== ids) { if (more) seen = last; open(root, tmdb, true); } ids = now; });

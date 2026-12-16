@@ -64,7 +64,9 @@ class EmbeddedCatalogue:
                 remote_info = await asyncio.to_thread(relay_pool.remote_services_info, remote, allowed)
                 return ServiceCatalogue(services=remote_info, load_errors=[])
 
-            catalogue = await asyncio.to_thread(service_catalogue_mod.service_catalogue, service_tags)
+            catalogue = service_catalogue_mod.cached_catalogue(service_tags)
+            if catalogue is None:
+                catalogue = await asyncio.to_thread(service_catalogue_mod.service_catalogue, service_tags)
             services_info: list[dict[str, Any]] = []
             for tag in service_tags:
                 service_data: dict[str, Any] = {**catalogue[tag]}

@@ -763,3 +763,18 @@ def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, t
     assert [i["path"] for i in server.sonarr.radarr_manual_imports] == [
         f"/radarr-dl/radarr-{FILM['tmdbId']}/The Long Harbor (2021)/film.mkv"
     ]
+
+
+def test_cached_movie_detail_revalidates_external_preference_changes(downstream, tmp_path, page: Page):
+    server = downstream({**with_radarr(tmp_path), "quality_ladders": [LADDER]})
+    server.sonarr.radarr = [FILM, ON_DISK]
+    server.log_in(page)
+    page.goto(f"{server.url}/#/movies")
+    expect(page.get_by_role("link", name=re.compile("^The Long Harbor"))).to_be_visible()
+    page.request.put(
+        f"{server.url}/api/movies/{FILM['tmdbId']}",
+        headers={"X-DownStream": "1"},
+        data={"ladder": "1080p"},
+    )
+    page.get_by_role("link", name=re.compile("^The Long Harbor")).click()
+    expect(page.get_by_label("Quality")).to_have_value("1080p")

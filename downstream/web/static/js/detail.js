@@ -1,25 +1,21 @@
-// One series (#451): its detail, its set-up (all a series not managed shows) and its episodes. Params: tvdb, and view
-// 'setup' or 'episodes'.
-import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, redraw, save, say, sheet, skeleton, state, svc,
+import { S, cache, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, redraw, save, say, sheet, skeleton, state, svc,
   turn, unmark, values, when } from 'app';
+import { untouched } from './forms.js';
 import { ask } from './profile-preview.js';
 import { aired, amb, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, upcoming, weekday } from './series.js';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, syncExplicitEmpty } from './options.js';
 import { availLine, fullFile, qualityName, seasonPills, seriesAvailability, serviceLogo, serviceLogos, upgradeDescription } from './availability.js';
 import { formatEpisodeSpans, openTrackPicker, parseRangeExpr } from './tracks.js';
-
 // Out: aired and its release time gone (aired 07:00 but out 09:30 is still next, not missing)
 const due = (tvdb, e) => aired(e) && !upcoming(release(tvdb, e.airDateUtc));
 const later = r => `${weekday(r.date)}${thisYear(r.date) ? '' : ` ${r.date.getFullYear()}`} · ${esc(r.time)}`;
-// What the service lists, from a check's titles ({key: "S01E02"}, and the season of a page of its own): "Seasons 1–3 · 24 episodes"
 function listed(titles) {
   const n = [...new Set(titles.map(t => t.page != null ? +t.page : +t.key?.match(/^S(\d+)/)?.[1]).filter(Number.isFinite))].sort((a, b) => a - b), last = n.at(-1);
   const seasons = !n.length ? '' : n.length === 1 ? `Season ${n[0]}` : n.every((x, i) => !i || x === n[i - 1] + 1) ? `Seasons ${n[0]}–${last}`
     : `Seasons ${n.slice(0, -1).join(', ')} and ${last}`;
   return [seasons, plural(titles.length, 'episode', 'episodes')].filter(Boolean).join(' · ');
 }
-// The server's words for what was refused, under what refused it; the next try takes them back first
 const unoops = after => after.parentElement.querySelector(':scope > .fnote.bad')?.remove();
 function oops(after, message, from) {
   unoops(after);
@@ -30,7 +26,6 @@ const skEps = (n, pick = '') => `<div class="eps" aria-hidden="true">${Array.fro
   <div><i class="sk" style="width:${70 - i * 9}%"></i><i class="sk" style="width:42%"></i></div><span></span></div>`).join('')}</div>
   <span class="sr" role="status">Loading episodes</span>`;
 const skHead = '<div class="sec" aria-hidden="true"><i class="sk"></i></div>';  // a heading still loading
-
 /* ---------- Its hero, and what each view shares ---------- */
 function hero(s, acts, back = ['#/series', 'Series']) {
   const meta = [esc(s.year), s.certification && `<span class="cert">${esc(s.certification)}</span>`, esc((s.genres || []).slice(0, 2).join(', ')),
@@ -42,7 +37,6 @@ function hero(s, acts, back = ['#/series', 'Series']) {
     <button class="more" type="button" aria-expanded="false" aria-controls="over">More</button>` : ''}
     ${acts == null ? '' : `<div class="acts" data-k="acts">${acts}</div>`}</div></div></section>`;
 }
-// More shows only while the overview is cut short; it opens it in place
 function more(root) {
   const p = root.querySelector('.over'), button = root.querySelector('.more');
   if (p?.scrollHeight <= p?.clientHeight) button.remove();
@@ -147,7 +141,6 @@ function replaceNote(listing, list) {
     : options.map((labels, i) => labels && `\n${code(list[i])} · ${labels}`).join('');
   return `${disk ? `\nOn disk: ${disk}` : ''}${summary}`;
 }
-// A download going on for an episode, or sent from this screen: what its row says instead of offering it
 const firstCards = list => { const m = new Map(); for (const c of list) if (!m.has(c.episodeId)) m.set(c.episodeId, c); return m; };
 function trail(e, cards, sent) {
   const c = cards.get(e.id);
@@ -192,9 +185,6 @@ const download = (asks, button, sent, done, fallbackRoot = null) => {
   };
   return button ? busy(button, 'Downloading', run) : run();
 };
-// A series' upgrades (GET /api/upgrades?tvdb=: its finds, and whether a check covered it) and the check going on (GET
-// /api/upgrades scan, which only the whole list gives); fn draws them. Read again every 1.5 s while a check runs, and after a
-// read that failed during one. The scan first: a check marks itself ended only once its finds are written (web.py scan_upgrades_in)
 function upgradesOf(root, s, fn, onLeave) {
   const q = home(s).sonarr ? `sonarr=${encodeURIComponent(home(s).sonarr)}` : '';
   let asked = 0, timer = 0, running = false;
@@ -204,11 +194,11 @@ function upgradesOf(root, s, fn, onLeave) {
     const mine = ++asked;
     clearTimeout(timer);
     if (!root.isConnected) return Promise.resolve();
-    return api(`/api/upgrades${q && `?${q}`}`).then(all => api(`/api/upgrades?tvdb=${s.tvdbId}${q && `&${q}`}`).then(U => [U, all])).then(([U, all]) => {
+    return api(`/api/upgrades${q && `?${q}`}`).then(all => api(`/api/upgrades?tvdb=${s.tvdbId}${q && `&${q}`}`).then(U => {
       if (mine !== asked || !root.isConnected) return;
       fn(U, all);
       if ((running = all.scan.running)) timer = setTimeout(read, 1500);
-    }, () => { if (running && mine === asked && root.isConnected) timer = setTimeout(read, 1500); });  // else nothing drawn of them
+    })).catch(() => { if (running && mine === asked && root.isConnected) timer = setTimeout(read, 1500); });  // else nothing drawn of them
   };
   return read;
 }
@@ -221,10 +211,9 @@ function noLadder(s, u) {
   return !!u.skip_upgrades || !pages(u).some(p => ladderOf(S.config, { ...p, ...own }));
 }
 let recheck = 0;  // a series saved from set-up after a check: its Detail checks it once, as now numbered
-// A save, then where it leads, unless the screen was left meanwhile; refused, the server's words under what was pressed
-const saved = (button, tvdb, edits, words, to, check = false) => busy(button, 'Saving', async () => {
+const saved = (button, tvdb, edits, words, to, check = false, base = S.config) => busy(button, 'Saving', async () => {
   unoops(button.parentElement);
-  const config = await save(S.config, `series:${tvdb}`, edits).catch(e => e);
+  const config = await save(base, `series:${tvdb}`, edits).catch(e => e);
   if (config instanceof Error) {
     oops(button.parentElement, config.message);
     return LATE;
@@ -236,9 +225,7 @@ const saved = (button, tvdb, edits, words, to, check = false) => busy(button, 'S
   if (location.hash === to) redraw();  // set up from its own address: drawn again
   else location.hash = to;
 });
-
 /* ---------- What holds its downloads (#498) ---------- */
-// The numbering a person keeps, as Set-Up says it
 function numbering(u) {
   const name = esc(svc(u.service)), moved = (what, n) => +n ? [`${what} moved by ${+n > 0 ? '+' : ''}${+n}`] : [];
   const hand = Object.keys(u.episode_map || {}).length;
@@ -253,7 +240,6 @@ const holdOf = (s, u) => (held(s, u) ? `<div class="group"><div class="banner">$
   <button class="cell go" type="button" data-keep>Keep Numbering</button><a class="cell go" href="#/series/${s.tvdbId}/setup"><span>Set Up Numbering</span>
   ${ic('chev', 'chev')}</a></div>` : '') + (unmonitored(s) ? `<div class="group"><div class="banner">${glyph('lg', 'pause')}<div><div class="t">Not Monitored in Sonarr</div>
   <div class="s">No episode of it downloads by itself until Sonarr monitors it.</div></div><span></span></div>${sonarrPage(s)}</div>` : '');  // both, when both hold it
-// Its page in the Sonarr its episodes come from: /series/<slug> (web.py series_entry)
 function sonarrPage(s) {
   const { sonarr } = home(s), o = S.config.settings;  // the main one's address in a browser first; the others have only one
   const raw = (sonarr ? o.sonarrs?.find(x => x.name === sonarr)?.url : o.sonarr_public_url || o.sonarr_url)?.trim() || '';
@@ -304,12 +290,10 @@ function remoteAsks(slot, s, services, waiting) {
   read();
   return () => { on = false; clearTimeout(timer); slot.removeEventListener('submit', submit); fill(slot, ''); };
 }
-
 /* ---------- Per-series GUI settings: Timing, Broadcast, Quality, Numbering, Options, Hide ---------- */
 const parseKV = text => Object.fromEntries(String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean)
   .map(l => { const i = l.search(/[:=]/); return i > 0 ? [l.slice(0, i).trim(), l.slice(i + 1).trim()] : null; }).filter(Boolean));
 const fmtKV = obj => Object.entries(obj || {}).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n');
-
 function protectSeriesSettings(d, form, saveChanges, dirty) {
   const from = location.hash;
   const position = () => window.navigation?.currentEntry?.index ?? history.state.index;
@@ -363,7 +347,6 @@ function protectSeriesSettings(d, form, saveChanges, dirty) {
   };
   return dismiss;
 }
-
 let settingsSeq = 0;
 async function seriesSettingsSheet(root, s, u, onSaved) {
   const seq = ++settingsSeq;
@@ -642,12 +625,12 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
     }
   });
 }
-
 /* ---------- Detail: Next + collapsed Seasons left; Service (+ Stop Managing) + Missing right ---------- */
 function detail(root, s, u, watch, onLeave) {
   const sent = new Set(), where = home(s), openSeasons = new Set();
   let h = S.health[s.tvdbId], eps = null, epMap = new Map(), err = '', cardMap = new Map(), asked = 0, U = null, all = null, scan = null, ours = false;
   let scanError = '';
+  const key = JSON.stringify([s.tvdbId, where, u]), snapshot = cache.detail?.key === key ? cache.detail : { key };
   const qt = qualityTracker(root, s, u, where, () => eps, () => draw());
   const missing = () => unmonitored(s) ? [] : (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && due(s.tvdbId, e));
   const idle = () => missing().filter(e => !trail(e, cardMap, sent));
@@ -723,8 +706,6 @@ function detail(root, s, u, watch, onLeave) {
       fill(el, seasonTrail(ep));
     });
   };
-  // Its upgrades beside Missing: the check going on with Stop, how many (opening Episodes), Check for Upgrades when never
-  // checked and it has a ladder, else nothing
   const up = () => {
     // this Sonarr's check of it: by name, or the one asked from here before it names a series
     if (scan?.running && scan.sonarr === where.sonarr && (scan.series === s.title || ours && !scan.series)) return `<span class="sec-acts">
@@ -762,11 +743,21 @@ function detail(root, s, u, watch, onLeave) {
     drawSeasons();
     refresh();
   };
+  const setEpisodes = answer => {
+    eps = answer;
+    epMap = new Map(answer.map(e => [e.id, e]));
+    qt.rebuild();
+  };
   const load = () => {
     const mine = ++asked;  // the latest read wins: an older list answered late is dropped
     err = '';
     draw();
-    episodesOf(s).then(answer => { if (mine === asked) eps = answer, epMap = new Map(answer.map(e => [e.id, e])), qt.rebuild(); }, e => mine === asked && (err = e.message))
+    episodesOf(s).then(answer => {
+      if (mine !== asked || !root.isConnected) return;
+      setEpisodes(answer);
+      snapshot.eps = answer;
+      cache.detail = snapshot;
+    }, e => { if (mine === asked) { err = e.message; eps = null; delete snapshot.eps; } })
       .then(() => { if (mine === asked && root.isConnected) { draw(); qt.auto(); } });
   };
   // A run that ended may have ended a failing streak: the failures are read again
@@ -784,6 +775,7 @@ function detail(root, s, u, watch, onLeave) {
     healthy();
     upgrades();  // a file replaced is no longer an upgrade
   });
+  if (snapshot.eps) setEpisodes(snapshot.eps);
   load();
   upgrades();
   root.addEventListener('click', async e => {
@@ -817,7 +809,6 @@ function detail(root, s, u, watch, onLeave) {
     }
     if (t?.matches('[data-ser-settings]')) seriesSettingsSheet(root, s, S.config.series[s.tvdbId] || u, redraw);
     if (t?.matches('[data-all]')) download([[idle().map(e => e.id), retry()]], t, sent, refresh);
-    // A check of this series alone, or Stop; refused (one is running), the server's words under Missing
     for (const [k, path] of [['upcheck', 'check'], ['upstop', 'stop']]) if (t?.matches(`[data-${k}]`)) busy(t, k === 'upcheck' ? 'Checking' : 'Stopping', async () => {
       scanError = '';
       unoops(t.closest('.sec'));
@@ -836,7 +827,7 @@ function detail(root, s, u, watch, onLeave) {
       const p = await api('/api/probe', ask).catch(e => e).finally(stop);
       if (!root.isConnected || myProbe !== probeSeq) return LATE;  // left or superseded since
       listing.innerHTML = p instanceof Error ? refused(p.message) : checked(p);
-      if (!(p instanceof Error)) qt.checked(p);
+      if (!(p instanceof Error)) { snapshot.probe = p; qt.checked(p); }
       say(p instanceof Error ? `Check Failed: ${p.message}` : listed(p.titles));
       return LATE;
     });
@@ -849,8 +840,10 @@ function detail(root, s, u, watch, onLeave) {
   let probeSeq = 0;
   if (recheck !== s.tvdbId) {
     const myProbe = ++probeSeq;
+    if ('probe' in snapshot) listing.innerHTML = checked(snapshot.probe);
     qt.readMainListing().then(p => {
       if (!root.isConnected || myProbe !== probeSeq) return '';
+      snapshot.probe = p;
       qt.loaded(p);
       return checked(p);
     }, e => myProbe === probeSeq ? refused(e.message) : '').then(html => { if (root.isConnected && myProbe === probeSeq && html) listing.innerHTML = html; });
@@ -859,7 +852,6 @@ function detail(root, s, u, watch, onLeave) {
     root.querySelector('[data-check]').click();
   }
 }
-
 /* ---------- Live availability across configured services (GET /api/series/{tvdb}/availability) ---------- */
 function seasonRange(nums) {
   const n = [...new Set(nums.map(Number).filter(x => x > 0))].sort((a, b) => a - b), runs = [];
@@ -925,7 +917,6 @@ function seasonPlan(A, st) {
     return `<div class="cell"><div class="t">${esc(range)}: ${esc(g.name)}${g.video ? ` · ${esc(g.video)}` : ''}</div></div>`;
   }).join('')}</div>`;
 }
-
 /* ---------- Set up a series in four steps: its service, its page there, what the service lists, then managing it ---------- */
 const URLISH = /^https?:\/\//i;
 const SRC_OWN = ['service', 'title', 'service_options', 'season_map', 'season_offset', 'season_offset_from',
@@ -935,6 +926,7 @@ const pickSrc = o => Object.fromEntries(SRC_OWN.filter(k => {
   return v != null && v !== '' && v !== false && (typeof v !== 'object' || Object.keys(v).length > 0);
 }).map(k => [k, structuredClone(o[k])]));
 function setUp(root, s, u) {
+  const base = S.config;
   const hadFallback = !u?.sources?.length && !!(u?.fallback?.service && u?.fallback?.title);
   const initSources = u?.sources?.length ? u.sources.map(x => structuredClone(x))
     : u?.service && u?.title ? [pickSrc(u), ...(hadFallback
@@ -1217,7 +1209,7 @@ function setUp(root, s, u) {
       if (!multi()) {
         const hour = st.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
         return saved(t, s.tvdbId, { service: st.service, title: st.title.trim(), ...numbered(), ...hour }, u ? 'Saved' : `Managing ${s.title}`,
-          `#/series/${s.tvdbId}`, true);
+          `#/series/${s.tvdbId}`, true, base);
       }
       const ordered = effectiveOrder(st.sources, st.priority), primary = ordered[0] || { service: st.service, title: st.title.trim() };
       const hour = primary.service !== u?.service ? { release_time: '', release_day: 0, release_zone: '' } : {};
@@ -1236,11 +1228,10 @@ function setUp(root, s, u) {
       const saveSources = cleanSrcs.length > 1 ? cleanSrcs : cleanSrcs.length === 1 && hasOwn ? [surv] : [];
       const edits = { service: surv.service, title: surv.title, ...topOwn, sources: saveSources, service_priority: st.priority,
         ...(hadFallback && st.srcDirty ? { fallback: null } : {}), ...num, ...hour };
-      saved(t, s.tvdbId, edits, u ? 'Saved' : `Managing ${s.title}`, `#/series/${s.tvdbId}`, true);
+      saved(t, s.tvdbId, edits, u ? 'Saved' : `Managing ${s.title}`, `#/series/${s.tvdbId}`, true, base);
     }
   });
 }
-
 /* ---------- Episodes: fast bulk selection, filtering, ranges, and optional Choose Tracks ---------- */
 // The selection bar follows the list, so Tab reaches it from the last episode; it is drawn beside the heading or at the foot
 const epPage = (tvdb, title = 'Series', list) => `<div class="eptop"><div class="navrow"><a class="back" href="#/series/${esc(tvdb)}">${ic('back')}${esc(title)}</a></div>
@@ -1657,13 +1648,31 @@ function episodes(root, s, u, watch, onLeave) {
 
 export function render(root, { tvdb, view }) {
   const stops = [], onLeave = fn => stops.push(fn), watch = fn => onLeave(liveRuns(fn)), seen = S?.series.find(s => s.tvdbId === +tvdb), mine = turn;
-  root.innerHTML = view === 'episodes' ? epPage(tvdb, seen?.title, `<div class="eplist">${skHead}${skEps(6, '<span></span>')}</div>`)
-    : `${seen ? hero(seen, '') : '<h1 class="sr" id="view-h">Series</h1><div class="sk feature-sk" aria-hidden="true"></div>'}${skHead}${skeleton(3)}`;
+  const stop = () => stops.splice(0).forEach(fn => fn());
+  const show = (s, target = root) => {
+    const u = S.config.series[tvdb];
+    (!u || view === 'setup' ? setUp : view === 'episodes' ? episodes : detail)(target, s, u, watch, onLeave);
+  };
+  const inputs = s => JSON.stringify([s, S.config.series[tvdb], S.config.settings, S.config.service_defaults]);
+  const clean = untouched(root), before = seen && inputs(seen);
+  const replace = (html, series) => {
+    if (mine !== turn || !root.isConnected) return;
+    stop();
+    const next = root.cloneNode(), focused = root.contains(document.activeElement);
+    root.replaceWith(next);
+    if (series) show(series, next);
+    else next.innerHTML = html;
+    if (focused) Object.assign(next.querySelector('h1'), { tabIndex: -1 }).focus();
+  };
+  if (view === 'episodes' || !seen) root.innerHTML = view === 'episodes' ? epPage(tvdb, seen?.title, `<div class="eplist">${skHead}${skEps(6, '<span></span>')}</div>`)
+    : `<h1 class="sr" id="view-h">Series</h1><div class="sk feature-sk" aria-hidden="true"></div>${skHead}${skeleton(3)}`;
+  if (seen) show(seen);
   state().then(() => {
-    const s = S.series.find(s => s.tvdbId === +tvdb), u = s && S.config.series[tvdb];
-    if (!root.isConnected) return;
-    if (!s) return mine === turn && paint(root, failed('Series', 'Can’t Find This Series', 'Sonarr doesn’t list it any more.'));
-    (!u || view === 'setup' ? setUp : view === 'episodes' ? episodes : detail)(root, s, u, watch, onLeave);
-  }, e => mine === turn && paint(root, loadFailed(e)));
-  return () => stops.forEach(stop => stop());
+    if (!root.isConnected || !S) return;
+    const s = S.series.find(s => s.tvdbId === +tvdb);
+    if (!s) return seen && !clean() ? say('Sonarr doesn’t list this series any more.') : replace(failed('Series', 'Can’t Find This Series', 'Sonarr doesn’t list it any more.'));
+    if (!seen) show(s);
+    else if (clean() && before !== inputs(s)) replace('', s);
+  }, e => { if (seen && !clean()) say(e.message); else replace(loadFailed(e)); });
+  return stop;
 }

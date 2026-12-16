@@ -1,9 +1,7 @@
-
-const app = document.getElementById('app'), announcer = document.getElementById('live'), keyboard = () => app.matches('.kbd');
+const app = document.getElementById('app'), announcer = document.getElementById('live'), keyboard = () => !pointer;
 const NO_ANSWER = 'DownStream stopped answering. Check that it is running, then try again.';
 const NOT_LOADED = 'This screen didn’t load. Try again.';
 export const LATE = Symbol('late');
-
 const SECTIONS = [['#/series', 'Series', 'series'], ['#/movies', 'Movies', 'play'], ['#/schedule', 'Schedule', 'cal'], ['#/downloads', 'Downloads', 'down',
   [['#/downloads/catchup', 'Catch-Up', 'catchup'], ['#/downloads/upgrades', 'Upgrades', 'up'], ['#/downloads/languages', 'Languages', 'lang'],
   ['#/downloads/stats', 'Stats', 'stats']]],
@@ -31,13 +29,11 @@ const ROUTES = [
   [/^#\/settings\/notifications$/, 'Notifications', 'notifications.js', 'notifications.css'],
   [/^#\/inbox$/, 'Inbox', 'inbox.js', 'inbox.css'],
 ];
-
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 export const ic = (name, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 export const glyph = (cls, icon) => `<span class="glyph ${cls}" aria-hidden="true">${ic(icon)}</span>`;
 export const img = (src, alt = '', attrs = '') => /^(?:https?:\/\/|\/(?![/\\]))/i.test(src || '') ? `<img src="${esc(src)}" alt="${esc(alt)}"${attrs && ` ${attrs}`}>` : '';
 export const epLine = (sxxeyy, title) => [sxxeyy, title && title !== 'TBA' ? title : ''].filter(Boolean).map(esc).join(' · ');
-export const connected = a => `Connected · ${a.version ? a.version.split('.').slice(0, 3).join('.') : `${a.services} service${a.services === 1 ? '' : 's'}`}`;
 export const activation = msg => ({ text: msg.replace(/\n(?:Open: https?:\/\/\S+|Code: \S+)$/gm, ''),
   url: (msg.match(/^Open: (https?:\/\/\S+)$/m) || [])[1], code: (msg.match(/^Code: (\S+)$/m) || [])[1] });
 export const goRow = (href, label, trail = '', attrs = '') => `<a class="cell go" href="${href}" ${attrs}><span>${esc(label)}</span>
@@ -61,19 +57,6 @@ export const time = at => new Date(at).toLocaleTimeString('en-AU', { hour: '2-di
 export const when = at => day(at) === day(Date.now()) ? time(at) : day(at);
 const LANGUAGES = new Intl.DisplayNames(['en'], { type: 'language' });
 export const language = code => { try { return code === 'orig' ? 'Original' : LANGUAGES.of(code); } catch { return code; } };
-export async function chosen(input) {
-  const picked = input.files[0];
-  if (!picked) return null;
-  try {
-    return { name: picked.name, size: picked.size, text: await picked.text() };
-  } catch {
-    throw new Error('This file can’t be read');
-  }
-}
-export async function copy(text) {
-  await navigator.clipboard.writeText(text);
-  say('Copied');
-}
 const primary = label => `<button class="btn primary block lg">${label}</button>`;
 const LOGO = '<span class="wordmark" role="img" aria-label="DownStream"></span>';
 function seat() {
@@ -91,7 +74,6 @@ export const skeleton = (rows = 3) => `<div class="group" aria-hidden="true">${
   '<div class="cell"><div><i class="sk"></i><i class="sk"></i></div><i class="sk"></i></div>'.repeat(rows)}</div>`;
 export const values = form => Object.fromEntries(new FormData(form));
 const off = b => b?.ariaDisabled === 'true' || b?.ariaBusy === 'true';
-
 export async function busy(button, label, work) {
   if (off(button)) return;
   const { innerHTML, ariaLabel } = button;
@@ -106,10 +88,8 @@ export async function busy(button, label, work) {
     }
   }
 }
-
 let shown = '';
 const failure = (message, status) => Object.assign(new Error(message), { status });
-
 export async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
   const headers = { 'X-DownStream': '1', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
   let r, text;
@@ -132,13 +112,14 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
   }
 }
 
-export let S = null;
+export let S = null, cache = {};
 let asked = 0, got = 0, signed = 0, savedAt = 0, movies = false;
 export function state() {
   const mine = ++asked;
   return api('/api/state').then(answer => {
     if (mine < got) return;
     if (mine <= signed) answer.authentication = S.authentication;
+    if (mine <= cache.savedAt) answer.config = cache.config;
     S = answer;
     got = mine;
     nav(mine > savedAt ? !!S.config?.settings?.radarr_url : movies);
@@ -146,9 +127,8 @@ export function state() {
 }
 export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, nav(); }
 export const svc = tag => S?.service_names[tag] || tag;
-
 export function save(config, unit, edits, extra = {}) {
-  const units = typeof unit === 'string' ? { [unit]: edits } : unit, body = { changed: Object.keys(units), base: config.versions, ...extra };
+  const session = cache, units = typeof unit === 'string' ? { [unit]: edits } : unit, body = { changed: Object.keys(units), base: config.versions, ...extra };
   for (const [name, changes] of Object.entries(units)) {
     const [section, tvdb] = name.split(':');
     const replace = !tvdb && section === 'defaults';
@@ -156,9 +136,16 @@ export function save(config, unit, edits, extra = {}) {
     if (tvdb) (body.series ??= {})[tvdb] = value;
     else body[section] = value;
   }
-  return api('/api/ui/config', body, 'PUT');
+  return api('/api/ui/config', body, 'PUT').then(config => {
+    session.savedAt = asked;
+    session.config = config;
+    const last = session.settings;
+    if (last) session.settings = { ...last, saved: { ...last.saved, config } };
+    return config;
+  });
 }
 
+export const afterPaint = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve)));
 const focusOn = el => {
   if (!el) return;
   if (el.matches('h1')) el.tabIndex = -1;
@@ -177,7 +164,6 @@ export function unmark(el) {
   el.removeAttribute('aria-describedby');
   el.closest('.fcell')?.querySelector('.fnote.bad')?.remove();
 }
-
 function auth(title, body, { submit, act, input } = {}, at = '') {
   show(changed => {
     wear(null);
@@ -202,7 +188,6 @@ function auth(title, body, { submit, act, input } = {}, at = '') {
     if (wrong?.type === 'password') wrong.select();
   });
 }
-
 function modal(kind, title) {
   let d = app.querySelector(`:scope > dialog.${kind}`);
   if (!d) {
@@ -269,28 +254,9 @@ export function confirmed(title, action, text = '', danger = true) {
   return new Promise(resolve => d.addEventListener('close', () => resolve(d.returnValue === 'yes'), { once: true }));
 }
 
-export function withPassword(title, action, work, before = '') {
-  const ask = (value = '', err = '') => {
-    const d = sheet(title, `${before}<div class="group">${field('password', 'Password', { type: 'password', value, err,
-      attrs: 'autocomplete="current-password"' })}</div><div class="stack">${primary(esc(action))}</div>`, {
-      submit: async form => {
-        const typed = form.password.value;
-        try { await work(typed); } catch (e) { if (e.status !== 403) throw e; ask(typed, e.message); }
-      } });
-    const pw = d.querySelector('[name="password"]'), go = d.querySelector('.primary'), check = () => go.ariaDisabled = !pw.value;
-    pw.oninput = check;
-    d.addEventListener('close', () => pw.remove(), { once: true });
-    check();
-    if (err) pw.select();
-    return d;
-  };
-  return ask();
-}
-
 export const banner = (cls, icon, title, text = '', action = '') => `<div class="group callout" role="${cls === 'bad' ? 'alert' : 'status'}" tabindex="-1">
   <div class="banner">${glyph(`${cls} lg`, icon)}<div><div class="t">${title}</div>${text ? `<div class="s">${text}</div>` : ''}</div>${action || '<span></span>'}</div></div>`;
 export const size = bytes => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
-
 let stream = null, runs = null, queue = '', retries = 0, retryT = 0;
 const watchers = new Set();
 export function live(fn) {
@@ -298,6 +264,7 @@ export function live(fn) {
   if (runs) fn(runs, queue);
   return () => watchers.delete(fn);
 }
+
 function stopStream() { clearTimeout(retryT); retryT = 0; stream?.close(); stream = null; }
 function watch() {
   if (shown !== 'app' || document.hidden) return;
@@ -330,7 +297,6 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) return stopStream();
   retries = 0; if (!stream) watch(); ask();
 });
-
 let busyNow = null, asking = null, again = false, askedAt = 0;
 export function ask() {
   askedAt = Date.now();
@@ -347,19 +313,19 @@ export function nav(next = movies, { saved } = {}) {
     '#/services': Object.entries(S?.authentication || {}).filter(([t, a]) => a.needs_user_action && used.has(t)).length, '#/inbox': b?.unread,
     '#/downloads/languages': b?.audio_questions };
   const plain = { '#/series': S?.series?.length, '#/downloads': b && b.running + b.queued };
-  for (const link of app.querySelectorAll(':is(.side, .tabbar, .mbar) a')) {
+  for (const link of app.querySelectorAll(navLinks)) {
+    const href = link.hash, name = link.querySelector('span').textContent, w = need[href], n = !w && link.closest('.side') && plain[href];
+    const hidden = href === '#/movies' && !next, label = w ? href === INBOX[0] ? `${name}, ${w} unread` : needing(name, w) : n ? `${name}, ${n}` : null;
+    if (link.hidden !== hidden) link.hidden = hidden;
+    if (link.ariaLabel === label) continue;
+    link.ariaLabel = label;
     link.querySelector('.dot, .n')?.remove();
-    const href = link.hash, name = link.textContent.trim(), w = need[href], n = !w && link.closest('.side') && plain[href];
-    link.hidden = href === '#/movies' && !next;
-    if (w || n) link.setAttribute('aria-label', w ? href === INBOX[0] ? `${name}, ${w} unread` : needing(name, w) : `${name}, ${n}`);
-    else link.removeAttribute('aria-label');
     link.insertAdjacentHTML('beforeend', w ? badge(w) : n ? `<span class="n num" aria-hidden="true"> ${n}</span>` : '');
   }
   if (next !== movies) revealCurrentPlace();
   movies = next;
 }
-
-let syncing = false, synced = false, syncPosting = false, syncTimer = 0, syncSeq = 0, syncPollTimer = 0;
+let checking, syncing = false, synced = false, syncPosting = false, syncTimer = 0, syncSeq = 0, syncPollTimer = 0;
 export let syncErr = '';
 export const isSyncing = () => syncing;
 const syncListeners = new Set();
@@ -380,7 +346,8 @@ function paintSync() {
   }
   syncListeners.forEach(fn => fn({ syncing, synced, err: syncErr }));
 }
-export function applySyncLog(log, seq = syncSeq) {
+
+function applySyncLog(log, seq) {
   if (seq < syncSeq || syncPosting || syncing === !!log.running) return;
   if (syncing) {
     synced = true;
@@ -393,8 +360,10 @@ export function applySyncLog(log, seq = syncSeq) {
   paintSync();
 }
 export function checkSync() {
+  if (checking) return checking;
   const mine = ++syncSeq;
-  return api('/api/log').then(log => { if (shown === 'app') applySyncLog(log, mine); }, () => {});
+  return checking = api('/api/log').then(log => { if (shown === 'app') applySyncLog(log, mine); }, () => {})
+    .finally(() => { if (mine === syncSeq) checking = null; });
 }
 async function triggerSync() {
   if (syncPosting || syncing) return;
@@ -410,6 +379,7 @@ async function triggerSync() {
   syncPosting = false;
   syncing = !error;
   const mine = ++syncSeq;
+  checking = null;
   const log = await api('/api/log').catch(() => null);
   if (shown !== 'app') return;
   if (log) applySyncLog(log, mine);
@@ -436,16 +406,31 @@ if (!window.navigation) {
 }
 export const guard = (fn, reset = null) => { guarded = fn; onReset = reset; };
 export const redraw = () => shown === 'app' && route();
-
+const navLinks = ':is(.side, .tabbar, .mbar) a';
 function shell(hash) {
+  const old = app.querySelector('main.main');
+  if (old) {
+    old.replaceWith(Object.assign(document.createElement('main'), { id: 'main', className: 'main' }));
+    app.querySelector('.scroll').scrollTop = 0;
+    app.querySelectorAll(':scope > dialog').forEach(d => d.remove());
+  } else app.innerHTML = layout();
   const within = ([h]) => hash === h || hash.startsWith(`${h}/`) || hash.startsWith(`${h}?`), tab = [...SECTIONS, INBOX].find(within), here = tab?.[3]?.find(within) || tab;
-  const link = (place, at) => `<a href="${place[0]}" ${place === at ? 'aria-current="page"' : ''}>${ic(place[2])}<span>${place[1]}</span></a>`;
-  const side = [...SECTIONS, INBOX].map(s => link(s, here) + (s[3] ? `<div class="kids" role="group" aria-label="${s[1]}">${
-    s[3].map(k => link(k, here)).join('')}</div>` : '')).join('');
-  const tabs = SECTIONS.map(s => link(s, tab)).join('');
+  for (const a of app.querySelectorAll(navLinks)) {
+    const current = a.hash === (a.closest('.side') ? here : tab)?.[0] ? 'page' : null;
+    if (a.ariaCurrent !== current) a.ariaCurrent = current;
+  }
+  if (!old) nav();
+  revealCurrentPlace();
+}
+
+function layout() {
+  const link = ([href, name, icon]) => `<a href="${href}">${ic(icon)}<span>${name}</span></a>`;
+  const side = [...SECTIONS, INBOX].map(s => link(s) + (s[3] ? `<div class="kids" role="group" aria-label="${s[1]}">${
+    s[3].map(link).join('')}</div>` : '')).join('');
+  const tabs = SECTIONS.map(link).join('');
   return `<nav class="side material" aria-label="DownStream"><div class="brand" aria-hidden="true">${LOGO}</div>${side}
     <div class="side-foot">${syncMarkup('block')}</div></nav><div class="scroll"><header class="mbar narrow-only"><span class="mbrand" aria-hidden="true">${LOGO}</span>
-    <span class="acts"><a class="icon-btn" href="${INBOX[0]}" ${tab === INBOX ? 'aria-current="page"' : ''}>${ic(INBOX[2])}<span class="sr">Inbox</span></a>
+    <span class="acts"><a class="icon-btn" href="${INBOX[0]}">${ic(INBOX[2])}<span class="sr">Inbox</span></a>
     ${syncMarkup('sm')}</span></header><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${tabs}</nav>`;
 }
 
@@ -458,7 +443,6 @@ function revealCurrentPlace() {
   else if (box.bottom > bottom) side.scrollTop += Math.ceil(box.bottom - bottom);
 }
 addEventListener('resize', revealCurrentPlace);
-
 export function paint(root, html) {
   const focused = root.contains(document.activeElement);
   root.innerHTML = html;
@@ -467,8 +451,7 @@ export function paint(root, html) {
 export const failed = (label, title, message) => `<div class="titlebar"><h1 class="large" id="view-h">${esc(label)}</h1></div>${empty('alert', title, message,
   `<button class="btn primary" type="button" data-reload>Try Again</button>${label === 'Settings'
     ? '<button class="btn" type="button" data-signout>Sign Out</button>' : ''}`, true)}`;
-
-const actions = ['actions.css'];
+const screens = new Map(), actions = ['actions.css'];
 const DEPS = { 'movies.css': ['series.css', 'detail.css'], 'detail.css': actions, 'downloads.css': actions,
   'catchup.css': actions, 'languages.css': actions, 'upgrades.css': actions }, stylesheets = new Map();
 const styleNames = n => n ? [...(DEPS[n] || []), n] : [];
@@ -484,9 +467,8 @@ function loadStyle(name) {
   }
   return stylesheets.get(name).ready;
 }
-const styles = n => { const l = styleNames(n); return l.length ? Promise.all(l.map(loadStyle)) : null; };
-const wear = n => { const on = new Set(styleNames(n)); stylesheets.forEach((l, k) => { l.media = on.has(k) ? 'all' : 'not all'; }); };
-
+const styles = n => Promise.all(styleNames(n).map(loadStyle));
+const wear = n => { const on = new Set(styleNames(n)); stylesheets.forEach((l, k) => { if (on.has(k) !== (l.media === 'all')) l.media = on.has(k) ? 'all' : 'not all'; }); };
 async function route(kbd = keyboard()) {
   const found = ROUTES.find(([pattern]) => pattern.test(location.hash));
   if (!found) {
@@ -495,11 +477,13 @@ async function route(kbd = keyboard()) {
   }
   const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
   syncErr = '';
-  ask();
-  checkSync();
-  let screen, worn = style;
-  try {
+  const badges = () => { if (mine === turn) { ask(); if (file !== 'downloads.js') checkSync(); } };
+  if (screens.has(file)) afterPaint().then(badges);
+  else badges();
+  let screen = screens.get(file), worn = style;
+  if (!screen) try {
     [screen] = await Promise.all([import(`./${file}`), styles(style)]);
+    screens.set(file, screen);
   } catch {
     const session = await api('/api/session').catch(e => ({ error: e.message }));
     if (mine !== turn || shown !== 'app') return;
@@ -513,12 +497,8 @@ async function route(kbd = keyboard()) {
   show(changed => {
     if (mine !== turn) return;
     place = hash;
+    shell(hash);
     wear(worn);
-    const sideTop = app.querySelector('.side')?.scrollTop ?? 0;
-    app.innerHTML = shell(hash);
-    nav();
-    app.querySelector('.side').scrollTop = sideTop;
-    revealCurrentPlace();
     document.title = `${label} – DownStream`;
     const main = app.querySelector('main');
     try {
@@ -528,7 +508,7 @@ async function route(kbd = keyboard()) {
       main.innerHTML = failed(label, `Can’t Load ${label}`, NOT_LOADED);
     }
     if (changed) focusOn(main.querySelector('h1'));
-    if (!asked) state().catch(() => {});
+    if (!S && asked === got) state().catch(() => {});
   }, kbd);
 }
 
@@ -540,7 +520,6 @@ function enter() {
   syncPollTimer = setInterval(() => shown === 'app' && syncing && checkSync(), 3000);
   route();
 }
-
 async function signOut(button) {
   const mine = turn;
   await busy(button, 'Signing out', async () => {
@@ -563,9 +542,9 @@ async function signOut(button) {
     signIn('', '', note);
   });
 }
-
-addEventListener('keydown', () => app.classList.add('kbd'), true);
-addEventListener('pointerdown', () => app.classList.remove('kbd'), true);
+let pointer = false;
+addEventListener('keydown', () => { pointer = false; app.classList.add('kbd'); }, true);
+addEventListener('pointerdown', () => { pointer = true; app.classList.remove('kbd'); }, true);
 for (const type of ['pointerdown', 'pointerup', 'pointercancel']) app.addEventListener(type, e => {
   if (e.pointerType === 'touch' && e.isPrimary) e.target.closest('.tile')?.classList.toggle('pressed', type === 'pointerdown');
 });
@@ -591,7 +570,6 @@ addEventListener('hashchange', async () => {
   }
   route(kbd);
 });
-
 function signIn(err = '', password = '', note) {
   shown = 'signin';
   place = '';
@@ -603,7 +581,11 @@ function signIn(err = '', password = '', note) {
   leave = () => {};
   stopStream();
   retries = 0;
-  runs = busyNow = asking = null;
+  S = runs = busyNow = asking = checking = null;
+  cache = {};
+  syncSeq++;
+  got = ++asked;
+  movies = false;
   clearInterval(syncPollTimer);
   watchers.clear();
   auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',

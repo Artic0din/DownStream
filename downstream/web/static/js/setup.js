@@ -1,5 +1,6 @@
 /* First-run set-up: the setup code, a password, Sonarr, Downloader; or a backup restored. Loaded only while unconfigured. */
-import { api, busy, chosen, connected, day, esc, field, glyph, ic, LATE, say, values } from 'app';
+import { api, busy, day, esc, field, glyph, ic, LATE, say, values } from 'app';
+import { chosen, connected } from './forms.js';
 
 const ADDRESS = /^https?:\/\/[^\s/]+(\/\S*)?$/i;  // as the server checks its URLs
 const SONARR = ['sonarr_url', 'sonarr_api_key', 'sonarr_downloads'];

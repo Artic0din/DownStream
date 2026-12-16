@@ -1,5 +1,6 @@
 // Downloader: its version, jobs, upkeep, log, tools and features (GET /api/status?full=1); view "yaml", its downstream.yaml
-import { LATE, S, api, banner, busy, confirmed, empty, esc, failed, field, glyph, ic, paint, say, sheet, size, skeleton, state, svc, time, when, withPassword } from 'app';
+import { LATE, S, api, banner, busy, confirmed, empty, esc, failed, field, glyph, ic, paint, say, sheet, size, skeleton, state, svc, time, when } from 'app';
+import { withPassword } from './forms.js';
 
 const back = (href, label) => `<div class="navrow"><a class="back" href="${href}">${ic('back')}${label}</a></div>`;
 const head = (title, acts = '') => `<div class="titlebar pg"><h1 class="large" id="view-h">${title}</h1>${acts && `<div class="tb-acts">${acts}</div>`}</div>`;

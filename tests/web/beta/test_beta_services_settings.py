@@ -1955,3 +1955,29 @@ def test_leaving_settings_with_proxy_auth_asks_password_and_error_keeps_anchor(d
     page.get_by_role("main").get_by_role("link", name=re.compile(r"^Connections\b")).click()
     expect(page.get_by_role("region", name="Sonarr").get_by_label("URL")).to_have_value(SONARR_URL)
     expect(page.get_by_role("button", name="Save")).to_be_disabled()
+
+
+def test_cached_settings_keep_the_shell_and_edits_during_refresh(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings")
+    connections = page.get_by_role("main").get_by_role("link", name=re.compile(r"^Connections\b"))
+    expect(connections).to_be_visible()
+    shell = page.evaluate_handle("() => [...document.querySelectorAll('.side, .mbar, .tabbar, .scroll')]")
+    main = page.locator("main").element_handle()
+    held = []
+    page.route("**/api/ui/config", lambda route: held.append(route), times=1)
+    with page.expect_request("**/api/ui/config"):
+        connections.click()
+    route = held_one(page, held)
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    cache.fill("/srv/mine")
+    assert page.evaluate("nodes => nodes.length === 4 && nodes.every(node => node.isConnected)", shell)
+    assert not main.evaluate("element => element.isConnected")
+    answer = route.fetch().json()
+    answer["config"]["settings"]["cache_dir"] = "/srv/elsewhere"
+    with page.expect_response("**/api/ui/config"):
+        route.fulfill(json=answer)
+    page.wait_for_function(
+        "async () => (await import('app')).cache.settings.saved.config.settings.cache_dir === '/srv/elsewhere'"
+    )
+    expect(cache).to_have_value("/srv/mine")
+    expect(cache).to_be_focused()

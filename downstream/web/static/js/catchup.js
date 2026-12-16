@@ -3,7 +3,6 @@
 import { S, api, busy, day, empty, esc, failed, glyph, ic, img, LATE, paint, say, skeleton, state } from 'app';
 import { ask } from './profile-preview.js';
 import { amb, fill, liveRuns, plural } from './series.js';
-
 const DAYS = [['', 'All Time'], ['7', 'Last 7 Days'], ['30', 'Last 30 Days'], ['90', 'Last 90 Days']];
 const back = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
 const bar = `<div class="selbar material" role="toolbar" aria-label="Selection"><span data-count role="status">Select Episodes</span>
@@ -46,9 +45,8 @@ export function render(root) {
   // What is downloading or queued already is not offered again; nothing to pick, and the selection goes with the rows
   const offered = () => items?.filter(e => !sent.has(e.episodeId) && !going.has(e.episodeId));
   const draw = () => {
-    const shown = offered(), cards = new Map();
-    for (const id of sel) if (shown && !shown.some(e => e.episodeId === id)) sel.delete(id);
-    shown?.forEach(e => cards.set(e.tvdbId, [...cards.get(e.tvdbId) || [], e]));
+    const shown = offered(), cards = Map.groupBy(shown || [], e => e.tvdbId), ids = new Set(shown?.map(e => e.episodeId));
+    for (const id of sel) if (shown && !ids.has(id)) sel.delete(id);
     fill(at('bar'), !shown || shown.length || seen ? bar : '');
     fill(at('note'), refusal ? `<div class="group callout"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Queued</div>
       <div class="s">${esc(refusal)}</div></div><span></span></div></div>` : '');
@@ -63,7 +61,7 @@ export function render(root) {
     const mine = ++asked;
     stale = false;
     if (!quiet) items = null, refusal = '', filter.disabled = true, draw();
-    api(`/api/missing${days ? `?days=${days}` : ''}`).then(answer => {
+    Promise.all([api(`/api/missing${days ? `?days=${days}` : ''}`), S || state().catch(() => {})]).then(([answer]) => {
       if (mine !== asked || !root.isConnected) return;
       if (stale) return load(told, true, focused);  // a run ended while it was read: what Sonarr said may be older than it
       items = answer.items, filter.disabled = false;
@@ -132,6 +130,6 @@ export function render(root) {
       return LATE;
     });
   });
-  (S ? Promise.resolve() : state().catch(() => {})).then(() => root.isConnected && load());  // the series' art, from /api/state
+  load();
   return () => { stop(); clearTimeout(checking); checking = 0; };
 }

@@ -25,8 +25,10 @@ then) checked again.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -88,7 +90,7 @@ def movie_entries(config: dict) -> dict[int, dict]:
     entries = {}
     for tmdb, entry in (config.get("movies") or {}).items():
         with contextlib.suppress(TypeError, ValueError):
-            if isinstance(entry, dict) and not isinstance(tmdb, bool) and int(tmdb) > 0:
+            if isinstance(entry, Mapping) and not isinstance(tmdb, bool) and int(tmdb) > 0:
                 entries[int(tmdb)] = entry
     return entries
 
@@ -115,6 +117,7 @@ def ladder_fingerprint(ladder: dict | None, config: dict | None = None) -> str:
             sorted(priority.items(), key=lambda kv: kv[1]),
         ],
         sort_keys=True,
+        default=dict,  # frozen mappings in the read-only listing snapshot
     )
     return hashlib.sha1(raw.encode(), usedforsecurity=False).hexdigest()[:12]
 
@@ -149,8 +152,24 @@ def state_path(coord) -> Path:
 
 
 def read_state(coord, strict: bool = False) -> dict:
-    state = read_json(state_path(coord), {}, strict, invalid_raises=strict)
-    return state if isinstance(state, dict) else {}
+    """Non-strict readers share a read-only snapshot. Writers always parse their own copy."""
+    path = state_path(coord)
+    if strict:
+        state = read_json(path, {}, True, invalid_raises=True)
+        return state if isinstance(state, dict) else {}
+    try:
+        stamp = file_stamp(path)
+    except OSError:
+        coord._movies_cache = None
+        return {}
+    cached = coord._movies_cache
+    if cached is not None and cached[0] == path and cached[1] == stamp:
+        return cached[2]
+    state = read_json(path, None)
+    if not isinstance(state, dict):
+        return {}
+    coord._movies_cache = (path, stamp, state)
+    return state
 
 
 def change_state(coord, tmdb: int, **fields) -> None:
@@ -160,6 +179,7 @@ def change_state(coord, tmdb: int, **fields) -> None:
         own = {**(state.get(str(tmdb)) or {}), **fields}
         state[str(tmdb)] = {k: v for k, v in own.items() if v is not None}
         write_atomic(state_path(coord), json.dumps(state))
+        coord._movies_cache = None
 
 
 def _latest_search(report: dict) -> float:
@@ -183,12 +203,22 @@ def save_search_reports(coord, reports: dict[str, dict], *, snapshot_at: float) 
             changed = True
         if changed:
             write_atomic(state_path(coord), json.dumps(state))
+            coord._movies_cache = None
 
 
 # ---- The services searched ----
 
 
-def configured_services(config: dict, coord) -> list[str]:
+@dataclass(frozen=True)
+class ServiceInputs:
+    """One recheck request's service discovery, with the durable login evidence movies use."""
+
+    tv: dict
+    validated_services: set[str]
+    cookie_folder: str | None
+
+
+def configured_services(config: Mapping, coord, *, shared: ServiceInputs | None = None) -> list[str]:
     """The services a movie is searched on: those set up here, wherever they play (a VPN or a worker may take them
     there), and those open to anyone in the settings' country. Worker-routed services are checked inside the bounded
     parallel search so an unreachable worker never stalls unrelated services."""
@@ -196,18 +226,34 @@ def configured_services(config: dict, coord) -> list[str]:
         engine = coord.engine
         settings = coord.settings()
         country = str(settings.get("country") or "AU").upper()
-        cookie_files = eligibility.read_cookie_files(engine, settings.get("cookies_dir"))
-        auth_profiles = eligibility.read_auth_profiles(engine)
-        validated = eligibility.validated_observed_services(
-            sonarr_sync.read_authentication_observations(),
-            sonarr_sync.read_authentication_clears(),
-            all_services_key=sonarr_sync.ALL_SERVICES,
-        )
+        if shared is None:
+            cookie_files = eligibility.read_cookie_files(engine, settings.get("cookies_dir"))
+            auth_profiles = eligibility.read_auth_profiles(engine)
+            validated = eligibility.validated_observed_services(
+                sonarr_sync.read_authentication_observations(),
+                sonarr_sync.read_authentication_clears(),
+                all_services_key=sonarr_sync.ALL_SERVICES,
+            )
+            services = engine.catalogue.list_services().services
+            used = None
+        else:
+            context, validated = shared.tv, shared.validated_services
+            services, auth_profiles = context["all_services"], context["auth_profiles"]
+            used, cookie_files = context["used_services"], context["cookie_files"]
+            if settings.get("downloader_config_dir") and not settings.get("cookies_dir"):
+                # The TV cookie path may be overridden by a separate downstream.yaml.
+                try:
+                    folder = engine.system.paths().cookies
+                    if str(folder) != shared.cookie_folder:
+                        cookie_files = eligibility.read_cookie_files(engine, folder)
+                except (EngineError, OSError):
+                    cookie_files = {}
         selected = eligibility.eligible_services(
-            engine.catalogue.list_services().services,
+            services,
             config=config,
             cookie_files=cookie_files,
             auth_profiles=auth_profiles,
+            used_services=used,
             validated_services=validated,
             country=country,
             include_worker_routed=True,
@@ -1351,6 +1397,7 @@ def where(
     job_failed: tuple[float, str] | None = None,
     *,
     url: str = "",
+    has_waiting: bool | None = None,
 ) -> tuple[str, str]:
     """(status, why): imported, downloading (or handed to Radarr), else missing; why, the last thing that went wrong,
     while it still counts: a file an import failed on waits for a Retry, not a download, and so does a download that
@@ -1364,7 +1411,8 @@ def where(
     replace_at = float(replace.get("at") or 0) if replace else 0.0
     imported_at = float((own.get("imported") or {}).get("at") or 0)
     active_pending = _active_pending(own, movie, norm_url)
-    has_waiting = bool(waiting(tmdb, downloads))
+    if has_waiting is None:
+        has_waiting = bool(waiting(tmdb, downloads))
     active_wait = bool(active_pending or (has_waiting and (not has_file or replace is not None)))
     retired_failure = (
         has_file
@@ -1418,46 +1466,57 @@ def last_search(own: dict, entry: dict, config: dict, movie: dict | None = None)
     return report
 
 
+def _media_label(value) -> str:
+    return value.strip() if isinstance(value, str) and "/" not in value and "\\" not in value else ""
+
+
+@functools.lru_cache(maxsize=512)
+def _media_languages(value: str) -> tuple[str, ...]:
+    tags = (_media_label(code).lower() for code in value.replace(",", "/").split("/"))
+    return tuple(dict.fromkeys(sonarr_sync.LANGS.get(t, t) for t in tags if t and t != "und"))
+
+
+def _positive(value) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
+@functools.lru_cache(maxsize=512)
+def _media_height(resolution: str, width: int, height: int) -> int | None:
+    if resolution and (match := re.fullmatch(r"(\d{1,5})\s*[xX]\s*(\d{1,5})", resolution)):
+        width, height = map(int, match.groups())
+    return quality.eq_height({"width": width, "height": height}) or None
+
+
 def _file_summary(file: dict) -> dict | None:
     info = file.get("mediaInfo")
     if not isinstance(info, dict):
         info = {}
 
-    def label(value) -> str:
-        return value.strip() if isinstance(value, str) and not re.search(r"[/\\]", value) else ""
-
     def languages(value) -> list[str]:
-        codes = re.split(r"[/,]", value) if isinstance(value, str) else []
-        tags = (label(code).lower() for code in codes)
-        return list(dict.fromkeys(sonarr_sync.LANGS.get(t, t) for t in tags if t and t != "und"))
+        return list(_media_languages(value)) if isinstance(value, str) else []
 
-    def positive(value) -> int:
-        return value if type(value) is int and value > 0 else 0
-
-    resolution = re.fullmatch(r"(\d{1,5})\s*[xX]\s*(\d{1,5})", label(info.get("resolution")))
-    if resolution:
-        width, height = map(int, resolution.groups())
-    else:
-        width, height = positive(info.get("width")), positive(info.get("height"))
-    size = positive(file.get("size"))
-    duration = label(info.get("runTime"))
+    height = _media_height(
+        _media_label(info.get("resolution")), _positive(info.get("width")), _positive(info.get("height"))
+    )
+    size = _positive(file.get("size"))
+    duration = _media_label(info.get("runTime"))
     seconds = 0
-    if re.fullmatch(r"(?:\d{1,3}:)?\d{1,2}:\d{2}", duration):
+    if duration and re.fullmatch(r"(?:\d{1,3}:)?\d{1,2}:\d{2}", duration):
         for part in duration.split(":"):
             seconds = seconds * 60 + int(part)
     channels = info.get("audioChannels")
-    dynamic = quality.norm_range_name(label(info.get("videoDynamicRangeType"))).replace("HDR10PLUS", "HDR10P")
+    dynamic = quality.norm_range_name(_media_label(info.get("videoDynamicRangeType"))).replace("HDR10PLUS", "HDR10P")
     summary = {
-        "height": quality.eq_height({"width": width, "height": height}) or None,
-        "video": quality.norm_codec_name(label(info.get("videoCodec"))),
-        "videoBitrate": positive(info.get("videoBitrate")) or None,
+        "height": height,
+        "video": quality.norm_codec_name(_media_label(info.get("videoCodec"))),
+        "videoBitrate": _positive(info.get("videoBitrate")) or None,
         "averageBitrate": round(size * 8 / seconds) if size and seconds else None,
-        "audio": label(info.get("audioCodec")),
+        "audio": _media_label(info.get("audioCodec")),
         "channels": channels if type(channels) in (int, float) and channels > 0 else None,
         "audioLanguages": languages(info.get("audioLanguages")),
         "subtitles": languages(info.get("subtitles")),
         "size": size or None,
-        "releaseGroup": label(file.get("releaseGroup")),
+        "releaseGroup": _media_label(file.get("releaseGroup")),
     }
     if dynamic and dynamic != "SDR":
         summary["track"] = {"range": "DV" if dynamic.startswith("DV") else dynamic}
@@ -1477,12 +1536,20 @@ def _release_date(value: object) -> str | None:
 def listing(url: str, key: str, coord) -> list[dict]:
     """Every movie Radarr has, with its art, its preferences, its last search and where it stands, by title."""
     with sonarr_sync.on_coordinator(coord) as coord:
-        config = sonarr_sync.read_file(coord)
+        config = coord.config_store.read_raw()
         entries = movie_entries(config)
         state, busy, downloads = read_state(coord), active_movies(coord), coord.downloads_dir()
         job_failures = failed_downloads(coord)
         out = []
-        for m in radarr.radarr_movies(url, key):
+        library = radarr.radarr_movies(url, key)
+        try:
+            with os.scandir(downloads) as scan:
+                folders = {e.name for e in scan if e.name.startswith("radarr-")}
+        except FileNotFoundError:
+            folders = set()
+        except OSError:
+            folders = None  # A mount can allow access by name without allowing directory listing.
+        for m in library:
             if not isinstance(m.get("tmdbId"), int):
                 continue
             if m.get("movieFile") and not isinstance(m["movieFile"], dict):
@@ -1490,7 +1557,9 @@ def listing(url: str, key: str, coord) -> list[dict]:
             art = {i.get("coverType"): i.get("remoteUrl") for i in m.get("images") or [] if isinstance(i, dict)}
             entry = entries.get(m["tmdbId"]) or {}
             own = state.get(str(m["tmdbId"])) or {}
-            status, why = where(m, own, busy, downloads, job_failures.get(m["tmdbId"]), url=url)
+            tmdb = m["tmdbId"]
+            has_waiting = (folders is None or f"radarr-{tmdb}" in folders) and bool(waiting(tmdb, downloads))
+            status, why = where(m, own, busy, downloads, job_failures.get(tmdb), url=url, has_waiting=has_waiting)
             search = last_search(own, entry, config, m)
             out.append(
                 {
@@ -1507,7 +1576,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
                     "status": status,
                     "file": _file_summary(m["movieFile"]) if m.get("hasFile") and m.get("movieFile") else None,
                     "why": said(why, key),
-                    "waiting": bool(waiting(m["tmdbId"], downloads))
+                    "waiting": has_waiting
                     if (not m.get("hasFile") or _active_replace(own, m, url) is not None)
                     else False,
                     "setup": setup_of(entry),

@@ -33,6 +33,7 @@ SCREENS = {
     "detail": "series bulk_episodes parity_and_layout keyboard_motion stream_profiles",
     "movies": "movies stream_profiles",
     "drag": "sheet_drag",
+    "forms": "services_settings downloader_backups audio_languages quality_upgrades core_paths series",
     "inbox": "navigation",
     "options": "audio_languages quality_upgrades",
     "quality": "quality_upgrades stream_profiles",
@@ -47,6 +48,7 @@ SCREENS = {
 }
 SHARED = "shared navigation core_paths screen_styles parity_and_layout sidebar display_preferences keyboard_motion"
 WEB_MODULES = {
+    "_arr_http": "sonarr radarr movies web",
     "profiles": "stream_profiles quality movies sources",
     "cdm": "modules",
     "cookies": "modules",
@@ -187,6 +189,7 @@ def select_tests(changes: set[str]) -> set[str]:
             if stem in {"sw", "manifest"}:
                 selected.add("tests/web/test_pwa_and_notifications.py")
         elif path.startswith("downstream/web/"):
+            selected.add("tests/web/test_file_stamp.py")
             for group in WEB_MODULES.get(stem, stem).split():
                 target = f"tests/web/test_{group}.py"
                 selected.add(target if (ROOT / target).is_file() else "tests/web/test_web.py")

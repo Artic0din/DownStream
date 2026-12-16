@@ -1027,6 +1027,8 @@ def _season_estimate(
     tag: str,
     evidence: Sequence[Mapping[str, Any]],
 ) -> profiles.Decision | None:
+    if ladder and "profile" not in ladder:
+        return None
     page = next((src for src in sources.series_sources(show) if src["service"] == tag), {"service": tag})
     if str(season).isdigit():
         page = sync.season_page(page, int(season))
@@ -1063,126 +1065,54 @@ def compute_season_winners(
         if only_services is not None
         else None
     )
-    eligible_rows = [
+    rows = [
         row
         for row in service_results
         if isinstance(row, Mapping)
         and row.get("status") == "found"
-        and isinstance(row.get("seasons"), Mapping)
         and (allowed is None or str(row.get("service") or "") in allowed)
     ]
+    return _evaluate_rows(rows, ladder, show, config, generate_dv_fn, None)[1]
 
-    needs_hybrid_dv = quality.ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
-    dv_cache: dict[str, bool] = {}
 
-    def _gen_dv(tag: str) -> bool:
-        if not needs_hybrid_dv or generate_dv_fn is None:
-            return False
-        if tag not in dv_cache:
-            try:
-                dv_cache[tag] = bool(generate_dv_fn(tag))
-            except Exception:
-                dv_cache[tag] = False
-        return dv_cache[tag]
-
-    all_seasons = sorted(
-        {str(season_key) for row in eligible_rows for season_key in (row.get("seasons") or {})},
-        key=_season_sort_key,
-    )
-
-    winners: dict[str, dict[str, Any]] = {}
-    for season_key in all_seasons:
-        active = _season_ladder(ladder, show, config, season_key)
-        candidates: list[dict[str, Any]] = []
-        for row in eligible_rows:
-            seasons_map = row.get("seasons")
-            if not isinstance(seasons_map, Mapping) or season_key not in seasons_map:
-                continue
-            season_info = seasons_map[season_key]
-            if not isinstance(season_info, Mapping):
-                continue
-            tag = str(row.get("service") or "")
-            season_quality = season_info.get("quality")
-            step, track, video_label = quality.evaluate_season_quality(
-                season_quality if isinstance(season_quality, Mapping) else None,
-                ladder=active,
-                generate_dv=_gen_dv(tag),
-            )
-            audio_label = str(season_quality.get("audio") or "") if isinstance(season_quality, Mapping) else ""
-            estimate = None
-            if choice := _season_estimate(
-                active, show, config, season_key, tag, (season_quality or {}).get("sample_parts") or []
-            ):
-                if choice.reasons:
-                    continue
-                estimate = choice.public()
-                step, track = choice.tier, choice.parts[0]["video"]
-                video_label, audio_label = quality.track_label(track), quality.audio_label(choice.parts[0]["audio"])
-            candidates.append(
-                {
-                    "service": tag,
-                    "display_service": str(row.get("display_service") or ""),
-                    "name": str(row.get("name") or tag),
-                    "url": str(row.get("url") or ""),
-                    "episodes": int(season_info.get("episodes") or 0),
-                    "video": video_label,
-                    "audio": audio_label,
-                    "step": step,
-                    "ladder_step": step,
-                    "track": track,
-                    **({"decision": estimate} if estimate else {}),
-                }
-            )
-        if not candidates:
-            continue
-
-        ranked = sources.rank_candidates(
-            candidates,
-            ladder=active,
-            show=show,
-            config=config,
-        )
-        winner = ranked[0]
-        if len(ranked) == 1:
-            reason = "Only available source"
+def _winner(ranked: list[dict[str, Any]], priorities: dict[str, int]) -> dict[str, Any]:
+    winner = ranked[0]
+    if len(ranked) == 1:
+        reason = "Only available source"
+    else:
+        winner_prio = priorities[winner["service"]]
+        beat_higher_priority = any(priorities[alt["service"]] < winner_prio for alt in ranked[1:])
+        if beat_higher_priority:
+            reason = f"Higher quality ({winner['video']})" if winner["video"] else "Higher quality"
         else:
-            winner_prio = sources.priority_rank(winner["service"], show, config)
-            beat_higher_priority = any(
-                sources.priority_rank(alt["service"], show, config) < winner_prio for alt in ranked[1:]
-            )
-            if beat_higher_priority:
-                reason = f"Higher quality ({winner['video']})" if winner["video"] else "Higher quality"
-            else:
-                reason = "Higher priority"
+            reason = "Higher priority"
 
-        alternatives = [
-            {
-                "service": alt["service"],
-                "display_service": alt["display_service"],
-                "name": alt["name"],
-                "url": alt["url"],
-                "episodes": alt["episodes"],
-                "video": alt["video"],
-                "audio": alt["audio"],
-                "step": alt["step"],
-            }
-            for alt in ranked[1:]
-        ]
-        winners[season_key] = {
-            "service": winner["service"],
-            "display_service": winner["display_service"],
-            "name": winner["name"],
-            "url": winner["url"],
-            "episodes": winner["episodes"],
-            "video": winner["video"],
-            "audio": winner["audio"],
-            "step": winner["step"],
-            "reason": "Season estimate" if winner.get("decision") else reason,
-            **({"estimate": winner["decision"]} if winner.get("decision") else {}),
-            "alternatives": alternatives,
+    alternatives = [
+        {
+            "service": alt["service"],
+            "display_service": alt["display_service"],
+            "name": alt["name"],
+            "url": alt["url"],
+            "episodes": alt["episodes"],
+            "video": alt["video"],
+            "audio": alt["audio"],
+            "step": alt["step"],
         }
-
-    return winners
+        for alt in ranked[1:]
+    ]
+    return {
+        "service": winner["service"],
+        "display_service": winner["display_service"],
+        "name": winner["name"],
+        "url": winner["url"],
+        "episodes": winner["episodes"],
+        "video": winner["video"],
+        "audio": winner["audio"],
+        "step": winner["step"],
+        "reason": "Season estimate" if winner.get("decision") else reason,
+        **({"estimate": winner["decision"]} if winner.get("decision") else {}),
+        "alternatives": alternatives,
+    }
 
 
 def sort_service_results(
@@ -1215,6 +1145,28 @@ def recompute_availability_view(
 ) -> dict[str, Any]:
     """Recompute sorted service rows, active ladder steps, winners, and configured winners without probing."""
     attached_tags = {str(src["service"]) for src in sources.series_sources(show) if src.get("service")}
+    rows = sort_service_results(service_results, show=show, config=config)
+    sorted_rows, winners, configured_winners = _evaluate_rows(rows, ladder, show, config, generate_dv_fn, attached_tags)
+    return {
+        "services": sorted_rows,
+        "winners": winners,
+        "configured_winners": configured_winners,
+        "ladder": str(ladder.get("name") or "") if isinstance(ladder, Mapping) else "",
+        "priority": sources.effective_service_priority(show, config),
+    }
+
+
+def _evaluate_rows(
+    service_results: Sequence[Mapping[str, Any]],
+    ladder: Mapping[str, Any] | None,
+    show: Mapping[str, Any] | None,
+    config: Mapping[str, Any] | None,
+    generate_dv_fn: Callable[[str], bool] | None,
+    attached_tags: set[str] | None,
+) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
+    candidates: dict[str, list[dict]] = {}
+    priorities: dict[str, int] = {}
+    ladders: dict[str, Mapping[str, Any] | None] = {}
     needs_hybrid_dv = quality.ladder_uses_hybrid(ladder) and callable(generate_dv_fn)
     dv_cache: dict[str, bool] = {}
 
@@ -1234,7 +1186,9 @@ def recompute_availability_view(
             continue
         tag = str(raw.get("service") or "")
         row = dict(raw)
-        row["configured"] = tag in attached_tags
+        priorities[tag] = sources.priority_rank(tag, show, config)
+        if attached_tags is not None:
+            row["configured"] = tag in attached_tags
         raw_seasons = raw.get("seasons")
         if isinstance(raw_seasons, Mapping):
             rebuilt_seasons: dict[str, Any] = {}
@@ -1242,70 +1196,74 @@ def recompute_availability_view(
                 if not isinstance(season_info, Mapping):
                     rebuilt_seasons[str(season_key)] = season_info
                     continue
-                season_quality = season_info.get("quality")
-                if isinstance(season_quality, Mapping):
-                    active = _season_ladder(ladder, show, config, season_key)
-                    step, matched_track, _ = quality.evaluate_season_quality(
-                        season_quality,
-                        ladder=active,
-                        generate_dv=_gen_dv(tag),
-                    )
-                    updated_quality = {
-                        **dict(season_quality),
-                        "step": step,
-                        "matched_track": quality.compact_video_track(matched_track)
-                        if step is not None and matched_track is not None
-                        else None,
-                        "matched_video": quality.track_label(matched_track)
-                        if step is not None and matched_track is not None
-                        else "",
-                    }
-                    updated_quality.pop("estimate", None)
-                    if choice := _season_estimate(
-                        active, show, config, season_key, tag, season_quality.get("sample_parts") or []
-                    ):
-                        part = choice.parts[0] if not choice.reasons else {}
-                        updated_quality.update(
-                            estimate=choice.public(),
-                            step=choice.tier if part else None,
-                            matched_track=part.get("video"),
-                            matched_video=quality.track_label(part.get("video")),
-                            video=quality.track_label(part.get("video")),
-                            audio=quality.audio_label(part.get("audio")),
+                key = str(season_key)
+                if key not in ladders:
+                    ladders[key] = _season_ladder(ladder, show, config, key)
+                active = ladders[key]
+                raw_quality = season_info.get("quality")
+                evidence = raw_quality if isinstance(raw_quality, Mapping) else None
+                step, track, video_label = quality.evaluate_season_quality(
+                    evidence, ladder=active, generate_dv=_gen_dv(tag)
+                )
+                audio_label = str((evidence or {}).get("audio") or "")
+                choice = _season_estimate(active, show, config, key, tag, (evidence or {}).get("sample_parts") or [])
+                estimate = choice.public() if choice else None
+                rebuilt = dict(season_info)
+                rebuilt_seasons[key] = rebuilt
+                if choice:
+                    part = choice.parts[0] if not choice.reasons else {}
+                    step, track = choice.tier if part else None, part.get("video")
+                    video_label = quality.track_label(track)
+                    audio_label = quality.audio_label(part.get("audio"))
+                if attached_tags is not None and evidence is not None:
+                    updated = dict(evidence)
+                    updated.pop("estimate", None)
+                    updated["step"] = step
+                    if choice:
+                        updated.update(
+                            estimate=estimate,
+                            matched_track=track,
+                            matched_video=video_label,
+                            video=video_label,
+                            audio=audio_label,
                         )
-                    rebuilt_seasons[str(season_key)] = {**dict(season_info), "quality": updated_quality}
-                else:
-                    rebuilt_seasons[str(season_key)] = dict(season_info)
+                    else:
+                        matched = step is not None and track is not None
+                        updated["matched_track"] = quality.compact_video_track(track) if matched else None
+                        updated["matched_video"] = quality.track_label(track) if matched else ""
+                        if matched:
+                            video_label = updated["matched_video"]
+                    rebuilt["quality"] = updated
+                if row.get("status") != "found" or (choice and choice.reasons):
+                    continue
+                candidates.setdefault(key, []).append(
+                    {
+                        "service": tag,
+                        "display_service": str(row.get("display_service") or ""),
+                        "name": str(row.get("name") or tag),
+                        "url": str(row.get("url") or ""),
+                        "episodes": int(season_info.get("episodes") or 0),
+                        "video": video_label,
+                        "audio": audio_label,
+                        "step": step,
+                        "ladder_step": step,
+                        "track": track,
+                        **({"decision": estimate} if estimate else {}),
+                    }
+                )
             row["seasons"] = rebuilt_seasons
         refreshed_rows.append(row)
 
-    sorted_rows = sort_service_results(refreshed_rows, show=show, config=config)
-    winners = compute_season_winners(
-        sorted_rows,
-        ladder=ladder,
-        show=show,
-        config=config,
-        generate_dv_fn=generate_dv_fn,
-    )
-    configured_winners = (
-        compute_season_winners(
-            sorted_rows,
-            ladder=ladder,
-            show=show,
-            config=config,
-            generate_dv_fn=generate_dv_fn,
-            only_services=attached_tags,
-        )
-        if attached_tags
-        else {}
-    )
-    return {
-        "services": sorted_rows,
-        "winners": winners,
-        "configured_winners": configured_winners,
-        "ladder": str(ladder.get("name") or "") if isinstance(ladder, Mapping) else "",
-        "priority": sources.effective_service_priority(show, config),
-    }
+    winners, configured = {}, {}
+    for key in sorted(candidates, key=_season_sort_key):
+        ranked = sources.rank_candidates(candidates[key], ladder=ladders[key], show=show, config=config)
+        winners[key] = _winner(ranked, priorities)
+        if not attached_tags:
+            continue
+        attached = [item for item in ranked if item["service"] in attached_tags]
+        if attached:
+            configured[key] = _winner(attached, priorities)
+    return refreshed_rows, winners, configured
 
 
 def probe_series_availability(
