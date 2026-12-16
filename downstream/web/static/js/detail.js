@@ -880,15 +880,16 @@ function availBlock(s, A, st) {
       busySvc ? ' aria-busy="true" disabled' : ''}>${body}</button>`;
   };
   const row = r => {
-    const tag = r.service, name = r.name || svc(tag), err = st.rowErr[tag] || (r.status === 'found' && r.error) || '';
+    const tag = r.service, display = r.display_service || tag, name = r.name || svc(display);
+    const err = st.rowErr[tag] || (r.status === 'found' && r.error) || '';
     const errLine = err ? `<div class="s bad">${esc(err)}</div>` : '';
-    if (r.status === 'needs_auth') return `<div class="cell lead wrow">${serviceLogo(tag)}
+    if (r.status === 'needs_auth') return `<div class="cell lead wrow">${serviceLogo(display)}
       <div><div class="t">${esc(name)}</div><div class="s">Sign in required</div>${errLine}</div><span class="trail">${refBtn(tag, name)}<a class="btn sm" data-signin
       href="#/services?signin=${encodeURIComponent(tag)}&return=${encodeURIComponent(`#/series/${s.tvdbId}/setup`)}">Sign In</a></span></div>`;
-    if (r.status === 'error') return `<div class="cell lead wrow">${serviceLogo(tag)}
+    if (r.status === 'error') return `<div class="cell lead wrow">${serviceLogo(display)}
       <div><div class="t">${esc(name)}</div><div class="s bad">${esc(err || r.error || 'Check failed')}</div></div><span class="trail">${refBtn(tag, name, true)}</span></div>`;
     const on = attached.has(tag), sub = [seasonRange(Object.keys(r.seasons || {})), bestVideo(r.seasons)].filter(Boolean).join(' · ');
-    return `<div class="cell lead wrow">${serviceLogo(tag)}<div><div class="t">${esc(name)}${
+    return `<div class="cell lead wrow">${serviceLogo(display)}<div><div class="t">${esc(name)}${
       r.label ? ` <span class="qpill">${esc(r.label)}</span>` : ''}</div><div class="s">${esc(sub)}</div>${errLine}</div><span class="trail">${refBtn(tag, name)}<button
       type="button" class="btn sm" data-toggle-src="${esc(tag)}" data-url="${esc(r.url || '')}" aria-pressed="${on}" aria-label="${on ? 'Added' : 'Add'} ${
       esc(name)}">${on ? `${ic('check')}Added` : 'Add'}</button></span></div>`;
@@ -913,9 +914,9 @@ function seasonPlan(A, st) {
     const entry = raw[String(n)];
     const w = attached ? [entry, ...(entry?.alternatives || [])].find(c => c && attached.has(c.service)) : entry;
     if (!w?.service) continue;
-    const last = groups.at(-1), name = w.name || svc(w.service), video = qualityName(w.video);
-    if (last && n === last.to + 1 && w.service === last.service && video === last.video) last.to = n;
-    else groups.push({ from: n, to: n, service: w.service, name, video });
+    const last = groups.at(-1), display = w.display_service || '', name = w.name || svc(display || w.service), video = qualityName(w.video);
+    if (last && n === last.to + 1 && w.service === last.service && display === last.display && video === last.video) last.to = n;
+    else groups.push({ from: n, to: n, service: w.service, display, name, video });
   }
   if (!groups.length) return '';
   return `<div class="sec"><h2 id="sp-h">Season Plan</h2></div><div class="group">${groups.map(g => {
@@ -1059,10 +1060,16 @@ function setUp(root, s, u) {
       class="icon-btn" data-sp-mv="1" data-i="${i}" aria-label="Move ${esc(svc(src.service))} Down" ${i < ordered.length - 1 ? '' : 'disabled'}>${ic('up', 'b flip')}</button>
       <button type="button" class="icon-btn" data-sp-rm="${esc(src.service)}" aria-label="Remove ${esc(svc(src.service))}">${ic('trash')}</button></div></div>`).join('')}</div>`);
     root.querySelector('[data-match]').hidden = !st.service || !!k;
-    fill(root.querySelector('[data-results]'), `${!R ? '' : R.length ? `<fieldset class="group"><legend class="sr">Results</legend>${R.map(r =>
-      `<label class="cell lead"><input class="tick" type="radio" name="pick" value="${esc(r.url || r.id)}" ${st.title === (r.url || r.id) ? 'checked' : ''}>
-      <div><div class="t">${esc(r.title)}</div><div class="s clamp2">${esc([r.label, r.description].filter(Boolean).join(' · '))}</div></div><span></span></label>`)
-      .join('')}</fieldset>` : `<p class="quiet">No Results for “${esc(st.query)}”</p>`}${!p && checkable()
+    const grouped = R?.some(r => r.display_service), tags = new Set([st.service, ...(R || []).map(r => r.display_service).filter(Boolean)]);
+    const results = tag => {
+      const hits = R.filter(r => (r.display_service || st.service) === tag);
+      if (!hits.length) return '';
+      const legend = grouped ? `<legend class="subh res-h">${serviceLogo(tag, '', true)}<span>${esc(svc(tag))}</span></legend>` : '<legend class="sr">Results</legend>';
+      return `<fieldset class="group">${legend}${hits.map(r =>
+        `<label class="cell lead"><input class="tick" type="radio" name="pick" value="${esc(r.url || r.id)}" data-result="${R.indexOf(r)}" ${st.picked === r ? 'checked' : ''}>
+        <div><div class="t">${esc(r.title)}</div><div class="s clamp2">${esc([r.label, r.description].filter(Boolean).join(' · '))}</div></div><span></span></label>`).join('')}</fieldset>`;
+    };
+    fill(root.querySelector('[data-results]'), `${!R ? '' : R.length ? [...tags].map(results).join('') : `<p class="quiet">No Results for “${esc(st.query)}”</p>`}${!p && checkable()
       ? `<div class="stack"><button class="btn ${st.sources.length > 1 ? '' : 'primary '}block lg" type="button" data-check>Check Episodes</button></div>` : ''}`);
     const found = p?.titles.length ? `<div class="t">${listed(p.titles)}</div>` : `<div class="status warn">${glyph('warn', 'alert')}No Episodes Found</div>`;
     fill(review, !canSave() ? '' : `${p ? `<section aria-labelledby="su-review">${sec('su-review', 'Review Episodes')}<div class="group"><div class="cell"><div>${found}
@@ -1106,6 +1113,7 @@ function setUp(root, s, u) {
       return fill(root.querySelector('[data-summary]'), summary());
     }
     const pick = e.target.name === 'pick';
+    st.picked = pick ? st.results[e.target.dataset.result] : null;
     if (pick) form.querySelector('input').value = e.target.value;
     unmark(form.querySelector('input'));
     drop();
