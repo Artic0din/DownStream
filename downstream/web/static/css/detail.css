@@ -65,7 +65,7 @@
 .ep .qmeta, .ep .qavail { margin-top: 5px; }
 .qmeta { display: block; font-size: var(--t-cap); color: var(--label-2); }
 .qmeta strong { font-weight: 600; }
-.ep .t, .qmeta, .offer { overflow-wrap: anywhere; }
+.ep .t, .qmeta, .offer, .eptop .back { overflow-wrap: anywhere; }
 .sheet .adv-sec { margin-top: var(--s4); } .sheet .adv-sec h3 { margin: 0 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
 /* blurred by a layer of its own: a backdrop filter on .eptop would pin the phone's selection bar to it, not to the screen */
 .eptop::before { content: ""; position: absolute; inset: 0; z-index: -1; background: color-mix(in oklch, var(--bg) 86%, transparent); -webkit-backdrop-filter: blur(24px);
@@ -73,12 +73,12 @@
 .eptop .titlebar { padding: var(--s1) 0 var(--s3); align-items: center; } .eplist .sec { margin-top: var(--s6); align-items: center; }
 /* wide: the selection bar, after the list for Tab, laid over the heading's row and stuck with it */
 @container app (min-width: 800px) {
-  .main:has(> .eptop) { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; }
+  .main:has(> .eptop) { display: grid; grid-template-columns: 1fr auto; align-content: start; } .main:has(> .eptop) > * { grid-column: 1 / -1; }
   .main > .eptop { grid-row: 1; margin-bottom: 0; }  /* a grid keeps margins apart: the list's own top margin is the gap, as when they collapsed */
-  .eptop ~ .selbar { position: sticky; bottom: var(--s4); z-index: 4; justify-content: space-between; flex-wrap: wrap; min-height: 62px; padding: 6px 8px 6px 22px; border-radius: 31px; }
+  .eptop ~ .selbar.material { position: sticky; bottom: var(--s4); z-index: 4; justify-content: space-between; flex-wrap: wrap; min-height: 62px;
+    padding: 6px 8px 6px 22px; border-radius: 31px; background: var(--elevated); }
 }
-@container app (min-width: 800px) and (min-width: 50rem) {
-  .main:has(> .eptop) { grid-template-columns: minmax(0, 1fr) auto; } .main:has(> .eptop) > * { grid-column: 1 / -1; }
+@container main (min-width: 800px) and (min-width: 50rem) {
   .main > .eptop { grid-area: 1 / 1; }
   .eptop ~ .selbar.material { grid-area: 1 / 2; position: sticky; top: 0; bottom: auto; z-index: 3; align-self: stretch; align-content: start; min-height: 0; border-radius: 0;
     justify-content: flex-start; padding: calc(var(--s4) + 44px + var(--s1)) 0 var(--s3) var(--s4); background: color-mix(in oklch, var(--bg) 86%, transparent);
