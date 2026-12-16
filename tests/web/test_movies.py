@@ -2537,3 +2537,45 @@ def test_recheck_normalizes_defaults_and_does_not_reuse_changed_unselected_match
     report, ok = refresh(recheck.Policy(mode="full", services=("AA",)), {"search": previous})
     assert ok and report["searched"] == ["AA"]
     assert [match["service"] for match in report["matches"]] == ["AA"]
+
+
+def test_recheck_reprobes_when_worker_url_changes(env, monkeypatch):
+    from downstream.web import recheck
+
+    sync, movies, _, fake, _ = env
+    coord = sync.COORDINATOR
+    on_services(fake, {"AA": [video(1080)]})
+    calls = []
+    original = movies.search_service
+
+    def search(service, *args, **kwargs):
+        calls.append(service)
+        return original(service, *args, **kwargs)
+
+    monkeypatch.setattr(movies, "search_service", search)
+    monkeypatch.setattr(sync, "resolve_worker", lambda service, config, coordinator=None: ("remote", fake.sync()))
+    now = 1800000000
+    config = {
+        **sync.read_file(),
+        "settings": {"workers": [{"name": "remote", "url": "https://worker-a.example", "enabled": True}]},
+        "service_defaults": {"AA": {"worker": "remote"}},
+    }
+    first, ok = movies.recheck_movie(
+        MATRIX, coord, ["AA"], recheck.Policy(days=2), now, config=config, entry={}, own={}
+    )
+    assert ok and calls == ["AA"]
+    assert (
+        movies.recheck_movie(
+            MATRIX, coord, ["AA"], recheck.Policy(days=2), now + 60, config=config, entry={}, own={"search": first}
+        )
+        is None
+    )
+    repointed = {
+        **config,
+        "settings": {"workers": [{"name": "remote", "url": "https://worker-b.example", "enabled": True}]},
+    }
+    second, ok = movies.recheck_movie(
+        MATRIX, coord, ["AA"], recheck.Policy(days=2), now + 60, config=repointed, entry={}, own={"search": first}
+    )
+    assert ok and calls == ["AA", "AA"]
+    assert second["service_signatures"]["AA"] != first["service_signatures"]["AA"]

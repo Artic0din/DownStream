@@ -576,7 +576,7 @@ def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchR
         entry = movie_entries(config).get(tmdb) or {}
         report = _search_report(movie, coord, config, entry, services, started)
         saved = report.to_public()
-        saved["service_signatures"] = _search_signatures(movie, entry, config, services)
+        saved["service_signatures"] = _search_signatures(movie, entry, config, services, coord)
         save_search_report(coord, tmdb, saved)
         return report
 
@@ -601,12 +601,27 @@ def _search_report(
     )
 
 
-def _search_signatures(movie: dict, entry: dict, config: dict, services: list[str]) -> dict[str, str]:
+def _worker_signature(service_default: Mapping, config: dict, coord) -> dict | None:
+    worker_name = service_default.get("worker") if isinstance(service_default, Mapping) else None
+    if not worker_name:
+        return None
+    workers = (config.get("settings") or {}).get("workers")
+    worker_cfg = coord.worker_config(worker_name, workers=workers)
+    if not isinstance(worker_cfg, Mapping):
+        return None
+    return {k: v for k, v in worker_cfg.items() if k != "api_key"}
+
+
+def _search_signatures(movie: dict, entry: dict, config: dict, services: list[str], coord) -> dict[str, str]:
     common = [movie.get("imdbId"), sorted(names_of(movie)), entry, config.get("defaults") or {}]
     defaults = config.get("service_defaults") or {}
     return {
         tag: hashlib.sha256(
-            json.dumps([*common, defaults.get(tag) or {}], sort_keys=True, default=str).encode()
+            json.dumps(
+                [*common, defaults.get(tag) or {}, _worker_signature(defaults.get(tag) or {}, config, coord)],
+                sort_keys=True,
+                default=str,
+            ).encode()
         ).hexdigest()
         for tag in services
     }
@@ -628,7 +643,7 @@ def recheck_movie(
     failed = {row["service"] for row in previous.get("failures", ())}
     failed.update(row["service"] for row in previous.get("matches", ()) if _failed_match(row))
     selected = [tag for tag in services if not policy.services or tag in policy.services]
-    signatures = _search_signatures(movie, entry, config, services)
+    signatures = _search_signatures(movie, entry, config, services, coord)
     old_sigs = previous.get("service_signatures") or {}
     due = [
         tag
