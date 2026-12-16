@@ -2,7 +2,7 @@
 // what waits in the downloads folder, and the history with each run's log. The page is one view of the state S: each
 // change draws it again and the page is morphed into it, so a typed answer, focus and a busy button stay as they are.
 import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, time, when, img,
-  epLine, goRow, badge, needing, applySyncLog, onSync, syncErr, isSyncing } from 'app';
+  epLine, goRow, badge, needing, applySyncLog, onSync, syncErr, isSyncing, redraw } from 'app';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 
 const PAGE_SIZE = 20, MAX_LOG_LINES = 2000, MAX_TAIL_CHARS = 32768;
@@ -463,7 +463,7 @@ function onClick(e) {
   if (link && !narrow() && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
     e.preventDefault();
     const run = link.hash.split('/log/')[1], open = run !== params.run;
-    history.replaceState(null, '', open ? link.hash : '#/downloads');
+    history.replaceState(history.state, '', open ? link.hash : '#/downloads');
     params = open ? { run } : {};
     draw();
     return link.focus({ preventScroll: true });
@@ -473,7 +473,7 @@ function onClick(e) {
   if (d.hfilter) {
     S.filter = d.hfilter; S.limit = PAGE_SIZE;
     const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
-    if (params.run && !fdef[2](S.runs?.find(r => r.id === params.run) || {})) { history.replaceState(null, '', '#/downloads'); params = {}; }
+    if (params.run && !fdef[2](S.runs?.find(r => r.id === params.run) || {})) { history.replaceState(history.state, '', '#/downloads'); params = {}; }
     return draw();
   }
   if ('more' in d) { S.limit += PAGE_SIZE; return draw(); }
@@ -502,7 +502,11 @@ function onClick(e) {
   if (d.requeue && c) act(b, 'Queueing', `rq:${c.id}`, () => api(`/api/queue/${c.episodeId}/add`, { batch: c.batch, run: c.id }));
   if (d.retry && c) act(b, 'Retrying', `h:${c.id}`, () => api('/api/ui/download', { episodeIds: [c.episodeId], retry: true,
     ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }),
-    () => location.hash === `#/downloads/log/${c.id}` && narrow() && location.replace('#/downloads'));
+    () => {
+      if (location.hash !== `#/downloads/log/${c.id}` || !narrow()) return;
+      history.replaceState(history.state, '', '#/downloads');
+      redraw();
+    });
   if (d.retryLater && c) act(b, 'Scheduling', `h:${c.id}`, () => api('/api/ui/download', { episodeIds: [c.episodeId], retry: true, defer: true,
     ...(c.batch ? { batch: c.batch } : {}), ...(c.instance ? { sonarr: c.instance } : {}) }).then(r => say(retriesAt(r.retry_at))));
   if (d.import) act(b, 'Importing', `f:${d.import}`, () => api('/api/leftovers/import', { folder: d.import }));

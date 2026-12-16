@@ -321,6 +321,60 @@ const parseKV = text => Object.fromEntries(String(text || '').split(/\n/).map(l 
   .map(l => { const i = l.search(/[:=]/); return i > 0 ? [l.slice(0, i).trim(), l.slice(i + 1).trim()] : null; }).filter(Boolean));
 const fmtKV = obj => Object.entries(obj || {}).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n');
 
+function protectSeriesSettings(d, form, saveChanges, dirty) {
+  const from = location.hash;
+  const position = () => window.navigation?.currentEntry?.index ?? history.state.index;
+  const entry = position();
+  let lastField, decision, savingChanges = false;
+  form.addEventListener('focusin', e => { if (e.target.name || e.target.matches('summary')) lastField = e.target; });
+  const prompt = d.appendChild(document.createElement('dialog'));
+  prompt.className = 'sheet';
+  prompt.setAttribute('aria-labelledby', 'changes-t');
+  prompt.innerHTML = `<div class="bar-h"><span></span><h2 id="changes-t">Save Changes to Series Settings?</h2></div>
+    <form method="dialog" class="stack">
+      <button class="btn primary block lg" value="save">Save Changes</button>
+      <button class="btn danger block lg" value="discard">Discard Changes</button>
+      <button class="btn block lg" autofocus>Continue Editing</button>
+    </form>`;
+  async function finish(choice) {
+    if (!choice && dirty(form)) {
+      prompt.returnValue = '';
+      prompt.showModal();
+      await new Promise(resolve => prompt.addEventListener('close', resolve, { once: true }));
+      choice = prompt.returnValue;
+      if (!choice) { lastField?.focus(); return false; }
+    }
+    if (choice === 'save') {
+      savingChanges = dirty(form);
+      await saveChanges();
+    } else d.close();
+    return !d.open;
+  }
+  const dismiss = choice => decision ??= finish(choice).finally(() => { decision = null; savingChanges = false; });
+  d.leave = async next => {
+    if (next === from && position() === entry) return LATE;
+    const mine = turn;
+    if (await dismiss()) return true;
+    if (mine !== turn) return LATE;
+    const steps = entry - position();
+    if (steps) history.go(steps);
+    else history.replaceState(history.state, '', from);
+    return LATE;
+  };
+  const warn = e => { if (d.open && (savingChanges || dirty(form))) e.preventDefault(); };
+  addEventListener('beforeunload', warn);
+  d.addEventListener('close', () => {
+    removeEventListener('beforeunload', warn);
+    d.oncancel = d.leave = null;
+  }, { once: true });
+  d.oncancel = e => {
+    if (e.defaultPrevented) return;
+    e.preventDefault();
+    dismiss();
+  };
+  return dismiss;
+}
+
 let settingsSeq = 0;
 async function seriesSettingsSheet(root, s, u, onSaved) {
   const seq = ++settingsSeq;
@@ -331,7 +385,7 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
   ]);
   if (!root.isConnected || seq !== settingsSeq) return;
   const eeSpecs = explicitEmptySpecs(S?.dl_options), eeSkip = new Set(eeSpecs.map(o => o.flag));
-  const hidden = (S.config.hidden_series || []).includes(s.tvdbId);
+  const hidden = () => (S.config.hidden_series || []).includes(s.tvdbId);
   const ladders = [['', 'Same as Service / Default'], ['off', 'Off'], ...(S.config.quality_ladders || []).map(l => [l.name, l.name])];
   const svcs = [['', 'None'], ...[...(S.services || [])].sort((a, b) => svc(a).localeCompare(svc(b))).map(t => [t, svc(t)])];
   const sel = (name, label, choices, cur) => `<div class="fcell"><label for="ss-${name}">${label}</label><select class="field" id="ss-${name}" name="${name}">${
@@ -347,7 +401,7 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
   const dlOnlyVal = u.download_only === true ? 'true' : u.download_only === false ? 'false' : '';
   const upPrioVal = u.upgrade_by_service_priority === true ? 'true' : u.upgrade_by_service_priority === false ? 'false' : '';
   const section = title => `<details class="group"><summary class="cell go">${title}${ic('chev', 'chev')}</summary>`;
-  const body = `<div class="group">${tog('hide_schedule', 'Hide from Schedule', hidden)}
+  const body = `<div class="group">${tog('hide_schedule', 'Hide from Schedule', hidden())}
     ${field('since', 'Download Since', { value: origSince, attrs: 'placeholder="YYYY-MM-DD"' })}
     ${sel('ladder', 'Quality Priority', ladders, u.ladder)}
     ${tog('skip_upgrades', 'Skip Quality Upgrades', !!u.skip_upgrades)}
@@ -399,8 +453,12 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
     ${section('Sonarr Overrides')}
     ${tog('main_off', 'Skip Main Sonarr (Extra Sonarrs Only)', !!u.main_off)}
     ${field('ser_sonarrs', 'Per-Sonarr Overrides (JSON)', { type: 'textarea', value: u.sonarrs ? JSON.stringify(u.sonarrs, null, 2) : '' })}</details>`;
+  const from = location.hash;
+  const changedFields = current => Object.keys({ ...saved, ...current }).filter(name => name !== 'hide_schedule' && saved[name] !== current[name]);
+  const dirty = form => form.elements.hide_schedule.checked !== hidden() || changedFields(values(form)).length;
   const d = sheet(`${s.title} Settings`, `<div class="series-settings">${body}</div>`, {
     action: 'Save',
+    protect: (d, form, send) => protectSeriesSettings(d, form, send, dirty),
     submit: async () => {
       const g = n => form.elements[n]?.value ?? '';
       form.querySelectorAll('[aria-invalid="true"]').forEach(unmark);
@@ -426,7 +484,7 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         season_pages[k] = { ...(prevSp?.season ? { season: prevSp.season } : {}), ...(p2 ? { service: p1, url: p2 } : { url: p1 }) };
       }
       const current = values(form), changes = {};
-      const changed = Object.keys({ ...saved, ...current }).filter(name => name !== 'hide_schedule' && saved[name] !== current[name]);
+      const changed = changedFields(current);
       const bcStart = g('bc_start').trim(), bcTime = g('bc_time').trim(), days = g('bc_days').trim().toLowerCase();
       const bcDays = days.split(/[,\s]+/).filter(Boolean).map(token =>
         /^[0-6]$/.test(token) ? Number(token) : dayNames.findIndex(day => day === token || day.slice(0, 3) === token));
@@ -551,7 +609,7 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         throw error;
       }
       saved = current;
-      if (hideNow !== (S.config.hidden_series || []).includes(s.tvdbId)) {
+      if (hideNow !== hidden()) {
         try {
           S.config.hidden_series = await api('/api/hidden', { tvdbId: s.tvdbId, hidden: hideNow });
         } catch (err) {
@@ -562,12 +620,16 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
           return LATE;
         }
       }
+      if (dirty(form)) {
+        panel.inert = false;
+        return LATE;
+      }
       if (root.isConnected && d.open) say('Saved');
     },
   });
   const form = d.querySelector('form'), initial = values(form);
   let saved = initial, applies = 0;
-  d.addEventListener('close', () => { if (saved !== initial && root.isConnected) onSaved(); }, { once: true });
+  d.addEventListener('close', () => { if (saved !== initial && root.isConnected && location.hash === from) onSaved(); }, { once: true });
   form.addEventListener('change', e => syncExplicitEmpty(e.target));
   form.addEventListener('click', async e => {
     const b = e.target.closest('button');
