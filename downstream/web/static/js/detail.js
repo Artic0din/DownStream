@@ -413,10 +413,27 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         time: bcTime, every: g('bc_every') || 'weekly', days: bcDays, per_evening: Number(g('bc_per') || 1), gap: Number(g('bc_gap') || 0) } : null;
       const fallback = g('fb_service') || g('fb_title').trim() ? { ...fb, service: g('fb_service'), title: g('fb_title').trim(),
         options: fb.options || {}, service_options: fb.service_options || {} } : null;
-      let sonarrs = u.sonarrs;
-      if (g('ser_sonarrs').trim()) {
-        try { sonarrs = JSON.parse(g('ser_sonarrs')); } catch { throw new Error('Per-Sonarr Overrides must be valid JSON'); }
-      } else sonarrs = null;
+      const invalid = (el, message) => {
+        if (el.hasAttribute('aria-invalid')) return;
+        const id = `${el.id}n`;
+        el.setAttribute('aria-invalid', 'true');
+        el.setAttribute('aria-describedby', id);
+        el.closest('.fcell').insertAdjacentHTML('beforeend', `<p class="fnote bad" id="${esc(id)}">${ic('alert')}${esc(message)}</p>`);
+      };
+      const options = collectOpts(form, g('options'), 'ser', eeSpecs, invalid);
+      const overrides = form.elements.ser_sonarrs;
+      let sonarrs;
+      try {
+        sonarrs = overrides.value.trim() ? JSON.parse(overrides.value) : null;
+      } catch {
+        invalid(overrides, 'Per-Sonarr Overrides must be valid JSON');
+      }
+      const first = form.querySelector('[aria-invalid="true"]');
+      if (first) {
+        first.focus({ preventScroll: true });
+        first.closest('.fcell').scrollIntoView({ block: 'center' });
+        return LATE;
+      }
       const dlOnly = g('download_only'), upPrio = g('upgrade_by_service_priority'), sinceIn = g('since').trim();
       const edits = {
         since: sinceIn === origSince ? u.since : sinceIn,
@@ -444,12 +461,12 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         programmes: form.elements.programmes.checked,
         programme_map: parseKV(g('programme_map')),
         season_pages,
-        options: collectOpts(form, g('options'), 'ser', eeSpecs),
+        options,
         service_options: parseOpts(g('service_options')),
         fallback_profiles: g('fallback_profiles').trim(),
         fallback,
         main_off: form.elements.main_off.checked,
-        ...(sonarrs ? { sonarrs } : { sonarrs: null }),
+        sonarrs: sonarrs || null,
       };
       S.config = await save(S.config, `series:${s.tvdbId}`, edits);
       if (hideNow !== (S.config.hidden_series || []).includes(s.tvdbId)) {

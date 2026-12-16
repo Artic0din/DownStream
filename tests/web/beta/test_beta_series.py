@@ -1316,6 +1316,109 @@ def test_a_release_zone_this_browser_cannot_read_is_shown_on_local_time(downstre
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Tomorrow 06:00")
 
 
+def test_series_settings_reveals_invalid_overrides_and_clears_the_error_on_correction(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    overrides.fill("{oops")
+    sheet.get_by_role("button", name="Save").click()
+
+    message = "Per-Sonarr Overrides must be valid JSON"
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    expect(overrides).to_be_in_viewport(ratio=1)
+    expect(overrides).to_be_focused()
+    expect(overrides).to_have_value("{oops")
+    expect(overrides).to_have_attribute("aria-invalid", "true")
+    expect(overrides).to_have_accessible_description(message)
+
+    overrides.fill("{}")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    expect(overrides).not_to_have_attribute("aria-invalid", "true")
+    expect(overrides).to_have_accessible_description("")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).to_have_count(0)
+
+
+def test_series_settings_focuses_invalid_options_before_overrides(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    save = sheet.get_by_role("button", name="Save")
+    options = sheet.get_by_label("Download Options")
+    priority = sheet.get_by_label("Range Priority", exact=True)
+    value = sheet.get_by_label("Range Priority value")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    options.fill("--range-priority SDR")
+    priority.select_option("custom")
+    overrides.fill("{oops")
+    save.click()
+
+    message = "Use the Range Priority control instead of typing --range-priority here"
+    expect(options).to_be_focused()
+    expect(options).to_have_accessible_description(message)
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    expect(value).to_have_accessible_description("Range Priority needs a value, or choose Clear (empty)")
+    expect(overrides).to_have_accessible_description("Per-Sonarr Overrides must be valid JSON")
+    options.fill("")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    save.click()
+
+    message = "Range Priority needs a value, or choose Clear (empty)"
+    expect(value).to_be_focused()
+    expect(value).to_have_accessible_description(message)
+    expect(on_screen(sheet, message)).to_have_count(1)
+    expect(on_screen(sheet, "Per-Sonarr Overrides must be valid JSON")).to_have_count(1)
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    priority.select_option("inherit")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    save.click()
+    expect(overrides).to_be_focused()
+    expect(overrides).to_have_value("{oops")
+
+
+def test_series_settings_keeps_edits_and_save_in_reach_after_a_server_failure(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    release = sheet.get_by_label("Release Time", exact=True)
+    release.fill("23:30")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    overrides.fill("{}")
+    save = sheet.get_by_role("button", name="Save")
+    errors = iter(["DownStream is restarting", "Try again shortly"])
+    screen.route(
+        "**/api/ui/config",
+        lambda route: route.fulfill(status=502, content_type="text/plain", body=next(errors)),
+        times=2,
+    )
+    with screen.expect_response("**/api/ui/config") as failed:
+        sheet.get_by_label("Fallback Title / URL").press("Enter")
+    assert failed.value.status == 502
+
+    alert = sheet.get_by_role("alert")
+    expect(alert).to_have_text("DownStream is restarting")
+    expect(alert).to_be_in_viewport(ratio=1)
+    expect(save).to_be_in_viewport(ratio=1)
+    expect(save).to_be_focused()
+    expect(release).to_have_value("23:30")
+    expect(overrides).to_have_value("{}")
+
+    save.click()
+    expect(alert).to_have_text("Try again shortly")
+    expect(alert).to_have_count(1)
+    overrides.fill("")
+    expect(alert).to_have_count(0)
+    with screen.expect_response("**/api/ui/config") as retried:
+        save.click()
+    assert retried.value.ok
+    expect(sheet).to_have_count(0)
+    settings.click()
+    expect(release).to_have_value("23:30")
+    expect(alert).to_have_count(0)
+
+
 def test_a_learned_release_time_applied_after_typing_a_zone_is_on_that_zone_clock(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "/900001")
     asked = []
