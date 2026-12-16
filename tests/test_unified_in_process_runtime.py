@@ -41,6 +41,15 @@ from downstream.downloader.core.api.key_policy import KeyPolicy, invalidate_inte
 from downstream.server import create_app
 
 
+@pytest.fixture(autouse=True)
+async def close_test_manager():
+    """Close any manager created outside app startup on the loop that started its sweep."""
+    from downstream.downloader.core.api.download_manager import shutdown_download_manager
+
+    yield
+    await shutdown_download_manager(None)
+
+
 def _reload_web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path / "data"))
     import downstream.web.sync as sync_mod
@@ -2314,3 +2323,19 @@ async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
         services_mod.ALIASES.update(orig_aliases)
         core_config_mod.config.__dict__.clear()
         core_config_mod.config.__dict__.update(orig_cfg_dict)
+
+
+async def test_deferred_service_loading_runs_off_the_startup_loop(monkeypatch):
+    from aiohttp import web
+
+    from downstream.downloader.core import server_runtime
+
+    threads = []
+    monkeypatch.setattr(server_runtime, "load_services_for_runtime", lambda: threads.append(threading.get_ident()))
+    app = web.Application()
+    server_runtime.install_service_refresh(app, interval=0)
+    assert not threads
+    app.freeze()
+    await app.startup()
+    assert len(threads) == 1 and threads[0] != threading.get_ident()
+    await app.cleanup()

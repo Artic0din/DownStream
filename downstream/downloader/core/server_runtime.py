@@ -910,7 +910,7 @@ def install_service_refresh(
 
     async def start(_app: web.Application) -> None:
         if not eager_load:
-            load_services_for_runtime()
+            await asyncio.to_thread(load_services_for_runtime)
         if resolved_interval > 0 and services_module.repo_specs():
             _app["service_refresh_task"] = asyncio.create_task(_service_refresh_loop(resolved_interval, active_log))
             active_log.info("Service repos refresh every %ss", resolved_interval)
@@ -1712,7 +1712,7 @@ class ServerRuntime:
             if self._dashboard_app is not None and "cdms" in started_app:
                 self._dashboard_app["cdms"] = started_app["cdms"]
             warn_deprecated_env()
-            load_services_for_runtime()
+            await asyncio.to_thread(load_services_for_runtime)
             if self._startup_refresh_interval > 0 and services_module.repo_specs():
                 started_app["service_refresh_task"] = asyncio.create_task(
                     _service_refresh_loop(self._startup_refresh_interval, active_log)

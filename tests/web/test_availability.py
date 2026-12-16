@@ -2541,3 +2541,29 @@ async def test_availability_endpoint_honors_geoblock_auth_profiles_and_cookie_va
         assert resp.status == 200
         data = await resp.json()
         assert data["configured_services"] == ["CRED", "OPEN", "SESS"]
+
+
+def test_recompute_evaluates_each_season_once(monkeypatch):
+    calls = []
+    evaluate = availability.quality.evaluate_season_quality
+
+    def counted(evidence, **kwargs):
+        calls.append(evidence)
+        return evaluate(evidence, **kwargs)
+
+    monkeypatch.setattr(availability.quality, "evaluate_season_quality", counted)
+    rows = [
+        {"service": tag, "status": "found", "seasons": {"1": {"quality": {"video": tag}}}} for tag in ("NF", "ATVP")
+    ]
+    view = availability.recompute_availability_view(rows, ladder=None, show={"service": "NF", "title": "1"}, config={})
+    assert len(calls) == 2
+    assert view["configured_winners"]["1"]["service"] == "NF"
+    assert len(view["winners"]["1"]["alternatives"]) == 1
+
+
+def test_recomputed_winner_uses_refreshed_cached_match() -> None:
+    evidence = {"step": 1, "matched_video": "old", "matched_track": {"height": 2160, "codec": "HEVC", "range": "DV"}}
+    rows = [{"service": "NF", "status": "found", "seasons": {"1": {"quality": evidence}}}]
+    view = availability.recompute_availability_view(rows, ladder=FOUR_K_LADDER, show=None, config={})
+    assert view["winners"]["1"]["video"] == "2160p HEVC DV"
+    assert evidence["matched_video"] == "old"

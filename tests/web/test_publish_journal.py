@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -420,6 +421,7 @@ def test_a_superseded_attempt_leaves_staging_and_the_journal_alone(env, monkeypa
         stale.card.update(job_id="attempt-1", staging_dir=str(stage), output_files=[FILES[0]])
         return "downloaded"
 
+    monkeypatch.setattr(sync.COORDINATOR.engine.system, "config", lambda: SimpleNamespace(dl={}))
     monkeypatch.setattr(sync, "resume_durable_attempt", resumed)
     sync.run_direct_child(store.get_job(batch), store.get_job(batch).children[0])
 

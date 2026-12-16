@@ -108,7 +108,6 @@ class TitleCacher:
 
             if titles:
                 self.log.debug(f"Successfully fetched titles for {title_id}, updating cache")
-                cache = self.cacher.get(cache_key, version=1)
                 try:
                     cache.set(titles, expiration=datetime.now() + timedelta(seconds=config.title_cache_time))
                 except (TypeError, RecursionError) as exc:

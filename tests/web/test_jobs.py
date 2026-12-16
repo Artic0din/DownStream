@@ -2469,3 +2469,14 @@ def test_job_store_snapshot_never_stays_stale_after_mid_read_replacement(
     monkeypatch.setattr(jobs, "time_ns", lambda: future_ns)
     monkeypatch.setattr(jobs, "_read_bytes", orig_read_bytes)
     assert [j.id for j in store.load()] == ["job-old", "job-new"]
+
+
+def test_fresh_snapshot_detects_same_size_in_place_edit(store: jobs.JobStore) -> None:
+    store.save([JOB])
+    stamp = store.path.stat()
+    raw = store.path.read_bytes()
+    changed = raw.replace(JOB.id.encode(), b"x" * len(JOB.id))
+    assert changed != raw
+    store.path.write_bytes(changed)
+    os.utime(store.path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert store.load()[0].id == "x" * len(JOB.id)

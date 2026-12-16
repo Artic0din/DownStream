@@ -394,3 +394,12 @@ def test_a_cache_name_at_the_filesystem_limit_still_writes(tmp_path: Path) -> No
     cacher.write_cache_file(target, b"data")
 
     assert target.read_bytes() == b"data"
+
+
+def test_cacher_rejects_escaped_jsonpickle_keys(cache: Cacher) -> None:
+    entry = cache.get("escaped")
+    entry.set({"nested": [{"py/object": "bad"}]})
+    assert not cache.get("escaped")
+    raw = entry.path.read_bytes()
+    entry.path.write_bytes(raw.replace(b"py/object", rb"p\u0079\/object"))
+    assert not cache.get("escaped")

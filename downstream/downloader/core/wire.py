@@ -12,7 +12,6 @@ another version, and the export form refuses a malformed value.
 from __future__ import annotations
 
 import base64
-import json
 import logging
 import re
 from collections.abc import Callable, Iterable
@@ -571,6 +570,19 @@ def export_system(system: Any) -> str:
     return str(system)
 
 
+_JSON_SCALARS = (str, int, float, type(None))
+
+
+def _is_json_safe(value: Any) -> bool:
+    if isinstance(value, _JSON_SCALARS):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(isinstance(item, _JSON_SCALARS) or _is_json_safe(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, _JSON_SCALARS) and _is_json_safe(v) for k, v in value.items())
+    return False
+
+
 def serialize_track_data(track: Any) -> dict[str, Any] | None:
     """The JSON-safe part of a service-set ``track.data``.
 
@@ -585,10 +597,10 @@ def serialize_track_data(track: Any) -> dict[str, Any] | None:
         if key in MANIFEST_DATA_KEYS:
             continue
         try:
-            json.dumps(value)
-        except (TypeError, ValueError):
+            if _is_json_safe(value):
+                safe[key] = value
+        except RecursionError:
             continue
-        safe[key] = value
     return safe or None
 
 
@@ -676,14 +688,38 @@ def build_chapters(chapters: list[dict[str, Any]]) -> Chapters:
     return Chapters([Chapter(ch["timestamp"], ch.get("name")) for ch in chapters])
 
 
-def serialize_track_common(track: Any) -> dict[str, Any]:
+_TrackNames = dict[tuple, str | None]
+
+
+def _track_name(track: Any, names: _TrackNames | None) -> str | None:
+    # Built-in unnamed tracks share a localized label. Service names and templates can vary per track.
+    kind = type(track)
+    if (
+        names is None
+        or kind not in (Audio, Subtitle, Video)
+        or track.name is not None
+        or "get_track_name" in vars(track)
+        or (kind is Subtitle and config.subtitle.get("track_name_template"))
+    ):
+        return track.get_track_name()
+    key = (kind, str(track.language), track.is_original_lang)
+    if kind is Audio:
+        key += (track.descriptive,)
+    elif kind is Subtitle:
+        key += (track.cc, track.sdh, track.forced)
+    if key not in names:
+        names[key] = track.get_track_name()
+    return names[key]
+
+
+def serialize_track_common(track: Any, names: _TrackNames | None = None) -> dict[str, Any]:
     """The Track fields every track type shares, a superset of ``Track.to_dict()``."""
     return {
         "id": str(track.id),
         "language": str(track.language) if track.language else None,
         "is_original_lang": bool(getattr(track, "is_original_lang", False)),
         "name": getattr(track, "name", None),
-        "track_name": track.get_track_name(),
+        "track_name": _track_name(track, names),
         "needs_repack": bool(getattr(track, "needs_repack", False)),
         "edition": list(getattr(track, "edition", None) or []),
         "note": getattr(track, "note", None),
@@ -699,12 +735,14 @@ def serialize_tracks(tracks: Tracks, title: Any, include_url: bool = False) -> d
     video_tracks = sorted(tracks.videos, key=lambda t: t.bitrate or 0, reverse=True)
     audio_tracks = sorted(tracks.audio, key=lambda t: t.bitrate or 0, reverse=True)
     original_ids = original_audio_ids(audio_tracks, title)
+    names: _TrackNames = {}
     return {
-        "video": [serialize_video_track(t, include_url=include_url) for t in video_tracks],
+        "video": [serialize_video_track(t, include_url=include_url, names=names) for t in video_tracks],
         "audio": [
-            serialize_audio_track(t, include_url=include_url, is_original=t.id in original_ids) for t in audio_tracks
+            serialize_audio_track(t, include_url=include_url, is_original=t.id in original_ids, names=names)
+            for t in audio_tracks
         ],
-        "subtitles": [serialize_subtitle_track(t, include_url=include_url) for t in tracks.subtitles],
+        "subtitles": [serialize_subtitle_track(t, include_url=include_url, names=names) for t in tracks.subtitles],
     }
 
 
@@ -742,7 +780,9 @@ def served_url(track: Any) -> str | None:
     return shared_url(getattr(track, "url", None))
 
 
-def serialize_video_track(track: Video, include_url: bool = False) -> dict[str, Any]:
+def serialize_video_track(
+    track: Video, include_url: bool = False, *, names: _TrackNames | None = None
+) -> dict[str, Any]:
     """Convert video track to JSON-serializable dict."""
     codec_name = enum_name(track.codec)
     codec_value = track.codec.value if track.codec else codec_name
@@ -768,13 +808,15 @@ def serialize_video_track(track: Video, include_url: bool = False) -> dict[str, 
         "hlg_base": bool(getattr(track, "hlg_base", False)),
         "stereo": bool(getattr(track, "stereo", False)),
     }
-    result.update(serialize_track_common(track))
+    result.update(serialize_track_common(track, names))
     if include_url:
         result.update(url_fields(track))
     return result
 
 
-def serialize_audio_track(track: Audio, include_url: bool = False, is_original: bool = False) -> dict[str, Any]:
+def serialize_audio_track(
+    track: Audio, include_url: bool = False, is_original: bool = False, *, names: _TrackNames | None = None
+) -> dict[str, Any]:
     """Convert audio track to JSON-serializable dict.
 
     Get is_original from original_audio_ids so the flag always agrees with the
@@ -797,13 +839,15 @@ def serialize_audio_track(track: Audio, include_url: bool = False, is_original: 
         "bit_depth": track.bit_depth,
         "sample_rate": track.sample_rate,
     }
-    result.update(serialize_track_common(track))
+    result.update(serialize_track_common(track, names))
     if include_url:
         result.update(url_fields(track))
     return result
 
 
-def serialize_subtitle_track(track: Subtitle, include_url: bool = False) -> dict[str, Any]:
+def serialize_subtitle_track(
+    track: Subtitle, include_url: bool = False, *, names: _TrackNames | None = None
+) -> dict[str, Any]:
     """Convert subtitle track to JSON-serializable dict."""
     result = {
         "id": str(track.id),
@@ -812,7 +856,7 @@ def serialize_subtitle_track(track: Subtitle, include_url: bool = False) -> dict
         "sdh": track.sdh if hasattr(track, "sdh") else False,
         "cc": track.cc if hasattr(track, "cc") else False,
     }
-    result.update(serialize_track_common(track))
+    result.update(serialize_track_common(track, names))
     if include_url:
         result.update(url_fields(track))
     return result
