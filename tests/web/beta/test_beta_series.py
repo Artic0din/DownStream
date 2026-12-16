@@ -1977,7 +1977,9 @@ def test_service_logos_follow_episode_ids_and_exact_coverage_across_series_views
                 "by_service": {"ATVP": {"video": "1080p AVC SDR"}, "DSNP": {"video": "2160p HEVC DV"}},
             }
         },
-        "elsewhere": {"1": {"service": "NF", "count": 1, "episode_numbers": [1], "alternatives": {"BINGE": [1]}}},
+        "elsewhere": {
+            "1": {"service": "NF", "count": 1, "episode_titles": {"NF": ["Episode 1"], "BINGE": ["Episode 1"]}}
+        },
     }
     replace(screen, "probe/900001", body=json.dumps(listing))
     found = {
@@ -1988,13 +1990,17 @@ def test_service_logos_follow_episode_ids_and_exact_coverage_across_series_views
                 "seasons": {
                     "1": {
                         "episodes": 3,
-                        "episode_numbers": [1, 3, 4],
+                        "episode_titles": ["Episode 1", "Episode 4", "Episode 3"],
                         "sample_episode": "S01E04",
                         "quality": {"height": 720},
                     }
                 },
             },
-            {"service": "BINGE", "status": "found", "seasons": {"1": {"episodes": 4}}},
+            {
+                "service": "BINGE",
+                "status": "found",
+                "seasons": {"1": {"episodes": 4, "episode_numbers": [2], "episode_titles": ["Episode 2", "Episode 2"]}},
+            },
             {"service": "HIDDEN", "status": "needs_auth", "seasons": {"1": {"episode_numbers": [2]}}},
         ]
     }

@@ -7,6 +7,7 @@ E03 and E04 missing. A check of one series asks only it (POST /api/upgrades/chec
 import json
 import re
 
+import pytest
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
@@ -392,3 +393,29 @@ def test_all_episodes_confirms_and_queues_each_upgrade_on_its_own_service(downst
         {"episodeIds": [1001], "episodeFileIds": {"1001": 1501}, "service": "ATVP", "replace": True},
         {"episodeIds": [1002], "episodeFileIds": {"1002": 1502}, "service": "DSNP", "replace": True},
     ]
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_offer_changed_while_confirming_queues_nothing(downstream, tmp_path, page, bulk):
+    items = [
+        {"episodeId": 1001, "episodeFileId": 1501, "service": "ATVP", "file": "720p", "better": "1080p"},
+        {"episodeId": 1002, "episodeFileId": 1502, "service": "ATVP", "file": "720p", "better": "1080p"},
+    ]
+    calls = []
+    page.route("**/api/ui/download", lambda route: (calls.append(route.request.post_data_json), route.fulfill(json={})))
+    page.route("**/api/upgrades?tvdb=900001", lambda route: route.fulfill(json={"items": items, "scanned": True}))
+    page.route("**/api/upgrades", lambda route: route.fulfill(json={"scan": {"running": True}}))
+    opened(downstream, tmp_path, page, "/episodes" if bulk else "")
+    if bulk:
+        page.get_by_role("button", name="Select Upgrades, Season 1").click()
+        page.get_by_role("button", name="Upgrade 2 Episodes").click()
+    else:
+        page.locator('[data-season-toggle="1"]').click()
+        page.get_by_role("button", name="Upgrade Harbor Lights S01E01").click()
+    dialog = page.get_by_role("alertdialog")
+    expect(dialog).to_contain_text("Upgrade to 1080p on Apple TV+")
+    items[0]["service"] = "DSNP"
+    expect(page.locator('.qavail img[src="/services/DSNP.png"]').first).to_be_attached()
+    dialog.get_by_role("button", name="Upgrade").click()
+    expect(page.locator("#live")).to_contain_text("Review")
+    assert calls == []

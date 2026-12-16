@@ -72,6 +72,7 @@ function onDisk(e, hasPill = false) {
   if (!e.hasFile || hasPill && !details) return '';
   return `<span class="qmeta"><strong>On disk</strong>${details ? ` · ${esc(details)}` : ''}</span>`;
 }
+const sameUpgrade = (a, b) => !b?.running && a?.service === b?.service && a?.better === b?.better && a?.episodeFileId === b?.episodeFileId;
 const upgradeLabel = (up, u, e) => upgradeDescription(up, u.season_pages?.[e.seasonNumber]?.service || u.service);
 function missingQualSeasons(probe, eps, trusty) {
   if (!probe) return [];
@@ -640,8 +641,7 @@ function detail(root, s, u, watch, onLeave) {
       const note = up ? `\n${upgradeLabel(up, u, ep)}` : replaceNote(qt.listing, [ep]);
       if (!await confirmed(`${verb} ${code(ep)}?`, verb, `Replaces the file on disk of ${code(ep)} ${ep.title}.${note}`) || !root.isConnected) return;
       const current = qt.listing.episodes.get(id)?.upgrade;
-      if (current?.running || trail(ep, cardMap, sent) || !epMap.get(id)?.hasFile || epMap.get(id).episodeFileId !== ep.episodeFileId
-        || current?.service !== up?.service || current?.better !== up?.better || current?.episodeFileId !== up?.episodeFileId) {
+      if (!sameUpgrade(up, current) || trail(ep, cardMap, sent) || !epMap.get(id)?.hasFile || epMap.get(id).episodeFileId !== ep.episodeFileId) {
         say(`${code(ep)} changed. Review it again before replacing it.`, root);
         return;
       }
@@ -1321,8 +1321,10 @@ function episodes(root, s, u, watch, onLeave) {
     const picked = Object.entries(sel).filter(([, ids]) => ids.length);
     const total = picked.reduce((acc, [, ids]) => acc + ids.length, 0);
     const kList = picked.map(([k]) => k), v = kList.length > 1 ? 'Review' : VERBS[kList[0]]?.[0] || 'Download';
-    const diskEps = sel.disk.map(id => epMap.get(id)).filter(Boolean);
-    const upgrades = new Map(sel.up.map(id => [id, qt.listing.episodes.get(id).upgrade]));
+    const snapshot = epMap;
+    const diskEps = sel.disk.map(id => snapshot.get(id));
+    const upgrades = new Map(sel.up.map(id => [id, qt.listing.episodes.get(id)?.upgrade]));
+    if (picked.some(([, ids]) => ids.some(id => !snapshot.has(id))) || sel.up.some(id => !upgrades.get(id))) return null;
     const note = manual ? '' : replaceNote(qt.listing, diskEps) + sel.up.map(id => {
       const ep = epMap.get(id);
       return `\n${code(ep)} · ${upgradeLabel(upgrades.get(id), u, ep)}`;
@@ -1333,6 +1335,14 @@ function episodes(root, s, u, watch, onLeave) {
     const disk = Object.fromEntries((eps || []).filter(e => e.episodeFileId && diskSet.has(e.id)).map(e => [e.id, e.episodeFileId]));
     const w = v === 'Review' ? 'Download' : v;
     if (v !== 'Download' && !await confirmed(`${w} ${plural(total, 'Episode', 'Episodes')}?`, w, text)) return null;
+    if (!root.isConnected) return null;
+    for (const [id, offer] of upgrades) {
+      const ep = epMap.get(id), info = ep && infoOf(ep);
+      if (info?.kind !== 'up' || !sameUpgrade(offer, info.up) || snapshot.get(id).episodeFileId !== ep.episodeFileId) {
+        say('Episodes changed. Review your selection before replacing files.', root);
+        return null;
+      }
+    }
     return { up, disk, groups: Map.groupBy(sel.up, id => upgrades.get(id).service || '') };
   }
   const upgrades = upgradesOf(root, s, answer => qt.setUpgrades(answer.items), onLeave);

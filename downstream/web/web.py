@@ -10897,13 +10897,17 @@ SERVICE_LIST_MATCHING = 2  # bump when title-matching rules change: kept listing
 service_lists_lock = threading.Lock()  # the sync's threads and the page's checks write it at once
 
 
-def keep_elsewhere(tvdb: int, show: dict, elsewhere: dict, expected_checked: str) -> None:
+def keep_elsewhere(tvdb: int, show: dict, elsewhere: dict, expected_checked: str, started: int) -> None:
     lists_path = sonarr_sync.current_coordinator().data_path("service_lists.json")
     with service_lists_lock:
         lists = read_json(lists_path, {})
         listing = lists.get(str(tvdb))
         if same_listing(listing, show) and listing.get("checked") == expected_checked:
-            listing.update(elsewhere=elsewhere, elsewhere_checked=datetime.now(timezone.utc).isoformat())
+            if started < listing.get("elsewhere_started", 0) <= time.time_ns():
+                return
+            listing.update(
+                elsewhere=elsewhere, elsewhere_checked=datetime.now(timezone.utc).isoformat(), elsewhere_started=started
+            )
             write_atomic(lists_path, json.dumps(lists))
 
 
@@ -10969,6 +10973,7 @@ def keep_service_list(
                     "qualities_at",
                     "elsewhere",
                     "elsewhere_checked",
+                    "elsewhere_started",
                 )
                 if k in was
             }
@@ -11522,7 +11527,7 @@ def refresh_service_lists(now: datetime) -> int:
 
 def seasons_elsewhere(show: dict, serie: dict, found: dict, *, inst: Mapping | None = None) -> dict:
     """The seasons missing from the series' service found on another one, offered on its page: {season: {"service",
-    "url", "count", "episode_numbers"}}. Only aired seasons with none of their episodes on the service and no page of
+    "url", "count", "episode_titles"}}. Only aired seasons with none of their episodes on the service and no page of
     their own; asked of each other service that searches, by the one result of the series' title whose listing holds
     at least half of the season's aired episodes under that season's number."""
     now = datetime.now(timezone.utc).isoformat()
@@ -11565,16 +11570,19 @@ def seasons_elsewhere(show: dict, serie: dict, found: dict, *, inst: Mapping | N
             if len(held) * 2 < len(aired):
                 continue
             key = str(season)
-            if key in out:
-                out[key].setdefault("alternatives", {})[service["tag"]] = sorted(held)
-                continue
-            out[key] = {
-                "service": service["tag"],
-                "url": url,
-                "count": len(held),
-                "episode_numbers": sorted(held),
-                **({"season": season} if season != 1 else {}),
-            }
+            entry = out.setdefault(
+                key,
+                {
+                    "service": service["tag"],
+                    "url": url,
+                    "count": len(held),
+                    "episode_titles": {},
+                    **({"season": season} if season != 1 else {}),
+                },
+            )
+            entry["episode_titles"][service["tag"]] = availability.episode_titles(
+                t for t in listed if int(t.get("season") or 0) == season
+            )
         time.sleep(SERVICE_LIST_PAUSE)
     return out
 
@@ -11689,6 +11697,7 @@ async def probe(request):
         with sonarr_sync.on_coordinator(coord):
             inst = sonarr_named(str(body.get("sonarr") or ""), coordinator=coord)
             inst_kw = {"inst": inst} if inst is not None else {}
+            started = time.time_ns()
             found = await _run_ui_sync(
                 lambda: probe_series(
                     show,
@@ -11719,7 +11728,9 @@ async def probe(request):
                     saved = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
                     found["elsewhere"] = saved.get("elsewhere", {}) if same_listing(saved, show) else {}
                 if checked and "elsewhere_error" not in found:
-                    await asyncio.to_thread(keep_elsewhere, int(body["tvdbId"]), show, found["elsewhere"], checked)
+                    await asyncio.to_thread(
+                        keep_elsewhere, int(body["tvdbId"]), show, found["elsewhere"], checked, started
+                    )
                 if main_sonarr:
                     saved_hit = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
                     if same_listing(saved_hit, show):

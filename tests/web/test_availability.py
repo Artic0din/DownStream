@@ -1367,8 +1367,8 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     assert track_calls == ["S02E06", "S03E04", "S04E02", "S05E02", "S06E01", "S07E05"]
     assert row["label"] == "2018 · Purchase"
     assert row["entitlement"] == "Episodes available"
-    assert row["seasons"]["1"]["episode_numbers"] == [1, 2, 3, 4, 5]
-    assert row["seasons"]["3"]["episode_numbers"] == [1, 2, 4]
+    assert row["seasons"]["1"]["episode_titles"] == [f"Ep {n}" for n in range(1, 6)]
+    assert row["seasons"]["3"]["episode_titles"] == []
     assert row["seasons"]["1"]["quality"]["video"] == "2160p HEVC DV"
     assert row["seasons"]["1"]["quality_probed_at"] == t0.isoformat()
     assert row["seasons"]["6"]["quality_probed_at"] == t_3d.isoformat()

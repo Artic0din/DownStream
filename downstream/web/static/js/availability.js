@@ -39,6 +39,15 @@ export function upgradeDescription(up, fallback) {
 }
 const height = q => Number(q?.video?.match(/\b(\d+)p\b/i)?.[1] || q?.height || 0);
 
+function uniqueTitles(values, title) {
+  const names = new Map();
+  for (const value of values) {
+    const key = title(value)?.trim().toLowerCase();
+    if (key) names.set(key, names.has(key) ? null : value);
+  }
+  return names;
+}
+
 export function seriesAvailability(u, eps, probe, cached, upgrades) {
   const services = new Set(), seasons = new Map(), episodes = new Map();
   const configs = u.sources?.length ? u.sources : [u];
@@ -48,16 +57,24 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
     return { config, listing };
   });
   const season = n => {
-    if (!seasons.has(n)) seasons.set(n, { services: new Set(), samples: new Map(), serviceEpisodeNumbers: new Map() });
+    if (!seasons.has(n)) seasons.set(n, { services: new Set(), samples: new Map(), byEpisodeId: new Map() });
     return seasons.get(n);
   };
-  const addSeason = (n, tag, sample, numbers) => {
+  const localTitles = new Map();
+  const addSeason = (n, tag, sample, titles) => {
     if (!tag) return;
     const entry = season(n);
     services.add(tag);
     entry.services.add(tag);
     if (sample && qualityText(sample)) entry.samples.set(tag, sample);
-    if (numbers?.length) entry.serviceEpisodeNumbers.set(tag, new Set([...(entry.serviceEpisodeNumbers.get(tag) || []), ...numbers]));
+    if (!titles?.length) return;
+    if (!localTitles.has(n)) localTitles.set(n, uniqueTitles((eps || []).filter(e => e.seasonNumber === n), e => e.title));
+    for (const [key, title] of uniqueTitles(titles, t => t)) {
+      const ep = title && localTitles.get(n).get(key);
+      if (!ep) continue;
+      if (!entry.byEpisodeId.has(ep.id)) entry.byEpisodeId.set(ep.id, new Set());
+      entry.byEpisodeId.get(ep.id).add(tag);
+    }
   };
   const failed = (listing, config, n) => listing?.error || listing?.pages?.[n]?.error
     || (config.season_pages?.[n]?.url && !Object.hasOwn(listing?.pages?.[n] || {}, 'count'));
@@ -81,13 +98,13 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
       const n = +key, tag = row.service;
       const matching = attached.filter(x => x.config.service === tag || pageTag(x.config, n) === tag);
       if (matching.length && !matching.some(x => listsSeason(x.listing, x.config, n) && pageTag(x.config, n) === tag)) continue;
-      const numbers = matching.length || configs.some(x => x.service === tag) ? null : info.episode_numbers;
-      addSeason(n, tag, info.quality && { ...info.quality, episode: info.sample_episode }, numbers);
+      const titles = matching.length || configs.some(x => x.service === tag) ? null : info.episode_titles;
+      addSeason(n, tag, info.quality && { ...info.quality, episode: info.sample_episode }, titles);
     }
   }
   for (const [key, other] of Object.entries(probe?.elsewhere || {})) {
-    addSeason(+key, other.service, null, other.episode_numbers);
-    for (const [tag, numbers] of Object.entries(other.alternatives || {})) addSeason(+key, tag, null, numbers);
+    addSeason(+key, other.service);
+    for (const [tag, titles] of Object.entries(other.episode_titles || {})) addSeason(+key, tag, null, titles);
   }
   for (const [key, q] of Object.entries(probe?.qualities || {})) {
     const n = +key, winner = q.service || pageTag(u, n);
@@ -120,7 +137,7 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
       if (!matching.length) addSonarrMatch(probe, configs.find(x => x.service === tag) || { service: tag });
       else if (matching.length === 1 && accepts(probe, u, n, e.id, merged)) addSonarrMatch(matching[0].listing, matching[0].config, merged);
     }
-    for (const [tag, numbers] of entry.serviceEpisodeNumbers) if (numbers.has(e.episodeNumber)) add(tag);
+    for (const tag of entry.byEpisodeId.get(e.id) || []) add(tag);
     if (upgrade) {
       const tag = upgrade.service || pageTag(u, n);
       add(tag, { video: upgrade.better });

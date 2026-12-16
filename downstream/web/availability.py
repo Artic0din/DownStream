@@ -650,6 +650,10 @@ def _sanitize_error(err: Exception, sanitize_error_fn: Callable[[Exception], str
     return cleaned[:MAX_ERROR_CHARS]
 
 
+def episode_titles(episodes: Iterable[Mapping[str, Any]]) -> list[str]:
+    return [name for ep in episodes if isinstance(name := ep.get("name"), str) and name.strip()]
+
+
 def _episode_number(episode: Mapping[str, Any]) -> int:
     try:
         return int(episode.get("number") or 0)
@@ -908,7 +912,7 @@ def probe_service_availability(
         season_key = str(season_num)
         coverage = {
             "episodes": len(eps),
-            "episode_numbers": sorted({n for ep in eps if (n := _episode_number(ep)) > 0}),
+            "episode_titles": episode_titles(eps),
             "sample_episode": rep_key,
         }
 
