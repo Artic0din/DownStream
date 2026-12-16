@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import pytest
 from playwright.sync_api import Page, expect
 
 import downstream.web
@@ -99,7 +100,10 @@ def test_the_new_ui_keeps_to_its_line_budget():
     assert not long, f"lines over {MAX_LINE_LENGTH} characters (the longest of each file): {long}"
 
 
-def test_the_first_load_is_at_most_100_kb(downstream, tmp_path, page: Page):
+@pytest.mark.parametrize("navigation_api", [True, False], ids=["native", "fallback"])
+def test_the_first_load_is_at_most_100_kb(downstream, tmp_path, page: Page, navigation_api):
+    if not navigation_api:
+        page.add_init_script("Object.defineProperty(window, 'navigation', {value: undefined})")
     server = downstream(configured(tmp_path))
     server.log_in(page)
     sizes = {}

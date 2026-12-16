@@ -1,5 +1,5 @@
 // Quality (#458): the quality ladders and who uses which, the upgrade settings, and the release groups; and a ladder's editor
-import { LATE, S, api, busy, confirmed, esc, failed, field, glyph, ic, paint, save, say, skeleton, state, svc } from 'app';
+import { LATE, S, api, busy, confirmed, esc, failed, field, glyph, ic, paint, redraw, save, say, skeleton, state, svc } from 'app';
 import { ladderOf, mini, plural } from './series.js';
 
 const CODECS = [['', 'Any Codec'], ['AVC', 'H.264'], ['HEVC', 'H.265'], ['AV1', 'AV1'], ['VP9', 'VP9'], ['VP8', 'VP8'], ['VC1', 'VC-1']];
@@ -180,7 +180,10 @@ export function render(root, { ladder }) {
 
   function editor(i) {
     const fresh = i < 0, was = fresh ? { name: '', steps: [{ codec: '', range: '', min: 0, max: 0 }] } : C.quality_ladders[i];
-    if (!was) return location.replace('#/settings/quality');
+    if (!was) {
+      history.replaceState(history.state, '', '#/settings/quality');
+      return redraw();
+    }
     const steps = was.steps.map(norm), original = JSON.stringify(steps);
     paint(root, ladderPage(C, i, was));
     const form = root.querySelector('form'), button = root.querySelector('[form="f-ladder"]'), ol = form.querySelector('.lsteps');
