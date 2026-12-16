@@ -7,7 +7,6 @@ Baseline directly agent-addressed bytes (`AGENTS.md`, `GLOSSARY.md`, `docs/web/a
 | Path | File bytes | Claim (short) | Class | Action | Proof / Enforcement target |
 | --- | ---: | --- | --- | --- | --- |
 | `AGENTS.md:3-6` | 1,433 | Package layout (`downstream/downloader/`, `downstream/services/` 14 tags, `downstream/web/`) and entry points | Restates | Delete | `pyproject.toml:63-65`, `downstream/services/*/__init__.py` |
-| `AGENTS.md:8` | (incl.) | Keep `.github/workflows/ci.yml` and `.forgejo/workflows/ci.yml` in parity | Restates | Delete | Already enforced by `tests/web/test_ci_parity.py:62-79` |
 | `AGENTS.md:10-22` | (incl.) | `## Checks` list (11 commands; drifted — omitted unified server/container suite at `.github/workflows/ci.yml:100`) | Enforceable | Convert & keep synced | Bidirectional check in `tests/web/test_ci_parity.py:108`; keep `## Checks` synced |
 | `GLOSSARY.md:1-21` | 988 | Canonical domain vocabulary (`Engine`, `Service`, `Relay`, `Job`) and avoided synonyms | Judgment | Keep for Phase 3 ablation | No deterministic check enforces prose naming across new modules/issues |
 | `docs/web/agents/domain.md:1-51` | 2,042 | Generic instructions to read `GLOSSARY.md` and `docs/adr/` (0 repo refs) | Restates | Delete | Duplicates installed `domain-modeling` / `improve-codebase-architecture` skills |
