@@ -141,7 +141,8 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     open(root, m.tmdbId, false, at, keep);
   });
   const get = (button, where, hit) => ask(button, retry ? 'Importing' : 'Downloading', where, `/api/movies/${m.tmdbId}/download`,
-    { ...(hit ? { service: hit.service, title: hit.title, profile_stamp: hit.decision?.stamp } : imported && { retry: true }), ...(imported && { replace: true }) },
+    { ...(hit ? { service: hit.service, title: hit.title, profile_stamp: hit.decision?.stamp, movieFileId: hit.decision?.movieFileId }
+      : imported && { retry: true }), ...(imported && { replace: true }) },
     () => `${m.title} ${retry ? 'handed to Radarr' : 'queued'}`);
   form.addEventListener('submit', e => {
     e.preventDefault();

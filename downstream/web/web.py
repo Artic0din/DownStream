@@ -3480,6 +3480,7 @@ def profile_episode(
         if decision := candidate.get("decision"):
             if file is not None:
                 ladder = candidate["ladder"]
+                decision["ladder"] = ladder["name"]
                 current = stream_profiles.disk(ladder, file)
                 decision["comparison"] = stream_profiles.compare(ladder, current, decision)
             matches.append(decision)
@@ -3503,6 +3504,7 @@ def profile_episodes(
     draft: dict | None = None,
     numbering: Mapping | None = None,
     include_current: bool = True,
+    upgrade_only: bool = False,
 ) -> list[dict]:
     with sonarr_sync.on_coordinator(coord):
         config = sonarr_sync.read_file(coord)
@@ -3525,9 +3527,7 @@ def profile_episodes(
                 continue
             if draft:
                 show = {**show, "ladder": draft["name"], "season_ladders": {}}
-            if "profile" not in (
-                sonarr_sync.series_ladder_of(sonarr_sync.season_page(show, ep["seasonNumber"]), config) or {}
-            ):
+            if not sonarr_sync.episode_profiles(show, config, ep["seasonNumber"]):
                 continue
             show = sonarr_sync.with_options(show, {**extra, "service": service} if extra else None)
             current = None
@@ -3539,7 +3539,19 @@ def profile_episodes(
                     )
                     files[sid] = {e["id"]: e["episodeFile"] for e in library if e.get("episodeFile")}
                 current = files[sid].get(ep["id"], {})
-            results.append(profile_episode(show, ep, config, coord, file=current, service=service, numbering=numbering))
+            report = profile_episode(show, ep, config, coord, file=current, service=service, numbering=numbering)
+            if upgrade_only:
+                eligible = []
+                for choice in report["matches"]:
+                    comparison = choice.get("comparison", {})
+                    if comparison.get("upgrade"):
+                        eligible.append(choice)
+                    else:
+                        report["failures"].append(
+                            {"service": choice["service"], "reason": comparison.get("reason", "File unavailable")}
+                        )
+                report["matches"] = eligible
+            results.append(report)
         return results
 
 
@@ -3587,7 +3599,16 @@ async def profile_preview(request: web.Request) -> web.Response:
             "options": check_options(real_options(body["options"], {}), options.dl_specs(), "preview"),
             "bypass_ladder": body.get("bypass_ladder") is True,
         }
-    result = await _run_ui_sync(profile_episodes, coord, ids, inst, draft=draft, service=service, extra=extra)
+    result = await _run_ui_sync(
+        profile_episodes,
+        coord,
+        ids,
+        inst,
+        draft=draft,
+        service=service,
+        extra=extra,
+        upgrade_only=body.get("profile_upgrade") is True,
+    )
     return web.json_response(result)
 
 
@@ -3629,7 +3650,11 @@ async def download_movie(request):
         title=title or None,
         replace=replace,
         retry=retry,
-        **({"profile_stamp": body["profile_stamp"]} if body.get("profile_stamp") else {}),
+        **(
+            {"profile_stamp": body["profile_stamp"], "reviewed_file": body.get("movieFileId")}
+            if body.get("profile_stamp")
+            else {}
+        ),
     )
     return web.json_response({"queued": True})
 
@@ -13798,8 +13823,11 @@ async def _submit_download(coord: JobCoordinator, body: dict):
     if not isinstance(profile_upgrade, bool):
         raise web.HTTPBadRequest(text="Expected an upgrade flag")
     stamps = body.get("profile_stamps", {})
+    requested_ids = {str(i) for i in ids}
     if not isinstance(stamps, dict) or not all(
-        k in {str(i) for i in ids} and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+        k in requested_ids
+        and v
+        and all(isinstance(s, str) and re.fullmatch(r"[0-9a-f]{64}", s) for s in (v if isinstance(v, list) else [v]))
         for k, v in stamps.items()
     ):
         raise web.HTTPBadRequest(text="Invalid profile choices")
@@ -13818,12 +13846,19 @@ async def _submit_download(coord: JobCoordinator, body: dict):
         if stamps.keys() - by_id.keys():
             raise web.HTTPConflict(text="Profile changed. Review the download again.")
         for key, choices in by_id.items():
-            selected = next((d for d in choices if key not in stamps or d["stamp"] == stamps[key]), None)
+            reviewed = stamps.get(key)
+            if isinstance(reviewed, list):
+                if not choices or choices[0]["stamp"] != reviewed[0]:
+                    raise web.HTTPConflict(text="Recommended tracks changed. Review the download again.")
+                stamps[key] = [d["stamp"] for d in choices if d["stamp"] in reviewed]
+                selected = choices[0]
+            else:
+                selected = next((d for d in choices if not reviewed or d["stamp"] == reviewed), None)
             if not selected:
                 raise web.HTTPConflict(text="No matching tracks remain. Review the download again.")
             if profile_upgrade and not selected.get("comparison", {}).get("upgrade"):
                 raise web.HTTPConflict(text="The replacement no longer meets the upgrade policy. Check upgrades again.")
-            if target_service:
+            if target_service or profile_upgrade:
                 stamps[key] = selected["stamp"]
         if stamps:
             extra = {**(extra or {}), "profile_stamps": stamps}
@@ -14244,8 +14279,9 @@ def upgrade_candidates(
             attached = sources.ordered_sources(show, config)
             series_ladder = sonarr_sync.series_ladder_of(show, config)
             season_nums = {int(n) for src in attached for n in (src.get("season_pages") or {})}
-            has_ladder = bool(series_ladder) or any(
-                _shared_season_ladder(attached, n, config) is not None for n in season_nums
+            has_ladder = bool(series_ladder or sonarr_sync.episode_profiles(show, config)) or any(
+                _shared_season_ladder(attached, n, config) is not None or sonarr_sync.episode_profiles(show, config, n)
+                for n in season_nums
             )
             if not has_ladder and not show.get("season_ladders"):
                 continue
@@ -14253,8 +14289,10 @@ def upgrade_candidates(
         else:
             show = sources.materialize_single_source(show)
             pages = {n: sonarr_sync.season_page(show, int(n)) for n in show.get("season_pages") or {}}
-            if not show.get("season_ladders") and not any(
-                sonarr_sync.ladder_of(p, config) for p in [show, *pages.values()]
+            if (
+                not show.get("season_ladders")
+                and not sonarr_sync.episode_profiles(show, config)
+                and not any(sonarr_sync.ladder_of(p, config) for p in [show, *pages.values()])
             ):
                 continue  # no ladder for any of its services: Sonarr not asked
         every = client.episodes(target, series_id=serie["id"], include_subresources="episodeFile")  # one call, not two
@@ -14273,10 +14311,10 @@ def upgrade_candidates(
             file = files[e["episodeFileId"]]
             effective = sonarr_sync.season_page(show, e["seasonNumber"])
             active = sonarr_sync.series_ladder_of(effective, config)
-            if active and "profile" in active:
-                if active["profile"].get("upgrades"):
+            if policies := sonarr_sync.episode_profiles(show, config, e["seasonNumber"]):
+                if enabled := next((p for p in policies if p["profile"].get("upgrades")), None):
                     track = ladder_track(file.get("mediaInfo") or {})
-                    work.append((serie, show, active, {**e, "episodeFile": file}, track, None))
+                    work.append((serie, show, enabled, {**e, "episodeFile": file}, track, None))
                 continue
             if multi:
                 if effective.get("ladder") == "off":
@@ -14544,6 +14582,7 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
                     )
                     if item:
                         item["decision"] = decision
+                        item["ladder"] = decision["ladder"]
                         item["profile_stamp"] = fingerprint
                         found.append(item)
                 if report["complete"]:

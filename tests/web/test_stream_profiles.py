@@ -110,6 +110,8 @@ def test_ranked_episode_sources_enforce_policy_and_priority(monkeypatch, tmp_pat
     show["sources"][2]["ladder"] = "off"
     show["sources"][1]["ladder"] = "1080p Compatibility"
     assert ranked() == ["ATVP", "NF"]
+    show["season_ladders"] = {"1": "1080p Quality HDR"}
+    assert ranked() == ["ATVP", "NF"]
     show["sources"][1].pop("ladder")
     options["ATVP"][0]["title"] = {"availability": {"access": "denied"}}
     options["AMZN"][0]["subtitles"] = [{"language": "en", "forced": True}]
@@ -341,3 +343,32 @@ def test_uncertain_access_and_payment_are_distinct():
     assert profiles.access_error({"availability": {"paid": True}}) == "Payment required"
     assert profiles.access_error({"availability": {"access": "denied"}}) == "Access denied"
     assert not profiles.access_error({"availability": {"paid": True, "access": "granted"}})
+
+
+def test_unknown_codec_is_not_a_download_filter():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for())
+    for kind in ("audio", "video"):
+        parts = listing()
+        parts[0][kind][0]["codec"] = "None"
+        choice = profiles.select(ladder, "NF", parts)
+        assert choice.reasons and not choice.options
+
+
+def test_manual_forced_tracks_are_kept_but_do_not_satisfy_dialogue():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for())
+    parts = listing()
+    parts[0]["subtitles"] += [{"language": "en", "forced": True}, {"language": "fr", "forced": True}]
+    manual = {"service": "NF", "_manual_profile": True}
+    forced = {"forced_subs_only": True, "forced_s_lang": ["en"]}
+    request = dict(forced)
+    sync.apply_ladder_tracks(manual, request, ladder, parts)
+    assert request["forced_subs_only"] and request["forced_s_lang"] == ["en"] and not request.get("no_subs")
+    ladder["profile"]["require_subs"] = ["en"]
+    assert profiles.select(ladder, "NF", parts, forced, manual).reasons
+    request = {"s_lang": ["en"], "forced_subs": True, "forced_s_lang": ["fr"]}
+    sync.apply_ladder_tracks(manual, request, ladder, parts)
+    assert request["s_lang"] == ["en"] and request["forced_s_lang"] == ["fr"] and request["forced_subs"]

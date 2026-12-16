@@ -7,7 +7,7 @@ their original order, fallback and Off behaviour until you opt in.
 1. Put formats you consider equal in the same tier. Start at tier 1 and number tiers consecutively. Set the
    codec, dynamic range, heights and bitrate limits in kbps. For example, put 1080p HDR10 and HDR10+ in tier 1.
 2. Choose required languages and compatibility checks. Required subtitles must include full dialogue. A forced
-   track alone cannot qualify. A Dolby Vision fallback check needs evidence of an HDR base in the listed stream.
+   track alone cannot qualify. You can still select forced subtitles in Choose Tracks. A Dolby Vision fallback check needs evidence of an HDR base in the listed stream.
 3. Select shared rules. Editing a rule changes every profile that uses it, including copies. Give a match positive
    or negative points, or reject it. Set a minimum score if you want to rule out low scores.
 4. Choose a library movie or a series and episode under **Test profile**, then select **Test Profile**. The test
@@ -44,7 +44,9 @@ Stereo loses 200 points.
 
 Season results are estimates based on sampled tracks. Check the individual episode or movie for the actual
 selection, score breakdown, rejected services and available alternatives. An unknown score means a fact was
-missing. DownStream checks explicit choices again before queuing and asks you to review a changed selection.
+missing. DownStream checks the reviewed tracks again before queuing. If the recommendation changes, review it again.
+Automatic can try other reviewed streams if a download fails. Choosing a specific listing limits the download
+to that listing. If Radarr replaces a movie after your search, search again to review the new file.
 
 Turn on **Suggest upgrades** to compare against library file metadata. You can allow audio-only and service-only
 improvements separately. Minimum gain is inclusive. When both a target tier and score are set, suggestions stop

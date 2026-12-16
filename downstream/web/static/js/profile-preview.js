@@ -7,7 +7,7 @@ const tracks = ({ video: v, audio: a, other_audio: extra, subtitles: s }) => [
   [v.height && v.height + 'p', v.codec, v.range === 'HDR10P' ? 'HDR10+' : v.range, v.bitrate && v.bitrate + ' kbps'].filter(Boolean).join(' '),
   [a.language, a.codec, a.channels, a.atmos && 'Atmos', a.bitrate && a.bitrate + ' kbps', a.is_original && 'Original'].filter(Boolean).join(' '),
   extra?.map(t => [t.language, t.codec, t.channels].filter(Boolean).join(' ')).join(', '),
-  s?.length && 'Subtitles ' + s.map(t => t.language).join(', '),
+  s?.length && 'Subtitles ' + s.map(t => t.language + (t.forced ? ' (forced)' : '')).join(', '),
 ].filter(Boolean).join(' · ');
 const unknown = d => d.unknown.length ? `<div class="s">Unknown · ${esc(d.unknown.join(', '))}</div>` : '';
 export function decisionView(d, recommended = false) {
@@ -43,12 +43,13 @@ export async function reviewDownload(body) {
         const groups = new Map();
         for (const id of body.episodeIds) {
           const report = reports.find(r => r.id === id), index = form.elements['source-' + id]?.value;
-          const chosen = body.service ? report?.matches[0] : index ? report.matches[+index] : null;
+          const manual = index || body.service || body.profile_upgrade;
+          const chosen = manual ? report?.matches[Number(index || 0)] : null;
           const service = chosen?.service || body.service || '';
           if (!groups.has(service)) groups.set(service, { ...body, episodeIds: [], ...(service && { service }) });
           const group = groups.get(service);
           group.episodeIds.push(id);
-          if (chosen) (group.profile_stamps ??= {})[id] = chosen.stamp;
+          if (report) (group.profile_stamps ??= {})[id] = chosen?.stamp || report.matches.map(d => d.stamp);
         }
         resolve([...groups.values()]);
       },
@@ -64,14 +65,13 @@ export async function ask(ids, { sonarr = '', retry = false, replace = false, fi
     const body = {
       episodeIds, ...(sonarr ? { sonarr } : {}), ...(retry ? { retry } : {}), ...(replace ? { replace } : {}),
       ...(service ? { service } : {}), ...(options ? { options } : {}), ...(bypassLadder ? { bypass_ladder: true } : {}),
-      ...(files && { episodeFileIds: files(episodeIds) }),
+      ...(files && { episodeFileIds: files(episodeIds) }), ...(upgrade && { profile_upgrade: true }),
     };
     try {
       const groups = S?.config.quality_ladders.some(l => l.profile) ? await reviewDownload(body) : [body];
       if (!groups.length) break;
       for (const group of groups) {
         if (files) group.episodeFileIds = files(group.episodeIds);
-        if (upgrade && group.profile_stamps) group.profile_upgrade = true;
         job = (await api('/api/ui/download', group))?.job_id;
         queued.push(...group.episodeIds);
       }

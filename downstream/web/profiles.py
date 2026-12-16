@@ -122,7 +122,7 @@ def _matches(rule: Row, part: Row, service: str) -> bool | None:
         tracks = part.get("subtitles")
         if tracks is None or part.get("unlisted_subtitles"):
             return None
-        if any(lang(t, value) for t in tracks):
+        if any(lang(t, value) for t in tracks if not t.get("forced")):
             return True
         return None if any(not t.get("language") for t in tracks) else False
     if not audio:
@@ -261,11 +261,15 @@ def tier_of(ladder: Row, video: Row) -> int | None:
     return None
 
 
+def _known_codec(track: Row) -> bool:
+    return str(track.get("codec") or "").strip().lower() not in {"", "none", "unknown", "null"}
+
+
 def _audio_choices(part: Row, req: Row, manual: bool) -> list[dict]:
     codes = tokens(req.get("a_lang") or req.get("lang"))
     choices = []
     for track in part.get("audio") or []:
-        if not _allowed(track, codes) or not language_code(track.get("language")) or not track.get("codec"):
+        if not _allowed(track, codes) or not language_code(track.get("language")) or not _known_codec(track):
             continue
         if bool(track.get("descriptive")) != bool(req.get("audio_description_only")):
             continue
@@ -301,7 +305,23 @@ def _subtitles(part: Row, policy: Row, req: Row, show: Row) -> list[dict] | None
     accepted = tokens(show.get("subs_accept"))
     if accepted and not any(lang(t, code) for t in selected for code in accepted):
         return None
-    return selected if all(any(lang(t, code) for t in selected) for code in required) else None
+    if not all(any(lang(t, code) for t in selected) for code in required):
+        return None
+    if not req.get("no_subs") and (req.get("forced_subs_only") or req.get("forced_subs") or req.get("forced_s_lang")):
+        codes = tokens(req.get("forced_s_lang") or req.get("s_lang"))
+        forced = [
+            compact(t)
+            for t in part.get("subtitles") or []
+            if t.get("forced") and language_code(t.get("language")) and _allowed(t, codes)
+        ]
+        if req.get("forced_subs_only") and not forced:
+            return None
+        if show.get("_manual_profile") and any(
+            not any(lang(t, c) for t in forced) for c in codes if not c.startswith("-") and c != "all"
+        ):
+            return None
+        selected.extend(forced)
+    return selected
 
 
 def _options(parts: list[dict]) -> dict:
@@ -329,9 +349,13 @@ def _options(parts: list[dict]) -> dict:
         opts["channels"] = float(audio["channels"])
     if audio.get("atmos") is False:
         opts["no_atmos"] = True
-    if langs := list(dict.fromkeys(t["language"] for t in parts[0]["subtitles"])):
+    subtitles = parts[0]["subtitles"]
+    if langs := list(dict.fromkeys(t["language"] for t in subtitles if not t.get("forced"))):
         opts["s_lang"] = langs
-    else:
+    if forced := list(dict.fromkeys(t["language"] for t in subtitles if t.get("forced"))):
+        opts["forced_s_lang"] = forced
+        opts["forced_subs" if langs else "forced_subs_only"] = True
+    if not subtitles:
         opts["no_subs"] = True
     return opts
 
@@ -390,9 +414,14 @@ def select(
     if None in subs:
         return Decision(service, reasons=["Required subtitles unavailable"])
     if len(parts) > 1:
-        common = set.intersection(*[{t["language"] for t in sub or []} for sub in subs])
+        common = set.intersection(*[{(t["language"], bool(t.get("forced"))) for t in sub or []} for sub in subs])
         subs = [
-            _subtitles({"subtitles": [t for t in sub or [] if t["language"] in common]}, policy, req, source)
+            _subtitles(
+                {"subtitles": [t for t in sub or [] if (t["language"], bool(t.get("forced"))) in common]},
+                policy,
+                req,
+                source,
+            )
             for sub in subs
         ]
         if None in subs:
@@ -427,7 +456,7 @@ def select(
         return Decision(service, reasons=["Required audio unavailable or unknown"])
     video = _common_tracks(
         [
-            [compact(t) for t in p.get("video") or [] if t.get("height") and t.get("codec") and t.get("range")]
+            [compact(t) for t in p.get("video") or [] if t.get("height") and _known_codec(t) and t.get("range")]
             for p in parts
         ],
         ("height", "codec", "range"),

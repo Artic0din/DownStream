@@ -122,15 +122,15 @@ export function render(root) {
   const download = async button => {
     const items = U.items, chosen = items.filter(i => picked.has(i.episodeId));
     const files = ids => Object.fromEntries(items.filter(i => i.episodeFileId && ids.includes(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
-    const groups = [...Map.groupBy(chosen, i => `${i.tvdbId}\0${i.service || ''}`).values()];
+    const groups = [...Map.groupBy(chosen, i => `${i.tvdbId}\0${i.decision ? 'profile' : i.service || ''}`).values()];
     const names = chosen.map(i => [i.series, i.sxxeyy, i.title].filter(Boolean).join(' '));
     if (!await confirmed(`Upgrade ${plural(chosen.length, 'Episode', 'Episodes')}?`, 'Upgrade', `Upgrades the file on disk of ${names.join(', ')}.`) || gone) return;
     return busy(button, 'Downloading', async () => {
       const queued = [];
       let refusal = '';
       for (const list of groups) {
-        const svcTag = list[0].service || '';
-        const a = await ask(list.map(i => i.episodeId), { replace: true, files, upgrade: true, ...(svcTag ? { service: svcTag } : {}) });
+        const svcTag = list[0].decision ? '' : list[0].service || '';
+        const a = await ask(list.map(i => i.episodeId), { replace: true, files, upgrade: !!list[0].decision, ...(svcTag ? { service: svcTag } : {}) });
         queued.push(...a.queued);
         if ((refusal = a.refusal)) break;
       }

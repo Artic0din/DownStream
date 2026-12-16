@@ -561,6 +561,7 @@ def search_service(
             file = movie.get("movieFile") or {}
             current = profiles.disk(ladder, file)
             result.decision["comparison"] = profiles.compare(ladder, current, result.decision)
+            result.decision["movieFileId"] = file.get("id")
         return result
 
 
@@ -1486,6 +1487,7 @@ def download_now(
     replace: bool = False,
     retry: bool = False,
     profile_stamp: str = "",
+    reviewed_file: int | None = None,
 ) -> None:
     """The movie downloaded now, asked for by hand: from the service picked, else from the best match on its ladder.
     What waits for it is handed to Radarr instead. `replace=True` allows redownloading a movie already on disk;
@@ -1498,6 +1500,8 @@ def download_now(
         has_waiting = bool(waiting(tmdb, downloads))
         had_file = bool(movie.get("hasFile"))
         old_file = (movie.get("movieFile") or {}).get("id") if had_file else None
+        if profile_stamp and replace and (type(reviewed_file) is not int or reviewed_file != old_file):
+            raise NotNow("Radarr changed the file on disk. Search again before replacing it.")
         if had_file and not replace:
             raise NotNow(f"Radarr already has {describe(movie)}")
         if had_file and old_file is None:

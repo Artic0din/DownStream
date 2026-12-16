@@ -226,6 +226,8 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
                 materialized["fallback_profiles"] = str(entry["fallback_profiles"])
             if entry.get("ladder"):
                 materialized["ladder"] = str(entry["ladder"])
+                if show.get("season_ladders"):
+                    materialized["_source_priority"] = str(entry["ladder"])
             for bypass_key in (
                 "_bypass_track_defaults",
                 "_bypass_generate_dv",

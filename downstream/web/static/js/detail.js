@@ -801,7 +801,7 @@ function detail(root, s, u, watch, onLeave) {
         return;
       }
       const btn = t.isConnected ? t : root.querySelector(`[data-redl="${id}"]`);
-      const options = { sonarr: where.sonarr, replace: true, service: up?.service, upgrade: !!up?.decision, ...(fid ? { files: () => ({ [id]: fid }) } : {}) };
+      const options = { sonarr: where.sonarr, replace: true, service: up?.decision ? '' : up?.service, upgrade: !!up?.decision, ...(fid ? { files: () => ({ [id]: fid }) } : {}) };
       download([[[id], options]], btn, sent, refresh, root);
     }
     if (t?.dataset.dlSeason != null) {
@@ -1498,7 +1498,7 @@ function episodes(root, s, u, watch, onLeave) {
         return null;
       }
     }
-    return { up, disk, groups: Map.groupBy(sel.up, id => upgrades.get(id).service || '') };
+    return { up, disk, groups: Map.groupBy(sel.up, id => upgrades.get(id).decision ? null : upgrades.get(id).service || '') };
   }
   const upgrades = upgradesOf(root, s, answer => qt.setUpgrades(answer.items), onLeave);
   follow(watch, s, sent, (c, ended) => {
@@ -1640,7 +1640,8 @@ function episodes(root, s, u, watch, onLeave) {
       const files = await confirmSelection(sel);
       if (!files || !root.isConnected) return;
       const upAsks = [...files.groups]
-        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, files: () => Object.fromEntries(ids.map(id => [id, files.up[id]])), service, upgrade: true }]);
+        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, service, upgrade: service === null,
+          files: selected => Object.fromEntries(selected.map(id => [id, files.up[id]])) }]);
       download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => files.disk }], ...upAsks], t, sent, refresh, root);
     }
   });

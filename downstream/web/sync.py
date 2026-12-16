@@ -5602,7 +5602,12 @@ def season_page(show: dict, season: int) -> dict:
     without the series' own options for its service."""
     overrides = show.get("season_ladders") or {}
     if override := overrides.get(str(season)) or overrides.get(season):
-        show = {**show, "ladder": override, **({"_before_manual": override} if "_before_manual" in show else {})}
+        show = {
+            **show,
+            "ladder": override,
+            "_season_override": True,
+            **({"_before_manual": override} if "_before_manual" in show else {}),
+        }
     pages = show.get("season_pages") or {}
     page = pages.get(season) or pages.get(str(season))
     if not page or not page.get("url"):
@@ -6905,6 +6910,23 @@ def series_ladder_of(show: dict, config: dict) -> dict | None:
     return None
 
 
+def episode_profiles(show: dict, config: dict, season: int | None = None) -> list[dict]:
+    if not any("profile" in ladder for ladder in ladders(config)):
+        return []
+    current = season_page(show, season) if season is not None else show
+    shared = series_ladder_of(current, config)
+    if shared and "profile" in shared:
+        return [shared]
+    if current.get("ladder") == "off":
+        return []
+    return [
+        ladder
+        for source in sources.series_sources(show)
+        if (ladder := ladder_of(season_page(source, season) if season is not None else source, config))
+        and "profile" in ladder
+    ]
+
+
 def ladder_stamp(ladder: dict | None, show: dict, config: dict, generate_dv: bool | None = None) -> str:
     """What an Upgrades answer was judged by: the episode's ladder, its name and steps, and --generate-dv when a step is
     Hybrid (HDR10+ alone then fills it), and where it was asked: the service, the Downloader Per service picks for it, the
@@ -6998,7 +7020,12 @@ def profile_page(page: dict, ladder: dict | None, config: dict) -> dict:
     """Score every source on the same scale, retaining that page's own compatibility limits."""
     if not ladder or "profile" not in ladder:
         return page
-    own = ladder_of(page, config)
+    if page.get("_season_override"):
+        defaults = (config.get("service_defaults") or {}).get(page.get("service")) or {}
+        name = page.get("_source_priority") or defaults.get("ladder")
+        own = ladder_of({"ladder": name}, config) if name else None
+    else:
+        own = ladder_of(page, config)
     if own and own["name"] == ladder["name"]:
         return page
     return {
@@ -7044,6 +7071,8 @@ def apply_ladder(
     if not episodes:  # ponytail: not on the service (yet): the download finds nothing either, and says so as usual
         return None
     if "profile" in ladder:
+        if show.get("_season_override"):
+            show = profile_page(show, ladder, config)
         show = profile_source(show, config)
     return apply_ladder_tracks(show, request, ladder, episodes, listed_fallback)
 
@@ -10477,7 +10506,12 @@ def _run_episodes_in_context(
             if durable and durable.state in jobs.TERMINAL_CHILD_STATES:
                 continue
             raw_show = series.get(ep["series"]["tvdbId"])
-            multi = is_multi_source(raw_show)
+            multi = is_multi_source(raw_show) or bool(
+                raw_show
+                and raw_show.get("fallback")
+                and len(sources.series_sources(raw_show)) > 1
+                and episode_profiles(raw_show, config, ep["seasonNumber"])
+            )
             if raw_show and not multi and isinstance(raw_show.get("sources"), (list, tuple)) and raw_show["sources"]:
                 raw_show = sources.materialize_single_source(raw_show)
             if not raw_show or (
@@ -10916,7 +10950,10 @@ def _run_episodes_in_context(
                         if profile:  # a fallback profile, its login refused with the series' own
                             request["profile"] = profile
                         if stamps := (extra or {}).get("profile_stamps"):
-                            use = {**use, "_profile_stamp": stamps.get(str(ep["id"]))}
+                            reviewed = stamps.get(str(ep["id"]))
+                            if isinstance(reviewed, (list, tuple)):
+                                reviewed = use.get("_profile_stamp") or reviewed[0]
+                            use = {**use, "_profile_stamp": reviewed}
                             if use["_profile_stamp"] and "profile" not in (ladder_of(use, config) or {}):
                                 raise ValueError("Profile changed. Review this download again.")
                         listing = listed_once(
@@ -11185,9 +11222,24 @@ def _run_episodes_in_context(
                             ranked_candidates = []
 
                     if stamp := ((extra or {}).get("profile_stamps") or {}).get(str(base_ep["id"])):
-                        ranked_candidates = [
-                            c for c in ranked_candidates if (c.get("decision") or {}).get("stamp") == stamp
-                        ]
+                        if isinstance(stamp, (list, tuple)):
+                            if (
+                                ranked_candidates
+                                and (ranked_candidates[0].get("decision") or {}).get("stamp") != stamp[0]
+                            ):
+                                ranked_candidates = []
+                            ranked_candidates = [
+                                c for c in ranked_candidates if (c.get("decision") or {}).get("stamp") in stamp
+                            ]
+                            for candidate in ranked_candidates:
+                                candidate["show"] = {
+                                    **candidate["show"],
+                                    "_profile_stamp": candidate["decision"]["stamp"],
+                                }
+                        else:
+                            ranked_candidates = [
+                                c for c in ranked_candidates if (c.get("decision") or {}).get("stamp") == stamp
+                            ]
                         if not ranked_candidates:
                             probe_errors.append(
                                 (
