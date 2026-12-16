@@ -571,7 +571,27 @@ def search_service(
             dv = bool(ladder) and sonarr_sync.generate_dv_of(show, config, engine=_engine_within(engine, deadline))
             return judged(film, ladder, parts, dv)
 
-        return [judge(display, found) for display, found in matches]
+        judged_matches: list[MovieCandidate] = []
+        for display, found in matches:
+            try:
+                judged_matches.append(judge(display, found))
+            except TimeoutError as e:
+                if not judged_matches:
+                    raise
+                judged_matches.append(
+                    MovieCandidate(
+                        service,
+                        found["title"],
+                        str(found["name"] or ""),
+                        found["year"],
+                        found["how"],
+                        ladder_fit=not ladder,
+                        track_error=str(e) or f"No answer within {SEARCH_TIMEOUT} s",
+                        display_service=display.tag if display else "",
+                        catalog=sources.offer_catalog(service, display),
+                    )
+                )
+        return judged_matches
 
 
 def _bounded_search(

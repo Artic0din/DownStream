@@ -218,6 +218,117 @@ def test_itunes_setup_and_episode_offers_share_one_apple_source(downstream, tmp_
     expect(offers.locator(".service-logo")).to_have_count(len(names))
 
 
+def test_split_apple_offers_scope_itunes_coverage_and_upgrade_pill(downstream, tmp_path, page):
+    cfg = configured(tmp_path)
+    cfg["settings"]["quality_ladder"] = "4K, then 1080p"
+    server = downstream(cfg)
+    server.log_in(page)
+    availability_payload = {
+        "tvdb_id": 900001,
+        "title": "Harbor Lights",
+        "checked": NOW.isoformat(),
+        "cached": True,
+        "configured_services": ["ATVP"],
+        "services": [
+            {
+                "service": "ATVP",
+                "display_service": "ATVP",
+                "name": "Apple TV+",
+                "status": "found",
+                "configured": True,
+                "url": "https://tv.apple.com/show/harbor-lights",
+                "error": "",
+                "seasons": {
+                    "1": {
+                        "episodes": 3,
+                        "sample_episode": "S01E01",
+                        "episode_titles": ["Episode 1", "Episode 2", "Episode 3"],
+                        "quality": {"video": "2160p HEVC DV", "audio": "DD+ 5.1", "height": 2160, "step": 1},
+                    }
+                },
+            },
+            {
+                "service": "ATVP",
+                "display_service": "ITUNES",
+                "catalog": "itunes",
+                "name": "iTunes",
+                "status": "found",
+                "configured": True,
+                "url": "https://tv.apple.com/show/harbor-lights",
+                "error": "",
+                "seasons": {
+                    "1": {
+                        "episodes": 1,
+                        "sample_episode": "S01E01",
+                        "episode_titles": ["Episode 1"],
+                        "quality": {"video": "1080p AVC SDR", "audio": "DD+ 5.1", "height": 1080, "step": 2},
+                    }
+                },
+            },
+        ],
+        "winners": {},
+        "configured_winners": {
+            "1": {
+                "service": "ATVP",
+                "display_service": "ATVP",
+                "name": "Apple TV+",
+                "url": "https://tv.apple.com/show/harbor-lights",
+                "episodes": 3,
+                "video": "2160p HEVC DV",
+                "audio": "DD+ 5.1",
+                "step": 1,
+                "reason": "Higher quality (2160p HEVC DV)",
+                "alternatives": [],
+            }
+        },
+    }
+    upgrades_payload = {
+        "items": [
+            {
+                "episodeId": 1001,
+                "tvdbId": 900001,
+                "series": "Harbor Lights",
+                "ladder": "4K, then 1080p",
+                "sxxeyy": "S01E01",
+                "title": "Episode 1",
+                "file": "720p H.264",
+                "fileStep": 3,
+                "better": "2160p HEVC DV",
+                "betterStep": 1,
+                "episodeFileId": 1501,
+                "service": "ATVP",
+                "upgrade_reason": "quality",
+            }
+        ]
+    }
+    page.route(
+        re.compile(r"/api/series/900001/availability"),
+        lambda route: route.fulfill(json=availability_payload),
+    )
+    page.route(
+        re.compile(r"/api/upgrades(\?|$)"),
+        lambda route: route.fulfill(json=upgrades_payload),
+    )
+    page.goto(f"{server.url}/#/series/900001")
+    page.get_by_role("link", name="All Episodes").click()
+
+    ep1 = page.locator("label", has_text="Episode 1").first.locator(".qavail")
+    expect(ep1.get_by_role("img", name="Apple TV+")).to_be_visible()
+    expect(ep1.get_by_role("img", name="iTunes")).to_be_visible()
+    expect(ep1.locator(".service-logo")).to_have_count(2)
+    expect(ep1.get_by_text("Upgrade to 2160p")).to_have_count(1)
+    expect(ep1.locator(".offer", has=page.get_by_role("img", name="Apple TV+"))).to_contain_text("Upgrade to 2160p")
+    itunes_offer = ep1.locator(".offer", has=page.get_by_role("img", name="iTunes"))
+    expect(itunes_offer).to_contain_text("1080p")
+    expect(itunes_offer).not_to_contain_text("Upgrade")
+
+    ep2 = page.locator("label", has_text="Episode 2").first.locator(".qavail")
+    expect(ep2.get_by_role("img", name="Apple TV+")).to_be_visible()
+    expect(ep2.locator(".service-logo")).to_have_count(1)
+    expect(ep2.get_by_role("img", name="iTunes")).to_have_count(0)
+    assert_accessible(page)
+
+
 def test_availability_shows_needs_auth_error_and_empty_states(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)

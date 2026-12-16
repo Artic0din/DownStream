@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -13,6 +14,7 @@ from urllib.parse import unquote, urlparse
 
 from downstream.web import eligibility, quality, sources
 
+_log = logging.getLogger(__name__)
 TITLE_QUALIFIER = re.compile(r"\s*\((?:\d{4}|[A-Z]{2})\)\s*$")
 ACCESSIBLE_EDITION = re.compile(r"(?:^|[/_-])(?:auslan|audio[_-]descri(?:ption|bed))(?=[/._-]|$)")
 _YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
@@ -840,7 +842,13 @@ def probe_service_availability_rows(
         for query in queries if title else ():
             try:
                 results = search_fn(tag, query)
-            except Exception:
+            except Exception as err:
+                _log.warning(
+                    "Availability catalog discovery failed for %s (%s): %s",
+                    tag,
+                    query,
+                    _sanitize_error(err, sanitize_error_fn),
+                )
                 break
             matches = [
                 r

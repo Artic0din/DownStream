@@ -340,6 +340,26 @@ def test_apple_catalogs_probe_their_own_movie_and_quality(env, catalogs):
         )
 
 
+def test_second_apple_catalog_timeout_preserves_first_judged_match(env):
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"ATVP": []})
+    results = fake.catalogue.search_results[("ATVP", "The Matrix")]
+    results[:] = [results[0], {**results[0], "catalog": "itunes"}]
+
+    def tracks(tag, title, *, options, **kwargs):
+        if options["service_params"]["catalog"] == "itunes":
+            raise TimeoutError("No answer within 10 s")
+        return TrackList(raw={"video": [video(2160)]})
+
+    fake.on_call("catalogue.list_tracks", tracks)
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.failures == ()
+    assert [(m.catalog, m.display_service, m.height, m.track_error) for m in report.matches] == [
+        ("subscription", "", 2160, ""),
+        ("itunes", "ITUNES", 0, "No answer within 10 s"),
+    ]
+
+
 def test_old_movie_matches_without_an_apple_catalog_need_a_fresh_search(env):
     sync, movies, _, fake, _ = env
     on_services(fake, {"ATVP": [video(1080)]})

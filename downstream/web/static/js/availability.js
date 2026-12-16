@@ -59,13 +59,15 @@ function uniqueTitles(values, title) {
 }
 
 export function seriesAvailability(u, eps, probe, cached, upgrades) {
-  const services = new Set(), seasons = new Map(), episodes = new Map();
+  const services = new Set(), seasons = new Map(), episodes = new Map(), catalogEps = new Map();
   const found = (cached?.services || []).filter(r => r.status === 'found');
-  const catalogs = (tag, n) => {
+  const catalogs = (tag, n, epId) => {
     const rows = found.filter(r => r.service === tag);
     const seasonRows = rows.filter(r => r.seasons?.[n]);
-    const tags = (seasonRows.length ? seasonRows : rows).map(r => r.display_service || tag);
-    return tags.length ? tags : [tag];
+    const tags = (seasonRows.length ? seasonRows : rows.length === 1 ? rows : []).map(r => r.display_service || tag);
+    const matched = epId != null && seasonRows.length > 1
+      ? tags.filter(t => !catalogEps.has(`${n}:${t}`) || catalogEps.get(`${n}:${t}`).has(epId)) : [];
+    return matched.length ? matched : tags.length ? tags : [tag];
   };
   const configs = u.sources?.length ? u.sources : [u];
   const sources = Object.entries(probe?.sources || {}).map(([key, listing]) => {
@@ -78,23 +80,24 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
     return seasons.get(n);
   };
   const localTitles = new Map();
+  const matchEpisodes = (n, titles) => {
+    if (!titles?.length) return [];
+    if (!localTitles.has(n)) localTitles.set(n, uniqueTitles((eps || []).filter(e => e.seasonNumber === n), e => e.title));
+    return [...uniqueTitles(titles, t => t)].map(([key, title]) => title && localTitles.get(n).get(key)).filter(Boolean);
+  };
   const addSeason = (n, tag, sample, titles) => {
     if (!tag) return;
     const entry = season(n);
     services.add(tag);
     entry.services.add(tag);
     if (sample && qualityText(sample)) entry.samples.set(tag, sample);
-    if (!titles?.length) return;
-    if (!localTitles.has(n)) localTitles.set(n, uniqueTitles((eps || []).filter(e => e.seasonNumber === n), e => e.title));
-    for (const [key, title] of uniqueTitles(titles, t => t)) {
-      const ep = title && localTitles.get(n).get(key);
-      if (!ep) continue;
+    for (const ep of matchEpisodes(n, titles)) {
       if (!entry.byEpisodeId.has(ep.id)) entry.byEpisodeId.set(ep.id, new Set());
       entry.byEpisodeId.get(ep.id).add(tag);
     }
   };
   const addSource = (n, tag, sample, titles) => {
-    for (const display of catalogs(tag, n)) addSeason(n, display, sample, titles);
+    for (const display of catalogs(tag, n)) addSeason(n, display, sample, titles && catalogEps.has(`${n}:${display}`) ? null : titles);
   };
   const failed = (listing, config, n) => listing?.error || listing?.pages?.[n]?.error
     || (config.season_pages?.[n]?.url && !Object.hasOwn(listing?.pages?.[n] || {}, 'count'));
@@ -118,6 +121,7 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
       const n = +key, tag = row.service;
       const matching = attached.filter(x => x.config.service === tag || pageTag(x.config, n) === tag);
       if (matching.length && !matching.some(x => listsSeason(x.listing, x.config, n) && pageTag(x.config, n) === tag)) continue;
+      if (info.episode_titles?.length) catalogEps.set(`${n}:${display}`, new Set(matchEpisodes(n, info.episode_titles).map(ep => ep.id)));
       const titles = matching.length || configs.some(x => x.service === tag) ? null : info.episode_titles;
       addSeason(n, display, info.quality && { ...info.quality, episode: info.sample_episode }, titles);
     }
@@ -140,13 +144,14 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
   for (const e of eps || []) {
     const n = e.seasonNumber, entry = season(n), offers = new Map(), item = byId.get(e.id);
     const upgrade = e.hasFile && item && (!item.episodeFileId || !e.episodeFileId || e.episodeFileId === item.episodeFileId) ? item : null;
-    const add = (tag, confirmed, change) => {
+    const addOffer = (service, confirmed, change) => {
+      addSeason(n, service);
+      const sample = entry.samples.get(service), res = Math.max(height(confirmed), height(sample));
+      offers.set(service, { service, change, resolution: res ? `${res}p` : '', sample: confirmed && height(confirmed) >= height(sample) ? null : sample });
+    };
+    const add = tag => {
       if (!tag) return;
-      for (const service of catalogs(tag, n)) {
-        addSeason(n, service);
-        const sample = entry.samples.get(service), res = Math.max(height(confirmed), height(sample));
-        offers.set(service, { service, change, resolution: res ? `${res}p` : '', sample: confirmed && height(confirmed) >= height(sample) ? null : sample });
-      }
+      for (const service of catalogs(tag, n, e.id)) addOffer(service);
     };
     const addSonarrMatch = (listing, config, match = listing.available?.[e.id]) => {
       if (!failed(listing, config, n) && accepts(listing, config, n, e.id, match)) add(pageTag(config, n));
@@ -159,10 +164,14 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
       if (!matching.length) addSonarrMatch(probe, configs.find(x => x.service === tag) || { service: tag });
       else if (matching.length === 1 && accepts(probe, u, n, e.id, merged)) addSonarrMatch(matching[0].listing, matching[0].config, merged);
     }
-    for (const tag of entry.byEpisodeId.get(e.id) || []) add(tag);
+    for (const tag of entry.byEpisodeId.get(e.id) || []) addOffer(tag);
     if (upgrade) {
-      const tag = upgrade.service || pageTag(u, n);
-      add(tag, { video: upgrade.better }, !upgrade.running && upgradeChange(upgrade));
+      const tag = upgrade.service || pageTag(u, n), list = tag ? catalogs(tag, n, e.id) : [];
+      const up = { video: upgrade.better }, w = cached?.configured_winners?.[n], wd = w?.service === tag && (w.display_service || w.service);
+      const target = list.find(s => s === upgrade.display_service)
+        || (wd && list.includes(wd) && height(entry.samples.get(wd)) >= height(up) && wd)
+        || (height(up) && list.find(s => height(entry.samples.get(s)) >= height(up))) || list[0];
+      if (target) addOffer(target, up, !upgrade.running && upgradeChange(upgrade));
     }
     episodes.set(e.id, { services: [...offers.values()], upgrade });
   }
