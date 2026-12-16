@@ -278,6 +278,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- Fixed press feedback on Series and Movies posters, including when Reduce Motion was on. (#362)
 - Fixed a bug that moved the cursor out of Download Options and lost the first keystrokes when service details loaded.
 - Unified HDR dynamic-range ranking (Hybrid > DV > HDR10+ > HDR10 > HLG > SDR) and audio track label formatting across series summaries, availability checks, and movie searches. (#296)
 - **Series availability and movie search now use one shared set of service eligibility and download-option rules.**
