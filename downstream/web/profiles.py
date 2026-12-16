@@ -440,11 +440,21 @@ def select(
         if None in subs:
             return Decision(service, reasons=["Required subtitles unavailable across parts"])
     required = tokens(req.get("require_audio")) + tokens(policy.get("require_audio"))
-    requested = [c for c in tokens(req.get("a_lang")) if not c.startswith("-") and c not in ("all", "best")]
-    if manual or (len(requested) > 1 and not source.get("asked_audio")):
-        required.extend(requested)
     accepted = tokens(source.get("audio_accept"))
     audio = _common_tracks([_audio_choices(p, req, manual) for p in parts], ("language", "codec", "channels", "atmos"))
+    requested = [c for c in tokens(req.get("a_lang") or req.get("lang")) if not c.startswith("-")]
+    select_all = bool({"all", "best"}.intersection(requested))
+    available_languages = dict.fromkeys(group[0]["language"] for group in audio) if select_all else {}
+    if select_all:
+        required.extend(available_languages)
+    elif manual or (len(requested) > 1 and not source.get("asked_audio")):
+        required.extend(requested)
+
+    def matches(track: Row, code: str) -> bool:
+        if code in available_languages:
+            return track["language"] == code
+        return lang(track, code)
+
     bundles = []
     for primary in audio:
         if accepted and not any(lang(primary[0], code) for code in accepted):
@@ -453,12 +463,12 @@ def select(
             continue
         selected = [primary]
         for code in required:
-            if any(lang(group[0], code) for group in selected):
+            if any(matches(group[0], code) for group in selected):
                 continue
             compatible = [
                 group
                 for group in audio
-                if lang(group[0], code)
+                if matches(group[0], code)
                 and all(group[0].get(k) == primary[0].get(k) for k in ("codec", "channels", "atmos"))
             ]
             if not compatible:

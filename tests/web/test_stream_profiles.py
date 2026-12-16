@@ -492,3 +492,21 @@ def test_library_hdr_range_aliases_preserve_unknowns_and_hdr10_plus():
     for alias, expected in (("HDR", "HDR10"), ("PQ", "HDR10"), ("HDR10P", "HDR10P"), ("HDR10+", "HDR10P"), ("", "")):
         result = profiles.disk(ladder, {"mediaInfo": {"videoDynamicRangeType": alias}})
         assert result["parts"][0]["video"]["range"] == expected
+
+
+def test_all_and_inherited_audio_languages_survive_queue_selection():
+    ladder = movies.movie_ladder({}, config_for())
+    parts = listing()
+    for code in ("en", "fr-CA"):
+        parts[0]["audio"].append({**parts[0]["audio"][0], "language": code, "is_original": False})
+    all_codes = {"fr", "fr-CA", "en"}
+    for params, expected in [
+        ({"a_lang": movies.movie_languages({"movie_audio": "all"}, "audio")}, all_codes),
+        ({"lang": ["best"]}, all_codes),
+        ({"a_lang": ["all", "-en"]}, {"fr", "fr-CA"}),
+        ({"lang": ["fr", "en"]}, {"fr", "en"}),
+        ({"lang": ["all"], "a_lang": ["en"]}, {"en"}),
+    ]:
+        sync.apply_ladder_tracks({"service": "NF"}, params, ladder, parts)
+        assert set(params["a_lang"]) == expected
+        assert params["exact_lang"]
