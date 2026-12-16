@@ -664,7 +664,7 @@ TMDB_GAP = 0.4  # seconds between two of them
 # Its own name: TMDB's site answers 403 to a client calling itself a browser ("Mozilla/5.0") that does not
 # talk like one, and lets an honest one through
 BUILD = sonarr_sync.env("BUILD").strip()  # a test build of a branch ("features-aed807a"); a release: empty
-TMDB_HEADERS = {"User-Agent": f"DownStream/{__version__} (+https://github.com/Artic0din/DownStream)"}
+TMDB_HEADERS = {"User-Agent": f"DownStream/{__version__} (+https://github.com/threadalus/DownStream)"}
 tmdb_last = 0.0
 
 
@@ -5570,7 +5570,7 @@ async def watch_health():
 
 # The site's own page, not GitHub's API: the API allows 60 anonymous calls an hour per address, which a
 # home connection shares with every other program; this page redirects to the latest release's tag.
-RELEASES = "https://github.com/Artic0din/DownStream/releases/latest"
+RELEASES = "https://github.com/threadalus/DownStream/releases/latest"
 UPDATE_FILE = sonarr_sync.DATA / "update.json"  # the last answer: {"checked", "version", "url"}
 # one small request to github.com an hour: a release shows within the hour (GitHub may still give the one
 # before it for a few minutes after a release, which the next check puts right)

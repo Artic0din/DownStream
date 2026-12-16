@@ -59,7 +59,7 @@ def test_dockerignore_uses_allowlist_and_excludes_secrets_and_cdms() -> None:
 def test_compose_and_env_example_have_no_secrets_or_private_ips() -> None:
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     svc = compose["services"]["downstream"]
-    assert svc["image"] == "ghcr.io/artic0din/downstream:latest"
+    assert svc["image"] == "ghcr.io/threadalus/downstream:latest"
     assert svc["user"] == "${PUID:-1000}:${PGID:-1000}"
     assert svc["init"] is True
     assert svc["read_only"] is True

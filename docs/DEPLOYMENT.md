@@ -1,6 +1,6 @@
 # Deploying DownStream
 
-DownStream runs as a **single container** (`ghcr.io/artic0din/downstream`, `linux/amd64`) serving both the web UI / Sonarr scheduler and the embedded downloader REST API on port `8788`. All 14 built-in streaming service adapters ship inside the image; private configuration, CDMs, and cookies are mounted externally and never baked into the image.
+DownStream runs as a **single container** (`ghcr.io/threadalus/downstream`, `linux/amd64`) serving both the web UI / Sonarr scheduler and the embedded downloader REST API on port `8788`. All 14 built-in streaming service adapters ship inside the image; private configuration, CDMs, and cookies are mounted externally and never baked into the image.
 
 ## Quickstart (Docker Compose)
 
@@ -78,12 +78,12 @@ The image defaults to `USER 1000:1000` and supports arbitrary numeric `user: "${
 
 ## Updating & Pinning by Digest
 
-Every push to `main` builds a `linux/amd64` image, runs layer/secret checks and a `--user 1026:100 --read-only` live smoke test, pushes `ghcr.io/artic0din/downstream:sha-<full-commit>`, and promotes that exact manifest digest (`--prefer-index=false`) to `:latest` (and semver `>= v1.0.0` tags on release pushes).
+Every push to `main` builds a `linux/amd64` image, runs layer/secret checks and a `--user 1026:100 --read-only` live smoke test, pushes `ghcr.io/threadalus/downstream:sha-<full-commit>`, and promotes that exact manifest digest (`--prefer-index=false`) to `:latest` (and semver `>= v1.0.0` tags on release pushes).
 
 For production NAS deployments, pin the exact immutable registry digest printed by CI (commit-SHA tags can move if a commit is rebuilt against an updated base image):
 
 ```yaml
-image: ghcr.io/artic0din/downstream@sha256:<verified-digest>
+image: ghcr.io/threadalus/downstream@sha256:<verified-digest>
 ```
 
 ## Rollback to Legacy Two-Container Stack

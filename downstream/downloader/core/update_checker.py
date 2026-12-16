@@ -21,7 +21,7 @@ class UpdateChecker:
         DEFAULT_CHECK_INTERVAL: Default time between checks in seconds (24 hours)
     """
 
-    REPO_URL = "https://api.github.com/repos/Artic0din/DownStream/releases/latest"
+    REPO_URL = "https://api.github.com/repos/threadalus/DownStream/releases/latest"
     TIMEOUT = 5
     DEFAULT_CHECK_INTERVAL = 24 * 60 * 60
 
