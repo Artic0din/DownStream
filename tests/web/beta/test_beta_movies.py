@@ -283,14 +283,14 @@ def test_the_match_picked_is_the_one_downloaded_and_it_shows_in_downloads(downst
     page.set_viewport_size({"width": 1280, "height": 800})
     movie_page(server, page)
     search_services(page)
-    page.get_by_label("Audio Languages").fill("de")  # typed, not saved: a download keeps it
+    page.get_by_label("Quality").select_option("off")
     with page.expect_request("**/download") as asked:
         page.get_by_role("button", name="Download from Disney+").click()
     assert asked.value.post_data_json == {"service": "DSNP", "title": FILM_PAGES["DSNP"]}
     expect(page.locator("#live")).to_have_text("The Long Harbor queued")
     wait_until(lambda: started(server) == ["DSNP"])
     expect(page.locator(".hero .meta")).to_contain_text("Downloading")
-    expect(page.get_by_label("Audio Languages")).to_have_value("de")
+    expect(page.get_by_label("Quality")).to_have_value("off")
     for name in ("Download from Apple TV+", "Download from Disney+"):  # one at a time
         expect(page.get_by_role("button", name=name)).to_be_disabled()
     page.get_by_role("link", name="Open Downloads").click()
@@ -324,19 +324,67 @@ def test_a_movie_found_nowhere_says_so_with_the_services_that_failed(downstream,
     assert_accessible(screen)
 
 
-def test_a_movies_preferences_are_saved_and_its_options_never_reach_the_page(downstream, tmp_path, page: Page):
+def test_movie_languages_save_and_clear_in_download_settings(downstream, tmp_path, screen):
+    server = shelf(downstream, tmp_path, screen)
+    screen.goto(f"{server.url}/#/settings/downloads")
+    movies = screen.get_by_role("region", name="Movies")
+    audio = movies.get_by_label("Audio Languages")
+    subs = movies.get_by_label("Subtitle Languages")
+    save = screen.locator(".savebar .btn")
+    expect(audio).to_have_value("")
+    expect(subs).to_have_value("")
+    expect(save).to_be_disabled()
+    audio.fill("en, --quality")
+    save.click()
+    expect(audio).to_have_attribute("aria-invalid", "true")
+    expect(movies).to_contain_text("Movie audio languages")
+    audio.fill("fr, en, fr")
+    subs.fill("all, -es")
+    save.click()
+    expect(screen.locator("#live")).to_have_text("Saved")
+    screen.reload()
+    expect(audio).to_have_value("fr, en")
+    expect(subs).to_have_value("all, -es")
+    assert_accessible(screen)
+
+    server.downloader.search_results["DSNP"] = [{"id": "quiet-coast", "title": NOWHERE["title"], "type": "movie"}]
+    server.downloader.titles_by_source["DSNP", "quiet-coast"] = [
+        {"type": "movie", "name": NOWHERE["title"], "year": NOWHERE["year"]}
+    ]
+    for film in (FILM, NOWHERE):
+        movie_page(server, screen, film)
+        expect(screen.get_by_label(re.compile("Audio Languages|Subtitle Languages"))).to_have_count(0)
+        search_services(screen)
+        screen.get_by_role("button", name="Download Best").click()
+        expect(screen.locator(".hero .meta")).to_contain_text("Downloading")
+    wait_until(lambda: len(started(server)) == 2)
+    jobs = server.downloader.engine.recorded("jobs.start")
+    assert {args[1] for args, _ in jobs} == {FILM_PAGES["ATVP"], "quiet-coast"}
+    for _, job in jobs:
+        assert (job["options"]["a_lang"], job["options"]["s_lang"]) == (["fr", "en"], ["all", "-es"])
+
+    screen.goto(f"{server.url}/#/settings/downloads")
+    audio.fill("")
+    subs.fill("")
+    save.click()
+    expect(screen.locator("#live")).to_have_text("Saved")
+    screen.reload()
+    expect(audio).to_have_value("")
+    expect(subs).to_have_value("")
+
+
+def test_a_movies_quality_is_saved_and_its_options_never_reach_the_page(downstream, tmp_path, page: Page):
     server = shelf(downstream, tmp_path, page)
     movie_page(server, page)
     preferences = page.get_by_role("group", name="Preferences")
-    expect(preferences.locator("label")).to_have_text(["Quality", "Audio Languages", "Subtitle Languages"])
-    page.get_by_label("Audio Languages").fill("en, fr, en")
+    expect(preferences.locator("label")).to_have_text(["Quality"])
     page.get_by_label("Quality").select_option("off")
     page.get_by_role("button", name="Save").click()
     expect(page.locator("#live")).to_have_text("Saved")
-    expect(page.get_by_label("Audio Languages")).to_have_value("en, fr")  # as the server has it
+    page.reload()
+    expect(page.get_by_label("Quality")).to_have_value("off")
     assert server.config()["movies"][FILM["tmdbId"]] == {
         "ladder": "off",
-        "audio": ["en", "fr"],
         "options": {"--proxy": "http://user:hunter2@proxy:3128"},
     }
     search_services(page)
@@ -358,9 +406,9 @@ def test_a_download_refused_is_said_where_it_was_asked(downstream, tmp_path, pag
     assert not server.downloader.jobs
 
 
-def test_a_failed_import_whose_file_waits_offers_a_retry_and_a_language_alone_shows(downstream, tmp_path, page: Page):
+def test_a_failed_import_whose_file_waits_offers_a_retry(downstream, tmp_path, page: Page):
     config = with_radarr(tmp_path)
-    config["movies"][FILM["tmdbId"]].update({"subtitles": "en"})  # a language alone, as YAML may
+    config["movies"][FILM["tmdbId"]].update({"subtitles": "en"})
     server = downstream(config)
     server.sonarr.radarr = [{**FILM}]
     server.sonarr.radarr_import_error = "Permission denied"
@@ -378,8 +426,8 @@ def test_a_failed_import_whose_file_waits_offers_a_retry_and_a_language_alone_sh
     (server.data / "movies.json").write_text(json.dumps({str(FILM["tmdbId"]): {"failed": failed, "search": cached}}))
     server.log_in(page)
     page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
-    expect(page.get_by_label("Subtitle Languages")).to_have_value("en")
     expect(page.get_by_role("alert")).to_contain_text("Permission denied")
+    expect(page.get_by_label("Subtitle Languages")).to_have_count(0)
     assert (
         page.locator(".callout").bounding_box()["y"]
         > page.locator(".hero").bounding_box()["y"] + page.locator(".hero").bounding_box()["height"]
@@ -515,13 +563,13 @@ def test_an_import_that_fails_while_the_movie_is_open_shows_with_its_retry(
     server = waiting_on_radarr(downstream, tmp_path, page)
     page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
     expect(page.locator(".hero .meta")).to_contain_text("Downloading")
-    page.get_by_label("Audio Languages").fill("de")  # typed, not saved: the import's end keeps it
+    page.get_by_label("Quality").select_option("off")
     page.evaluate("window.kept = 1")
     import_ends(server, monkeypatch, "Radarr's import failed: Permission denied")
     expect(page.locator(".hero .meta")).to_contain_text("Failed")
     expect(page.get_by_role("alert")).to_contain_text("Permission denied")
     expect(page.get_by_role("button", name="Retry Import")).to_be_visible()
-    expect(page.get_by_label("Audio Languages")).to_have_value("de")
+    expect(page.get_by_label("Quality")).to_have_value("off")
     assert page.evaluate("window.kept") == 1
 
 
@@ -539,7 +587,7 @@ def test_a_download_that_fails_while_the_movie_is_open_shows_failed_and_can_star
     expect(page.locator("#live")).to_have_text("The Long Harbor queued")
     wait_until(lambda: server.downloader.jobs, 10)
     expect(page.locator(".hero .meta")).to_contain_text("Downloading")
-    page.get_by_label("Audio Languages").fill("de")  # typed, not saved: the download's end keeps it
+    page.get_by_label("Quality").select_option("off")
     page.evaluate("window.kept = 1")
     key = server.config()["settings"]["radarr_api_key"]
     for job in server.downloader.jobs.values():  # the worker exits before any video: nothing for Radarr to import
@@ -547,7 +595,7 @@ def test_a_download_that_fails_while_the_movie_is_open_shows_failed_and_can_star
     expect(page.locator(".hero .meta")).to_contain_text("Failed", timeout=15_000)
     expect(page.get_by_role("alert")).to_contain_text("Licence refused by •••")
     expect(page.get_by_role("button", name="Download Best")).to_be_enabled()  # nothing waits: downloaded again
-    expect(page.get_by_label("Audio Languages")).to_have_value("de")
+    expect(page.get_by_label("Quality")).to_have_value("off")
     assert key not in page.content() and page.evaluate("window.kept") == 1
 
 
@@ -607,11 +655,11 @@ def test_on_disk_details_refresh_after_replacement_without_losing_edits(downstre
     found = search_services(screen)
     assert disk.bounding_box()["y"] < found.bounding_box()["y"]
     assert disk.evaluate("el => el.scrollWidth <= el.clientWidth")
-    screen.get_by_label("Audio Languages").fill("de")
+    screen.get_by_label("Quality").select_option("off")
     server.sonarr.radarr[0]["movieFile"] = {"id": 9, "mediaInfo": {"width": 1920, "height": 800, "videoCodec": "x264"}}
     import_ends(server, monkeypatch)
     expect(disk).to_have_text("On disk · 1080p · H.264")
-    expect(screen.get_by_label("Audio Languages")).to_have_value("de")
+    expect(screen.get_by_label("Quality")).to_have_value("off")
 
 
 def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, tmp_path, page: Page):

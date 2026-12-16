@@ -650,30 +650,31 @@ def test_the_same_film_queued_twice_is_one_job(env):
     assert movies.active_movies(sync.COORDINATOR) == {603}
 
 
-def test_the_movies_options_audio_subtitles_and_ladder_reach_its_job(env, monkeypatch):
+def test_movie_languages_apply_to_every_title_alongside_its_own_options_and_ladder(env, monkeypatch):
     sync, movies, downloads, fake, _ = env
     config = set_config(
         sync,
+        settings={"movie_audio": "fr, en, fr", "movie_subtitles": "en -es"},
         defaults={"--quality": "720"},
         quality_ladders=[{"name": "1080p", "steps": [{"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}],
     )
-    entry = {"audio": ["fr", "en"], "subtitles": "en"}
-    request = movies.movie_request(entry, MATRIX, "RTLP", "https://rtl/matrix", config, downloads, fake.sync())
+    request = movies.movie_request({}, THING, "RTLP", "https://rtl/thing", config, downloads, fake.sync())
     dl = request.runtime_options()["options"]
-    assert (dl["--quality"], dl["--a-lang"], dl["--s-lang"]) == ([720], ["fr", "en"], ["en"])
+    assert (dl["--quality"], dl["--a-lang"], dl["--s-lang"]) == ([720], ["fr", "en"], ["en", "-es"])
 
     asked = []
 
     def tracks(show, config, request, ladder, engine):
         asked.append(request["wanted"])
-        return [{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}], "audio": [], "subtitles": []}]
+        return [{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}], "subtitles": [{"language": "en"}]}]
 
     monkeypatch.setattr(sync, "list_tracks", tracks)
-    entry["ladder"] = "1080p"
+    entry = {"ladder": "1080p", "audio": ["de"], "subtitles": "de", "options": {"--proxy": "http://own:3128"}}
     request = movies.movie_request(entry, MATRIX, "RTLP", "https://rtl/matrix", config, downloads, fake.sync())
     dl = request.runtime_options()["options"]
     assert asked == [None]  # the film's own tracks: no episode asked for
     assert (dl["--quality"], dl["--vcodec"], dl["--range"]) == ([1080], ["AVC"], ["SDR"])
+    assert (dl["--proxy"], dl["--a-lang"], dl["--s-lang"]) == ("http://own:3128", ["fr", "en"], ["en", "-es"])
     assert "--wanted" not in dl and "--service" not in dl and "--title-id" not in dl
 
 
@@ -689,8 +690,8 @@ def test_a_movie_download_inherits_downstream_yamls_dl_defaults_under_its_own(en
         },
         cdm={},
     )
-    config = set_config(sync, defaults={"--quality": "720"})
-    entry = {"audio": ["fr"]}
+    config = set_config(sync, settings={"movie_audio": "fr", "movie_subtitles": ""}, defaults={"--quality": "720"})
+    entry = {"audio": ["it"], "subtitles": "it"}
     request = movies.movie_request(entry, MATRIX, "RTLP", "https://rtl/matrix", config, downloads, fake.sync())
     dl = request.runtime_options()["options"]
     assert (dl["--proxy"], dl["--quality"], dl["--a-lang"], dl["--s-lang"]) == (
@@ -700,6 +701,20 @@ def test_a_movie_download_inherits_downstream_yamls_dl_defaults_under_its_own(en
         ["de"],
     )
     assert "--skip-existing" not in dl
+    config["settings"].update(movie_audio="", movie_subtitles="all, -es")
+    request = movies.movie_request(entry, MATRIX, "RTLP", "https://rtl/matrix", config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert (dl["--a-lang"], dl["--s-lang"]) == (["de"], ["all", "-es"])
+
+
+@pytest.mark.parametrize("blank", ["", None])
+def test_blank_movie_languages_keep_download_options_and_ignore_legacy_fields(env, blank):
+    _, movies, downloads, fake, _ = env
+    config = {"settings": {"movie_audio": blank, "movie_subtitles": blank}, "defaults": {"--s-lang": "en"}}
+    entry = {"audio": ["fr"], "subtitles": "fr", "options": {"--a-lang": "de"}}
+    request = movies.movie_request(entry, MATRIX, "RTLP", "https://rtl/matrix", config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert (dl["--a-lang"], dl["--s-lang"]) == (["de"], ["en"])
 
 
 def test_a_movie_download_sends_no_proxy_whose_login_the_engines_config_masked(env):
@@ -1116,7 +1131,7 @@ def test_the_page_lists_each_movie_where_it_stands_without_its_options(env, monk
         606: ("missing", "Radarr said •••"),  # Radarr's words, never its key
         607: ("missing", ""),
     }
-    assert listed[603]["setup"] == {"audio": ["en"]}
+    assert listed[603]["setup"] == {}
     assert listed[603]["poster"] == "https://image/603.jpg"
     assert (listed[607]["setup"], listed[607]["search"], listed[607]["waiting"]) == ({}, None, False)
     assert PROXY not in json.dumps(listed)
@@ -1124,14 +1139,14 @@ def test_the_page_lists_each_movie_where_it_stands_without_its_options(env, monk
 
 
 @responses.activate
-def test_a_language_alone_is_a_list_and_a_failed_import_whose_file_waits_offers_a_retry(env):
+def test_a_failed_import_whose_file_waits_offers_a_retry(env):
     sync, movies, downloads, _, _ = env
     coord = sync.COORDINATOR
-    set_config(sync, movies={603: {"audio": "en", "subtitles": "fr"}})  # as YAML may have them
+    set_config(sync, movies={603: {"ladder": "off", "audio": "en", "subtitles": "fr"}})
     radarr_list([{**MATRIX, "hasFile": False}])
     waiting_file(downloads)
     assert [(m["status"], m["why"], m["setup"]) for m in movies.listing(URL, KEY, coord)] == [
-        ("downloading", "", {"audio": ["en"], "subtitles": ["fr"]})  # waits for Radarr's import
+        ("downloading", "", {"ladder": "off"})  # waits for Radarr's import
     ]
     responses.get(f"{URL}/api/v3/movie/1", json={**MATRIX, "hasFile": False})
     responses.post(f"{URL}/api/v3/command", json={"id": 9}, status=201)
@@ -1513,31 +1528,27 @@ def test_an_import_that_ends_while_radarr_answers_leaves_api_movies_on_the_count
 
 
 @responses.activate
-def test_a_movies_preferences_are_checked_and_saved_at_once_keeping_its_options(page):
+def test_saving_a_movies_quality_keeps_its_options_and_ignores_legacy_languages(page):
     web, run = page
     sync = web.sonarr_sync
-    set_config(sync, movies={603: {"service_options": {"profile": "kids"}, "options": {"--proxy": PROXY}}})
+    kept = {"service_options": {"profile": "kids"}, "options": {"--proxy": PROXY}, "audio": ["de"], "subtitles": "es"}
+    set_config(sync, movies={603: kept})
 
     async def steps(web, browser, script):
         await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
-        replies = [
-            await browser.put("/api/movies/603", headers=PAGE, json=body)
-            for body in ({"ladder": "nope"}, {"audio": ["e n"]}, {"subtitles": ["--x"]})
-        ]
-        bad = [(r.status, await r.text()) for r in replies]
-        body = {"ladder": "off", "audio": "en, fr", "service": "RTLP", "title": "https://rtl/m2", "hold": True}
+        bad = await browser.put("/api/movies/603", headers=PAGE, json={"ladder": "nope"})
+        body = {"ladder": "off", "audio": "en, fr", "subtitles": ["fr"], "service": "RTLP", "title": "m2", "hold": True}
         saved = await browser.put("/api/movies/603", headers=PAGE, json=body)
-        new = await (await browser.put("/api/movies/700", headers=PAGE, json={"audio": "en"})).json()
+        new = await (await browser.put("/api/movies/700", headers=PAGE, json={"ladder": "off"})).json()
         cleared = await (await browser.put("/api/movies/700", headers=PAGE, json={})).json()
-        return bad, saved.status, await saved.json(), new, cleared
+        return (bad.status, await bad.text()), saved.status, await saved.json(), new, cleared
 
     bad, status, saved, new, cleared = run(steps)
-    assert [status for status, _ in bad] == [400] * 3
-    assert "quality ladder nope" in bad[0][1] and "languages" in bad[1][1]
-    assert status == 200 and saved == {"ladder": "off", "audio": ["en", "fr"]}  # no service, page or hold to set
+    assert bad[0] == 400 and "quality ladder nope" in bad[1]
+    assert status == 200 and saved == {"ladder": "off"}
     films = yaml.safe_load(sync.CONFIG_FILE.read_text())["movies"]
-    assert films[603] == {**saved, "service_options": {"profile": "kids"}, "options": {"--proxy": PROXY}}
-    assert (new, cleared) == ({"audio": ["en"]}, {}) and 700 not in films
+    assert films[603] == {**saved, **kept}
+    assert (new, cleared) == ({"ladder": "off"}, {}) and 700 not in films
 
 
 @responses.activate
@@ -1599,37 +1610,18 @@ def test_a_pick_the_ladder_no_longer_takes_is_told_as_such_never_as_radarrs_fail
     assert status == 400 and "None of the quality ladder 4K first's steps is on AA" in why and "Radarr" not in why
 
 
-@responses.activate
-def test_a_movies_languages_take_downloaders_exclusions_and_nothing_option_like(page):
-    web, run = page
-    sync = web.sonarr_sync
-
-    async def steps(web, browser, script):
-        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
-        bad = [
-            (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
-            for codes in (["-"], ["--quality"], ["--a-lang=en"], ["-e n"], "en, --x")
-        ]
-        # codes Downloader can't match: a second region, an unregistered language, leaving out every language
-        unknown = [
-            (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
-            for codes in ("all, -en-US-GB", ["-zzz"], ["zzz"], ["en-US-GB"], ["-all"], ["-best"], ["und"])
-        ]
-        fine = [
-            (await browser.put("/api/movies/603", headers=PAGE, json={"audio": codes})).status
-            for codes in ("en, es, fr, en-US, pt-BR, zh-Hans", "orig, -orig, best", "all, -en-US")
-        ]
-        saved = await browser.put(
-            "/api/movies/603", headers=PAGE, json={"audio": "all, -es", "subtitles": ["en", "-fr"]}
-        )
-        return bad, unknown, fine, saved.status, await saved.json()
-
-    bad, unknown, fine, status, saved = run(steps)
-    assert bad == [400] * 5
-    assert unknown == [400] * 7
-    assert fine == [200] * 3
-    assert status == 200 and (saved["audio"], saved["subtitles"]) == (["all", "-es"], ["en", "-fr"])
-    assert yaml.safe_load(sync.CONFIG_FILE.read_text())["movies"][603]["audio"] == ["all", "-es"]
+def test_movie_language_settings_accept_ordered_codes_and_exclusions_only(page):
+    web, _ = page
+    malformed = ("-", "--quality", "--a-lang=en", "-e n", "en, --x", ["en"], False, None)
+    unsupported = ("all, -en-US-GB", "-zzz", "zzz", "en-US-GB", "-all", "-best", "und")
+    for name in ("movie_audio", "movie_subtitles"):
+        for bad in (*malformed, *unsupported):
+            with pytest.raises(web.web.HTTPBadRequest):
+                web.check_settings({name: bad}, {})
+        for codes in ("en, es, fr, en-US, pt-BR, zh-Hans", "orig, -orig, best", "all, -en-US"):
+            assert web.check_settings({name: codes}, {})[name] == codes
+        assert web.check_settings({name: " fr en, fr, -es -es "}, {})[name] == "fr, en, -es"
+        assert web.check_settings({name: "  "}, {name: "fr"})[name] == ""
 
 
 @responses.activate
@@ -1681,12 +1673,12 @@ def test_a_movies_setup_is_saved_on_the_requests_own_coordinator(page, tmp_path)
     async def go():
         async with TestClient(TestServer(web.build_app(coordinator=coord, register_loops=False))) as client:
             cookies = {web.SESSION_COOKIE: web.session_value(coord.config_store.read_auth())}
-            body = {"audio": "fr"}
+            body = {"ladder": "off"}
             saved = await client.put("/api/movies/603", headers=PAGE, cookies=cookies, json=body)
             return saved.status, await saved.json()
 
-    assert asyncio.run(go()) == (200, {"audio": ["fr"]})
-    assert web.read_config(coord)["movies"] == {603: {"audio": ["fr"]}}
+    assert asyncio.run(go()) == (200, {"ladder": "off"})
+    assert web.read_config(coord)["movies"] == {603: {"audio": ["en"], "ladder": "off"}}
     assert web.read_config()["movies"] == default_movies  # the process's own config is left as it was
 
 

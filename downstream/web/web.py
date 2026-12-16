@@ -41,7 +41,6 @@ from typing import NamedTuple
 from urllib.parse import urlencode, parse_qs, unquote, urlparse
 
 import apprise
-import langcodes
 import requests
 import yaml
 from aiohttp import web
@@ -3231,6 +3230,11 @@ def check_settings(body: dict, previous: dict) -> dict:
     settings["audio_accept"] = check_audio_accept(body.get("audio_accept"), "the settings")
     settings["subs_accept"] = check_audio_accept(body.get("subs_accept"), "the settings", "subtitles")
     settings["audio_prefer"] = check_prefer(body.get("audio_prefer"), "the settings")
+    try:
+        for kind in ("audio", "subtitles"):
+            settings[f"movie_{kind}"] = ", ".join(movies.movie_languages(body, kind))
+    except ValueError as error:
+        raise web.HTTPBadRequest(text=str(error)) from error
     settings["proxy_auth_header"], settings["proxy_auth_from"] = check_proxy_auth(
         body.get("proxy_auth_header"), body.get("proxy_auth_from")
     )
@@ -3344,37 +3348,8 @@ async def movie_list(request):
     return web.json_response({"radarr": True, "movies": found, "ended": ended})
 
 
-MOVIE_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
-
-
-def movie_language(code) -> bool:
-    """A code Downloader's --a-lang and --s-lang take: orig, all, best or a registered tag (en, pt-BR, zh-Hans); one
-    with a leading '-' leaves that language out (all, -es), though never every language or the best."""
-    if not isinstance(code, str):
-        return False
-    tag = code.removeprefix("-")
-    if tag in ("orig", "all", "best"):
-        return tag == code or tag == "orig"
-    return bool(MOVIE_LANGUAGE.fullmatch(tag)) and langcodes.tag_is_valid(tag) and not tag.lower().startswith("und")
-
-
-def checked_movie(body: dict, ladders: list[dict], tmdb: int) -> dict:
-    """A movie's preferences from the page, each value checked (400 on the first bad one)."""
-    where = f"movie {tmdb}"
-    setup: dict = {"ladder": check_ladder_name(body.get("ladder"), ladders, where)}
-    for name in ("audio", "subtitles"):
-        given = body.get(name) or []
-        codes = [c for c in re.split(r"[,\s]+", given) if c] if isinstance(given, str) else given
-        if not isinstance(codes, list) or not all(movie_language(c) for c in codes):
-            raise web.HTTPBadRequest(
-                text=f"The {name} languages of {where} must be codes like en, fr (-es leaves one out)"
-            )
-        setup[name] = list(dict.fromkeys(codes))
-    return movies.setup_of(setup)
-
-
 async def save_movie(request):
-    """A movie's ladder and languages: saved at once; its options stay as config.yaml has them."""
+    """Save this movie's quality ladder and leave the other YAML keys untouched."""
     if not (tmdb := int(request.match_info["tmdb"])):
         raise web.HTTPBadRequest(text="A movie's TMDB id is a number above 0")
     body, coord = await json_object(request), _coordinator(request)
@@ -3382,7 +3357,8 @@ async def save_movie(request):
     def _apply() -> dict:
         with sonarr_sync.on_coordinator(coord), coord.config_store.lock:  # not between a Save's read and its write
             config = read_config()
-            setup = checked_movie(body, config.get("quality_ladders") or [], tmdb)
+            ladder = check_ladder_name(body.get("ladder"), config.get("quality_ladders") or [], f"movie {tmdb}")
+            setup = movies.setup_of({"ladder": ladder})
             films, kept = dict(config.get("movies") or {}), {}  # a key that is no TMDB id stays as it is
             for same in [k for k in films if str(k) == str(tmdb)]:  # 603 and '603' are one film: merged, none lost
                 if isinstance(old := films.pop(same), dict):
