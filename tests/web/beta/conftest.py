@@ -14,7 +14,8 @@ import pytest
 import requests
 import yaml
 from aiohttp import web as aioweb
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Browser, Page, expect
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 import beta_harness as harness
@@ -49,6 +50,28 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """These go last: Playwright's sync API keeps an event loop running in this thread from its first test to the end
     of the session (its playwright fixture is session-wide), and the rest of the suite calls asyncio.run."""
     items.sort(key=lambda item: item.path.is_relative_to(HERE))
+
+
+@pytest.fixture(scope="session")
+def launch_browser(launch_browser, browser_name: str) -> Callable[..., Browser]:
+    def launch(**kwargs) -> Browser:
+        try:
+            return launch_browser(**kwargs)
+        except PlaywrightError as error:
+            message = str(error).partition("\n")[0]
+            if (
+                browser_name != "chromium"
+                or not message.startswith("BrowserType.launch: Executable doesn't exist at ")
+                or "chromium_headless_shell-" not in message
+            ):
+                raise
+
+        pytest.fail(
+            f"{message}\nRun: PLAYWRIGHT_SKIP_BROWSER_GC=1 uv run --group test playwright install --only-shell chromium",
+            pytrace=False,
+        )
+
+    return launch
 
 
 @dataclass
