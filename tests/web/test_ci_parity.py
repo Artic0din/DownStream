@@ -1,17 +1,16 @@
-"""Enforce repository invariants from AGENTS.md: GitHub/Forgejo CI parity, pinned uv, and console scripts."""
-
 import re
+import shlex
 from pathlib import Path
+from unittest.mock import call, patch
 
 import yaml
+
+from tools.ci import check_local
 
 ROOT = Path(__file__).resolve().parents[2]
 GITHUB_CI = ROOT / ".github" / "workflows" / "ci.yml"
 FORGEJO_CI = ROOT / ".forgejo" / "workflows" / "ci.yml"
 PYPROJECT = ROOT / "pyproject.toml"
-AGENTS = ROOT / "AGENTS.md"
-
-CHECK_COMMAND = re.compile(r"^-\s+`([^`]+)`\s*$")
 
 
 def _checkout_pins(workflow_path: Path) -> set[str]:
@@ -88,51 +87,34 @@ def test_downstream_console_scripts_declared():
     assert scripts.get("downstream-dl") == "downstream.downloader.core.__main__:main"
 
 
-def _agents_check_commands() -> list[str]:
-    text = AGENTS.read_text(encoding="utf8")
-    section = re.search(r"(?ms)^## Checks\s*\n(.*?)(?:^## |\Z)", text)
-    assert section, "AGENTS.md must have a ## Checks section"
-    commands: list[str] = []
-    for raw in section.group(1).splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        match = CHECK_COMMAND.fullmatch(line)
-        if match:
-            commands.append(match.group(1))
-            continue
-        assert "`" not in line, f"AGENTS.md ## Checks: put each check on its own `- `command`` line: {line!r}"
-    return commands
-
-
-def test_agents_check_commands_run_in_both_ci_workflows():
-    agents_cmds = _agents_check_commands()
-    assert agents_cmds, "AGENTS.md ## Checks must list at least one fenced check command"
-    # CI-only setup/artifact steps and the second TZ=UTC reverse-order full-suite pass
-    # (which compares baseline_plugin JSON artifacts across Melbourne vs UTC) are omitted
-    # from AGENTS.md ## Checks so local checks stay single-pass.
+def test_local_checks_match_both_ci_workflows():
+    with patch("subprocess.run") as run:
+        check_local.main()
+    assert run.called
     ci_only_prefixes = (
         "uv sync ",
         "uv run python -c ",
-        "uv run --group test playwright install",
         "uv run python tools/ci/check_baseline_parity.py",
     )
     reverse_order_unit_cmd = (
-        "uv run pytest -c pyproject.toml -n auto --dist loadfile "
+        "uv run --group test pytest -c pyproject.toml -n auto --dist loadfile "
         "tests/services tests/web tests/downloader "
         '--ignore=tests/web/beta -m "not live and not slow and not process" -q'
     )
     for workflow in (GITHUB_CI, FORGEJO_CI):
         ci_cmds = [
             cmd.replace(" -p tools.ci.baseline_plugin", "")
+            .replace("uv run pytest ", "uv run --group test pytest ")
+            .replace("playwright install --with-deps", "playwright install --only-shell")
             for job_name in ("lint-and-security", "test-unit", "test-playwright")
             for cmd in _job_uv_commands(workflow, job_name)
         ]
         rel = workflow.relative_to(ROOT).as_posix()
         expected_local = [
-            cmd for cmd in ci_cmds if not cmd.startswith(ci_only_prefixes) and cmd != reverse_order_unit_cmd
+            shlex.split(cmd)
+            for cmd in ci_cmds
+            if not cmd.startswith(ci_only_prefixes) and cmd != reverse_order_unit_cmd
         ]
-        for cmd in agents_cmds:
-            assert cmd in expected_local, f"{rel} missing local check from AGENTS.md (or check is CI-only): {cmd!r}"
-        for cmd in expected_local:
-            assert cmd in agents_cmds, f"AGENTS.md ## Checks missing local CI check from {rel}: {cmd!r}"
+        assert run.call_args_list == [call(args, cwd=ROOT, check=True) for args in expected_local], (
+            f"Sync tools/ci/check_local.py with {rel}"
+        )
