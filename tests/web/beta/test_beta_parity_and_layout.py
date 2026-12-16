@@ -18,6 +18,7 @@ import json
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 from playwright.sync_api import Page, expect
 
@@ -286,6 +287,56 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     assert_accessible(page)
 
 
+@pytest.mark.parametrize("motion", ["reduce", "no-preference"])
+@pytest.mark.parametrize(
+    ("route", "selector", "initially_open"),
+    [
+        ("series/900001/episodes", "[data-ep-season-toggle]", True),
+        ("series/900001", "[data-season-toggle]", False),
+        ("downloads/catchup", "[data-expand]", False),
+    ],
+)
+def test_episode_disclosure_motion_and_focus(
+    downstream, tmp_path, screen: Page, route, selector, initially_open, motion
+):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.emulate_media(reduced_motion=motion)
+    screen.goto(f"{server.url}/#/{route}")
+    toggle = screen.locator(selector)
+    chevron = toggle.locator(".chev")
+    panel = screen.locator(f"#{toggle.get_attribute('aria-controls')}")
+
+    def check(expanded: bool):
+        expect(toggle).to_have_attribute("aria-expanded", str(expanded).lower())
+        expect(panel).to_be_visible(visible=expanded)
+        expect(chevron).to_be_visible()
+        rotation = "90deg" if expanded else "none"
+        if motion == "reduce":
+            assert chevron.evaluate("""el => {
+                const {transitionDuration, rotate, translate, transform} = getComputedStyle(el);
+                return [transitionDuration, rotate, translate, transform, el.getAnimations().length];
+            }""") == ["0s", rotation, "none", "none", 0]
+        else:
+            expect(chevron).to_have_css("transition-property", "rotate")
+            expect(chevron).not_to_have_css("transition-duration", "0s")
+            expect(chevron).to_have_css("rotate", rotation)
+
+    check(initially_open)
+    toggle.dblclick()
+    expect(toggle).to_be_focused()
+    check(initially_open)
+    toggle.click()
+    expect(toggle).to_be_focused()
+    check(not initially_open)
+    screen.keyboard.press("Enter")
+    expect(toggle).to_be_focused()
+    check(initially_open)
+    screen.keyboard.press("Space")
+    expect(toggle).to_be_focused()
+    check(not initially_open)
+
+
 def test_series_detail_desktop_layout_and_collapsed_seasons(downstream, tmp_path, screen: Page):
     page = screen
     server = downstream(configured(tmp_path))
@@ -434,13 +485,16 @@ def test_episodes_redownload_on_disk_and_show_full_and_probed_quality(downstream
 HIT = """el => { const r = el.getBoundingClientRect();
   return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }"""
 # Past the screen's edges, or a tab running into the next: text and controls only (art is drawn larger and clipped)
-# a tab's neighbour is the next one shown: Movies is hidden without a Radarr (#132), and has no box
-SPILLS = """() => { const next = n => n && !n.checkVisibility() ? next(n.nextElementSibling) : n;
+SPILLS = """() => {
+  const tabs = [...document.querySelectorAll('.tabbar a')].filter(a => a.checkVisibility());
   return [...document.querySelectorAll('.app *')].filter(el => {
   const own = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()), r = el.getBoundingClientRect();
   return (own || el.matches('a, button, input, select')) && el.checkVisibility() && !el.closest('.sr')
     && (r.left < -0.5 || r.right > innerWidth + 0.5 || el.matches('.tabbar a') && (r.height < 44 || el.scrollWidth > el.clientWidth
-      || r.right > next(el.nextElementSibling)?.getBoundingClientRect().left + 0.5));
+      || tabs.some(other => {
+        const b = other.getBoundingClientRect();
+        return el !== other && r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top;
+      })));
 }).map(el => `${el.tagName} ${el.textContent.trim().slice(0, 24)}`); }"""
 
 

@@ -20,6 +20,8 @@
 }
 @container app (min-width: 800px) and (min-width: 50rem) {
   .selbar.material { background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; } .selbar [data-count] { color: var(--label-2); }
+  @media (prefers-reduced-transparency: reduce) { .selbar.material { background: var(--bg); } }
+  @media (prefers-contrast: more), (forced-colors: active) { .titlebar .selbar { border: 0; } }
 }
 
 @media (prefers-reduced-transparency: reduce) {

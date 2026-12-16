@@ -15,6 +15,8 @@ const movieIds = (cards, tmdb = '') => cards
   .map(c => c.id).sort().join();
 
 /* ---------- The shelf ---------- */
+let savedShelf = { query: '', status: '', scroll: 0 };
+
 function tile(m) {
   const hit = best(m), sub = [word(m), hit && svc(hit.service), hit?.height && `${hit.height}p`].filter(Boolean).join(' · ');
   return `<a class="tile" href="#/movies/${m.tmdbId}">${m.poster ? `<div class="poster" aria-hidden="true">${img(m.poster)}`
@@ -23,12 +25,15 @@ function tile(m) {
     <span class="sr">${esc([m.title, m.year, sub].filter(Boolean).join(', '))}</span><div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }
 function shelf(root) {
-  let q = '', status = '', movies = null, asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
+  let movies = null, asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h">Movies</h1></div><div class="fbar"><form class="search" role="search">${ic('search')}
     <input type="search" aria-label="Search Movies" placeholder="Search" autocomplete="off" spellcheck="false"></form><select class="btn sm" data-f aria-label="Show">
     ${Object.entries({ '': 'All', ...STATUS }).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></div><div data-body>${skeleton(3)}</div>`;
-  const body = root.querySelector('[data-body]'), mine = turn;
+  const body = root.querySelector('[data-body]'), mine = turn, sc = root.closest('.scroll');
+  const search = root.querySelector('input'), show = root.querySelector('select');
+  search.value = savedShelf.query, show.value = savedShelf.status;
   const draw = () => {
+    const q = search.value.trim(), status = show.value;
     const k = q.toLocaleLowerCase(), shown = movies.filter(m => m.title.toLocaleLowerCase().includes(k) && (!status || m.status === status));
     body.innerHTML = !movies.length ? empty('play', 'No Movies in Radarr', 'Add a movie in Radarr and it appears here.')
       : !shown.length ? empty('search', q ? `No Results for “${q}”` : 'No Matching Movies', '', '<button class="btn" type="button" data-clear>Clear</button>')
@@ -39,29 +44,44 @@ function shelf(root) {
     api('/api/movies').then(a => {
       if (now !== asked || !root.isConnected) return;
       if (!a.radarr) return paint(root, noRadarr());
-      const first = seen === null;
+      const first = seen === null, heading = first && root.querySelector('h1:focus');
+      const href = heading ? savedShelf.href : body.querySelector('a:focus')?.hash;
       seen = a.ended, movies = a.movies;
       draw();
+      if (heading) sc.scrollTop = savedShelf.scroll;
+      const link = href && body.querySelector(`a[href="${href}"]`);
+      if (link) link.focus({ preventScroll: !first });
+      else if (href || (heading && heading.getBoundingClientRect().bottom <= 0)) {
+        const style = getComputedStyle(sc), start = parseFloat(style.scrollPaddingTop), end = innerHeight - parseFloat(style.scrollPaddingBottom);
+        let visible, partial;
+        const target = [search, ...body.querySelectorAll('a')].find(el => {
+          const { top, bottom } = el.getBoundingClientRect();
+          if (top < innerHeight && bottom > 0) partial ??= el;
+          if (top >= 0 && bottom <= innerHeight) visible ??= el;
+          return visible === search || (top >= start && bottom <= end);
+        });
+        (target || visible || partial || search).focus({ preventScroll: true });
+      }
       if (first && last > seen) seen = last, load();  // an import that ended as /api/movies answered, told by the stream first (#257)
     }, e => now === asked && mine === turn && !movies && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
   };
   root.addEventListener('submit', e => e.preventDefault());
-  root.addEventListener('input', e => {
-    e.target.type === 'search' ? q = e.target.value.trim() : status = e.target.value;
-    if (movies) draw();
-  });
+  root.addEventListener('input', () => { if (movies) draw(); });
   root.addEventListener('click', e => {
     if (!e.target.closest('[data-clear]')) return;
-    q = status = '';
-    root.querySelector('input').value = root.querySelector('select').value = '';
+    search.value = show.value = '';
     draw();
-    root.querySelector('input').focus();
+    search.focus();
   });
   let ids = null;  // the movie runs' ids: a download that starts or ends changes where a movie stands, as does an import that ends
   const stop = live((cards, queue) => { const now = movieIds(cards), more = (last = +ended(queue)) !== (seen ?? last);
     if (more || ids !== null && now !== ids) { if (more) seen = last; load(); } ids = now; });
   load();
-  return stop;
+  return () => {
+    const opened = body.querySelector(`a[href="${CSS.escape(location.hash)}"]`);
+    savedShelf = { query: search.value, status: show.value, scroll: sc.scrollTop, href: opened?.hash };
+    stop();
+  };
 }
 
 /* ---------- One movie ---------- */

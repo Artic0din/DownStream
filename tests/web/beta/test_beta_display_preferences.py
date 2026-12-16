@@ -3,8 +3,9 @@
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
-from beta_harness import airing_this_week, configured, devised
+from beta_harness import airing_this_week, checked, configured, devised, upgradable
 from test_beta_bulk_episodes import ATVP_URL, open_episodes
+from test_beta_catchup_stats import both_managed
 
 SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 
@@ -24,29 +25,28 @@ def display(page: Page, scheme: str, *, reduce=False, more=False, forced=False) 
         assert page.evaluate("q => matchMedia(q).matches", query), query
 
 
+PAINT = """(el, pseudo) => {
+  const s = getComputedStyle(el, pseudo);
+  const ctx = new OffscreenCanvas(1, 1).getContext('2d');
+  function rgba(color) {
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, 1, 1);
+    return [...ctx.getImageData(0, 0, 1, 1).data];
+  }
+  return {bg: rgba(s.backgroundColor), fg: rgba(s.color), blur: s.backdropFilter,
+          outline: rgba(s.outlineColor), width: s.outlineStyle === 'none' ? 0 : parseFloat(s.outlineWidth),
+          border: rgba(s.borderTopColor), bottom: rgba(s.borderBottomColor),
+          edges: [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth].map(parseFloat)};
+}"""
+
+
 def paint(target: Locator, pseudo=None) -> dict:
     expect(target).to_be_visible()
-    # Schedule replaces its rows when network names arrive. Resolve and read in one browser task.
-    return target.evaluate_all(
-        """([el], pseudo) => {
-          const s = getComputedStyle(el, pseudo);
-          const ctx = new OffscreenCanvas(1, 1).getContext('2d');
-          function rgba(color) {
-            ctx.clearRect(0, 0, 1, 1);
-            ctx.fillStyle = color;
-            ctx.fillRect(0, 0, 1, 1);
-            return [...ctx.getImageData(0, 0, 1, 1).data];
-          }
-          return {bg: rgba(s.backgroundColor), fg: rgba(s.color), blur: s.backdropFilter,
-                  outline: rgba(s.outlineColor), width: s.outlineStyle === 'none' ? 0 : parseFloat(s.outlineWidth),
-                  border: rgba(s.borderTopColor), edge: parseFloat(s.borderTopWidth)};
-        }""",
-        pseudo,
-    )
+    return target.evaluate(PAINT, pseudo)
 
 
-def assert_material(target: Locator, *, opaque: bool, pseudo=None) -> None:
-    style = paint(target, pseudo)
+def assert_material(style: dict, *, opaque: bool) -> None:
     blur, alpha = style["blur"], style["bg"][3]
     if opaque:
         assert (blur, alpha) == ("none", 255)
@@ -56,12 +56,26 @@ def assert_material(target: Locator, *, opaque: bool, pseudo=None) -> None:
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("reduce,more", [(False, False), (True, False), (False, True), (True, True)])
-def test_episodes_header_and_selection_bar(downstream, tmp_path, screen: Page, scheme, reduce, more):
-    open_episodes(downstream, tmp_path, screen)
-    display(screen, scheme, reduce=reduce, more=more)
-    assert_material(screen.locator(".eptop"), opaque=reduce, pseudo="::before")
-    assert_material(screen.get_by_role("toolbar", name="Selection"), opaque=reduce)
-    row = screen.locator(".ep-row").filter(has_text="Missing").first
+@pytest.mark.parametrize("width", [390, 900, 1280])
+def test_episodes_header_and_selection_bar(downstream, tmp_path, page: Page, scheme, reduce, more, width):
+    page.set_viewport_size({"width": width, "height": 844})
+    open_episodes(downstream, tmp_path, page)
+    display(page, scheme, reduce=reduce, more=more)
+    header = paint(page.locator(".eptop"), "::before")
+    bar = paint(page.get_by_role("toolbar", name="Selection"))
+    assert_material(header, opaque=reduce)
+    assert_material(bar, opaque=reduce or width == 900)
+    if reduce:
+        assert (bar["bg"] == header["bg"]) == (width == 1280)
+    if more:
+        bg = paint(page.locator(".app"))["bg"]
+        assert header["edges"][2] == 1 and contrast(header["bottom"], bg) >= 3
+        if width == 1280:
+            assert bar["edges"] == [0, 0, 1, 0]
+            assert bar["bottom"] == header["bottom"]
+        else:
+            assert bar["edges"] == [1, 1, 1, 1] and contrast(bar["border"], bg) >= 3
+    row = page.locator(".ep-row").filter(has_text="Missing").first
     row.get_by_role("checkbox").check()
     pill = paint(row.locator(".ep-pill"))
     selected = paint(row)
@@ -71,6 +85,27 @@ def test_episodes_header_and_selection_bar(downstream, tmp_path, screen: Page, s
         assert contrast(pill["fg"], pill["bg"]) >= 7
     else:
         assert selected["width"] == pill["width"] == 0
+
+
+@pytest.mark.parametrize("route", ["catchup", "upgrades"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("more", [False, True])
+def test_desktop_selection_bar_matches_page(downstream, tmp_path, page: Page, scheme, route, more):
+    server = downstream(upgradable(tmp_path))
+    server.log_in(page)
+    if route == "upgrades":
+        checked(server, page)
+    page.goto(f"{server.url}/#/downloads/{route}")
+    expect(page.get_by_role("heading", name="Harbor Lights")).to_be_visible()
+    bar = page.get_by_role("toolbar", name="Selection")
+    display(page, scheme, more=more)
+    assert paint(bar)["bg"][3] == 0
+    display(page, scheme, reduce=True, more=more)
+    style = paint(bar)
+    assert_material(style, opaque=True)
+    assert style["bg"] == paint(page.locator(".app"))["bg"]
+    if more:
+        assert style["edges"] == [0, 0, 0, 0]
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
@@ -84,41 +119,59 @@ def test_increased_contrast_on_selected_season_warning(downstream, tmp_path, pag
     assert contrast(paint(selected.locator(".trk-dot"))["bg"], paint(selected)["bg"]) >= 3
 
 
+def assert_artwork_badge(badge, *, reduce, more):
+    assert_material(badge, opaque=reduce)
+    assert (badge["width"] >= 1) == more
+    if more:
+        # White artwork gives the light edge its least contrast against the dark translucent fill.
+        assert contrast(badge["outline"], over(badge["bg"], [255, 255, 255, 255])) >= 3
+
+
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("reduce,more", [(False, False), (True, False), (False, True), (True, True)])
 def test_navigation_artwork_controls_and_badges(downstream, tmp_path, page: Page, scheme, reduce, more):
     page.set_viewport_size({"width": 390, "height": 844})
-    server = downstream(configured(tmp_path))
+    server = downstream(both_managed(tmp_path))
     airing_this_week(server.sonarr)
     art = "https://art.test/image.svg"
     page.route(art, lambda r: r.fulfill(content_type="image/svg+xml", body='<svg xmlns="http://www.w3.org/2000/svg"/>'))
-    server.sonarr.changed.setdefault(1, {})["images"] = [
-        {"coverType": kind, "remoteUrl": art} for kind in ("fanart", "poster")
-    ]
+    images = [{"coverType": kind, "remoteUrl": art} for kind in ("fanart", "poster")]
+    server.sonarr.changed[1] = {"images": images}
+    server.sonarr.changed[2] = {"images": images, "monitored": False}
     server.log_in(page)
     page.goto(f"{server.url}/#/series")
     display(page, scheme, reduce=reduce, more=more)
-    assert_material(page.get_by_role("navigation", name="DownStream"), opaque=reduce)
-    badge = page.locator(".poster .count").first
-    assert_material(badge, opaque=reduce)
-    assert (paint(badge)["width"] >= 1) == more
+    assert_material(paint(page.get_by_role("navigation", name="DownStream")), opaque=reduce)
+    for selector in (".poster .count", ".poster .flag.neutral"):
+        assert_artwork_badge(paint(page.locator(selector)), reduce=reduce, more=more)
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("button", name="Series Settings")).to_be_visible()
-    assert_material(page.get_by_role("link", name="Back to Series"), opaque=reduce)
+    assert_material(paint(page.get_by_role("link", name="Back to Series")), opaque=reduce)
     page.goto(f"{server.url}/#/downloads/catchup")
     button = page.locator(".stage").get_by_role("button", name="Episodes", exact=True).first
-    assert_material(button, opaque=reduce)
+    assert_material(paint(button), opaque=reduce)
     button.hover()
     page.wait_for_function(SETTLED)
-    assert_material(button, opaque=reduce)
+    assert_material(paint(button), opaque=reduce)
     page.goto(f"{server.url}/#/schedule")
-    assert_material(page.locator(".air .time").first, opaque=reduce)
+    selectors = [".air .time", ".upnext .glyph", ".sync .sec .status:last-child .glyph"]
+    for selector in selectors:
+        expect(page.locator(selector).first).to_be_visible()
+    # Network names can replace the rows between locator resolution and style measurement.
+    time, clock, sync = page.evaluate(
+        f"selectors => selectors.map(selector => ({PAINT})(document.querySelector(selector)))", selectors
+    )
+    assert_artwork_badge(time, reduce=reduce, more=more)
     if reduce or more:
-        clock = paint(page.locator(".upnext .glyph"))
         assert contrast(clock["fg"], clock["bg"]) >= 3
     if more:
-        sync = paint(page.locator(".sync .sec .status:last-child .glyph"))
         assert contrast(sync["fg"], sync["bg"]) >= 3
+
+
+def over(foreground, background):
+    assert background[3] == 255
+    alpha = foreground[3] / 255
+    return [round(f * alpha + b * (1 - alpha)) for f, b in zip(foreground[:3], background[:3])] + [255]
 
 
 def contrast(a, b):
@@ -142,10 +195,10 @@ def test_increased_contrast_on_navigation_focus_and_sheet(downstream, tmp_path, 
     expect(settings).to_be_visible()
     display(screen, scheme, more=True, reduce=reduce)
     nav = screen.get_by_role("navigation", name="DownStream")
-    assert_material(nav, opaque=reduce)
     bg = paint(screen.locator(".app"))["bg"]
     bar = paint(nav)
-    assert bar["edge"] >= 1 and contrast(bar["border"], bg) >= 3
+    assert_material(bar, opaque=reduce)
+    assert bar["edges"][0] >= 1 and contrast(bar["border"], bg) >= 3
     current = nav.locator("[aria-current]")
     selected = paint(current)
     assert contrast(selected["bg"], bg) >= 3
@@ -159,7 +212,7 @@ def test_increased_contrast_on_navigation_focus_and_sheet(downstream, tmp_path, 
     expect(sheet).to_be_visible()
     screen.wait_for_function(SETTLED)
     panel = paint(sheet)
-    assert panel["edge"] >= 1 and contrast(panel["border"], panel["bg"]) >= 3
+    assert panel["edges"][0] >= 1 and contrast(panel["border"], panel["bg"]) >= 3
     assert (paint(sheet, "::backdrop")["bg"][3] == 255) == reduce
     button = paint(sheet.get_by_role("button", name="Cancel"))
     assert button["width"] >= 1 and contrast(button["outline"], panel["bg"]) >= 3
@@ -187,10 +240,19 @@ def test_forced_colours_keep_navigation_and_selection_visible(downstream, tmp_pa
     expect(nav).to_be_visible()
     display(page, scheme, forced=True, reduce=both, more=both)
     logo = paint(nav.locator(".wordmark"))
-    assert contrast(logo["bg"], paint(page.locator(".app"))["bg"]) >= 3
+    bg = over(paint(nav)["bg"], paint(page.locator(".app"))["bg"])
+    assert contrast(logo["bg"], bg) >= 3
     current = nav.locator("[aria-current]")
     expect(current.get_by_text("Series", exact=True)).to_have_css("text-decoration-line", "underline")
     current.focus()
     focus = paint(current)
-    assert focus["width"] >= 2 and focus["outline"][3] > 0
-    assert focus["outline"][:3] != paint(page.locator(".app"))["bg"][:3]
+    assert focus["width"] >= 2 and contrast(over(focus["outline"], bg), bg) >= 3
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    inbox = page.get_by_role("link", name="Inbox")
+    inactive = paint(inbox)
+    page.goto(f"{server.url}/#/inbox")
+    expect(inbox).to_have_attribute("aria-current", "page")
+    active = paint(inbox)
+    assert active["edges"][0] > inactive["edges"][0]
+    assert contrast(active["border"], paint(page.locator(".app"))["bg"]) >= 3

@@ -26,6 +26,7 @@ from beta_harness import (
     configured,
     jobs_for,
     on_screen,
+    rich,
     save_config,
     wait_until,
 )
@@ -1316,6 +1317,796 @@ def test_a_release_zone_this_browser_cannot_read_is_shown_on_local_time(downstre
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Tomorrow 06:00")
 
 
+def test_series_settings_actions_stay_in_reach_through_the_last_override(downstream, tmp_path, screen):
+    title = "HarborLights" * 6
+    changed(screen, "state", airing(None, title=title))
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog", name=f"{title} Settings")
+    save = sheet.get_by_role("button", name="Save")
+    cancel = sheet.get_by_role("button", name="Cancel")
+    expect(save).to_be_in_viewport(ratio=1)
+    expect(cancel).to_be_in_viewport(ratio=1)
+    overrides = sheet.get_by_text("Sonarr Overrides", exact=True)
+    last = sheet.get_by_label("Per-Sonarr Overrides")
+    expect(last).to_be_hidden()
+    overrides.press("Enter")
+    screen.keyboard.press("Tab")
+    expect(sheet.get_by_role("switch", name="Skip Main Sonarr")).to_be_focused()
+    screen.keyboard.press("Tab")
+    expect(last).to_be_focused()
+    expect(last).to_be_in_viewport(ratio=1)
+    expect(save).to_be_in_viewport(ratio=1)
+    expect(cancel).to_be_in_viewport(ratio=1)
+    cancel.click()
+    expect(sheet).not_to_be_visible()
+
+
+def test_series_settings_keep_edits_when_changing_sections(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    quality = sheet.get_by_label("Quality Priority")
+    expect(quality).to_be_in_viewport(ratio=1)
+    quality.select_option("off")
+    for section, label in (
+        ("Release Schedule", "Release Time"),
+        ("Broadcast Schedule", "First Episode Date"),
+        ("Episode Numbering", "Season Offset"),
+        ("Naming", "File Name Pattern"),
+        ("Service Overrides", "Service Options (--flag value)"),
+    ):
+        toggle = sheet.get_by_text(section, exact=True)
+        field = sheet.get_by_label(label, exact=True)
+        expect(field).to_be_hidden()
+        toggle.press("Space")
+        expect(field).to_be_visible()
+        toggle.press("Enter")
+        expect(field).to_be_hidden()
+    expect(quality).to_have_value("off")
+
+
+def test_series_settings_save_common_and_sonarr_edits_without_rewriting_other_options(downstream, tmp_path, screen):
+    config = rich(tmp_path)
+    config["series"][900001].update(
+        service_options={"--limit": 3, "--preview": False, "--label": "New  York"},
+        sonarr_order="aired",
+    )
+    server = opened(downstream, tmp_path, screen, "/900001", config)
+
+    def saved():
+        return screen.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]["series"]["900001"]
+
+    before = saved()
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    skip = sheet.get_by_role("switch", name="Skip Quality Upgrades")
+    skip.check()
+    overrides = sheet.get_by_text("Sonarr Overrides", exact=True)
+    overrides.click()
+    per_sonarr = sheet.get_by_label("Per-Sonarr Overrides")
+    changed = {"sonarr-4k": {"off": True, "options": {"--quality": "720"}}}
+    per_sonarr.fill(json.dumps(changed))
+    overrides.click()
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).not_to_be_visible()
+    screen.reload()
+    settings.click()
+    expect(skip).to_be_checked()
+    overrides.click()
+    assert json.loads(per_sonarr.input_value()) == changed
+    assert saved() == {**before, "skip_upgrades": True, "sonarrs": changed}
+
+
+def test_series_settings_prevent_edits_during_both_save_requests(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    hidden = sheet.get_by_label("Hide from Schedule")
+    hidden.check()
+    since = sheet.get_by_label("Download Since")
+    since.fill("2026-10-01")
+    held: list[Route] = []
+    screen.route(re.compile(r"/api/(ui/config|hidden)$"), lambda route: held.append(route), times=2)
+    since.press("Enter")
+    for path in ("/api/ui/config", "/api/hidden"):
+        wait_until(lambda: screen.evaluate("1") and held)
+        route = held.pop()
+        assert route.request.url.endswith(path)
+        box = since.bounding_box()
+        screen.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        screen.keyboard.type("9")
+        expect(since).to_have_value("2026-10-01")
+        route.continue_()
+    expect(sheet).not_to_be_visible()
+    screen.reload()
+    settings.click()
+    expect(since).to_have_value("2026-10-01")
+    expect(hidden).to_be_checked()
+
+
+def test_series_settings_allow_correction_after_hide_from_schedule_fails(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    hidden = sheet.get_by_label("Hide from Schedule")
+    skip = sheet.get_by_label("Skip Quality Upgrades")
+    hidden.check()
+    skip.check()
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    options = sheet.get_by_label("Service Options")
+    options.fill("--region us")
+    screen.route("**/api/hidden", lambda route: route.abort(), times=1)
+    save = sheet.get_by_role("button", name="Save")
+    save.click()
+    expect(sheet.get_by_role("alert")).to_contain_text("Hide from Schedule failed")
+    expect(hidden).to_be_focused()
+    expect(hidden).to_be_checked()
+    skip.uncheck()
+    options.fill("--region us\n--limit 3")
+    save.click()
+    expect(sheet).not_to_be_visible()
+    screen.reload()
+    settings.click()
+    expect(hidden).to_be_checked()
+    expect(skip).not_to_be_checked()
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    assert set(options.input_value().splitlines()) == {"--region us", "--limit 3"}
+
+
+def test_editing_one_service_option_keeps_the_other_flags_intact(downstream, tmp_path, screen):
+    config = configured(tmp_path)
+    flags = {"--limit": 3, "--preview": False, "--label": "New  York", "--other": "Los  Angeles"}
+    config["series"][900001]["service_options"] = flags
+    server = opened(downstream, tmp_path, screen, "/900001", config)
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    options = sheet.get_by_label("Service Options")
+    options.fill(options.input_value().replace("New  York", "New York") + "\n--region us")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).not_to_be_visible()
+    saved = screen.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]
+    assert saved["series"]["900001"]["service_options"] == {**flags, "--label": "New York", "--region": "us"}
+
+
+@pytest.mark.parametrize(
+    ("section", "label", "invalid", "correction"),
+    [
+        ("Sonarr Overrides", "Per-Sonarr Overrides (JSON)", "{", "{}"),
+        ("Sonarr Overrides", "Per-Sonarr Overrides (JSON)", "[]", "{}"),
+        ("Release Schedule", "Release Day Offset", "-15", "-14"),
+        ("Release Schedule", "Release Time Zone", "Mars/Olympus", "Europe/Paris"),
+        pytest.param("Audio & Subtitles", "Accepted Audio Languages", "x-" * 1500, "fr", id="long-server-error"),
+        ("Audio & Subtitles", "Preferred Audio Language", "all", "fr"),
+        ("Audio & Subtitles", "Accepted Subtitles", "best", "en"),
+        ("Episode Numbering", "Episode Map (S01E01: S01E02)", "S01E01: bad", "S01E01: S01E02"),
+        ("Service Overrides", "Service Options (--flag value)", "missing-dashes", "--region us"),
+        ("Episode Numbering", "Episode Map (S01E01: S01E02)", "missing-separator", "S01E01: S01E02"),
+    ],
+)
+def test_series_settings_reveal_the_field_to_correct(downstream, tmp_path, screen, section, label, invalid, correction):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    sheet.get_by_label("Quality Priority").select_option("off")
+    sheet.get_by_label("Download Since").fill("2026-10-01")
+    toggle = sheet.get_by_text(section, exact=True)
+    field = sheet.get_by_label(label, exact=True)
+    toggle.click()
+    field.fill(invalid)
+    toggle.click()
+    save = sheet.get_by_role("button", name="Save")
+    save.click()
+    alert = sheet.get_by_role("alert")
+    expect(alert).to_be_in_viewport(ratio=1)
+    expect(field).to_have_accessible_description(alert.inner_text())
+    expect(field).to_be_focused()
+    expect(field).to_be_in_viewport(ratio=1)
+    expect(field).to_have_value(invalid)
+    expect(save).to_be_in_viewport(ratio=1)
+    field.fill(correction)
+    expect(alert).to_have_count(0)
+    save.click()
+    expect(sheet).not_to_be_visible()
+
+
+@pytest.mark.parametrize(
+    ("label", "value", "saved"),
+    [
+        ("First Episode Code", "S02E03", "S02E03"),
+        ("Cadence", "daily", "daily"),
+        ("Episodes per Evening", "2", "2"),
+        ("Minutes Between Episodes", "45", "45"),
+        ("Days (mon, tue...)", "MON, Thursday 6", "mon, thu, sun"),
+    ],
+)
+def test_series_settings_keep_a_partial_broadcast_until_date_and_time_are_set(
+    downstream, tmp_path, screen, label, value, saved
+):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    field = sheet.get_by_label(label, exact=True)
+    if label == "Cadence":
+        field.select_option(value)
+    else:
+        field.fill(value)
+    save = sheet.get_by_role("button", name="Save")
+    for required, correction in (("First Episode Date", "2026-10-01"), ("Broadcast Time", "20:30")):
+        broadcast.click()
+        save.click()
+        expect(sheet.get_by_label(required)).to_be_focused()
+        expect(field).to_have_value(value)
+        sheet.get_by_label(required).fill(correction)
+    save.click()
+    expect(sheet).not_to_be_visible()
+    screen.reload()
+    settings.click()
+    broadcast.click()
+    expect(field).to_have_value(saved)
+
+
+def test_series_settings_reject_invalid_days_and_allow_clearing_a_broadcast(downstream, tmp_path, screen):
+    config = configured(tmp_path)
+    config["series"][900001]["broadcast"] = {
+        "start": "2026-10-01",
+        "time": "20:30",
+        "days": [3],
+        "from": "S02E03",
+        "per_evening": 2,
+        "gap": 45,
+    }
+    server = opened(downstream, tmp_path, screen, "/900001", config)
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    days = sheet.get_by_label("Days (mon, tue...)")
+    save = sheet.get_by_role("button", name="Save")
+    for invalid in ("mon, 7", "monkey"):
+        days.fill(invalid)
+        broadcast.click()
+        save.click()
+        expect(days).to_be_focused()
+        expect(days).to_have_value(invalid)
+    for label in ("First Episode Date", "Broadcast Time", "Days (mon, tue...)"):
+        sheet.get_by_label(label).fill("")
+    save.click()
+    expect(sheet).not_to_be_visible()
+    saved = screen.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]
+    assert "broadcast" not in saved["series"]["900001"]
+
+
+def test_series_settings_focus_the_missing_broadcast_time_instead_of_the_entered_date(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    sheet.get_by_label("First Episode Date").fill("2026-10-01")
+    broadcast.click()
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet.get_by_label("Broadcast Time")).to_be_focused()
+    expect(sheet.get_by_label("First Episode Date")).to_have_value("2026-10-01")
+
+
+@pytest.mark.parametrize(
+    ("label", "invalid", "correction"),
+    [
+        ("Broadcast Time", "8pm", "20:39"),
+        ("First Episode Date", "2026-02-30", "20261001"),
+        ("First Episode Code", "1x2", "s2e3"),
+    ],
+)
+def test_series_settings_reveal_a_rejected_broadcast_from_a_deep_override(
+    downstream, tmp_path, screen, label, invalid, correction
+):
+    server = opened(downstream, tmp_path, screen, "/900001", rich(tmp_path))
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    sheet.get_by_label("First Episode Date").fill("2026-10-01")
+    sheet.get_by_label("Broadcast Time").fill("20:39")
+    field = sheet.get_by_label(label, exact=True)
+    field.fill(invalid)
+    broadcast.click()
+    sheet.get_by_text("Episode Numbering", exact=True).click()
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides = {"sonarr-4k": {"off": True}}
+    sheet.get_by_label("Per-Sonarr Overrides").fill(json.dumps(overrides))
+    save = sheet.get_by_role("button", name="Save")
+    save.click()
+
+    alert = sheet.get_by_role("alert")
+    expect(alert).to_be_visible()
+    expect(field).to_be_in_viewport(ratio=1)
+    expect(field).to_be_focused()
+    expect(field).to_have_value(invalid)
+    expect(field).to_have_attribute("aria-invalid", "true")
+    expect(field).to_have_accessible_description(alert.inner_text())
+    expect(alert).to_be_in_viewport(ratio=1)
+    field.fill(correction)
+    expect(alert).to_have_count(0)
+    expect(field).not_to_have_attribute("aria-invalid", "true")
+    expect(field).to_have_accessible_description("")
+    save.click()
+    expect(sheet).not_to_be_visible()
+    saved = screen.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]["series"]["900001"]
+    assert saved["broadcast"]["start"] == "2026-10-01"
+    assert saved["broadcast"]["time"] == "20:39"
+    assert saved["broadcast"]["from"] == ("S2E3" if label == "First Episode Code" else "S01E01")
+    assert saved["sonarrs"] == overrides
+
+
+def test_series_settings_reveal_an_empty_custom_priority(downstream, tmp_path, screen):
+    config = configured(tmp_path)
+    flags = {"--quality": 720, "--tag": "New  York", "--sub-track-name-template": " {name} ", "--sub-format": ""}
+    config["series"][900001]["options"] = flags
+    server = opened(downstream, tmp_path, screen, "/900001", config)
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    options = sheet.get_by_text("Download Options", exact=True)
+    options.click()
+    sheet.get_by_label("Range Priority", exact=True).select_option("custom")
+    options.click()
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet.get_by_role("alert")).to_contain_text("Range Priority needs a value")
+    expect(sheet.get_by_label("Range Priority value")).to_be_focused()
+    sheet.get_by_label("Range Priority", exact=True).select_option("clear")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).not_to_be_visible()
+    saved = screen.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]
+    assert saved["series"]["900001"]["options"] == {**flags, "--range-priority": {"clear": True}}
+
+
+def test_series_settings_do_not_shift_a_release_learned_while_editing_the_zone(downstream, tmp_path, screen):
+    server = opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    sheet.get_by_text("Release Schedule", exact=True).click()
+    sheet.get_by_label("Release Time Zone").fill("Europe/Paris")
+    url = f"{server.url}/api/ui/config"
+    series = screen.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"]
+    learned = save_config(screen, server.url, {"series:900001": {**series, "release_time": "14:00"}})
+    assert learned.ok
+    before = screen.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"]
+    assert before["release_time"] == "14:00" and "release_zone" not in before
+    with screen.expect_response(url) as saved:
+        sheet.get_by_role("button", name="Save").click()
+    assert saved.value.status == 409
+    expect(sheet.get_by_role("alert")).to_contain_text("changed elsewhere")
+    assert screen.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"] == before
+
+
+def test_series_settings_reveals_invalid_overrides_and_clears_the_error_on_correction(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides.fill("{oops")
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    sheet.get_by_role("button", name="Save").click()
+
+    message = "Per-Sonarr Overrides must be valid JSON"
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    expect(overrides).to_be_in_viewport(ratio=1)
+    expect(overrides).to_be_focused()
+    expect(overrides).to_have_value("{oops")
+    expect(overrides).to_have_attribute("aria-invalid", "true")
+    expect(overrides).to_have_accessible_description(message)
+
+    overrides.fill("{}")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    expect(overrides).not_to_have_attribute("aria-invalid", "true")
+    expect(overrides).to_have_accessible_description("")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).to_have_count(0)
+
+
+def test_series_settings_focuses_invalid_options_before_overrides(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    save = sheet.get_by_role("button", name="Save")
+    options = sheet.get_by_label("Download Options")
+    priority = sheet.get_by_label("Range Priority", exact=True)
+    value = sheet.get_by_label("Range Priority value")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    date = sheet.get_by_label("First Episode Date")
+    date.fill("2026-10-01")
+    broadcast.click()
+    section = sheet.get_by_text("Download Options", exact=True)
+    section.click()
+    options.fill("--range-priority SDR")
+    priority.select_option("custom")
+    section.click()
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides.fill("{oops")
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    save.click()
+
+    time = sheet.get_by_label("Broadcast Time")
+    expect(time).to_be_focused()
+    expect(time).to_have_accessible_description("Enter the broadcast time.")
+    expect(options).to_be_visible()
+    expect(overrides).to_be_visible()
+    date.fill("")
+    section.click()
+    save.click()
+    expect(time).not_to_have_attribute("aria-invalid", "true")
+    message = "Use the Range Priority control instead of typing --range-priority here"
+    expect(options).to_be_focused()
+    expect(options).to_have_accessible_description(message)
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    expect(value).to_have_accessible_description("Range Priority needs a value, or choose Clear (empty)")
+    expect(overrides).to_have_accessible_description("Per-Sonarr Overrides must be valid JSON")
+    options.fill("")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    save.click()
+
+    message = "Range Priority needs a value, or choose Clear (empty)"
+    expect(value).to_be_focused()
+    expect(value).to_have_accessible_description(message)
+    expect(on_screen(sheet, message)).to_have_count(1)
+    expect(on_screen(sheet, "Per-Sonarr Overrides must be valid JSON")).to_have_count(1)
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    priority.select_option("inherit")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    save.click()
+    expect(overrides).to_be_focused()
+    expect(overrides).to_have_value("{oops")
+
+
+def test_series_settings_keeps_edits_and_save_in_reach_after_a_server_failure(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    release = sheet.get_by_label("Release Time", exact=True)
+    sheet.get_by_text("Release Schedule", exact=True).click()
+    release.fill("23:30")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides.fill("{}")
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    save = sheet.get_by_role("button", name="Save")
+    errors = iter(["DownStream is restarting", "Try again shortly"])
+    screen.route(
+        "**/api/ui/config",
+        lambda route: route.fulfill(status=502, content_type="text/plain", body=next(errors)),
+        times=2,
+    )
+    with screen.expect_response("**/api/ui/config") as failed:
+        sheet.get_by_label("Fallback Title / URL").press("Enter")
+    assert failed.value.status == 502
+
+    alert = sheet.get_by_role("alert")
+    expect(alert).to_have_text("DownStream is restarting")
+    expect(alert).to_be_in_viewport(ratio=1)
+    expect(save).to_be_in_viewport(ratio=1)
+    expect(save).to_be_focused()
+    expect(release).to_have_value("23:30")
+    expect(overrides).to_have_value("{}")
+
+    save.click()
+    expect(alert).to_have_text("Try again shortly")
+    expect(alert).to_have_count(1)
+    overrides.fill("")
+    expect(alert).to_have_count(0)
+    with screen.expect_response("**/api/ui/config") as retried:
+        save.click()
+    assert retried.value.ok
+    expect(sheet).to_have_count(0)
+    settings.click()
+    sheet.get_by_text("Release Schedule", exact=True).click()
+    expect(release).to_have_value("23:30")
+    expect(alert).to_have_count(0)
+
+
+def test_series_settings_escape_then_continue_keeps_the_draft_and_focus(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    screen.get_by_text("Naming", exact=True).click()
+    pattern = screen.get_by_label("File Name Pattern")
+    pattern.fill("My draft")
+    screen.keyboard.press("Escape")
+    prompt = screen.get_by_role("dialog", name="Save Changes to Series Settings?")
+    expect(prompt.get_by_role("button", name="Continue Editing")).to_be_focused()
+    screen.keyboard.press("Enter")
+    expect(pattern).to_have_value("My draft")
+    expect(pattern).to_be_focused()
+    naming = screen.get_by_text("Naming", exact=True)
+    naming.click()
+    expect(pattern).to_be_hidden()
+    screen.get_by_role("button", name="Cancel", exact=True).click()
+    prompt.get_by_role("button", name="Continue Editing").click()
+    expect(naming).to_be_focused()
+    naming.press("Enter")
+    expect(pattern).to_have_value("My draft")
+
+
+def test_series_settings_cancel_and_discard_leave_without_saving(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    writes = []
+    page.on("request", lambda r: writes.append(r.url) if r.method == "PUT" or r.url.endswith("/api/hidden") else None)
+    settings = page.get_by_role("button", name="Series Settings")
+    settings.click()
+    hide = page.get_by_role("switch", name="Hide from Schedule")
+    hide.check()
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    page.get_by_role("button", name="Continue Editing").click()
+    expect(hide).to_be_focused()
+    expect(hide).to_be_checked()
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    page.get_by_role("button", name="Discard Changes").click()
+    expect(settings).to_be_focused()
+    settings.click()
+    expect(hide).not_to_be_checked()
+    assert writes == []
+
+
+def series_settings_from_list(downstream, tmp_path, page: Page):
+    opened(downstream, tmp_path, page)
+    page.get_by_role("link", name=re.compile("^Harbor Lights")).click()
+    settings = page.get_by_role("button", name="Series Settings")
+    settings.click()
+    return settings
+
+
+def held_series_saves(page: Page) -> list[Route]:
+    saves: list[Route] = []
+    page.route("**/api/ui/config", lambda r: saves.append(r) if r.request.method == "PUT" else r.fallback())
+    return saves
+
+
+def test_series_settings_back_can_be_interrupted_and_retried(downstream, tmp_path, page):
+    series_settings_from_list(downstream, tmp_path, page)
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Back draft")
+    page.go_back()
+    prompt = page.get_by_role("dialog", name="Save Changes to Series Settings?")
+    expect(prompt).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(pattern).to_have_value("Back draft")
+    expect(pattern).to_be_focused()
+    page.go_back()
+    prompt.get_by_role("button", name="Discard Changes").click()
+    expect(page).to_have_url(re.compile(r"#/series$"))
+    expect(heading(page, "Managed")).to_be_visible()
+    page.go_forward()
+    page.get_by_role("button", name="Series Settings").click()
+    expect(pattern).to_have_value("Harbor Lights")
+
+
+def test_series_settings_save_before_back_writes_once_then_navigates(downstream, tmp_path, page):
+    settings = series_settings_from_list(downstream, tmp_path, page)
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Saved pattern")
+    saves = held_series_saves(page)
+    page.go_back()
+    page.get_by_role("button", name="Save Changes").click()
+    until(page, lambda: saves)
+    expect(pattern).to_have_value("Saved pattern")
+    pattern.press("Enter")
+    page.keyboard.press("Escape")
+    expect(heading(page, "Managed")).not_to_be_visible()
+    assert saves[0].request.post_data_json["series"]["900001"]["file_name"] == "Saved pattern"
+    with page.expect_response("**/api/ui/config"):
+        saves[0].continue_()
+    expect(heading(page, "Managed")).to_be_visible()
+    expect(page).to_have_url(re.compile(r"#/series$"))
+    assert len(saves) == 1
+    page.go_forward()
+    settings.click()
+    expect(pattern).to_have_value("Saved pattern")
+
+
+def test_series_settings_validation_keeps_the_draft_on_the_series(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides = page.get_by_label("Per-Sonarr Overrides (JSON)")
+    overrides.fill("{")
+    page.get_by_text("Sonarr Overrides", exact=True).click()
+    page.evaluate("location.hash = '#/schedule'")
+    page.get_by_role("button", name="Save Changes").click()
+    message = "Per-Sonarr Overrides must be valid JSON"
+    expect(on_screen(page, message)).to_be_visible()
+    expect(overrides).to_have_accessible_description(message)
+    expect(overrides).to_be_focused()
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(overrides).to_have_value("{")
+    overrides.fill("")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+
+
+def test_series_settings_back_waits_for_an_existing_save_and_keeps_a_failed_draft(downstream, tmp_path, page):
+    series_settings_from_list(downstream, tmp_path, page)
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Retry me")
+    saves = held_series_saves(page)
+    page.get_by_role("button", name="Save", exact=True).click()
+    until(page, lambda: saves)
+    page.go_back()
+    saves[0].abort()
+    expect(page.get_by_role("alert")).to_contain_text("DownStream stopped answering")
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(pattern).to_have_value("Retry me")
+    expect(pattern).to_be_editable()
+    page.go_back()
+    page.get_by_role("button", name="Save Changes").click()
+    until(page, lambda: len(saves) == 2)
+    with page.expect_response("**/api/ui/config"):
+        saves[1].continue_()
+    expect(heading(page, "Managed")).to_be_visible()
+    assert len(saves) == 2
+
+
+def test_series_settings_only_warn_on_unload_or_close_while_changed(downstream, tmp_path, page):
+    settings = series_settings_from_list(downstream, tmp_path, page)
+    page.get_by_text("Broadcast Schedule", exact=True).click()
+    cadence = page.get_by_label("Cadence")
+    expect(cadence).to_have_value("weekly")
+    warnings = []
+
+    def stay(dialog):
+        warnings.append(dialog.type)
+        dialog.dismiss()
+
+    page.on("dialog", stay)
+    cadence.select_option("daily")
+    with page.expect_event("dialog"):
+        page.evaluate("location.reload()")
+    expect(cadence).to_have_value("daily")
+    cadence.select_option("weekly")
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    expect(settings).to_be_focused()
+    settings.click()
+    expect(cadence).to_have_value("weekly")
+    page.go_back()
+    expect(heading(page, "Managed")).to_be_visible()
+    page.go_forward()
+    settings.click()
+    saves = held_series_saves(page)
+    page.get_by_role("button", name="Save", exact=True).click()
+    until(page, lambda: saves)
+    page.evaluate("location.reload()")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    assert warnings == ["beforeunload"]
+
+
+def test_series_settings_partial_save_preserves_the_unsaved_schedule_choice(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Saved before the schedule update")
+    hide = page.get_by_role("switch", name="Hide from Schedule")
+    hide.check()
+    page.route("**/api/hidden", lambda r: r.abort(), times=1)
+    page.evaluate("location.hash = '#/series'")
+    page.get_by_role("button", name="Save Changes").click()
+    expect(page.get_by_role("alert")).to_contain_text("Hide from Schedule failed")
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(hide).to_be_checked()
+    hide.uncheck()
+    pattern.fill("Harbor Lights")
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Continue Editing").click()
+    hide.check()
+    page.get_by_role("button", name="Save", exact=True).click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.get_by_role("button", name="Series Settings").click()
+    expect(hide).to_be_checked()
+
+
+def test_series_settings_keeps_edits_made_while_the_save_is_pending(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    suggestion = {"time": "06:00", "day": 1, "episodes": 3, "between": [None, None]}
+    learned = {"suggestion": suggestion, "seen": 3}
+    page.route("**/api/series/900001/release", lambda r: r.fulfill(json=learned))
+    pending = held(page, r"series/900001/release\?zone=Europe%2FParis")
+    settings = page.get_by_role("button", name="Series Settings")
+    settings.click()
+    release = page.get_by_text("Release Schedule", exact=True)
+    release.click()
+    at = page.get_by_label("Release Time", exact=True)
+    at.fill("12:00")
+    page.get_by_label("Release Time Zone").fill("Europe/Paris")
+    page.get_by_role("button", name="Apply", exact=True).click()
+    until(page, lambda: pending)
+    saves = held(page, "ui/config")
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Save Changes").click()
+    until(page, lambda: saves)
+    pending[0].fulfill(json=learned)
+    expect(at).to_have_value("06:00")
+    page.on("dialog", lambda dialog: dialog.dismiss())
+    with page.expect_event("dialog", timeout=3000) as warning:
+        page.evaluate("location.reload()")
+    assert warning.value.type == "beforeunload"
+    with page.expect_response("**/api/ui/config"):
+        saves[0].continue_()
+    expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+    expect(at).to_have_value("06:00")
+    at.focus()
+    expect(at).to_be_focused()
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Discard Changes").click()
+    settings.click()
+    release.click()
+    expect(at).to_have_value("12:00")
+
+
+def test_series_settings_continue_preserves_forward_without_navigation_api(downstream, tmp_path, page):
+    page.add_init_script("Object.defineProperty(window, 'navigation', {value: undefined})")
+    page.route("**/js/history.js*", lambda route: route.abort())
+    opened(downstream, tmp_path, page, "/900001")
+    page.get_by_role("navigation").get_by_role("link", name="Schedule").click()
+    expect(heading(page, "Schedule")).to_be_visible()
+    page.go_back()
+    page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Forward draft")
+    page.go_forward()
+    page.get_by_role("button", name="Continue Editing").click()
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(pattern).to_have_value("Forward draft")
+    page.go_forward()
+    page.get_by_role("button", name="Discard Changes").click()
+    expect(heading(page, "Schedule")).to_be_visible()
+
+
+@pytest.mark.parametrize("start", ["#/services?return=%23%2Fseries", "#/series/900001"])
+def test_series_settings_repeated_back_still_asks_once_and_restores_the_original_entry(
+    downstream, tmp_path, page, start
+):
+    page.add_init_script("Object.defineProperty(window, 'navigation', {value: undefined})")
+    server = signed_in(downstream, tmp_path, page)
+    page.goto(f"{server.url}/{start}")
+    first = f"{server.url}/{start.split('?')[0]}"
+    expect(page).to_have_url(first)
+    page.evaluate("location.hash = '#/settings/quality/9999'")
+    expect(page).to_have_url(re.compile(r"#/settings/quality$"))
+    page.evaluate("location.hash = '#/series/900001'")
+    page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Keep editing")
+    page.go_back()
+    prompt = page.get_by_role("dialog", name="Save Changes to Series Settings?")
+    expect(prompt).to_be_visible()
+    page.go_back()
+    expect(page).to_have_url(first)
+    with page.expect_event("framenavigated", timeout=3000):
+        prompt.get_by_role("button", name="Continue Editing").click()
+    page.evaluate("location.hash = '#/schedule'")
+    prompt.get_by_role("button", name="Continue Editing").click()
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(pattern).to_have_value("Keep editing")
+    expect(pattern).to_be_focused()
+    page.go_back()
+    prompt.get_by_role("button", name="Discard Changes").click()
+    expect(heading(page, "Quality")).to_be_visible()
+
+
 def test_a_learned_release_time_applied_after_typing_a_zone_is_on_that_zone_clock(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "/900001")
     asked = []
@@ -1328,6 +2119,7 @@ def test_a_learned_release_time_applied_after_typing_a_zone_is_on_that_zone_cloc
 
     page.route(re.compile(r"/api/series/900001/release(\?.*)?$"), learned)
     page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Release Schedule", exact=True).click()
     apply, at = page.get_by_role("button", name="Apply", exact=True), page.get_by_label("Release Time", exact=True)
     apply.click()
     expect(at).to_have_value("14:00")
@@ -1347,6 +2139,7 @@ def test_a_learned_release_time_answered_after_its_zone_changed_is_not_applied(d
         lambda r: held.append(r) if "zone=" in r.request.url else r.fulfill(json=learned("14:00")),
     )
     page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Release Schedule", exact=True).click()
     apply, zone = page.get_by_role("button", name="Apply", exact=True), page.get_by_label("Release Time Zone")
     at = page.get_by_label("Release Time", exact=True)
     zone.fill("Europe/Paris")
@@ -1411,6 +2204,75 @@ def test_a_poster_is_named_by_what_it_shows(downstream, tmp_path, page):
     opened(downstream, tmp_path, page)
     expect(page.get_by_role("link", name="Harbor Lights, 2 missing episodes, Apple TV+", exact=True)).to_be_visible()
     expect(page.get_by_role("link", name="The Long Field", exact=True)).to_be_visible()
+
+
+ILLEGIBLE_LABELS = """poster => {
+  const bounds = poster.getBoundingClientRect();
+  const labels = [...poster.querySelectorAll('.k, .pt, .count, .flag')];
+  return labels.filter(el => {
+    if (!el.checkVisibility({opacityProperty: true})) return true;
+    const box = el.getBoundingClientRect();
+    if (el.scrollWidth > el.clientWidth || el.scrollHeight > Math.ceil(box.height)) return true;
+    if (box.left < bounds.left || box.top < bounds.top || box.right > bounds.right || box.bottom > bounds.bottom)
+      return true;
+    return labels.some(other => {
+      const b = other.getBoundingClientRect();
+      return other !== el && box.left < b.right && box.right > b.left && box.top < b.bottom && box.bottom > b.top;
+    });
+  }).map(el => el.innerText);
+}"""
+
+
+@pytest.mark.parametrize("missing, badge", [(0, "Unmonitored"), (2, ""), (123, "Needs Sign-In")])
+def test_fallback_poster_keeps_the_year_title_and_badges_legible(downstream, tmp_path, page, missing, badge):
+    config = configured(tmp_path)
+    config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3], "file_name": SERIES[1][2]}
+    server = signed_in(downstream, tmp_path, page, config)
+
+    title = (
+        "Harbor Lights Beyond the Midnight Horizon and the Search for the Last Lighthouse on the Forgotten Coast"
+        if badge == "Needs Sign-In"
+        else "Harbor Lights"
+    )
+
+    def posters(state):
+        for series in state["series"]:
+            series.update(missing=missing, year=2026, monitored=badge != "Unmonitored")
+            if series["tvdbId"] == 900001:
+                series.update(title=title, network="Australian Broadcasting Corporation" if badge else "")
+            if series["tvdbId"] == 900002:
+                series["poster"] = "/apple-touch-icon.png"
+        if badge == "Needs Sign-In":
+            state["authentication"]["ATVP"] = {"needs_user_action": True}
+
+    _with_state(page, server, posters)
+    page.goto(f"{server.url}/#/series")
+    count = f", {missing} missing episodes" if missing else ""
+    flag = f", {badge}" if badge else ""
+    fallback = page.get_by_role("link", name=f"{title}{count}{flag}, Apple TV+", exact=True).locator(".poster")
+    artwork = page.get_by_role("link", name=f"The Long Field{count}{flag}, Apple TV+", exact=True)
+    image = artwork.locator(".poster img")
+    expect(image).to_have_js_property("complete", True)
+    assert image.evaluate("img => img.naturalWidth > 0")
+
+    for width in (390, 320, 1280):
+        page.set_viewport_size({"width": width, "height": 844})
+        for size in ("100%", "150%", "200%"):
+            page.evaluate("size => document.documentElement.style.fontSize = size", size)
+            expect(fallback.get_by_text(re.compile(r"\b2026\b"))).to_be_visible()
+            expect(fallback.get_by_text(title, exact=True)).to_be_visible()
+            expect(image).to_be_visible()
+            expect(artwork.get_by_text("The Long Field", exact=True)).to_be_visible()
+            for poster in (fallback, artwork.locator(".poster")):
+                if missing:
+                    expect(poster.get_by_text(f"{missing} missing", exact=True)).to_be_visible()
+                else:
+                    expect(poster.locator(".count")).to_have_count(0)
+                if badge:
+                    expect(poster.get_by_text(badge, exact=True)).to_be_visible()
+                assert poster.evaluate(ILLEGIBLE_LABELS) == [], (width, size, poster)
+            fallback.scroll_into_view_if_needed()
+            assert_accessible(page)
 
 
 def test_a_check_is_said_in_one_sentence(downstream, tmp_path, page):

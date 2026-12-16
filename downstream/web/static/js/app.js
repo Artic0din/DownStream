@@ -1,5 +1,5 @@
 
-const app = document.getElementById('app'), announcer = document.getElementById('live');
+const app = document.getElementById('app'), announcer = document.getElementById('live'), keyboard = () => app.matches('.kbd');
 const NO_ANSWER = 'DownStream stopped answering. Check that it is running, then try again.';
 const NOT_LOADED = 'This screen didn’t load. Try again.';
 export const LATE = Symbol('late');
@@ -94,23 +94,19 @@ export function say(text, from) {
 export const skeleton = (rows = 3) => `<div class="group" aria-hidden="true">${
   '<div class="cell"><div><i class="sk"></i><i class="sk"></i></div><i class="sk"></i></div>'.repeat(rows)}</div>`;
 export const values = form => Object.fromEntries(new FormData(form));
-const off = button => button.matches('[aria-disabled="true"], [aria-busy="true"]');
+const off = b => b?.ariaDisabled === 'true' || b?.ariaBusy === 'true';
 
 export async function busy(button, label, work) {
   if (off(button)) return;
-  const text = button.innerHTML, name = button.getAttribute('aria-label');
+  const { innerHTML, ariaLabel } = button;
   const others = [...(button.form?.querySelectorAll('button:not([aria-disabled="true"])') ?? [])].filter(b => b !== button);
-  button.setAttribute('aria-busy', 'true');
-  button.setAttribute('aria-label', label);
-  button.innerHTML = '<span class="spin"></span>';
-  others.forEach(b => b.setAttribute('aria-disabled', 'true'));
+  Object.assign(button, { ariaBusy: 'true', ariaLabel: label, innerHTML: '<span class="spin"></span>' });
+  others.forEach(b => b.ariaDisabled = 'true');
   let late = true;
   try { late = await work() === LATE; } finally {
     if (late) {
-      button.removeAttribute('aria-busy');
-      name === null ? button.removeAttribute('aria-label') : button.setAttribute('aria-label', name);
-      button.innerHTML = text;
-      others.forEach(b => b.removeAttribute('aria-disabled'));
+      Object.assign(button, { ariaBusy: null, ariaLabel, innerHTML });
+      others.forEach(b => b.ariaDisabled = null);
     }
   }
 }
@@ -147,9 +143,11 @@ export function state() {
   return api('/api/state').then(answer => {
     if (mine < got) return;
     if (mine <= signed) answer.authentication = S.authentication;
+    const hadMovies = moviesEnabled();
     S = answer;
     got = mine;
     counts();
+    if (hadMovies !== moviesEnabled()) revealCurrentPlace();
   });
 }
 export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, counts(); }
@@ -172,10 +170,10 @@ const focusOn = el => {
   if (el.matches('h1')) el.tabIndex = -1;
   el.focus({ preventScroll: true });
 };
-function show(update) {
+function show(update, kbd = keyboard()) {
   const changed = !!app.firstElementChild;
   for (const d of app.querySelectorAll(':scope > dialog[open]')) d.close();
-  if (changed && document.startViewTransition) document.startViewTransition(() => update(changed));
+  if (changed && document.startViewTransition && !kbd) document.startViewTransition(() => update(changed));
   else update(changed);
 }
 
@@ -211,55 +209,65 @@ function auth(title, body, { submit, act, input } = {}, at = '') {
   });
 }
 
-function modal(kind) {
+function modal(kind, title) {
   let d = app.querySelector(`:scope > dialog.${kind}`);
   if (!d) {
     d = app.appendChild(Object.assign(document.createElement('dialog'), { className: kind }));
-    d.addEventListener('close', () => document.activeElement === document.body && focusOn(app.querySelector('main h1')));
-    d.addEventListener('close', seat);
+    d.onclose = () => {
+      seat();
+      if (document.activeElement === document.body) focusOn(app.querySelector('main h1'));
+    };
     d.addEventListener('cancel', e => d.querySelector('[aria-busy="true"]') && e.preventDefault());
   }
   if (!d.open) d.returnValue = '';
+  d.ariaLabel = title;
   return d;
 }
 
-export function sheet(title, body, { action = '', cancel = 'Cancel', submit = () => {} } = {}) {
-  const d = modal('sheet');
-  d.setAttribute('aria-labelledby', 'sheet-t');
+export function sheet(title, body, { action = '', cancel = 'Cancel', submit, protect } = {}) {
+  const d = modal('sheet', title);
   d.innerHTML = `<div class="grab" aria-hidden="true"></div><form novalidate><div class="bar-h"><span>${cancel
-    ? `<button class="btn sm" type="button" data-close>${esc(cancel)}</button>` : ''}</span><h2 id="sheet-t" tabindex="-1">${esc(title)}</h2>
+    ? `<button class="btn sm" type="button" data-close>${esc(cancel)}</button>` : ''}</span><h2 tabindex="-1">${esc(title)}</h2>
     <span>${action ? `<button class="btn sm primary">${esc(action)}</button>` : ''}</span></div>${body}</form>`;
   seat();
-  const form = d.querySelector('form');
-  form.addEventListener('click', e => {
-    const close = e.target.closest('[data-close]');
-    if (close) e.preventDefault();
-    if (close && !off(close)) d.close(close.value);
-  });
-  form.addEventListener('input', e => unmark(e.target));
-  form.addEventListener('submit', e => {
+  const f = d.querySelector('form'), clear = () => f.querySelector('#sheet-err')?.remove();
+  const dismiss = protect?.(d, f, send);
+  f.onclick = e => {
+    const b = e.target.closest('[data-close]');
+    if (!b) return;
     e.preventDefault();
-    const button = e.submitter || form.querySelector('.primary');
-    button && busy(button, button.textContent.trim(), async () => {
-      try { await submit(form); } catch (error) {
-        form.querySelector('#sheet-err')?.remove();
-        form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
+    dismiss ? dismiss() : d.close(b.value);
+  };
+  f.oninput = e => { unmark(e.target); clear(); };
+  f.onsubmit = e => {
+    e.preventDefault();
+    dismiss ? dismiss('save') : send(e.submitter);
+  };
+  function send(b) {
+    b ||= f.querySelector('.primary');
+    return b && busy(b, b.textContent.trim(), async () => {
+      clear();
+      try {
+        if (await submit?.(f) === LATE) return LATE;
+      } catch (e) {
+        (b.closest('.bar-h') || b).insertAdjacentHTML('afterend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(e.message)}</p>`);
+        focusOn(b);
+        b.scrollIntoView({ block: 'center' });
         return LATE;
       }
-      if (form.isConnected) d.close('ok');
+      if (f.isConnected) d.close('ok');
     });
-  });
+  }
   if (!d.open) d.showModal();
-  focusOn(form.querySelector('[aria-invalid="true"]') || form.querySelector('h2'));
+  focusOn(f.querySelector('[aria-invalid="true"]') || f.querySelector('h2'));
   return d;
 }
 
 export function confirmed(title, action, text = '', danger = true) {
-  const d = modal('confirm');
-  d.setAttribute('role', 'alertdialog');
-  d.setAttribute('aria-labelledby', 'confirm-t');
-  text ? d.setAttribute('aria-describedby', 'confirm-d') : d.removeAttribute('aria-describedby');
-  d.innerHTML = `<h2 id="confirm-t">${esc(title)}</h2>${text ? `<p id="confirm-d">${esc(text)}</p>` : ''}<form method="dialog">
+  const d = modal('confirm', title);
+  d.role = 'alertdialog';
+  d.ariaDescription = text;
+  d.innerHTML = `<h2>${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}<form method="dialog">
     <button class="btn lg" autofocus>Cancel</button><button class="btn lg ${danger ? 'danger' : 'primary'}" value="yes">${esc(action)}</button></form>`;
   d.showModal();
   return new Promise(resolve => d.addEventListener('close', () => resolve(d.returnValue === 'yes'), { once: true }));
@@ -334,6 +342,7 @@ export function ask() {
   const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, counts(); }, () => {})
     .finally(() => { if (asking !== mine) return; asking = null; if (again) again = false, ask(); });
 }
+const moviesEnabled = () => !!S?.config?.settings?.radarr_url;
 function counts() {
   const b = busyNow, waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
@@ -345,7 +354,7 @@ function counts() {
   for (const link of app.querySelectorAll(':is(.side, .tabbar, .mbar) a')) {
     link.querySelector('.dot, .n')?.remove();
     const href = link.getAttribute('href'), name = link.textContent.trim(), w = need[href];
-    link.hidden = href === '#/movies' && !S?.config?.settings?.radarr_url;
+    link.hidden = href === '#/movies' && !moviesEnabled();
     const n = !w && link.closest('.side') && plain[href];
     if (w || n) link.setAttribute('aria-label', w ? href === INBOX[0] ? `${name}, ${w} unread` : needing(name, w) : `${name}, ${n}`);
     else link.removeAttribute('aria-label');
@@ -417,6 +426,17 @@ async function triggerSync() {
 
 export let turn = 0;
 let leave = () => {}, place = '', guarded = null, onReset = null;
+if (!window.navigation) {
+  let index = -1;
+  function mark() {
+    const s = history.state;
+    if (s?.index != null) index = s.index;
+    else history.replaceState({ ...s, index: ++index }, '');
+  }
+  mark();
+  addEventListener('popstate', mark);
+  addEventListener('hashchange', mark);
+}
 export const guard = (fn, reset = null) => { guarded = fn; onReset = reset; };
 export const redraw = () => shown === 'app' && route();
 
@@ -431,6 +451,16 @@ function shell(hash) {
     <span class="acts"><a class="icon-btn" href="${INBOX[0]}" ${tab === INBOX ? 'aria-current="page"' : ''}>${ic(INBOX[2])}<span class="sr">Inbox</span></a>
     ${syncMarkup('sm')}</span></header><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${tabs}</nav>`;
 }
+
+function revealCurrentPlace() {
+  const side = app.querySelector('.side'), current = side?.querySelector('[aria-current]');
+  if (!current?.offsetHeight) return;
+  const top = side.getBoundingClientRect().top + side.clientTop, bottom = top + side.clientHeight;
+  const box = current.getBoundingClientRect();
+  if (box.top < top) side.scrollTop -= Math.ceil(top - box.top);
+  else if (box.bottom > bottom) side.scrollTop += Math.ceil(box.bottom - bottom);
+}
+addEventListener('resize', revealCurrentPlace);
 
 export function paint(root, html) {
   const focused = root.contains(document.activeElement);
@@ -460,11 +490,11 @@ function loadStyle(name) {
 const styles = n => { const l = styleNames(n); return l.length ? Promise.all(l.map(loadStyle)) : null; };
 const wear = n => { const on = new Set(styleNames(n)); stylesheets.forEach((l, k) => { l.media = on.has(k) ? 'all' : 'not all'; }); };
 
-async function route() {
+async function route(kbd = keyboard()) {
   const found = ROUTES.find(([pattern]) => pattern.test(location.hash));
   if (!found) {
-    history.replaceState(null, '', '#/series');
-    return route();
+    history.replaceState(history.state, '', '#/series');
+    return route(kbd);
   }
   const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
   syncErr = '';
@@ -487,8 +517,11 @@ async function route() {
     if (mine !== turn) return;
     place = hash;
     wear(worn);
+    const sideTop = app.querySelector('.side')?.scrollTop ?? 0;
     app.innerHTML = shell(hash);
     counts();
+    app.querySelector('.side').scrollTop = sideTop;
+    revealCurrentPlace();
     document.title = `${label} – DownStream`;
     const main = app.querySelector('main');
     try {
@@ -499,7 +532,7 @@ async function route() {
     }
     if (changed) focusOn(main.querySelector('h1'));
     if (!asked) state().catch(() => {});
-  });
+  }, kbd);
 }
 
 function enter() {
@@ -534,8 +567,13 @@ async function signOut(button) {
   });
 }
 
+addEventListener('keydown', () => app.classList.add('kbd'), true);
+addEventListener('pointerdown', () => app.classList.remove('kbd'), true);
+for (const type of ['pointerdown', 'pointerup', 'pointercancel']) app.addEventListener(type, e => {
+  if (e.pointerType === 'touch' && e.isPrimary) e.target.closest('.tile')?.classList.toggle('pressed', type === 'pointerdown');
+});
 app.addEventListener('click', e => {
-  if (!e.target.closest('button, a')?.matches('[aria-disabled="true"], [aria-busy="true"]')) return;
+  if (!off(e.target.closest('button, a'))) return;
   e.preventDefault();
   e.stopImmediatePropagation();
 }, true);
@@ -547,14 +585,14 @@ app.addEventListener('click', e => {
 });
 addEventListener('hashchange', async () => {
   if (shown !== 'app') return;
-  const next = location.hash, mine = ++turn;
-  if (guarded) {
-    const ok = await guarded(next);
+  const mine = ++turn, kbd = keyboard(), check = app.querySelector('dialog[open]')?.leave || guarded;
+  if (check) {
+    const ok = await check(location.hash);
     if (mine !== turn || shown !== 'app') return;
-    if (ok === false) history.replaceState(null, '', place);
-    if (location.hash === place && leave) return;
+    if (ok === false) history.replaceState(history.state, '', place);
+    if (ok === LATE || location.hash === place && leave) return;
   }
-  route();
+  route(kbd);
 });
 
 function signIn(err = '', password = '', note) {
