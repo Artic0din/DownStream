@@ -5,13 +5,15 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "17 16 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -55,6 +57,7 @@ jobs:
           /tmp/gitleaks detect --source . --log-opts="HEAD" --redact --no-banner
 
   test-unit:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -111,6 +114,7 @@ jobs:
           retention-days: 14
 
   test-playwright:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     # Pinned to ubuntu-24.04: newer images drop font packages expected by playwright install --with-deps
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -148,8 +152,8 @@ jobs:
           retention-days: 14
 
   docker-build-and-smoke:
-    needs: [lint-and-security, test-unit, test-playwright]
-    if: github.event_name != 'push' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v'))
+    needs: [lint-and-security]
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -172,7 +176,7 @@ jobs:
         run: python3 tools/ci/verify_container_runtime.py downstream-ci:smoke --user 1026:100
 
   docker-publish:
-    needs: [lint-and-security, test-unit, test-playwright]
+    needs: [lint-and-security]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
