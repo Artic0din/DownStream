@@ -55,7 +55,8 @@ HOLD = 0.05
 class Gauge:
     """Counts how many callers are inside ``hold()`` at once and keeps the peak."""
 
-    def __init__(self) -> None:
+    def __init__(self, synchronize: Callable[[], None] | None = None) -> None:
+        self.synchronize = synchronize
         self.lock = threading.Lock()
         self.now = 0
         self.peak = 0
@@ -66,7 +67,10 @@ class Gauge:
             self.now += 1
             self.peak = max(self.peak, self.now)
         try:
-            time.sleep(HOLD)
+            if self.synchronize is None:
+                time.sleep(HOLD)
+            else:
+                self.synchronize()
             yield
         finally:
             with self.lock:
@@ -388,7 +392,22 @@ def test_segment_decryption_honours_decryption_concurrency(
 def test_whole_file_decryption_honours_decryption_concurrency(
     temp_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | None, expected: int
 ) -> None:
-    gauge = Gauge()
+    workers = 4
+    all_in = threading.Barrier(workers, timeout=5)
+    first_call = True
+
+    def synchronize() -> None:
+        nonlocal first_call
+        if limit is None:
+            all_in.wait()
+        elif first_call:
+            first_call = False
+            deadline = time.monotonic() + 5
+            while len(list((temp_root / "slots").glob("decrypt-want-1-*.lock"))) < workers - 1:
+                assert time.monotonic() < deadline, "the other decryptions never queued"
+                time.sleep(0.01)
+
+    gauge = Gauge(synchronize)
     monkeypatch.setattr(binaries, "Mp4decrypt", Path("mp4decrypt"))
     monkeypatch.setattr(config, "decryption_concurrency", limit)
     monkeypatch.setattr("subprocess.run", counting_subprocess_run(gauge))
@@ -399,7 +418,7 @@ def test_whole_file_decryption_honours_decryption_concurrency(
         decrypters.mp4decrypt(track, lambda kids: [])
         assert track.read_bytes() == b"clear"
 
-    run_threads(4, decrypt)
+    run_threads(workers, decrypt)
     assert gauge.peak == expected
 
 
