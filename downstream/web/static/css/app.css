@@ -403,7 +403,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 @container app (min-width: 800px) { .navrow.narrow-only + .titlebar { padding-top: var(--s8); } }
 .callout { margin-bottom: var(--s5); } .callout:focus { outline: none; }
 .thumb { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-thumb); overflow: hidden; background: var(--surface-2); }
-.thumb img { width: 100%; height: 100%; object-fit: cover; }
-.thumb::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }
+.thumb img, .poster img { width: 100%; height: 100%; object-fit: cover; }
+.thumb::after, .poster::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }
 .thumb.none { display: grid; place-items: center; color: var(--label-3); } .thumb.sk { width: auto; height: auto; }
 .mini { flex: none; width: 32px; aspect-ratio: 2 / 3; border-radius: var(--r-xs); } .mini .ic { width: 16px; height: 16px; }
