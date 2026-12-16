@@ -430,7 +430,9 @@ class Cacher:
         # Escaped keys need inspection too, including markers written with Unicode escapes.
         escaped = not plain and b"\\u" in raw
         if not isinstance(data, dict) or (
-            not plain and (escaped or b'"py/' in raw or b'"__reduce__"' in raw or b"\\/" in raw) and _has_jsonpickle_tag(data)
+            not plain
+            and (escaped or b'"py/' in raw or b'"__reduce__"' in raw or b"\\/" in raw)
+            and _has_jsonpickle_tag(data)
         ):
             return cache
         if "crc32" not in data or "data" not in data or "version" not in data:

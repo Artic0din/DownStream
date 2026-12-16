@@ -15083,7 +15083,7 @@ def test_follow_job_keeps_live_progress_between_durable_updates(tmp_path, monkey
         nonlocal clock
         tick = int(clock * 2)
         if tick:
-            live, = web.live_cards(coordinator=run.coordinator)
+            (live,) = web.live_cards(coordinator=run.coordinator)
             assert live == web.live_run_cards(coordinator=run.coordinator)[0]
             assert live["live"]["progress"] == tick - 1
             assert live["tracks"][0]["progress"] == tick - 1

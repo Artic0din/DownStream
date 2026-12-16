@@ -17,12 +17,17 @@ from aiohttp_swagger3.swagger_docs import _PATH_VAR_REGEX, _SWAGGER_SPECIFICATIO
 from downstream.downloader.core import __version__
 
 OPENAPI_SPEC_PATH = Path(__file__).with_name("openapi.yaml")
-_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _safe_yaml_load(data: str | bytes) -> Any:
+    if hasattr(yaml, "CSafeLoader"):
+        return yaml.load(data, Loader=yaml.CSafeLoader)
+    return yaml.safe_load(data)
 
 
 @functools.lru_cache(maxsize=1)
 def _load_openapi_document() -> dict[str, Any]:
-    raw = yaml.load(OPENAPI_SPEC_PATH.read_bytes(), Loader=_SAFE_LOADER)
+    raw = _safe_yaml_load(OPENAPI_SPEC_PATH.read_bytes())
     return raw if isinstance(raw, dict) else {}
 
 
@@ -97,7 +102,7 @@ class DownStreamSwaggerDocs(SwaggerDocs):
             doc = handler.__doc__ or ""
             if "---" not in doc:
                 return handler
-            method_spec = yaml.load(doc.rsplit("---", 1)[1], Loader=_SAFE_LOADER)
+            method_spec = _safe_yaml_load(doc.rsplit("---", 1)[1])
         if self.spec["paths"].get(normalized_path, {}).get(method) is not None:
             raise Exception(f"{method} {normalized_path} already exists")
         self.spec["paths"][normalized_path][method] = method_spec

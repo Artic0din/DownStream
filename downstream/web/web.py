@@ -16503,9 +16503,7 @@ def live_run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
 def _with_retries(cards: list[dict], at: dict) -> list[dict]:
     if not at:
         return cards
-    return [
-        {**c, "retry_at": t} if (t := at.get((c.get("instance") or "", c.get("episodeId")))) else c for c in cards
-    ]
+    return [{**c, "retry_at": t} if (t := at.get((c.get("instance") or "", c.get("episodeId")))) else c for c in cards]
 
 
 def _history_json(coord: JobCoordinator) -> bytes:

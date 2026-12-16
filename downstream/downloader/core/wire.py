@@ -702,7 +702,7 @@ def _track_name(track: Any, names: _TrackNames | None) -> str | None:
         or (kind is Subtitle and config.subtitle.get("track_name_template"))
     ):
         return track.get_track_name()
-    key = (kind, str(track.language), track.is_original_lang)
+    key: tuple[Any, ...] = (kind, str(track.language), track.is_original_lang)
     if kind is Audio:
         key += (track.descriptive,)
     elif kind is Subtitle:

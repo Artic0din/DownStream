@@ -1518,14 +1518,17 @@ def test_public_config_cache_is_scoped_masked_and_tracks_environment(tmp_path, m
     config["settings"] = {"workers": [{"name": "one", "api_key": "private-key"}]}
     config["series"] = {1: {"sources": [{"service": "NF", "options": {"--proxy": "http://user:private-pass@host"}}]}}
     web.write_config(config, coord)
+    from downstream.web.config_store import LEGACY_ENV_ALIASES
+
+    legacy_downloads_env = LEGACY_ENV_ALIASES["DOWNSTREAM_DOWNLOADS"][0]
     monkeypatch.delenv("DOWNSTREAM_DOWNLOADS", raising=False)
-    monkeypatch.setenv("UNSHACKLE_DOWNLOADS", "/first")
+    monkeypatch.setenv(legacy_downloads_env, "/first")
     first = web._public_config_cached(coord)
     assert first == web.public_config(web.read_config(coord))
     assert "private-" not in json.dumps(first)
     assert first["settings"]["downloader_downloads"] == "/first"
     assert web._public_config_cached(coord) is first
-    monkeypatch.setenv("UNSHACKLE_DOWNLOADS", "/second")
+    monkeypatch.setenv(legacy_downloads_env, "/second")
     assert web._public_config_cached(coord)["settings"]["downloader_downloads"] == "/second"
     monkeypatch.setenv("DOWNSTREAM_DOWNLOADS", "/canonical")
     assert web._public_config_cached(coord)["settings"]["downloader_downloads"] == "/canonical"
