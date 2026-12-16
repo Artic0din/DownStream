@@ -1,5 +1,5 @@
 
-const app = document.getElementById('app'), announcer = document.getElementById('live');
+const app = document.getElementById('app'), announcer = document.getElementById('live'), keyboard = () => app.matches('.kbd');
 const NO_ANSWER = 'DownStream stopped answering. Check that it is running, then try again.';
 const NOT_LOADED = 'This screen didn’t load. Try again.';
 export const LATE = Symbol('late');
@@ -174,10 +174,10 @@ const focusOn = el => {
   if (el.matches('h1')) el.tabIndex = -1;
   el.focus({ preventScroll: true });
 };
-function show(update) {
+function show(update, kbd = keyboard()) {
   const changed = !!app.firstElementChild;
   for (const d of app.querySelectorAll(':scope > dialog[open]')) d.close();
-  if (changed && document.startViewTransition && !app.matches('.kbd')) document.startViewTransition(() => update(changed));
+  if (changed && document.startViewTransition && !kbd) document.startViewTransition(() => update(changed));
   else update(changed);
 }
 
@@ -471,11 +471,11 @@ function loadStyle(name) {
 const styles = n => { const l = styleNames(n); return l.length ? Promise.all(l.map(loadStyle)) : null; };
 const wear = n => { const on = new Set(styleNames(n)); stylesheets.forEach((l, k) => { l.media = on.has(k) ? 'all' : 'not all'; }); };
 
-async function route() {
+async function route(kbd = keyboard()) {
   const found = ROUTES.find(([pattern]) => pattern.test(location.hash));
   if (!found) {
     history.replaceState(null, '', '#/series');
-    return route();
+    return route(kbd);
   }
   const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
   syncErr = '';
@@ -513,7 +513,7 @@ async function route() {
     }
     if (changed) focusOn(main.querySelector('h1'));
     if (!asked) state().catch(() => {});
-  });
+  }, kbd);
 }
 
 function enter() {
@@ -566,14 +566,14 @@ app.addEventListener('click', e => {
 });
 addEventListener('hashchange', async () => {
   if (shown !== 'app') return;
-  const next = location.hash, mine = ++turn;
+  const next = location.hash, mine = ++turn, kbd = keyboard();
   if (guarded) {
     const ok = await guarded(next);
     if (mine !== turn || shown !== 'app') return;
     if (ok === false) history.replaceState(null, '', place);
     if (location.hash === place && leave) return;
   }
-  route();
+  route(kbd);
 });
 
 function signIn(err = '', password = '', note) {

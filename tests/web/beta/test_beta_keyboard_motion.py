@@ -14,7 +14,8 @@ def open_screen(downstream, tmp_path, page: Page, preference="no-preference", pa
     page.evaluate("""() => {
         window.motion = [];
         document.addEventListener('transitionrun', e => {
-            if (e.target.closest('dialog, [role=switch], button[aria-expanded]')) motion.push(e.propertyName);
+            if (e.target.matches('dialog')) motion.push('dialog-' + e.propertyName);
+            else if (e.target.closest('dialog, [role=switch], button[aria-expanded]')) motion.push(e.propertyName);
         });
         document.addEventListener('animationstart', e => {
             if (e.pseudoElement.startsWith('::view-transition')) motion.push(e.pseudoElement);
@@ -33,7 +34,13 @@ def motion(page: Page) -> list[str]:
 
 def expect_visible_focus(target: Locator) -> None:
     expect(target).to_be_focused()
-    assert target.evaluate("el => el.matches(':focus-visible') && getComputedStyle(el).outlineWidth !== '0px'")
+    assert target.evaluate("""el => {
+        const style = getComputedStyle(el);
+        const pen = document.createElement('canvas').getContext('2d');
+        pen.fillStyle = style.outlineColor;
+        pen.fillRect(0, 0, 1, 1);
+        return el.matches(':focus-visible') && style.outlineWidth !== '0px' && pen.getImageData(0, 0, 1, 1).data[3] > 0;
+    }""")
 
 
 @pytest.mark.browser_context_args(has_touch=True)
@@ -54,8 +61,8 @@ def test_series_settings_skips_keyboard_motion_and_restores_pointer_feedback(dow
         activate()
         expect(sheet).to_be_visible()
         opening = motion(page)
-        assert "opacity" in opening
-        assert ("translate" in opening) == (preference == "no-preference")
+        assert "dialog-opacity" in opening
+        assert ("dialog-translate" in opening) == (preference == "no-preference")
         page.keyboard.press("Escape")
         expect_visible_focus(settings)
         assert motion(page) == []
@@ -83,6 +90,9 @@ def test_space_cancels_a_confirmation_without_a_press_or_dismissal_animation(dow
     open_screen(downstream, tmp_path, page)
     stop = page.get_by_role("button", name="Stop Managing")
     cancel = page.get_by_role("alertdialog").get_by_role("button", name="Cancel")
+    stop.evaluate("""button => button.addEventListener('transitionrun', e => {
+        if (e.target === button && !e.pseudoElement) motion.push('button-' + e.propertyName);
+    })""")
 
     stop.press("Space")
     expect_visible_focus(cancel)
@@ -93,18 +103,34 @@ def test_space_cancels_a_confirmation_without_a_press_or_dismissal_animation(dow
     expect_visible_focus(stop)
     assert motion(page) == []
 
-    stop.click()
+    stop.hover()
+    page.mouse.down()
+    assert "button-scale" in motion(page)
+    expect(stop).to_have_css("scale", "0.96")
+    page.mouse.up()
     expect(cancel).to_be_focused()
-    assert "scale" in motion(page)
+    assert "dialog-scale" in motion(page)
 
 
 @pytest.mark.parametrize("preference", ["no-preference", "reduce"])
-def test_screen_changes_crossfade_only_for_pointer_navigation(downstream, tmp_path, screen, preference):
+@pytest.mark.parametrize("click_during_load", [False, True])
+def test_screen_changes_crossfade_only_for_pointer_navigation(
+    downstream, tmp_path, screen, preference, click_during_load
+):
     page = screen
     open_screen(downstream, tmp_path, page, preference)
     nav = page.get_by_role("navigation", name="DownStream")
 
-    nav.get_by_role("link", name="Schedule").press("Enter")
+    schedule = nav.get_by_role("link", name="Schedule")
+    if click_during_load:
+        held = []
+        page.route("**/css/schedule.css*", lambda route: held.append(route))
+        with page.expect_request("**/css/schedule.css*"):
+            schedule.press("Enter")
+        page.get_by_role("heading", name="Harbor Lights", exact=True).click()
+        held[0].continue_()
+    else:
+        schedule.press("Enter")
     expect(page.get_by_role("heading", name="Schedule", exact=True)).to_be_focused()
     assert page.url.endswith("/#/schedule")
     page.wait_for_function("() => !document.documentElement.matches(':active-view-transition')")
@@ -114,6 +140,16 @@ def test_screen_changes_crossfade_only_for_pointer_navigation(downstream, tmp_pa
     expect(page).to_have_title("Series – DownStream")
     page.wait_for_function("() => !document.documentElement.matches(':active-view-transition')")
     assert "::view-transition-new(root)" in motion(page)
+
+
+def test_clicking_discard_keeps_the_keyboard_destination_immediate(downstream, tmp_path, page):
+    open_screen(downstream, tmp_path, page, path="settings/connections")
+    page.get_by_role("region", name="Downloader").get_by_label("Cache Folder").fill("/srv/cache-1")
+    page.get_by_role("navigation", name="DownStream").get_by_role("link", name="Schedule").press("Enter")
+    page.get_by_role("button", name="Discard Changes").click()
+    expect(page.get_by_role("heading", name="Schedule", exact=True)).to_be_focused()
+    page.wait_for_function("() => !document.documentElement.matches(':active-view-transition')")
+    assert not any(event.startswith("::view-transition") for event in motion(page))
 
 
 def test_space_toggles_a_settings_switch_immediately_and_click_animates_it(downstream, tmp_path, page):
