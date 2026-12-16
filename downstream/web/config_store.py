@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from downstream.migration import LEGACY_ENV_ALIASES, legacy_web_config_path, resolve_env, strip_legacy_web_keys
+from downstream.web import recheck
 from downstream.web.files import PRIVATE, file_stamp, write_atomic
 
 log = logging.getLogger("downstream.web.config_store")
@@ -43,6 +44,8 @@ YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 # Everything a user sets from the web UI's Settings (the ``settings:`` section of config.yaml).
 # Environment variables fill in only what that section leaves empty so Docker setups can seed it.
 SETTINGS_DEFAULTS: dict[str, Any] = {
+    **recheck.Policy().settings("movies"),
+    **recheck.Policy().settings("tv"),
     "downloads": "",
     "downloader_downloads": "",
     "cookies_dir": "",

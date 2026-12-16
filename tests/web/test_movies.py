@@ -2444,3 +2444,96 @@ def test_movie_request_resolves_proxy_precedence_and_explicit_empty_sentinels_vi
     dl_proxy = req_proxy.runtime_options()["options"]
     assert dl_proxy["--proxy"] == "http://movie-own:3128"
     assert "--no-proxy" not in dl_proxy
+
+
+def test_recheck_partial_merges_by_service_and_retries_failures(env, monkeypatch):
+    from downstream.web import recheck
+
+    sync, movies, _, fake, _ = env
+    coord = sync.COORDINATOR
+    on_services(fake, {"AA": [video(1080)], "BB": [video(2160)]})
+    now = 1800000000
+    calls = []
+    original = movies.search_service
+
+    def search(service, *args, **kwargs):
+        calls.append(service)
+        if service == "CC" and calls.count("CC") == 1:
+            raise TimeoutError("no answer")
+        return original(service, *args, **kwargs)
+
+    monkeypatch.setattr(movies, "search_service", search)
+
+    def check(services, mode="partial", movie=MATRIX, eligible=None):
+        result = movies.recheck_movie(
+            movie,
+            coord,
+            eligible or services,
+            recheck.Policy(mode=mode, days=2, services=tuple(services) if eligible else ()),
+            now,
+            config=sync.read_file(),
+            entry={},
+            own=movies.read_state(coord).get("603", {}),
+        )
+        if result:
+            report, ok = result
+            movies.save_search_report(coord, 603, report)
+            return ok
+        return None
+
+    assert check(["AA", "BB"])
+    assert sorted(calls) == ["AA", "BB"]
+    now += 86400
+    assert check(["AA", "BB"]) is None
+    assert check(["AA"], "full", eligible=["AA", "BB"])
+    report = movies.read_state(coord)["603"]["search"]
+    assert [r["service"] for r in report["matches"]] == ["BB", "AA"]
+    assert report["service_searched_at"] == {"AA": 1800086400, "BB": 1800000000}
+    assert report["searched_at"] == 1800000000
+    now += 86400
+    assert check(["AA", "BB", "CC"]) is False
+    assert sorted(calls) == ["AA", "AA", "BB", "BB", "CC"]
+    assert check(["AA", "BB", "CC"])
+    assert calls[-1] == "CC"
+    assert check(["AA", "BB", "CC"]) is None
+    assert check(["AA"], "full")
+    report = movies.read_state(coord)["603"]["search"]
+    assert report["searched"] == ["AA"]
+    assert {match["service"] for match in report["matches"]} == {"AA"}
+    assert set(report["service_searched_at"]) == set(report["service_signatures"]) == {"AA"}
+    assert check(["AA"], movie={**MATRIX, "year": 2000})
+    assert calls[-1] == "AA"
+
+
+def test_recheck_never_replaces_malformed_movie_state(env):
+    sync, movies, _, _, _ = env
+    coord = sync.COORDINATOR
+    path = movies.state_path(coord)
+    broken = '{"603": {"import":'
+    path.write_text(broken)
+    with pytest.raises(OSError):
+        movies.save_search_reports(coord, {"604": {"searched_at": 20}}, snapshot_at=10)
+    assert path.read_text() == broken
+
+
+def test_recheck_normalizes_defaults_and_does_not_reuse_changed_unselected_matches(env):
+    from downstream.web import recheck
+
+    sync, movies, _, fake, _ = env
+    coord = sync.COORDINATOR
+    on_services(fake, {"AA": [video(1080)], "BB": [video(2160)]})
+    now = 1800000000
+    config = sync.read_file()
+    config.pop("defaults", None)
+
+    def refresh(policy, own):
+        return movies.recheck_movie(MATRIX, coord, ["AA", "BB"], policy, now, config=config, entry={}, own=own)
+
+    previous, ok = refresh(recheck.Policy(), {})
+    assert ok and len(previous["matches"]) == 2
+    config["defaults"] = {}
+    assert refresh(recheck.Policy(), {"search": previous}) is None
+    config["service_defaults"] = {"BB": {"worker": "changed"}}
+    report, ok = refresh(recheck.Policy(mode="full", services=("AA",)), {"search": previous})
+    assert ok and report["searched"] == ["AA"]
+    assert [match["service"] for match in report["matches"]] == ["AA"]

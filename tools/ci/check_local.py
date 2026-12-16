@@ -38,7 +38,7 @@ SCREENS = {
     "upgrades": "quality_upgrades series_upgrades",
     "series": "series series_holds series_upgrades bulk_episodes poster_press",
     "services": "services_settings",
-    "settings": "services_settings workers keyboard_motion",
+    "settings": "services_settings workers keyboard_motion recheck",
     "setup": "core_paths",
     "tracks": "downloads",
 }
@@ -49,6 +49,7 @@ WEB_MODULES = {
     "files": "modules file_stamp",
     "options": "modules web",
     "push": "push_endpoint_guard",
+    "recheck": "recheck availability movies",
     "servicecheck": "service_check",
 }
 

@@ -1,6 +1,6 @@
 // Settings: the connections to Sonarr, Radarr and Downloader and the folders each sees, the account, and backups
 import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, guard, ic, language, nav, paint, save, say, sheet, skeleton, unmark, values,
-  withPassword } from 'app';
+  when, withPassword } from 'app';
 
 const KEYS = ['sonarr_api_key', 'radarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
 const BOOLS = ['release_learn', 'download_window_bursts', 'download_only', 'debug'];
@@ -18,8 +18,14 @@ const row = (act, label, trail = '') => `<button class="cell go" type="button" d
 const MODES = { remote: ['downloader_url', 'downloader_api_key', 'downloader_downloads'], local: ['downloader_command'] };
 const passed = a => `<span class="status ok">${glyph('ok', 'check')}${esc(connected(a))}</span>`;
 
-// The index's five places (#196): each draws its own sections only when opened
-const PARTS = [['connections', 'Connections'], ['downloads', 'Downloads'], ['automation', 'Automation'], ['maintenance', 'Maintenance'],
+const RECHECKS = '/api/availability/rechecks';
+const LIBRARIES = [
+  ['movies', 'Movies', 'movies_recheck_days', 'movies_recheck_mode', 'movies_recheck_scope', 'movies_recheck_services'],
+  ['tv', 'TV Shows', 'tv_recheck_days', 'tv_recheck_mode', 'tv_recheck_scope', 'tv_recheck_services'],
+];
+const lists = ['service_priority', ...LIBRARIES.map(l => l[5])];
+NUMS.push(...LIBRARIES.map(l => l[2]));
+const PARTS = [['connections', 'Connections'], ['downloads', 'Downloads'], ['automation', 'Automation'], ['availability', 'Availability'], ['maintenance', 'Maintenance'],
   ['account', 'Account & Security']];
 
 function modes(form) {
@@ -33,7 +39,7 @@ function edits(form, C) {
   const v = values(form), hidden = MODES[v.downloader_mode === 'local' ? 'remote' : 'local'], out = {};
   for (const [k, x] of Object.entries(v)) {
     if (hidden.includes(k) || BOOLS.includes(k)) continue;
-    if (k === 'service_priority') { const next = prioOf(x); if (next.join() !== prioOf(C[k]).join()) out[k] = next; }
+    if (lists.includes(k)) { const next = prioOf(x); if (next.join() !== prioOf(C[k]).join()) out[k] = next; }
     else if (KEYS.includes(k)) { if (x && x !== C[k]) out[k] = x; }  // C holds a key only while a save sends it
     else if (NUMS.includes(k)) { const n = Number(x); if (x !== '' && n !== Number(C[k] ?? 0)) out[k] = n; }
     else if (x !== String(C[k] ?? '')) out[k] = x;
@@ -157,8 +163,11 @@ const unrefuse = form => {
 export function render(root, { part }) {
   // saving: what a save on its way sends; rest: the draft's edits of the other places, kept as they were while this one is open
   let config, session, services = [], serviceNames = {}, alive = true, kept = draft, saving = null, rest = null;
+  let rechecks = {}, poll, revision = 0;
+  const starting = new Set();
   draft = null;
   const svcLabel = tag => serviceNames[tag] || tag, name = PARTS.find(([p]) => p === part)?.[1] || 'Settings';
+  if (part) document.title = `${name} – DownStream`;
   const back = part ? `<div class="navrow"><a class="back" href="#/settings">${ic('back')}Settings</a></div>` : '';
   const head = part ? `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">${esc(name)}</h1></div>` : title;
   root.innerHTML = `${head}${part ? `<div class="two"><div>${skeleton(4)}</div><div>${skeleton(2)}</div></div>` : skeleton(PARTS.length)}
@@ -191,9 +200,10 @@ export function render(root, { part }) {
     form.querySelector('.savebar .btn').disabled = !changed.length && !Object.keys(routed).length;
     for (const s of form.querySelectorAll('section')) s.querySelector('h2').toggleAttribute('data-edited', changed.some(n => s.querySelector(`[name="${n}"]`))
       || [...s.querySelectorAll('[data-svc-worker]')].some(el => el.dataset.svcWorker in routed));
+    if (part === 'availability') showRuns(form);
   }
   // A draft typed over a value changed elsewhere since: its field says so, as the save it was kept from would have
-  const norm = (name, v) => name === 'service_priority' ? prioOf(v).join(',') : BOOLS.includes(name) ? !!v : NUMS.includes(name) ? Number(v ?? 0) : String(v ?? '');
+  const norm = (name, v) => lists.includes(name) ? prioOf(v).join(',') : BOOLS.includes(name) ? !!v : NUMS.includes(name) ? Number(v ?? 0) : String(v ?? '');
   const moved = k => Object.keys(k?.fields || {}).filter(n => !KEYS.includes(n) && norm(n, config.settings[n]) !== norm(n, k.baseConfig.settings[n])
     && norm(n, config.settings[n]) !== norm(n, k.fields[n])).map(n => [n, 'Changed elsewhere since you typed this. Save puts yours in its place.']);
   const prioRows = list => {
@@ -224,6 +234,58 @@ export function render(root, { part }) {
   const quality = C => C.quality_ladder && C.quality_ladder !== 'off' ? C.quality_ladder : 'Off';
   const audio = C => String(C.audio_accept || '').split(/[,\s]+/).filter(Boolean).map(language).join(', ');
   const backups = C => C.backup_every_days ? `Every ${C.backup_every_days} ${C.backup_every_days === 1 ? 'Day' : 'Days'}` : 'Off';
+
+  function library(C, [id, label, days, mode, scope, tags]) {
+    const select = (key, title, choices) => `<div class="fcell"><label for="${key}">${title}</label>
+      <select class="field" id="${key}" name="${key}" aria-label="${label} ${title}">${choices.map(([v, t]) =>
+        `<option value="${v}" ${C[key] === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>`;
+    const eligible = rechecks[id]?.services || [], chosen = C[tags] || [];
+    return `<section aria-labelledby="set-${id}" data-library="${id}">${sec('set-' + id, label)}<div class="group">
+      ${field(days, 'Recheck Every (days, 0 for Off)', { type: 'number', value: C[days], attrs: `min="0" max="365" aria-label="${label} Recheck Every (days, 0 for Off)"` })}
+      ${select(mode, 'Scheduled Recheck', [['partial', 'Partial (changes only)'], ['full', 'Full']])}
+      ${select(scope, 'Titles', [['all', 'All'], ['monitored', 'Monitored'], ['missing', 'Missing']])}
+      <details data-tags><summary class="cell go"><span>Services</span><span class="trail"><span data-selection></span>${ic('chev', 'chev')}</span></summary>
+        <input type="hidden" name="${tags}" value="${esc(chosen.join(','))}">
+        <button type="button" class="cell go" data-all>All Configured Services</button>
+        ${[...new Set([...eligible, ...chosen])].map(tag => `<label class="cell"><span>${esc(svcLabel(tag))}${eligible.includes(tag) ? '' : ' (Unavailable)'}</span>
+          <input type="checkbox" class="switch" value="${esc(tag)}"></label>`).join('')}</details>
+      <div class="cell"><div class="s" role="status" aria-live="polite"></div></div>
+      ${['full', 'partial'].map(m => `<button type="button" class="cell go" data-force="${m}">Force ${m} recheck</button>`).join('')}</div></section>`;
+  }
+
+  function showRuns(form) {
+    for (const section of form.querySelectorAll('[data-library]')) {
+      const id = section.dataset.library, state = rechecks[id], { running: run, last, connected, services = [] } = state || {};
+      const selected = prioOf(section.querySelector('[type=hidden]').value), edited = section.querySelector('h2').hasAttribute('data-edited');
+      section.querySelector('[data-selection]').textContent = selected.length ? `${selected.length} selected` : 'All configured';
+      section.querySelectorAll('[type=checkbox]').forEach(input => { input.checked = selected.includes(input.value); });
+      const issue = !state ? 'Status unavailable' : !connected ? `Set up ${id === 'movies' ? 'Radarr' : 'Sonarr'} in Connections`
+        : !services.length || selected.length && !selected.some(t => services.includes(t)) ? 'No selected services available' : '';
+      const message = [issue, starting.has(id) ? 'Starting recheck…' : run ? `Running ${run.mode} recheck · ${run.checked + run.skipped + run.failed} of ${run.total}`
+        : edited ? 'Save changes before rechecking' : '',
+        last ? `Last ${last.mode} recheck · ${when(last.finished_at * 1000)} · ${last.checked} checked · ${last.skipped} skipped · ${last.failed} failed`
+        : 'No rechecks yet', last?.error].filter(Boolean).join(' · ');
+      const status = section.querySelector('[role=status]');
+      if (status.textContent !== message) status.textContent = message;
+      status.classList.toggle('bad', !!(issue || last?.failed || last?.error));
+      section.querySelectorAll('[data-force]').forEach(b => { b.disabled = !!(issue || edited || run || starting.has(id)); });
+    }
+  }
+
+  async function refreshRuns() {
+    const mine = ++revision;
+    try {
+      const latest = await api(RECHECKS);
+      if (!alive || mine !== revision) return;
+      for (const id in latest) Object.assign(rechecks[id], latest[id]);
+      root.querySelector('[data-err]').replaceChildren();
+      showRuns(root.querySelector('form.settings'));
+    } catch (error) {
+      if (alive) oops(error);
+    } finally {
+      if (alive && mine === revision) poll = setTimeout(refreshRuns, Object.values(rechecks).some(s => s.running) ? 1000 : 15000);
+    }
+  }
 
   function draw(health, k = null) {
     const C = { ...config.settings, ...k?.fields };
@@ -300,6 +362,7 @@ export function render(root, { part }) {
         ${put('leftovers_days', 'Keep Unimported Downloads (days)', { type: 'number', attrs: 'min="0" max="365"' })}
         ${put('after_download_url', 'After-Download Webhook', { type: 'url', attrs: 'placeholder="https://"' })}
         ${goRow('#/settings/notifications', 'Notifications')}</div></section>`],
+      availability: LIBRARIES.map(lib => library(C, lib)),
       maintenance: [`<section aria-labelledby="set-hist">${sec('set-hist', 'History')}<div class="group">
         ${put('history_days', 'History Days', { type: 'number', attrs: 'min="1" max="3650"' })}
         ${put('history_keep', 'History Keep', { type: 'number', attrs: 'min="10" max="5000"' })}
@@ -321,6 +384,10 @@ export function render(root, { part }) {
     rest = split(k, form, false);
     kept = null;
     flag(form);
+    if (part === 'availability') {
+      clearTimeout(poll);
+      poll = setTimeout(refreshRuns, Object.values(rechecks).some(s => s.running) ? 1000 : 15000);
+    }
   }
 
   // The index: each place with what it holds now, and Unsaved where the draft has edits of it (#196)
@@ -328,6 +395,7 @@ export function render(root, { part }) {
     const C = config.settings, key = session.api_key, link = what => health[what].ok ? 'Connected' : health[what].ok === false ? 'Not Connected' : 'Not Checked';
     const n = C.sync_every_hours, down = health.sonarr.ok === false || health.downloader.ok === false;
     const said = { connections: `Sonarr ${link('sonarr')} · Downloader ${link('downloader')}`, downloads: `Quality ${quality(C)}${audio(C) ? ` · ${audio(C)}` : ''}`,
+      availability: LIBRARIES.map(([, label, days]) => `${label} ${C[days] ? `every ${C[days]}d` : 'Off'}`).join(' · '),
       automation: n ? `Sync Every ${n} ${n === 1 ? 'Hour' : 'Hours'}` : '', maintenance: `Automatic Backups ${backups(C)}`,
       account: [session.password_changed && `Password Changed ${day(session.password_changed)}`, key.set ? `API Key Created ${day(key.created)}` : 'No API Key']
         .filter(Boolean).join(' · ') };
@@ -343,6 +411,7 @@ export function render(root, { part }) {
   async function load() {
     try {
       const [saved, me, health] = await Promise.all([api('/api/ui/config'), api('/api/session'), api('/api/status')]);
+      if (part === 'availability') rechecks = await api(RECHECKS + '?services=1');
       [config, session] = [saved.config, me];
       serviceNames = saved.service_names || {};
       const known = [...(saved.services || []), ...Object.keys(config.service_defaults || {}),
@@ -616,6 +685,33 @@ export function render(root, { part }) {
 
   root.addEventListener('click', async e => {
     const button = e.target.closest('button');
+    if (button?.hasAttribute('data-all')) {
+      button.closest('[data-tags]').querySelector('[type=hidden]').value = '';
+      unrefuse(button.form);
+      return flag(button.form);
+    }
+    if (button?.dataset.force) {
+      const library = button.closest('[data-library]').dataset.library;
+      clearTimeout(poll);
+      revision++;
+      starting.add(library);
+      showRuns(button.form);
+      try {
+        const state = await api(RECHECKS, { library, mode: button.dataset.force });
+        Object.assign(rechecks[library], state);
+        if (alive) root.querySelector('[data-err]').replaceChildren();
+      } catch (error) {
+        if (alive) oops(error);
+      } finally {
+        starting.delete(library);
+        if (alive) {
+          showRuns(button.form);
+          clearTimeout(poll);
+          poll = setTimeout(refreshRuns, 1000);
+        }
+      }
+      return;
+    }
     if (button?.hasAttribute('data-connect-sonarr')) {
       const instances = (config.settings.sonarrs || []).map(i => `<option value="${esc(i.name)}">${esc(i.name)}</option>`).join('');
       return sheet('Instant Updates', `<div class="group"><label class="cell">Sonarr<select name="sonarr">
@@ -688,6 +784,8 @@ export function render(root, { part }) {
   const onEdit = e => {
     const form = e.target.form;
     if (!form?.matches('.settings')) return;
+    const tags = e.target.closest('[data-tags]');
+    if (tags) tags.querySelector('[type=hidden]').value = [...tags.querySelectorAll(':checked')].map(el => el.value).join(',');
     flag(form);
     unrefuse(form);
     for (const what in TESTED) {
@@ -779,5 +877,6 @@ export function render(root, { part }) {
     draft = d && { fields: d.fields, routes: d.routes, fieldErrors: d.fieldErrors, baseConfig: d.baseConfig };
     shown = null;
     alive = false;
+    clearTimeout(poll);
   };
 }
