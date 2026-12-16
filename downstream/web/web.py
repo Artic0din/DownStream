@@ -3642,6 +3642,9 @@ async def download_movie(request):
         raise web.HTTPBadRequest(text=f"The title of movie {tmdb} is not valid")
     if title and not service:
         raise web.HTTPBadRequest(text="Pick the service this title is on")
+    upgrade = body.get("profile_upgrade", False)
+    if not isinstance(upgrade, bool) or (upgrade and not (replace and service and title and body.get("profile_stamp"))):
+        raise web.HTTPBadRequest(text="Select a reviewed movie upgrade")
     await _movie_call(
         movies.download_now,
         tmdb,
@@ -3650,6 +3653,7 @@ async def download_movie(request):
         title=title or None,
         replace=replace,
         retry=retry,
+        **({"profile_upgrade": True} if upgrade else {}),
         **(
             {"profile_stamp": body["profile_stamp"], "reviewed_file": body.get("movieFileId")}
             if body.get("profile_stamp")
@@ -11685,11 +11689,10 @@ def _season_qualities_multi(
                     time.sleep(gap)
             best_audio = quality.best_audio_track(parts)
             estimate = None
-            if series_ladder and "profile" in series_ladder:
-                page = sonarr_sync.profile_page(page, series_ladder, config)
-                choice = stream_profiles.select(
-                    series_ladder, tag, parts, request, sonarr_sync.profile_source(page, config)
-                )
+            active = series_ladder or sonarr_sync.ladder_of(page, config)
+            if active and "profile" in active:
+                page = sonarr_sync.profile_page(page, active, config)
+                choice = stream_profiles.select(active, tag, parts, request, sonarr_sync.profile_source(page, config))
                 if choice.reasons:
                     continue
                 best_audio = choice.parts[0]["audio"]
@@ -13831,7 +13834,7 @@ async def _submit_download(coord: JobCoordinator, body: dict):
         for k, v in stamps.items()
     ):
         raise web.HTTPBadRequest(text="Invalid profile choices")
-    if stamps or any("profile" in ladder for ladder in sonarr_sync.ladders(dict(_read_config_raw()))):
+    if stamps or profile_upgrade:
         reports = await _run_ui_sync(
             profile_episodes,
             coord,

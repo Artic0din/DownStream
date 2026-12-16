@@ -5604,7 +5604,7 @@ def season_page(show: dict, season: int) -> dict:
     if override := overrides.get(str(season)) or overrides.get(season):
         show = {
             **show,
-            "ladder": override,
+            "ladder": "off" if "_before_manual" in show else override,
             "_season_override": True,
             **({"_before_manual": override} if "_before_manual" in show else {}),
         }
@@ -7041,8 +7041,12 @@ def profile_source(show: dict, config: dict) -> dict:
     return {
         **show,
         "_manual_profile": "_before_manual" in show,
-        "audio_accept": show.get("audio_accept") or settings.get("audio_accept"),
-        "subs_accept": show.get("subs_accept") or settings.get("subs_accept"),
+        "audio_accept": []
+        if show.get("_bypass_audio_accept")
+        else show.get("audio_accept") or settings.get("audio_accept"),
+        "subs_accept": []
+        if show.get("_bypass_subs_accept")
+        else show.get("subs_accept") or settings.get("subs_accept"),
     }
 
 
@@ -7396,6 +7400,10 @@ def apply_ladder_tracks(
             and choice.public(request.get("title_id") or show.get("title"))["stamp"] != show["_profile_stamp"]
         ):
             raise ValueError("Selected tracks changed. Review this download again.")
+        if "_upgrade_file" in show:
+            current = profiles.disk(ladder, show["_upgrade_file"])
+            if not profiles.compare(ladder, current, choice.public())["upgrade"]:
+                raise ValueError("This movie no longer qualifies for an upgrade. Search again.")
         for key in (
             _MANUAL_TRACK_YAML_KEYS
             - {"no_chapters", "require_video", "require_audio", "require_subs", "audio_description_only", "sdh_mode"}

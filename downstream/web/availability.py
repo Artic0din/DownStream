@@ -999,16 +999,19 @@ def _season_sort_key(season_key: str) -> tuple[int, str]:
 
 
 def _season_estimate(
-    ladder: Mapping[str, Any],
+    ladder: Mapping[str, Any] | None,
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,
     season: str,
     tag: str,
     evidence: Sequence[Mapping[str, Any]],
-) -> profiles.Decision:
+) -> profiles.Decision | None:
     page = next((src for src in sources.series_sources(show) if src["service"] == tag), {"service": tag})
     if str(season).isdigit():
         page = sync.season_page(page, int(season))
+    ladder = ladder or sync.ladder_of(page, dict(config or {}))
+    if not ladder or "profile" not in ladder:
+        return None
     page = sync.profile_page(page, dict(ladder), dict(config or {}))
     req = options.resolve_dl_params({}, tag, options.config_flag_layers(config, tag, page))
     return profiles.select(ladder, tag, evidence, req, sync.profile_source(page, dict(config or {})))
@@ -1086,10 +1089,9 @@ def compute_season_winners(
             )
             audio_label = str(season_quality.get("audio") or "") if isinstance(season_quality, Mapping) else ""
             estimate = None
-            if active and "profile" in active:
-                choice = _season_estimate(
-                    active, show, config, season_key, tag, (season_quality or {}).get("sample_parts") or []
-                )
+            if choice := _season_estimate(
+                active, show, config, season_key, tag, (season_quality or {}).get("sample_parts") or []
+            ):
                 if choice.reasons:
                     continue
                 estimate = choice.public()
@@ -1234,10 +1236,9 @@ def recompute_availability_view(
                         else "",
                     }
                     updated_quality.pop("estimate", None)
-                    if active and "profile" in active:
-                        choice = _season_estimate(
-                            active, show, config, season_key, tag, season_quality.get("sample_parts") or []
-                        )
+                    if choice := _season_estimate(
+                        active, show, config, season_key, tag, season_quality.get("sample_parts") or []
+                    ):
                         part = choice.parts[0] if not choice.reasons else {}
                         updated_quality.update(
                             estimate=choice.public(),

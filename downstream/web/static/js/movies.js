@@ -5,7 +5,9 @@ import { fullFile, qualityName, serviceLogo, serviceLogos } from './availability
 import { decisionView } from './profile-preview.js';
 const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
 const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
-const best = m => m.status !== 'downloading' && m.search?.matches.find(h => h.ladder_fit);  // ranked: the first on its ladder is the best
+const upgrade = hit => hit?.decision?.comparison?.upgrade;
+const suggestion = search => search?.matches.find(h => h.ladder_fit && upgrade(h));
+const best = m => m.status !== 'downloading' && (suggestion(m.search) || m.search?.matches.find(h => h.ladder_fit));
 const noRadarr = () => `<div class="titlebar"><h1 class="large" id="view-h">Movies</h1></div>${empty('play', 'Radarr Isn’t Set Up', '',
   '<a class="btn primary" href="#/settings/connections">Set Up Radarr</a>')}`;
 const cantLoad = e => failed('Movies', e.status === 502 ? 'Can’t Reach Radarr' : 'Can’t Load Movies', e.message);
@@ -19,7 +21,7 @@ const movieIds = (cards, tmdb = '') => cards
 let savedShelf = { query: '', status: '', scroll: 0 };
 
 function tile(m) {
-  const hit = best(m), sub = [word(m), hit && svc(hit.service), hit?.height && `${hit.height}p`].filter(Boolean).join(' · ');
+  const hit = best(m), sub = [upgrade(hit) ? 'Upgrade available' : word(m), hit && svc(hit.service), hit?.height && `${hit.height}p`].filter(Boolean).join(' · ');
   return `<a class="tile" href="#/movies/${m.tmdbId}">${m.poster ? `<div class="poster" aria-hidden="true">${img(m.poster)}`
     : `<div class="poster type" style="--hue:${m.tmdbId * 47}" aria-hidden="true"><span class="k">${esc(m.year || '')}</span><span class="pt">${esc(m.title)}</span>`}
     ${word(m) === 'Failed' ? `<span class="flag bad">${ic('bang')}Failed</span>` : ''}</div>${m.poster ? `<div class="name ell" aria-hidden="true">${esc(m.title)}</div>` : ''}
@@ -90,12 +92,15 @@ const stands = m => JSON.stringify([m.status, m.why, m.waiting, m.search?.search
 const spoken = (label, codes) => codes.length ? `${label}: ${codes.slice(0, 4).map(language).join(', ')}${codes.length > 4 ? ` +${codes.length - 4}` : ''}` : '';
 function available({ search, status, waiting }, verb = status === 'imported' ? 'Redownload' : 'Download') {
   if (!search) return '';
+  const recommended = status === 'imported' ? suggestion(search) : search.matches.find(h => h.ladder_fit);
+  const label = h => upgrade(h) ? 'Upgrade' : verb;
   const n = search.searched.length, rows = search.matches.map((h, i) => `<div class="cell lead" role="listitem">${serviceLogo(h.service)}<div><div class="t">${esc(svc(h.service))}</div>${
     h.quality ? `<div class="s">${esc(qualityName(h.quality))}</div>` : ''}${h.track_error ? `<div class="s bad">${esc(h.track_error)}</div>`
-    : h.decision ? decisionView(h.decision, h === search.matches.find(x => x.ladder_fit)) : h.step_label
+    : h.decision ? decisionView(h.decision, h === recommended) : h.step_label
       ? `<div class="s"><span class="qpill">Step ${esc(h.ladder_step)}: ${esc(qualityName(h.step_label))}</span></div>` : ''}${
     [spoken('Audio', h.audio), spoken('Subtitles', h.subtitles)].filter(Boolean).map(l => `<div class="s">${esc(l)}</div>`).join('')}</div><button class="btn sm"
-    type="button" data-get="${i}" aria-label="${verb} from ${esc(svc(h.service))}" ${status !== 'downloading' && !waiting && h.ladder_fit ? '' : 'disabled'}>${verb}</button></div>`).join('');
+    type="button" data-get="${i}" aria-label="${label(h)} from ${esc(svc(h.service))}"
+    ${status !== 'downloading' && !waiting && h.ladder_fit ? '' : 'disabled'}>${label(h)}</button></div>`).join('');
   return `<section data-found aria-labelledby="mv-found"><div class="sec"><h2 id="mv-found">Available On</h2></div>${rows ? `<div class="group" role="list">${rows}</div>`
     : n ? empty('search', 'Not Found on Configured Services', '')
     : empty('key', 'No Services to Search', '', '<a class="btn primary" href="#/services">Connect a Service</a>')}${
@@ -116,7 +121,8 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     <h1 class="logo" id="view-h"><span class="tt ${[...m.title].length > 24 ? 'long' : ''}">${esc(m.title)}</span></h1>
     <div class="meta">${[m.year, !(imported && disk) && word(m)].filter(Boolean).map(esc).join('<span aria-hidden="true">·</span>')}</div>
     ${m.overview ? `<p class="over clamp3">${esc(m.overview)}</p>` : ''}<div class="acts">${m.status === 'downloading' ? '<a class="btn" href="#/downloads">Open Downloads</a>'
-    : retry ? act('data-dl', 'primary', 'retry', 'Retry Import') : top ? act('data-dl', 'primary', 'down', imported ? 'Redownload Best' : 'Download Best') + search : search}
+    : retry ? act('data-dl', 'primary', 'retry', 'Retry Import') : top ? act('data-dl', 'primary', 'down',
+      upgrade(top) ? 'Upgrade' : imported ? 'Redownload Best' : 'Download Best') + search : search}
     ${serviceLogos(m.search?.matches.map(h => h.service) || [])}</div></div></div></section>
     ${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}
     ${disk ? `<p class="sec qmeta"><strong>On disk</strong> · ${esc(disk)}</p>` : ''}${available(m)}
@@ -141,7 +147,8 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     open(root, m.tmdbId, false, at, keep);
   });
   const get = (button, where, hit) => ask(button, retry ? 'Importing' : 'Downloading', where, `/api/movies/${m.tmdbId}/download`,
-    { ...(hit ? { service: hit.service, title: hit.title, profile_stamp: hit.decision?.stamp, movieFileId: hit.decision?.movieFileId }
+    { ...(hit ? { service: hit.service, title: hit.title, profile_stamp: hit.decision?.stamp, movieFileId: hit.decision?.movieFileId,
+      ...(upgrade(hit) && { profile_upgrade: true }) }
       : imported && { retry: true }), ...(imported && { replace: true }) },
     () => `${m.title} ${retry ? 'handed to Radarr' : 'queued'}`);
   form.addEventListener('submit', e => {

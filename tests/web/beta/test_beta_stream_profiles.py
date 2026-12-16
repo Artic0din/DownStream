@@ -383,3 +383,47 @@ def test_movie_replacement_requires_the_reviewed_file(downstream, tmp_path, page
     expect(pick).to_be_enabled()
     pick.click()
     wait_until(lambda: bool(server.downloader.jobs))
+
+
+def test_movie_upgrade_uses_eligible_improvement_after_search(downstream, tmp_path, page):
+    from beta_harness import FILM, FILM_PAGES, with_radarr
+
+    cfg = {**with_radarr(tmp_path), **templates()}
+    cfg["settings"]["movie_quality_ladder"] = "1080p Quality HDR"
+    cfg["quality_ladders"][2]["profile"]["audio_upgrades"] = False
+    server = downstream(cfg)
+    info = {
+        "sourceService": "ATVP",
+        "resolution": "1920x1080",
+        "videoCodec": "HEVC",
+        "videoDynamicRangeType": "HDR10",
+        "videoBitrate": 5000000,
+        "audioStreams": [{"language": "en", "codec": "EC3", "channels": "5.1", "atmos": False, "isOriginal": True}],
+        "subtitleStreams": [{"language": "en"}],
+    }
+    server.sonarr.radarr = [{**FILM, "hasFile": True, "movieFile": {"id": 5, "mediaInfo": info}}]
+    for tag, title in FILM_PAGES.items():
+        server.downloader.films[tag] = [
+            {
+                "codec": "HEVC",
+                "range": "HDR10P" if tag == "DSNP" else "HDR10",
+                "width": 1920,
+                "height": 1080,
+                "bitrate": 5000,
+            }
+        ]
+        server.downloader.tracks_payload_by_source[tag, title] = {
+            "audio": [
+                {"language": "en", "is_original": True, "channels": "5.1", "atmos": tag == "ATVP", "codec": "EC3"}
+            ],
+            "subtitles": [{"language": "en"}],
+        }
+    server.log_in(page)
+    page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    page.get_by_role("button", name="Search Services").click()
+    expect(on_screen(page, "Audio upgrades disabled", exact=False)).to_be_visible()
+    expect(on_screen(page, "Recommended · Tier 1 · 1,150 points")).to_be_visible()
+    assert not server.downloader.jobs
+    page.get_by_role("button", name="Upgrade from Disney+", exact=True).click()
+    wait_until(lambda: bool(server.downloader.jobs))
+    assert next(iter(server.downloader.jobs.values()))["service"] == "DSNP"

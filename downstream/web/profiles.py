@@ -146,7 +146,7 @@ def language_code(value: Any) -> str:
 
 def lang(track: Row, token: str) -> bool:
     if token == "orig":
-        return bool(track.get("is_original"))
+        return bool(track.get("is_original", track.get("is_original_lang")))
     code = language_code(track.get("language"))
     token = language_code(token)
     return token in ("all", "best") or (bool(code and token) and (code == token or code.startswith(token + "-")))
@@ -164,8 +164,9 @@ def score(ladder: Row, choice: Decision) -> None:
                 for a in p.get("other_audio", [])
             )
         points = rule.get("points", 0)
-        matched = True in outcomes if reject or points < 0 else all(outcomes)
-        if not matched and None in outcomes:
+        any_part = reject or points < 0
+        matched = True in outcomes if any_part else all(outcomes)
+        if not matched and None in outcomes and (any_part or False not in outcomes):
             choice.unknown.append(rule["name"])
             floor += min(points, 0)
             if reject:
@@ -195,6 +196,7 @@ def compact(track: Row) -> dict:
             "atmos",
             "language",
             "is_original",
+            "is_original_lang",
             "descriptive",
             "hdr10_base",
             "hdr10plus",
@@ -268,7 +270,16 @@ def _known_codec(track: Row) -> bool:
 def _audio_choices(part: Row, req: Row, manual: bool) -> list[dict]:
     codes = tokens(req.get("a_lang") or req.get("lang"))
     choices = []
+
+    def selector(track: Row) -> tuple:
+        return tuple(track.get(k) for k in ("language", "codec", "channels", "atmos", "bitrate", "descriptive"))
+
+    originals: dict[tuple, set] = {}
     for track in part.get("audio") or []:
+        originals.setdefault(selector(track), set()).add(track.get("is_original"))
+    for track in part.get("audio") or []:
+        if len(originals[selector(track)]) > 1:
+            continue
         if not _allowed(track, codes) or not language_code(track.get("language")) or not _known_codec(track):
             continue
         if bool(track.get("descriptive")) != bool(req.get("audio_description_only")):
@@ -410,6 +421,8 @@ def select(
         if req.get("no_video"):
             return Decision(service, reasons=["Profile requires video"])
         parts = quality.filter_parts_for_request(parts, req)
+    elif req.get("quality") or req.get("vcodec"):
+        parts = quality.filter_parts_for_request(parts, {key: req.get(key) for key in ("quality", "vcodec")})
     subs = [_subtitles(p, policy, req, source) for p in parts]
     if None in subs:
         return Decision(service, reasons=["Required subtitles unavailable"])
@@ -427,8 +440,9 @@ def select(
         if None in subs:
             return Decision(service, reasons=["Required subtitles unavailable across parts"])
     required = tokens(req.get("require_audio")) + tokens(policy.get("require_audio"))
-    if manual:
-        required.extend(c for c in tokens(req.get("a_lang")) if not c.startswith("-") and c not in ("all", "best"))
+    requested = [c for c in tokens(req.get("a_lang")) if not c.startswith("-") and c not in ("all", "best")]
+    if manual or (len(requested) > 1 and not source.get("asked_audio")):
+        required.extend(requested)
     accepted = tokens(source.get("audio_accept"))
     audio = _common_tracks([_audio_choices(p, req, manual) for p in parts], ("language", "codec", "channels", "atmos"))
     bundles = []
@@ -640,9 +654,9 @@ def disk(ladder: Row, file: Row, service: str = "") -> dict:
     dynamic = str(info.get("videoDynamicRangeType") or info.get("videoDynamicRange") or "").upper()
     if "DV" in dynamic or "DOLBY VISION" in dynamic:
         dynamic = "DV"
-    elif "HDR10+" in dynamic or "HDR10PLUS" in dynamic:
+    elif "HDR10+" in dynamic or "HDR10P" in dynamic:
         dynamic = "HDR10P"
-    elif "HDR10" in dynamic:
+    elif "HDR10" in dynamic or dynamic in ("HDR", "PQ"):
         dynamic = "HDR10"
     rate = str(info.get("videoBitrate") or 0)
     video = dict(
@@ -694,7 +708,14 @@ def disk(ladder: Row, file: Row, service: str = "") -> dict:
     if any(d.unknown for d in choices):
         best.score = None
         best.unknown = list(dict.fromkeys(k for d in choices for k in d.unknown))
-    return best.public()
+    result = best.public()
+    for kind, tracks in (("audio", [d.parts[0]["audio"] for d in choices]), ("subs", subtitles)):
+        needed = ladder["profile"].get("require_" + kind) or []
+        if tracks is not None and all(t.get("language") for t in tracks):
+            missing = [code for code in needed if not any(lang(t, code) for t in tracks)]
+            if missing:
+                result["missing_" + kind] = missing
+    return result
 
 
 def compare(ladder: Row, current: Row, candidate: Row) -> dict:
@@ -708,15 +729,17 @@ def compare(ladder: Row, current: Row, candidate: Row) -> dict:
     previous = current.get("tier") or len(ladder["steps"]) + 1
     tier = candidate["tier"]
     target_tier, target_score = policy.get("target_tier"), policy.get("target_score")
+    missing = current.get("missing_audio") or current.get("missing_subs")
     if not policy.get("upgrades"):
         result["reason"] = "Upgrades disabled"
     elif (
-        (target_tier or target_score is not None)
+        not missing
+        and (target_tier or target_score is not None)
         and (not target_tier or previous <= target_tier)
         and (target_score is None or before >= target_score)
     ):
         result["reason"] = "Target reached"
-    elif gain < policy.get("min_gain", 0) or (gain <= 0 and tier >= previous):
+    elif gain < policy.get("min_gain", 0) or (not missing and gain <= 0 and tier >= previous):
         result["reason"] = "Insufficient gain"
     elif tier > previous and policy.get("order") != "score":
         result["reason"] = "Lower quality tier"
@@ -725,7 +748,9 @@ def compare(ladder: Row, current: Row, candidate: Row) -> dict:
         new = {c["id"]: c for c in candidate["contributions"]}
         changed = [(new.get(k) or prior[k])["field"] for k in prior.keys() ^ new.keys()]
         category = "quality"
-        if tier == previous and changed:
+        if current.get("missing_audio"):
+            changed.append("language")
+        if tier == previous and changed and not current.get("missing_subs"):
             if all(k == "service" for k in changed):
                 category = "service"
             elif all(

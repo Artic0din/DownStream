@@ -1488,6 +1488,7 @@ def download_now(
     retry: bool = False,
     profile_stamp: str = "",
     reviewed_file: int | None = None,
+    profile_upgrade: bool = False,
 ) -> None:
     """The movie downloaded now, asked for by hand: from the service picked, else from the best match on its ladder.
     What waits for it is handed to Radarr instead. `replace=True` allows redownloading a movie already on disk;
@@ -1538,6 +1539,8 @@ def download_now(
                 raise NotNow("This service is no longer available")
             if profile_stamp:
                 entry = {**entry, "_profile_stamp": profile_stamp}
+                if profile_upgrade:
+                    entry["_upgrade_file"] = movie["movieFile"]
         if service:
             title_id = picked_title(service, title, entry, own, movie, config, coord)
         else:

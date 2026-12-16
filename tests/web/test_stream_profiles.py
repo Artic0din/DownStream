@@ -372,3 +372,123 @@ def test_manual_forced_tracks_are_kept_but_do_not_satisfy_dialogue():
     request = {"s_lang": ["en"], "forced_subs": True, "forced_s_lang": ["fr"]}
     sync.apply_ladder_tracks(manual, request, ladder, parts)
     assert request["s_lang"] == ["en"] and request["forced_s_lang"] == ["fr"] and request["forced_subs"]
+
+
+def test_explicit_profile_filters_and_language_choices():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for("Maximum Quality"))
+    parts = listing()
+    parts[0]["video"].append(dict(height=2160, codec="AVC", range="SDR", bitrate=8000))
+    parts[0]["audio"].append({**parts[0]["audio"][0], "language": "en", "is_original": False})
+    parts[0]["subtitles"].append({"language": "fr", "is_original_lang": True})
+    req = {"a_lang": ["fr", "en"], "s_lang": ["orig"], "quality": [1080], "vcodec": ["HEVC"]}
+    d = profiles.select(ladder, "NF", parts, req)
+    assert d.options["a_lang"] == ["fr", "en"]
+    assert d.options["s_lang"] == ["fr"]
+    assert d.options["quality"] == [1080] and d.options["vcodec"] == ["HEVC"]
+    assert profiles.select(ladder, "NF", parts, {"a_lang": ["en"]}).options["a_lang"] == ["en"]
+
+
+def test_unselectable_original_audio_is_not_scored():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for())
+    parts = listing()
+    parts[0]["audio"].append({**parts[0]["audio"][0], "is_original": False})
+    for _ in range(2):
+        assert profiles.select(ladder, "NF", parts).reasons
+        parts[0]["audio"].reverse()
+    parts[0]["audio"][1]["bitrate"] = 384
+    assert profiles.select(ladder, "NF", parts).options["abitrate"] == 768
+
+
+def test_positive_multipart_rule_cannot_match_after_known_mismatch():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for())
+    parts = listing() + listing()
+    parts[1]["audio"][0].pop("is_original")
+    parts[0]["audio"][0]["is_original"] = False
+    assert profiles.select(ladder, "NF", parts).score == 600
+
+
+def test_legacy_season_override_respects_choose_tracks():
+    config = config_for()
+    config["quality_ladders"].append({"name": "Legacy", "steps": [{"min": 2160}]})
+    show = {"service": "NF", "season_ladders": {"1": "Legacy"}}
+    manual = sync.with_options(show, {"bypass_ladder": True, "options": {"--quality": "720"}})
+    assert sync.ladder_of(sync.season_page(manual, 1), config) is None
+
+
+def test_per_service_estimates_use_each_sources_own_profile():
+    from downstream.web import availability
+
+    cfg = config_for("")
+    show = {
+        "sources": [
+            {"service": "NF", "title": "a", "ladder": "1080p Balanced"},
+            {"service": "AMZN", "title": "b", "ladder": "1080p Quality HDR"},
+        ]
+    }
+    rows = [
+        {"service": tag, "status": "found", "seasons": {"1": {"quality": {"sample_parts": sample}}}}
+        for tag, sample in [("NF", listing()), ("AMZN", listing(7000, "HDR10P"))]
+    ]
+    winner = availability.compute_season_winners(rows, ladder=None, show=show, config=cfg)["1"]
+    assert winner["service"] == "AMZN" and winner["estimate"]["score"] == 1225
+
+
+def test_missing_required_language_prevents_early_upgrade_cutoff():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for())
+    ladder["profile"].update(target_tier=1, min_gain=0, require_audio=["fr"], require_subs=["en"])
+    file = {
+        "sourceService": "NF",
+        "mediaInfo": {
+            "resolution": "1920x1080",
+            "videoCodec": "HEVC",
+            "videoBitrate": 5000000,
+            "videoDynamicRangeType": "HDR10",
+            "subtitleStreams": [{"language": "en"}],
+            "audioStreams": [{"language": "es", "codec": "EC3", "channels": "5.1", "atmos": False, "isOriginal": True}],
+        },
+    }
+    selected = profiles.select(ladder, "NF", listing()).public()
+    current = profiles.disk(ladder, file)
+    assert profiles.compare(ladder, current, selected)["upgrade"] == "audio"
+    ladder["profile"]["min_gain"] = 1
+    assert not profiles.compare(ladder, current, selected)["upgrade"]
+    file["mediaInfo"]["audioStreams"].append(
+        {"language": "fr", "codec": "EC3", "channels": "5.1", "atmos": False, "isOriginal": False}
+    )
+    file["mediaInfo"]["subtitleStreams"] = [{"language": "de"}]
+    assert profiles.compare(ladder, profiles.disk(ladder, file), selected)["upgrade"] == "quality"
+    file["mediaInfo"]["subtitleStreams"] = None
+    assert not profiles.compare(ladder, profiles.disk(ladder, file), selected)["upgrade"]
+
+
+def test_manual_language_choices_override_preferences_but_keep_profile_requirements():
+    from downstream.web import profiles
+
+    cfg = config_for()
+    cfg["settings"].update(audio_accept="de", subs_accept="it")
+    ladder = movies.movie_ladder({}, cfg)
+    page = {"service": "NF"}
+    assert profiles.select(ladder, "NF", listing(), {}, sync.profile_source(page, cfg)).reasons
+    manual = sync.with_options(page, {"bypass_ladder": True, "options": {"--a-lang": "fr", "--s-lang": "en"}})
+    source = sync.profile_source(manual, cfg)
+    req = {"a_lang": ["fr"], "s_lang": ["en"]}
+    assert profiles.select(ladder, "NF", listing(), req, source).score == 900
+    ladder["profile"]["require_subs"] = ["it"]
+    assert profiles.select(ladder, "NF", listing(), req, source).reasons == ["Required subtitles unavailable"]
+
+
+def test_library_hdr_range_aliases_preserve_unknowns_and_hdr10_plus():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for())
+    for alias, expected in (("HDR", "HDR10"), ("PQ", "HDR10"), ("HDR10P", "HDR10P"), ("HDR10+", "HDR10P"), ("", "")):
+        result = profiles.disk(ladder, {"mediaInfo": {"videoDynamicRangeType": alias}})
+        assert result["parts"][0]["video"]["range"] == expected
