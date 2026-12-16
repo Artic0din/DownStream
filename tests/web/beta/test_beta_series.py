@@ -1597,6 +1597,55 @@ def test_series_settings_focus_the_missing_broadcast_time_instead_of_the_entered
     expect(sheet.get_by_label("First Episode Date")).to_have_value("2026-10-01")
 
 
+@pytest.mark.parametrize(
+    ("label", "invalid", "correction"),
+    [
+        ("Broadcast Time", "8pm", "20:39"),
+        ("First Episode Date", "2026-02-30", "20261001"),
+        ("First Episode Code", "1x2", "s2e3"),
+    ],
+)
+def test_series_settings_reveal_a_rejected_broadcast_from_a_deep_override(
+    downstream, tmp_path, screen, label, invalid, correction
+):
+    server = opened(downstream, tmp_path, screen, "/900001", rich(tmp_path))
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    sheet.get_by_label("First Episode Date").fill("2026-10-01")
+    sheet.get_by_label("Broadcast Time").fill("20:39")
+    field = sheet.get_by_label(label, exact=True)
+    field.fill(invalid)
+    broadcast.click()
+    sheet.get_by_text("Episode Numbering", exact=True).click()
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides = {"sonarr-4k": {"off": True}}
+    sheet.get_by_label("Per-Sonarr Overrides").fill(json.dumps(overrides))
+    save = sheet.get_by_role("button", name="Save")
+    save.click()
+
+    alert = sheet.get_by_role("alert")
+    expect(alert).to_be_visible()
+    expect(field).to_be_in_viewport(ratio=1)
+    expect(field).to_be_focused()
+    expect(field).to_have_value(invalid)
+    expect(field).to_have_attribute("aria-invalid", "true")
+    expect(field).to_have_accessible_description(alert.inner_text())
+    expect(alert).to_be_in_viewport(ratio=1)
+    field.fill(correction)
+    expect(alert).to_have_count(0)
+    expect(field).not_to_have_attribute("aria-invalid", "true")
+    expect(field).to_have_accessible_description("")
+    save.click()
+    expect(sheet).not_to_be_visible()
+    saved = screen.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]["series"]["900001"]
+    assert saved["broadcast"]["start"] == "2026-10-01"
+    assert saved["broadcast"]["time"] == "20:39"
+    assert saved["broadcast"]["from"] == ("S2E3" if label == "First Episode Code" else "S01E01")
+    assert saved["sonarrs"] == overrides
+
+
 def test_series_settings_reveal_an_empty_custom_priority(downstream, tmp_path, screen):
     config = configured(tmp_path)
     flags = {"--quality": 720, "--tag": "New  York", "--sub-track-name-template": " {name} ", "--sub-format": ""}

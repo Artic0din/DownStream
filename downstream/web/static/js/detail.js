@@ -531,6 +531,12 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
           'audio upgrade language': 'audio_prefer', 'required subtitle languages': 'subs_accept', 'start date': 'since',
           'episode table': 'episode_map', 'season numbers': 'season_map', 'programme urls': 'programme_map', 'fallback url': 'fb_title',
         };
+        if (subject === 'broadcast schedule') {
+          const reason = error.message.split(': ')[1] || '';
+          if (reason.startsWith('its time')) aliases[subject] = 'bc_time';
+          else if (reason.startsWith('pick the day')) aliases[subject] = 'bc_start';
+          else if (reason.startsWith('its first episode')) aliases[subject] = 'bc_from';
+        }
         const named = fields.find(el => el.name === aliases[subject] || el.labels[0]?.textContent.toLowerCase() === subject);
         const typed = fields.filter(el => el.localName !== 'select');
         const target = named || (fields.length === 1 ? fields[0] : typed.length === 1 && typed[0]);
