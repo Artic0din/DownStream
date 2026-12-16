@@ -1274,6 +1274,249 @@ def test_probe_service_records_probed_at_and_source_url_for_all_statuses():
     assert row_found["seasons"]["1"]["quality_probed_at"] == fixed_now.isoformat()
 
 
+def test_apple_catalogs_probe_separately_and_keep_both_rows_on_refresh():
+    svc = {"tag": "ATVP", "name": "Apple TV+"}
+    serie = {"title": "FBI", "year": 2018}
+    calls = []
+    hit = {"title": "FBI", "url": "umc.cmc.fbi"}
+    owned = {**hit, "label": "2018 · Purchased"}
+    offers = [owned, hit]
+    params = dict(
+        search_fn=lambda tag, query: calls.append((tag, query)) or offers,
+        list_titles_fn=lambda show: calls.append((show["service"], show["title"])) or _episode_list({1: 2}),
+        list_tracks_fn=lambda show, key: calls.append((show["title"], key)) or [],
+        title_key_fn=_simple_title_key,
+    )
+    result = availability.probe_series_availability([svc], serie, **params)
+    rows = result["services"]
+    assert [(r["service"], r.get("display_service")) for r in rows] == [("ATVP", None), ("ATVP", "ITUNES")]
+    assert result["winners"]["1"]["alternatives"][0]["display_service"] == "ITUNES"
+    per_offer = [("ATVP", hit["url"]), (hit["url"], "S01E02")]
+    assert calls == [("ATVP", "FBI"), *per_offer, *per_offer]
+
+    calls.clear()
+    saved = availability.probe_series_availability(
+        [svc],
+        serie,
+        show={"service": "ATVP", "title": hit["url"]},
+        cached_rows={"ATVP": rows},
+        force_tracks=True,
+        **params,
+    )
+    assert [r["name"] for r in saved["services"]] == ["Apple TV+", "iTunes"]
+    assert calls == [("ATVP", "FBI"), *per_offer, *per_offer]
+
+    offers[:] = [{**owned, "catalog": "subscription"}]
+    stream = availability.probe_service_availability(svc, serie, **params)
+    cached = availability.probe_service_availability(svc, serie, cached_row=stream, **params)
+    assert "display_service" not in cached
+
+    offers[:] = [{"title": "Other", "id": "other"}, {**hit, "catalog": " iTunes "}]
+    purchase = availability.probe_service_availability(svc, serie, **params)
+    assert (purchase["service"], purchase["display_service"], purchase["name"]) == ("ATVP", "ITUNES", "iTunes")
+    offers[:] = []
+    refreshed = availability.probe_service_availability(
+        svc, serie, existing_source={"title": hit["url"]}, cached_row=rows[1], **params
+    )
+    assert (refreshed["display_service"], refreshed["name"], refreshed["label"]) == ("ITUNES", "iTunes", owned["label"])
+
+
+@pytest.mark.parametrize("lapse", ["preflight", "cookies expired", "upstream 503"])
+def test_managed_apple_series_recovers_its_catalog_after_a_failed_probe(lapse):
+    svc = {"tag": "ATVP", "name": "Apple TV+"}
+    url = "https://tv.apple.com/au/show/fbi/umc.cmc.fbi?l=en"
+    searches = []
+
+    def search(tag, query):
+        searches.append((tag, query))
+        return [{"title": "FBI", "id": "umc.cmc.another"}, {"id": "umc.cmc.fbi", "catalog": "itunes"}]
+
+    def titles(show):
+        assert show["title"] == url
+        assert show["service_options"] == {"--lang": "en", "--catalog": "itunes"}
+        return _episode_list({1: 2})
+
+    def fail(show):
+        raise RuntimeError(lapse)
+
+    params = dict(
+        existing_source={"title": url, "service_options": {"--lang": "en"}},
+        search_fn=search,
+        list_tracks_fn=lambda show, key: [],
+        title_key_fn=_simple_title_key,
+    )
+
+    def probe(service, cached, listing):
+        rows = availability.probe_service_availability_rows(
+            service, {"title": "FBI"}, cached_row=cached, list_titles_fn=listing, force_tracks=True, **params
+        )
+        assert len(rows) == 1
+        row = rows[0]
+        assert (row["display_service"], row["name"], row["catalog"], row["url"]) == ("ITUNES", "iTunes", "itunes", url)
+        return row
+
+    managed = probe(svc, {"url": url, "status": "found"}, titles)
+    assert managed["status"] == "found"
+    failed = probe({**svc, "_needs_auth": lapse == "preflight"}, managed, fail)
+    assert failed["status"] == ("error" if "503" in lapse else "needs_auth")
+    assert probe(svc, failed, titles)["status"] == "found"
+    expected_searches = 2 if lapse == "preflight" else 3
+    assert searches == [("ATVP", "FBI")] * expected_searches
+
+
+def test_managed_apple_series_classifies_both_offers_and_survives_search_outage():
+    url = "umc.cmc.example"
+    hit = {"title": "Example", "url": f"https://tv.apple.com/show/example/{url}"}
+
+    def probe(search):
+        return availability.probe_service_availability_rows(
+            {"tag": "ATVP"},
+            {"title": "Example"},
+            existing_source={"title": url},
+            search_fn=search,
+            list_titles_fn=lambda show: _episode_list({1: 1}),
+            list_tracks_fn=lambda show, key: [],
+            title_key_fn=_simple_title_key,
+        )
+
+    rows = probe(lambda tag, query: [hit, {**hit, "catalog": "itunes"}])
+    assert [(r["catalog"], r["url"]) for r in rows] == [("subscription", url), ("itunes", url)]
+
+    def outage(tag, query):
+        raise RuntimeError("503")
+
+    (fallback,) = probe(outage)
+    assert fallback["status"] == "found" and fallback["url"] == url and not fallback.get("catalog")
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["unmanaged", "managed"])
+def test_apple_expiry_discovers_new_catalog_and_reuses_only_matching_season_quality(managed):
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    svc = {"tag": "ATVP", "name": "Apple TV+"}
+    offers = [{"title": "FBI", "id": "umc.cmc.fbi"}]
+    show = {"service": "ATVP", "title": "umc.cmc.fbi"} if managed else None
+    tracks = []
+
+    def list_tracks(probe_show, key):
+        catalog = probe_show["service_options"]["--catalog"]
+        tracks.append((catalog, key))
+        height = 2160 if catalog == "subscription" else 1080
+        return _parts([{"height": height, "width": height * 16 // 9, "codec": "HEVC", "range": "SDR"}])
+
+    params = dict(
+        search_fn=lambda tag, query: offers,
+        list_titles_fn=lambda probe_show: _episode_list(
+            {1: 2, 2: 1} if probe_show["service_options"]["--catalog"] == "subscription" else {1: 2}
+        ),
+        list_tracks_fn=list_tracks,
+        title_key_fn=_simple_title_key,
+    )
+    first = availability.probe_service_availability_rows(svc, {"title": "FBI"}, show=show, now=now, **params)
+    assert tracks == [("subscription", "S01E02"), ("subscription", "S02E01")]
+    offers.append({**offers[0], "catalog": "itunes"})
+    cache = {"services": first, "service_signatures": {"ATVP": "same"}}
+    expired = now + timedelta(hours=24)
+    plan = availability.plan_availability_refresh([svc], {"ATVP": "same"}, cache, now=expired)
+    tracks.clear()
+    refreshed = availability.probe_series_availability(
+        plan.to_probe,
+        {"title": "FBI"},
+        show=show,
+        now=expired,
+        cached_rows=plan.cached_rows_for_delta,
+        force_tracks_by_service=plan.force_tracks_by_service,
+        **params,
+    )
+    sub, owned = refreshed["services"]
+    assert set(sub["seasons"]) == {"1", "2"} and set(owned["seasons"]) == {"1"}
+    assert sub["seasons"]["1"]["quality"]["video"] == "2160p HEVC SDR"
+    assert owned["seasons"]["1"]["quality"]["video"] == "1080p HEVC SDR"
+    assert tracks == [("itunes", "S01E02")]
+
+    # When the subscription lapses while the iTunes purchase remains, a forced refresh discovers iTunes.
+    offers[:] = [offers[1]]
+    forced_plan = availability.plan_availability_refresh(
+        [svc], {"ATVP": "same"}, {"services": first, "service_signatures": {"ATVP": "same"}}, force_refresh=True
+    )
+    lapsed = availability.probe_series_availability(
+        forced_plan.to_probe,
+        {"title": "FBI"},
+        show=show,
+        now=expired,
+        cached_rows=forced_plan.cached_rows_for_delta,
+        force_tracks_by_service=forced_plan.force_tracks_by_service,
+        **params,
+    )
+    assert [(r["status"], r.get("display_service"), r.get("catalog")) for r in lapsed["services"]] == [
+        ("found", "ITUNES", "itunes")
+    ]
+
+
+@pytest.mark.parametrize("failed", ["subscription", "itunes"])
+async def test_apple_partial_outage_keeps_the_failed_offer_and_updates_the_other(tmp_path, monkeypatch, failed):
+    web, fake, password, app = _setup_delta_app(tmp_path, monkeypatch)
+    offers = fake._catalogue.search_results[("ATVP", "FBI")]
+    offers.append({**offers[0], "catalog": "subscription"})
+    url = "/api/series/349422/availability?service=ATVP"
+    async with TestClient(TestServer(app)) as client:
+        await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        before = await (await client.get(url)).json()
+        assert len(before["services"]) == 2
+        original = fake._catalogue.list_titles
+
+        def list_titles(service, title_id, **kwargs):
+            if kwargs["options"]["service_params"]["catalog"] == failed:
+                raise RuntimeError("Upstream 503 timeout")
+            return original(service, title_id, **kwargs)
+
+        monkeypatch.setattr(fake._catalogue, "list_titles", list_titles)
+        fake._catalogue.titles[("ATVP", offers[0]["url"])] = _episode_list({1: 3})
+        view = await (await client.get(url)).json()
+        disk = json.loads(web.AVAILABILITY_CACHE.read_text())["349422"]
+        for rows in (view["services"], disk["services"]):
+            assert {r["catalog"] for r in rows} == {"subscription", "itunes"}
+            for row in rows:
+                assert row["status"] == "found"
+                assert row["seasons"]["1"]["episodes"] == (22 if row["catalog"] == failed else 3)
+                assert ("503" in row["error"]) == (rows is view["services"] and row["catalog"] == failed)
+
+
+def test_catalog_version_only_invalidates_apple_cache(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    args = ([{"tag": "ATVP"}, {"tag": "STAN"}], {"title": "FBI"}, {}, {}, {}, {})
+    with monkeypatch.context() as before:
+        before.setattr(web.sources, "display_services_for_adapter", lambda tag: ())
+        _, old, legacy = web._availability_service_signatures(*args)
+    _, current, compatible = web._availability_service_signatures(*args)
+    assert old["STAN"] == current["STAN"]
+    assert old["ATVP"] != current["ATVP"]
+    assert compatible == legacy
+
+
+def test_apple_cache_replaces_both_catalogs_together_and_rejects_stale_probes():
+    now = datetime.now(timezone.utc)
+    base = {"service": "ATVP", "status": "found", "probed_at": now.isoformat()}
+    owned = {**base, "display_service": "ITUNES"}
+    common = dict(
+        current_tags=["ATVP"], service_signatures={"ATVP": "v1"}, full_probe_signature="v1", checked=now.isoformat()
+    )
+    for failure in ("needs_auth", "error", "not_found"):
+        failed = {**base, "status": failure, "label": "Purchase", "name": "Apple TV+"}
+        saved = availability.merge_availability_cache_entry(None, probed_rows=[failed], probe_started=1, **common)
+        assert saved["services"] == [failed]
+
+    entry = availability.merge_availability_cache_entry(None, probed_rows=[base, owned], probe_started=10, **common)
+    plan = availability.plan_availability_refresh([{"tag": "ATVP"}], {"ATVP": "v1"}, entry, now=now)
+    assert plan.kept_rows == {"ATVP": [base, owned]}
+    forced = availability.plan_availability_refresh([{"tag": "ATVP"}], {"ATVP": "v2"}, entry, now=now)
+    assert forced.force_tracks_by_service == {"ATVP": True}
+    assert [r.get("display_service") for r in forced.cached_rows_for_delta["ATVP"]] == [None, "ITUNES"]
+    assert all(r["seasons"] == {} for r in forced.cached_rows_for_delta["ATVP"])
+    for stamp, expected in [(9, [base, owned]), (11, [owned])]:
+        updated = availability.merge_availability_cache_entry(entry, probed_rows=[owned], probe_started=stamp, **common)
+        assert updated["services"] == expected
+
+
 def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     t0 = datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc)
     t_3d = t0 + timedelta(days=3)
@@ -1292,11 +1535,11 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     )
 
     cached_row = {
-        "service": "ATVP",
-        "name": "Apple TV+",
+        "service": "STAN",
+        "name": "Stan",
         "status": "found",
         "configured": False,
-        "url": "https://tv.apple.com/show/fbi",
+        "url": "https://stan.com.au/show/fbi",
         "source_url": "",
         "probed_at": t0.isoformat(),
         "title": "FBI",
@@ -1304,7 +1547,7 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         "label": "2018 · Purchase",
         "channel": "",
         "error": "",
-        "candidates": [{"id": "atvp-1", "title": "FBI", "url": "https://tv.apple.com/show/fbi"}],
+        "candidates": [{"id": "stan-1", "title": "FBI", "url": "https://stan.com.au/show/fbi"}],
         "seasons": {
             # Unchanged -> should reuse quality & keep t0 quality_probed_at
             "1": {"episodes": 5, "sample_episode": "S01E05", "quality": q_4k, "quality_probed_at": t0.isoformat()},
@@ -1331,10 +1574,10 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
 
     def search_fn(tag: str, q: str) -> list[dict[str, Any]]:
         search_calls.append((tag, q))
-        return [{"id": "atvp-1", "title": "FBI", "url": "https://tv.apple.com/show/fbi", "label": "2018 · Purchase"}]
+        return [{"id": "stan-1", "title": "FBI", "url": "https://stan.com.au/show/fbi", "label": "2018 · Purchase"}]
 
     def list_titles_fn(ps: dict[str, Any]) -> list[dict[str, Any]]:
-        assert ps["title"] == "https://tv.apple.com/show/fbi"
+        assert ps["title"] == "https://stan.com.au/show/fbi"
         return [
             *_episode_list({1: 5, 2: 6, 4: 2, 5: 2, 6: 1}),  # S6 is brand new
             {"type": "episode", "season": 3, "number": 1},
@@ -1351,7 +1594,7 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
 
     # 1. Delta probe at t_3d skips search_fn and skips list_tracks for S1 only.
     row = availability.probe_service_availability(
-        {"tag": "ATVP", "name": "Apple TV+"},
+        {"tag": "STAN", "name": "Stan"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=search_fn,
@@ -1376,7 +1619,7 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     # 2. At t_8d (>7d past t0), S1's quality TTL expires and list_tracks runs for S1 too.
     track_calls.clear()
     row_expired = availability.probe_service_availability(
-        {"tag": "ATVP", "name": "Apple TV+"},
+        {"tag": "STAN", "name": "Stan"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=search_fn,
@@ -1397,17 +1640,17 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
 
     def fallback_search(tag: str, q: str) -> list[dict[str, Any]]:
         fallback_searches.append(q)
-        return [{"id": "atvp-new", "title": "FBI", "url": "https://tv.apple.com/show/fbi-new"}]
+        return [{"id": "stan-new", "title": "FBI", "url": "https://stan.com.au/show/fbi-new"}]
 
     def fallback_titles(ps: dict[str, Any]) -> list[dict[str, Any]]:
         fallback_urls.append(ps["title"])
-        if ps["title"] == "https://tv.apple.com/show/fbi":
+        if ps["title"] == "https://stan.com.au/show/fbi":
             raise RuntimeError("404 moved")
         return _episode_list({1: 5})
 
     track_calls.clear()
     row_fb = availability.probe_service_availability(
-        {"tag": "ATVP", "name": "Apple TV+"},
+        {"tag": "STAN", "name": "Stan"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=fallback_search,
@@ -1420,8 +1663,8 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         now=t_3d,
     )
     assert fallback_searches == ["FBI"]
-    assert fallback_urls == ["https://tv.apple.com/show/fbi", "https://tv.apple.com/show/fbi-new"]
-    assert row_fb["url"] == "https://tv.apple.com/show/fbi-new"
+    assert fallback_urls == ["https://stan.com.au/show/fbi", "https://stan.com.au/show/fbi-new"]
+    assert row_fb["url"] == "https://stan.com.au/show/fbi-new"
     # URL changed, so cached S1 quality is NOT reused even though episode count matches.
     assert track_calls == ["S01E05"]
 
@@ -1429,13 +1672,13 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     fallback_searches.clear()
     fallback_urls.clear()
     row_empty_fb = availability.probe_service_availability(
-        {"tag": "ATVP", "name": "Apple TV+"},
+        {"tag": "STAN", "name": "Stan"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=fallback_search,
         list_titles_fn=lambda ps: (
             fallback_urls.append(ps["title"])
-            or ([] if ps["title"] == "https://tv.apple.com/show/fbi" else _episode_list({1: 5}))
+            or ([] if ps["title"] == "https://stan.com.au/show/fbi" else _episode_list({1: 5}))
         ),
         list_tracks_fn=list_tracks_fn,
         title_key_fn=_simple_title_key,
@@ -1445,12 +1688,12 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         now=t_3d,
     )
     assert fallback_searches == ["FBI"]
-    assert row_empty_fb["url"] == "https://tv.apple.com/show/fbi-new"
+    assert row_empty_fb["url"] == "https://stan.com.au/show/fbi-new"
 
     # 5. Cached URL raising an auth error immediately returns needs_auth without calling search_fn.
     fallback_searches.clear()
     row_auth_fail = availability.probe_service_availability(
-        {"tag": "ATVP", "name": "Apple TV+"},
+        {"tag": "STAN", "name": "Stan"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=fallback_search,
@@ -1467,7 +1710,7 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
 
     # 6. Cached URL raising non-auth error + fallback search finding no match returns status="error" (not "not_found").
     row_transient_no_match = availability.probe_service_availability(
-        {"tag": "ATVP", "name": "Apple TV+"},
+        {"tag": "STAN", "name": "Stan"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=lambda tag, q: [],
@@ -1484,7 +1727,7 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
 
     # 7. Non-auth list_tracks error on a changed sample preserves prior quality for display but keeps it eligible for retry.
     row_track_err = availability.probe_service_availability(
-        {"tag": "ATVP", "name": "Apple TV+"},
+        {"tag": "STAN", "name": "Stan"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=search_fn,
@@ -1505,7 +1748,7 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     # Next delta refresh (still within 7d TTL and same S01E06) MUST retry list_tracks and clear quality_stale.
     track_calls.clear()
     row_track_recovered = availability.probe_service_availability(
-        {"tag": "ATVP", "name": "Apple TV+"},
+        {"tag": "STAN", "name": "Stan"},
         serie,
         ladder=FOUR_K_LADDER,
         search_fn=search_fn,
@@ -2092,6 +2335,10 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
             stripped["seasons"] = {
                 sk: {k: v for k, v in sv.items() if k != "quality_probed_at"} for sk, sv in row["seasons"].items()
             }
+            if row["service"] == "ATVP":
+                stripped.pop("display_service", None)
+                stripped.pop("catalog", None)
+                stripped.update(name="Apple TV+", label="2018 · Purchase")
             legacy_services.append(stripped)
         legacy_entry = {
             "checked": datetime.now(timezone.utc).isoformat(),
@@ -2103,14 +2350,19 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         web_mod.AVAILABILITY_CACHE.write_text(json.dumps({"349422": legacy_entry}), encoding="utf-8")
         web_mod._invalidate_json_cache(web_mod.AVAILABILITY_CACHE)
 
-        # Fresh legacy cache (with pre-#283 hash) hits cleanly with 0 network calls.
+        # Only Apple needs a new probe when migrating a fresh pre-split cache.
         fake.calls.clear()
         r_leg_hit = await client.get("/api/series/349422/availability")
         assert r_leg_hit.status == 200
-        assert (await r_leg_hit.json())["cached"] is True
-        assert _probe_call_count(fake) == 0
+        legacy_view = await r_leg_hit.json()
+        assert legacy_view["cached"] is False
+        apple = next(row for row in legacy_view["services"] if row["service"] == "ATVP")
+        assert (apple["name"], apple["display_service"], apple["catalog"]) == ("iTunes", "ITUNES", "itunes")
+        assert _calls_for_service(fake, "ATVP")
+        for other in ("STAN", "BINGE", "PMTP"):
+            assert _calls_for_service(fake, other) == []
 
-        # Targeted ?service=STAN on a matching pre-#283 legacy entry migrates untouched row signatures so next GET hits cache.
+        # A targeted probe must keep the migrated signatures for the other services.
         fake.calls.clear()
         r_leg_one = await client.get("/api/series/349422/availability?service=STAN")
         assert r_leg_one.status == 200 and (await r_leg_one.json())["cached"] is False
@@ -2184,7 +2436,8 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         )
         assert corrupt_cache.read_text(encoding="utf-8") == corrupt_text
 
-        # Stale legacy cache (>24h, <7d) delta-probes list_titles while reusing cached season quality (0 list_tracks!).
+        # A stale cache with a current signature rediscovers Apple's offers without repeating track calls.
+        legacy_entry["probe_signature"] = converged["probe_signature"]
         legacy_entry["checked"] = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
         web_mod.AVAILABILITY_CACHE.write_text(json.dumps({"349422": legacy_entry}), encoding="utf-8")
         web_mod._invalidate_json_cache(web_mod.AVAILABILITY_CACHE)
@@ -2196,7 +2449,7 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         call_kinds = [c[0] for c in fake.calls]
         assert "catalogue.list_titles" in call_kinds
         assert "catalogue.list_tracks" not in call_kinds
-        assert "catalogue.search" not in call_kinds
+        assert [args[0] for args, _ in fake.recorded("catalogue.search")] == ["ATVP"]
         migrated = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
         assert set(migrated["service_signatures"]) == {"ATVP", "BINGE", "PMTP", "STAN"}
         assert all(row.get("probed_at") for row in migrated["services"])

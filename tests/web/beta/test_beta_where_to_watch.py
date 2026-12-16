@@ -3,6 +3,7 @@
 from datetime import timedelta
 import re
 
+import pytest
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import NOW, PASTED_TITLE, assert_accessible, configured, on_screen, wait_until
@@ -171,6 +172,164 @@ def test_availability_loads_lists_services_refreshes_and_recovers_from_errors(do
     expect(avail.get_by_role("button", name="Add Stan")).to_be_visible()
 
 
+@pytest.mark.parametrize("both", [False, True], ids=["owned", "both"])
+def test_itunes_setup_and_episode_offers_share_one_apple_source(downstream, tmp_path, page, both):
+    server = _seed_fbi_install(downstream, tmp_path)
+    server.downloader.services = [s for s in MULTI_SERVICES if s["tag"] == "ATVP"]
+    offers = server.downloader.search_results["ATVP"]
+    offers[0]["catalog"] = "itunes"
+    if both:
+        offers.append({**offers[0], "catalog": None, "label": "2026", "entitlement": "Available"})
+    server.log_in(page)
+    page.goto(f"{server.url}/#/series/900002")
+    available = avail_region(page)
+    names = ["Apple TV+", "iTunes"] if both else ["iTunes"]
+    for name in names:
+        expect(available.get_by_role("img", name=name)).to_be_visible()
+        expect(available.get_by_role("button", name=f"Refresh {name}")).to_have_attribute("data-refresh-svc", "ATVP")
+    available.get_by_role("button", name="Add iTunes").click()
+    field = page.get_by_label("Series", exact=True)
+    field.fill("The Long Field")
+    page.get_by_role("button", name="Search", exact=True).click()
+    groups = page.locator("[data-results] fieldset")
+    expect(groups.locator("legend span:not(.service-logo)")).to_have_text(names)
+    assert_accessible(page)
+    for name in names:
+        group = page.get_by_role("group", name=name, exact=True)
+        expect(group.locator("legend .service-logo")).to_have_attribute("aria-hidden", "true")
+        group.get_by_role("radio").check()
+        expect(field).to_have_value(URLS["ATVP"])
+    page.get_by_role("button", name="Check Episodes").click()
+    expect(page.get_by_role("button", name="Start Managing")).to_be_visible()
+    expect(groups.last.get_by_role("radio")).to_be_checked()
+    expect(groups.locator("input:checked")).to_have_count(1)
+    page.get_by_role("button", name="Start Managing").click()
+    wait_until(lambda: (server.config()["series"].get(900002) or {}).get("service") == "ATVP")
+    assert server.config()["series"][900002]["title"] == URLS["ATVP"]
+    head = page.locator('[data-season-toggle="1"]')
+    for area in (page.locator(".hero"), head):
+        expect(area.locator(".service-logo")).to_have_count(len(names))
+        for name in names:
+            expect(area.get_by_role("img", name=name)).to_be_visible()
+    page.get_by_role("link", name="All Episodes").click()
+    offers = page.locator(".qavail").first
+    for name in names:
+        expect(offers.get_by_role("img", name=name)).to_be_visible()
+    expect(offers.locator(".service-logo")).to_have_count(len(names))
+
+
+def test_split_apple_offers_scope_itunes_coverage_and_upgrade_pill(downstream, tmp_path, page):
+    cfg = configured(tmp_path)
+    cfg["settings"]["quality_ladder"] = "4K, then 1080p"
+    server = downstream(cfg)
+    server.log_in(page)
+    availability_payload = {
+        "tvdb_id": 900001,
+        "title": "Harbor Lights",
+        "checked": NOW.isoformat(),
+        "cached": True,
+        "configured_services": ["ATVP"],
+        "services": [
+            {
+                "service": "ATVP",
+                "display_service": "ATVP",
+                "name": "Apple TV+",
+                "status": "found",
+                "configured": True,
+                "url": "https://tv.apple.com/show/harbor-lights",
+                "error": "",
+                "seasons": {
+                    "1": {
+                        "episodes": 3,
+                        "sample_episode": "S01E01",
+                        "episode_titles": ["Episode 1", "Episode 2", "Episode 3"],
+                        "quality": {"video": "2160p HEVC DV", "audio": "DD+ 5.1", "height": 2160, "step": 1},
+                    }
+                },
+            },
+            {
+                "service": "ATVP",
+                "display_service": "ITUNES",
+                "catalog": "itunes",
+                "name": "iTunes",
+                "status": "found",
+                "configured": True,
+                "url": "https://tv.apple.com/show/harbor-lights",
+                "error": "",
+                "seasons": {
+                    "1": {
+                        "episodes": 1,
+                        "sample_episode": "S01E01",
+                        "episode_titles": ["Episode 1"],
+                        "quality": {"video": "1080p AVC SDR", "audio": "DD+ 5.1", "height": 1080, "step": 2},
+                    }
+                },
+            },
+        ],
+        "winners": {},
+        "configured_winners": {
+            "1": {
+                "service": "ATVP",
+                "display_service": "ATVP",
+                "name": "Apple TV+",
+                "url": "https://tv.apple.com/show/harbor-lights",
+                "episodes": 3,
+                "video": "2160p HEVC DV",
+                "audio": "DD+ 5.1",
+                "step": 1,
+                "reason": "Higher quality (2160p HEVC DV)",
+                "alternatives": [],
+            }
+        },
+    }
+    upgrades_payload = {
+        "items": [
+            {
+                "episodeId": 1001,
+                "tvdbId": 900001,
+                "series": "Harbor Lights",
+                "ladder": "4K, then 1080p",
+                "sxxeyy": "S01E01",
+                "title": "Episode 1",
+                "file": "720p H.264",
+                "fileStep": 3,
+                "better": "2160p HEVC DV",
+                "betterStep": 1,
+                "episodeFileId": 1501,
+                "service": "ATVP",
+                "upgrade_reason": "quality",
+            }
+        ]
+    }
+    page.route(
+        re.compile(r"/api/series/900001/availability"),
+        lambda route: route.fulfill(json=availability_payload),
+    )
+    page.route(
+        re.compile(r"/api/upgrades(\?|$)"),
+        lambda route: route.fulfill(json=upgrades_payload),
+    )
+    page.goto(f"{server.url}/#/series/900001")
+    page.get_by_role("link", name="All Episodes").click()
+
+    ep1 = page.locator("label", has_text="Episode 1").first.locator(".qavail")
+    expect(ep1.get_by_role("img", name="Apple TV+")).to_be_visible()
+    expect(ep1.get_by_role("img", name="iTunes")).to_be_visible()
+    expect(ep1.locator(".service-logo")).to_have_count(2)
+    expect(ep1.get_by_text("Upgrade to 2160p")).to_have_count(1)
+    expect(ep1.locator(".offer", has=page.get_by_role("img", name="Apple TV+"))).to_contain_text("Upgrade to 2160p")
+    itunes_offer = ep1.locator(".offer", has=page.get_by_role("img", name="iTunes"))
+    expect(itunes_offer).to_contain_text("1080p")
+    expect(itunes_offer).not_to_contain_text("Upgrade")
+
+    ep2 = page.locator("label", has_text="Episode 2").first.locator(".qavail")
+    expect(ep2.get_by_role("img", name="Apple TV+")).to_be_visible()
+    expect(ep2).to_contain_text("2160p")
+    expect(ep2.locator(".service-logo")).to_have_count(1)
+    expect(ep2.get_by_role("img", name="iTunes")).to_have_count(0)
+    assert_accessible(page)
+
+
 def test_availability_shows_needs_auth_error_and_empty_states(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
@@ -231,19 +390,19 @@ def test_multi_service_setup_live_season_plan_reorder_and_detail_pills(downstrea
     # Initial Season Plan reflects Ryan's FBI scenario: Stan 4K beats 1080p, ATVP > PMTP > Binge on 1080p
     plan = plan_region(screen)
     expect(plan.get_by_text("Seasons 1–6: Stan · 2160p H.265 Dolby Vision")).to_be_visible()
-    expect(plan.get_by_text("Season 7: Apple TV+ · 1080p H.264 SDR")).to_be_visible()
+    expect(plan.get_by_text("Season 7: iTunes · 1080p H.264 SDR")).to_be_visible()
     expect(plan.get_by_text("Season 8: Paramount+ · 1080p H.264 SDR")).to_be_visible()
     expect(plan.get_by_text("Season 9: Binge · 1080p H.264 SDR")).to_be_visible()
 
     # Attach Stan, Apple TV+, Paramount+, and Binge
     avail.get_by_role("button", name="Add Stan").click()
     expect(screen.get_by_label("Series", exact=True)).to_have_value(URLS["STAN"])
-    avail.get_by_role("button", name="Add Apple TV+").click()
+    avail.get_by_role("button", name="Add iTunes").click()
     avail.get_by_role("button", name="Add Paramount+").click()
     avail.get_by_role("button", name="Add Binge").click()
 
     expect(avail.get_by_role("button", name="Added Stan")).to_have_attribute("aria-pressed", "true")
-    expect(avail.get_by_role("button", name="Added Apple TV+")).to_have_attribute("aria-pressed", "true")
+    expect(avail.get_by_role("button", name="Added iTunes")).to_have_attribute("aria-pressed", "true")
 
     # Priority Order lists attached services in global priority order (ATVP, PMTP, BINGE, STAN)
     prio = prio_region(screen)

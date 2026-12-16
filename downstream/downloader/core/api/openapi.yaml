@@ -237,6 +237,9 @@ paths:
                         channel:
                           type: string
                           description: Optional partner channel carrying the title
+                        catalog:
+                          type: string
+                          description: Catalog within the service, such as itunes for purchases on ATVP
                   count:
                     type: integer
                     description: Number of results returned

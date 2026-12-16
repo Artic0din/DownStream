@@ -45,7 +45,7 @@
 .s-panel .eps { gap: var(--s3); } .s-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--s2); }
 .qpill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: var(--control-2); color: var(--label-2); font: 600 var(--t-cap)/1.3 var(--font); }
 .qpill.muted { font-weight: 500; background: color-mix(in oklch, var(--control-2) 60%, transparent); }
-.service-logos, .season-quality, [data-sq], .qavail, .offer { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.service-logos, .season-quality, [data-sq], .qavail, .offer, .res-h { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .service-logo { display: inline-grid; place-items: center; flex: none; width: 26px; aspect-ratio: 1; border-radius: 23%; overflow: hidden;
   background: var(--control-2); box-shadow: inset 0 0 0 0.5px var(--sep); font: 700 9px/1 var(--font); color: var(--label); }
 .service-logo img { display: block; width: 100%; height: 100%; object-fit: contain; }
@@ -62,7 +62,7 @@
 [data-sq] { gap: var(--s2); }
 .qavail { gap: 5px 10px; font: 600 var(--t-cap)/1.3 var(--font); color: var(--label); }
 .offer { flex-wrap: nowrap; min-width: 0; }
-.offer .service-logo { width: 22px; font-size: 8px; }
+.offer .service-logo, .res-h .service-logo { width: 22px; font-size: 8px; }
 .ep .qmeta, .ep .qavail { margin-top: 5px; }
 .qmeta { display: block; font-size: var(--t-cap); color: var(--label-2); }
 .qmeta strong { font-weight: 600; }

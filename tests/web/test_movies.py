@@ -310,6 +310,82 @@ def on_services(fake, offers: dict[str, list[dict]]) -> None:
         fake.catalogue.tracks[(tag, f"{tag}-603")] = {"video": videos, "audio": [], "subtitles": []}
 
 
+@pytest.mark.parametrize("catalogs", [("itunes",), ("subscription",), ("subscription", "itunes")])
+def test_apple_catalogs_probe_their_own_movie_and_quality(env, catalogs):
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"ATVP": []})
+    results = fake.catalogue.search_results[("ATVP", "The Matrix")]
+    results[:] = [{**results[0], "catalog": c if c == "itunes" else None} for c in reversed(catalogs)]
+
+    def tracks(tag, title, *, options, **kwargs):
+        return TrackList(
+            raw={"video": [video(2160 if options["service_params"]["catalog"] == "subscription" else 1080)]}
+        )
+
+    fake.on_call("catalogue.list_tracks", tracks)
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.searched == ("ATVP",)
+    assert len(fake.recorded("catalogue.search")) == 1
+    for method in ("list_titles", "list_tracks"):
+        assert [kw["options"]["service_params"]["catalog"] for _, kw in fake.recorded(f"catalogue.{method}")] == list(
+            catalogs
+        )
+    matches = report.to_public()["matches"]
+    assert [(m["service"], m["title"], m["catalog"], m.get("display_service"), m["height"]) for m in matches] == [
+        ("ATVP", "ATVP-603", c, "ITUNES" if c == "itunes" else None, 1080 if c == "itunes" else 2160) for c in catalogs
+    ]
+    for candidate in report.matches:
+        assert candidate.rank_for({"ITUNES": 0, "ATVP": 1}, has_ladder=False) == candidate.rank_for(
+            {"BB": 0, "ATVP": 1}, has_ladder=False
+        )
+
+
+def test_second_apple_catalog_timeout_preserves_first_judged_match(env):
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"ATVP": []})
+    results = fake.catalogue.search_results[("ATVP", "The Matrix")]
+    results[:] = [results[0], {**results[0], "catalog": "itunes"}]
+
+    def tracks(tag, title, *, options, **kwargs):
+        if options["service_params"]["catalog"] == "itunes":
+            raise TimeoutError("No answer within 10 s")
+        return TrackList(raw={"video": [video(2160)]})
+
+    fake.on_call("catalogue.list_tracks", tracks)
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
+    assert report.failures == ()
+    assert [(m.catalog, m.display_service, m.height, m.track_error) for m in report.matches] == [
+        ("subscription", "", 2160, ""),
+        ("itunes", "ITUNES", 0, "No answer within 10 s"),
+    ]
+
+
+def test_old_movie_matches_without_an_apple_catalog_need_a_fresh_search(env):
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"ATVP": [video(1080)]})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX).to_public()
+    assert movies.last_search({"search": report}, {}, {}, MATRIX)
+    del report["matches"][0]["catalog"]
+    assert movies.last_search({"search": report}, {}, {}, MATRIX) is None
+
+
+@responses.activate
+@pytest.mark.parametrize("picked", [None, "subscription", "itunes"])
+def test_movie_download_pins_the_selected_or_best_catalog(env, monkeypatch, picked):
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"ATVP": [video(1080)]})
+    results = fake.catalogue.search_results[("ATVP", "The Matrix")]
+    results.append({**results[0], "catalog": "itunes"})
+    set_config(sync, movies={603: {"service_options": {"--catalog": "itunes", "--client": "web"}}})
+    radarr_list([{**MATRIX, "hasFile": False}])
+    sent = sent_by(movies, monkeypatch)
+    selection = {"service": "ATVP", "title": "ATVP-603", "catalog": picked} if picked else {}
+    movies.download_now(603, sync.COORDINATOR, **selection)
+    expected = picked or "subscription"
+    assert sent[0].runtime_options()["service_options"] == {"--catalog": expected, "--client": "web"}
+    assert fake.recorded("catalogue.list_tracks")[-1][1]["options"]["service_params"]["catalog"] == expected
+
+
 def test_the_matches_are_ranked_by_the_ladders_steps_before_their_picture(env):
     sync, movies, _, fake, _ = env
     set_config(sync, quality_ladders=[LADDER], settings={"quality_ladder": "4K first"})
@@ -1442,7 +1518,7 @@ def test_two_services_picked_at_once_for_a_movie_start_one_download(env, monkeyp
     both, release = threading.Barrier(2, timeout=5), threading.Event()
     build = movies.movie_request
     monkeypatch.setattr(
-        movies, "movie_request", lambda *a: both.wait() is None or build(*a)
+        movies, "movie_request", lambda *a, **kw: both.wait() is None or build(*a, **kw)
     )  # both past the first look
     fake.on_call(
         "jobs.get", lambda *a, **kw: {"status": "downloading"} if not release.is_set() else {"status": "failed"}
@@ -1589,6 +1665,10 @@ def test_a_movie_is_searched_then_downloaded_from_the_match_picked_through_the_p
             (await browser.post("/api/movies/603/download", headers=PAGE, json=body)).status
             for body in (
                 {"service": "NOPE"},
+                {"service": "AA", "catalog": "itunes"},
+                {"catalog": "subscription"},
+                {"service": "ATVP", "catalog": "other"},
+                {"service": "ATVP", "catalog": ["itunes"]},
                 {"service": "AA", "title": "-x"},
                 {"service": "AA", "title": "https://user:secret@host/x"},
                 {"title": "AA-603"},
@@ -1610,7 +1690,7 @@ def test_a_movie_is_searched_then_downloaded_from_the_match_picked_through_the_p
         ("BB", "BB-603", "1080p HEVC SDR"),
     ]
     assert not [w for w in ("hunter2", "options", KEY) if w in json.dumps([found, listed])]
-    assert bad == [400] * 5 and good == [200] * 3
+    assert bad == [400] * 9 and good == [200] * 3
     assert [r.service for r in sent] == ["BB", "AA", "AA"]  # the one picked, then the best twice
     assert unknown == (409, "Radarr has no movie with TMDB id 604")
 
@@ -1996,7 +2076,7 @@ def test_search_invalid_input_retry_rebounds_to_remaining_deadline(env, monkeypa
     fake.on_call("catalogue.list_tracks", slow_reject)
 
     # First list_tracks gets 10s budget, consumes 6s -> unfiltered retry must get remaining 4s, not another 10s.
-    match = movies.search_service("AMZN", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR, deadline=110.0)
+    [match] = movies.search_service("AMZN", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR, deadline=110.0)
     assert match is not None and match.track_error == ""
     assert recorded_timeouts[-2:] == [10.0, 4.0]
 
@@ -2143,7 +2223,7 @@ def test_worker_routed_service_without_search_is_skipped_without_calling_search(
     fake.catalogue.services = [{"tag": "REM", "has_search": False}]
     set_config(sync, service_defaults={"REM": {"backend": "worker-a"}})
     monkeypatch.setattr(sync, "resolve_worker", lambda *a, **kw: ("worker-a", fake.sync()))
-    assert movies.search_service("REM", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR) is None
+    assert movies.search_service("REM", {}, MATRIX, sync.read_file(), None, sync.COORDINATOR) == []
     assert fake.recorded("catalogue.search") == []
 
 

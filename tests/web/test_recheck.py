@@ -165,7 +165,7 @@ def test_partial_tv_selected_services_retry_errors_and_preserve_unselected_age()
     assert [s["tag"] for s in plan(entry, full=True).to_probe] == selected
     stale = {**rows[0], "seasons": {"1": {"quality_stale": True, "quality": {"height": 1080}}}}
     retry = plan({**entry, "services": [stale]})
-    assert retry.cached_rows_for_delta["AA"] == stale
+    assert retry.cached_rows_for_delta["AA"] == [stale]
     assert not retry.force_tracks_by_service["AA"]
     merged = availability.merge_availability_cache_entry(
         entry,

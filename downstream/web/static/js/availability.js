@@ -1,9 +1,11 @@
 import { esc, img, svc } from 'app';
 
-export function serviceLogo(tag, description = '') {
+export function serviceLogo(tag, description = '', decorative = false) {
   const name = svc(tag), key = tag.toUpperCase(), title = [name, description].filter(Boolean).join(' · ');
-  return `<span class="service-logo" role="img" aria-label="${esc(name)}" title="${esc(title)}" data-tag="${esc(key.slice(0, 4))}"${description
-    ? ` aria-description="${esc(description)}"` : ''}>${/^[A-Z0-9_-]{1,32}$/.test(key) ? img(`/services/${key}.png`, name, 'aria-hidden="true"') : ''}</span>`;
+  const attrs = decorative ? 'aria-hidden="true"' : `role="img" aria-label="${esc(name)}" title="${esc(title)}"${
+    description ? ` aria-description="${esc(description)}"` : ''}`;
+  return `<span class="service-logo" ${attrs} data-tag="${esc(key.slice(0, 4))}">${
+    /^[A-Z0-9_-]{1,32}$/.test(key) ? img(`/services/${key}.png`, name, 'aria-hidden="true"') : ''}</span>`;
 }
 document.addEventListener('error', e => {
   if (e.target.matches?.('.service-logo img')) e.target.hidden = true;
@@ -58,7 +60,16 @@ function uniqueTitles(values, title) {
 }
 
 export function seriesAvailability(u, eps, probe, cached, upgrades) {
-  const services = new Set(), seasons = new Map(), episodes = new Map();
+  const services = new Set(), seasons = new Map(), episodes = new Map(), catalogEps = new Map();
+  const found = (cached?.services || []).filter(r => r.status === 'found');
+  const catalogs = (tag, n, epId) => {
+    const rows = found.filter(r => r.service === tag);
+    const seasonRows = rows.filter(r => r.seasons?.[n]);
+    const tags = (seasonRows.length ? seasonRows : rows.length === 1 ? rows : []).map(r => r.display_service || tag);
+    const matched = epId != null && seasonRows.length > 1
+      ? tags.filter(t => !catalogEps.has(`${n}:${t}`) || catalogEps.get(`${n}:${t}`).has(epId)) : [];
+    return matched.length ? matched : tags.length ? tags : [tag];
+  };
   const configs = u.sources?.length ? u.sources : [u];
   const sources = Object.entries(probe?.sources || {}).map(([key, listing]) => {
     const tag = listing.service || key.split(':')[0];
@@ -70,20 +81,25 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
     return seasons.get(n);
   };
   const localTitles = new Map();
+  const matchEpisodes = (n, titles) => {
+    if (!titles?.length) return [];
+    if (!localTitles.has(n)) localTitles.set(n, uniqueTitles((eps || []).filter(e => e.seasonNumber === n), e => e.title));
+    return [...uniqueTitles(titles, t => t)].map(([key, title]) => title && localTitles.get(n).get(key)).filter(Boolean);
+  };
   const addSeason = (n, tag, sample, titles) => {
     if (!tag) return;
     const entry = season(n);
     services.add(tag);
     entry.services.add(tag);
     if (sample && qualityText(sample)) entry.samples.set(tag, sample);
-    if (!titles?.length) return;
-    if (!localTitles.has(n)) localTitles.set(n, uniqueTitles((eps || []).filter(e => e.seasonNumber === n), e => e.title));
-    for (const [key, title] of uniqueTitles(titles, t => t)) {
-      const ep = title && localTitles.get(n).get(key);
-      if (!ep) continue;
+    for (const ep of matchEpisodes(n, titles)) {
       if (!entry.byEpisodeId.has(ep.id)) entry.byEpisodeId.set(ep.id, new Set());
       entry.byEpisodeId.get(ep.id).add(tag);
     }
+  };
+  const addSource = (n, tag, sample, titles) => {
+    const list = catalogs(tag, n), one = list.length === 1;
+    for (const d of list) addSeason(n, d, sample && (one || !season(n).samples.has(d)) ? sample : null, one ? titles : null);
   };
   const failed = (listing, config, n) => listing?.error || listing?.pages?.[n]?.error
     || (config.season_pages?.[n]?.url && !Object.hasOwn(listing?.pages?.[n] || {}, 'count'));
@@ -97,23 +113,24 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
     || Object.entries(listing?.available || {}).some(([id, match]) => seasonBySonarrId.get(id) === n && accepts(listing, config, n, id, match)));
   for (const { config, listing } of attached) {
     for (const [key, page] of Object.entries(listing?.pages || {})) {
-      if (page.count > 0 && !failed(listing, config, key)) addSeason(+key, pageTag(config, key));
+      if (page.count > 0 && !failed(listing, config, key)) addSource(+key, pageTag(config, key));
     }
   }
-  for (const row of cached?.services || []) {
-    if (row.status !== 'found') continue;
-    if (!Object.keys(row.seasons || {}).length) services.add(row.service);
+  for (const row of found) {
+    const display = row.display_service || row.service;
+    if (!Object.keys(row.seasons || {}).length) services.add(display);
     for (const [key, info] of Object.entries(row.seasons || {})) {
       const n = +key, tag = row.service;
       const matching = attached.filter(x => x.config.service === tag || pageTag(x.config, n) === tag);
       if (matching.length && !matching.some(x => listsSeason(x.listing, x.config, n) && pageTag(x.config, n) === tag)) continue;
+      if (info.episode_titles?.length) catalogEps.set(`${n}:${display}`, new Set(matchEpisodes(n, info.episode_titles).map(ep => ep.id)));
       const titles = matching.length || configs.some(x => x.service === tag) ? null : info.episode_titles;
-      addSeason(n, tag, info.quality && { ...info.quality, episode: info.sample_episode }, titles);
+      addSeason(n, display, info.quality && { ...info.quality, episode: info.sample_episode }, titles);
     }
   }
   for (const [key, other] of Object.entries(probe?.elsewhere || {})) {
-    addSeason(+key, other.service);
-    for (const [tag, titles] of Object.entries(other.episode_titles || {})) addSeason(+key, tag, null, titles);
+    addSource(+key, other.service);
+    for (const [tag, titles] of Object.entries(other.episode_titles || {})) addSource(+key, tag, null, titles);
   }
   for (const [key, q] of Object.entries(probe?.qualities || {})) {
     const n = +key, winner = q.service || pageTag(u, n);
@@ -121,19 +138,22 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
     for (const [tag, sample] of Object.entries(samples)) {
       const matching = sources.filter(x => x.config.service === tag);
       if (matching.length) {
-        for (const { config, listing } of matching) if (listsSeason(listing, config, n)) addSeason(n, pageTag(config, n), sample);
-      } else if (listsSeason(probe, u, n)) addSeason(n, tag, sample);
+        for (const { config, listing } of matching) if (listsSeason(listing, config, n)) addSource(n, pageTag(config, n), sample);
+      } else if (listsSeason(probe, u, n)) addSource(n, tag, sample);
     }
   }
   const byId = new Map(upgrades.map(item => [item.episodeId, item]));
   for (const e of eps || []) {
     const n = e.seasonNumber, entry = season(n), offers = new Map(), item = byId.get(e.id);
     const upgrade = e.hasFile && item && (!item.episodeFileId || !e.episodeFileId || e.episodeFileId === item.episodeFileId) ? item : null;
-    const add = (tag, confirmed) => {
+    const addOffer = (service, confirmed, change) => {
+      addSeason(n, service);
+      const sample = entry.samples.get(service), res = Math.max(height(confirmed), height(sample));
+      offers.set(service, { service, change, resolution: res ? `${res}p` : '', sample: confirmed && height(confirmed) >= height(sample) ? null : sample });
+    };
+    const add = tag => {
       if (!tag) return;
-      addSeason(n, tag);
-      const sample = entry.samples.get(tag), res = Math.max(height(confirmed), height(sample));
-      offers.set(tag, { service: tag, resolution: res ? `${res}p` : '', sample: confirmed && height(confirmed) >= height(sample) ? null : sample });
+      for (const service of catalogs(tag, n, e.id)) addOffer(service);
     };
     const addSonarrMatch = (listing, config, match = listing.available?.[e.id]) => {
       if (!failed(listing, config, n) && accepts(listing, config, n, e.id, match)) add(pageTag(config, n));
@@ -146,16 +166,20 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
       if (!matching.length) addSonarrMatch(probe, configs.find(x => x.service === tag) || { service: tag });
       else if (matching.length === 1 && accepts(probe, u, n, e.id, merged)) addSonarrMatch(matching[0].listing, matching[0].config, merged);
     }
-    for (const tag of entry.byEpisodeId.get(e.id) || []) add(tag);
+    for (const tag of entry.byEpisodeId.get(e.id) || []) addOffer(tag);
     if (upgrade) {
-      const tag = upgrade.service || pageTag(u, n);
-      add(tag, { video: upgrade.better });
-      if (tag && !upgrade.running) offers.get(tag).change = upgradeChange(upgrade);
+      const tag = upgrade.service || pageTag(u, n), list = tag ? catalogs(tag, n, e.id) : [];
+      const up = { video: upgrade.better }, w = cached?.configured_winners?.[n], wd = w?.service === tag && (w.display_service || w.service);
+      const target = list.find(s => s === upgrade.display_service)
+        || (wd && list.includes(wd) && height(entry.samples.get(wd)) >= height(up) && wd)
+        || (height(up) && list.find(s => height(entry.samples.get(s)) >= height(up))) || list[0];
+      if (target) addOffer(target, up, !upgrade.running && upgradeChange(upgrade));
     }
     episodes.set(e.id, { services: [...offers.values()], upgrade });
   }
   for (const [n, entry] of seasons) {
-    const winner = probe?.qualities?.[n]?.service || cached?.configured_winners?.[n]?.service || pageTag(u, n);
+    const w = cached?.configured_winners?.[n];
+    const [winner] = catalogs(probe?.qualities?.[n]?.service || w?.display_service || w?.service || pageTag(u, n), n);
     entry.winner = entry.samples.has(winner) ? winner : [...entry.samples].sort((a, b) => height(b[1]) - height(a[1]))[0]?.[0];
   }
   return { services, seasons, episodes };

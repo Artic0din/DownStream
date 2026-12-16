@@ -267,6 +267,35 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     expect(best).to_be_visible()
 
 
+@pytest.mark.parametrize(("both", "catalog"), [(False, "itunes"), (True, "itunes"), (True, "subscription")])
+def test_itunes_movie_uses_the_apple_adapter_for_downloads(downstream, tmp_path, page, both, catalog):
+    server = shelf(downstream, tmp_path, page)
+    hit = {"id": FILM_PAGES["ATVP"], "title": FILM["title"], "type": "movie"}
+    server.downloader.search_results["ATVP"] = [{**hit, "catalog": "itunes"}]
+    if both:
+        server.downloader.search_results["ATVP"].append(hit)
+    movie_page(server, page)
+    found = search_services(page)
+    hero = page.locator(".hero .service-logos")
+    labels = ["Apple TV+", "iTunes"] if both else ["iTunes"]
+    for index, name in enumerate(labels):
+        expect(hero.get_by_role("img").nth(index)).to_have_attribute("aria-label", name)
+        row = found.get_by_role("listitem").nth(index)
+        expect(row.get_by_text(name, exact=True)).to_be_visible()
+        expect(row.get_by_role("img", name=name)).to_be_visible()
+    expect(hero.locator('img[alt="iTunes"]')).to_have_attribute("src", "/services/ITUNES.png")
+    expect(hero.locator('img[alt="iTunes"]')).to_have_js_property("naturalWidth", 100)
+    if not both:
+        expect(found.get_by_role("img", name="Apple TV+")).to_have_count(0)
+        page.goto(f"{server.url}/#/movies")
+        page.get_by_role("link", name="The Long Harbor, 2021, Missing · iTunes · 2160p").click()
+    with page.expect_request(f"**/api/movies/{FILM['tmdbId']}/download") as sent:
+        name = "iTunes" if catalog == "itunes" else "Apple TV+"
+        found.get_by_role("button", name=f"Download from {name}").click()
+    assert sent.value.post_data_json == {"service": "ATVP", "title": FILM_PAGES["ATVP"], "catalog": catalog}
+    wait_until(lambda: started(server) == ["ATVP"])
+
+
 def test_the_movies_ladder_decides_the_best_and_a_match_outside_it_cannot_be_downloaded(
     downstream, tmp_path, page: Page
 ):
@@ -434,7 +463,16 @@ def test_a_failed_import_whose_file_waits_offers_a_retry(downstream, tmp_path, p
     failed = {"why": "Radarr's import failed: Permission denied", "at": 1}
     cached = {
         "searched": ["ATVP"],
-        "matches": [{"service": "ATVP", "title": FILM_PAGES["ATVP"], "ladder_fit": True, "audio": [], "subtitles": []}],
+        "matches": [
+            {
+                "service": "ATVP",
+                "catalog": "subscription",
+                "title": FILM_PAGES["ATVP"],
+                "ladder_fit": True,
+                "audio": [],
+                "subtitles": [],
+            }
+        ],
         "failures": [],
         "ladder_name": "",
         "searched_at": 1,

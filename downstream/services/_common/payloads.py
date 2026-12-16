@@ -276,6 +276,7 @@ def make_search_result(
     image: object = None,
     entitlement: object = None,
     channel: object = None,
+    catalog: object = None,
 ) -> _T:
     """Build a ``SearchResult``, omitting optional fields unsupported by the runtime."""
     supported = _supported_search_kwargs(cls)
@@ -286,6 +287,8 @@ def make_search_result(
         extra["entitlement"] = _optional_trimmed_string(entitlement)
     if "channel" in supported:
         extra["channel"] = _optional_trimmed_string(channel)
+    if "catalog" in supported:
+        extra["catalog"] = _optional_trimmed_string(catalog)
     return cls(
         id_=id_,
         title=title,

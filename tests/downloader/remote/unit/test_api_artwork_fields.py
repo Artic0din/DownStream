@@ -77,6 +77,11 @@ def _stub_search_service(monkeypatch: pytest.MonkeyPatch, results: list[SearchRe
     _stub_launch(monkeypatch, _FakeSearchService(results))
 
 
+def test_search_catalog_must_be_a_string() -> None:
+    with pytest.raises(TypeError, match="catalog"):
+        SearchResult("1", "Film", catalog=42)
+
+
 async def test_search_result_with_image_serializes_in_api_search(monkeypatch: pytest.MonkeyPatch) -> None:
     poster = "https://example.com/poster.jpg"
     sr = SearchResult(
@@ -88,6 +93,7 @@ async def test_search_result_with_image_serializes_in_api_search(monkeypatch: py
         image=poster,
         entitlement="Episodes available",
         channel="Partner Channel",
+        catalog="itunes",
     )
     assert sr.image == poster
     assert sr.to_dict() == {
@@ -99,6 +105,7 @@ async def test_search_result_with_image_serializes_in_api_search(monkeypatch: py
         "image": poster,
         "entitlement": "Episodes available",
         "channel": "Partner Channel",
+        "catalog": "itunes",
     }
 
     _stub_search_service(monkeypatch, [sr])
@@ -156,6 +163,7 @@ def test_remote_service_search_forwards_image() -> None:
                         "image": "https://example.com/art.jpg",
                         "entitlement": "Available",
                         "channel": "Partner Channel",
+                        "catalog": "itunes",
                     },
                     {"id": "t2", "title": "Without Art", "entitlement": 42, "channel": None},
                 ]
@@ -175,6 +183,8 @@ def test_remote_service_search_forwards_image() -> None:
     assert results[0].to_dict()["image"] == "https://example.com/art.jpg"
     assert results[0].to_dict()["entitlement"] == "Available"
     assert results[0].to_dict()["channel"] == "Partner Channel"
+    assert results[0].catalog == "itunes"
+    assert "catalog" not in results[1].to_dict()
     assert "entitlement" not in results[1].to_dict()
     assert "channel" not in results[1].to_dict()
     assert "image" not in results[1].to_dict()

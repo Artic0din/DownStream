@@ -7751,6 +7751,12 @@ def test_a_series_is_found_by_name_on_its_service(tmp_path, monkeypatch):
             },
             {"title": "no id"},
         ]
+        if service == "ATVP":
+            results = [
+                {"id": "1", "title": "Show", "catalog": "itunes"},
+                {"id": "2", "title": "Show", "label": "2018 · Purchase"},
+                {"id": "3", "title": "Show", "catalog": "subscription", "label": "Purchase"},
+            ]
         return SearchResult(results=results, count=len(results))
 
     fake = FakeEngine(config=EngineConfig(dl={}))
@@ -7773,9 +7779,11 @@ def test_a_series_is_found_by_name_on_its_service(tmp_path, monkeypatch):
                 await find({"service": "TF1", "options": {"--profile": "alt"}}),
                 await find({"service": "NF"}),
                 await find({"service": "TF1"}, ""),
+                await find({"service": "ATVP"}),
             ]
 
-    found, unsupported, empty = asyncio.run(go())
+    found, unsupported, empty, apple = asyncio.run(go())
+    assert [r.get("display_service") for r in apple[1]["results"]] == ["ITUNES", "ITUNES", None]
     assert found[0] == 200 and found[1]["results"] == [
         {
             "id": "123",
