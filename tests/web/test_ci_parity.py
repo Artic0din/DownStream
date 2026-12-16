@@ -32,23 +32,25 @@ def _job_uv_commands(steps: list[dict]) -> list[str]:
 
 
 def test_github_jobs_use_one_pinned_uv_version(github_jobs):
-    versions = {
-        step["with"]["version"]
-        for job in github_jobs.values()
-        for step in job.get("steps", [])
-        if step.get("uses", "").startswith("astral-sh/setup-uv@")
-    }
+    versions = set()
+    for name, job in github_jobs.items():
+        steps = job.get("steps", [])
+        setups = [step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@")]
+        if setups or _job_uv_commands(steps):
+            assert len(setups) == 1, f"{name} must have exactly one setup-uv step"
+            versions.add(setups[0]["with"]["version"])
     assert len(versions) == 1
     assert re.fullmatch(r"\d+\.\d+\.\d+", next(iter(versions)))
 
 
 def test_github_checkout_is_pinned_to_one_commit(github_jobs):
-    pins = {
-        step["uses"]
-        for job in github_jobs.values()
-        for step in job.get("steps", [])
-        if step.get("uses", "").startswith("actions/checkout@")
-    }
+    pins = set()
+    for name, job in github_jobs.items():
+        if "steps" not in job:
+            continue
+        checkouts = [step["uses"] for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
+        assert len(checkouts) == 1, f"{name} must have exactly one checkout step"
+        pins.add(checkouts[0])
     assert len(pins) == 1
     assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", next(iter(pins)))
 
