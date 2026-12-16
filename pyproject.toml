@@ -26,6 +26,7 @@ dependencies = [
     "lxml>=6.1.0,<7",
     "mediaexport @ git+https://github.com/unshackle-dl/mediaexport@0ed846cb4d40d514c3b9f55e1814ea2f3090b884",
     "mutagen>=1.47.0,<2",
+    "orjson>=3.11.5,<4",
     "platformdirs>=4.4,<5",
     "protobuf>=4.25.3,<7",
     "py-vapid>=1.9",

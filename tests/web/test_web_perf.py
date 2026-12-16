@@ -1710,3 +1710,54 @@ def test_recheck_status_starts_both_libraries_before_waiting_for_either(tmp_path
     result = json.loads(asyncio.run(web.recheck_status(SimpleNamespace(query={"services": "1"}))).text)
     assert result["tv"]["services"] == ["tv"]
     assert result["movies"]["services"] == ["movies"]
+
+
+def test_run_response_refreshes_on_queue_active_retry_and_disk_changes(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    coord = web.COORDINATOR
+    coord.runs_dir().mkdir()
+    path = coord.runs_dir() / "one.json"
+    web.write_atomic(path, '{"id":"one","episodeId":1}')
+    request = SimpleNamespace(query={})
+
+    def history():
+        return asyncio.run(web.runs(request)).body
+
+    first = history()
+    assert history() is first
+    assert json.loads(first)[0]["outcome"] == "interrupted"
+    coord.active_runs.add("one")
+    assert json.loads(history())[0]["outcome"] == "running"
+    coord.waiting["two"] = {"id": "two", "paused": False}
+    assert json.loads(history())[0]["paused"] is False
+    coord.waiting["two"]["paused"] = True
+    assert json.loads(history())[0]["paused"] is True
+    web.write_atomic(web._deferred_file(coord), '[{"episode":1,"at":123}]')
+    assert json.loads(history())[1]["retry_at"] == 123
+    web.write_atomic(path, '{"id":"one","ended":"now","outcome":"failed"}')
+    assert json.loads(history())[1]["outcome"] == "failed"
+
+
+def test_config_response_and_used_services_refresh_with_inputs(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    entries = [{"tag": "NF"}]
+
+    async def catalogue(request):
+        return entries
+
+    monkeypatch.setattr(web, "_async_all_services", catalogue)
+
+    def saved():
+        return asyncio.run(web.saved_config(SimpleNamespace())).body
+
+    web.write_config({"series": {1: {"service": "NF", "title": "one"}}})
+    first = saved()
+    assert saved() is first
+    assert web.services_in_use() == ["NF"]
+    entries.append({"tag": "STAN"})
+    assert json.loads(saved())["services"] == ["NF", "STAN"]
+    web.write_config({"series": {1: {"service": "STAN", "title": "two"}}})
+    assert json.loads(saved())["config"]["series"]["1"]["service"] == "STAN"
+    assert web.services_in_use() == ["STAN"]
+    web.write_atomic(tmp_path / "backup_offsite.json", '{"ok":true}')
+    assert json.loads(saved())["backups"]["offsite"] == {"ok": True}

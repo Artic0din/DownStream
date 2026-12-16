@@ -25,6 +25,7 @@ then) checked again.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -1465,46 +1466,57 @@ def last_search(own: dict, entry: dict, config: dict, movie: dict | None = None)
     return report
 
 
+def _media_label(value) -> str:
+    return value.strip() if isinstance(value, str) and "/" not in value and "\\" not in value else ""
+
+
+@functools.lru_cache(maxsize=512)
+def _media_languages(value: str) -> tuple[str, ...]:
+    tags = (_media_label(code).lower() for code in value.replace(",", "/").split("/"))
+    return tuple(dict.fromkeys(sonarr_sync.LANGS.get(t, t) for t in tags if t and t != "und"))
+
+
+def _positive(value) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
+@functools.lru_cache(maxsize=512)
+def _media_height(resolution: str, width: int, height: int) -> int | None:
+    if resolution and (match := re.fullmatch(r"(\d{1,5})\s*[xX]\s*(\d{1,5})", resolution)):
+        width, height = map(int, match.groups())
+    return quality.eq_height({"width": width, "height": height}) or None
+
+
 def _file_summary(file: dict) -> dict | None:
     info = file.get("mediaInfo")
     if not isinstance(info, dict):
         info = {}
 
-    def label(value) -> str:
-        return value.strip() if isinstance(value, str) and not re.search(r"[/\\]", value) else ""
-
     def languages(value) -> list[str]:
-        codes = re.split(r"[/,]", value) if isinstance(value, str) else []
-        tags = (label(code).lower() for code in codes)
-        return list(dict.fromkeys(sonarr_sync.LANGS.get(t, t) for t in tags if t and t != "und"))
+        return list(_media_languages(value)) if isinstance(value, str) else []
 
-    def positive(value) -> int:
-        return value if type(value) is int and value > 0 else 0
-
-    resolution = re.fullmatch(r"(\d{1,5})\s*[xX]\s*(\d{1,5})", label(info.get("resolution")))
-    if resolution:
-        width, height = map(int, resolution.groups())
-    else:
-        width, height = positive(info.get("width")), positive(info.get("height"))
-    size = positive(file.get("size"))
-    duration = label(info.get("runTime"))
+    height = _media_height(
+        _media_label(info.get("resolution")), _positive(info.get("width")), _positive(info.get("height"))
+    )
+    size = _positive(file.get("size"))
+    duration = _media_label(info.get("runTime"))
     seconds = 0
-    if re.fullmatch(r"(?:\d{1,3}:)?\d{1,2}:\d{2}", duration):
+    if duration and re.fullmatch(r"(?:\d{1,3}:)?\d{1,2}:\d{2}", duration):
         for part in duration.split(":"):
             seconds = seconds * 60 + int(part)
     channels = info.get("audioChannels")
-    dynamic = quality.norm_range_name(label(info.get("videoDynamicRangeType"))).replace("HDR10PLUS", "HDR10P")
+    dynamic = quality.norm_range_name(_media_label(info.get("videoDynamicRangeType"))).replace("HDR10PLUS", "HDR10P")
     summary = {
-        "height": quality.eq_height({"width": width, "height": height}) or None,
-        "video": quality.norm_codec_name(label(info.get("videoCodec"))),
-        "videoBitrate": positive(info.get("videoBitrate")) or None,
+        "height": height,
+        "video": quality.norm_codec_name(_media_label(info.get("videoCodec"))),
+        "videoBitrate": _positive(info.get("videoBitrate")) or None,
         "averageBitrate": round(size * 8 / seconds) if size and seconds else None,
-        "audio": label(info.get("audioCodec")),
+        "audio": _media_label(info.get("audioCodec")),
         "channels": channels if type(channels) in (int, float) and channels > 0 else None,
         "audioLanguages": languages(info.get("audioLanguages")),
         "subtitles": languages(info.get("subtitles")),
         "size": size or None,
-        "releaseGroup": label(file.get("releaseGroup")),
+        "releaseGroup": _media_label(file.get("releaseGroup")),
     }
     if dynamic and dynamic != "SDR":
         summary["track"] = {"range": "DV" if dynamic.startswith("DV") else dynamic}

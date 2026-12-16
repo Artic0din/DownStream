@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import jwt
+import orjson
 
 from downstream.downloader.core.config import config
 
@@ -26,6 +27,35 @@ _TYPE_TAG = "__downstream_type__"
 
 # Remember only fingerprints, never cached credentials or mutable decoded values.
 _verified_files: deque[bytes] = deque(maxlen=64)
+_plain_files: deque[bytes] = deque(maxlen=64)
+_plain_payloads: deque[bytes] = deque(maxlen=64)
+
+
+def _encode_data(data: Any) -> tuple[bytes, bool]:
+    """A renewal can reuse the native encoding once it has matched the canonical writer byte for byte."""
+    try:
+        encoded = orjson.dumps(
+            data,
+            option=(
+                orjson.OPT_SORT_KEYS
+                | orjson.OPT_PASSTHROUGH_DATETIME
+                | orjson.OPT_PASSTHROUGH_DATACLASS
+                | orjson.OPT_PASSTHROUGH_SUBCLASS
+            ),
+        )
+    except orjson.JSONEncodeError:
+        encoded = None
+    digest = hashlib.sha256(encoded).digest() if encoded is not None else None
+    if encoded is not None and digest in _plain_payloads:
+        return encoded, True
+
+    value = _encode_cache_value(data)
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf8")
+    # Native JSON maps non-finite floats to null. Never let a prior null approve such a conversion.
+    if digest is not None and encoded == canonical and b"null" not in canonical and not _has_jsonpickle_tag(value):
+        _plain_payloads.append(digest)
+        return canonical, True
+    return canonical, False
 
 
 def _payload_checksum(payload: dict[str, Any] | bytes) -> int:
@@ -335,8 +365,9 @@ def write_cache_file(path: Path, content: bytes) -> None:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(content)
         temporary.replace(path)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
 
 
 class Cacher:
@@ -391,13 +422,15 @@ class Cacher:
         cache = Cacher(tag, key, version, route=self.route)
         try:
             raw = cache.path.read_bytes()
-            data = json.loads(raw.decode("utf8"))
+            digest = hashlib.sha256(raw).digest()
+            plain = digest in _plain_files
+            data = orjson.loads(raw) if plain else json.loads(raw.decode("utf8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             return cache
         # Escaped keys need inspection too, including markers written with Unicode escapes.
-        escaped = b"\\u" in raw
+        escaped = not plain and b"\\u" in raw
         if not isinstance(data, dict) or (
-            (escaped or b'"py/' in raw or b'"__reduce__"' in raw or b"\\/" in raw) and _has_jsonpickle_tag(data)
+            not plain and (escaped or b'"py/' in raw or b'"__reduce__"' in raw or b"\\/" in raw) and _has_jsonpickle_tag(data)
         ):
             return cache
         if "crc32" not in data or "data" not in data or "version" not in data:
@@ -406,7 +439,7 @@ class Cacher:
         if isinstance(checksum, bool) or not isinstance(checksum, int):
             return cache
         try:
-            if hashlib.sha256(raw).digest() in _verified_files:
+            if plain or digest in _verified_files:
                 # Our writer always puts crc32 first. Other files may have different spacing or key order.
                 calculated = _payload_checksum(b"{" + raw[raw.index(b",") + 1 :])
             else:
@@ -432,7 +465,7 @@ class Cacher:
             else:
                 cache.expiration = None
             decoded_data = data["data"]
-            if escaped or b'"__downstream_type__"' in raw:
+            if not plain and (escaped or b'"__downstream_type__"' in raw):
                 decoded_data = _decode_cache_value(decoded_data)
         except (AttributeError, KeyError, RecursionError, TypeError, ValueError, OverflowError, OSError):
             return cache
@@ -461,16 +494,18 @@ class Cacher:
         self.expiration = self.resolve_datetime(expiration) if expiration is not None else None
 
         payload: dict[str, Any] = {
-            "data": _encode_cache_value(self.data),
             "expiration": None,
             "expires_at": self.expiration.timestamp() if self.expiration else None,
             "version": self.version,
         }
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf8")
+        encoded_data, plain = _encode_data(self.data)
+        metadata = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf8")
+        encoded = b'{"data":' + encoded_data + b"," + metadata[1:]
         checksum = _payload_checksum(encoded)
         content = b'{"crc32":' + str(checksum).encode() + b"," + encoded[1:]
         write_cache_file(self.path, content)
-        _verified_files.append(hashlib.sha256(content).digest())
+        fingerprints = _plain_files if plain else _verified_files
+        fingerprints.append(hashlib.sha256(content).digest())
 
         return self.data
 

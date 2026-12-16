@@ -2537,6 +2537,7 @@ class EpisodeRun:
             self.save()
         except BaseException:
             active_runs.discard(self.id)  # no card, no run
+            self.coordinator.active_run_cards.pop(self.id, None)
             self.log.close()
             raise
         current.run = self
@@ -2838,6 +2839,7 @@ class EpisodeRun:
             # card without an end that no run follows was "interrupted", and stayed so on the page (by mj23au, #17).
             # Its end not written (a full disk): no longer running all the same, or it stays so until a restart
             self.coordinator.active_runs.discard(self.id)
+            self.coordinator.active_run_cards.pop(self.id, None)
             self.coordinator.clear_stop_waiting(self.id)
         prune_runs()
 
@@ -2921,8 +2923,13 @@ class EpisodeRun:
             for path in runs_dir.glob(f"{c['id']}.*"):
                 path.unlink(missing_ok=True)
 
+    def publish_progress(self) -> None:
+        if self.id in self.coordinator.active_runs:
+            self.coordinator.active_run_cards[self.id] = copy.deepcopy(self.card)
+
     def save(self) -> None:
         write_atomic(self.coordinator.runs_dir() / f"{self.id}.json", json.dumps(self.card))
+        self.publish_progress()
 
 
 def tell_failure(run: EpisodeRun, cause: str, send) -> None:
@@ -2939,13 +2946,27 @@ def prune_runs(coordinator: JobCoordinator | None = None) -> None:
     snap = active.settings_snapshot()
     keep = snap.runs_keep
     max_days = snap.runs_max_days
-    cards = sorted(runs_dir.glob("*.json"), reverse=True)  # ids start with the time: newest first
+    files: dict[str, list[str]] = {}
+    cards = []
+    try:
+        with os.scandir(runs_dir) as entries:
+            for entry in entries:
+                # Run ids contain no dots. Sidecars can have more than one suffix.
+                stem, dot, suffix = entry.name.partition(".")
+                if not stem or not dot:
+                    continue
+                files.setdefault(stem, []).append(entry.name)
+                if suffix == "json":
+                    cards.append(stem)
+    except FileNotFoundError:
+        return
+    cards.sort(reverse=True)  # ids start with the time: newest first
     too_old = (datetime.now(timezone.utc) - timedelta(days=max_days)).strftime("%Y%m%d")
-    for card in cards[keep:] + [c for c in cards[:keep] if c.name[:8] < too_old]:
-        if card.stem in active_runs:  # still running: its card and log are written to yet
+    for index, stem in enumerate(cards):
+        if (index < keep and stem[:8] >= too_old) or stem in active_runs:
             continue
-        for path in runs_dir.glob(f"{card.stem}.*"):
-            path.unlink(missing_ok=True)
+        for name in files[stem]:
+            (runs_dir / name).unlink(missing_ok=True)
 
 
 class JobFailed(Exception):
@@ -3832,7 +3853,10 @@ def follow_job(
             run.card.pop("reported_wanted", None)
             run.card.pop("reported_service", None)
         run.save()
-    last_status, line, saved = None, "", ""
+    last_status, line = None, ""
+    saved_structure = None
+    saved_progress = None
+    flushed_at = 0.0
     seen: dict[str, float] = {}  # serve lists only the tracks downloading now: keep the others
     timed: dict[str, list] = {}  # each track's [first seen, done]: how long it took
     labels: dict[str, str] = {}  # a track's key (its part and its place, or its label from an older serve): its label
@@ -4043,9 +4067,21 @@ def follow_job(
                 run.card["step"] = "downloading"
             run.set_approval(active_approval)
             ask_for_input(run, job.get("input_prompt") if status not in TERMINAL else None)
-            if (snapshot := json.dumps(run.card)) != saved:  # unchanged: not written again every half second, which
-                run.save()  # would make every reader parse the whole history again
-                saved = snapshot
+            # Only the two progress fields may lag on disk. Approvals stay memory-only.
+            structure = (
+                {k: v for k, v in run.card.items() if k not in ("live", "tracks")},
+                status,
+                job.get("phase"),
+                active_approval,
+            )
+            figures = (run.card["live"], run.card["tracks"])
+            if structure != saved_structure or (figures != saved_progress and time.monotonic() - flushed_at >= 5):
+                run.save()
+                saved_structure = copy.deepcopy(structure)
+                saved_progress = figures
+                flushed_at = time.monotonic()
+            elif isinstance(run, EpisodeRun):
+                run.publish_progress()
         if DEBUG and run and status != last_status:
             snapshot = json.dumps(
                 {
