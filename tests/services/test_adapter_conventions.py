@@ -30,6 +30,8 @@ REPO_DOCS = (
     REPO_ROOT / "README.md",
     REPO_ROOT / "AGENTS.md",
     REPO_ROOT / "SECURITY.md",
+    REPO_ROOT / "docs/agents/issue-tracker.md",
+    REPO_ROOT / "docs/web/design/beta-ui/README.md",
     REPO_ROOT / "docs/services/IMPOSSIBLE.md",
     REPO_ROOT / "docs/reference/stan-androidtv-contract.md",
 )
