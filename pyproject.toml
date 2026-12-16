@@ -56,9 +56,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Artic0din/DownStream"
-Repository = "https://github.com/Artic0din/DownStream"
-Issues = "https://github.com/Artic0din/DownStream/issues"
+Homepage = "https://github.com/threadalus/DownStream"
+Repository = "https://github.com/threadalus/DownStream"
+Issues = "https://github.com/threadalus/DownStream/issues"
 
 [project.scripts]
 downstream = "downstream.web.web:main"

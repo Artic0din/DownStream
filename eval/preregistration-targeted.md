@@ -1,7 +1,7 @@
 # Pre-registration: Targeted Doc Ablation (issue #150)
 
 - **Date:** 2026-12-09
-- **Issue:** [#150](https://github.com/Artic0din/DownStream/issues/150)
+- **Issue:** [#150](https://github.com/threadalus/DownStream/issues/150)
 - **Why this rerun exists:** The 2026-12-09 ablation (`eval/preregistration.md`, `eval/scorecard.md`) scored 10/10 on every replicate. Those tasks never asked for canonical module names, parked-blocker triage, or Stan Android TV contract details, so `GLOSSARY.md`, `docs/services/IMPOSSIBLE.md`, and `docs/reference/stan-androidtv-contract.md` were pruned. This pre-registration does not change that prune rule. It asks the three questions that run did not ask.
 - **Base state:** tree of `02a56e71` (merged PR #149). Each run checkout is a one-commit orphan snapshot of that tree with `eval/` removed, plus only the text under test for its condition. An orphan snapshot has no ancestor, so a checks-only run cannot `git show` the pruned docs or `eval/inventory.md` (that file restates the parked-task review date). Each clone contains only its own condition branch.
 - **Fixed runner settings (identical across all runs):**

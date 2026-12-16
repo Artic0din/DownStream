@@ -76,7 +76,7 @@ ARG BUILD=""
 
 LABEL org.opencontainers.image.title="DownStream" \
       org.opencontainers.image.description="Unified streaming archival downloader, built-in service adapters, web UI, and Sonarr automation." \
-      org.opencontainers.image.source="https://github.com/Artic0din/DownStream" \
+      org.opencontainers.image.source="https://github.com/threadalus/DownStream" \
       org.opencontainers.image.revision="${SOURCE_REVISION}" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 

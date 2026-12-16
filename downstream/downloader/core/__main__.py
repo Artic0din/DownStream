@@ -32,7 +32,7 @@ def print_banner() -> None:
                     style="ascii.art",
                 ),
                 f"v [repr.number]{__version__}[/]{f' ({__code_hash__})' if __code_hash__ else ''}"
-                f" - © 2025-{datetime.now().year} github.com/Artic0din/DownStream",
+                f" - © 2025-{datetime.now().year} github.com/threadalus/DownStream",
             ),
             (1, 11, 1, 10),
             expand=True,
@@ -108,7 +108,7 @@ def main(ctx: click.Context, version: bool, debug: bool) -> None:
                     justify="center",
                 )
                 console.print(
-                    "Visit: https://github.com/Artic0din/DownStream/releases/latest\n",
+                    "Visit: https://github.com/threadalus/DownStream/releases/latest\n",
                     justify="center",
                 )
         except Exception:

@@ -1,6 +1,6 @@
 # GitHub Issues
 
-Use `gh` for issues and specs. Before filing, verify `gh repo view --json nameWithOwner` reports `Artic0din/DownStream`. Stop and confirm any other target. Keep vulnerabilities private per [SECURITY.md](../../SECURITY.md).
+Use `gh` for issues and specs. Before filing, verify `gh repo view --json nameWithOwner` reports `threadalus/DownStream`. Stop and confirm any other target. Keep vulnerabilities private per [SECURITY.md](../../SECURITY.md).
 
 **PRs as a request surface: no.** Resolve ambiguous numbers with `gh pr view` first, then `gh issue view`.
 

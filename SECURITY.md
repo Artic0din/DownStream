@@ -6,7 +6,7 @@ The current release is 1.6.0. Security fixes land on the default branch and ship
 
 ## Reporting a vulnerability
 
-Report it privately through [GitHub Private Vulnerability Reporting](https://github.com/Artic0din/DownStream/security/advisories/new).
+Report it privately through [GitHub Private Vulnerability Reporting](https://github.com/threadalus/DownStream/security/advisories/new).
 
 Keep the report private. Do not file it as a public GitHub issue, discussion, or pull request.
 
