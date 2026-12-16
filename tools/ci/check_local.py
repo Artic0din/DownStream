@@ -42,7 +42,7 @@ SCREENS = {
     "upgrades": "quality_upgrades series_upgrades stream_profiles",
     "series": "series series_holds series_upgrades bulk_episodes poster_press",
     "services": "services_settings",
-    "settings": "services_settings workers keyboard_motion recheck",
+    "settings": "services_settings workers keyboard_motion recheck stream_profiles",
     "setup": "core_paths",
     "tracks": "downloads",
 }

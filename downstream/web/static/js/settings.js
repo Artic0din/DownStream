@@ -22,8 +22,8 @@ const LIBRARIES = [
 ];
 const lists = ['service_priority', ...LIBRARIES.map(l => l[5])];
 NUMS.push(...LIBRARIES.map(l => l[2]));
-const PARTS = [['connections', 'Connections'], ['downloads', 'Downloads'], ['automation', 'Automation'], ['availability', 'Availability'], ['maintenance', 'Maintenance'],
-  ['account', 'Account & Security']];
+const PARTS = [['connections', 'Connections'], ['downloads', 'Downloads'], ['profiles', 'Download Profiles'], ['automation', 'Automation'],
+  ['availability', 'Availability'], ['maintenance', 'Maintenance'], ['account', 'Account & Security']];
 function modes(form) {
   if (!form.downloader_mode) return;
   for (const [mode, names] of Object.entries(MODES)) names.forEach(name => { form[name].closest('.fcell').hidden = form.downloader_mode.value !== mode; });
@@ -372,13 +372,14 @@ export function render(root, { part }) {
     const C = config.settings, key = session.api_key, link = what => health[what].ok ? 'Connected' : health[what].ok === false ? 'Not Connected' : 'Not Checked';
     const n = C.sync_every_hours, down = health.sonarr.ok === false || health.downloader.ok === false;
     const said = { connections: `Sonarr ${link('sonarr')} · Downloader ${link('downloader')}`, downloads: `Quality ${quality(C)}${audio(C) ? ` · ${audio(C)}` : ''}`,
+      profiles: `${config.quality_ladders.filter(l => l.profile).length} Saved`,
       availability: LIBRARIES.map(([, label, days]) => `${label} ${C[days] ? `every ${C[days]}d` : 'Off'}`).join(' · '),
       automation: n ? `Sync Every ${n} ${n === 1 ? 'Hour' : 'Hours'}` : '', maintenance: `Automatic Backups ${backups(C)}`,
       account: [session.password_changed && `Password Changed ${day(session.password_changed)}`, key.set ? `API Key Created ${day(key.created)}` : 'No API Key']
         .filter(Boolean).join(' · ') };
     const edited = p => {
-      const html = kept && parts[p]().join('');
-      return kept && (Object.keys(kept.fields).some(f => html.includes(` name="${f}"`)) || Object.keys(kept.routes).length && html.includes('data-svc-worker'));
+      const html = kept && parts[p]?.().join('');
+      return html && (Object.keys(kept.fields).some(f => html.includes(` name="${f}"`)) || Object.keys(kept.routes).length && html.includes('data-svc-worker'));
     };
     paint(root, `${title}<p class="fnote bad" data-err role="alert"></p><div class="settings"><div class="group">${PARTS.map(([p, label]) =>
       `<a class="cell go" href="#/settings/${p}"><div><div class="t">${esc(label)}</div><div class="s ell ${p === 'connections' && down ? 'bad' : ''}">${esc(said[p])}</div></div>

@@ -1,7 +1,7 @@
 import pytest
 from playwright.sync_api import expect
 
-from beta_harness import SERIES, configured, jobs_for, on_screen, wait_until
+from beta_harness import SERIES, assert_accessible, configured, jobs_for, on_screen, wait_until
 from downstream.web.profiles import templates
 
 
@@ -21,6 +21,70 @@ def server_with_tracks(downstream, tmp_path, page, route, *, active=False):
     server.log_in(page)
     page.goto(f"{server.url}/#/{route}")
     return server
+
+
+def test_download_profiles_from_settings(downstream, tmp_path, screen):
+    page = screen
+    server = server_with_tracks(downstream, tmp_path, page, "settings")
+    main = page.get_by_role("main")
+    writes = []
+    page.on("request", lambda r: writes.append(r.post_data_json) if r.method == "PUT" else None)
+    main.get_by_role("link", name="Automation").click()
+    page.get_by_label("Late Warning (hours)").fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    expect(main.get_by_role("link", name="Automation")).to_contain_text("Unsaved")
+    main.get_by_role("link", name="Download Profiles").click()
+    expect(page).to_have_url(f"{server.url}/#/settings/profiles")
+    presets = main.get_by_role("region", name="Presets")
+    expect(presets.get_by_role("link")).to_have_text([p["name"] for p in templates()["quality_ladders"]])
+    expect(on_screen(page, "No Saved Profiles")).to_be_visible()
+    assert_accessible(page)
+    preset = presets.get_by_role("link", name="1080p Quality HDR")
+    preset.click()
+    name = page.get_by_label("Name", exact=True)
+    expect(name).to_have_value("1080p Quality HDR")
+    main.get_by_role("link", name="Download Profiles").click()
+    preset.click()
+    name.fill("Living Room")
+    assert not writes and not server.downloader.jobs
+    page.get_by_role("button", name="Create", exact=True).click()
+    saved = main.get_by_role("region", name="Saved Profiles")
+    saved.get_by_role("link", name="Living Room").click()
+    expect(name).to_have_value("Living Room")
+    expect(page.get_by_role("button", name="Duplicate")).to_be_visible()
+    assert len(writes) == 1 and set(writes[0]["changed"]) == {"quality_ladders", "scoring_rules"}
+    assert server.config()["quality_ladders"][-1]["profile"] and not server.downloader.jobs
+    main.get_by_role("link", name="Download Profiles").click()
+    main.get_by_role("link", name="Settings", exact=True).click()
+    main.get_by_role("link", name="Automation").click()
+    expect(page.get_by_label("Late Warning (hours)")).to_have_value("37")
+
+
+def test_profile_actions_return_to_download_profiles(downstream, tmp_path, page):
+    server_with_tracks(downstream, tmp_path, page, "settings/profiles", active=True)
+    saved = page.get_by_role("region", name="Saved Profiles")
+    saved.get_by_role("link", name="1080p Balanced").click()
+    name = page.get_by_label("Name", exact=True)
+    name.fill("TV")
+    page.get_by_role("button", name="Save", exact=True).click()
+    saved.get_by_role("link", name="TV").click()
+    page.get_by_role("button", name="Duplicate").click()
+    expect(name).to_have_value("TV Copy")
+    page.get_by_role("button", name="Delete Profile").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Delete").click()
+    expect(saved.get_by_role("link", name="TV", exact=True)).to_be_visible()
+    expect(saved.get_by_role("link", name="TV Copy")).to_have_count(0)
+    page.get_by_role("link", name="Quality Assignments").click()
+    expect(page.get_by_label("Default", exact=True)).to_have_value("1080p Quality HDR")
+
+
+def test_legacy_conversion_stays_in_quality_until_saved(downstream, tmp_path, page):
+    server = server_with_tracks(downstream, tmp_path, page, "settings/quality/0")
+    page.get_by_role("button", name="Convert to Download Profile").click()
+    expect(page.get_by_role("button", name="Test Profile", exact=True)).to_be_visible()
+    page.get_by_role("link", name="Quality", exact=True).click()
+    expect(page.get_by_role("link", name="New Quality Priority")).to_be_visible()
+    assert not server.config().get("quality_ladders")
 
 
 def test_try_profile_and_save(downstream, tmp_path, screen):
