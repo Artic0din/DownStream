@@ -1,37 +1,30 @@
-// Downloads (#452): the questions and approvals a download waits on, what downloads now, the queue and the paused jobs,
-// what waits in the downloads folder, and the history with each run's log. The page is one view of the state S: each
-// change draws it again and the page is morphed into it, so a typed answer, focus and a busy button stay as they are.
-import { esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, time, when, img,
-  epLine, goRow, badge, needing, applySyncLog, onSync, syncErr, isSyncing, redraw } from 'app';
+import { afterPaint, esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, time, when, img,
+  epLine, goRow, badge, needing, checkSync, onSync, syncErr, isSyncing, redraw } from 'app';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
-
 const PAGE_SIZE = 20, MAX_LOG_LINES = 2000, MAX_TAIL_CHARS = 32768;
 const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, details: '', err: {} };
 const LOG = { run: '', ws: null, lines: [], tail: '', err: false, el: null, tailEl: null, tailText: '' };
 let root = null, params = {}, optsSeq = 0;
-
 const videoTag = v => v ? [v.quality && `${v.quality}p`, { AVC: 'H.264', HEVC: 'H.265' }[v.vcodec] || v.vcodec].filter(Boolean).join(' ') : '';
-
 /* ---------- Words and figures ---------- */
 const gb = (bytes, digits = 1) => (bytes / 1e9).toFixed(digits);
 const name = c => `${c.series} ${c.sxxeyy}`.trim();  // a movie has no SxxEyy
 const note = key => S.err[key] ? `<p class="fnote bad">${ic('alert')}${esc(S.err[key])}</p>` : '';
 const lazy = src => img(src, '', 'decoding="async" loading="lazy"');
-const art = c => library?.series.find(s => s.tvdbId === c.tvdbId) || {};
+let seriesByTvdb, activeEpKeys, failures;
+const art = c => seriesByTvdb.get(c.tvdbId) || {};
 const thumb = c => art(c).fanart ? `<div class="thumb">${lazy(art(c).fanart)}</div>` : `<div class="thumb none">${ic('series')}</div>`;
 const episode = c => `${c.instance || ''}:${c.tvdbId}:${c.sxxeyy}`;
-// How a run ended: icon, colour, its line, and whether it can be tried again
 const OUT = { downloaded: ['check', 'ok', () => 'Imported'], failed: ['x', 'bad', h => h.cause, true], import: ['bang', 'warn', () => 'Not imported'],
   kept: ['bang', 'warn', h => h.cause], unavailable: ['clock', '', h => h.cause], stopped: ['stop', '', () => 'Stopped', true],
   cancelled: ['x', '', () => 'Cancelled'], interrupted: ['bang', '', () => 'Interrupted', true] };
 const out = h => OUT[h.outcome] || ['bang', '', () => h.outcome];
 // Tried again only when its episode neither downloads nor waits in the queue
-const free = h => h.episodeId && ![...S.live, ...S.runs.filter(c => c.waiting)].some(c => episode(c) === episode(h));
+const free = h => h.episodeId && !activeEpKeys.has(episode(h));
 const again = h => out(h)[3] && free(h);
 // Why a job paused itself (sync.py pause_job, from jobs.classify_failure)
 const PAUSED_BY = { proxy: () => 'The proxy failed', provider_access: c => `${svc(c.service)} refused access`, cdm_route: () => 'The CDM failed',
   storage: () => 'The downloads folder can’t be written', output_path: () => 'The episode file can’t be written' };
-
 // A run that went wrong: the one step that puts it right, the first row its outcome, code and words fit (jobs.classify_failure)
 const RECOVERY = [
   [/^import |not imported|import failed|waiting in downloads/, 'Review Import', () => '#/downloads/waiting'],
@@ -56,9 +49,7 @@ function recovery(h) {
     : `<button class="btn sm primary" type="button" data-retry-later="${esc(h.id)}">${ic('retry')}${r.label}</button>`;
 }
 const retriesAt = at => `Retries at ${time(at * 1000)}`;
-
 /* ---------- Cards and rows ---------- */
-// A download waiting on the user: dark in both themes, lit by its series' art, which can come after a typed answer
 function stage(key, c, icon, who, service, text, rest) {
   const a = art(c), backdrop = a.fanart || a.poster, safeKey = esc(key);
   return `<section class="stage card ask" aria-labelledby="${safeKey}" data-key="${safeKey}">${backdrop
@@ -122,21 +113,12 @@ function queue(waiting) {
 }
 const retryButton = h => `<button class="btn sm" type="button" data-retry="${esc(h.id)}" aria-label="Retry ${esc(name(h))}">${ic('retry')}Retry</button>`;
 const requeueButton = h => `<button class="btn sm" type="button" data-requeue="${esc(h.id)}" aria-label="Queue ${esc(name(h))} again">${ic('retry')}Queue Again</button>`;
-// The raw log, folded away until asked for; streamed only while visible
 const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log" id="log-${esc(h.id)}" data-own data-key="log:${esc(h.id)}" ${
   S.details === h.id ? '' : 'hidden'}></pre>`;
 const detailsButton = h => `<button class="btn sm" type="button" data-details="${esc(h.id)}" aria-expanded="${S.details === h.id}" aria-controls="log-${esc(h.id)}">${
   S.details === h.id ? 'Hide Details' : 'View Details'}</button>`;
-function failedItems(h) {
-  if (!h.batch) return [];
-  const seen = new Set(), ids = [];
-  for (const item of S.runs) {
-    if (item.batch !== h.batch || item.instance !== h.instance || item.service !== h.service || seen.has(item.episodeId)) continue;
-    seen.add(item.episodeId);
-    if (item.outcome === 'failed' && again(item)) ids.push(item.episodeId);
-  }
-  return ids;
-}
+const batchKey = h => JSON.stringify([h.batch, h.instance, h.service]);
+const failedItems = h => failures.get(batchKey(h)) || [];
 function retryOptions(h) {
   if (!again(h)) return '';
   const ids = failedItems(h);
@@ -179,8 +161,6 @@ const waitingRegion = (body, top) => `<section ${top ? '' : 'class="wide-only"'}
   ? '<div class="titlebar"><h1 class="large" id="wti" tabindex="-1">Ready to Import</h1>' : '<div class="sec"><h2 id="wti">Ready to Import</h2>'}</div>${body}</section>`;
 
 /* ---------- Views ---------- */
-// A phone's ways to the places inside Downloads, the sidebar's own in its order (#196): what waits on the user near the top,
-// the tools above History, never under twenty runs of it
 const attention = () => S.leftovers.length ? `<nav class="group ways narrow-only" aria-label="Needs attention" data-key="attn">${
   goRow('#/downloads/waiting', 'Ready to Import', `<span class="num">${S.leftovers.length}</span>`)}</nav>` : '';
 const tools = () => `<nav class="group ways narrow-only" aria-label="More downloads" data-key="more">${goRow('#/downloads/catchup', 'Catch-Up')}
@@ -195,7 +175,6 @@ const back = `<div class="navrow"><a class="back" href="#/downloads">${ic('back'
 const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>Now</h2></div><div class="jobs">${
   '<div class="job"><div class="thumb"></div><div><i class="sk"></i><i class="sk"></i></div></div>'.repeat(2)}</div></div>
   <div><div class="sec"><h2>History</h2></div>${skeleton(4)}</div></div>`;
-
 function list(open) {
   if (!S.runs) return head() + loading + more();
   const asking = S.live.filter(c => c.prompt), waiting = S.runs.filter(c => c.waiting);
@@ -254,7 +233,6 @@ function morph(a, b) {
   for (const { name: n, value } of b.attributes) if (a.getAttribute(n) !== value) a.setAttribute(n, value);
   if (!a.hasAttribute('data-own')) children(a, b);
 }
-// Each child's key: its data-key, or else its tag and its place among the children of that tag without one
 const keys = nodes => {
   const seen = {};
   return nodes.map(n => n.dataset?.key ?? `${n.nodeName}${seen[n.nodeName] = (seen[n.nodeName] ?? 0) + 1}`);
@@ -274,6 +252,13 @@ function children(a, b) {
 }
 function draw() {
   if (!root) return;
+  seriesByTvdb = new Map(library?.series.map(s => [s.tvdbId, s]));
+  activeEpKeys = new Set([...S.live, ...(S.runs || []).filter(c => c.waiting)].map(episode));
+  failures = new Map();
+  for (const [key, items] of Map.groupBy((S.runs || []).filter(c => c.batch), batchKey)) {
+    const first = [...Map.groupBy(items, c => c.episodeId).values()].map(group => group[0]);
+    failures.set(key, first.filter(c => c.outcome === 'failed' && free(c)).map(c => c.episodeId));
+  }
   const fresh = document.createElement('template'), had = root.contains(document.activeElement);
   fresh.innerHTML = view();
   children(root, fresh.content);
@@ -305,6 +290,7 @@ function syncTail() {
     LOG.tailEl.textContent = shown;
   }
 }
+
 function mountLog(el) {
   LOG.el = el;
   LOG.tailEl = document.createElement('span');
@@ -315,6 +301,7 @@ function mountLog(el) {
   el.replaceChildren(frag);
   syncTail();
 }
+
 function appendLines(added) {
   if (!added.length) return;
   const keep = (added.length > MAX_LOG_LINES ? added.slice(-MAX_LOG_LINES) : added).map(l => l.length > MAX_TAIL_CHARS ? l.slice(-MAX_TAIL_CHARS) : l);
@@ -327,12 +314,14 @@ function appendLines(added) {
   keep.forEach(l => frag.append(lineNode(l)));
   LOG.el.insertBefore(frag, LOG.tailEl);
 }
+
 function showLog() {
   const el = !document.hidden && root?.querySelector('pre[data-own]:not([hidden])');
   if (!el) return closeLog();
   if (LOG.run !== params.run) openLog(params.run);
   if (LOG.el !== el) mountLog(el);
 }
+
 function openLog(run) {
   closeLog();
   const ws = LOG.ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/terminal?run=${encodeURIComponent(run)}`);
@@ -369,6 +358,7 @@ function openLog(run) {
     if (root) syncTail();
   };
 }
+
 function closeLog() {
   LOG.ws?.close();
   if (LOG.el?.isConnected) LOG.el.textContent = '';
@@ -385,7 +375,7 @@ function refresh() {
 async function read(latest) {
   try {
     const [runs, busyNow, waiting] = await Promise.all([api('/api/runs'), api('/api/busy'), api('/api/leftovers'),
-      api('/api/log').then(log => latest() && applySyncLog(log))]);
+      checkSync()]);
     if (!latest()) return;
     Object.assign(S, { runs, approvals: busyNow.approvals.filter(a => a.run), leftovers: waiting.items, questions: busyNow.audio_questions });
     delete S.err.load;
@@ -450,6 +440,7 @@ async function openJobOpts(batch, service, retry = null) {
   });
   d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
 }
+
 function onClick(e) {
   const link = e.target.closest('.hrow a.t'), b = e.target.closest('button'), d = b?.dataset ?? {}, enter = e.target.closest('[data-enter-code]');
   if (enter) {
@@ -513,6 +504,7 @@ function onClick(e) {
   if (i) confirmed(`Delete ${label(i)}?`, 'Delete').then(yes => yes && act(b, 'Deleting', `f:${i.folder}`, () => api('/api/leftovers/delete', { folder: i.folder })));
   if (d.copy) navigator.clipboard.writeText(d.copy).then(() => say('Code copied'), error => say(error.message));
 }
+
 function onSubmit(e) {
   e.preventDefault();
   const form = e.target, id = form.dataset.answer;
@@ -525,11 +517,12 @@ export function render(main, p) {
   S.filter = 'all';
   S.limit = PAGE_SIZE;
   S.details = '';
-  draw();
+  let entering = true;
   main.addEventListener('click', onClick);
   main.addEventListener('submit', onSubmit);
   if (!library) state().then(draw, () => {});
-  refresh();
+  if (S.runs) afterPaint().then(() => main === root && refresh());
+  else refresh();
   let wasSyncing = isSyncing();
   const stopSync = onSync(st => {
     const done = wasSyncing && !st.syncing;
@@ -539,8 +532,10 @@ export function render(main, p) {
   const stopLive = live(cards => {
     const changed = cards.map(c => c.id).join() !== S.live.map(c => c.id).join();
     S.live = cards;
-    changed ? refresh() : draw();
+    if (!entering) changed ? refresh() : draw();
   });
+  entering = false;
+  draw();
   const tick = setInterval(() => S.live.length && refresh(), 5000);
   const onVis = () => showLog();
   document.addEventListener('visibilitychange', onVis);

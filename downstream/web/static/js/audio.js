@@ -1,9 +1,6 @@
-// Audio (#459): the audio languages accepted and the one preferred, what is done once the preferred one comes, and the
-// library's folder as the main Sonarr and as DownStream see it, for adding a track to the file there
 import { LATE, api, busy, esc, failed, field, glyph, ic, language, paint, save, say, sheet, skeleton, values } from 'app';
-
+import { loadConfig } from './forms.js';
 const codes = text => text.split(/[,\s]+/).filter(Boolean);
-// The names of the codes typed, or nothing while one of them is no language (one: the field takes a single code)
 const named = (text, one = false) => {
   const typed = codes(text), names = typed.map(language);
   return typed.length && (!one || typed.length === 1) && names.every((name, i) => name !== typed[i]) ? names.join(', ') : '';
@@ -19,8 +16,6 @@ const CODE = 'spellcheck="false" autocapitalize="off" autocomplete="off"';
 const TRACK = ['add_track_other_source', 'library_sonarr_root', 'library_local_root'];  // shown with Add the Track only
 const ROOTS = { sonarr: ['library_sonarr_root', 'As Sonarr Sees It', 'Sonarr’s'], local: ['library_local_root', 'As DownStream Sees It', 'DownStream’s'] };
 const checkButton = (off = false) => `<span class="trail"><button class="btn sm" type="button" data-libcheck ${off ? 'disabled' : ''}>Check</button></span>`;
-
-// GET /api/library/check's answer as rows: not checked, checking, a file found, or why not and the folders that would do
 function checked(r) {
   if (!r) return `<div class="cell" data-lib><span class="quiet">Not Checked</span>${checkButton()}</div>`;
   if (r === 'busy') return `<div class="cell" data-lib><span class="status"><span class="spin" aria-hidden="true"></span>Checking</span>${checkButton(true)}</div>`;
@@ -34,7 +29,6 @@ function checked(r) {
 export function render(root) {
   let config = null, form = null, alive = true, checks = 0, guess = null;
   root.innerHTML = `${head()}${skeleton(2)}${skeleton(3)}<span class="sr" role="status">Loading audio settings</span>`;
-
   function draw() {
     const C = config.settings, track = C.upgrade_mode === 'add_track';
     const folder = side => {
@@ -53,8 +47,6 @@ export function render(root) {
         ${checked(null)}</div></section></div></form>`);
     form = root.querySelector('form');
   }
-
-  // What Save sends: every setting shown, as typed; on while one differs from what is saved
   const edits = () => {
     const v = values(form);
     if (v.upgrade_mode !== 'add_track') TRACK.forEach(k => delete v[k]);
@@ -62,7 +54,6 @@ export function render(root) {
   };
   const changed = () => Object.entries(edits()).some(([k, v]) => v !== String(config.settings[k] ?? ''));
   const ready = () => { root.querySelector('[form="f-audio"]').disabled = !changed(); };
-
   function library(r) {
     form.querySelectorAll('[data-lib]').forEach(cell => cell.remove());
     form.querySelector('[data-libs]').insertAdjacentHTML('beforeend', checked(r));
@@ -80,8 +71,6 @@ export function render(root) {
     say(answer.ok ? 'Found an episode file' : answer.why || 'No file there');
     if (had) form.querySelector('[data-libuse], [data-libcheck]').focus();
   }
-
-  // The folders of one side, a folder at a time; Choose puts the one shown in its field
   function browse(side) {
     const [name, title] = ROOTS[side], input = form[name];
     let turn = 0, shown = null, last = null;  // last: the folder listed last, the way back from one that can't be
@@ -121,14 +110,12 @@ export function render(root) {
     }
     go(input.value.trim());
   }
-
   function refused(error) {
     root.querySelector('[data-refused]').innerHTML = `<div class="group callout" role="alert"><div class="banner">${glyph('bad lg', 'x')}<div>
       <div class="t">Not Saved</div><div class="s">${esc(error.message)}</div></div>${error.status === 409
       ? '<button class="btn sm" type="button" data-reload>Reload</button>' : '<span></span>'}</div></div>`;
     say(error.message);
   }
-
   root.addEventListener('submit', e => {
     e.preventDefault();
     busy(e.submitter || root.querySelector('[form="f-audio"]'), 'Saving', async () => {
@@ -172,9 +159,8 @@ export function render(root) {
       check(had);
     }
   });
-
-  api('/api/ui/config').then(answer => {
-    config = answer.config;
+  loadConfig(root, answer => {
+    config = { ...answer.config, settings: { ...answer.config.settings } };
     for (const k of ['audio_accept', 'audio_prefer', 'subs_accept']) config.settings[k] ||= '';  // a restored backup can hold false
     if (alive) draw();
   }, e => alive && paint(root, back + failed('Audio', 'Can’t Load Audio', e.message)));

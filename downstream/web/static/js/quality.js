@@ -1,7 +1,6 @@
-// Quality (#458): the quality ladders and who uses which, the upgrade settings, and the release groups; and a ladder's editor
-import { LATE, S, api, busy, confirmed, esc, failed, field, glyph, ic, paint, redraw, save, say, skeleton, state, svc } from 'app';
+import { afterPaint, LATE, S, cache, api, busy, confirmed, esc, failed, field, glyph, ic, paint, redraw, save, say, skeleton, state, svc } from 'app';
+import { untouched } from './forms.js';
 import { ladderOf, mini, plural } from './series.js';
-
 const CODECS = [['', 'Any Codec'], ['AVC', 'H.264'], ['HEVC', 'H.265'], ['AV1', 'AV1'], ['VP9', 'VP9'], ['VP8', 'VP8'], ['VC1', 'VC-1']];
 const RANGES = [['', 'Any Range'], ['SDR', 'SDR'], ['HDR10', 'HDR10'], ['HDR10P', 'HDR10+'], ['DV', 'Dolby Vision'], ['HLG', 'HLG'], ['HYBRID', 'Dolby Vision + HDR10']];
 // The upgrade numbers, with the server's ranges (NUMBER_SETTINGS, web.py): an empty field is 0, which some read as a word
@@ -23,7 +22,6 @@ const onLadder = (o, name) => name !== 'series' && o.quality_ladder === name;
 // Saving: focus leaves the form for its Save, so the redraw keeps it, and nothing typed meanwhile is drawn over
 const hold = (form, button) => { if (form.contains(document.activeElement)) button.focus(); form.inert = true; };
 let uid = 0;
-
 function usedBy(C, name) {
   const n = Object.values(C.series).filter(u => u.ladder === name).length;
   const movies = Object.values(C.movies || {}).filter(f => f?.ladder === name).length;
@@ -59,7 +57,6 @@ function deleteText(C, name) {
   return [who.length && `${list(who)} ${many ? 'stop' : 'stops'} using it.`,
     other.length && `Sonarr ${list(other)} stops downloading until you choose another quality priority for it.`].filter(Boolean).join(' ');
 }
-
 /* ---------- Parts ---------- */
 const back = (href, text) => `<div class="navrow"><a class="back" href="${href}">${ic('back')}${text}</a></div>`;
 const head = (title, acts) => `<div class="titlebar pg sub"><h1 class="large" id="view-h">${esc(title)}</h1><div class="tb-acts">${acts}</div></div>`;
@@ -71,7 +68,6 @@ function num(name, text, value, unit, max, zero = '') {
   return `<div class="cell"><label for="${id}">${text}</label><span class="numin"><input class="field" id="${id}" name="${name}" type="number" inputmode="numeric"
     min="0" max="${max}" value="${esc(shown)}" ${zero ? `placeholder="${esc(zero)}"` : ''}><span class="unit">${esc(unit)}</span></span></div>`;
 }
-// A refused save: the server's sentence over the form as it is; changed elsewhere (409), a Reload
 const notSaved = e => `<div class="group callout" role="alert" tabindex="-1"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">Not Saved</div>
   <div class="s">${esc(e.message)}</div></div>${e.status === 409 ? '<button type="button" class="btn sm" data-reload>Reload</button>' : '<span></span>'}</div></div>`;
 const rungs = steps => `<ol class="rungs">${steps.map((st, i) => `<li><span class="rn num" aria-hidden="true">${esc(st.tier || i + 1)}</span><span>${esc(stepLabel(st))}</span></li>`).join('')}</ol>`;
@@ -80,18 +76,19 @@ function ladderCard(C, l, i) {
   return `<a class="lad" href="#/settings/quality/${i}">
     <div class="lad-h"><h3>${esc(l.name)}</h3>${ic('chev', 'chev')}</div>${rungs(l.steps)}<div class="lad-u ${u.length ? '' : 'none'}">${u.length ? esc(u.join(' · ')) : 'Not Used'}</div></a>`;
 }
-
 function seasonRow(C, n = '', name = '') {
   return `<div class="cell"><input type="number" min="0" max="99999" aria-label="Season number" class="field inline" value="${esc(n)}">${inline('Season profile',
     [['', 'Same as Series'], ['off', 'Off'], ...C.quality_ladders.map(l => [l.name, l.name])], name, '')}</div>`;
 }
 function quality(C, groups) {
   const names = C.quality_ladders.map(l => [l.name, l.name]), choices = inherit => [['', inherit], ['off', 'Off'], ...names];
-  const services = [...(S.services || [])].sort((a, b) => svc(a).localeCompare(svc(b))), series = managed(C), title = id => S.series.find(s => s.tvdbId === id)?.title ?? id;
+  const services = [...(S.services || [])].sort((a, b) => svc(a).localeCompare(svc(b))), series = managed(C);
+  const titles = new Map(S.series.map(s => [s.tvdbId, s.title])), title = id => titles.get(id) ?? id;
   const svcRows = services.map(t => `<div class="cell"><span>${esc(svc(t))}</span>${inline(`Quality Priority for ${svc(t)}`, choices('Same as Default'),
     C.service_defaults[t]?.ladder, `data-svc="${esc(t)}"`)}</div>`).join('');
   const serRows = series.map(s => { const u = C.series[s.tvdbId], eff = ladderOf(C, u);
-    return `<div class="cell lead serrow">${mini(s)}<div><div class="t ell">${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${esc(eff || 'Off')}</div>`}
+    return `<div class="cell lead serrow" style="content-visibility:auto;contain-intrinsic-block-size:auto 9rem">${mini(s)}
+      <div><div class="t ell">${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${esc(eff || 'Off')}</div>`}
       <div class="ser-ctl">${inline(`Quality Priority for ${s.title}`, choices(u.sources?.length > 1 ? 'Same as Service / Default' : `Same as ${svc(u.service)}`),
         u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"
       type="checkbox" data-up="${s.tvdbId}" ${u.skip_upgrades ? '' : 'checked'}><span>Upgrades<span class="sr"> for ${esc(s.title)}</span></span></label></div>
@@ -118,7 +115,6 @@ function quality(C, groups) {
       ${serRows ? `<h3 class="subh" id="q-se">Series</h3><div class="group" role="group" aria-labelledby="q-se">${serRows}</div>` : ''}</section>
     ${groupRows ? `<section aria-labelledby="q-g">${sec('q-g', 'Release Groups')}<div class="group">${groupRows}</div></section>` : ''}</div></div></form>`;
 }
-// What Save sends: each unit with what differs from the config the server last answered
 function edits(form, C) {
   const units = {}, set = {}, defaults = {}, of = (d, v) => { const { ladder: _, ...rest } = d || {}; return v ? { ...rest, ladder: v } : rest; };
   for (const [k] of NUMBERS) if (+form[k].value !== +(C.settings[k] || 0)) set[k] = +form[k].value;
@@ -144,7 +140,6 @@ function edits(form, C) {
   }
   return units;
 }
-
 /* ---------- A ladder's editor ---------- */
 function stepEditor(st, k, n) {
   const no = k + 1, sr = `<span class="sr">, Step ${no}</span>`, sel = (name, text, choices) => { const id = `q${++uid}`;
@@ -178,7 +173,6 @@ export function render(root, { ladder }) {
     slot.innerHTML = notSaved(e);
     slot.firstElementChild.focus();
   };
-  // A save: refused, the form stays as typed under the server's words; saved, onward
   const saving = (button, units, words, then, extra) => busy(button, words, async () => {
     const saved = await save(C, units, undefined, extra).catch(e => e);
     if (!(saved instanceof Error)) S.config = saved;  // saved, whether or not the screen is still open
@@ -190,7 +184,6 @@ export function render(root, { ladder }) {
     C = saved;
     return then();
   });
-
   function page(groups) {
     paint(root, quality(C, groups));
     const form = root.querySelector('form'), button = root.querySelector('[form="f-quality"]');
@@ -215,7 +208,6 @@ export function render(root, { ladder }) {
       }).finally(() => { form.inert = false; });
     });
   }
-
   function editor(i) {
     const fresh = i < 0, was = fresh ? { name: '', steps: [{ codec: '', range: '', min: 0, max: 0 }] } : C.quality_ladders[i];
     if (!was) {
@@ -299,13 +291,26 @@ export function render(root, { ladder }) {
       }, !fresh && mine.name !== was.name ? { rename_ladder: [was.name, mine.name] } : {}).finally(() => { form.inert = false; });
     });
   }
-
-  Promise.all([state(), ladder ? null : api('/api/upgrades/groups')]).then(([, groups]) => {
+  const warm = !ladder && S && cache.groups, clean = untouched(root);
+  if (warm) {
+    C = cache.settings?.saved.config || S.config;
+    page(warm);
+  }
+  const fetchPage = () => Promise.all([S ? api('/api/ui/config') : state(), ladder ? null : api('/api/upgrades/groups')]);
+  (warm ? afterPaint().then(fetchPage) : fetchPage()).then(([saved, groups]) => {
     if (gone) return;
-    C = S.config;
+    if (groups) cache.groups = groups;
+    if (warm && !clean()) return;
+    const config = saved?.config || S.config;
+    if (saved) cache.settings = { ...cache.settings, saved };
+    if (warm && JSON.stringify([C, warm]) === JSON.stringify([config, groups])) return;
+    C = config;
     ladder ? editor(ladder === 'new' ? -1 : +ladder) : page(groups);
   }, e => {
-    if (!gone) paint(root, `${back('#/settings/downloads', 'Downloads')}${failed('Quality', 'Can’t Load Quality', e.message)}`);
+    if (gone) return;
+    delete cache.groups;
+    if (warm && !clean()) return say(e.message);
+    paint(root, `${back('#/settings/downloads', 'Downloads')}${failed('Quality', 'Can’t Load Quality', e.message)}`);
   });
   return () => { gone = true; };
 }

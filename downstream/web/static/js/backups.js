@@ -1,14 +1,10 @@
-// Backups: how often and how many are kept (PUT /api/config), where they are sent (POST /api/backup/offsite, the password,
-// then one sent at once to test it), and those saved, each downloaded with the password. Read from GET /api/config, which
-// answers without Sonarr: a backup is what puts things right when they broke.
-import { LATE, api, banner, busy, day, esc, failed, field, glyph, ic, paint, save, say, size, skeleton, time, values, when, withPassword } from 'app';
-
+import { LATE, api, banner, busy, day, esc, failed, field, glyph, ic, paint, save, say, size, skeleton, time, values, when } from 'app';
+import { loadConfig, withPassword } from './forms.js';
 const STALE = 'These settings were changed elsewhere since this page was loaded. Reload the page, then make your change again.';
 const OFFSITE = ['backup_remote_url', 'backup_remote_user', 'backup_remote_secret', 'backup_remote_bucket', 'backup_remote_region', 'backup_passphrase'];
 const SECRETS = ['backup_remote_secret', 'backup_passphrase'];  // saved, never shown: sent only when typed
 const head = `<div class="navrow"><a class="back" href="#/settings/maintenance">${ic('back')}Maintenance</a></div><div class="titlebar"><h1 class="large" id="view-h">Backups</h1></div>`;
 const sec = (id, title, extra = '') => `<div class="sec"><h2 id="${id}">${title}</h2>${extra}</div>`;
-// A number as people read it in a row: label leading, the field and its unit trailing; empty means what placeholder says
 const num = (name, label, value, unit, { min = 0, max, placeholder = '' }) => `<div class="cell"><label for="bk-${name}">${label}</label>
   <span class="numin"><input class="field" id="bk-${name}" name="${name}" type="number" inputmode="numeric" min="${min}" max="${max}"
   value="${value || !placeholder ? value : ''}" ${placeholder && `placeholder="${placeholder}"`}><span class="unit">${unit}</span></span></div>`;
@@ -18,7 +14,6 @@ export function render(root) {
   root.innerHTML = `${head}<div class="two"><div>${sec('', 'Automatic')}${skeleton(2)}${sec('', 'Offsite')}${skeleton(3)}</div>
     <div>${sec('', 'Saved')}${skeleton(3)}</div></div><span class="sr" role="status">Loading backups</span>`;
   const C = () => config.settings;
-
   // Where backups go: the saved place's fields filled, another kind's empty; a secret's field says when one is saved
   function where(kind) {
     const same = kind === C().backup_remote, f = (name, label, o = {}) => field(name, label, { value: same ? C()[name] ?? '' : '', type: o.type,
@@ -31,7 +26,6 @@ export function render(root) {
     return kind ? `${fields}${field('backup_passphrase', 'Passphrase', { type: 'password',
       attrs: `autocomplete="off" ${C().backup_passphrase_set ? 'placeholder="••••••••••"' : ''}` })}` : '';
   }
-
   function draw() {
     const off = saved.offsite || {}, kind = C().backup_remote;
     const sent = !kind ? '' : !off.at ? '<span class="status">Nothing Sent Yet</span>' : off.ok
@@ -56,18 +50,7 @@ export function render(root) {
         <div class="group">${list || '<div class="cell"><span class="quiet">No Backups Yet</span></div>'}</div></section>
     </div></div>`);
   }
-
   const take = answer => [config, saved] = [answer.config, answer.backups];
-  async function load() {
-    try {
-      const answer = await api('/api/ui/config');
-      if (answer.backups.error) throw new Error(answer.backups.error);  // the folder unreadable: said, not shown as none
-      if (alive) take(answer), draw();
-    } catch (e) {
-      if (alive) paint(root, failed('Backups', 'Can’t Load Backups', e.message));
-    }
-  }
-  // A refused save, over both forms: the server's words, and Reload when the page is behind; focus goes to it
   function refuse(msg) {
     const slot = root.querySelector('[data-refused]');
     slot.innerHTML = msg ? banner('bad', 'x', 'Not Saved', esc(msg), msg === STALE ? '<button type="button" class="btn sm" data-reload>Reload</button>' : '') : '';
@@ -75,7 +58,6 @@ export function render(root) {
     if (msg) d ? d.addEventListener('close', go, { once: true }) : go();
     if (msg) say(msg);
   }
-
   const offsite = form => {
     const v = values(form);
     return { backup_remote: v.backup_remote, ...Object.fromEntries(OFFSITE.map(k => [k, v[k] ?? ''])) };
@@ -83,7 +65,6 @@ export function render(root) {
   const autoEdited = form => ['backup_every_days', 'backup_keep'].some(k => form[k].value !== String(form[k].defaultValue));
   const offEdited = form => { const v = offsite(form);
     return v.backup_remote !== C().backup_remote || OFFSITE.some(k => v[k] !== (SECRETS.includes(k) ? '' : String(C()[k] ?? ''))); };
-
   // Where backups go, saved with the password, then one sent; the page read again, as the config's versions moved on
   function send(settings, title, action) {
     withPassword(title, action, async password => {
@@ -105,7 +86,6 @@ export function render(root) {
       say(!settings.backup_remote ? 'Saved' : answer.sent.ok ? 'Saved and sent' : answer.sent.error);
     });
   }
-
   root.addEventListener('input', e => {
     const form = e.target.form;
     if (!form) return;
@@ -153,6 +133,6 @@ export function render(root) {
       });
     }
   });
-  load();
+  loadConfig(root, answer => { take(answer); draw(); }, e => paint(root, failed('Backups', 'Can’t Load Backups', e.message)), { backups: true });
   return () => { alive = false; };
 }

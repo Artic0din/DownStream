@@ -1,6 +1,5 @@
-// Download Options (#/settings/options): global defaults and per-service options & service_options.
 import { LATE, S, api, busy, esc, failed, field, glyph, ic, paint, save, say, skeleton, state, svc, unmark } from 'app';
-
+import { loadConfig } from './forms.js';
 const back = `<div class="navrow"><a class="back" href="#/settings/downloads">${ic('back')}Downloads</a></div>`;
 const head = (dirty = false) => `${back}<div class="titlebar pg"><h1 class="large" id="view-h" tabindex="-1">Download Options</h1>
   <button class="btn primary" form="f-opts" ${dirty ? '' : 'disabled'}>Save</button></div>`;
@@ -23,7 +22,6 @@ export const parseOpts = text => Object.fromEntries(String(text || '').split(/\n
   const [k, ...rest] = l.split(/\s+/), v = rest.join(' ').trim();
   return k.startsWith('-') ? [k, v === '' ? true : v] : null;
 }).filter(Boolean));
-
 function eeStateFromOptions(obj, specs) {
   const out = {};
   for (const s of specs) {
@@ -105,7 +103,6 @@ export function render(root) {
   let draftDef = null, draftSvc = {}, dirtySvc = new Set(), defRev = 0, svcRev = {};  // edits counted, so a save tells those made while it was on its way
   root.innerHTML = `${head()}${skeleton(3)}<span class="sr" role="status">Loading download options</span>`;
   const eeSpecs = () => explicitEmptySpecs(dlOpts.length ? dlOpts : S?.dl_options);
-
   function snap() {
     const f = root.querySelector('#f-opts'), ee = eeSpecs();
     if (!f) return;
@@ -114,7 +111,6 @@ export function render(root) {
       draftSvc[tag] = { opt: f.svc_options.value, ee: readExplicitEmpty(f, 'svc', ee), own: f.svc_own.value };
     }
   }
-
   async function loadSvc(next) {
     snap();
     tag = next;
@@ -135,7 +131,6 @@ export function render(root) {
     panel.innerHTML = hints;
     panel.hidden = !hints;
   }
-
   function draw(err = '') {
     const services = [...new Set([...(S?.services || []), ...Object.keys(config.service_defaults || {})])].sort((a, b) => svc(a).localeCompare(svc(b)));
     const cur = (tag && config.service_defaults?.[tag]) || { options: {}, service_options: {} };
@@ -158,7 +153,6 @@ export function render(root) {
         <div class="opt-hints"${hints ? '' : ' hidden'}>${hints}</div>` : '<div class="cell"><span class="quiet">Pick a service to override its flags</span></div>'}
       </div></section></div></form>`);
   }
-
   function markDirty(target) {
     if (target.form?.id !== 'f-opts' || target.id === 'opt-svc') return;
     if (tag && target.name?.startsWith('svc')) dirtySvc.add(tag), svcRev[tag] = (svcRev[tag] || 0) + 1;
@@ -167,7 +161,6 @@ export function render(root) {
     snap();
     root.querySelector('[form="f-opts"]').disabled = false;
   }
-
   root.addEventListener('change', e => {
     if (e.target.id === 'opt-svc') return loadSvc(e.target.value);
     syncExplicitEmpty(e.target);
@@ -218,11 +211,10 @@ export function render(root) {
       return LATE;
     });
   });
-
-  Promise.all([api('/api/ui/config'), S ? null : state().catch(() => null)]).then(([ans]) => {
+  loadConfig(root, ans => {
     config = ans.config;
     if (Array.isArray(ans.dl_options)) dlOpts = ans.dl_options;
     if (alive) draw();
-  }, e => alive && paint(root, back + failed('Download Options', 'Can’t Load Options', e.message)));
+  }, e => paint(root, back + failed('Download Options', 'Can’t Load Options', e.message)), { ready: S ? true : state().catch(() => null) });
   return () => { alive = false; };
 }
