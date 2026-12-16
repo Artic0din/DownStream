@@ -38,7 +38,7 @@ from downstream.downloader.core.engine import (
     get_default_engine,
     get_default_loop_bridge,
 )
-from downstream.web import jobs
+from downstream.web import jobs, recheck
 from downstream.web.config_store import ConfigStore, SettingsSnapshot
 from downstream.web.files import no_credentials
 from downstream.web.push import Push
@@ -332,6 +332,7 @@ class JobCoordinator:
 
         # Named background loop supervisor.
         self.loops = LoopSupervisor()
+        self.rechecks = {library: recheck.Runner(self, library) for library in recheck.LIBRARIES}
 
     # ---- Paths, clock, config, and Engine seams ----
 

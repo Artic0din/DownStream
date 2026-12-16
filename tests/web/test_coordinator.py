@@ -285,6 +285,7 @@ def test_web_coordinator_registers_all_background_loops(tmp_path: Path, monkeypa
         "watch_upgrade_checks",
         "watch_service_lists",
         "watch_service_checks",
+        "watch_rechecks",
         "watch_updates",
         "watch_backups",
         "watch_queue",

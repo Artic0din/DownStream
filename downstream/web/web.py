@@ -59,6 +59,7 @@ from downstream.web import (
     options,
     quality,
     radarr,
+    recheck,
     servicecheck,
     sonarr,
     sonarr_events,
@@ -2408,7 +2409,17 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
     )
     countries = [c for c in body.get("tmdb_countries") or [] if re.fullmatch(r"[A-Z]{2}", c)]
     service_defaults = {}
+    routed = eligibility.worker_routed_services(previous)
     for service, levels in (body.get("service_defaults") or {}).items():
+        if service in routed and service not in (known or {}):
+            # A worker-only service has no local options schema. Preserve only unchanged saved routes.
+            saved = previous["service_defaults"][service]
+            empty = {key: {} for key in OPTION_LEVELS}
+            if {**empty, **levels} == {**empty, **saved}:
+                check_worker_name(saved.get("worker"), settings["workers"], service)
+                check_ladder_name(saved.get("ladder"), ladders, service)
+                service_defaults[service] = saved
+                continue
         service_specs = check_service(service, known, "the service defaults")
         opts = check_options(levels.get("options") or {}, dl_specs, service)
         own = check_options(levels.get("service_options") or {}, service_specs, service, free=True)
@@ -2423,6 +2434,13 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
                 "service_options": own,
                 **picks,
             }
+    for library in recheck.LIBRARIES:
+        key = f"{library}_recheck_services"
+        allowed = set(known or {})
+        if library == "movies":
+            allowed.update(eligibility.worker_routed_services({"service_defaults": service_defaults}))
+        if settings[key] != previous["settings"].get(key, []) and not allowed.issuperset(settings[key]):
+            raise web.HTTPBadRequest(text="Choose installed services for availability checks")
     settings["quality_ladder"] = check_ladder_name(settings.get("quality_ladder"), ladders, "the settings")
     for other in settings[
         "sonarrs"
@@ -3175,6 +3193,11 @@ def checked_url(url: str, what: str) -> str:
 def check_settings(body: dict, previous: dict) -> dict:
     """Validated settings; an API key left empty keeps the one already saved."""
     settings = {}
+    for library in recheck.LIBRARIES:
+        try:
+            settings.update(recheck.Policy.read(library, {**previous, **body}).settings(library))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from None
     for name, what in (
         ("sonarr_url", "Sonarr"),
         ("sonarr_public_url", "Sonarr in the browser"),
@@ -3697,72 +3720,45 @@ def _availability_probe_signature(
     return full_sig
 
 
-def _merge_availability_cache(
-    path: Path,
-    tvdb_key: str,
-    *,
-    probed_rows: Sequence[Mapping[str, object]],
-    kept_rows: Mapping[str, Mapping[str, object]] | None,
-    current_tags: Sequence[str],
-    service_signatures: Mapping[str, str],
-    full_probe_signature: str,
-    probe_started: int,
-    checked: str,
-    membership_started: int | None = None,
-    legacy_probe_signature: str | None = None,
-) -> dict[str, object]:
-    """Atomically merge per-service availability updates under AVAILABILITY_CACHE_LOCK."""
+def _merge_availability_cache(path: Path, tvdb_key: str, **update) -> dict[str, object]:
+    try:
+        return _merge_availability_batch(path, {tvdb_key: update})[tvdb_key]
+    except OSError as error:
+        print(f"Could not update {path.name}: {type(error).__name__}", flush=True)
+        return availability.merge_availability_cache_entry(None, **update)
+
+
+def _merge_availability_batch(path: Path, updates: dict[str, dict]) -> dict:
+    """Merge each series with any newer interactive results, under one cache lock and one atomic write."""
     with AVAILABILITY_CACHE_LOCK:
-        observed = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, tvdb_key))
-        try:
-            current = read_json(path, {}, strict=True, invalid_raises=True)
-        except OSError as error:
-            print(
-                f"Could not read {path.name} for cache update: {type(error).__name__}",
-                flush=True,
-            )
-            return availability.merge_availability_cache_entry(
-                None,
-                probed_rows=probed_rows,
-                kept_rows=kept_rows,
-                current_tags=current_tags,
-                service_signatures=service_signatures,
-                full_probe_signature=full_probe_signature,
-                probe_started=probe_started,
-                checked=checked,
-                membership_started=membership_started,
-                legacy_probe_signature=legacy_probe_signature,
-                observed_membership=observed,
-            )
+        current = read_json(path, {}, strict=True, invalid_raises=True)
         if not isinstance(current, dict):
             current = {}
-        existing_raw = current.get(tvdb_key)
-        existing = existing_raw if isinstance(existing_raw, Mapping) else None
-        merged = availability.merge_availability_cache_entry(
-            existing,
-            probed_rows=probed_rows,
-            kept_rows=kept_rows,
-            current_tags=current_tags,
-            service_signatures=service_signatures,
-            full_probe_signature=full_probe_signature,
-            probe_started=probe_started,
-            checked=checked,
-            membership_started=membership_started,
-            legacy_probe_signature=legacy_probe_signature,
-            observed_membership=observed,
-        )
-        merged_mem_started = int(merged.get("membership_started") or 0)
-        if observed is None or merged_mem_started >= observed[0]:
-            _AVAILABILITY_MEMBERSHIP_SEEN[(path, tvdb_key)] = (
-                merged_mem_started,
-                list(merged.get("configured_services") or []),
+        changed = False
+        for key, update in updates.items():
+            observed = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, key))
+            existing = current.get(key)
+            merged = availability.merge_availability_cache_entry(
+                existing if isinstance(existing, Mapping) else None,
+                **update,
+                observed_membership=observed,
             )
-        if existing is None or merged != dict(existing):
-            current[tvdb_key] = merged
+            if merged != existing:
+                current[key] = merged
+                changed = True
+        if changed:
             write_atomic(path, json.dumps(current))
             with _json_cache_lock:
                 _json_cache.pop(path, None)
-        return merged
+        for key in updates:
+            observed = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, key))
+            started = int(current[key].get("membership_started") or 0)
+            if observed is None or started >= observed[0]:
+                _AVAILABILITY_MEMBERSHIP_SEEN[(path, key)] = (
+                    started,
+                    list(current[key].get("configured_services") or []),
+                )
+        return current
 
 
 async def series_availability(request):
@@ -3834,6 +3830,23 @@ async def series_availability(request):
     if serie is None:
         raise web.HTTPNotFound(text=f"Series {tvdb} not found in Sonarr")
 
+    context = await _tv_services(coord, config, request)
+    result = await _refresh_series(
+        coord,
+        serie,
+        show,
+        context,
+        snapshot_started,
+        requested_services=requested_services,
+        force_refresh=force_refresh,
+        cached_only=cached_only,
+        cache=cache,
+        preview_priority=preview_priority,
+    )
+    return web.json_response(result)
+
+
+async def _tv_services(coord: JobCoordinator, config: dict, request=None) -> dict:
     try:
         service_entries = await _async_all_services(request)
     except EngineError as e:
@@ -3863,23 +3876,48 @@ async def series_availability(request):
 
     settings = config.get("settings") or {}
     country = str(settings.get("country") or coord.settings().get("country") or "")
-    attached_sources = sources.series_sources(show)
-    extra_services = [src["service"] for src in attached_sources]
-
-    target_services = availability.configured_services(
-        service_entries,
+    return dict(
+        all_services=service_entries,
         config=config,
         cookie_files=cookie_files,
         auth_profiles=auth_profiles,
         auth_status=auth_status,
         used_services=used_services,
         country=country,
-        extra_services=extra_services,
         service_name_fn=sonarr_sync.service_name,
+    )
+
+
+async def _refresh_series(
+    coord: JobCoordinator,
+    serie: dict,
+    show: dict,
+    context: dict,
+    snapshot_started: int,
+    *,
+    requested_services=None,
+    force_refresh=False,
+    cached_only=False,
+    cache=None,
+    preview_priority=None,
+    policy: recheck.Policy | None = None,
+):
+    tvdb = int(serie["tvdbId"])
+    tvdb_str = str(tvdb)
+    cache_path = coord.data_path("availability_cache.json")
+    config, cookie_files, auth_status = context["config"], context["cookie_files"], context["auth_status"]
+    attached_sources = sources.series_sources(show)
+    target_services = availability.configured_services(
+        **context, extra_services=[src["service"] for src in attached_sources]
     )
     current_tags = sorted(str(s["tag"]) for s in target_services)
     only_services: list[str] | None = None
-    if requested_services is not None:
+    if policy:
+        force_refresh = policy.mode == "full"
+        only_services = [tag for tag in current_tags if not policy.services or tag in policy.services]
+        if not only_services:
+            return None
+    elif requested_services is not None:
         exact_tags = {str(s["tag"]) for s in target_services}
         lower_tags = {str(s["tag"]).casefold(): str(s["tag"]) for s in target_services}
         resolved_services: list[str] = []
@@ -3908,7 +3946,7 @@ async def series_availability(request):
     raw_hit = cache.get(tvdb_str)
     cached_entry = raw_hit if isinstance(raw_hit, Mapping) else None
 
-    plan_now = datetime.now(timezone.utc)
+    plan_now = coord.now()
     plan = availability.plan_availability_refresh(
         target_services,
         service_signatures,
@@ -3917,10 +3955,14 @@ async def series_availability(request):
         force_refresh=force_refresh,
         only_services=only_services,
         now=plan_now,
-        service_ttl=timedelta(hours=AVAILABILITY_CACHE_HOURS),
+        partial=bool(policy and policy.mode == "partial"),
+        service_ttl=policy.ttl if policy else timedelta(hours=AVAILABILITY_CACHE_HOURS),
         probe_signature=full_probe_signature,
         legacy_probe_signature=legacy_probe_signature,
     )
+
+    if policy and not plan.to_probe:
+        return None
 
     ladder = _series_ladder(show, config)
 
@@ -3981,22 +4023,23 @@ async def series_availability(request):
             cached_checked=str(cached_entry.get("checked") or "") if cached_entry is not None else None,
             force_tracks=False,
             force_tracks_by_service=plan.force_tracks_by_service,
-            quality_ttl=timedelta(days=AVAILABILITY_QUALITY_TTL_DAYS),
+            quality_ttl=policy.ttl if policy else timedelta(days=AVAILABILITY_QUALITY_TTL_DAYS),
+            now=plan_now,
         )
-        hit = await asyncio.to_thread(
-            _merge_availability_cache,
-            cache_path,
-            tvdb_str,
+        update = dict(
             probed_rows=probed["services"],
             kept_rows=plan.kept_rows,
             current_tags=current_tags,
             service_signatures=service_signatures,
             full_probe_signature=full_probe_signature,
             probe_started=probe_started,
-            checked=datetime.now(timezone.utc).isoformat(),
+            checked=coord.now().isoformat(),
             membership_started=snapshot_started,
             legacy_probe_signature=legacy_probe_signature,
         )
+        if policy:
+            return update, not any(availability.probe_failed(row) for row in probed["services"])
+        hit = await asyncio.to_thread(_merge_availability_cache, cache_path, tvdb_str, **update)
         raw_merged_started = hit.get("service_probe_started")
         merged_started_map = raw_merged_started if isinstance(raw_merged_started, Mapping) else {}
         transient_errors = {
@@ -4041,7 +4084,7 @@ async def series_availability(request):
         _record_availability_membership(cache_path, tvdb_str, snapshot_started, current_tags)
         hit = dict(cached_entry) if cached_entry is not None else {"checked": plan_now.isoformat(), "services": []}
 
-    if raw_priority is not None:
+    if preview_priority is not None:
         view_show = (
             {**dict(show), "service_priority": preview_priority}
             if preview_priority
@@ -4061,17 +4104,148 @@ async def series_availability(request):
         ),
     )
 
-    return web.json_response(
-        {
-            "tvdb_id": tvdb,
-            "title": str(serie.get("title") or ""),
-            "year": serie.get("year"),
-            "checked": hit.get("checked") or plan_now.isoformat(),
-            "cached": is_cache_hit,
-            "configured_services": current_tags,
-            **view,
-        }
+    return {
+        "tvdb_id": tvdb,
+        "title": str(serie.get("title") or ""),
+        "year": serie.get("year"),
+        "checked": hit.get("checked") or plan_now.isoformat(),
+        "cached": is_cache_hit,
+        "configured_services": current_tags,
+        **view,
+    }
+
+
+def _library_connected(library: str, settings: Mapping) -> bool:
+    if library == "movies":
+        return bool(settings.get("radarr_url") and settings.get("radarr_api_key"))
+    return bool(settings.get("sonarr_url") and settings.get("sonarr_api_key")) or any(
+        instance.get("url") and instance.get("api_key") for instance in settings.get("sonarrs") or ()
     )
+
+
+def _tv_library(coord: JobCoordinator) -> tuple[list[dict], int]:
+    snapshot = coord.settings_snapshot()
+    targets = [sonarr.SonarrTarget.from_settings(snapshot.values)]
+    targets.extend(sonarr.SonarrTarget.from_instance(item) for item in snapshot.sonarrs.values())
+    entries = []
+    failed = 0
+    for target in targets:
+        if not target.url or not target.api_key:
+            continue
+        try:
+            entries.extend(series_entry(item) for item in coord.sonarr_client().series_list(target, max_age=0))
+        except sonarr.SONARR_ERRORS:
+            failed += 1
+    return entries, failed
+
+
+async def _library_services(coord: JobCoordinator, library: str, config: dict) -> tuple[list[str], dict]:
+    if library == "movies":
+        return await _run_ui_sync(movies.configured_services, config, coord), {}
+    context = await _tv_services(coord, config)
+    services = availability.configured_services(**context, extra_services=context["used_services"])
+    return [s["tag"] for s in services], context
+
+
+async def _run_recheck(coord: JobCoordinator, library: str, policy: recheck.Policy, run: recheck.Run):
+    with sonarr_sync.on_coordinator(coord):
+        snapshot_started = time.time_ns()
+        config = await asyncio.to_thread(read_config)
+        available, context = await _library_services(coord, library, config)
+        selected = [tag for tag in available if not policy.services or tag in policy.services]
+        if not selected:
+            run.error = "No selected services are available."
+            return
+        if set(policy.services) - set(available):
+            run.error = "Some selected services are unavailable."
+        if library == "movies":
+            url, key = movies.connected_radarr(coord)
+            entries = await asyncio.to_thread(radarr.radarr_movies, url, key)
+
+            state = await asyncio.to_thread(movies.read_state, coord, strict=True)
+            preferences = movies.movie_entries(config)
+
+            async def movie_probe(movie):
+                tmdb = movie["tmdbId"]
+                return await _run_ui_sync(
+                    movies.recheck_movie,
+                    movie,
+                    coord,
+                    available,
+                    policy,
+                    coord.now().timestamp(),
+                    config=config,
+                    entry=preferences.get(tmdb, {}),
+                    own=state.get(str(tmdb), {}),
+                )
+
+            save = functools.partial(movies.save_search_reports, coord, snapshot_at=run.started_at)
+            await run.check(policy.titles(library, entries), "tmdbId", movie_probe, save)
+        else:
+            entries, failed = await asyncio.to_thread(_tv_library, coord)
+            if failed:
+                run.error = "Could not read one or more Sonarr libraries."
+            cache = await asyncio.to_thread(read_json_cached, coord.data_path("availability_cache.json"), {})
+
+            async def series_probe(serie):
+                show = config["series"].get(serie["tvdbId"]) or {}
+                return await _refresh_series(coord, serie, show, context, snapshot_started, cache=cache, policy=policy)
+
+            save = functools.partial(_merge_availability_batch, coord.data_path("availability_cache.json"))
+            await run.check(policy.titles(library, entries), "tvdbId", series_probe, save)
+
+
+async def _start_recheck(coord, library, settings, mode=None):
+    policy = recheck.Policy.read(library, settings)
+    return await coord.rechecks[library].start(policy, functools.partial(_run_recheck, coord, library), mode=mode)
+
+
+async def watch_rechecks(coord: JobCoordinator):
+    while True:
+        for library in recheck.LIBRARIES:
+            try:
+                settings = await asyncio.to_thread(coord.settings)
+                if _library_connected(library, settings):
+                    await _start_recheck(coord, library, settings)
+            except (OSError, ValueError, ConfigCorruptError) as exc:
+                print(f"Could not schedule {library} rechecks: {type(exc).__name__}", flush=True)
+        await asyncio.sleep(60)
+
+
+async def recheck_status(request):
+    coord = _coordinator(request)
+    settings = await asyncio.to_thread(coord.settings)
+    result = {}
+    with sonarr_sync.on_coordinator(coord):
+        config = await asyncio.to_thread(read_config) if request.query.get("services") == "1" else None
+        for library, runner in coord.rechecks.items():
+            state = await runner.status()
+            state["connected"] = _library_connected(library, settings)
+            if config is not None:
+                try:
+                    state["services"], _ = await _library_services(coord, library, config)
+                except (EngineError, web.HTTPBadGateway, OSError):
+                    state["services"] = []
+            result[library] = state
+    return web.json_response(result)
+
+
+async def start_recheck(request):
+    coord = _coordinator(request)
+    body = await json_object(request)
+    library, mode = body.get("library"), body.get("mode")
+    if set(body) != {"library", "mode"} or library not in recheck.LIBRARIES or mode not in recheck.MODES:
+        raise web.HTTPBadRequest(text="Choose a library and a full or partial recheck")
+    settings = await asyncio.to_thread(coord.settings)
+    if not _library_connected(library, settings):
+        raise web.HTTPConflict(text="Set up the library in Settings › Connections first")
+    try:
+        started = await _start_recheck(coord, library, settings, mode)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from None
+    if not started:
+        raise web.HTTPConflict(text="A recheck is already running for this library")
+    return web.json_response(await coord.rechecks[library].status(), status=202)
 
 
 _TRACKS_MAX_SEASONS = 50
@@ -17579,6 +17753,8 @@ UI_ROUTES = [
     web.post("/api/languages/wait", languages_wait),
     web.get("/api/library/browse", library_browse),
     web.get("/api/library/check", library_test),
+    web.get("/api/availability/rechecks", recheck_status),
+    web.post("/api/availability/rechecks", start_recheck),
     web.get("/api/upgrades/groups", upgrade_groups),
     web.post(r"/api/upgrades/{action:check|stop}", upgrades_action),
     web.post("/api/probe", probe),
@@ -17705,6 +17881,7 @@ _BACKGROUND_LOOPS = (
     ("watch_upgrade_checks", watch_upgrade_checks),
     ("watch_service_lists", watch_service_lists),
     ("watch_service_checks", watch_service_checks),
+    ("watch_rechecks", watch_rechecks),
     ("watch_updates", watch_updates),
     ("watch_backups", watch_backups),
     ("watch_queue", watch_queue),
@@ -17719,8 +17896,8 @@ def register_background_loops(coordinator: JobCoordinator, *, overwrite: bool = 
     for loop_name, loop_fn in _BACKGROUND_LOOPS:
         if not overwrite and loop_name in existing:
             continue
-        if loop_name == "watch_sonarr_events":
-            coordinator.loops.register(loop_name, functools.partial(watch_sonarr_events, coordinator))
+        if loop_name in ("watch_sonarr_events", "watch_rechecks"):
+            coordinator.loops.register(loop_name, functools.partial(loop_fn, coordinator))
         elif loop_name == "watch_queue":
             coordinator.loops.register(loop_name, functools.partial(watch_queue, coordinator))
         elif loop_name == "watch_alerts":
@@ -17735,10 +17912,15 @@ register_background_loops(COORDINATOR, overwrite=True)
 
 
 def _build_cleanup_ctx(coordinator: JobCoordinator) -> list:
+    async def rechecks(_app):
+        yield
+        await asyncio.gather(*(runner.stop() for runner in coordinator.rechecks.values()))
+
     return [
         configure_executor,
         flush_networks_on_cleanup,
         stop_downloader,
+        rechecks,
         coordinator.background_cleanup_ctx(),
     ]
 
@@ -17756,6 +17938,10 @@ def build_app(**options) -> web.Application:
         if "watch_sonarr_events" not in explicit_coordinator.loops.names():
             explicit_coordinator.loops.register(
                 "watch_sonarr_events", functools.partial(watch_sonarr_events, explicit_coordinator)
+            )
+        if "watch_rechecks" not in explicit_coordinator.loops.names():
+            explicit_coordinator.loops.register(
+                "watch_rechecks", functools.partial(watch_rechecks, explicit_coordinator)
             )
         if "watch_queue" not in explicit_coordinator.loops.names():
             explicit_coordinator.loops.register("watch_queue", functools.partial(watch_queue, explicit_coordinator))

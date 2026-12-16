@@ -96,6 +96,14 @@ class AvailabilityRefreshPlan:
         return not self.to_probe
 
 
+def probe_failed(row: Mapping[str, Any]) -> bool:
+    return (
+        row.get("status") in ("error", "needs_auth")
+        or bool(row.get("probe_failed"))
+        or any(season.get("quality_stale") for season in (row.get("seasons") or {}).values())
+    )
+
+
 def plan_availability_refresh(
     target_services: Sequence[Mapping[str, Any]],
     service_signatures: Mapping[str, str],
@@ -104,6 +112,7 @@ def plan_availability_refresh(
     auth_status: Mapping[str, Mapping[str, Any]] | None = None,
     force_refresh: bool = False,
     only_services: Sequence[str] | None = None,
+    partial: bool = False,
     now: datetime | None = None,
     service_ttl: timedelta = timedelta(hours=DEFAULT_SERVICE_TTL_HOURS),
     probe_signature: str | None = None,
@@ -162,45 +171,15 @@ def plan_availability_refresh(
     cached_rows_for_delta: dict[str, dict[str, Any]] = {}
     force_tracks_by_service: dict[str, bool] = {}
 
-    if only_set:
-        for svc in targets:
-            tag = svc["tag"]
-            if tag not in only_set:
-                if tag in cached_by_tag:
-                    kept_rows[tag] = dict(cached_by_tag[tag])
-                continue
-            to_probe.append(svc)
-            cached_row = cached_by_tag.get(tag)
-            force_tracks = bool(force_refresh or _sig_changed(tag) or cached_row is None)
-            force_tracks_by_service[tag] = force_tracks
-            if not force_tracks and cached_row is not None:
-                cached_rows_for_delta[tag] = dict(cached_row)
-        return AvailabilityRefreshPlan(
-            to_probe=tuple(to_probe),
-            kept_rows=kept_rows,
-            cached_rows_for_delta=cached_rows_for_delta,
-            force_tracks_by_service=force_tracks_by_service,
-            removed_tags=removed_tags,
-        )
-
-    if force_refresh:
-        for svc in targets:
-            tag = svc["tag"]
-            to_probe.append(svc)
-            force_tracks_by_service[tag] = True
-        return AvailabilityRefreshPlan(
-            to_probe=tuple(to_probe),
-            kept_rows={},
-            cached_rows_for_delta={},
-            force_tracks_by_service=force_tracks_by_service,
-            removed_tags=removed_tags,
-        )
-
     auth_map = auth_status if isinstance(auth_status, Mapping) else {}
     for svc in targets:
         tag = svc["tag"]
         cached_row = cached_by_tag.get(tag)
-        if cached_row is None or _sig_changed(tag):
+        if only_set and tag not in only_set:
+            if cached_row is not None:
+                kept_rows[tag] = cached_row
+            continue
+        if force_refresh or cached_row is None or _sig_changed(tag):
             to_probe.append(svc)
             force_tracks_by_service[tag] = True
             continue
@@ -212,7 +191,12 @@ def plan_availability_refresh(
                 to_probe.append(svc)
                 force_tracks_by_service[tag] = True
                 continue
-        if row_ts is None or (now_utc - row_ts) >= service_ttl:
+        if (
+            (only_set and not partial)
+            or (partial and probe_failed(cached_row))
+            or row_ts is None
+            or (now_utc - row_ts) >= service_ttl
+        ):
             to_probe.append(svc)
             force_tracks_by_service[tag] = False
             cached_rows_for_delta[tag] = dict(cached_row)
@@ -377,7 +361,7 @@ def merge_availability_cache_entry(
             )
             if is_older_than_existing or transient_error_same_sig:
                 assert prev_row is not None
-                merged_rows[tag] = prev_row
+                merged_rows[tag] = prev_row if is_older_than_existing else {**prev_row, "probe_failed": True}
                 if prev_sig is not None:
                     merged_sigs[tag] = prev_sig
                 if prev_started > 0:
@@ -905,6 +889,7 @@ def probe_service_availability(
 
     seasons_out: dict[str, dict[str, Any]] = {}
     auth_error = ""
+    track_failed = False
     for season_num in sorted(episodes_by_season):
         eps = episodes_by_season[season_num]
         rep_ep = max(eps, key=_episode_number)
@@ -961,6 +946,7 @@ def probe_service_availability(
                         generate_dv=generate_dv,
                     )
             except Exception as err:
+                track_failed = True
                 if _is_auth_error(err):
                     auth_error = _sanitize_error(err, sanitize_error_fn)
                     season_quality = None
@@ -1000,6 +986,7 @@ def probe_service_availability(
         "label": matched["label"] if matched else "",
         "channel": matched["channel"] if matched else "",
         "error": auth_error,
+        **({"probe_failed": True} if track_failed else {}),
         "seasons": seasons_out,
         "candidates": candidates,
     }

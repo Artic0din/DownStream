@@ -42,7 +42,7 @@ import requests
 
 from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
-from downstream.web import eligibility, jobs, options, quality, radarr
+from downstream.web import eligibility, jobs, options, quality, radarr, recheck
 from downstream.web import sync as sonarr_sync
 from downstream.web.files import file_stamp, no_credentials, read_json, write_atomic
 
@@ -145,7 +145,7 @@ def state_path(coord) -> Path:
 
 
 def read_state(coord, strict: bool = False) -> dict:
-    state = read_json(state_path(coord), {}, strict)
+    state = read_json(state_path(coord), {}, strict, invalid_raises=strict)
     return state if isinstance(state, dict) else {}
 
 
@@ -158,17 +158,27 @@ def change_state(coord, tmdb: int, **fields) -> None:
         write_atomic(state_path(coord), json.dumps(state))
 
 
+def _latest_search(report: dict) -> float:
+    return max((report.get("service_searched_at") or {}).values(), default=float(report.get("searched_at") or 0))
+
+
 def save_search_report(coord, tmdb: int, report: dict) -> None:
-    """Persist a search report only if no newer search has already completed for this movie."""
+    save_search_reports(coord, {str(tmdb): report}, snapshot_at=_latest_search(report))
+
+
+def save_search_reports(coord, reports: dict[str, dict], *, snapshot_at: float) -> None:
+    """Merge a batch into the latest state, preserving any newer interactive searches."""
     with coord.jobs_lock:
         state = read_state(coord, strict=True)
-        own = dict(state.get(str(tmdb)) or {})
-        existing_at = float((own.get("search") or {}).get("searched_at") or 0)
-        if existing_at > float(report.get("searched_at") or 0):
-            return
-        own["search"] = report
-        state[str(tmdb)] = own
-        write_atomic(state_path(coord), json.dumps(state))
+        changed = False
+        for key, report in reports.items():
+            own = state.get(key) or {}
+            if _latest_search(own.get("search") or {}) > snapshot_at:
+                continue
+            state[key] = {**own, "search": report}
+            changed = True
+        if changed:
+            write_atomic(state_path(coord), json.dumps(state))
 
 
 # ---- The services searched ----
@@ -563,24 +573,115 @@ def search_movie(tmdb: int, coord, *, movie: dict | None = None) -> MovieSearchR
         started = time.time()
         movie = movie or radarrs_movie(*connected_radarr(coord), tmdb)
         config = sonarr_sync.read_file(coord)
-        entry = movie_entries(config).get(tmdb) or {}
-        ladder = movie_ladder(entry, config)
-        priority = service_priority_map(config)
         services = configured_services(config, coord)
-        matches, failures = search_services(services, entry, movie, config, ladder, coord)
-        report = MovieSearchReport(
-            tmdb_id=tmdb,
-            searched=tuple(services),
-            matches=tuple(sorted(matches, key=lambda m: m.rank_for(priority, has_ladder=bool(ladder)))),
-            failures=tuple(failures),
-            ladder_name=ladder["name"] if ladder else "",
-            ladder_stamp=ladder_fingerprint(ladder, config),
-            movie_title=str(movie.get("title") or ""),
-            movie_year=movie.get("year") or None,
-            searched_at=started,
-        )
-        save_search_report(coord, tmdb, report.to_public())
+        entry = movie_entries(config).get(tmdb) or {}
+        report = _search_report(movie, coord, config, entry, services, started)
+        saved = report.to_public()
+        saved["service_signatures"] = _search_signatures(movie, entry, config, services, coord)
+        save_search_report(coord, tmdb, saved)
         return report
+
+
+def _search_report(
+    movie: dict, coord, config: dict, entry: dict, services: list[str], started: float
+) -> MovieSearchReport:
+    tmdb = movie["tmdbId"]
+    ladder = movie_ladder(entry, config)
+    priority = service_priority_map(config)
+    matches, failures = search_services(services, entry, movie, config, ladder, coord)
+    return MovieSearchReport(
+        tmdb_id=tmdb,
+        searched=tuple(services),
+        matches=tuple(sorted(matches, key=lambda m: m.rank_for(priority, has_ladder=bool(ladder)))),
+        failures=tuple(failures),
+        ladder_name=ladder["name"] if ladder else "",
+        ladder_stamp=ladder_fingerprint(ladder, config),
+        movie_title=str(movie.get("title") or ""),
+        movie_year=movie.get("year") or None,
+        searched_at=started,
+    )
+
+
+def _worker_signature(service_default: Mapping, config: dict, coord) -> dict | None:
+    worker_name = service_default.get("worker") if isinstance(service_default, Mapping) else None
+    if not worker_name:
+        return None
+    workers = (config.get("settings") or {}).get("workers")
+    worker_cfg = coord.worker_config(worker_name, workers=workers)
+    if not isinstance(worker_cfg, Mapping):
+        return None
+    return {k: v for k, v in worker_cfg.items() if k != "api_key"}
+
+
+def _search_signatures(movie: dict, entry: dict, config: dict, services: list[str], coord) -> dict[str, str]:
+    common = [movie.get("imdbId"), sorted(names_of(movie)), entry, config.get("defaults") or {}]
+    defaults = config.get("service_defaults") or {}
+    return {
+        tag: hashlib.sha256(
+            json.dumps(
+                [*common, defaults.get(tag) or {}, _worker_signature(defaults.get(tag) or {}, config, coord)],
+                sort_keys=True,
+                default=str,
+            ).encode()
+        ).hexdigest()
+        for tag in services
+    }
+
+
+def _failed_match(row: dict) -> bool:
+    return bool(row.get("track_error")) and not row["track_error"].startswith("Outside quality ladder ")
+
+
+def recheck_movie(
+    movie: dict, coord, services: list[str], policy: recheck.Policy, now: float, *, config: dict, entry: dict, own: dict
+) -> tuple[dict, bool] | None:
+    """Search only due services and retain compatible results at their original ages."""
+
+    previous = last_search(own, entry, config, movie) or {}
+    times = previous.get("service_searched_at") or {
+        tag: previous.get("searched_at", 0) for tag in previous.get("searched", ())
+    }
+    failed = {row["service"] for row in previous.get("failures", ())}
+    failed.update(row["service"] for row in previous.get("matches", ()) if _failed_match(row))
+    selected = [tag for tag in services if not policy.services or tag in policy.services]
+    signatures = _search_signatures(movie, entry, config, services, coord)
+    old_sigs = previous.get("service_signatures") or {}
+    due = [
+        tag
+        for tag in selected
+        if policy.mode == "full"
+        or tag not in times
+        or tag in failed
+        or now - times[tag] >= policy.ttl.total_seconds()
+        or old_sigs.get(tag, signatures[tag]) != signatures[tag]
+    ]
+    if not due:
+        return None
+
+    fresh = _search_report(movie, coord, config, entry, due, now)
+    report = fresh.to_public()
+    failed_now = bool(fresh.failures) or any(_failed_match(row) for row in report["matches"])
+    retained = {tag for tag in services if tag not in due and old_sigs.get(tag, signatures[tag]) == signatures[tag]}
+    times = {**{tag: stamp for tag, stamp in times.items() if tag in retained}, **dict.fromkeys(due, now)}
+    report.update(
+        service_searched_at=times,
+        service_signatures={
+            **{tag: sig for tag, sig in old_sigs.items() if tag in retained},
+            **{tag: signatures[tag] for tag in due},
+        },
+        searched=sorted(times),
+        searched_at=min(times.values()),
+    )
+    priority = service_priority_map(config)
+    matches = list(fresh.matches)
+    for row in previous.get("matches", ()):
+        if row["service"] in retained:
+            fields = {key: value for key, value in row.items() if key not in ("title", "title_id", "quality")}
+            matches.append(MovieCandidate(title_id=row["title"], **fields))
+    matches.sort(key=lambda match: match.rank_for(priority, has_ladder=bool(fresh.ladder_name)))
+    report["matches"] = [match.to_public() for match in matches]
+    report["failures"].extend(row for row in previous.get("failures", ()) if row["service"] in retained)
+    return report, not failed_now
 
 
 # ---- The download: one direct job per film ----
@@ -1238,6 +1339,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
             entry = entries.get(m["tmdbId"]) or {}
             own = state.get(str(m["tmdbId"])) or {}
             status, why = where(m, own, busy, downloads, job_failures.get(m["tmdbId"]), url=url)
+            search = last_search(own, entry, config, m)
             out.append(
                 {
                     "tmdbId": m["tmdbId"],
@@ -1257,7 +1359,7 @@ def listing(url: str, key: str, coord) -> list[dict]:
                     if (not m.get("hasFile") or _active_replace(own, m, url) is not None)
                     else False,
                     "setup": setup_of(entry),
-                    "search": last_search(own, entry, config, m),
+                    "search": {k: v for k, v in search.items() if k != "service_signatures"} if search else None,
                 }
             )
         return sorted(out, key=lambda m: m["title"].lower())
