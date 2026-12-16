@@ -4,9 +4,68 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from . import options, quality
+
+
+@dataclass(frozen=True)
+class DisplayService:
+    tag: str
+    name: str
+    adapter: str
+    catalog: str
+
+
+DEFAULT_CATALOGS = {"ATVP": "subscription"}
+CATALOG_DISPLAY_SERVICES = {
+    ("ATVP", "itunes"): DisplayService(tag="ITUNES", name="iTunes", adapter="ATVP", catalog="itunes"),
+}
+DISPLAY_SERVICE_NAMES = {ds.tag: ds.name for ds in CATALOG_DISPLAY_SERVICES.values()}
+
+
+def search_result_catalog(service: str, result: Mapping[str, Any]) -> str:
+    catalog = result.get("catalog")
+    if isinstance(catalog, str) and catalog.strip():
+        return catalog.strip().lower()
+    # Older workers only identify purchases in the label.
+    if service == "ATVP" and re.search(r"\bpurchas(?:e|ed)\b", str(result.get("label") or ""), re.I):
+        return "itunes"
+    return ""
+
+
+def display_service_for(service: str, result: Mapping[str, Any]) -> DisplayService | None:
+    return CATALOG_DISPLAY_SERVICES.get((service, search_result_catalog(service, result)))
+
+
+def display_services_for_adapter(adapter: str) -> tuple[DisplayService, ...]:
+    return tuple(ds for ds in CATALOG_DISPLAY_SERVICES.values() if ds.adapter == adapter)
+
+
+def offer_catalog(service: str, display: DisplayService | None) -> str:
+    return display.catalog if display else DEFAULT_CATALOGS.get(service, "")
+
+
+def catalog_service_options(service: str, catalog: str | None) -> dict[str, str]:
+    if catalog is None:
+        return {}
+    if not isinstance(catalog, str) or (
+        catalog != DEFAULT_CATALOGS.get(service) and (service, catalog) not in CATALOG_DISPLAY_SERVICES
+    ):
+        raise ValueError("Invalid catalog for this service")
+    return {"--catalog": catalog}
+
+
+def partition_search_results(
+    service: str, results: Sequence[Mapping[str, Any]]
+) -> list[tuple[DisplayService | None, list[dict[str, Any]]]]:
+    buckets: dict[DisplayService | None, list[dict[str, Any]]] = {}
+    for result in results:
+        if isinstance(result, Mapping):
+            buckets.setdefault(display_service_for(service, result), []).append(dict(result))
+    return [(ds, buckets[ds]) for ds in (None, *display_services_for_adapter(service)) if ds in buckets]
+
 
 SERVICE_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 

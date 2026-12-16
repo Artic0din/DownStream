@@ -1803,11 +1803,17 @@ def series_health(cards: list[dict]) -> dict[int, dict]:
     return health
 
 
+def _service_names(entries):
+    names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
+    displays = [ds for tag in names for ds in sources.display_services_for_adapter(tag)]
+    return {**names, **{ds.tag: ds.name for ds in displays}}
+
+
 async def state(request):
     async def downloader_side():
         try:  # the page still opens without Downloader, to fix its settings
             entries = await _async_all_services(request)
-            names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
+            names = _service_names(entries)
             cfg = await _engine(request).system.config()
             # a service with none of its own uses the default CDM; a link pasted on a series picks its service
             return (
@@ -2091,6 +2097,7 @@ async def series_search(request):
                     "label": str(r.get("label") or ""),
                     "description": str(r.get("description") or "")[:240],
                     "url": str(r.get("url") or ""),
+                    **({"display_service": ds.tag} if (ds := sources.display_service_for(show["service"], r)) else {}),
                 }
                 for r in found.results[:30]
                 if r.get("id") or r.get("url")
@@ -2128,7 +2135,7 @@ async def saved_config(request):
     try:
         entries = await _async_all_services(request)
         services = sorted(s["tag"] for s in entries)
-        service_names = {s["tag"]: sonarr_sync.service_name(s) for s in entries}
+        service_names = _service_names(entries)
     except EngineError:
         services, service_names = [], {}
     with sonarr_sync.on_coordinator(coord):
@@ -3442,7 +3449,14 @@ async def download_movie(request):
     if title and not service:
         raise web.HTTPBadRequest(text="Pick the service this title is on")
     await _movie_call(
-        movies.download_now, tmdb, coord, service=service or None, title=title or None, replace=replace, retry=retry
+        movies.download_now,
+        tmdb,
+        coord,
+        service=service or None,
+        title=title or None,
+        catalog=body.get("catalog"),
+        replace=replace,
+        retry=retry,
     )
     return web.json_response({"queued": True})
 
@@ -3673,8 +3687,10 @@ def _availability_service_signatures(
             "auth_state": str(auth_info.get("state") or ""),
             "auth_needs_action": bool(auth_info.get("needs_user_action")),
         }
-        per_service.append(svc_payload)
         legacy_per_service.append({**svc_payload, "auth_validated_at": str(auth_info.get("validated_at") or "")})
+        if sources.display_services_for_adapter(tag):
+            svc_payload["catalog_split"] = 1
+        per_service.append(svc_payload)
         per_service_sigs[tag] = hashlib.sha256(
             json.dumps(
                 {"series_title": serie_title, "series_year": serie_year, **svc_payload},
@@ -3977,7 +3993,13 @@ async def _refresh_series(
 
     if cached_only:
         is_cache_hit = True
-        compatible_rows = [*plan.kept_rows.values(), *plan.cached_rows_for_delta.values()]
+        attached = {(src["service"], src["title"]) for src in attached_sources}
+        compatible_rows = [
+            row
+            for tag, group in (plan.kept_rows | plan.cached_rows_for_delta).items()
+            for row in group
+            if not plan.force_tracks_by_service.get(tag) or (tag, row.get("url")) in attached
+        ]
         hit = {**(cached_entry or {}), "services": compatible_rows}
     elif plan.to_probe:
         is_cache_hit = False
@@ -4043,7 +4065,7 @@ async def _refresh_series(
         raw_merged_started = hit.get("service_probe_started")
         merged_started_map = raw_merged_started if isinstance(raw_merged_started, Mapping) else {}
         transient_errors = {
-            str(row.get("service") or ""): str(row.get("error") or "Check failed")
+            availability.offer_key(row): str(row.get("error") or "Check failed")
             for row in probed["services"]
             if isinstance(row, Mapping)
             and row.get("status") == "error"
@@ -4054,10 +4076,10 @@ async def _refresh_series(
             hit = {
                 **hit,
                 "services": [
-                    {**dict(row), "error": transient_errors[str(row.get("service") or "")]}
+                    {**dict(row), "error": transient_errors[availability.offer_key(row)]}
                     if isinstance(row, Mapping)
                     and row.get("status") == "found"
-                    and str(row.get("service") or "") in transient_errors
+                    and availability.offer_key(row) in transient_errors
                     else row
                     for row in (hit.get("services") or ())
                 ],
@@ -4082,7 +4104,8 @@ async def _refresh_series(
     else:
         is_cache_hit = True
         _record_availability_membership(cache_path, tvdb_str, snapshot_started, current_tags)
-        hit = dict(cached_entry) if cached_entry is not None else {"checked": plan_now.isoformat(), "services": []}
+        hit = dict(cached_entry) if cached_entry is not None else {"checked": plan_now.isoformat()}
+        hit["services"] = [row for group in plan.kept_rows.values() for row in group]
 
     if preview_priority is not None:
         view_show = (
