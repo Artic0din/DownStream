@@ -10,7 +10,7 @@ import re
 from playwright.sync_api import Page, expect
 
 import downstream.web.sync as web_sync
-from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, rich
+from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, rich, with_radarr
 
 FIVE = ["Series", "Schedule", "Downloads", "Services", "Settings"]
 UNDER = {
@@ -107,6 +107,86 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
         screen.get_by_role("heading", name="No Decryption Devices")
     ).to_be_visible()  # built (#462): the harness has none
     assert_accessible(screen)
+
+
+def test_visible_sidebar_links_keep_their_position_independently_of_the_screen(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    server = downstream(with_radarr(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/settings")
+    expect(place(page, "Movies")).to_be_visible()
+    expect(place(page, "Settings")).to_be_in_viewport(ratio=1)
+    sidebar, content = nav(page), page.locator(".scroll")
+    content.evaluate("el => el.scrollTop = el.scrollHeight")
+    main_offset = content.evaluate("el => el.scrollTop")
+    assert main_offset > 0
+    sidebar.evaluate("el => el.scrollTop = el.scrollHeight")
+    offset = sidebar.evaluate("el => el.scrollTop")
+    assert offset > 0
+    assert content.evaluate("el => el.scrollTop") == main_offset
+    content.evaluate("el => el.scrollTop = 0")
+    assert sidebar.evaluate("el => el.scrollTop") == offset
+
+    inbox = place(page, "Inbox")
+    expect(inbox).to_be_in_viewport(ratio=1)
+    inbox.click()
+    expect(inbox).to_have_attribute("aria-current", "page")
+    assert sidebar.evaluate("el => el.scrollTop") == offset
+    expect(inbox).to_be_in_viewport(ratio=1)
+
+    devices = place(page, "Devices")
+    expect(devices).to_be_in_viewport(ratio=1)
+    devices.press("Enter")
+    expect(devices).to_have_attribute("aria-current", "page")
+    assert sidebar.evaluate("el => el.scrollTop") == offset
+    expect(devices).to_be_in_viewport(ratio=1)
+
+
+def test_sidebar_reveals_nested_destinations_and_back_at_the_nearest_edge(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    server = downstream(with_radarr(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/series")
+    expect(place(page, "Movies")).to_be_visible()
+    sidebar = nav(page)
+    devices = place(page, "Devices")
+    expect(devices).not_to_be_in_viewport(ratio=1)
+    go(page, "#/services/devices")
+    expect(devices).to_have_attribute("aria-current", "page")
+    expect(devices).to_be_in_viewport(ratio=1)
+    side, link = sidebar.bounding_box(), devices.bounding_box()
+    assert abs(side["y"] + side["height"] - link["y"] - link["height"]) < 2
+
+    sidebar.evaluate("el => el.scrollTop = el.scrollHeight")
+    series = place(page, "Series")
+    expect(series).not_to_be_in_viewport()
+    page.go_back()
+    expect(series).to_have_attribute("aria-current", "page")
+    expect(series).to_be_in_viewport(ratio=1)
+    assert abs(series.bounding_box()["y"] - sidebar.bounding_box()["y"]) < 2
+
+
+def test_sidebar_keeps_the_current_place_visible_across_resizes_and_phone_tabs(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 800})
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/inbox")
+    inbox = place(page, "Inbox")
+    expect(inbox).to_have_attribute("aria-current", "page")
+    expect(inbox).to_be_in_viewport(ratio=1)
+    assert nav(page).evaluate("el => el.scrollTop") == 0
+    page.set_viewport_size({"width": 1280, "height": 480})
+    expect(inbox).to_be_in_viewport(ratio=1)
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(nav(page).get_by_role("link")).to_have_count(len(FIVE))
+    settings = place(page, "Settings")
+    settings.click()
+    expect(settings).to_have_attribute("aria-current", "page")
+    expect(page.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
+    page.set_viewport_size({"width": 1280, "height": 480})
+    expect(settings).to_have_attribute("aria-current", "page")
+    expect(settings).to_be_in_viewport(ratio=1)
 
 
 def test_the_navigation_counts_what_waits_on_you(downstream, tmp_path, screen):
