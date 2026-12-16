@@ -476,7 +476,8 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     held_ref: list[Route] = []
     held_opts: list[Route] = []
     page.route(re.compile(r"/api/downloader/log\?ref="), lambda r: held_ref.append(r))
-    page.route(re.compile(r"/api/jobs/.+/options$"), lambda r: held_opts.append(r))
+    options_url = "**/api/jobs/job-1/options"
+    page.route(options_url, lambda r: held_opts.append(r))
     run_with_ref = {
         "id": FAILED_RUN,
         "series": "Harbor Lights",
@@ -517,11 +518,17 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     page.evaluate("(c) => window.__es.at(-1).emit([c], '0')", live_batch)
     page.goto(f"{server.url}/#/downloads")
     page.evaluate("(c) => window.__es.at(-1).emit([c], '0')", live_batch)
-    expect(page.get_by_role("button", name="Options")).to_be_visible()
-    page.get_by_role("button", name="Options").click()
-    wait_until(lambda: len(held_opts) == 1)
+    retry_options = page.get_by_role("button", name="Retry With Options", exact=True)
+    expect(retry_options).to_be_hidden()
+    page.get_by_role("link", name=re.compile("^Harbor Lights S01E03")).click()
+    expect(retry_options).to_be_visible()
+    job_options = page.get_by_role("button", name="Options", exact=True)
+    expect(job_options).to_be_visible()
+    with page.expect_request(options_url, timeout=5000):
+        job_options.click()
     page.evaluate("location.hash = '#/downloads/stats'")
     expect(page.get_by_role("heading", name="Stats", level=1)).to_be_visible()
+    assert len(held_opts) == 1
     held_opts[0].fulfill(json={"options": {}, "service_options": {}})
     page.wait_for_timeout(200)
     assert page.locator("dialog[open]").count() == 0, "Stale Job Options dialog opened after route leave"
