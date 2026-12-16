@@ -24,7 +24,7 @@ from beta_harness import (
 )
 
 SLOW = 5_000  # a running check is read again every 1.5 s
-BETTER = "720p AVC SDR → 1080p AVC SDR"
+BETTER = "Upgrade to 1080p"
 SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 BUSY = "A check of Sonarr is running: The Long Field. Try again once it ends."
 
@@ -63,6 +63,9 @@ def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, scree
     expect(found).to_be_visible(timeout=SLOW)
     expect(screen.locator("#live")).to_have_text("2 upgrades found")
     expect(panel.get_by_role("button", name=re.compile("^Upgrade"))).to_have_count(2)
+    expect(panel.locator(".offer").filter(has_text=BETTER)).to_have_count(2)
+    expect(panel).not_to_contain_text("→")
+    expect(panel).not_to_contain_text("AVC")
     for episode_id in (1001, 1002):
         expect(panel.locator(f'[data-redl="{episode_id}"]')).to_have_text("Upgrade")
     assert_accessible(screen)
@@ -300,8 +303,12 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
     )
     opened(downstream, tmp_path, screen)
     screen.locator('[data-season-toggle="1"]').click()
-    for n, (tag, label) in enumerate(
-        (("DSNP", "720p AVC SDR → 2160p HEVC DV · Disney+"), ("ATVP", "Disney+ → Apple TV+ (1080p AVC SDR)")), 1
+    for n, (tag, label, confirmation) in enumerate(
+        (
+            ("DSNP", "Upgrade to 2160p", "Upgrade to 2160p on Disney+"),
+            ("ATVP", "Preferred service", "Switch to Apple TV+"),
+        ),
+        1,
     ):
         row = screen.locator(".s-panel .ep").filter(has_text=f"Episode {n}")
         expect(row).to_contain_text(label)
@@ -309,13 +316,14 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
         button = row.get_by_role("button", name=f"Upgrade Harbor Lights S01E0{n}")
         button.click()
         dialog = screen.get_by_role("alertdialog", name=f"Upgrade S01E0{n}?")
-        expect(dialog).to_contain_text(label)
+        expect(dialog).to_contain_text(confirmation)
         dialog.get_by_role("button", name="Cancel").click()
         expect(dialog).to_have_count(0)
         assert len(calls) == n - 1
         button.click()
         dialog.get_by_role("button", name="Upgrade").click()
         expect(row).to_contain_text("Queued")
+        expect(row).not_to_contain_text(label)
         expect(button).to_have_count(0)
         assert len(calls) == n
         assert calls[-1] == {
@@ -326,6 +334,28 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
         }
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
+
+
+def test_same_resolution_upgrade_names_the_improvement(downstream, tmp_path, page):
+    item = {
+        "episodeId": 1001,
+        "episodeFileId": 1501,
+        "file": "720p AVC SDR",
+        "better": "720p HEVC DV",
+        "service": "DSNP",
+    }
+    page.route("**/api/upgrades?tvdb=900001", lambda route: route.fulfill(json={"items": [item], "scanned": True}))
+    opened(downstream, tmp_path, page)
+    page.locator('[data-season-toggle="1"]').click()
+    offer = (
+        page.locator(".s-panel .ep")
+        .filter(has_text="Episode 1")
+        .locator(".offer")
+        .filter(has=page.get_by_role("img", name="Disney+"))
+    )
+    expect(offer).to_have_text("720p · Upgrade to Dolby Vision")
+    page.get_by_role("button", name="Upgrade Harbor Lights S01E01").click()
+    expect(page.get_by_role("alertdialog")).to_contain_text("Upgrade to Dolby Vision on Disney+")
 
 
 def test_season_does_not_offer_a_running_or_replaced_upgrade(downstream, tmp_path, page):
@@ -354,8 +384,8 @@ def test_all_episodes_confirms_and_queues_each_upgrade_on_its_own_service(downst
     page.get_by_role("button", name="Select Upgrades, Season 1").click()
     page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Upgrade 2 Episodes").click()
     dialog = page.get_by_role("alertdialog")
-    expect(dialog).to_contain_text("720p → 1080p · Apple TV+")
-    expect(dialog).to_contain_text("720p → 2160p · Disney+")
+    expect(dialog).to_contain_text("Upgrade to 1080p on Apple TV+")
+    expect(dialog).to_contain_text("Upgrade to 2160p on Disney+")
     dialog.get_by_role("button", name="Upgrade").click()
     expect(page.locator("#live")).to_have_text("2 episodes queued")
     assert calls == [

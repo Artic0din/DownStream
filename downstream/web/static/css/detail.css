@@ -52,20 +52,20 @@
 .hero .acts { align-items: center; }
 .hero .service-logos { gap: var(--s2); }
 .hero .service-logo, [data-found] .service-logo { width: 36px; }
-.s-head { grid-template-columns: minmax(0, 1fr) fit-content(42%); }
+.s-head { grid-template-columns: minmax(0, 1fr) fit-content(42%); row-gap: 6px; }
 .s-head .trail { min-width: 0; justify-content: end; }
 .s-head .service-logos, .ep-services .service-logos { justify-content: end; }
 .s-head .chev { flex: none; }
-.s-head .season-quality { margin-top: 6px; }
+.s-head > :is(.season-quality, .qpill) { grid-column: 1 / -1; justify-self: start; }
 .season-quality .qpill { padding-inline: 7px; }
 [data-sq] { gap: var(--s2); }
 .qavail { gap: 5px 10px; font: 600 var(--t-cap)/1.3 var(--font); color: var(--label); }
-.offer { flex-wrap: nowrap; }
+.offer { flex-wrap: nowrap; min-width: 0; }
 .offer .service-logo { width: 22px; font-size: 8px; }
 .ep .qmeta, .ep .qavail { margin-top: 5px; }
 .qmeta { display: block; font-size: var(--t-cap); color: var(--label-2); }
 .qmeta strong { font-weight: 600; }
-.ep .t, .qmeta, .ep .up { overflow-wrap: anywhere; }
+.ep .t, .qmeta, .offer { overflow-wrap: anywhere; }
 .sheet .adv-sec { margin-top: var(--s4); } .sheet .adv-sec h3 { margin: 0 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
 /* blurred by a layer of its own: a backdrop filter on .eptop would pin the phone's selection bar to it, not to the screen */
 .eptop::before { content: ""; position: absolute; inset: 0; z-index: -1; background: color-mix(in oklch, var(--bg) 86%, transparent); -webkit-backdrop-filter: blur(24px);
@@ -104,8 +104,6 @@
 .sec [data-k="up"] { display: contents; }
 .sec-h { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .sec-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
-.ep .up { display: flex; align-items: flex-start; gap: 4px; margin-top: 4px; font: 600 var(--t-foot)/1.3 var(--font); color: var(--label); }
-.ep .up .ic { flex: none; width: 14px; height: 14px; margin-top: 1px; stroke-width: 2.4; }
 /* Bulk Episodes screen: filter bar, collapsible seasons, compact rows, and selection bar */
 .ep-bar { display: grid; gap: var(--s3); margin: var(--s2) 0 var(--s4); min-width: 0; }
 .ep-bar-top { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); min-width: 0; }
@@ -145,8 +143,6 @@
 .ep-row.dim .t, .ep-row.disk .t { color: var(--label-2); font-weight: 500; }
 .ep-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: var(--t-cap); color: var(--label-2); }
 .ep-date { white-space: nowrap; }
-.ep-row .up { display: inline-flex; align-items: center; gap: 4px; font: 600 var(--t-cap)/1.3 var(--font); color: var(--label); }
-.ep-row .up .ic { width: 13px; height: 13px; stroke-width: 2.4; }
 .ep-row .trail { display: flex; align-items: center; gap: var(--s2); font-size: var(--t-foot); color: var(--label-2); }
 .ep-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font: 600 var(--t-cap)/1.2 var(--font); white-space: nowrap; }
 .ep-pill.miss { background: color-mix(in oklch, var(--warn-fill) 14%, var(--surface)); color: light-dark(oklch(0.41 0.12 62), var(--warn)); }

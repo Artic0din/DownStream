@@ -1,6 +1,6 @@
 // Radarr's movies (#132): the shelf, and one movie: the services that have it, best first, and its download (#273). Params: tmdb, for one movie.
 import { S, api, banner, busy, empty, esc, failed, field, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
-import { serviceLogo, serviceLogos } from './availability.js';
+import { qualityName, serviceLogo, serviceLogos } from './availability.js';
 
 const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
 const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
@@ -70,8 +70,8 @@ const spoken = (label, codes) => codes.length ? `${label}: ${codes.slice(0, 4).m
 function available({ search, status, waiting }, verb = status === 'imported' ? 'Redownload' : 'Download') {
   if (!search) return '';
   const n = search.searched.length, rows = search.matches.map((h, i) => `<div class="cell lead" role="listitem">${serviceLogo(h.service)}<div><div class="t">${esc(svc(h.service))}</div>${
-    h.quality ? `<div class="s">${esc(h.quality)}</div>` : ''}${h.track_error ? `<div class="s bad">${esc(h.track_error)}</div>`
-    : h.step_label ? `<div class="s"><span class="qpill">Step ${esc(h.ladder_step)}: ${esc(h.step_label)}</span></div>` : ''}${
+    h.quality ? `<div class="s">${esc(qualityName(h.quality))}</div>` : ''}${h.track_error ? `<div class="s bad">${esc(h.track_error)}</div>`
+    : h.step_label ? `<div class="s"><span class="qpill">Step ${esc(h.ladder_step)}: ${esc(qualityName(h.step_label))}</span></div>` : ''}${
     [spoken('Audio', h.audio), spoken('Subtitles', h.subtitles)].filter(Boolean).map(l => `<div class="s">${esc(l)}</div>`).join('')}</div><button class="btn sm"
     type="button" data-get="${i}" aria-label="${verb} from ${esc(svc(h.service))}" ${status !== 'downloading' && !waiting && h.ladder_fit ? '' : 'disabled'}>${verb}</button></div>`).join('');
   return `<section data-found aria-labelledby="mv-found"><div class="sec"><h2 id="mv-found">Available On</h2></div>${rows ? `<div class="group" role="list">${rows}</div>`

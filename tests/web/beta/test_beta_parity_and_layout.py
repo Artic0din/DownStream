@@ -397,14 +397,16 @@ def test_episodes_redownload_on_disk_and_show_full_and_probed_quality(downstream
     page.goto(f"{server.url}/#/series/900001/episodes")
     expect(page.get_by_role("heading", name="Season 1")).to_be_visible()
     # Probed per-season service quality (#139)
-    expect(page.locator('[data-sq="1"] .qpill')).to_have_text(["2160p", "DV", "H.265", "EAC3", "5.1", "Atmos"])
+    expect(page.locator('[data-sq="1"] .qpill')).to_have_text(
+        ["2160p", "Dolby Vision", "H.265", "Dolby Digital+", "5.1", "ATMOS"]
+    )
     expect(page.locator(".ep-row .qavail")).to_have_count(0)
     # Full on-disk video/audio quality from e.file
     ep1_row = page.locator('[data-ep="1001"]')
     expect(ep1_row).to_contain_text("1080p")
     expect(ep1_row).to_contain_text("H.265")
     expect(ep1_row).to_contain_text("HDR10")
-    expect(ep1_row).to_contain_text("E-AC-3")
+    expect(ep1_row).to_contain_text("Dolby Digital+")
     expect(ep1_row).to_contain_text("5.1")
     # Any on-disk episode can be selected and redownloaded with replace: true, once the file it replaces is confirmed (#193)
     ep1_tick = ep1_row.locator('input[type="checkbox"]')

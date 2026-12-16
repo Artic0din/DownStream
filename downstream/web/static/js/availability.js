@@ -14,7 +14,29 @@ export function serviceLogos(tags) {
 }
 
 const pageTag = (source, n) => source.season_pages?.[n]?.service || source.service;
-const qualityText = q => [q?.video || (q?.height && `${q.height}p`), q?.audio].filter(Boolean).join(' · ');
+export function qualityName(text = '') {
+  return String(text || '').replace(/\b(?:AVC|H264)\b/gi, 'H.264').replace(/\b(?:HEVC|H265)\b/gi, 'H.265')
+    .replace(/\b(?:E-?AC-?3|EC-?3|DDP)\b|\bDD\+/gi, 'Dolby Digital+').replace(/\bAC-?3\b|\bDD\b/gi, 'Dolby Digital')
+    .replace(/\batmos\b/gi, 'ATMOS').replace(/\bDV\b/g, 'Dolby Vision').replace(/\bHDR10P\b/g, 'HDR10+');
+}
+const qualityText = q => qualityName([q?.video || (q?.height && `${q.height}p`), q?.audio].filter(Boolean).join(' · '));
+export function resolutionOf(text) {
+  return text?.match(/\b\d+p\b/i)?.[0];
+}
+function upgradeChange(up) {
+  if (up.upgrade_reason === 'service') return 'Preferred service';
+  const next = resolutionOf(up.better), before = resolutionOf(up.file);
+  if (next && (!before || parseInt(next, 10) > parseInt(before, 10))) return `Upgrade to ${next}`;
+  if (next && next !== before) return `Switch to ${next}`;
+  const current = qualityName(up.file).split(' from ')[0];
+  const extra = qualityName(up.better).match(/Dolby Vision|HDR10\+?|HLG|ATMOS|H\.26[45]|AV1/g)?.findLast(x => !current.includes(x));
+  if (extra) return `Upgrade to ${extra}`;
+  return up.group && up.fileStep === up.betterStep ? 'Preferred release' : 'Preferred quality';
+}
+export function upgradeDescription(up, fallback) {
+  const name = svc(up.service || fallback);
+  return up.upgrade_reason === 'service' && name ? `Switch to ${name}` : upgradeChange(up) + (name ? ` on ${name}` : '');
+}
 const height = q => Number(q?.video?.match(/\b(\d+)p\b/i)?.[1] || q?.height || 0);
 
 export function seriesAvailability(u, eps, probe, cached, upgrades) {
@@ -99,7 +121,11 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
       else if (matching.length === 1 && accepts(probe, u, n, e.id, merged)) addSonarrMatch(matching[0].listing, matching[0].config, merged);
     }
     for (const [tag, numbers] of entry.serviceEpisodeNumbers) if (numbers.has(e.episodeNumber)) add(tag);
-    if (upgrade) add(upgrade.service || pageTag(u, n), { video: upgrade.better });
+    if (upgrade) {
+      const tag = upgrade.service || pageTag(u, n);
+      add(tag, { video: upgrade.better });
+      if (tag && !upgrade.running) offers.get(tag).change = upgradeChange(upgrade);
+    }
     episodes.set(e.id, { services: [...offers.values()], upgrade });
   }
   for (const [n, entry] of seasons) {
@@ -112,16 +138,17 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
 export function seasonPills(season, checking) {
   const q = qualityText(season.samples.get(season.winner));
   if (!q) return checking ? '<span class="qpill muted" aria-hidden="true">Checking quality…</span>' : '';
-  const tokens = q.split(/\s+/).filter(x => !['·', '+', '?', '?p'].includes(x));
+  const tokens = (q.match(/Dolby Digital\+?|Dolby Vision|\S+/g) || []).filter(x => !['·', '+', '?', '?p'].includes(x));
   const label = esc(`Season sample from ${svc(season.winner)}`);
   return `<span class="season-quality" role="group" aria-label="${label}" title="${label}">${tokens.map(x => `<span class="qpill">${esc(x)}</span>`).join('')}</span>`;
 }
-export function availLine(list, disk) {
+export function availLine(list, disk, busy = false) {
   if (!list.length) return '';
-  return `<span class="qavail">${list.map(({ service, resolution, sample }) => {
+  return `<span class="qavail">${list.map(({ service, resolution, sample, change }) => {
     const note = sample ? [`Season sample${sample.episode ? ` (${sample.episode})` : ''}`, qualityText(sample) || resolution].filter(Boolean).join(' · ') : '';
     const available = parseInt(resolution, 10);
     const comparison = !disk || !available ? '' : available > disk ? 'Higher resolution than on disk' : available < disk ? 'Lower resolution than on disk' : 'Same resolution as on disk';
-    return `<span class="offer">${serviceLogo(service, [note, comparison].filter(Boolean).join(' · '))}${esc(resolution)}</span>`;
+    const label = !change || busy ? resolution : resolution && !change.endsWith(resolution) ? `${resolution} · ${change}` : change;
+    return `<span class="offer">${serviceLogo(service, [note, comparison].filter(Boolean).join(' · '))}<span>${esc(label)}</span></span>`;
   }).join('')}</span>`;
 }

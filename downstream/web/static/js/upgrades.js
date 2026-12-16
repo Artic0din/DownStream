@@ -1,6 +1,7 @@
 // Upgrades (#458): every episode whose file is below its ladder where the service now has better, across the series of the
 // main Sonarr, and the check that finds them. The ticked ones download again, replacing their file.
-import { S, LATE, api, busy, confirmed, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, svc, when } from 'app';
+import { S, LATE, api, busy, confirmed, empty, esc, failed, glyph, ic, img, live, say, skeleton, state, when } from 'app';
+import { resolutionOf, upgradeDescription } from './availability.js';
 import { amb, ask, fill, ladderOf, mini, pages, plural } from './series.js';
 
 const BACK = `<div class="navrow narrow-only"><a class="back" href="#/downloads">${ic('back')}Downloads</a></div>`;
@@ -15,11 +16,10 @@ export function render(root) {
   const series = tvdb => S?.series.find(s => s.tvdbId === tvdb);
   const free = i => !i.running && !sent.has(i.episodeId);
   function row(i) {
-    const label = i.upgrade_reason === 'service'
-      ? `${i.current_service ? `${svc(i.current_service)} → ` : ''}${svc(i.service)} (${i.better})`
-      : `${i.file} → ${i.better}${i.service ? ` · ${svc(i.service)}` : ''}`;
-    const body = `<div><div class="t"><span class="sr">${esc(i.series)} </span>${esc(i.title || i.sxxeyy)}</div><div class="s">${esc(i.sxxeyy)}</div>
-      <div class="up">${ic('up')}<span>${esc(label)}</span></div></div>`;
+    const label = upgradeDescription(i);
+    const disk = resolutionOf(i.file);
+    const body = `<div><div class="t"><span class="sr">${esc(i.series)} </span>${esc(i.title || i.sxxeyy)}</div><div class="s">${esc(i.sxxeyy)}${disk ? ` · ${esc(disk)} on disk` : ''}</div>
+      <div class="up"><span>${esc(label)}</span></div></div>`;
     return free(i) ? `<label class="cell lead pickrow"><input class="tick" type="checkbox" value="${i.episodeId}" ${picked.has(i.episodeId) ? 'checked' : ''}>${body}<span></span></label>`
       : `<div class="cell lead pickrow"><span class="tick-ph"></span>${body}<span class="trail">${i.running ? spin('Downloading') : '<span class="status">Queued</span>'}</span></div>`;
   }

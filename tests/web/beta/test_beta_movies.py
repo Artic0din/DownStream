@@ -106,9 +106,11 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
         for area in (screen.locator(".hero .acts"), rows.nth(i)):
             expect(area.get_by_role("img", name=name)).to_be_visible()
             expect(area.locator(f'img[alt="{name}"]')).to_have_attribute("src", f"/services/{tag}.png")
-    expect(rows.nth(0)).to_contain_text(re.compile(r"Apple TV\+.*2160p HEVC DV · 15\.2 Mbps.*Audio: English, French"))
+    expect(rows.nth(0)).to_contain_text(
+        re.compile(r"Apple TV\+.*2160p H\.265 Dolby Vision · 15\.2 Mbps.*Audio: English, French")
+    )
     expect(rows.nth(0)).to_contain_text("Subtitles: English")
-    expect(rows.nth(1)).to_contain_text(re.compile(r"Disney\+.*1080p AVC SDR · 6\.4 Mbps"))
+    expect(rows.nth(1)).to_contain_text(re.compile(r"Disney\+.*1080p H\.264 SDR · 6\.4 Mbps"))
     expect(found).to_contain_text(re.compile(r"Searched 2 services · \d\d:\d\d"))
     expect(screen.get_by_role("button", name="Download Best")).to_be_enabled()
     expect(screen.get_by_role("button", name="Search Again")).to_be_enabled()

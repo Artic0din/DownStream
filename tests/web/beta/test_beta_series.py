@@ -1800,12 +1800,12 @@ def test_series_and_episodes_separate_service_samples_from_disk_and_omit_negativ
     expect(missing_sec.locator(".qavail")).to_have_text(["2160p", "2160p"])
     expect(missing_sec).not_to_contain_text("Not on")
     expect(missing_sec.get_by_role("img", name="Apple TV+").first).to_have_accessible_description(
-        re.compile("Season sample.*2160p HEVC DV")
+        re.compile("Season sample.*2160p H.265 Dolby Vision")
     )
 
     s1_btn = page.get_by_role("button", name=re.compile(r"^Season 1"))
     s2_btn = page.get_by_role("button", name=re.compile(r"^Season 2"))
-    pills = ["2160p", "HEVC", "DV", "EC3", "5.1", "Atmos"]
+    pills = ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
     expect(s1_btn.locator(".qpill")).to_have_text(pills)
     expect(s2_btn).not_to_contain_text("Not on")
     expect(s2_btn.locator(".service-logo")).to_have_count(0)
@@ -1827,7 +1827,9 @@ def test_series_and_episodes_separate_service_samples_from_disk_and_omit_negativ
     assert_accessible(page)
 
     page.goto(f"{server.url}/#/series/900001/episodes")
-    expect(page.locator('[data-sq="1"] .qpill')).to_have_text(["2160p", "HEVC", "DV", "EC3", "5.1", "Atmos"])
+    expect(page.locator('[data-sq="1"] .qpill')).to_have_text(
+        ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
+    )
     expect(page.locator('[data-sq="2"]')).to_be_empty()
     expect(page.locator('[data-ep="1003"] .qavail')).to_have_text("2160p")
     expect(page.locator('[data-ep="1021"] .qavail')).to_have_count(0)
@@ -1857,7 +1859,7 @@ def test_check_episodes_preserves_cached_qualities_then_updates_with_fresh_probe
     q_routes = held(page, "probe/qualities")
     page.goto(f"{server.url}/#/series/900001")
     s1_btn = page.get_by_role("button", name=re.compile(r"^Season 1"))
-    expect(s1_btn.locator(".qpill")).to_have_text(["720p", "AVC", "SDR", "AAC", "2.0"])
+    expect(s1_btn.locator(".qpill")).to_have_text(["720p", "H.264", "SDR", "AAC", "2.0"])
 
     stan = {"service": "STAN", "status": "found", "seasons": {"1": {"episode_numbers": [1]}}}
     replace(page, "series/900001/availability", body=json.dumps({"services": [stan]}))
@@ -1866,7 +1868,7 @@ def test_check_episodes_preserves_cached_qualities_then_updates_with_fresh_probe
     expect(s1_btn.locator('img[src="/services/STAN.png"]')).to_have_count(1)
     until(page, lambda: bool(q_routes))
     # Existing quality stays visible while refreshed quality is in flight.
-    expect(s1_btn.locator(".qpill")).to_have_text(["720p", "AVC", "SDR", "AAC", "2.0"])
+    expect(s1_btn.locator(".qpill")).to_have_text(["720p", "H.264", "SDR", "AAC", "2.0"])
     expect(page.locator('[data-k="missing"] .qavail').first).to_have_text("720p")
 
     q_routes.pop(0).continue_()
@@ -1936,7 +1938,9 @@ def test_episodes_screen_preserves_selection_when_quality_arrives_and_skips_fail
             "pages": {"1": {"count": 4}, "2": {"error": "offline"}},
         }
     )
-    expect(page.locator('[data-sq="1"] .qpill')).to_have_text(["2160p", "HEVC", "DV", "EC3", "5.1", "Atmos"])
+    expect(page.locator('[data-sq="1"] .qpill')).to_have_text(
+        ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
+    )
     expect(page.locator('[data-ep="1001"]').get_by_role("img", name="Disney+")).to_be_visible()
     expect(page.locator('[data-ep="1002"] .qavail')).to_have_count(0)
     expect(box).to_be_checked()
