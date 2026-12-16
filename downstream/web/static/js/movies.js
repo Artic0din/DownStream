@@ -107,7 +107,8 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
   const ladders = [['', 'Default'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const langs = name => [u[name] || []].flat().join(', ');  // a language alone in YAML (audio: en) is a list of one
   const act = (attr, cls, icon, label) => `<button class="btn ${cls}" type="button" ${attr}>${ic(icon)}${label}</button>`;
-  const search = act('data-search', top ? '' : 'primary', 'search', m.search ? 'Search Again' : 'Search Services');
+  const search = m.search ? `<button class="icon-btn" type="button" data-search aria-label="Search Again" title="Search Again">${ic('search')}</button>`
+    : act('data-search', 'primary', 'search', 'Search Services');
   paint(root, `<div class="navrow wide-only"><a class="back" href="#/movies">${ic('back')}Movies</a></div>
     <section class="stage hero" aria-labelledby="view-h"><div class="in">${m.fanart ? `<div class="art">${img(m.fanart)}</div>` : ''}
     <a class="icon-btn glass backbtn narrow-only" href="#/movies" aria-label="Back to Movies">${ic('back')}</a><div class="copy">

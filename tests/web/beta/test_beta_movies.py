@@ -226,7 +226,13 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     expect(rows.nth(1)).to_contain_text(re.compile(r"Disney\+.*1080p H\.264 SDR · 6\.4 Mbps"))
     expect(found).to_contain_text(re.compile(r"Searched 2 services · \d\d:\d\d"))
     expect(screen.get_by_role("button", name="Download Best")).to_be_enabled()
-    expect(screen.get_by_role("button", name="Search Again")).to_be_enabled()
+    again = screen.get_by_role("button", name="Search Again")
+    expect(again).to_be_enabled()
+    expect(again).to_have_text("")
+    expect(again.locator("svg")).to_be_visible()
+    with screen.expect_request(f"**/movies/{FILM['tmdbId']}/search"):
+        again.click()
+    expect(again).to_be_enabled()
     expect(screen.get_by_role("button", name="Search Services")).to_have_count(0)
     assert not server.downloader.jobs  # a search alone downloads nothing
     assert_accessible(screen)
