@@ -122,7 +122,7 @@ def _dashboard_client_ip(request: web.Request, serve: dict[str, Any] | None = No
         addr = ipaddress.ip_address(candidate)
     except ValueError:
         return candidate
-    if addr.version == 6 and addr.ipv4_mapped:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
         return str(addr.ipv4_mapped)
     return str(ipaddress.ip_network(f"{addr}/64", strict=False)) if addr.version == 6 else candidate
 
