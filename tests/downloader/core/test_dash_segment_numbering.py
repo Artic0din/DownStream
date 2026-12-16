@@ -21,7 +21,8 @@ TIMELINE_MPD = """
 </MPD>
 """
 
-# github.com/Artic0din/DownStream/issues/37: 96.72s at 6s per segment is 17 segments, 0 to 16, never a segment 17.
+# Upstream issue #37 covers 96.72s at 6s per segment, giving 17 segments numbered 0 to 16.
+# Original issue reference: https://github.com/threadalus/DownStream/blob/e00f6cca8693fb3ea82064d4e0f7b4a6ac1307f2/tests/core/test_dash_segment_numbering.py#L24
 DURATION_MPD = """
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{seconds}S">
   <Period id="0" start="PT0S" duration="PT{seconds}S">

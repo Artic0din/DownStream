@@ -1,6 +1,6 @@
 services:
   downstream:
-    image: ghcr.io/artic0din/downstream:latest
+    image: ghcr.io/threadalus/downstream:latest
     container_name: downstream
     user: "${PUID:-1000}:${PGID:-1000}"
     init: true
