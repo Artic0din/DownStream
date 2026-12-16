@@ -21,15 +21,11 @@ export function qualityName(text = '') {
 }
 export function fullFile(f) {
   if (!f) return '';
-  const hdr = f.track?.range && f.track.range !== 'SDR' ? f.track.range : '';
   const br = f.videoBitrate || f.averageBitrate;
-  const mbps = br ? `${(br / 1e6).toFixed(1)} Mbps` : '';
-  const aud = [f.audio, f.channels].filter(Boolean).join(' ');
-  const al = f.audioLanguages?.length ? f.audioLanguages.join('/') : '';
-  const sl = f.subtitles?.length ? `Subs: ${f.subtitles.slice(0, 3).join('/')}` : '';
-  const gb = f.size ? `${(f.size / 1e9).toFixed(1)} GB` : '';
-  const parts = [f.height && `${f.height}p`, qualityName(f.video), qualityName(hdr), mbps, qualityName(aud), al, sl, gb, f.releaseGroup].filter(Boolean);
-  return parts.join(' · ');
+  return [f.height && `${f.height}p`, qualityName(f.video), f.track?.range !== 'SDR' && qualityName(f.track?.range),
+    br && `${(br / 1e6).toFixed(1)} Mbps`, qualityName([f.audio, f.channels].filter(Boolean).join(' ')), f.audioLanguages?.join('/'),
+    f.subtitles?.length && `Subs: ${f.subtitles.slice(0, 3).join('/')}`, f.size && `${(f.size / 1e9).toFixed(1)} GB`, f.releaseGroup
+  ].filter(Boolean).join(' · ');
 }
 const qualityText = q => qualityName([q?.video || (q?.height && `${q.height}p`), q?.audio].filter(Boolean).join(' · '));
 export function resolutionOf(text) {

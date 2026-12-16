@@ -1,15 +1,10 @@
-// Schedule (#460): Sonarr's calendar a week at a time from today, at each managed series' own release time where it has
-// one; the next sync and the late episodes it will try again; the series hidden from it. Read only: Episodes downloads.
-import { S, api, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet, skeleton, state, time } from 'app';
+import { S, api, banner, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet, skeleton, state, time } from 'app';
 import { amb, ask, logo, weekday } from './series.js';
 
 /* ---------- Days ---------- */
 // A day's key, YYYY-MM-DD in local time; a key's own moment is UTC midnight, formatted in UTC so offsets never drift
 const key = at => day(at, { year: 'numeric', month: '2-digit', day: '2-digit' }).split('/').reverse().join('-');
-const date = (k, n = 0) => {
-  const [y, m, d] = k.split('-').map(Number);
-  return Date.UTC(y, m - 1, d + n);
-};
+const date = (k, n = 0) => Date.parse(k) + n * 864e5;
 const shift = (k, n = 0) => new Date(date(k, n)).toISOString().slice(0, 10);
 const at = e => Date.parse(e.release || e.airDateUtc);  // a managed series' release time (web.py describe_episode), else the airing
 const named = k => {
@@ -29,7 +24,8 @@ const LAZY = 'decoding="async" loading="lazy"';
 const EARLY = 14;  // the most days a service has an episode before it airs (sync.py EARLY_DAYS_MAX)
 const FINALE = { season: 'Season Finale', series: 'Series Finale', midseason: 'Mid-Season Finale' };  // TVDB's finaleType
 const series = e => S?.series.find(s => s.tvdbId === e.tvdbId) || { title: e.series };
-const thumb = s => s.fanart ? `<div class="thumb">${img(s.fanart, '', LAZY)}</div>` : `<div class="thumb none">${ic('series')}</div>`;
+const thumb = (s, icon = 'series') => s.fanart ? `<div class="thumb">${img(s.fanart, '', LAZY)}</div>` : `<div class="thumb none">${ic(icon)}</div>`;
+const film = m => `<a class="air" href="#/movies/${m.tmdbId}">${thumb(m, 'play')}<div class="atext"><div class="t ell">${esc(m.title)}</div><div class="s">Digital Release</div></div></a>`;
 const mark = e => e.hasFile ? ['ok', 'check', 'Downloaded'] : e.waitingImport ? ['warn', 'tray', 'Ready to Import']
   : !e.managed ? ['', '', 'Available to Manage'] : FINALE[e.finale] ? ['', '', FINALE[e.finale]] : null;
 function air(e, nets) {
@@ -64,41 +60,45 @@ const overdue = n => n ? `<span class="status warn">${glyph('warn', 'bang')}<spa
 const loading = thisWeek => `${thisWeek ? '<div class="sk feature-sk" aria-hidden="true"></div>' : ''}<div class="sched" aria-hidden="true"><div class="days">
   <div class="sec"><i class="sk"></i></div><div class="airs">${'<div class="air"><div class="thumb sk"></div><div><i class="sk"></i><i class="sk"></i></div></div>'
   .repeat(4)}</div></div>${sync('', skeleton(2))}</div><span class="sr" role="status">Loading the schedule</span>`;
-// Up Next is this week's only, the first still to arrive: its episode leaves the days, and a day with nothing else goes with it
-function week(cal, sch, start, thisWeek, sent, nets) {
+const releasesIn = (start, end = shift(start, 7)) => m => m.digitalRelease >= start && m.digitalRelease < end;
+function week({ cal, sch, nets }, movies, start, thisWeek, sent) {
   const hidden = S.config.hidden_series, end = shift(start, 7);
   const shown = cal.filter(e => at(e) && key(at(e)) >= start && key(at(e)) < end && !hidden.includes(e.tvdbId)).sort((a, b) => at(a) - at(b));
   const next = thisWeek && shown.find(e => e.managed && !e.hasFile && !e.waitingImport && at(e) > Date.now());
-  const rest = shown.filter(e => e !== next), days = [...new Set(rest.map(e => key(at(e))))];
-  const body = days.length ? days.map(k => `<section class="day" aria-labelledby="d-${k}"><div class="sec"><h2 id="d-${k}">${heading(k)}</h2></div>
-    <div class="airs">${rest.filter(e => key(at(e)) === k).map(e => air(e, nets)).join('')}</div></section>`).join('')
-    : next ? `<section class="day" aria-labelledby="d-rest"><div class="sec"><h2 id="d-rest">Also This Week</h2></div><div class="group"><div class="cell">
+  const days = {};
+  for (const m of movies.filter(releasesIn(start, end))) (days[m.digitalRelease] ??= []).push(film(m));
+  for (const e of shown) if (e !== next) (days[key(at(e))] ??= []).push(air(e, nets));
+  const body = Object.keys(days).sort().map(k => `<section class="day" aria-labelledby="d-${k}"><div class="sec"><h2 id="d-${k}">${heading(k)}</h2></div>
+    <div class="airs">${days[k].join('')}</div></section>`).join('')
+    || (next ? `<section class="day" aria-labelledby="d-rest"><div class="sec"><h2 id="d-rest">Also This Week</h2></div><div class="group"><div class="cell">
       <span class="quiet">${hidden.length ? 'Nothing else shown' : 'Nothing else airs'}</span></div></div></section>`
-    : empty('cal', `Nothing Airs ${thisWeek ? 'This' : 'That'} Week`, '', '<button class="btn" type="button" data-week="1">Later Week</button>');
+    : empty('cal', `Nothing Airs ${thisWeek ? 'This' : 'That'} Week`, '', '<button class="btn" type="button" data-week="1">Later Week</button>'));
   return `${next ? upNext(next) : ''}<div class="sched"><div class="days">${body}</div>
     ${sync(`${overdue(sch.missing.length)}<span class="status">${glyph('', 'sync')}<span class="num">${time(sch.nextSync)}</span></span>`, late(sch.missing, sent))}</div>`;
 }
 
 export function render(root) {
   const today = key(Date.now()), sent = new Set();
-  let start = today, data = null, error = '', asked = 0, saving = Promise.resolve(), last = new Map(), gone = false;
+  let start = today, data = null, movies = [], error = '', asked = 0, saving = Promise.resolve(), last = new Map(), gone = false;
   root.innerHTML = `<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Schedule</h1><button class="btn" type="button" data-sheet disabled>
     Hidden Series <span class="num" data-n></span></button></div><div class="weekbar"><div class="pager" role="group" aria-label="Week">
     <button class="icon-btn" type="button" data-week="-1" aria-label="Earlier Week">${ic('back', 'b')}</button><span class="pg num" aria-live="polite" data-span></span>
     <button class="icon-btn" type="button" data-week="1" aria-label="Later Week">${ic('back', 'b fwd')}</button></div>
     <button class="btn sm" type="button" data-week="0">This Week</button></div><div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  // What had focus may be gone or off now: the heading takes it
-  const draw = () => {
+  const tvControls = () => body.querySelectorAll('a:not([href^="#/movies/"]), [data-dl]');
+  const draw = (addingMovies = false) => {
     const had = root.contains(document.activeElement);
+    const focused = addingMovies && had ? [...tvControls()].indexOf(document.activeElement) : -1;
     root.querySelector('[data-span]').textContent = span(start);
     root.querySelector('[data-week="0"]').hidden = start === today;
     root.querySelectorAll('.pager button').forEach(b => { b.disabled = !!error; });
     if (S) root.querySelector('[data-n]').textContent = S.config.hidden_series.length;
     root.querySelector('[data-sheet]').disabled = !S;
     body.innerHTML = error ? empty('alert', 'Can’t Load the Schedule', error, '<button class="btn primary" type="button" data-again>Try Again</button>', true)
-      : data ? week(data.cal, data.sch, start, start === today, sent, data.nets) : loading(start === today);
-    if (had && (!root.contains(document.activeElement) || document.activeElement.disabled)) root.querySelector('h1').focus();
+      : data ? week(data, movies, start, start === today, sent) : loading(start === today);
+    if (focused >= 0) tvControls()[focused]?.focus();
+    else if (had && (!root.contains(document.activeElement) || document.activeElement.disabled)) root.querySelector('h1').focus();
   };
   let known = false;  // /api/state loaded this visit: the series' art and the hidden list
   const ready = () => known || state().then(() => { known = true; });
@@ -123,9 +123,6 @@ export function render(root) {
     }
     if (mine === asked && !gone) draw();
   }
-  // Each switch is saved at once, one save at a time in the order asked, so the last answer is how it is saved. The
-  // answer to a switch's last save puts it as saved, in the sheet open now (it may be drawn again since); a refusal's
-  // words show under the list
   function hide(input) {
     const tvdbId = +input.dataset.tvdb, hidden = !input.checked, mine = (last.get(tvdbId) || 0) + 1;
     last.set(tvdbId, mine);
@@ -171,5 +168,9 @@ export function render(root) {
     }
   });
   load();
+  api('/api/movies').then(a => {
+    movies = a.movies.filter(m => m.digitalRelease);
+    if (!gone && data && movies.some(releasesIn(start))) draw(true);
+  }, e => { if (!gone) body.insertAdjacentHTML('beforebegin', banner('bad', 'bang', 'Can’t Load Movie Releases', esc(e.message))); });
   return () => { gone = true; };
 }
