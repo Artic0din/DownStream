@@ -1413,12 +1413,13 @@ def test_a_poster_is_named_by_what_it_shows(downstream, tmp_path, page):
     expect(page.get_by_role("link", name="The Long Field", exact=True)).to_be_visible()
 
 
-CLIPPED_OR_OVERLAPPING_LABELS = """poster => {
+ILLEGIBLE_LABELS = """poster => {
   const bounds = poster.getBoundingClientRect();
   const labels = [...poster.querySelectorAll('.k, .pt, .count, .flag')];
   return labels.filter(el => {
+    if (!el.checkVisibility({opacityProperty: true})) return true;
     const box = el.getBoundingClientRect();
-    if (el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight) return true;
+    if (el.scrollWidth > el.clientWidth || el.scrollHeight > Math.ceil(box.height)) return true;
     if (box.left < bounds.left || box.top < bounds.top || box.right > bounds.right || box.bottom > bounds.bottom)
       return true;
     return labels.some(other => {
@@ -1435,7 +1436,11 @@ def test_fallback_poster_keeps_the_year_title_and_badges_legible(downstream, tmp
     config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3], "file_name": SERIES[1][2]}
     server = signed_in(downstream, tmp_path, page, config)
 
-    title = "Harbor Lights Beyond the Midnight Horizon" if badge == "Needs Sign-In" else "Harbor Lights"
+    title = (
+        "Harbor Lights Beyond the Midnight Horizon and the Search for the Last Lighthouse on the Forgotten Coast"
+        if badge == "Needs Sign-In"
+        else "Harbor Lights"
+    )
 
     def posters(state):
         for series in state["series"]:
@@ -1472,7 +1477,9 @@ def test_fallback_poster_keeps_the_year_title_and_badges_legible(downstream, tmp
                     expect(poster.locator(".count")).to_have_count(0)
                 if badge:
                     expect(poster.get_by_text(badge, exact=True)).to_be_visible()
-                assert poster.evaluate(CLIPPED_OR_OVERLAPPING_LABELS) == [], (width, size, poster)
+                assert poster.evaluate(ILLEGIBLE_LABELS) == [], (width, size, poster)
+            fallback.scroll_into_view_if_needed()
+            assert_accessible(page)
 
 
 def test_a_check_is_said_in_one_sentence(downstream, tmp_path, page):

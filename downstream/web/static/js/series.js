@@ -138,7 +138,7 @@ function tileState(s, mine) {
 function tile(s, mine) {
   const u = S.config.series[s.tvdbId], st = u ? tileState(s, mine) : {}, r = release(s.tvdbId, s.nextAiring), n = u && !unmonitored(s) && s.missing;
   const sub = st.sub || (upcoming(r) ? soon(r) : u ? svc(u.service) : s.network || '');
-  const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', '), count = n ? `<span class="count">${n} missing</span>` : '';
+  const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', '), count = n ? `<span class="count">${esc(n)} missing</span>` : '';
   if (view === 'list') return `<a class="tile row" href="#/series/${s.tvdbId}">${mini(s)}<span class="t"><b class="ell">${esc(s.title)}</b>
     <span class="sub ell">${esc(st.flag?.[2] || sub)}</span></span>${count}</a>`;
   return `<a class="tile" href="#/series/${s.tvdbId}">${s.poster ? `<div class="poster" aria-hidden="true">${img(s.poster)}`
