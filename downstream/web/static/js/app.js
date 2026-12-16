@@ -532,6 +532,9 @@ async function signOut(button) {
   });
 }
 
+for (const type of ['pointerdown', 'pointerup', 'pointercancel']) app.addEventListener(type, e => {
+  if (e.pointerType === 'touch' && e.isPrimary) e.target.closest('.tile')?.classList.toggle('pressed', type === 'pointerdown');
+});
 app.addEventListener('click', e => {
   if (!e.target.closest('button, a')?.matches('[aria-disabled="true"], [aria-busy="true"]')) return;
   e.preventDefault();
