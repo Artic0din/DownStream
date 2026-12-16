@@ -175,7 +175,7 @@ const focusOn = el => {
 function show(update) {
   const changed = !!app.firstElementChild;
   for (const d of app.querySelectorAll(':scope > dialog[open]')) d.close();
-  if (changed && document.startViewTransition && !app.matches('.keyboard')) document.startViewTransition(() => update(changed));
+  if (changed && document.startViewTransition && !app.matches('.kbd')) document.startViewTransition(() => update(changed));
   else update(changed);
 }
 
@@ -532,8 +532,8 @@ async function signOut(button) {
   });
 }
 
-addEventListener('keydown', () => app.classList.add('keyboard'), true);
-addEventListener('pointerdown', () => app.classList.remove('keyboard'), true);
+addEventListener('keydown', () => app.classList.add('kbd'), true);
+addEventListener('pointerdown', () => app.classList.remove('kbd'), true);
 for (const type of ['pointerdown', 'pointerup', 'pointercancel']) app.addEventListener(type, e => {
   if (e.pointerType === 'touch' && e.isPrimary) e.target.closest('.tile')?.classList.toggle('pressed', type === 'pointerdown');
 });
