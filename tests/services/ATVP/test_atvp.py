@@ -15,6 +15,8 @@ from requests.cookies import RequestsCookieJar
 
 from downstream.services.ATVP import ATVP
 from downstream.downloader.core import binaries
+from downstream.downloader.core.config import config as downstream_config
+from downstream.downloader.core.title_cacher import TitleCacher
 from downstream.downloader.core.manifests import HLS
 from downstream.downloader.core.service import Service
 from downstream.downloader.core.services import load_service
@@ -1917,12 +1919,36 @@ def test_search_keeps_entitled_non_originals_and_marks_them() -> None:
     assert results[0].label == "2022"
     assert results[0].entitlement == "Available"
     assert results[0].channel is None
+    assert [result.catalog for result in results] == [None, "itunes", None]
     assert results[1].label == "2023 · Purchase"
     assert results[1].entitlement == "Available"
     assert results[1].channel is None
     assert results[2].label == "2023 · Paramount+"
     assert results[2].entitlement == "Available"
     assert results[2].channel == "Paramount+"
+
+
+@pytest.mark.parametrize("purchase", [{"isItunes": True, "assets": None}, {"entitlementReason": "Purchase"}])
+def test_search_returns_both_catalogs_once_with_a_single_lookup(purchase: dict[str, Any]) -> None:
+    base = "https://tv.apple.com/api/uts/v3"
+    show = search_item()
+    detail = f"{base}/shows/{show['id']}"
+    owned = entitled_playable("umc.cmc.season", channelId="store", serviceName="Store", **purchase)
+    stream = entitled_playable("umc.cmc.episode")
+    session = FakeSession(
+        {
+            ("GET", f"{base}/search"): FakeResponse(payload=search_payload(shelf(show, show))),
+            ("GET", detail): FakeResponse(payload=show_playables_payload(owned, stream, owned, stream)),
+        }
+    )
+
+    results = list(search_service(session).search())
+
+    assert [call[1] for call in session.calls] == [f"{base}/search", detail]
+    assert [(r.id, r.catalog, r.label, r.entitlement, r.channel) for r in results] == [
+        (show["id"], None, "2022", "Available", None),
+        (show["id"], "itunes", "2022 · Purchase", "Episodes available", None),
+    ]
 
 
 def test_search_marks_purchased_show_as_episodes_available_without_channel() -> None:
@@ -2108,6 +2134,7 @@ def test_search_purchases_lists_owned_movies_and_shows() -> None:
     assert [result.title for result in results] == ["Owned Film", "Owned Show"]
     assert results[0].id == "umc.cmc.purchasedmovie"
     assert results[0].url == "https://tv.apple.com/au/movie/owned-film/umc.cmc.purchasedmovie"
+    assert [result.catalog for result in results] == ["itunes", "itunes"]
     assert results[0].label == "Purchased movie"
     assert results[0].entitlement == "Available"
     assert results[0].channel is None
@@ -2448,6 +2475,122 @@ def test_get_tracks_prefers_the_entitled_playable_for_a_title() -> None:
         service.get_tracks(title)
 
     from_url.assert_called_once_with(url=manifest_url, session=session)
+
+
+def shared_catalog_session(*, purchase_first: bool) -> FakeSession:
+    base = "https://tv.apple.com/api/uts/v3"
+    subscription = entitled_playable(
+        "umc.cmc.episode-1",
+        assets={
+            "hlsUrl": "https://media.example.test/sub.m3u8",
+            "fpsKeyServerUrl": "https://play.itunes.apple.com/fps",
+            "fpsKeyServerQueryParameters": {"adamId": "1", "svcId": "sub"},
+        },
+    )
+    purchase = {
+        "canonicalId": "umc.cmc.episode-1",
+        "isEntitledToPlay": True,
+        "isItunes": True,
+        "serviceId": "store",
+        "itunesMediaApiData": {
+            "id": "2",
+            "personalizedOffers": [{"kind": "redownload", "hlsUrl": "https://play.itunes.apple.com/owned.m3u8"}],
+        },
+    }
+    playables = [purchase, subscription] if purchase_first else [subscription, purchase]
+    return FakeSession(
+        {
+            ("GET", f"{base}/shows/umc.cmc.show"): FakeResponse(
+                payload=response_data(
+                    {
+                        "content": show_payload(),
+                        "playables": [subscription, {**purchase, "canonicalId": "season1"}],
+                    }
+                )
+            ),
+            ("GET", f"{base}/shows/umc.cmc.show/episodes"): FakeResponse(
+                payload=response_data(
+                    {
+                        "totalEpisodeCount": 2,
+                        "episodes": [{**episode(1), "seasonId": "season1"}, {**episode(11), "seasonId": "season2"}],
+                    }
+                )
+            ),
+            ("GET", f"{base}/playables/umc.cmc.episode-1"): FakeResponse(payload=playables_payload(*playables)),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("catalog", "seasons", "external"),
+    [("subscription", [1, 2], True), ("itunes", [1], False)],
+)
+def test_catalog_limits_seasons_manifest_and_licence_on_a_shared_title(catalog, seasons, external):
+    session = shared_catalog_session(purchase_first=external)
+    with patch.object(Service, "__init__", return_value=None):
+        service = ATVP.cli.main(args=["umc.cmc.show", "--catalog", catalog.upper()], standalone_mode=False)
+    service.session = session
+    service.config = CONFIG
+    service.api_base = "https://tv.apple.com/api"
+    service._developer_token = "developer"
+    service._user_token = "user"
+    titles = list(service.get_titles())
+    assert [title.season for title in titles] == seasons
+    with patch(
+        "downstream.services.ATVP.HLS.from_url", return_value=SimpleNamespace(to_tracks=lambda **_: Tracks())
+    ) as load:
+        service.get_tracks(titles[0])
+    manifest = "https://media.example.test/sub.m3u8" if external else "https://play.itunes.apple.com/owned.m3u8"
+    load.assert_called_once_with(url=manifest, session=session)
+    playback = service._playback[titles[0].id]
+    assert playback["is_external"] is external
+    assert playback["key_parameters"]["svcId"] == ("sub" if external else "store")
+
+
+def test_itunes_catalog_falls_back_to_hls_assets_when_purchase_has_no_itunes_media_data() -> None:
+    playable_url = "https://tv.apple.com/api/uts/v3/playables/umc.cmc.ep1"
+    playable = entitled_playable(
+        "umc.cmc.ep1",
+        entitlementReason="Purchase",
+        itunesMediaApiData=None,
+        assets={
+            "hlsUrl": "https://media.example.test/purchase.m3u8",
+            "fpsKeyServerUrl": "https://play.itunes.apple.com/fps",
+            "fpsKeyServerQueryParameters": {"adamId": "123", "svcId": "store"},
+        },
+    )
+    session = FakeSession({("GET", playable_url): FakeResponse(payload=playables_payload(playable))})
+    service = service_with(session)
+    service.catalog = "itunes"
+    title = SimpleNamespace(id="umc.cmc.ep1", language=Language.get("en-AU"))
+    with patch(
+        "downstream.services.ATVP.HLS.from_url", return_value=SimpleNamespace(to_tracks=lambda **_: Tracks())
+    ) as load:
+        service.get_tracks(title)
+    load.assert_called_once_with(url=playable["assets"]["hlsUrl"], session=session)
+    assert service._playback["umc.cmc.ep1"]["is_external"] is True
+
+
+def test_title_cache_keeps_catalogs_separate(tmp_path, monkeypatch):
+    monkeypatch.setattr(downstream_config.directories, "cache", tmp_path)
+    monkeypatch.setattr(downstream_config, "title_cache_enabled", True)
+    session = shared_catalog_session(purchase_first=False)
+
+    def seasons(catalog):
+        service = service_with(session)
+        service.catalog = catalog
+        service.ctx = None
+        service.title_cache = TitleCacher("ATVP")
+        service.current_region = "au"
+        service.credential = service.cookie_file = None
+        return [title.season for title in service.get_titles_cached()]
+
+    assert seasons("subscription") == [1, 2]
+    assert seasons("itunes") == [1]
+    assert seasons(None) == [1, 2]
+    session.calls.clear()
+    assert seasons("itunes") == [1]
+    assert not session.calls
 
 
 def test_get_tracks_uses_the_redownload_offer_for_an_itunes_purchase() -> None:
@@ -2931,6 +3074,11 @@ def test_get_titles_keeps_entitled_itunes_movie_and_episode() -> None:
     ep_service = service_with(ep_session)
     ep_service.title_id = "umc.cmc.episode-1"
     assert [e.id for e in ep_service.get_titles()] == ["umc.cmc.episode-1"]
+    for service in (movie_service, ep_service):
+        service.catalog = "subscription"
+        assert not service.get_titles()
+        service.catalog = "itunes"
+        assert len(service.get_titles()) == 1
 
 
 def test_get_titles_keeps_single_episode_itunes_purchase_when_seasons_are_unowned() -> None:

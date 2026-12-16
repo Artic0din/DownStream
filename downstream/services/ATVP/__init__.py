@@ -25,6 +25,7 @@ from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.manifests import HLS
 from downstream.downloader.core.search_result import SearchResult
 from downstream.downloader.core.service import Service
+from downstream.downloader.core.title_source import CacheIdentity
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
@@ -93,12 +94,19 @@ class ATVP(Service):
     @staticmethod
     @click.command(name="ATVP", short_help="https://tv.apple.com", help=__doc__)
     @click.argument("title", type=str)
+    @click.option(
+        "--catalog",
+        type=click.Choice(["subscription", "itunes"], case_sensitive=False),
+        default=None,
+        help="Limit titles and playback to Apple TV+ subscriptions or purchased iTunes offers.",
+    )
     @click.pass_context
-    def cli(ctx: click.Context, title: str) -> ATVP:
-        return ATVP(ctx, title)
+    def cli(ctx: click.Context, title: str, catalog: str | None = None) -> ATVP:
+        return ATVP(ctx, title, catalog)
 
-    def __init__(self, ctx: click.Context, title: str) -> None:
+    def __init__(self, ctx: click.Context, title: str, catalog: str | None = None) -> None:
         self.title = title
+        self.catalog = catalog.lower() if catalog else None
         try:
             self.title_id = self.parse_title(title)
         except ValueError:
@@ -341,29 +349,26 @@ class ATVP(Service):
                 seen.add(title_id)
                 # The store-wide index returns rent/buy and channel titles too; keep
                 # whatever the account can actually play (subscription, channel, or purchase).
-                playable = self._entitled_playable(title_id, container=item.get("type") == "Show")
-                if playable is None:
-                    continue
-                year = self._year(item)
-                source = self._source_label(playable)
-                entitlement = (
-                    "Episodes available"
-                    if item.get("type") == "Show" and playable.get("entitlementReason") == "Purchase"
-                    else "Available"
-                )
-                yield make_search_result(
-                    SearchResult,
-                    id_=title_id,
-                    title=require_string(item.get("title"), "search result title"),
-                    label=" · ".join(filter(None, (str(year) if year is not None else None, source))) or None,
-                    url=result_url,
-                    image=self._image_url(
-                        item,
-                        ("shelfItemImage", "posterArt", "contentImage", "contentImage16X9", "shelfImageBackground"),
-                    ),
-                    entitlement=entitlement,
-                    channel=self._channel_name(playable),
-                )
+                show = item.get("type") == "Show"
+                for playable in self._entitled_playables(title_id, container=show):
+                    purchase = self._is_itunes_purchase(playable)
+                    channel = None if purchase else self._channel_name(playable)
+                    year = self._year(item)
+                    source = "Purchase" if purchase else channel
+                    yield make_search_result(
+                        SearchResult,
+                        id_=title_id,
+                        title=require_string(item.get("title"), "search result title"),
+                        label=" · ".join(filter(None, (str(year) if year is not None else None, source))) or None,
+                        url=result_url,
+                        image=self._image_url(
+                            item,
+                            ("shelfItemImage", "posterArt", "contentImage", "contentImage16X9", "shelfImageBackground"),
+                        ),
+                        entitlement="Episodes available" if show and purchase else "Available",
+                        channel=channel,
+                        catalog="itunes" if purchase else None,
+                    )
 
     @staticmethod
     def _image_url(container: object, preferred_keys: tuple[str, ...]) -> str | None:
@@ -431,8 +436,16 @@ class ATVP(Service):
             return False
         return playable.get("isItunes") is True or cls._has_hls_assets(playable)
 
+    def _matches_catalog(self, playable: JsonObject) -> bool:
+        catalog = getattr(self, "catalog", None)
+        if catalog == "itunes":
+            return self._is_itunes_purchase(playable)
+        if catalog == "subscription":
+            return self._is_subscription_stream(playable)
+        return self._is_streamable(playable)
+
     @classmethod
-    def _entitled_show_ids(cls, playables: list[JsonObject]) -> set[str] | None:
+    def _entitled_show_ids(cls, playables: list[JsonObject], *, catalog: str | None = None) -> set[str] | None:
         """Entitled season or episode IDs for a show, or None when all episodes apply.
 
         Apple TV+ and subscribed channels expose an Apple-hosted HLS playable for
@@ -440,45 +453,48 @@ class ATVP(Service):
         playables whose `canonicalId` matches an episode's `seasonId` or `id`;
         filtering to those keeps unowned seasons out of `get_titles()`.
         """
-        if any(p.get("isEntitledToPlay") is True and cls._has_hls_assets(p) for p in playables):
+        if catalog == "subscription":
+            return None if any(cls._is_subscription_stream(p) for p in playables) else set()
+        if catalog is None and any(p.get("isEntitledToPlay") is True and cls._has_hls_assets(p) for p in playables):
             return None
+        eligible = cls._is_itunes_purchase if catalog == "itunes" else cls._is_streamable
         return {
-            canonical_id
-            for p in playables
-            if cls._is_streamable(p) and isinstance(canonical_id := p.get("canonicalId"), str)
+            canonical_id for p in playables if eligible(p) and isinstance(canonical_id := p.get("canonicalId"), str)
         }
 
-    def _entitled_playable(self, title_id: str, *, container: bool) -> JsonObject | None:
-        """The streamable playable for `title_id` the account may play, or None.
+    @staticmethod
+    def _is_itunes_purchase(playable: JsonObject) -> bool:
+        return playable.get("isEntitledToPlay") is True and (
+            playable.get("isItunes") is True or playable.get("entitlementReason") == "Purchase"
+        )
 
-        A leaf title is only playable through a playable of its own ID — the
-        same check `get_tracks` applies — so entitlement must come from one
-        of those. A container (show) fetches `/uts/v3/shows/{id}` so every
-        season's playable is checked instead of only the smart episode's.
-        A result whose lookup fails is skipped rather than failing the whole search.
-        """
+    @classmethod
+    def _is_subscription_stream(cls, playable: JsonObject) -> bool:
+        return (
+            playable.get("isEntitledToPlay") is True
+            and not cls._is_itunes_purchase(playable)
+            and cls._has_hls_assets(playable)
+        )
+
+    def _entitled_playables(self, title_id: str, *, container: bool) -> list[JsonObject]:
+        """Return one stream per catalog, preferring the subscription in search order."""
         try:
             playables = self._playables(title_id, endpoint="show" if container else "playables")
         except requests.HTTPError:
-            return None
+            return []
+        # A show can be owned by season or episode. A movie must match its own ID.
         candidates = playables if container else [p for p in playables if p.get("canonicalId") == title_id]
-        return next((p for p in candidates if self._is_streamable(p)), None)
+        subscription = next((p for p in candidates if self._is_subscription_stream(p)), None)
+        purchase = next((p for p in candidates if self._is_itunes_purchase(p) and self._is_streamable(p)), None)
+        return [p for p in (subscription, purchase) if p is not None]
 
     def _channel_name(self, playable: JsonObject) -> str | None:
         """Partner channel display name for subscribed non-Apple-TV+ channels."""
-        if playable.get("entitlementReason") == "Purchase":
-            return None
         channel = playable.get("channelId")
         service_name = playable.get("serviceName")
         if channel and channel != self.APPLE_TV_CHANNEL and isinstance(service_name, str) and service_name.strip():
             return service_name.strip()
         return None
-
-    def _source_label(self, playable: JsonObject) -> str | None:
-        """A search label for non-Apple-TV+ sources: purchases, and subscribed channels."""
-        if playable.get("entitlementReason") == "Purchase":
-            return "Purchase"
-        return self._channel_name(playable)
 
     def _purchases(self) -> Generator[SearchResult, None, None]:
         """List the account's owned iTunes movies and TV shows as searchable titles."""
@@ -548,6 +564,7 @@ class ATVP(Service):
                 id_=title_id,
                 title=require_string(attributes.get("name"), "purchase title"),
                 label=f"Purchased {kind}",
+                catalog="itunes",
                 url=content.get("url") if isinstance(content.get("url"), str) else None,
                 image=self._image_url(content, ("posterArt", "shelfItemImage", "contentImage", "contentImage16X9")),
                 entitlement="Episodes available" if kind == "show" else "Available",
@@ -624,6 +641,12 @@ class ATVP(Service):
             raise ValueError("Apple TV+ returned invalid description")
         return description
 
+    def cache_identity(self) -> CacheIdentity:
+        identity = super().cache_identity()
+        if catalog := getattr(self, "catalog", None):
+            return identity._replace(title_id=f"{catalog}:{identity.title_id}")
+        return identity
+
     def get_titles(self) -> Titles_T:
         if not self.TITLE_RE.fullmatch(self.title_id):
             raise ValueError(
@@ -632,14 +655,15 @@ class ATVP(Service):
         show_result = self._content("show")
         if show_result is not None:
             show, playables = show_result
-            return Series(self._episodes(show, entitled_ids=self._entitled_show_ids(playables)))
+            entitled_ids = self._entitled_show_ids(playables, catalog=getattr(self, "catalog", None))
+            return Series(self._episodes(show, entitled_ids=entitled_ids))
 
         movie_result = self._content("movie")
         if movie_result is not None:
             movie, playables = movie_result
             if movie.get("type") != "Movie":
                 raise ValueError("Apple TV+ returned invalid movie type")
-            if not any(p.get("canonicalId") == self.title_id and self._is_streamable(p) for p in playables):
+            if not any(p.get("canonicalId") == self.title_id and self._matches_catalog(p) for p in playables):
                 return Movies([])
             return Movies(
                 [
@@ -669,7 +693,7 @@ class ATVP(Service):
         allowed_ids = {self.title_id}
         if isinstance(season_id := episode.get("seasonId"), str):
             allowed_ids.add(season_id)
-        if not any(p.get("canonicalId") in allowed_ids and self._is_streamable(p) for p in playables):
+        if not any(p.get("canonicalId") in allowed_ids and self._matches_catalog(p) for p in playables):
             return Series([])
         return Series([self._episode(episode)])
 
@@ -750,16 +774,16 @@ class ATVP(Service):
         playables = [p for p in self._playables(title_id) if p.get("canonicalId") == title_id]
         if not playables:
             raise ValueError(f"Apple TV+ returned no playable for {title_id}")
-        # A store title can appear under several SKUs plus third-party app punchouts;
-        # take the first Apple-streamable or owned iTunes playable.
-        playable = next((p for p in playables if self._is_streamable(p)), None)
+        playable = next((p for p in playables if self._matches_catalog(p)), None)
         if playable is None:
+            if getattr(self, "catalog", None):
+                raise RuntimeError("Apple TV+ title is unavailable in the selected catalog")
             if any(p.get("isEntitledToPlay") is True for p in playables):
                 raise RuntimeError("Apple TV+ title is only available through a linked third-party app")
             raise RuntimeError("Apple TV+ account is not entitled to play this title")
         self.observe_authentication(AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="cookies"))
 
-        if playable.get("isItunes") is True:
+        if playable.get("isItunes") is True or not self._has_hls_assets(playable):
             manifest_url, self._playback[title_id] = self._itunes_playback(playable)
         else:
             assets = require_object(playable.get("assets"), "playable assets")

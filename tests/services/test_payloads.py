@@ -370,9 +370,11 @@ class TestMakeSearchResult:
             title="Show",
             entitlement="Available",
             channel="Paramount+",
+            catalog=" itunes ",
         )
         assert result.entitlement == "Available"
         assert result.channel == "Paramount+"
+        assert result.catalog == "itunes"
 
         blank = make_search_result(
             SearchResult,
@@ -380,9 +382,11 @@ class TestMakeSearchResult:
             title="Show",
             entitlement="   ",
             channel=123,
+            catalog="   ",
         )
         assert blank.entitlement is None
         assert blank.channel is None
+        assert blank.catalog is None
 
     def test_make_search_result_omits_entitlement_and_channel_on_legacy_stub(self) -> None:
         from downstream.services._common.payloads import make_search_result
@@ -411,10 +415,12 @@ class TestMakeSearchResult:
             image="https://cdn.example.test/poster.jpg",
             entitlement="Available",
             channel="Paramount+",
+            catalog=" itunes ",
         )
         assert result.image == "https://cdn.example.test/poster.jpg"
         assert not hasattr(result, "entitlement")
         assert not hasattr(result, "channel")
+        assert not hasattr(result, "catalog")
 
 
 class TestServiceDefault:

@@ -1,5 +1,5 @@
 # the keyword arguments a peer's search result may carry beyond the positional five
-OPTIONAL_SEARCH_FIELDS = ("image", "entitlement", "channel", "tmdb_id", "imdb_id")
+OPTIONAL_SEARCH_FIELDS = ("image", "entitlement", "channel", "tmdb_id", "imdb_id", "catalog")
 
 
 class SearchResult:
@@ -15,6 +15,7 @@ class SearchResult:
         channel: str | None = None,
         tmdb_id: str | int | None = None,
         imdb_id: str | None = None,
+        catalog: str | None = None,
     ) -> None:
         """
         A search result for any title type a service can give.
@@ -32,6 +33,7 @@ class SearchResult:
             entitlement: Whether the title is included in the viewer's plan, when known.
             channel: The partner channel carrying the title, when known.
             tmdb_id: The title's TMDB id, when the service gives it: a film is then told apart from a remake.
+            catalog: The catalog within the service, such as itunes for Apple purchases.
             imdb_id: The title's IMDb id (tt...), when the service gives it.
         """
         if not isinstance(id_, (str, int)):
@@ -54,6 +56,8 @@ class SearchResult:
             raise TypeError(f"Expected tmdb_id to be a {str} or {int}, not {type(tmdb_id)}")
         if not isinstance(imdb_id, (str, type(None))):
             raise TypeError(f"Expected imdb_id to be a {str}, not {type(imdb_id)}")
+        if not isinstance(catalog, (str, type(None))):
+            raise TypeError(f"Expected catalog to be a {str}, not {type(catalog)}")
 
         self.id = id_
         self.title = title
@@ -65,6 +69,7 @@ class SearchResult:
         self.channel = channel
         self.tmdb_id = None if tmdb_id is None else str(tmdb_id)  # a string, as a relay peer forwards it
         self.imdb_id = imdb_id
+        self.catalog = catalog
 
     def to_dict(self) -> dict[str, str | int | None]:
         """The result as the REST API returns it. Each optional field is sent only when set."""
@@ -85,6 +90,8 @@ class SearchResult:
             result["tmdb_id"] = self.tmdb_id
         if self.imdb_id:
             result["imdb_id"] = self.imdb_id
+        if self.catalog is not None:
+            result["catalog"] = self.catalog
         return result
 
 
