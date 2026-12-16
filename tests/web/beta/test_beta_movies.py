@@ -88,6 +88,119 @@ def test_the_shelf_lists_radarrs_movies_searched_and_filtered_by_status(downstre
     expect(screen.get_by_role("heading", name="Quiet Coast", level=1)).to_be_visible()
 
 
+def add_harbor_movies(server):
+    server.sonarr.radarr.extend(
+        {**FILM, "id": i, "tmdbId": 700000 + i, "title": f"Harbor {i}", "hasFile": i == 10} for i in range(10, 50)
+    )
+
+
+def assert_tab_stays_on_the_shelf(page: Page, top: int):
+    scroll = page.locator(".scroll")
+    expect(scroll).to_have_js_property("scrollTop", top)
+    focused = page.get_by_role("main").locator("a:focus")
+    expect(focused).to_be_in_viewport()
+    href = focused.get_attribute("href")
+    page.keyboard.press("Tab")
+    expect(focused).to_be_in_viewport()
+    expect(focused).not_to_have_attribute("href", href)
+    expect(scroll).to_have_js_property("scrollTop", top)
+
+
+def test_returning_from_series_keeps_the_keyboard_on_the_scrolled_movies(downstream, tmp_path, page):
+    page.set_viewport_size({"width": 1280, "height": 800})
+    server = shelf(downstream, tmp_path, page)
+    add_harbor_movies(server)
+    movies_link(page).click()
+    main = page.get_by_role("main")
+    movie = main.get_by_role("link", name="Harbor 34, 2021, Missing")
+    expect(movie).to_be_visible()
+    expect(main.get_by_role("heading", name="Movies", exact=True)).to_be_focused()
+    movie.evaluate("el => el.scrollIntoView({ block: 'end' })")
+    top = page.locator(".scroll").evaluate("el => el.scrollTop")
+    assert top > 0
+    page.get_by_role("navigation").first.get_by_role("link", name=re.compile(r"^Series\b")).click()
+    expect(main.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    movies_link(page).click()
+
+    assert_tab_stays_on_the_shelf(page, top)
+
+
+@pytest.mark.parametrize("back", ["Back to Movies", "browser"])
+@pytest.mark.parametrize("change, height", [("none", None), ("resize", None), ("import", None), ("import", 300)])
+def test_back_to_the_scrolled_movie_shelf_restores_the_filters_and_focus(
+    downstream, tmp_path, screen, back, change, height
+):
+    if height:
+        screen.set_viewport_size({**screen.viewport_size, "height": height})
+    server = shelf(downstream, tmp_path, screen)
+    add_harbor_movies(server)
+    movies_link(screen).click()
+    main = screen.get_by_role("main")
+    search = main.get_by_role("searchbox", name="Search Movies")
+    show = main.get_by_role("combobox", name="Show")
+    search.fill("Harbor")
+    show.select_option(label="Missing")
+    movie = main.get_by_role("link", name="Harbor 34, 2021, Missing")
+    movie.focus()
+    movie.evaluate("el => el.scrollIntoView({ block: 'end' })")
+    scroll = screen.locator(".scroll")
+    top = scroll.evaluate("el => el.scrollTop")
+    assert top > 0
+    screen.keyboard.press("Enter")
+    expect(main.get_by_role("heading", name="Harbor 34", exact=True)).to_be_visible()
+    if change == "resize":
+        screen.set_viewport_size({"width": 390 if screen.viewport_size["width"] == 1280 else 1280, "height": 800})
+    elif change == "import":
+        next(m for m in server.sonarr.radarr if m["title"] == "Harbor 34")["hasFile"] = True
+    if back == "Back to Movies":
+        main.get_by_role("link", name=re.compile(r"^(Back to )?Movies$")).click()
+    else:
+        screen.go_back()
+
+    expect(search).to_have_value("Harbor")
+    expect(show).to_have_value("missing")
+    if change != "resize":
+        expect(scroll).to_have_js_property("scrollTop", top)
+    if change == "import":
+        expect(main.get_by_role("link")).to_have_count(39)
+        expect(movie).to_have_count(0)
+        expect(main.locator("a:focus")).to_be_in_viewport()
+    else:
+        expect(movie).to_be_focused()
+        expect(movie).to_be_in_viewport()
+    expect(main.get_by_role("link", name=re.compile("Harbor 10|Quiet Coast"))).to_have_count(0)
+
+
+def test_back_after_a_movie_leaves_the_results_keeps_the_filters_until_cleared(downstream, tmp_path, page):
+    server = shelf(downstream, tmp_path, page)
+    main = page.get_by_role("main")
+    series = main.get_by_role("searchbox", name="Search Series")
+    show = main.get_by_role("combobox", name="Show")
+    series.fill("Field")
+    show.select_option(label="Managed")
+    movies_link(page).click()
+    search = main.get_by_role("searchbox", name="Search Movies")
+    search.fill("Harbor")
+    show.select_option(label="Missing")
+    main.get_by_role("link", name="The Long Harbor, 2021, Missing").click()
+    expect(main.get_by_role("heading", name="The Long Harbor")).to_be_visible()
+    server.sonarr.radarr = [{**FILM, "hasFile": True}, ON_DISK, NOWHERE]
+    page.go_back()
+
+    expect(main.get_by_role("heading", name="No Results for “Harbor”")).to_be_visible()
+    expect(search).to_have_value("Harbor")
+    expect(show).to_have_value("missing")
+    expect(search).to_be_focused()
+    main.get_by_role("button", name="Clear").click()
+    expect(search).to_have_value("")
+    expect(show).to_have_value("")
+    expect(main.get_by_role("link", name="The Long Harbor, 2021, On Disk")).to_be_visible()
+    expect(main.get_by_role("link", name="Quiet Coast, 2024, Missing")).to_be_visible()
+    page.get_by_role("navigation").first.get_by_role("link", name=re.compile(r"^Series\b")).click()
+    expect(series).to_have_value("Field")
+    expect(show).to_have_value("on")
+
+
 def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_names_the_best(
     downstream, tmp_path, screen
 ):
@@ -312,10 +425,82 @@ def test_an_import_that_ends_while_the_shelf_is_open_shows_on_it_at_once(downstr
     page.goto(f"{server.url}/#/movies")
     main = page.get_by_role("main")
     expect(main.get_by_role("link", name=re.compile(r"^The Long Harbor, 2021, Downloading"))).to_be_visible()
+    show = main.get_by_role("combobox", name="Show")
+    show.focus()
     page.evaluate("window.kept = 1")  # gone if the page loads again
     import_ends(server, monkeypatch)
     expect(main.get_by_role("link", name=re.compile(r"^The Long Harbor, 2021, On Disk"))).to_be_visible()
+    expect(show).to_be_focused()
     assert page.evaluate("window.kept") == 1
+
+
+def test_a_refresh_that_removes_the_focused_movie_returns_focus_to_search(downstream, tmp_path, page, monkeypatch):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    page.goto(f"{server.url}/#/movies")
+    search = page.get_by_role("searchbox", name="Search Movies")
+    search.fill("Harbor")
+    show = page.get_by_role("combobox", name="Show")
+    show.select_option(label="Downloading")
+    movie = page.get_by_role("link", name="The Long Harbor, 2021, Downloading")
+    movie.click()
+    expect(page.get_by_role("heading", name="The Long Harbor")).to_be_visible()
+    page.go_back()
+    expect(movie).to_be_focused()
+    import_ends(server, monkeypatch)
+    expect(page.get_by_role("heading", name="No Results for “Harbor”")).to_be_visible()
+    expect(search).to_be_focused()
+    expect(search).to_have_value("Harbor")
+    expect(show).to_have_value("downloading")
+
+
+def test_a_refresh_that_removes_a_movie_keeps_focus_in_the_scrolled_results(downstream, tmp_path, page, monkeypatch):
+    page.set_viewport_size({"width": 1280, "height": 800})
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    add_harbor_movies(server)
+    page.goto(f"{server.url}/#/movies")
+    show = page.get_by_role("combobox", name="Show")
+    show.select_option(label="Missing")
+    movie = page.get_by_role("link", name="Harbor 34, 2021, Missing")
+    movie.focus()
+    movie.evaluate("el => el.scrollIntoView({ block: 'center' })")
+    top = page.locator(".scroll").evaluate("el => el.scrollTop")
+    assert top > 0
+    next(m for m in server.sonarr.radarr if m["title"] == "Harbor 34")["hasFile"] = True
+    import_ends(server, monkeypatch)
+
+    expect(movie).to_have_count(0)
+    expect(show).to_have_value("missing")
+    assert_tab_stays_on_the_shelf(page, top)
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_a_refresh_does_not_move_the_shelf_after_scrolling_away(downstream, tmp_path, page, monkeypatch, renamed):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    add_harbor_movies(server)
+    page.goto(f"{server.url}/#/movies")
+    search = page.get_by_role("searchbox", name="Search Movies")
+    search.fill("Harbor")
+    movie = page.get_by_role("link", name="The Long Harbor, 2021, Downloading")
+    movie.click()
+    expect(page.get_by_role("heading", name="The Long Harbor")).to_be_visible()
+    page.go_back()
+    expect(movie).to_be_focused()
+    other = page.get_by_role("link", name="Harbor 16, 2021, Missing")
+    other.evaluate("el => el.scrollIntoView({ block: 'start' })")
+    expect(movie).not_to_be_in_viewport()
+    scroll = page.locator(".scroll")
+    top = scroll.evaluate("el => el.scrollTop")
+    assert top > 0
+    if renamed:
+        server.sonarr.radarr[0]["title"] = "The Long Harbour"
+    import_ends(server, monkeypatch)
+    if renamed:
+        expect(movie).to_have_count(0)
+        expect(page.get_by_role("main").locator("a:focus")).to_be_in_viewport()
+    else:
+        expect(page.get_by_role("link", name="The Long Harbor, 2021, On Disk")).to_be_focused()
+    expect(search).to_have_value("Harbor")
+    expect(scroll).to_have_js_property("scrollTop", top)
 
 
 def test_an_import_that_fails_while_the_movie_is_open_shows_with_its_retry(

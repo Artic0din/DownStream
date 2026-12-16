@@ -678,6 +678,7 @@ def test_series_settings_saved_draws_the_series_again_once_settings_was_visited(
     page.evaluate("location.hash = '#/series/900001'")
     page.get_by_role("button", name="Series Settings").click()
     sheet = page.get_by_role("dialog")
+    sheet.get_by_text("Release Schedule", exact=True).click()
     sheet.get_by_label("Release Time", exact=True).fill("23:30")
     page.evaluate(DRAWN_BEFORE)
     sheet.get_by_role("button", name="Save").click()
@@ -772,6 +773,7 @@ def test_options_saved_with_an_edit_on_its_way_show_defaults_another_tab_saved(d
 
 
 def test_settings_open_while_sonarr_is_down(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
     page.route(
         re.compile(r"/api/state$"),
         lambda route: route.fulfill(status=502, content_type="text/plain", body="Sonarr is unreachable"),
@@ -779,6 +781,13 @@ def test_settings_open_while_sonarr_is_down(downstream, tmp_path, page: Page):
     visit(downstream, tmp_path, page, "settings/connections")
     expect(page.get_by_role("region", name="Sonarr").get_by_label("URL")).to_have_value(SONARR_URL)
     expect(page.get_by_role("region", name="Downloader")).to_be_visible()
+    radarr = page.get_by_role("region", name="Radarr")
+    radarr.get_by_label("URL").fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    page.get_by_role("button", name="Save", exact=True).click()
+    nav = page.get_by_role("navigation", name="DownStream")
+    expect(nav.get_by_role("link", name="Movies")).to_be_visible()
+    expect(nav.get_by_role("link", name="Settings")).to_be_in_viewport(ratio=1)
 
 
 def test_a_version_downloader_does_not_give_still_draws_settings(downstream, tmp_path, page: Page):
@@ -1657,12 +1666,14 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     page.goto(f"{server.url}/#/series/900001")
     page.get_by_role("button", name="Settings").click()
     sheet = page.get_by_role("dialog")
+    sheet.get_by_text("Download Options", exact=True).click()
     expect(sheet.get_by_label("Range Priority", exact=True)).to_have_value("inherit")
     sheet.get_by_label("Range Priority", exact=True).select_option("clear")
     sheet.get_by_role("button", name="Save").click()
     expect(sheet).to_be_hidden()
     wait_until(lambda: server.config()["series"][900001]["options"].get("--range-priority") == {"clear": True})
     page.get_by_role("button", name="Settings").click()
+    sheet.get_by_text("Download Options", exact=True).click()
     expect(page.get_by_role("dialog").get_by_label("Range Priority", exact=True)).to_have_value("clear")
     expect(page.get_by_role("dialog").get_by_label("Download Options (--flag value)")).to_have_value("")
     page.wait_for_function(
@@ -1753,6 +1764,112 @@ def test_sonarr_instant_updates_connects_saved_instance(downstream, tmp_path, sc
         dialog.get_by_role("button", name="Connect", exact=True).click()
     assert sent.value.post_data_json == {"sonarr": "", "url": "https://downloads.example.test"}
     expect(dialog).to_have_count(0)
+
+
+def test_movies_follows_the_last_saved_radarr_url_in_settings(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    visit(downstream, tmp_path, page, "series")
+    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    nav = page.get_by_role("navigation", name="DownStream")
+    settings = nav.get_by_role("link", name="Settings")
+    movies = nav.get_by_role("link", name="Movies")
+    settings.click()
+    page.get_by_role("main").get_by_role("link", name=re.compile(r"^Connections\b")).click()
+    radarr = page.get_by_role("region", name="Radarr")
+    url = radarr.get_by_label("URL")
+    save = page.get_by_role("button", name="Save", exact=True)
+    url.fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    radarr.get_by_role("button", name="Test").click()
+    expect(radarr.get_by_text("Connected · 5.14.0")).to_be_visible()
+    expect(movies).to_be_hidden()
+    visits = []
+    page.on("framenavigated", lambda frame: visits.append(frame.url))
+
+    save.click()
+    expect(save).to_be_disabled()
+    expect(movies).to_be_visible()
+    expect(settings).to_have_attribute("aria-current", "page")
+    expect(settings).to_be_in_viewport(ratio=1)
+
+    url.fill("")
+    expect(movies).to_be_visible()
+    sonarr = page.get_by_role("region", name="Sonarr").get_by_label("URL")
+    sonarr.fill("http://sonarr.elsewhere.test:8989")
+    save.click()
+    expect(on_screen(page, "A new Sonarr URL needs its API key too")).to_be_visible()
+    expect(movies).to_be_visible()
+    expect(settings).to_be_in_viewport(ratio=1)
+
+    sonarr.fill(SONARR_URL)
+    save.click()
+    expect(save).to_be_disabled()
+    expect(movies).to_be_hidden()
+    expect(settings).to_be_in_viewport(ratio=1)
+    assert not visits
+
+
+def test_movies_stays_visible_when_series_answers_after_the_radarr_save(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    held = []
+    page.route("**/api/state", lambda route: held.append((route, route.fetch())))
+    visit(downstream, tmp_path, page, "settings/connections")
+    radarr = page.get_by_role("region", name="Radarr")
+    radarr.get_by_label("URL").fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    save = page.get_by_role("button", name="Save", exact=True)
+    save.click()
+    expect(save).to_be_disabled()
+    nav = page.get_by_role("navigation", name="DownStream")
+    expect(nav.get_by_role("link", name="Movies")).to_be_visible()
+
+    route, response = held[0]
+    route.fulfill(response=response)
+    expect(nav.get_by_role("link", name="Series, 2")).to_be_visible()
+    expect(nav.get_by_role("link", name="Movies")).to_be_visible()
+    expect(nav.get_by_role("link", name="Settings")).to_be_in_viewport(ratio=1)
+
+
+def test_saving_a_radarr_draft_from_the_settings_index_shows_movies(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    visit(downstream, tmp_path, page, "settings/connections")
+    nav = page.get_by_role("navigation", name="DownStream")
+    radarr = page.get_by_role("region", name="Radarr")
+    radarr.get_by_label("URL").fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    page.get_by_role("main").get_by_role("link", name="Settings", exact=True).click()
+    expect(page.get_by_role("main").get_by_role("link", name=re.compile(r"^Connections"))).to_contain_text("Unsaved")
+    expect(nav.get_by_role("link", name="Movies")).to_be_hidden()
+    nav.get_by_role("link", name="Services").click()
+    page.get_by_role("dialog").get_by_role("button", name="Save Changes").click()
+    expect(page.get_by_role("region", name="Apple TV+")).to_be_visible()
+    expect(nav.get_by_role("link", name="Movies")).to_be_visible()
+
+
+def test_a_late_save_does_not_bring_movies_back_after_removing_radarr(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    held = hold_saves(page)
+    visit(downstream, tmp_path, page, "settings/connections")
+    main = page.get_by_role("main")
+    radarr = main.get_by_role("region", name="Radarr")
+    url = radarr.get_by_label("URL")
+    url.fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    save = page.get_by_role("button", name="Save", exact=True)
+    save.click()
+    first = held_one(page, held)
+    response = first.fetch()
+
+    main.get_by_role("link", name="Settings", exact=True).click()
+    main.get_by_role("link", name=re.compile(r"^Connections")).click()
+    expect(url).to_have_value(RADARR_URL)
+    url.fill("")
+    save.click()
+    expect(save).to_be_disabled()
+    with page.expect_request_finished(lambda request: request == first.request):
+        first.fulfill(response=response)
+    expect(url).to_have_value("")
+    expect(page.get_by_role("navigation").get_by_role("link", name="Movies")).to_be_hidden()
 
 
 def test_radarr_is_tested_and_saved_in_settings_without_its_key_coming_back(downstream, tmp_path, page: Page):

@@ -279,7 +279,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
   const dialog = document.createElement('dialog');
   dialog.className = 'sheet track-sheet';
   dialog.setAttribute('aria-labelledby', 'trk-t');
-  dialog.innerHTML = `<div class="grab" aria-hidden="true"></div>
+  dialog.innerHTML = `<div class="grab"></div>
     <div class="bar-h"><span><button class="btn sm" type="button" data-close>Cancel</button></span>
     <h2 id="trk-t" tabindex="-1">Choose Tracks</h2><span class="trk-head-cnt num">${plural(sortedEps.length, 'episode', 'episodes')}</span></div>
     <div class="trk-seasons" data-trk-seasons hidden></div>
@@ -595,6 +595,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
   }, { once: true });
 
   paint();
+  import('./drag.js').then(m => m.drag(dialog));
   dialog.showModal();
   dialog.querySelector('#trk-t')?.focus({ preventScroll: true });
   probeSeasons(seasons);

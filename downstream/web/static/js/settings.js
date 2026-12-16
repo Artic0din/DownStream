@@ -1,5 +1,5 @@
 // Settings: the connections to Sonarr, Radarr and Downloader and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, guard, ic, language, paint, save, say, sheet, skeleton, unmark, values,
+import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, guard, ic, language, nav, paint, save, say, sheet, skeleton, unmark, values,
   withPassword } from 'app';
 
 const KEYS = ['sonarr_api_key', 'radarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
@@ -78,6 +78,18 @@ const split = (d, form, at) => d && { ...d, fields: Object.fromEntries(Object.en
   routes: !!form.querySelector('[data-svc-worker]') === at ? d.routes : {}, fieldErrors: (d.fieldErrors || []).filter(([n]) => (!n || !!form.elements[n]) === at) };
 const held = d => !!d && Object.keys({ ...d.fields, ...d.routes }).length > 0;
 const pending = () => { const d = shown ? shown() : draft; return held(d) ? d : null; };
+
+let saveOrder = 0, lastRadarrSave = 0;
+async function saveSettings(before, changes, extra) {
+  const mine = era, order = ++saveOrder;
+  const config = await save(before, changes, undefined, extra);
+  if (mine === era && changes.settings?.radarr_url !== undefined && order > lastRadarrSave) {
+    lastRadarrSave = order;
+    nav(!!config.settings?.radarr_url, { saved: true });
+  }
+  return config;
+}
+
 addEventListener('beforeunload', e => { if (pending()) e.preventDefault(); });
 guard(async to => {
   while (leaving) await leaving;  // the prompt's Save on its way is answered first: a Discard asked after it can't be outrun by it
@@ -94,7 +106,7 @@ guard(async to => {
     submit: async f => {
       const extra = pw ? { password: f.password.value } : {}, mine = era;
       // the form on screen saves as its own Save does; a draft from before, over the config it was typed over
-      const p = d.save ? d.save(extra) : save(d.baseConfig, units(d.fields, workerRoutes(d.routes, d.baseConfig)), undefined, extra)
+      const p = d.save ? d.save(extra) : saveSettings(d.baseConfig, units(d.fields, workerRoutes(d.routes, d.baseConfig)), extra)
         .then(() => { if (draft === d) draft = null; });
       const l = leaving = p.catch(() => {}).then(() => { if (leaving === l) leaving = null; });
       try {
@@ -690,7 +702,7 @@ export function render(root, { part }) {
     const changes = units({ ...also?.fields, ...edits(form, config.settings) }, workerRoutes({ ...also?.routes, ...chosen }, config));
     const mine = era, p = (async () => {
       try {
-        config = await save(before, changes, undefined, extra);
+        config = await saveSettings(before, changes, extra);
       } catch (e) {
         const names = Object.keys(changes.settings || {}), sent = Object.entries(changes.service_defaults || {}).map(([t, v]) => [t, v.worker || '']);
         const d = { fields: { ...changes.settings }, routes: Object.fromEntries(sent), baseConfig: before,

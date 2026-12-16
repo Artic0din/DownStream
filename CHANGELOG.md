@@ -212,6 +212,7 @@ Every change worth knowing, newest first. The format follows
 - Changed the app's colours to the DownStream palette and replaced the padlock logo with the DownStream mark in the
   header, sign-in, setup, favicon, home-screen icons and README. (#395)
 - Split the web interface stylesheet into smaller files without changing how the app looks. (#355)
+- Kept Save and Cancel visible in Series Settings and grouped advanced options into expandable sections. (#358)
 - Grouped repeated Activity failures by provider, HTTP status, and full reason while keeping labels short, listed affected episodes for mixed failures, and kept Retry prominent when a failure could be temporary. (#358)
 - Grouped Settings into six sections with shorter headers and jump links, while keeping existing Settings links working. (#354)
 - Kept Series wall filters on one desktop toolbar and made every filter and action reachable on phones without sideways scrolling. (#352)
@@ -278,6 +279,14 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- Fixed mobile sheet handles so you can drag down to dismiss a sheet without losing unsaved Series Settings. (#357)
+- Fixed a bug that discarded unsaved Series Settings without asking whether to save, discard, or keep editing. (#355)
+- Kept edits after failed saves and showed errors beside Save or the first invalid field in Series Settings. (#354)
+- Kept years, titles, missing episode counts and status badges readable on Series posters without artwork, even with larger text. (#364)
+- Fixed headers, controls and badges that ignored Reduce Transparency or Increase Contrast in the web app. (#361)
+- Fixed press feedback on Series and Movies posters, including when Reduce Motion was on. (#362)
+- Kept phone navigation labels on one line and the bottom of each page within reach, even with larger text or Movies enabled. (#356)
+- Restored your search, status filter, scroll position and keyboard focus when you return to Movies. (#359)
 - Fixed a bug that moved the cursor out of Download Options and lost the first keystrokes when service details loaded.
 - Unified HDR dynamic-range ranking (Hybrid > DV > HDR10+ > HDR10 > HLG > SDR) and audio track label formatting across series summaries, availability checks, and movie searches. (#296)
 - **Series availability and movie search now use one shared set of service eligibility and download-option rules.**

@@ -38,7 +38,8 @@
   mask: radial-gradient(circle, transparent 8.5px, #000 9px); }
 .cols .stack { margin-top: var(--s5); } .eptop { position: sticky; top: 0; z-index: 3; margin-bottom: var(--s2); }
 .svc-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
-.s-head { width: 100%; text-align: start; } .s-head .chev { transition: rotate var(--d1) var(--ease); }
+.s-head { width: 100%; text-align: start; }
+@media (prefers-reduced-motion: no-preference) { .s-head .chev, .ep-col-btn .chev { transition: rotate var(--d1) var(--ease); } }
 .s-head[aria-expanded="true"] .chev { rotate: 90deg; }
 .s-panel { padding: var(--s3) var(--s4) var(--s4); border-top: 0.5px solid var(--sep); display: grid; gap: var(--s3); }
 .s-panel .eps { gap: var(--s3); } .s-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--s2); }
@@ -65,24 +66,43 @@
 .ep .qmeta, .ep .qavail { margin-top: 5px; }
 .qmeta { display: block; font-size: var(--t-cap); color: var(--label-2); }
 .qmeta strong { font-weight: 600; }
-.ep .t, .qmeta, .offer { overflow-wrap: anywhere; }
-.sheet .adv-sec { margin-top: var(--s4); } .sheet .adv-sec h3 { margin: 0 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
+.ep .t, .qmeta, .offer, .eptop .back { overflow-wrap: anywhere; }
+.sheet[open]:has(.series-settings), .sheet form:has(> .series-settings) { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.sheet:has(.series-settings) :is(.grab, .bar-h) { flex: none; }
+.sheet:has(.series-settings) .bar-h h2 { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.series-settings { overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: var(--s3); }
+.sheet form:has(> .series-settings) .fnote.bad { max-height: 20vh; overflow-y: auto; overflow-wrap: anywhere; }
+.series-settings summary { cursor: pointer; }
+.series-settings summary::-webkit-details-marker { display: none; }
+.series-settings details[open] .chev { rotate: 90deg; }
+.series-settings summary:focus-visible { outline-offset: -2px; box-shadow: none; }
+.series-settings summary:active { background: var(--control-2); }
 /* blurred by a layer of its own: a backdrop filter on .eptop would pin the phone's selection bar to it, not to the screen */
 .eptop::before { content: ""; position: absolute; inset: 0; z-index: -1; background: color-mix(in oklch, var(--bg) 86%, transparent); -webkit-backdrop-filter: blur(24px);
   backdrop-filter: blur(24px); }
 .eptop .titlebar { padding: var(--s1) 0 var(--s3); align-items: center; } .eplist .sec { margin-top: var(--s6); align-items: center; }
 /* wide: the selection bar, after the list for Tab, laid over the heading's row and stuck with it */
 @container app (min-width: 800px) {
-  .main:has(> .eptop) { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; }
+  .main:has(> .eptop) { display: grid; grid-template-columns: 1fr auto; align-content: start; } .main:has(> .eptop) > * { grid-column: 1 / -1; }
   .main > .eptop { grid-row: 1; margin-bottom: 0; }  /* a grid keeps margins apart: the list's own top margin is the gap, as when they collapsed */
-  .eptop ~ .selbar { position: sticky; bottom: var(--s4); z-index: 4; justify-content: space-between; flex-wrap: wrap; min-height: 62px; padding: 6px 8px 6px 22px; border-radius: 31px; }
+  .eptop ~ .selbar.material { position: sticky; bottom: var(--s4); z-index: 4; justify-content: space-between; flex-wrap: wrap; min-height: 62px;
+    padding: 6px 8px 6px 22px; border-radius: 31px; background: var(--elevated); }
 }
-@container app (min-width: 800px) and (min-width: 50rem) {
-  .main:has(> .eptop) { grid-template-columns: minmax(0, 1fr) auto; } .main:has(> .eptop) > * { grid-column: 1 / -1; }
+@container main (min-width: 800px) and (min-width: 50rem) {
   .main > .eptop { grid-area: 1 / 1; }
   .eptop ~ .selbar.material { grid-area: 1 / 2; position: sticky; top: 0; bottom: auto; z-index: 3; align-self: stretch; align-content: start; min-height: 0; border-radius: 0;
     justify-content: flex-start; padding: calc(var(--s4) + 44px + var(--s1)) 0 var(--s3) var(--s4); background: color-mix(in oklch, var(--bg) 86%, transparent);
     -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
+  @media (prefers-reduced-transparency: reduce) {
+    .eptop ~ .selbar.material { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  }
+  @media (prefers-contrast: more), (forced-colors: active) {
+    .eptop ~ .selbar.material { border-width: 0 0 1px; border-color: var(--sep); }
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .eptop::before { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .app :is(.ep-pill.dim, .qpill.muted) { background: var(--control-2); }
 }
 @container main (min-width: 760px) {
   .ep { grid-template-columns: 160px minmax(0, 1fr) auto; gap: var(--s4); } .eplist .ep { grid-template-columns: 24px 160px minmax(0, 1fr) auto; }
@@ -126,7 +146,7 @@
 }
 .ep-col-btn { position: relative; display: inline-grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--control-2); color: var(--label); }
 .ep-col-btn::after { content: ""; position: absolute; inset: -8px; }
-.ep-col-btn .chev { transition: rotate var(--d1) var(--ease); color: var(--label); }
+.ep-col-btn .chev { color: var(--label); }
 .ep-col-btn[aria-expanded="true"] .chev { rotate: 90deg; }
 .ep-scount { font: 600 var(--t-cap)/1 var(--font); color: var(--label-2); }
 .ep-list > [data-ep]:not([hidden]) ~ [data-ep]:not([hidden]) .ep-row::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px;
@@ -227,4 +247,14 @@
 .trk-foot-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-left: auto; }
 @container app (min-width: 800px) {
   .track-sheet { width: min(680px, calc(100% - 48px)); }
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .eptop::before { border-bottom: 1px solid var(--sep); }
+  .ep-search, .trk-search, .ep-pill, .qpill, .ep-row.on, .trk-row.on { outline: 1px solid var(--label-2); outline-offset: -1px; }
+  .app :is(.ep-row, .trk-row).on { background: color-mix(in oklch, var(--control) 16%, var(--surface)); }
+  .app .ep-pill { color: var(--label); }
+  .ep-fc { opacity: 1; }
+  .trk-tab.on { background: var(--control); color: var(--on-control); }
+  .trk-dot { background: var(--bad); outline: 1px solid currentColor; }
+  .trk-tab.on .trk-dot { background: light-dark(#ffb6ae, var(--bad-fill)); }
 }

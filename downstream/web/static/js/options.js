@@ -1,5 +1,5 @@
 // Download Options (#/settings/options): global defaults and per-service options & service_options.
-import { LATE, S, api, busy, esc, failed, field, glyph, ic, paint, save, say, skeleton, state, svc } from 'app';
+import { LATE, S, api, busy, esc, failed, field, glyph, ic, paint, save, say, skeleton, state, svc, unmark } from 'app';
 
 const back = `<div class="navrow"><a class="back" href="#/settings/downloads">${ic('back')}Downloads</a></div>`;
 const head = (dirty = false) => `${back}<div class="titlebar pg"><h1 class="large" id="view-h" tabindex="-1">Download Options</h1>
@@ -63,6 +63,7 @@ export function syncExplicitEmpty(el) {
   input.hidden = !custom;
   input.disabled = !custom;
   if (custom) input.focus();
+  else unmark(input);
   return true;
 }
 
@@ -77,25 +78,26 @@ function readExplicitEmpty(container, prefix, specs) {
   return out;
 }
 
-export function mergeOpts(text, eeMap, specs) {
+export function mergeOpts(text, eeMap, specs, invalid = message => { throw new Error(message); }) {
   const parsed = parseOpts(text);
   for (const s of specs) {
-    if (Object.hasOwn(parsed, s.flag)) throw new Error(`Use the ${eeLabel(s.flag)} control instead of typing ${s.flag} here`);
+    if (Object.hasOwn(parsed, s.flag)) invalid(`Use the ${eeLabel(s.flag)} control instead of typing ${s.flag} here`);
     const st = eeMap?.[s.flag];
     if (!st || st.mode === 'inherit') continue;
     if (st.mode === 'clear') parsed[s.flag] = { clear: true };
     else if (st.mode === 'custom') {
       const v = st.val.trim();
       const emptyList = (s.kind === 'list' || s.kind === 'int_list') && !v.split(',').some(x => x.trim());
-      if (!v || emptyList) throw new Error(`${eeLabel(s.flag)} needs a value, or choose Clear (empty)`);
-      parsed[s.flag] = v;
+      if (!v || emptyList) invalid(`${eeLabel(s.flag)} needs a value, or choose Clear (empty)`, s.flag);
+      else parsed[s.flag] = v;
     }
   }
   return parsed;
 }
 
-export function collectOpts(container, text, prefix, specs) {
-  return mergeOpts(text, readExplicitEmpty(container, prefix, specs), specs);
+export function collectOpts(container, text, prefix, specs, invalid) {
+  return mergeOpts(text, readExplicitEmpty(container, prefix, specs), specs,
+    invalid && ((message, flag) => invalid(container.elements[flag ? `${prefix}_v_${flag.slice(2)}` : 'options'], message)));
 }
 
 export function render(root) {

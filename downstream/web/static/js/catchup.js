@@ -16,7 +16,8 @@ function card(eps, sel, expanded) {
   return `<section class="scard" aria-labelledby="sc-${tvdbId}" data-tvdb="${tvdbId}"><div class="${art ? 'stage' : 'noart'} sc-h">${art ? `${amb(s)}<div class="sc-art">${
     img(s.fanart)}</div>` : ''}<div class="sc-in">${art ? '' : `<span class="sc-ph" aria-hidden="true">${ic('series')}</span>`}<div class="sc-name"><h2 class="sc-t" id="sc-${tvdbId}">${
     art && s.clearlogo ? img(s.clearlogo, title) : `<span class="tt">${esc(title)}</span>`}</h2><div class="sc-n">${plural(eps.length, 'Episode', 'Episodes')}</div></div>
-    <div class="sc-acts"><button class="btn sm" type="button" data-expand="${tvdbId}" aria-expanded="${open}" aria-controls="cu-${tvdbId}">${open ? 'Hide' : 'Episodes'}${
+    <div class="sc-acts"><button class="btn sm" type="button" data-expand="${tvdbId}" aria-expanded="${open}" aria-controls="cu-${tvdbId}">
+      <span class="swap lbl"><span class="${open ? '' : 'on'}">Episodes</span><span class="${open ? 'on' : ''}">Hide</span></span>${
     ic('chev', 'chev')}</button>${eps.length > 1 ? `<button class="btn sm" type="button" data-all="${esc(title)}" aria-label="${all ? 'Deselect' : 'Select'} All of ${
     esc(title)}">${all ? 'Deselect' : 'Select'} All</button>` : ''}</div></div></div><div class="sc-rows" id="cu-${tvdbId}" ${open ? '' : 'hidden'}>${eps.map(e =>
     `<label class="cell lead pickrow"><input class="tick" type="checkbox" value="${e.episodeId}" ${sel.has(e.episodeId) ? 'checked' : ''}><div><div class="t"><span class="sr">${

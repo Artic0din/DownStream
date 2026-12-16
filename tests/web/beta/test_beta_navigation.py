@@ -7,10 +7,11 @@ A place whose screen is not built yet opens the shell's own Can't Load state: th
 import json
 import re
 
+import pytest
 from playwright.sync_api import Page, expect
 
 import downstream.web.sync as web_sync
-from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, rich
+from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, rich, with_radarr
 
 FIVE = ["Series", "Schedule", "Downloads", "Services", "Settings"]
 UNDER = {
@@ -107,6 +108,149 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
         screen.get_by_role("heading", name="No Decryption Devices")
     ).to_be_visible()  # built (#462): the harness has none
     assert_accessible(screen)
+
+
+def assert_phone_tabs(page: Page):
+    links = nav(page).get_by_role("link")
+    problems = links.evaluate_all("""links => {
+        const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+        const boxes = links.map(link => link.getBoundingClientRect());
+        const backgrounds = links.map(link => getComputedStyle(link).backgroundColor);
+        return links.filter((link, i) => {
+            const box = boxes[i], parts = [...link.children].map(el => el.getBoundingClientRect());
+            return (link.ariaCurrent === 'page' && backgrounds.filter(c => c === backgrounds[i]).length !== 1)
+                || Math.min(box.width, box.height) < 44 || box.left < 0 || box.right > innerWidth
+                || link.scrollWidth > link.clientWidth || link.scrollHeight > link.clientHeight
+                || box.top < 0 || box.bottom > innerHeight || boxes.some(b => b !== box && overlaps(box, b))
+                || parts.some(p => p.left < box.left || p.right > box.right || p.top < box.top || p.bottom > box.bottom
+                    || parts.some(q => p !== q && overlaps(p, q)));
+        }).map(link => link.innerText);
+    }""")
+    assert not problems, (page.viewport_size, problems)
+
+
+@pytest.mark.browser_context_args(has_touch=True)
+@pytest.mark.parametrize("movies", [True, False], ids=["movies", "series"])
+@pytest.mark.parametrize("size", [100, 200])
+def test_phone_navigation_keeps_each_destination_readable(downstream, tmp_path, page: Page, movies, size):
+    server = downstream(with_radarr(tmp_path) if movies else configured(tmp_path))
+    server.log_in(page)
+    ask_audio()
+    page.goto(f"{server.url}/#/settings")
+    names = ["Series", "Movies", *FIVE[1:]] if movies else FIVE
+    page.evaluate("size => document.documentElement.style.fontSize = size + '%'", size)
+    for width in (320, 390, 430, 800):
+        page.set_viewport_size({"width": width, "height": 640})
+        if wide(page):
+            expect(place(page, "Inbox")).to_be_visible()
+            expect(place(page, "Movies")).to_have_count(int(movies))
+        else:
+            expect(nav(page).get_by_role("link")).to_have_count(len(names))
+        downloads = place(page, "Downloads")
+        expect(downloads).to_have_accessible_name("Downloads, 1 needs you")
+        expect(downloads.get_by_text("1", exact=True)).to_be_visible()
+        for name in names:
+            link = place(page, name)
+            link.tap()
+            expect(page).to_have_title(f"{name} – DownStream")
+            expect(link).to_have_attribute("aria-current", "page")
+            expect(nav(page).locator("[aria-current]")).to_have_count(1)
+            if wide(page):
+                continue
+            assert_phone_tabs(page)
+            label = link.get_by_text(name, exact=True)
+            expect(label).to_be_visible()
+            lines = label.evaluate("""el => {
+                const text = new Range();
+                text.selectNodeContents(el);
+                return text.getClientRects().length;
+            }""")
+            assert lines == 1, (width, name)
+        if not wide(page):
+            last = page.get_by_role("button", name="Sign Out", exact=True)
+            last.evaluate("el => el.scrollIntoView({block: 'end'})")
+            box = last.bounding_box()
+            assert box["y"] + box["height"] <= nav(page).bounding_box()["y"], width
+
+
+def test_visible_sidebar_links_keep_their_position_independently_of_the_screen(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    server = downstream(with_radarr(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/settings")
+    expect(place(page, "Movies")).to_be_visible()
+    expect(place(page, "Settings")).to_be_in_viewport(ratio=1)
+    sidebar, content = nav(page), page.locator(".scroll")
+    content.evaluate("el => el.scrollTop = el.scrollHeight")
+    main_offset = content.evaluate("el => el.scrollTop")
+    assert main_offset > 0
+    sidebar.evaluate("el => el.scrollTop = el.scrollHeight")
+    offset = sidebar.evaluate("el => el.scrollTop")
+    assert offset > 0
+    assert content.evaluate("el => el.scrollTop") == main_offset
+    content.evaluate("el => el.scrollTop = 0")
+    assert sidebar.evaluate("el => el.scrollTop") == offset
+
+    inbox = place(page, "Inbox")
+    expect(inbox).to_be_in_viewport(ratio=1)
+    inbox.click()
+    expect(inbox).to_have_attribute("aria-current", "page")
+    assert sidebar.evaluate("el => el.scrollTop") == offset
+    expect(inbox).to_be_in_viewport(ratio=1)
+
+    devices = place(page, "Devices")
+    expect(devices).to_be_in_viewport(ratio=1)
+    devices.press("Enter")
+    expect(devices).to_have_attribute("aria-current", "page")
+    assert sidebar.evaluate("el => el.scrollTop") == offset
+    expect(devices).to_be_in_viewport(ratio=1)
+
+
+def test_sidebar_reveals_nested_destinations_and_back_at_the_nearest_edge(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    server = downstream(with_radarr(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/series")
+    expect(place(page, "Movies")).to_be_visible()
+    sidebar = nav(page)
+    devices = place(page, "Devices")
+    expect(devices).not_to_be_in_viewport(ratio=1)
+    go(page, "#/services/devices")
+    expect(devices).to_have_attribute("aria-current", "page")
+    expect(devices).to_be_in_viewport(ratio=1)
+    side, link = sidebar.bounding_box(), devices.bounding_box()
+    assert abs(side["y"] + side["height"] - link["y"] - link["height"]) < 2
+
+    sidebar.evaluate("el => el.scrollTop = el.scrollHeight")
+    series = place(page, "Series")
+    expect(series).not_to_be_in_viewport()
+    page.go_back()
+    expect(series).to_have_attribute("aria-current", "page")
+    expect(series).to_be_in_viewport(ratio=1)
+    assert abs(series.bounding_box()["y"] - sidebar.bounding_box()["y"]) < 2
+
+
+def test_sidebar_keeps_the_current_place_visible_across_resizes_and_phone_tabs(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 800})
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/inbox")
+    inbox = place(page, "Inbox")
+    expect(inbox).to_have_attribute("aria-current", "page")
+    expect(inbox).to_be_in_viewport(ratio=1)
+    assert nav(page).evaluate("el => el.scrollTop") == 0
+    page.set_viewport_size({"width": 1280, "height": 480})
+    expect(inbox).to_be_in_viewport(ratio=1)
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(nav(page).get_by_role("link")).to_have_count(len(FIVE))
+    settings = place(page, "Settings")
+    settings.click()
+    expect(settings).to_have_attribute("aria-current", "page")
+    expect(page.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
+    page.set_viewport_size({"width": 1280, "height": 480})
+    expect(settings).to_have_attribute("aria-current", "page")
+    expect(settings).to_be_in_viewport(ratio=1)
 
 
 def test_the_navigation_counts_what_waits_on_you(downstream, tmp_path, screen):
