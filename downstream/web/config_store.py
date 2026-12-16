@@ -82,6 +82,8 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "proxy_auth_header": "",
     "proxy_auth_from": "",
     "min_free_gb": 0,
+    "movie_audio": "",
+    "movie_subtitles": "",
     "audio_accept": "",
     "audio_prefer": "",
     "upgrade_days": 30,
