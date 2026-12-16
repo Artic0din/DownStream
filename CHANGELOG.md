@@ -35,6 +35,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- Added **Download Profiles** to Settings so you can choose a preset or edit a saved profile directly. (#408)
 - **Movie file details.** Movie pages now show the quality, audio, subtitles, size and release group of the file
   on disk above the available downloads.
 - **Streaming profiles.** Added editable video tiers and scoring rules for movies and TV, with a preview of

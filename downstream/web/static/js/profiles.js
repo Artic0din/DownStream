@@ -17,7 +17,7 @@ const valueOf = (field, value) => ['atmos', 'original'].includes(field) ? ({ tru
 const button = (k, text) => `<button class="btn sm" type="button" data-act="${k}">${esc(text)}</button>`;
 
 export async function editProfile(root, C, i, preset, helpers) {
-  const { CODECS, RANGES, saving, renamed, refuse, opts, head, back, gone } = helpers;
+  const { CODECS, RANGES, saving, renamed, refuse, opts, head, up, listHash, gone } = helpers;
   const templates = await helpers.templates();
   if (gone()) return;
   const existing = C.quality_ladders[i], groups = templates.quality_ladders;
@@ -43,7 +43,7 @@ export async function editProfile(root, C, i, preset, helpers) {
   const series = S.series.filter(s => C.series[s.tvdbId]);
   const targetList = [['', 'Choose a title'], ...series.map(s => ['s' + s.tvdbId, s.title])];
   const actions = existing ? button('duplicate', 'Duplicate') : '';
-  paint(root, `${back('#/settings/quality', 'Quality')}${head(existing ? draft.name : 'New Download Profile',
+  paint(root, `${up}${head(existing ? draft.name : 'New Download Profile',
     actions + `<button class="btn primary" form="f-profile">${existing ? 'Save' : 'Create'}</button>`)}
     <div data-refused></div><form id="f-profile" novalidate><div class="two"><div><div class="group">
     ${existing ? '' : select('preset', 'Start from', groups.map(g => [g.name, g.name]), preset)}${input('name', 'Name', draft.name)}
@@ -112,7 +112,7 @@ export async function editProfile(root, C, i, preset, helpers) {
     const rename = existing && !duplicate && (remove || name !== existing.name), to = remove ? '' : name;
     const units = { quality_ladders: lists, scoring_rules: rules, ...(rename ? renamed(C, existing.name, to) : {}) };
     saving(b, units, 'Saving', () => {
-      location.hash = '#/settings/quality' + (duplicate ? '/' + (lists.length - 1) : '');
+      location.hash = listHash + (duplicate ? '/' + (lists.length - 1) : '');
       say(remove ? 'Deleted' : 'Saved');
     }, rename ? { rename_ladder: [existing.name, to] } : {});
   }

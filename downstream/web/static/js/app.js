@@ -23,6 +23,7 @@ const ROUTES = [
   [/^#\/services\/devices$/, 'Devices', 'devices.js', 'devices.css'],
   [/^#\/settings(?:\/(?<part>connections|downloads|automation|availability|maintenance|account))?$/, 'Settings', 'settings.js', 'settings.css'],
   [/^#\/settings\/quality(?:\/(?<ladder>new|\d+))?$/, 'Quality', 'quality.js', 'quality.css'],
+  [/^#\/settings\/(?<profiles>profiles)(?:\/(?<ladder>\d+)|\/new\/(?<preset>[^\/]+))?$/, 'Download Profiles', 'quality.js', 'quality.css'],
   [/^#\/settings\/audio$/, 'Audio', 'audio.js', 'audio.css'],
   [/^#\/settings\/options$/, 'Options', 'options.js', 'options.css'],
   [/^#\/settings\/downloader(?:\/(?<view>yaml))?$/, 'Downloader', 'downloader.js', 'downloader.css'],
