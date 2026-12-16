@@ -2,17 +2,22 @@
 (a Sonarr that can't be reached, a refused hide, a week with nothing or with only Up Next) with some answers replaced."""
 
 import re
+from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
+    FILM,
+    NOW,
     airing,
     airing_this_week,
     assert_accessible,
     configured,
     on_screen,
     wait_until,
+    with_radarr,
 )
 
 DOWN = "Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again. (Connection refused)"
@@ -86,6 +91,65 @@ def test_schedule_core_path(downstream, tmp_path, screen):
     wait_until(lambda: server.config().get("hidden_series") == [])
     shown.get_by_role("button", name="Done").click()
     expect(screen.get_by_role("link", name=re.compile(r"The Long Field S01E06"))).to_be_visible()
+
+
+@pytest.mark.browser_context_args(timezone_id="America/Phoenix")
+def test_digital_releases_share_days_with_episodes_and_follow_the_week(downstream, tmp_path, screen):
+    screen.clock.set_fixed_time(NOW)
+    today = NOW.astimezone(ZoneInfo("America/Phoenix")).date()
+    mixed = today + timedelta(days=2)
+    later = today + timedelta(days=7)
+    server = downstream(with_radarr(tmp_path))
+    airing_this_week(server.sonarr)
+    server.sonarr.radarr = [
+        {**FILM, "digitalRelease": f"{mixed}T00:00:00Z", "monitored": False, "hasFile": True},
+        {**FILM, "id": 2, "tmdbId": 700002, "title": "Next Film", "digitalRelease": str(later)},
+        {**FILM, "id": 3, "tmdbId": 700003, "title": "Undated", "inCinemas": str(today), "physicalRelease": str(mixed)},
+        {**FILM, "id": 4, "tmdbId": 700004, "title": "Another Film", "digitalRelease": str(mixed)},
+    ]
+    held = []
+    screen.route("**/api/movies", lambda route: held.append(route))
+    screen.route("**/api/networks?*", lambda route: route.abort())
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/schedule")
+    up_next = screen.get_by_role("region", name="Harbor Lights")
+    expect(up_next.get_by_text("S01E06 · Episode 6")).to_be_visible()
+    expect(screen.get_by_role("region", name="Next Sync")).to_be_visible()
+    assert len(held) == 1
+    episode = screen.get_by_role("link", name=re.compile("The Long Field S01E06"))
+    episode.focus()
+    held[0].continue_()
+
+    shared = day(screen, mixed.strftime("%A"))
+    film = shared.get_by_role("link", name="The Long Harbor Digital Release", exact=True)
+    expect(film).to_have_attribute("href", "#/movies/700001")
+    expect(episode).to_be_focused()
+    expect(shared.get_by_role("link", name="Another Film Digital Release", exact=True)).to_be_visible()
+    expect(shared.get_by_role("link", name=re.compile("The Long Field S01E06"))).to_be_visible()
+    expect(up_next.get_by_text("S01E06 · Episode 6")).to_be_visible()
+    expect(screen.get_by_role("link", name=re.compile("Undated|Next Film"))).to_have_count(0)
+    assert_accessible(screen)
+
+    screen.route(re.compile(r"/api/calendar\?"), lambda route: route.fulfill(json=[]), times=1)
+    screen.get_by_role("button", name="Later Week").click()
+    expect(day(screen, later.strftime("%A")).get_by_role("link", name="Next Film Digital Release")).to_be_visible()
+    expect(screen.get_by_role("heading", name="Nothing Airs That Week")).to_have_count(0)
+    expect(film).to_have_count(0)
+    screen.get_by_role("button", name="This Week").click()
+    expect(film).to_be_visible()
+    assert len(held) == 1
+    screen.unroute("**/api/movies")
+    film.click()
+    expect(screen.get_by_role("heading", name="The Long Harbor", level=1)).to_be_visible()
+
+
+def test_radarr_failure_leaves_the_tv_schedule_available(downstream, tmp_path, page):
+    refuse(page, "movies", "Can't reach Radarr")
+    with page.expect_response("**/api/movies") as response:
+        schedule(downstream, tmp_path, page)
+    assert response.value.status == 502
+    expect(page.get_by_role("region", name="Harbor Lights")).to_be_visible()
+    expect(page.get_by_role("region", name="Next Sync")).to_be_visible()
 
 
 def test_a_late_episode_that_ran_opens_its_log(downstream, tmp_path, screen):
