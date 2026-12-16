@@ -1,11 +1,11 @@
 # Beta UI design source
 
-The approved design of the beta web UI (#447), direction B, "Shelf".
+The approved design of the beta web UI (#105), direction B, "Shelf".
 Where this design and an issue differ, the design wins.
 
-- Core screens: approved as Shelf v6 on 2026-12-05, recorded in the body of #447.
+- Core screens: approved as Shelf v6 on 2026-12-05, recorded in the body of #105.
 - Thirteen brought-back screens: approved on 2026-12-06, recorded in
-  [this comment on #447](https://github.com/Artic0din/DownStream/issues/447#issuecomment-7445272489).
+  [this comment on #105](https://github.com/threadalus/DownStream/issues/105#issuecomment-7512065626).
 - Settings index, secondary navigation and wording: #196 supersedes Shelf v6 where they differ.
   `#/settings` is an index of five places, each its own screen: Connections, Downloads, Automation, Maintenance and Account & Security.
   The sidebar and a phone list the same places inside Downloads and Services.

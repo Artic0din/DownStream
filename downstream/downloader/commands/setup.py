@@ -386,7 +386,7 @@ def destinations(clone: bool) -> tuple[Path, Path]:
 
 
 CLONE_STEPS = (
-    "  git clone https://github.com/Artic0din/DownStream.git\n  then run install.sh in the new downstream folder"
+    "  git clone https://github.com/threadalus/DownStream.git\n  then run install.sh in the new downstream folder"
 )
 
 
