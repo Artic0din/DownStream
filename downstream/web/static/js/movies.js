@@ -1,5 +1,5 @@
 // Radarr's movies (#132): the shelf, and one movie: the services that have it, best first, and its download (#273). Params: tmdb, for one movie.
-import { S, api, banner, busy, empty, esc, failed, field, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
+import { S, api, banner, busy, empty, esc, failed, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
 import { qualityName, serviceLogo, serviceLogos } from './availability.js';
 
 const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
@@ -104,7 +104,6 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
   const at = turn, imported = m.status === 'imported', top = best(m), retry = m.status !== 'downloading' && m.waiting;
   root.dataset.was = stands(m);
   const ladders = [['', 'Default'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
-  const langs = name => [u[name] || []].flat().join(', ');  // a language alone in YAML (audio: en) is a list of one
   const act = (attr, cls, icon, label) => `<button class="btn ${cls}" type="button" ${attr}>${ic(icon)}${label}</button>`;
   const search = act('data-search', top ? '' : 'primary', 'search', m.search ? 'Search Again' : 'Search Services');
   paint(root, `<div class="navrow wide-only"><a class="back" href="#/movies">${ic('back')}Movies</a></div>
@@ -118,9 +117,7 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     ${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}${available(m)}
     <form data-setup novalidate><div class="sec"><h2 id="mv-setup">Preferences</h2></div><div class="group" role="group" aria-labelledby="mv-setup">
     <div class="fcell"><label for="mv-ladder">Quality</label><select class="field" id="mv-ladder" name="ladder">${
-    ladders.map(([v, l]) => `<option value="${esc(v)}" ${v === (u.ladder || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>
-    ${field('audio', 'Audio Languages', { value: langs('audio'), attrs: 'placeholder="en, fr"' })}
-    ${field('subtitles', 'Subtitle Languages', { value: langs('subtitles'), attrs: 'placeholder="en"' })}</div>
+    ladders.map(([v, l]) => `<option value="${esc(v)}" ${v === (u.ladder || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div></div>
     <div class="stack"><button class="btn primary block lg">Save</button></div></form>`);
   const form = root.querySelector('form'), refuse = (where, message) => {
     root.querySelector('[data-err]')?.remove();
