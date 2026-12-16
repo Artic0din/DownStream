@@ -19,13 +19,16 @@ concurrency:
 jobs:
   lint-and-security:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
+    outputs:
+      image: ${{ steps.affected.outputs.image }}
     env:
       UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           version: "0.13.12"
@@ -43,13 +46,26 @@ jobs:
         run: uv run bandit -q -c pyproject.toml -r conftest.py downstream tools --exclude '*/tests/*' --severity-level medium --confidence-level medium
       - name: Zero-residue identifier check
         run: uv run python tools/ci/check_zero_residue.py
+      - name: Test changed areas
+        id: affected
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || 'HEAD^' }}
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          python3 tools/ci/check_local.py --github --base "$BASE"
       - name: Build wheel and verify manifest + read-only runtime
+        if: github.event_name == 'schedule' || github.event_name == 'push' || steps.affected.outputs.wheel == 'true'
         run: |
           rm -rf dist
           uv build --wheel
           uv run python tools/ci/check_wheel_manifest.py
           uv run python tools/ci/verify_wheel_runtime.py
       - name: Route authorization and backup secret redaction
+        if: github.event_name == 'schedule' || github.event_name == 'push'
         env:
           TZ: Australia/Melbourne
         run: uv run pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py tests/test_backup_secret_redaction.py -q
@@ -61,7 +77,7 @@ jobs:
           /tmp/gitleaks detect --source . --log-opts="HEAD" --redact --no-banner
 
   test-unit:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -118,7 +134,7 @@ jobs:
           retention-days: 14
 
   test-playwright:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule'
     # Pinned to ubuntu-24.04: newer images drop font packages expected by playwright install --with-deps
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -157,7 +173,7 @@ jobs:
 
   docker-build-and-smoke:
     needs: [lint-and-security]
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: needs.lint-and-security.outputs.image == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:

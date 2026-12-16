@@ -1,72 +1,296 @@
+"""Run the tests affected by a push or PR. GitHub runs the complete matrix overnight."""
+
 from __future__ import annotations
 
+import argparse
+import ast
 import os
 import shlex
 import shutil
 import subprocess
+from functools import cache
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
-STATIC_CHECKS = (
-    "uv run ruff check conftest.py downstream tests tools",
-    'uv run ruff format --check --exclude "*.md" conftest.py downstream tests tools',
-    "uv run mypy downstream/downloader",
-    "uv run bandit -q -c pyproject.toml -r conftest.py downstream tools --exclude '*/tests/*' "
-    "--severity-level medium --confidence-level medium",
-    "uv run python tools/ci/check_zero_residue.py",
-)
-TEST_CHECKS = (
-    "uv run --group test pytest -c pyproject.toml tests/test_unified_in_process_runtime.py tests/test_container_packaging.py -q",
-    'uv run --group test pytest -c pyproject.toml tests/downloader -m "process" -q',
-    "uv run --group test playwright install --only-shell chromium",
-    "uv run --group test pytest -c pyproject.toml -p no:asyncio -p no:aiohttp -n 2 --dist loadfile "
-    '-o "pythonpath=. tests/web/beta" tests/web/beta -q',
-)
+BETA = "tests/web/beta/"
+AUTH = "tests/test_unified_route_auth_matrix.py"
+BACKUP = "tests/test_backup_secret_redaction.py"
+RUNTIME = "tests/test_unified_in_process_runtime.py"
+PACKAGING = "tests/test_container_packaging.py"
+CI = {"tests/web/test_ci_parity.py", "tests/web/test_pre_push.py"}
+BUILD = {"pyproject.toml", "uv.lock", "Dockerfile", ".dockerignore", "docker-compose.yml", ".github/workflows/ci.yml"}
+PACKAGED = {"CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"}
+WHEEL_CHECKS = {"tools/ci/check_wheel_manifest.py", "tools/ci/verify_wheel_runtime.py", "tools/ci/constants.py"}
+CONTRACTS = {f"tests/services/test_{name}.py" for name in ("adapter_conventions", "auth_contracts", "search_contracts")}
+SCREENS = {
+    "audio": "audio_languages",
+    "languages": "audio_languages",
+    "availability": "where_to_watch",
+    "backups": "downloader_backups",
+    "downloader": "downloader_backups",
+    "catchup": "catchup_stats parity_and_layout",
+    "stats": "catchup_stats",
+    "detail": "series bulk_episodes parity_and_layout keyboard_motion",
+    "drag": "sheet_drag",
+    "inbox": "navigation",
+    "options": "audio_languages quality_upgrades",
+    "quality": "quality_upgrades",
+    "upgrades": "quality_upgrades series_upgrades",
+    "series": "series series_holds series_upgrades bulk_episodes poster_press",
+    "services": "services_settings",
+    "settings": "services_settings workers keyboard_motion",
+    "setup": "core_paths",
+    "tracks": "downloads",
+}
+SHARED = "shared navigation core_paths screen_styles parity_and_layout sidebar display_preferences keyboard_motion"
+WEB_MODULES = {
+    "cdm": "modules",
+    "cookies": "modules",
+    "files": "modules file_stamp",
+    "options": "modules web",
+    "push": "push_endpoint_guard",
+    "servicecheck": "service_check",
+}
 
 
-def run(command: str, *extra: str, tz: str = "Australia/Melbourne", baseline: Path | None = None) -> None:
-    env = {**os.environ, "TZ": tz}
+def git(*args: str) -> str:
+    return os.fsdecode(subprocess.check_output(["git", *args], cwd=ROOT))
+
+
+def branch_base(new_branch: bool) -> str:
+    # Installed copies of the original hook call this script without arguments.
+    branch = git("branch", "--show-current").strip()
+    refs = git("for-each-ref", "--format=%(refname)", "refs/remotes/origin").splitlines()
+    if not new_branch and branch and f"refs/remotes/origin/{branch}" in refs:
+        return f"refs/remotes/origin/{branch}"
+    bases = [
+        ref
+        for ref in refs
+        if ref in {"refs/remotes/origin/main", "refs/remotes/origin/HEAD"}
+        or ref.startswith("refs/remotes/origin/integration/")
+    ]
+    if not bases:
+        raise SystemExit("Fetch origin/main or specify --base before running changed tests.")
+    return git("merge-base", "HEAD", *bases).strip()
+
+
+def changed_files(bases: list[str], *, new_branch: bool = False) -> set[str]:
+    paths = set()
+    if new_branch or not bases:
+        bases = [*bases, branch_base(new_branch)]
+    for base in bases:
+        diff = git("diff", "--name-only", "-z", "--no-renames", "--end-of-options", base, "HEAD", "--")
+        paths.update(filter(None, diff.split("\0")))
+    return paths
+
+
+@cache
+def tests_under(directory: str) -> set[str]:
+    return {p.relative_to(ROOT).as_posix() for p in (ROOT / directory).rglob("test_*.py")}
+
+
+def downloader_tests(file: Path) -> set[str]:
+    area = file.parts[3] if file.parts[2] == "core" else file.parts[2]
+    if area in {"commands", "downloaders"}:
+        return tests_under(f"tests/downloader/{area}")
+
+    core = tests_under("tests/downloader/core")
+    candidates = core
+    module = ".".join(file.with_suffix("").parts).removesuffix(".__init__")
+    package = ".".join(file.parent.parts)
+    if area in {"api", "engine", "tracks"}:
+        candidates = core | {p.relative_to(ROOT).as_posix() for p in (ROOT / "tests/downloader").glob("test_*.py")}
+        # Public symbols are also imported from the package that re-exports them.
+        exports = ROOT / file.parent / "__init__.py"
+        if exports.is_file() and f".{file.stem} import " in exports.read_text(encoding="utf-8"):
+            module = package
+    matches = set()
+    for path in candidates:
+        source = (ROOT / path).read_text(encoding="utf-8")
+        if f"_{file.stem}_" in f"{Path(path).stem}_" or module in source:
+            matches.add(path)
+        elif (
+            f"from {package} import " in source
+            and file.stem in source
+            and any(
+                alias.name == file.stem
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.ImportFrom) and node.module == package
+                for alias in node.names
+            )
+        ):
+            matches.add(path)
+    if area in {"api", "engine"} or area.startswith("remote_"):
+        return matches | {AUTH, RUNTIME, *tests_under("tests/downloader/remote/unit")}
+    if area == "tracks":
+        return matches | tests_under("tests/downloader/tracks") | tests_under("tests/downloader/lang_selection")
+    return matches or core
+
+
+def screen_tests(stem: str) -> set[str]:
+    groups = SCREENS.get(stem, stem if (ROOT / BETA / f"test_beta_{stem}.py").is_file() else SHARED)
+    return {f"{BETA}test_beta_{group}.py" for group in groups.split()}
+
+
+def select_tests(changes: set[str]) -> set[str]:
+    selected = set()
+    for path in changes:
+        file = Path(path)
+        stem = file.stem
+        if path in PACKAGED or path in {".env.example", "docs/DEPLOYMENT.md"}:
+            selected.add(PACKAGING)
+        if path == "README.md":
+            selected.add("tests/services/test_adapter_conventions.py")
+        if path.endswith(".md"):
+            continue
+        if path.startswith(("tools/ci/", ".github/workflows/")):
+            selected.update(CI)
+        if path in BUILD or path.startswith(("scripts/", "tools/ci/verify_", "tools/ci/check_wheel")):
+            selected.add(PACKAGING)
+        if path in {"conftest.py", "tests/conftest.py", "pyproject.toml", "uv.lock", "downstream/__init__.py"}:
+            selected.update({RUNTIME, AUTH, BACKUP, *CI, "tests/services/test_adapter_conventions.py"})
+            if file.name == "conftest.py":
+                selected.update(
+                    {
+                        "tests/downloader/core/test_config_resolution.py",
+                        "tests/downloader/core/test_service_repo.py",
+                        BETA + "test_beta_harness.py",
+                    }
+                )
+        elif path.startswith("tests/"):
+            if file.match("test_*.py"):
+                if (ROOT / file).is_file():
+                    selected.add(path)
+            elif path.startswith(BETA + "line_budget/"):
+                selected.add(BETA + "test_beta_config_and_budget.py")
+            elif path.startswith("tests/web/corpus/"):
+                selected.add("tests/web/test_corpus.py")
+            elif path == "tests/web/fixtures/sonarr-v5-test.json":
+                selected.add("tests/web/test_sonarr_events.py")
+            elif len(file.parts) >= 3:
+                directory = file.parent
+                while len(directory.parts) > 2 and not tests_under(str(directory)):
+                    directory = directory.parent
+                selected.update(tests_under(str(directory)))
+        elif path.startswith("downstream/web/static/"):
+            selected.update(screen_tests(stem))
+            selected.add(BETA + "test_beta_config_and_budget.py")
+            if file.suffix in {".css", ".html", ".js"}:
+                selected.add("tests/web/test_css_hygiene.py")
+            if file.suffix in {".html", ".js"}:
+                selected.update({"tests/web/test_js_hygiene.py", "tests/web/test_dom_xss_guard.py"})
+            if stem in {"sw", "manifest"}:
+                selected.add("tests/web/test_pwa_and_notifications.py")
+        elif path.startswith("downstream/web/"):
+            for group in WEB_MODULES.get(stem, stem).split():
+                target = f"tests/web/test_{group}.py"
+                selected.add(target if (ROOT / target).is_file() else "tests/web/test_web.py")
+            if stem == "jobs":
+                selected.update(
+                    {
+                        "tests/web/test_startup_recovery.py",
+                        "tests/web/test_workers.py",
+                        "tests/web/test_recovery_scenarios.py",
+                    }
+                )
+            if stem in {"web", "config_store", "offsite", "cookies", "push", "sync"}:
+                selected.update({AUTH, BACKUP})
+            if stem in SCREENS or (ROOT / BETA / f"test_beta_{stem}.py").is_file():
+                selected.update(screen_tests(stem))
+        elif path.startswith("downstream/services/"):
+            adapter = f"tests/services/{file.parts[2]}"
+            selected.update(CONTRACTS)
+            selected.update(tests_under(adapter) or tests_under("tests/services"))
+        elif path.startswith("downstream/downloader/"):
+            selected.update(downloader_tests(file))
+        elif path.startswith("downstream/"):
+            selected.update({RUNTIME, AUTH, BACKUP})
+    return {
+        p
+        for p in selected
+        if not p.startswith("tests/downloader/remote/e2e/") and p != "tests/downloader/test_downloader_leaks.py"
+    }
+
+
+def run(*command: str) -> None:
+    print(shlex.join(command), flush=True)
+    env = {**os.environ, "TZ": "Australia/Melbourne"}
     env.pop("DOWNSTREAM_BASELINE_OUT", None)
-    if baseline is not None:
-        env["DOWNSTREAM_BASELINE_OUT"] = str(baseline)
-    print(f"TZ={tz}", command, *extra, flush=True)
-    subprocess.run([*shlex.split(command), *extra], cwd=ROOT, check=True, env=env)
+    subprocess.run(command, cwd=ROOT, check=True, env=env)
 
 
 def main() -> None:
-    for tool in ("ffmpeg", "ffprobe"):
-        if not shutil.which(tool):
-            raise SystemExit(f"Install FFmpeg and make sure {tool} is on PATH before running local checks.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", action="append", default=[], help="compare HEAD with this revision")
+    parser.add_argument("--new-branch", action="store_true", help="include changes since the branch point")
+    parser.add_argument("--list", action="store_true", help="print selected tests without running them")
+    parser.add_argument("--github", action="store_true", help="run after the workflow's static checks")
+    args = parser.parse_args()
+    changes = changed_files(args.base, new_branch=args.new_branch)
+    tests = select_tests(changes)
+    if not tests:
+        print("No affected tests.")
+    if args.list:
+        print(*sorted(tests), sep="\n")
+        return
 
-    for command in STATIC_CHECKS:
-        run(command)
-    with TemporaryDirectory(prefix="downstream-build-") as output:
-        run("uv build --wheel", "--out-dir", output)
-        (wheel,) = Path(output).glob("downstream-*.whl")
-        run("uv run python tools/ci/check_wheel_manifest.py", str(wheel))
-        run("uv run python tools/ci/verify_wheel_runtime.py", str(wheel))
-    run(
-        "uv run --group test pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py "
-        "tests/test_backup_secret_redaction.py -q"
-    )
-    with TemporaryDirectory(prefix="downstream-baselines-") as output:
-        directories = ("tests/downloader", "tests/web", "tests/services")
-        unit_runs = (
-            ("Australia/Melbourne", directories, Path(output) / "unit-forward-melbourne.json"),
-            ("UTC", directories[::-1], Path(output) / "unit-reverse-utc.json"),
+    if args.github:
+        image = bool(changes & (BUILD | PACKAGED)) or any(
+            p.startswith(("downstream/", "tools/ci/verify_container")) for p in changes
         )
-        for tz, ordered_dirs, baseline in unit_runs:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"image={str(image).lower()}", file=output)
+            print(f"wheel={str(image or bool(changes & WHEEL_CHECKS)).lower()}", file=output)
+    else:
+        python = sorted(p for p in changes if (p.endswith(".py") or p == "tools/ci/pre-push") and (ROOT / p).is_file())
+        if python:
+            run("uv", "run", "ruff", "check", "--", *python)
+            run("uv", "run", "ruff", "format", "--check", "--", *python)
+        source = [p for p in python if p.startswith(("downstream/", "tools/")) or p == "conftest.py"]
+        if source:
             run(
-                "uv run --group test pytest -c pyproject.toml -p tools.ci.baseline_plugin -n auto --dist loadfile "
-                f"{' '.join(ordered_dirs)} --ignore=tests/web/beta "
-                '-m "not live and not slow and not process" -q',
-                tz=tz,
-                baseline=baseline,
+                "uv",
+                "run",
+                "bandit",
+                "-q",
+                "-c",
+                "pyproject.toml",
+                "--severity-level",
+                "medium",
+                "--confidence-level",
+                "medium",
+                *source,
             )
-        run("uv run python tools/ci/check_baseline_parity.py compare", *(str(path) for _, _, path in unit_runs))
-    for command in TEST_CHECKS:
-        run(command)
+        if any(p.startswith("downstream/downloader/") for p in changes):
+            run("uv", "run", "mypy", "downstream/downloader")
+        if tests:
+            run("uv", "run", "python", "tools/ci/check_zero_residue.py")
+
+    if any(p.startswith("tests/downloader/") for p in tests):
+        for tool in ("ffmpeg", "ffprobe"):
+            if not shutil.which(tool):
+                raise SystemExit(f"Install FFmpeg and make sure {tool} is on PATH before running downloader tests.")
+    browser = {p for p in tests if p.startswith(BETA)}
+    pytest = ("uv", "run", "--group", "test", "pytest", "-c", "pyproject.toml", "-q")
+    if tests - browser:
+        run(*pytest, "-m", "not live and not slow", *sorted(tests - browser))
+    if browser:
+        install = "--with-deps" if args.github else "--only-shell"
+        run("uv", "run", "--group", "test", "playwright", "install", install, "chromium")
+        run(
+            *pytest,
+            "-p",
+            "no:asyncio",
+            "-p",
+            "no:aiohttp",
+            "-n",
+            "2",
+            "--dist",
+            "loadfile",
+            "-o",
+            "pythonpath=. tests/web/beta",
+            *sorted(browser),
+        )
 
 
 if __name__ == "__main__":
