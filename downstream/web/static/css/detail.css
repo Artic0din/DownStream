@@ -38,7 +38,8 @@
   mask: radial-gradient(circle, transparent 8.5px, #000 9px); }
 .cols .stack { margin-top: var(--s5); } .eptop { position: sticky; top: 0; z-index: 3; margin-bottom: var(--s2); }
 .svc-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
-.s-head { width: 100%; text-align: start; } .s-head .chev { transition: rotate var(--d1) var(--ease); }
+.s-head { width: 100%; text-align: start; }
+@media (prefers-reduced-motion: no-preference) { .s-head .chev, .ep-col-btn .chev { transition: rotate var(--d1) var(--ease); } }
 .s-head[aria-expanded="true"] .chev { rotate: 90deg; }
 .s-panel { padding: var(--s3) var(--s4) var(--s4); border-top: 0.5px solid var(--sep); display: grid; gap: var(--s3); }
 .s-panel .eps { gap: var(--s3); } .s-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--s2); }
@@ -126,7 +127,7 @@
 }
 .ep-col-btn { position: relative; display: inline-grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--control-2); color: var(--label); }
 .ep-col-btn::after { content: ""; position: absolute; inset: -8px; }
-.ep-col-btn .chev { transition: rotate var(--d1) var(--ease); color: var(--label); }
+.ep-col-btn .chev { color: var(--label); }
 .ep-col-btn[aria-expanded="true"] .chev { rotate: 90deg; }
 .ep-scount { font: 600 var(--t-cap)/1 var(--font); color: var(--label-2); }
 .ep-list > [data-ep]:not([hidden]) ~ [data-ep]:not([hidden]) .ep-row::before { content: ""; position: absolute; top: 0; left: var(--s4); right: 0; height: 0.5px;
