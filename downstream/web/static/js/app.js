@@ -147,9 +147,11 @@ export function state() {
   return api('/api/state').then(answer => {
     if (mine < got) return;
     if (mine <= signed) answer.authentication = S.authentication;
+    const hadMovies = moviesEnabled();
     S = answer;
     got = mine;
     counts();
+    if (hadMovies !== moviesEnabled()) revealCurrentPlace();
   });
 }
 export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, counts(); }
@@ -338,6 +340,7 @@ export function ask() {
   const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, counts(); }, () => {})
     .finally(() => { if (asking !== mine) return; asking = null; if (again) again = false, ask(); });
 }
+const moviesEnabled = () => !!S?.config?.settings?.radarr_url;
 function counts() {
   const b = busyNow, waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
@@ -349,7 +352,7 @@ function counts() {
   for (const link of app.querySelectorAll(':is(.side, .tabbar, .mbar) a')) {
     link.querySelector('.dot, .n')?.remove();
     const href = link.getAttribute('href'), name = link.textContent.trim(), w = need[href];
-    link.hidden = href === '#/movies' && !S?.config?.settings?.radarr_url;
+    link.hidden = href === '#/movies' && !moviesEnabled();
     const n = !w && link.closest('.side') && plain[href];
     if (w || n) link.setAttribute('aria-label', w ? href === INBOX[0] ? `${name}, ${w} unread` : needing(name, w) : `${name}, ${n}`);
     else link.removeAttribute('aria-label');
@@ -436,6 +439,16 @@ function shell(hash) {
     ${syncMarkup('sm')}</span></header><main class="main" id="main"></main></div><nav class="tabbar material" aria-label="DownStream">${tabs}</nav>`;
 }
 
+function revealCurrentPlace() {
+  const side = app.querySelector('.side'), current = side?.querySelector('[aria-current]');
+  if (!current?.offsetHeight) return;
+  const top = side.getBoundingClientRect().top + side.clientTop, bottom = top + side.clientHeight;
+  const box = current.getBoundingClientRect();
+  if (box.top < top) side.scrollTop -= Math.ceil(top - box.top);
+  else if (box.bottom > bottom) side.scrollTop += Math.ceil(box.bottom - bottom);
+}
+addEventListener('resize', revealCurrentPlace);
+
 export function paint(root, html) {
   const focused = root.contains(document.activeElement);
   root.innerHTML = html;
@@ -489,8 +502,11 @@ async function route() {
     if (mine !== turn) return;
     place = hash;
     wear(worn);
+    const sideTop = app.querySelector('.side')?.scrollTop ?? 0;
     app.innerHTML = shell(hash);
     counts();
+    app.querySelector('.side').scrollTop = sideTop;
+    revealCurrentPlace();
     document.title = `${label} – DownStream`;
     const main = app.querySelector('main');
     try {
