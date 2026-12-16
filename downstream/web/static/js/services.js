@@ -17,7 +17,7 @@ export function render(root, { query = '' } = {}) {
   // A sign-in asked for elsewhere (#/services?signin=<tag>&return=<hash>), opened once loaded; signed in, the screen
   // goes back where it was asked. Asked once: the address drops it, so a reload does not ask again
   const asked = new URLSearchParams(query);
-  if (query) history.replaceState(null, '', '#/services');
+  if (query) history.replaceState(history.state, '', '#/services');
   let start = asked.get('signin') || '', back = { service: start, returnHash: asked.get('return') };
   if (!start || !/^#\/[\w/-]*$/.test(back.returnHash)) back = null;
   const parts = t => { const i = t.indexOf('@'); return i < 0 ? [t, ''] : [t.slice(0, i), t.slice(i + 1)]; };

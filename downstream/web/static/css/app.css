@@ -39,7 +39,7 @@
 
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
   --ease: cubic-bezier(0, 0, 0.58, 1);
-  --d1: 150ms; --d2: 250ms;
+  --d1: 150ms; --d2: 250ms; --fade: var(--d1) var(--ease-out) both;
 }
 
 * { box-sizing: border-box; }
@@ -101,7 +101,6 @@ body { background: var(--bg); }
 :is(.btn, .icon-btn)[aria-busy="true"] { cursor: default; }
 .btn:is(:disabled, [aria-disabled="true"]) { cursor: default; background: var(--control-2); color: var(--label-3); }
 .icon-btn:is(:disabled, [aria-disabled="true"]) { cursor: default; color: var(--label-3); }
-:is(.btn, .icon-btn):not(:disabled, [aria-disabled="true"], [aria-busy="true"]):active { scale: 0.96; }
 
 .btn, .icon-btn, .field, .tick, .seg { outline: 1px solid transparent; outline-offset: -1px; }
 .icon-btn { position: relative; display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--control-2);
@@ -188,7 +187,8 @@ textarea.field { min-height: 120px; padding: 10px var(--s3); resize: vertical; f
   box-shadow: 0 2px 6px oklch(0 0 0 / 0.22), 0 0 0 0.5px oklch(0 0 0 / 0.1); }
 .switch:not(:checked) { box-shadow: inset 0 0 0 1.5px var(--field-edge); }
 .switch:checked { background: var(--control); } .switch:checked::after { translate: 20px 0; }
-@media (prefers-reduced-motion: no-preference) { .switch { transition: background-color var(--d1) var(--ease); } .switch::after { transition: translate var(--d2) var(--ease-out); } }
+@media (prefers-reduced-motion: no-preference) { .app:not(.kbd) :is(.btn, .icon-btn):not(:disabled, [aria-disabled="true"], [aria-busy="true"]):active { scale: 0.96; }
+  .switch { transition: background-color var(--d1) var(--ease); } .switch::after { transition: translate var(--d2) var(--ease-out); } }
 
 .empty { display: grid; justify-items: center; text-align: center; gap: var(--s3); padding: 96px var(--s5) 40px; }
 .empty .eicon { width: 64px; height: 64px; border-radius: 50%; background: var(--control-2); color: var(--label-2); display: grid; place-items: center; }
@@ -268,7 +268,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 @container app (min-width: 800px) {
   .app > * { --side: max(236px, 120px + 6rem); --pad: var(--s8); --pad-l: calc(var(--s3) + var(--side) + var(--s8)); --t-body: 0.9375rem; --t-sub: 0.875rem; font-size: var(--t-body); }
   .tabbar, .narrow-only { display: none !important; }
-  .side, .side .kids { display: flex; flex-direction: column; gap: 2px; }
+  .side, .side .kids { display: flex; flex-flow: column; gap: 2px; }
   .side { position: absolute; z-index: 4; inset: var(--s3) auto var(--s3) var(--s3); width: var(--side); padding: var(--s5) var(--s3); border-radius: var(--r-card); overflow-y: auto;
     --mat-bg: light-dark(color-mix(in oklch, var(--elevated) 94%, transparent), color-mix(in oklch, var(--elevated) 82%, transparent)); }
   .brand { padding: 0 var(--s2) var(--s5); }
@@ -296,23 +296,21 @@ dialog[open]::backdrop { background: var(--scrim); }
 }
 @container app (min-width: 1500px) { .app > * { --pad: 64px; } }
 
-.side { view-transition-name: side; }
-.tabbar { view-transition-name: tabbar; }
-::view-transition-group(side), ::view-transition-group(tabbar), ::view-transition-new(side), ::view-transition-new(tabbar) { animation: none; }
-::view-transition-old(side), ::view-transition-old(tabbar) { display: none; }
-::view-transition-old(root) { animation: var(--d1) var(--ease-out) both fade-out; }
-::view-transition-new(root) { animation: var(--d1) var(--ease-out) both fade-in; }
-@keyframes fade-out { to { opacity: 0; } }
-@keyframes fade-in { from { opacity: 0; } }
+.side, .tabbar { view-transition-name: nav; }
+::view-transition-group(nav), ::view-transition-new(nav) { animation: none; }
+::view-transition-old(nav) { display: none; }
+::view-transition-old(root) { animation: var(--fade) fade-out; } ::view-transition-new(root) { animation: var(--fade) fade-in; }
+@keyframes fade-out { to { opacity: 0; } } @keyframes fade-in { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {
-  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 120ms; animation-timing-function: linear; }
-  :is(.btn, .icon-btn):not(:disabled, [aria-disabled="true"], [aria-busy="true"]):active { scale: none; }
+  :root { --fade: 120ms linear both; }
   .sk { animation: none; }
   .bar i { transition: none; }
   .sync .swap > * { scale: 1 !important; filter: none !important; }
   dialog, dialog[open], .sheet[open] { transition-property: opacity, overlay, display; transition-duration: 120ms; transition-timing-function: linear; }
   .sheet, .confirm { translate: none; scale: none; }
 }
+.kbd :is(dialog, .btn, .icon-btn, .switch), .kbd dialog::backdrop, .kbd .switch::after { transition: none; }
+.app.kbd button .chev { transition-delay: calc(-1 * var(--d1)); }
 
 .svc-grid { display: grid; gap: var(--s4); align-items: start; }
 .svc { display: grid; gap: var(--s3); padding: var(--s4); border-radius: var(--r-group); background: var(--surface); box-shadow: 0 0 0 0.5px var(--sep); }
