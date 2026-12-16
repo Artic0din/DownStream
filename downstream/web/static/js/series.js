@@ -17,9 +17,13 @@ export const aired = e => e.airDateUtc && new Date(e.airDateUtc) <= new Date();
 export const hm = d => time(d);
 export const thisYear = d => d.getFullYear() === new Date().getFullYear();
 export const weekday = d => `${day(d, { weekday: 'short' })} ${day(d, { day: 'numeric', month: 'short' })}`;
-const wall = (t, tz) => { const c = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric',
-  month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }).formatToParts(t).filter(p => p.type !== 'literal').map(p => [p.type, +p.value]));
-  return Date.UTC(c.year, c.month - 1, c.day, c.hour, c.minute); };
+const clocks = new Map();
+function wall(t, tz) {
+  if (!clocks.has(tz)) clocks.set(tz, new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric',
+    month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }));
+  const c = Object.fromEntries(clocks.get(tz).formatToParts(t).map(p => [p.type, +p.value]));
+  return Date.UTC(c.year, c.month - 1, c.day, c.hour, c.minute);
+}
 export function zoned(w, tz) {
   const off = t => wall(t, tz) - t, before = off(w - 864e5), after = off(w + 864e5);
   return new Date(w - (off(w - Math.max(before, after)) === before ? before : after));
@@ -103,7 +107,6 @@ export function liveRuns(fn) {
   if (ids === null) poll();
   return () => { stop(); clearTimeout(again); polls++; };
 }
-
 const signs = s => { const mine = uses(S.config.series[s.tvdbId]); return Object.keys(S.authentication || {})
   .find(k => mine.includes(k.split('@')[0]) && S.authentication[k]?.needs_user_action) || ''; };
 const FILTERS = { '': ['All', () => 1], on: ['Managed', u => u], off: ['Available to Manage', u => !u], miss: ['Missing Episodes', (u, s) => u && !unmonitored(s) && s.missing],
@@ -167,7 +170,6 @@ function feature({ kind, s, c }, next) {
 }
 const searchBox = cls => `<form class="search ${cls}" role="search">${ic('search')}<input type="search" aria-label="Search Series" placeholder="Search"
   autocomplete="off" spellcheck="false"></form>`;
-
 let nextOf = null, redraw = () => {};
 
 export function render(root) {
@@ -295,14 +297,21 @@ export function render(root) {
     }
     refresh();
   });
-  state().then(() => {
-    if (!root.isConnected) return;
+  const show = () => {
+    const top = ready ? sc.scrollTop : was.scroll || 0, el = document.activeElement;
+    const at = el.hash ? `a[href="${CSS.escape(el.hash)}"]` : ['data-f', 'data-s', 'data-view'].find(k => el.hasAttribute(k));
     bar();
-    search(q);
+    ready ? draw() : search(q);
     needSet = needKey();
-    sc.scrollTop = was.scroll || 0;
+    sc.scrollTop = top;
+    if (at && !el.isConnected) (root.querySelector(el.hash ? at : `[${at}]`) || root.querySelector('h1')).focus({ preventScroll: true });
     ready = true;
     keep();
-  }, e => mine === turn && paint(root, loadFailed(e)));
+  };
+  const before = S;
+  if (before) show();
+  state().then(() => {
+    if (root.isConnected && JSON.stringify(before) !== JSON.stringify(S)) show();
+  }, e => { if (mine === turn) { ready = false; paint(root, loadFailed(e)); } });
   return () => { removeEventListener('pagehide', keep); keep(); stop(); if (redraw === refresh) redraw = () => {}; };
 }

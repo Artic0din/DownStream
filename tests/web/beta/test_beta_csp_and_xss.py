@@ -305,3 +305,25 @@ def test_detail_sonarr_link_rejects_non_http_schemes_and_encodes_slug(downstream
     )
     assert page.evaluate("() => window.__cspViolations") == []
     assert page_errors == []
+
+
+def test_cached_detail_refreshes_the_sonarr_link_after_an_external_edit(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"]["sonarr_public_url"] = "https://old.example.com"
+    server = downstream(config)
+    server.sonarr.changed[1] = {"monitored": False, "titleSlug": "harbor-lights"}
+    server.log_in(page)
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+
+    config = server.config()
+    config["settings"]["sonarr_public_url"] = "https://new.example.com"
+    server.web.write_config(config)
+    held = []
+    page.route("**/api/state", lambda route: held.append(route), times=1)
+    with page.expect_request("**/api/state"):
+        page.evaluate("location.hash = '#/series/900001'")
+    link = page.get_by_role("link", name="Open in Sonarr")
+    expect(link).to_have_attribute("href", "https://old.example.com/series/harbor-lights")
+    held[0].continue_()
+    expect(link).to_have_attribute("href", "https://new.example.com/series/harbor-lights")

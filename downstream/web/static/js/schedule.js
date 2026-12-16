@@ -1,7 +1,6 @@
-import { S, api, banner, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet, skeleton, state, time } from 'app';
+import { afterPaint, S, cache, api, banner, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet, skeleton, state, time } from 'app';
 import { ask } from './profile-preview.js';
 import { amb, logo, weekday } from './series.js';
-
 /* ---------- Days ---------- */
 // A day's key, YYYY-MM-DD in local time; a key's own moment is UTC midnight, formatted in UTC so offsets never drift
 const key = at => day(at, { year: 'numeric', month: '2-digit', day: '2-digit' }).split('/').reverse().join('-');
@@ -19,7 +18,6 @@ function span(k) {  // 5–11 Dec, or 29 Dec–4 Jan
   const a = date(k), b = date(k, 6), month = day(a, { ...UTC, month: 'short' });
   return `${day(a, { ...UTC, day: 'numeric' })}${month === day(b, { ...UTC, month: 'short' }) ? '' : ` ${month}`}–${day(b, { ...UTC, day: 'numeric', month: 'short' })}`;
 }
-
 /* ---------- Cards and rows ---------- */
 const LAZY = 'decoding="async" loading="lazy"';
 const EARLY = 14;  // the most days a service has an episode before it airs (sync.py EARLY_DAYS_MAX)
@@ -101,28 +99,28 @@ export function render(root) {
     if (focused >= 0) tvControls()[focused]?.focus();
     else if (had && (!root.contains(document.activeElement) || document.activeElement.disabled)) root.querySelector('h1').focus();
   };
-  let known = false;  // /api/state loaded this visit: the series' art and the hidden list
-  const ready = () => known || state().then(() => { known = true; });
   // The server's days are its own zone's, by airing, and a release is from the day after its airing to EARLY days before
   // it: the week by release is in the airings from two days before it to EARLY and a day after it
   async function load() {
     const mine = ++asked;
-    data = null, error = '';
+    data = cache.week?.start === start && S ? cache.week : null, error = '';
     draw();
     try {
-      const [cal, sch] = await Promise.all([api(`/api/calendar?start=${shift(start, -2)}&days=${10 + EARLY}`), api('/api/schedule'), ready()]);
+      if (data) await afterPaint();
+      if (mine !== asked || gone) return;
+      const [cal, sch] = await Promise.all([api(`/api/calendar?start=${shift(start, -2)}&days=${10 + EARLY}`), api('/api/schedule'), S || state()]);
       if (mine === asked && !gone) {
-        data = { cal, sch, nets: {} };
+        data = cache.week = { start, cal, sch, nets: data?.nets || {} };
         const ids = [...new Set(cal.map(e => series(e).tmdbId).filter(Boolean))].slice(0, 50);
         if (ids.length) api(`/api/networks?tmdb=${ids.join(',')}`).then(r => {
-          if (mine === asked && !gone && data) { data.nets = r || {}; draw(); }
+          if (mine === asked && !gone && data) { data.nets = r || {}; draw(true); }
         }).catch(() => {});
       }
     } catch (e) {
       if (mine !== asked || gone) return;
       say(error = e.message);  // the heading that takes the focus is the screen's own
     }
-    if (mine === asked && !gone) draw();
+    if (mine === asked && !gone) draw(true);
   }
   function hide(input) {
     const tvdbId = +input.dataset.tvdb, hidden = !input.checked, mine = (last.get(tvdbId) || 0) + 1;
@@ -169,7 +167,8 @@ export function render(root) {
     }
   });
   load();
-  api('/api/movies').then(a => {
+  const films = () => api('/api/movies');
+  (data ? afterPaint().then(films) : films()).then(a => {
     movies = a.movies.filter(m => m.digitalRelease);
     if (!gone && data && movies.some(releasesIn(start))) draw(true);
   }, e => { if (!gone) body.insertAdjacentHTML('beforebegin', banner('bad', 'bang', 'Can’t Load Movie Releases', esc(e.message))); });

@@ -1,14 +1,10 @@
-// Services: those connected (in use, with cookies or signed in), how their last check went, their sign-in and cookies; then the rest, to connect
-import { LATE, activation, api, busy, confirmed, copy, day, empty, esc, failed, field, glyph, goRow, ic, paint, say, sheet, signIns, skeleton, when } from 'app';
-
+import { afterPaint, cache, S as library, activation, LATE, api, busy, confirmed, day, empty, esc, failed, field, glyph, goRow, ic, paint, say, sheet, signIns, skeleton, when } from 'app';
+import { copy } from './forms.js';
 const STAGES = { search: 'Search', list: 'Listing', tracks: 'Tracks' };  // servicecheck.py STAGES
 const ENDED = ['authenticated', 'timed_out', 'cancelled', 'error'];  // backend.py TERMINAL_AUTHENTICATION_STATES
 const wait = ms => new Promise(go => setTimeout(go, ms));
-// How a sign-in ended, as the server words it: a code, such as authentication_rejected
 const ending = s => (s.failure || s.state).replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
-// A sheet that only tells: the server's words, and Done
 const told = (title, text) => sheet(title, `<p class="fnote bad" role="alert">${ic('alert')}${esc(text)}</p>`, { cancel: '', action: 'Done' });
-// A phone's way to Devices, at the end of Services in every state: wide, the sidebar lists it
 const more = `<nav class="group ways narrow-only" aria-label="More services">${goRow('#/services/devices', 'Devices')}</nav>`;
 const kept = f => f.unreadable ? 'Unreadable' : f.expired ? 'Expired' : f.expires ? `Expires ${day(f.expires * 1000)}` : 'Session';
 
@@ -23,22 +19,17 @@ export function render(root, { query = '' } = {}) {
   const parts = t => { const i = t.indexOf('@'); return i < 0 ? [t, ''] : [t.slice(0, i), t.slice(i + 1)]; };
   const name = t => { const [tag, b] = parts(t); return b ? `${S.names[tag] || tag} (${b})` : S.names[tag] || tag; };
   const on = t => { const [tag] = parts(t); return S.cookies.used.includes(tag) || S.cookies.files[tag]?.length || S.auth[t]?.state === 'validated'; };
-  // The way back, for the service just connected: kept until sign-in or cookie save completes
   const home = t => back && (back.service === t || back.service === parts(t)[0]) ? back.returnHash : '';
   const head = (check = '') => `<div class="titlebar"><h1 class="large" id="view-h">Services</h1>${check}</div>`;
-  // Check All: off until the screen loads and while no service has managed series, and at work, named Checking, while a check runs
   const checkAll = (state = '') => state === 'running'
     ? '<button class="btn" type="button" data-checkall aria-busy="true"><span class="spin" aria-hidden="true"></span>Checking</button>'
     : `<button class="btn" type="button" data-checkall ${state === 'off' ? 'aria-disabled="true"' : ''}>Check All</button>`;
   root.innerHTML = `${head(checkAll('off'))}<div class="svc-grid">${skeleton(3)}${skeleton(3)}${skeleton(2)}</div>${more}
     <span class="sr" role="status">Loading services</span>`;
-
-  // A refusal of what was just pressed, in the server's words, under the heading: an alert, so it is heard
   function oops(error) {
     const note = root.querySelector('[data-err]');
     if (note) note.innerHTML = `${ic('alert')}${esc(error.message)}`;
   }
-
   function status(t) {
     const [tag] = parts(t), a = S.auth[t] || {}, check = S.checks.services[tag], used = S.cookies.used.includes(tag);
     const line = text => text ? `<div class="s">${esc(text)}</div>` : '';
@@ -53,7 +44,6 @@ export function render(root, { query = '' } = {}) {
     if (!used) return `<div class="status ok">${glyph('ok', 'check')}Connected</div>${line(signed)}`;
     return `<div class="status">Not Checked</div>${line(signed)}`;
   }
-
   function card(t) {
     const [tag, backend] = parts(t), n = esc(name(t)), methods = S.methods[t] || [];
     const waits = S.busy.authentication_setups.some(s => s.service === tag && (s.backend || '') === backend && !ENDED.includes(s.state))
@@ -73,8 +63,6 @@ export function render(root, { query = '' } = {}) {
       ${waits ? `<div class="ck"><div class="status warn">${glyph('warn', 'clock')}Sign-in waiting for you</div></div>` : ''}
       ${acts ? `<div class="acts">${acts}</div>` : ''}</section>`;
   }
-
-  // The screen as S has it; focus goes to what `at` names, if it is there
   function draw(at = '') {
     const all = [...new Set([...S.cookies.used, ...Object.keys({ ...S.methods, ...S.auth, ...S.cookies.files })])].toSorted((a, b) => name(a).localeCompare(name(b)));
     if (!all.length) return paint(root, `${head()}${empty('key', 'No Services', '')}${more}`);
@@ -89,15 +77,14 @@ export function render(root, { query = '' } = {}) {
     if (target?.matches('h1')) target.tabIndex = -1;
     target?.focus();
   }
-
-  // Everything the screen shows, asked again and drawn; nothing once the screen has gone
-  async function load(at = '') {
+  async function load(at = '', warm = false) {
     if (!alive) return;
-    names ??= api('/api/state').then(state => state.service_names, () => ({}));  // names only: Sonarr down leaves the tags
+    names ??= library?.service_names || api('/api/ui/config').then(c => c.service_names, () => ({}));
+    const previous = S;
     let status, cookies, checks, now;
     try {
       [status, cookies, checks, now, S] = await Promise.all([api('/api/status?auth=1'), api('/api/cookies'), api('/api/service-checks'),
-        api('/api/busy'), names.then(n => ({ names: n }))]);
+        api('/api/busy'), Promise.resolve(names).then(names => ({ names }))]);
     } catch (e) {
       if (alive) paint(root, failed('Services', 'Can’t Load Services', e.message) + more);
       return;
@@ -105,8 +92,9 @@ export function render(root, { query = '' } = {}) {
     if (!alive) return;
     if (!status.downloader.ok) return paint(root, failed('Services', 'Can’t Reach Downloader', status.downloader.error) + more);
     Object.assign(S, { downloader: status.downloader, auth: status.authentication, methods: status.authentication_methods, cookies, checks, busy: now });
+    cache.services = S;
     signIns(status.authentication);
-    draw(at);
+    if (!warm || JSON.stringify(previous) !== JSON.stringify(S)) draw(at);
     if (checks.running) follow();
     // Of the keys asked for (the service, or one backend), the one that needs a sign-in, the very key asked first
     const keys = start ? Object.keys(S.methods).filter(k => k === start || k.startsWith(`${start}@`)).sort((a, b) => (b === start) - (a === start)) : [],
@@ -116,7 +104,6 @@ export function render(root, { query = '' } = {}) {
     else if (S.methods[t]?.includes('cookies')) addCookies(t);
     else if (t) told(name(t), `${name(t)} has no sign-in here.`);
   }
-
   // A check running, followed until the server says it ended (a poll that fails is asked again), then what it found
   async function follow() {
     if (following) return;
@@ -130,7 +117,6 @@ export function render(root, { query = '' } = {}) {
     await load(document.activeElement === root.querySelector('[data-checkall]') ? '[data-checkall]' : '');
     say('Check finished');
   }
-
   function addCookies(t) {
     if (S.cookies.error) return told(`${name(t)} Cookies`, S.cookies.error);  // its folder unseen: the server says why
     const [tag] = parts(t), d = sheet(`${name(t)} Cookies`, `<div class="group">${field('profile', 'Profile', { attrs: 'placeholder="Default" autocomplete="off"' })}
@@ -147,7 +133,6 @@ export function render(root, { query = '' } = {}) {
       await load(`[data-service="${CSS.escape(t)}"] [data-cookies]`);
     }, { once: true });
   }
-
   // A sign-in, one at a time, followed until it ends. Its sheet shows what it asks (a code to type, or a device to
   // approve) while it asks; Cancel, Esc or leaving the screen ends it on the server too. Any end but signed in shows why.
   async function signIn(t) {
@@ -224,7 +209,6 @@ export function render(root, { query = '' } = {}) {
     if (to) { back = null; return void (location.hash = to); }
     return load(at);
   }
-
   root.addEventListener('click', async e => {
     const button = e.target.closest('button');
     const t = button?.closest('[data-service]')?.dataset.service;
@@ -262,6 +246,11 @@ export function render(root, { query = '' } = {}) {
       }));
     }
   });
-  load();
+  if (!start && cache.services && !cache.services.checks.running) {
+    S = cache.services;
+    draw();
+  }
+  if (S) afterPaint().then(() => load('', true));
+  else load();
   return () => { alive = false; };
 }

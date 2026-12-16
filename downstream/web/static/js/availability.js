@@ -14,7 +14,6 @@ export function serviceLogos(tags) {
   const logos = [...new Set(tags)].map(tag => serviceLogo(tag)).join('');
   return logos ? `<span class="service-logos">${logos}</span>` : '';
 }
-
 const pageTag = (source, n) => source.season_pages?.[n]?.service || source.service;
 export function qualityName(text = '') {
   return String(text || '').replace(/\b(?:AVC|H264)\b/gi, 'H.264').replace(/\b(?:HEVC|H265)\b/gi, 'H.265')
@@ -49,7 +48,6 @@ export function upgradeDescription(up, fallback) {
   return up.upgrade_reason === 'service' && name ? `Switch to ${name}` : upgradeChange(up) + (name ? ` on ${name}` : '');
 }
 const height = q => Number(q?.video?.match(/\b(\d+)p\b/i)?.[1] || q?.height || 0);
-
 function uniqueTitles(values, title) {
   const names = new Map();
   for (const value of values) {
@@ -108,9 +106,22 @@ export function seriesAvailability(u, eps, probe, cached, upgrades) {
   const confirmed = match => match?.service && (match.match !== 'title' || match.same);
   const accepts = (listing, config, n, id, match) => !listing.number_conflicts?.includes(+id)
     && (!listing.untrusted || config.season_pages?.[n]?.url || confirmed(match));
-  const listsSeason = (listing, config, n) => !failed(listing, config, n) && (
-    listing?.pages?.[n]?.count > 0 || (!listing?.untrusted && (!listing?.available || !eps))
-    || Object.entries(listing?.available || {}).some(([id, match]) => seasonBySonarrId.get(id) === n && accepts(listing, config, n, id, match)));
+  const listed = new Map();
+  const listsSeason = (listing, config, n) => {
+    if (failed(listing, config, n)) return false;
+    if (listing?.pages?.[n]?.count > 0 || (!listing?.untrusted && (!listing?.available || !eps))) return true;
+    if (!listed.has(listing)) listed.set(listing, new Map());
+    const byConfig = listed.get(listing);
+    if (!byConfig.has(config)) {
+      const seasons = new Set();
+      for (const [id, match] of Object.entries(listing?.available || {})) {
+        const season = seasonBySonarrId.get(id);
+        if (season != null && accepts(listing, config, season, id, match)) seasons.add(season);
+      }
+      byConfig.set(config, seasons);
+    }
+    return byConfig.get(config).has(n);
+  };
   for (const { config, listing } of attached) {
     for (const [key, page] of Object.entries(listing?.pages || {})) {
       if (page.count > 0 && !failed(listing, config, key)) addSource(+key, pageTag(config, key));
