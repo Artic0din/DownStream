@@ -21,6 +21,7 @@ def settings(page: Page, mobile):
     page.goto(f"{mobile}/#/series/900001")
     page.get_by_role("button", name="Series Settings").click()
     sheet = page.get_by_role("dialog", name="Harbor Lights Settings")
+    expect(sheet.locator(".grab")).to_be_visible()
     settle(sheet)
     return sheet
 
@@ -149,11 +150,16 @@ def test_only_the_first_finger_drags_and_cancellation_resets(settings, touch):
 
 
 def test_choose_tracks_drag_cancels_and_restores_focus(page, mobile):
+    requests = []
+    page.on("request", lambda request: requests.append(request.url.partition("?")[0]))
     page.goto(f"{mobile}/#/series/900001/episodes")
     page.locator('.tick[value="1003"]').check()
     opener = page.get_by_role("button", name="Choose Tracks")
+    assert f"{mobile}/js/drag.js" not in requests
     opener.click()
     sheet = page.get_by_role("dialog", name="Choose Tracks")
+    expect(sheet.locator(".grab")).to_be_visible()
+    assert f"{mobile}/js/drag.js" in requests
     settle(sheet)
     x, y = grab(page, sheet)
     page.mouse.move(x, y + 200)

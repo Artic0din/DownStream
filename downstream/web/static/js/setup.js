@@ -56,7 +56,7 @@ export function setUp(start, { auth, enter, primary, LOGO }) {
         ${S.downloader_mode === l.toLowerCase() ? 'checked' : ''}>${l}</label>`).join('')}</div></fieldset>
       <div class="stack" ${mode('remote')}>${put('downloader_url', 'URL', where)}${put('downloader_api_key', 'API Key', key('downloader'))}</div>
       <div ${mode('local')}>${put('downloader_command', 'Command', { attrs: 'placeholder="downloader" autocomplete="off" spellcheck="false"' })}</div>
-      ${testRow()}${note('form')}${primary('Finish Setup', linked('form'))}`,
+      ${testRow()}${note('form')}<button class="btn primary block lg" ${linked('form')}>Finish Setup</button>`,
     restore: () => `${back}<h1 id="view-h">Restore</h1><fieldset><legend class="sec"><h2>${backups.length ? 'Saved Backups' : 'Backup'}</h2></legend>
       <div class="group">${file ? choice('file', file.name, `${Math.ceil(file.size / 1024)} KB`) : ''}${backups.map(b => choice(b.name, day(b.at), b.name)).join('')}
       <button class="cell go" type="button" data-act="file" ${linked('backup')}><span>Choose File</span><span class="trail">${ic('chev', 'chev')}</span></button></div>

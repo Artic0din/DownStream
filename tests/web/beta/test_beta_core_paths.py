@@ -94,7 +94,16 @@ def test_1_setup_from_a_new_install(downstream, screen):
     screen.get_by_role("button", name="Continue").click()
     expect(heading(screen, "Downloader")).to_be_visible()
     expect(screen.get_by_role("radio", name="Local")).to_be_checked()
-    screen.get_by_role("button", name="Finish Setup").click()
+    finish = screen.get_by_role("button", name="Finish Setup")
+    error = "The downloads folder is unavailable"
+    screen.route(
+        "**/api/setup", lambda route: route.fulfill(status=400, content_type="text/plain", body=error), times=1
+    )
+    finish.click()
+    expect(screen.get_by_text(error)).to_be_visible()
+    expect(finish).to_be_focused()
+    expect(finish).to_have_accessible_description(error)
+    finish.click()
     expect(heading(screen, "Series")).to_be_visible()
     assert server.config()["auth"]["password"]
     assert connections(server) == CONNECTIONS

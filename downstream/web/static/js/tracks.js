@@ -1,7 +1,6 @@
 // Episode range parser, compact span formatter, track-to-flag translator, and Choose Tracks sheet.
 import { api, esc, ic, say, svc } from 'app';
 import { code, plural } from './series.js';
-import { drag } from './drag.js';
 
 const cmpPos = (aS, aE, bS, bE) => aS - bS || aE - bE;
 const pad2 = n => String(n).padStart(2, '0');
@@ -596,7 +595,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
   }, { once: true });
 
   paint();
-  drag(dialog);
+  import('./drag.js').then(m => m.drag(dialog));
   dialog.showModal();
   dialog.querySelector('#trk-t')?.focus({ preventScroll: true });
   probeSeasons(seasons);
