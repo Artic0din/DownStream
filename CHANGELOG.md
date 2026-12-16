@@ -279,6 +279,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- Fixed mobile sheet handles so you can drag down to dismiss a sheet without losing unsaved Series Settings. (#357)
 - Fixed a bug that discarded unsaved Series Settings without asking whether to save, discard, or keep editing. (#355)
 - Kept edits after failed saves and showed errors beside Save or the first invalid field in Series Settings. (#354)
 - Kept years, titles, missing episode counts and status badges readable on Series posters without artwork, even with larger text. (#364)
