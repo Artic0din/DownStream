@@ -78,6 +78,18 @@ Path('../args').write_text(' '.join(sys.argv[1:]))
     assert (tmp_path / "args").read_text() == f"--base {second} --new-branch"
 
 
+def test_missing_remote_tip_requires_fetch_even_when_other_bases_are_known(tmp_path):
+    git = prepare_repo(tmp_path)
+    base = git("rev-parse", "HEAD").stdout.strip()
+    git("commit", "--allow-empty", "-m", "next")
+    tip = git("rev-parse", "HEAD").stdout.strip()
+    (tmp_path / "refs").write_text(f"HEAD {tip} refs/heads/main {base}\nHEAD {tip} refs/heads/topic {'a' * len(tip)}\n")
+    result = git("hook", "run", "--to-stdin=../refs", "pre-push", check=False)
+    assert result.returncode != 0
+    assert "git fetch" in result.stderr and "refs/heads/topic" in result.stderr
+    assert not (tmp_path / "runs").exists()
+
+
 @pytest.mark.parametrize("state", ["unstaged", "staged", "untracked", "other-tip", "non-commit"])
 def test_rejects_unchecked_content_before_running_checks(tmp_path, state):
     git = prepare_repo(tmp_path)

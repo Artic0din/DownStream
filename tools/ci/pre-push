@@ -32,7 +32,12 @@ def main():
             continue
         tips.add(git("rev-parse", "--verify", f"{oid}^{{commit}}"))
         if remote_oid != "0" * len(remote_oid):
-            bases.add(git("rev-parse", "--verify", f"{remote_oid}^{{commit}}"))
+            try:
+                bases.add(git("rev-parse", "--quiet", "--verify", f"{remote_oid}^{{commit}}"))
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1:
+                    raise
+                sys.exit(f"Push blocked. Run git fetch for {remote_ref} to compare with its previous tip, then retry.")
         elif remote_ref.startswith("refs/heads/"):
             new_branch = True
 

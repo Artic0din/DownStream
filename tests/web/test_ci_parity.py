@@ -123,6 +123,39 @@ def test_nightly_covers_both_unit_orders_process_security_and_chromium(github_jo
     ("changed", "expected", "excluded"),
     [
         ("docs/setup.md", set(), {"tests/"}),
+        (
+            "downstream/downloader/core/utils/collections.py",
+            {"tests/downloader/core/test_config_resolution.py"},
+            {"tests/web/"},
+        ),
+        (
+            "README.md",
+            {"tests/test_container_packaging.py", "tests/services/test_adapter_conventions.py"},
+            {"tests/web/"},
+        ),
+        ("CHANGELOG.md", {"tests/test_container_packaging.py"}, {"tests/services/", "tests/web/"}),
+        ("downstream/web/files.py", {"tests/web/test_modules.py", "tests/web/test_file_stamp.py"}, {"tests/services/"}),
+        ("downstream/web/options.py", {"tests/web/test_modules.py", "tests/web/test_web.py"}, {"tests/services/"}),
+        (
+            "downstream/downloader/core/api/service_options.py",
+            {"tests/downloader/test_client_session_auth.py"},
+            {"tests/downloader/core/test_hls_keys.py"},
+        ),
+        (
+            "downstream/downloader/core/api/session_handlers.py",
+            {"tests/downloader/test_client_session_auth.py"},
+            {"tests/downloader/core/test_hls_keys.py"},
+        ),
+        (
+            "downstream/downloader/core/engine/remote_worker.py",
+            {"tests/downloader/core/test_remote_worker_engine.py"},
+            {"tests/downloader/core/test_hls_keys.py"},
+        ),
+        (
+            "downstream/downloader/core/tracks/segment_store.py",
+            {"tests/downloader/core/test_segment_store.py"},
+            {"tests/downloader/core/test_remote_worker_engine.py"},
+        ),
         (".env.example", {"tests/test_container_packaging.py"}, {"tests/web/"}),
         (
             "downstream/web/jobs.py",
@@ -181,6 +214,18 @@ def test_affected_test_selection(changed, expected, excluded):
     assert expected <= selected
     assert not any(path.startswith(tuple(excluded)) for path in selected)
     assert all((ROOT / path).is_file() for path in selected)
+
+
+@pytest.mark.parametrize("path", ["conftest.py", "tests/conftest.py"])
+def test_shared_setup_exercises_config_and_service_discovery_across_suites(path):
+    selected = check_local.select_tests({path})
+    assert {
+        "tests/downloader/core/test_config_resolution.py",
+        "tests/downloader/core/test_service_repo.py",
+        "tests/services/test_adapter_conventions.py",
+        "tests/web/beta/test_beta_harness.py",
+    } <= selected
+    assert "tests/web/beta/test_beta_movies.py" not in selected
 
 
 def test_changed_files_cover_the_whole_branch_and_both_sides_of_renames(tmp_path, monkeypatch):

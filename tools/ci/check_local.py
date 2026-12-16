@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import shlex
 import shutil
@@ -45,7 +46,8 @@ SHARED = "shared navigation core_paths screen_styles parity_and_layout sidebar d
 WEB_MODULES = {
     "cdm": "modules",
     "cookies": "modules",
-    "files": "modules",
+    "files": "modules file_stamp",
+    "options": "modules web",
     "push": "push_endpoint_guard",
     "servicecheck": "service_check",
 }
@@ -89,18 +91,39 @@ def tests_under(directory: str) -> set[str]:
 
 def downloader_tests(file: Path) -> set[str]:
     area = file.parts[3] if file.parts[2] == "core" else file.parts[2]
-    if area in {"api", "engine"} or area.startswith("remote_"):
-        return {AUTH, RUNTIME, *tests_under("tests/downloader/remote/unit")}
-    if area == "tracks":
-        return tests_under("tests/downloader/tracks") | tests_under("tests/downloader/lang_selection")
     if area in {"commands", "downloaders"}:
         return tests_under(f"tests/downloader/{area}")
 
     core = tests_under("tests/downloader/core")
+    candidates = core
     module = ".".join(file.with_suffix("").parts).removesuffix(".__init__")
-    matches = {
-        p for p in core if f"_{file.stem}_" in f"{Path(p).stem}_" or module in (ROOT / p).read_text(encoding="utf-8")
-    }
+    package = ".".join(file.parent.parts)
+    if area in {"api", "engine", "tracks"}:
+        candidates = core | {p.relative_to(ROOT).as_posix() for p in (ROOT / "tests/downloader").glob("test_*.py")}
+        # Public symbols are also imported from the package that re-exports them.
+        exports = ROOT / file.parent / "__init__.py"
+        if exports.is_file() and f".{file.stem} import " in exports.read_text(encoding="utf-8"):
+            module = package
+    matches = set()
+    for path in candidates:
+        source = (ROOT / path).read_text(encoding="utf-8")
+        if f"_{file.stem}_" in f"{Path(path).stem}_" or module in source:
+            matches.add(path)
+        elif (
+            f"from {package} import " in source
+            and file.stem in source
+            and any(
+                alias.name == file.stem
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.ImportFrom) and node.module == package
+                for alias in node.names
+            )
+        ):
+            matches.add(path)
+    if area in {"api", "engine"} or area.startswith("remote_"):
+        return matches | {AUTH, RUNTIME, *tests_under("tests/downloader/remote/unit")}
+    if area == "tracks":
+        return matches | tests_under("tests/downloader/tracks") | tests_under("tests/downloader/lang_selection")
     return matches or core
 
 
@@ -114,8 +137,10 @@ def select_tests(changes: set[str]) -> set[str]:
     for path in changes:
         file = Path(path)
         stem = file.stem
-        if path in {".env.example", "docs/DEPLOYMENT.md"}:
+        if path in PACKAGED or path in {".env.example", "docs/DEPLOYMENT.md"}:
             selected.add(PACKAGING)
+        if path == "README.md":
+            selected.add("tests/services/test_adapter_conventions.py")
         if path.endswith(".md"):
             continue
         if path.startswith(("tools/ci/", ".github/workflows/")):
@@ -124,6 +149,14 @@ def select_tests(changes: set[str]) -> set[str]:
             selected.add(PACKAGING)
         if path in {"conftest.py", "tests/conftest.py", "pyproject.toml", "uv.lock", "downstream/__init__.py"}:
             selected.update({RUNTIME, AUTH, BACKUP, *CI, "tests/services/test_adapter_conventions.py"})
+            if file.name == "conftest.py":
+                selected.update(
+                    {
+                        "tests/downloader/core/test_config_resolution.py",
+                        "tests/downloader/core/test_service_repo.py",
+                        BETA + "test_beta_harness.py",
+                    }
+                )
         elif path.startswith("tests/"):
             if file.match("test_*.py"):
                 if (ROOT / file).is_file():
@@ -149,8 +182,9 @@ def select_tests(changes: set[str]) -> set[str]:
             if stem in {"sw", "manifest"}:
                 selected.add("tests/web/test_pwa_and_notifications.py")
         elif path.startswith("downstream/web/"):
-            target = f"tests/web/test_{WEB_MODULES.get(stem, stem)}.py"
-            selected.add(target if (ROOT / target).is_file() else "tests/web/test_web.py")
+            for group in WEB_MODULES.get(stem, stem).split():
+                target = f"tests/web/test_{group}.py"
+                selected.add(target if (ROOT / target).is_file() else "tests/web/test_web.py")
             if stem == "jobs":
                 selected.update(
                     {
