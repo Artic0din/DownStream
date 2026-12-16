@@ -18,6 +18,7 @@ import json
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 from playwright.sync_api import Page, expect
 
@@ -284,6 +285,56 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
         hero_box, art_box = _banner_boxes(page, ".hero", ".art")
         assert art_box["width"] >= hero_box["width"] - 4
     assert_accessible(page)
+
+
+@pytest.mark.parametrize("motion", ["reduce", "no-preference"])
+@pytest.mark.parametrize(
+    ("route", "selector", "initially_open"),
+    [
+        ("series/900001/episodes", "[data-ep-season-toggle]", True),
+        ("series/900001", "[data-season-toggle]", False),
+        ("downloads/catchup", "[data-expand]", False),
+    ],
+)
+def test_episode_disclosure_motion_and_focus(
+    downstream, tmp_path, screen: Page, route, selector, initially_open, motion
+):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.emulate_media(reduced_motion=motion)
+    screen.goto(f"{server.url}/#/{route}")
+    toggle = screen.locator(selector)
+    chevron = toggle.locator(".chev")
+    panel = screen.locator(f"#{toggle.get_attribute('aria-controls')}")
+
+    def check(expanded: bool):
+        expect(toggle).to_have_attribute("aria-expanded", str(expanded).lower())
+        expect(panel).to_be_visible(visible=expanded)
+        expect(chevron).to_be_visible()
+        rotation = "90deg" if expanded else "none"
+        if motion == "reduce":
+            assert chevron.evaluate("""el => {
+                const {transitionDuration, rotate, translate, transform} = getComputedStyle(el);
+                return [transitionDuration, rotate, translate, transform, el.getAnimations().length];
+            }""") == ["0s", rotation, "none", "none", 0]
+        else:
+            expect(chevron).to_have_css("transition-property", "rotate")
+            expect(chevron).not_to_have_css("transition-duration", "0s")
+            expect(chevron).to_have_css("rotate", rotation)
+
+    check(initially_open)
+    toggle.dblclick()
+    expect(toggle).to_be_focused()
+    check(initially_open)
+    toggle.click()
+    expect(toggle).to_be_focused()
+    check(not initially_open)
+    screen.keyboard.press("Enter")
+    expect(toggle).to_be_focused()
+    check(initially_open)
+    screen.keyboard.press("Space")
+    expect(toggle).to_be_focused()
+    check(not initially_open)
 
 
 def test_series_detail_desktop_layout_and_collapsed_seasons(downstream, tmp_path, screen: Page):
