@@ -1,8 +1,10 @@
+import os
 import re
 import shlex
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import patch
 
+import pytest
 import yaml
 
 from tools.ci import check_local
@@ -87,10 +89,39 @@ def test_downstream_console_scripts_declared():
     assert scripts.get("downstream-dl") == "downstream.downloader.core.__main__:main"
 
 
-def test_local_checks_match_both_ci_workflows():
-    with patch("subprocess.run") as run:
+@pytest.mark.parametrize("missing", ["ffmpeg", "ffprobe"])
+def test_local_checks_require_media_tools(missing):
+    with (
+        patch("shutil.which", side_effect=lambda name: None if name == missing else name),
+        patch("subprocess.run") as run,
+    ):
+        with pytest.raises(SystemExit, match=missing):
+            check_local.main()
+        run.assert_not_called()
+
+
+def test_local_checks_match_both_ci_workflows(monkeypatch, tmp_path):
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+
+    def build_wheel(args, **kwargs):
+        if args[:3] == ["uv", "build", "--wheel"]:
+            output = Path(args[args.index("--out-dir") + 1])
+            assert output.parent == tmp_path
+            (output / "downstream-1.0-py3-none-any.whl").touch()
+
+    with patch("shutil.which", return_value="/bin/tool"), patch("subprocess.run", side_effect=build_wheel) as run:
         check_local.main()
-    assert run.called
+    assert os.environ["TZ"] == "UTC"
+    commands = [item.args[0] for item in run.call_args_list]
+    output = next(args[-1] for args in commands if args[:2] == ["uv", "build"])
+    assert not Path(output).exists()
+    for item in run.call_args_list:
+        assert item.kwargs["cwd"] == ROOT
+        assert item.kwargs["check"] is True
+        if "pytest" in item.args[0]:
+            assert item.kwargs["env"]["TZ"] == "Australia/Melbourne"
+            assert item.kwargs["env"]["PATH"] == os.environ["PATH"]
     ci_only_prefixes = (
         "uv sync ",
         "uv run python -c ",
@@ -115,6 +146,9 @@ def test_local_checks_match_both_ci_workflows():
             for cmd in ci_cmds
             if not cmd.startswith(ci_only_prefixes) and cmd != reverse_order_unit_cmd
         ]
-        assert run.call_args_list == [call(args, cwd=ROOT, check=True) for args in expected_local], (
-            f"Sync tools/ci/check_local.py with {rel}"
-        )
+        for args in expected_local:
+            if args == ["uv", "build", "--wheel"]:
+                args.extend(["--out-dir", output])
+            elif args[-1] in ("tools/ci/check_wheel_manifest.py", "tools/ci/verify_wheel_runtime.py"):
+                args.append(str(Path(output) / "downstream-1.0-py3-none-any.whl"))
+        assert commands == expected_local, f"Sync tools/ci/check_local.py with {rel}"
