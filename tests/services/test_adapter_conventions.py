@@ -39,7 +39,7 @@ MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
 # Nested paths under known roots, plus bare root filenames with a repo-file extension.
 BACKTICK_PATH_RE = re.compile(
     r"`("
-    r"(?:downstream|docs|reference|tests|tools|\.github|\.forgejo|[A-Z]{2,})/[A-Za-z0-9_./-]+"
+    r"(?:downstream|docs|reference|tests|tools|\.github|[A-Z]{2,})/[A-Za-z0-9_./-]+"
     r"|"
     r"[A-Za-z0-9_-]+\.(?:md|toml|py|json|txt|lock|yml|yaml|cfg|ini|rst)"
     r")`"
