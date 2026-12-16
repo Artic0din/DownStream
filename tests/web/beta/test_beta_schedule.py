@@ -148,6 +148,8 @@ def test_radarr_failure_leaves_the_tv_schedule_available(downstream, tmp_path, p
     with page.expect_response("**/api/movies") as response:
         schedule(downstream, tmp_path, page)
     assert response.value.status == 502
+    expect(page.get_by_role("alert")).to_contain_text("Can’t Load Movie Releases")
+    expect(page.get_by_role("alert")).to_contain_text("Can't reach Radarr")
     expect(page.get_by_role("region", name="Harbor Lights")).to_be_visible()
     expect(page.get_by_role("region", name="Next Sync")).to_be_visible()
 

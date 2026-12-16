@@ -1,4 +1,4 @@
-import { S, api, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet, skeleton, state, time } from 'app';
+import { S, api, banner, busy, day, empty, epLine, esc, glyph, ic, img, LATE, say, sheet, skeleton, state, time } from 'app';
 import { amb, ask, logo, weekday } from './series.js';
 
 /* ---------- Days ---------- */
@@ -171,6 +171,6 @@ export function render(root) {
   api('/api/movies').then(a => {
     movies = a.movies.filter(m => m.digitalRelease);
     if (!gone && data && movies.some(releasesIn(start))) draw(true);
-  }, () => {});
+  }, e => { if (!gone) body.insertAdjacentHTML('beforebegin', banner('bad', 'bang', 'Can’t Load Movie Releases', esc(e.message))); });
   return () => { gone = true; };
 }
