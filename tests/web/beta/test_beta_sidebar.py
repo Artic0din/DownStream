@@ -29,4 +29,6 @@ def test_sidebar_keeps_the_selected_label_and_badge_together_at_double_text(down
         text, count, selection = label.bounding_box(), badge.bounding_box(), link.bounding_box()
         assert selection["x"] <= text["x"] < text["x"] + text["width"] <= count["x"]
         assert count["x"] + count["width"] <= selection["x"] + selection["width"]
+        assert selection["y"] <= count["y"]
+        assert count["y"] + count["height"] <= selection["y"] + selection["height"]
         assert nav.evaluate("nav => nav.scrollWidth - nav.clientWidth") == 0
