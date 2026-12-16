@@ -1,0 +1,86 @@
+# Choose a source for each episode
+
+Services carry different seasons of a series, and a saved link can miss new episodes available elsewhere.
+DownStream will discover sources automatically and choose a source for each episode. A saved match identifies a listing without restricting the series to that service.
+
+## What changes for managed series
+
+Adding a series to Sonarr leaves automatic downloads off. **Start Managing** turns them on without requiring a service choice.
+Existing managed series will use automatic selection too. Keep their saved matches, custom episode numbering, and preferences.
+A saved Disney+ match for *9-1-1* still identifies the correct listing when another service carries a newer season.
+
+## Which sources can compete
+
+Accept confident matches automatically. If a match is ambiguous or episode access is uncertain, show **Needs Confirmation** on that service.
+Exclude the uncertain result from automatic downloads and continue with verified alternatives.
+Check access for each episode. Include subscriptions, purchases the user already owns, and free episodes. Skip offers that require payment.
+
+Users can change service priority or exclude services for a series. Choosing a source for one download leaves those preferences unchanged.
+
+## Keep availability current
+
+Discover sources when the user selects **Start Managing** and refresh them daily. Allow manual refresh at any time.
+At each scheduled sync, recheck episodes due for download even if the daily results are still fresh.
+
+## Show coverage and quality together
+
+Replace the single service card on the series page with **Available Services**. Keep overrides in **Series Settings**.
+List each matched service once in priority order. Group its sources under that row, keeping each listing's coverage, quality, and episode numbering separate.
+
+One service can carry every season at different qualities. Group consecutive seasons only when their displayed quality estimates agree.
+For example, a single service covering nine seasons could show both of these lines.
+
+- Seasons 1–4 · 720p
+- Seasons 5–9 · 1080p
+
+Start a new range after a gap or a change in quality. Never fill an unknown season with a neighbouring season's quality.
+Label sampled quality as an estimate and verify the individual episode before downloading.
+When verified episodes on the same listing differ in quality within a season, show **Mixed Quality** for that season.
+Expanding the season shows the quality of each checked episode.
+
+## Show what each check established
+
+Show **Available** with the winning service and quality when a verified copy meets the requirements.
+If a service check fails, retry it automatically. For automatic downloads, use the best verified alternative immediately, even if a higher priority service failed.
+
+If no verified copy qualifies, explain what prevented the download.
+
+- Show **Check incomplete** for failed checks and **Needs Confirmation** for unresolved matches or access.
+- For a listed copy that fails a requirement, show the reason, such as **720p · Below minimum** or **Required audio unavailable**.
+- Reserve **Unavailable** for a completed search in which no eligible source carries the episode. Offers requiring a new payment do not count.
+
+## Download the best acceptable copy now
+
+An episode can appear on one service days before another. Download the best acceptable copy now. Always enforce required languages.
+When a quality ladder is set, only consider copies that meet one of its steps.
+If no copy qualifies, wait and check again. For example, skip a 720p release when the lowest acceptable step is 1080p.
+
+Compare acceptable copies in order, using each successive criterion only to break a tie.
+
+| Quality ladder | Ranking order |
+| --- | --- |
+| Set | Ladder step, service priority, resolution, dynamic range, bitrate |
+| Unset | Resolution, dynamic range, service priority, bitrate |
+
+An empty priority list gives every service equal priority. Use alphabetical service order for any remaining tie between services.
+If two listings on the same service tie, prefer a verified saved match. If the edition is ambiguous, ask for confirmation before using it.
+
+If an automatically selected source fails, try the next acceptable source in order.
+If the user explicitly chose a source for this download, stop on failure and offer alternatives.
+
+## Require approval to replace an existing file
+
+Discover upgrades automatically and always ask before replacing a file.
+
+- With a quality ladder, suggest a quality upgrade for a better ladder step.
+- Without a ladder, suggest a higher resolution or, at equal resolution, a better dynamic range.
+
+For equal quality, suggest a service change only if the user enabled service upgrades and explicitly prefers the new service.
+Equal quality means the same ladder step or, without a ladder, the same resolution and dynamic range.
+Bitrate alone and alphabetical order can break a tie for a first download. Neither justifies a replacement.
+
+## Keep release scoring separate
+
+An existing file can have a release name and group that a streaming listing lacks.
+Keep future release scoring separate from the quality ladder and service priority. A missing score says nothing about quality.
+This decision introduces no release parser or scoring rules.
