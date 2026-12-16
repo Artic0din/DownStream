@@ -230,27 +230,31 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
     ? `<button class="btn sm" type="button" data-close>${esc(cancel)}</button>` : ''}</span><h2 id="sheet-t" tabindex="-1">${esc(title)}</h2>
     <span>${action ? `<button class="btn sm primary">${esc(action)}</button>` : ''}</span></div>${body}</form>`;
   seat();
-  const form = d.querySelector('form');
-  form.addEventListener('click', e => {
-    const close = e.target.closest('[data-close]');
-    if (close) e.preventDefault();
-    if (close && !off(close)) d.close(close.value);
-  });
-  form.addEventListener('input', e => unmark(e.target));
-  form.addEventListener('submit', e => {
+  const f = d.querySelector('form'), clear = () => f.querySelector('#sheet-err')?.remove();
+  f.onclick = e => {
+    const b = e.target.closest('[data-close]');
+    if (b) e.preventDefault();
+    if (b && !off(b)) d.close(b.value);
+  };
+  f.oninput = e => { unmark(e.target); clear(); };
+  f.onsubmit = e => {
     e.preventDefault();
-    const button = e.submitter || form.querySelector('.primary');
-    button && busy(button, button.textContent.trim(), async () => {
-      try { await submit(form); } catch (error) {
-        form.querySelector('#sheet-err')?.remove();
-        form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
+    const b = e.submitter || f.querySelector('.primary');
+    b && busy(b, b.textContent.trim(), async () => {
+      clear();
+      try {
+        if (await submit(f) === LATE) return LATE;
+      } catch (e) {
+        (b.closest('.bar-h') || b).insertAdjacentHTML('afterend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(e.message)}</p>`);
+        focusOn(b);
+        b.scrollIntoView({ block: 'center' });
         return LATE;
       }
-      if (form.isConnected) d.close('ok');
+      if (f.isConnected) d.close('ok');
     });
-  });
+  };
   if (!d.open) d.showModal();
-  focusOn(form.querySelector('[aria-invalid="true"]') || form.querySelector('h2'));
+  focusOn(f.querySelector('[aria-invalid="true"]') || f.querySelector('h2'));
   return d;
 }
 
