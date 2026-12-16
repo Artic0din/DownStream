@@ -21,7 +21,7 @@ TIMELINE_MPD = """
 </MPD>
 """
 
-# In upstream issue #37, 96.72s at 6s per segment means 17 segments, numbered 0 to 16.
+# github.com/unshackle-dl/unshackle/issues/37: 96.72s at 6s per segment is 17 segments, 0 to 16, never a segment 17.
 DURATION_MPD = """
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{seconds}S">
   <Period id="0" start="PT0S" duration="PT{seconds}S">
