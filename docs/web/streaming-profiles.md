@@ -1,8 +1,8 @@
 # Streaming profiles
 
-Use **Settings → Quality → New Quality Priority** to start from Maximum Quality, 4K HDR, 1080p Quality HDR,
-1080p Balanced or 1080p Compatibility. You can also convert a priority you already use. Existing priorities keep
-their original order, fallback and Off behaviour until you opt in.
+Open **Settings → Download Profiles**. Choose a preset to start a draft or open a saved profile to edit it.
+To convert an existing priority, open **Settings → Downloads → Quality**, choose the priority and select
+**Convert to Download Profile**. Priorities keep their original order, fallback and Off behaviour until you save.
 
 1. Put formats you consider equal in the same tier. Start at tier 1 and number tiers consecutively. Set the
    codec, dynamic range, heights and bitrate limits in kbps. For example, put 1080p HDR10 and HDR10+ in tier 1.
@@ -12,9 +12,9 @@ their original order, fallback and Off behaviour until you opt in.
    or negative points, or reject it. Set a minimum score if you want to rule out low scores.
 4. Choose a library movie or a series and episode under **Test profile**, then select **Test Profile**. The test
    checks the services with your draft. It saves nothing and starts no download.
-5. Create or save the profile and assign it under **Used By**. Default applies to TV. Movies can follow it,
-   use another priority or be Off. You can override it for an individual movie, series or season. A separate
-   Sonarr instance can set its own priority.
+5. Create or save the profile. Open **Quality Assignments** and assign it under **Used By**. Default applies to TV.
+   Movies can follow it, use another priority or be Off. You can override it for an individual movie, series or
+   season. A separate Sonarr instance can set its own priority.
 
 ## How DownStream chooses
 

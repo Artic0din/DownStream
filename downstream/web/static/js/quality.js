@@ -1,5 +1,5 @@
 // Quality (#458): the quality ladders and who uses which, the upgrade settings, and the release groups; and a ladder's editor
-import { LATE, S, api, busy, confirmed, esc, failed, field, glyph, ic, paint, redraw, save, say, skeleton, state, svc } from 'app';
+import { LATE, S, api, busy, confirmed, esc, failed, field, glyph, goRow, ic, paint, redraw, save, say, skeleton, state, svc } from 'app';
 import { ladderOf, mini, plural } from './series.js';
 
 const CODECS = [['', 'Any Codec'], ['AVC', 'H.264'], ['HEVC', 'H.265'], ['AV1', 'AV1'], ['VP9', 'VP9'], ['VP8', 'VP8'], ['VC1', 'VC-1']];
@@ -169,12 +169,26 @@ function ladderPage(C, i, was) {
     <div class="group del"><button type="button" class="cell destructive" data-del>Delete Quality Priority</button></div></div></div>`}</form>`;
 }
 
-export function render(root, { ladder }) {
-  let gone = false, C;
-  root.innerHTML = `${back(ladder ? '#/settings/quality' : '#/settings/downloads', ladder ? 'Quality' : 'Downloads')}<div class="titlebar pg sub"><h1 class="large" id="view-h">${
-    ladder === 'new' ? 'New Quality Priority' : 'Quality'}</h1></div>${skeleton(4)}<span class="sr" role="status">Loading quality</span>`;
+function profileList(C, presets) {
+  const saved = C.quality_ladders.map((l, i) => l.profile ? goRow(`#/settings/profiles/${i}`, l.name) : '').join('');
+  return `${back('#/settings', 'Settings')}${head('Download Profiles', '<a class="btn" href="#/settings/quality">Quality Assignments</a>')}
+    <div class="two"><section aria-labelledby="presets">${sec('presets', 'Presets')}<div class="group">
+      ${presets.map(l => goRow(`#/settings/profiles/new/${encodeURIComponent(l.name)}`, l.name)).join('')}</div></section>
+    <section aria-labelledby="saved">${sec('saved', 'Saved Profiles')}<div class="group">
+      ${saved || '<div class="cell"><span class="none-row">No Saved Profiles</span></div>'}</div></section></div>`;
+}
+
+export function render(root, { ladder, profiles, preset }) {
+  let gone = false, C, presets;
+  const templates = () => presets ??= api('/api/profiles/preview', { templates: true });
+  const listHash = profiles ? '#/settings/profiles' : '#/settings/quality', title = profiles ? 'Download Profiles' : 'Quality';
+  const up = ladder || preset ? back(listHash, title) : profiles ? back('#/settings', 'Settings') : back('#/settings/downloads', 'Downloads');
+  root.innerHTML = `${up}${head(ladder === 'new' ? 'New Quality Priority' : title, '')}${skeleton(4)}<span class="sr" role="status">Loading ${title}</span>`;
+  const loadError = e => { if (!gone) paint(root, up + failed(title, `Can’t Load ${title}`, e.message)); };
   const refuse = e => {
+    if (gone) return;
     const slot = root.querySelector('[data-refused]');
+    if (!slot) return loadError(e);
     slot.innerHTML = notSaved(e);
     slot.firstElementChild.focus();
   };
@@ -216,17 +230,16 @@ export function render(root, { ladder }) {
     });
   }
 
-  function editor(i) {
+  function editor(i, choices) {
     const fresh = i < 0, was = fresh ? { name: '', steps: [{ codec: '', range: '', min: 0, max: 0 }] } : C.quality_ladders[i];
-    if (!was) {
-      history.replaceState(history.state, '', '#/settings/quality');
+    const chosen = preset && choices.find(l => encodeURIComponent(l.name) === preset);
+    if (!was || (profiles && !was.profile && !chosen)) {
+      history.replaceState(history.state, '', listHash);
       return redraw();
     }
-    let presets;
-    const templates = () => presets ??= api('/api/profiles/preview', { templates: true });
-    const openProfile = preset => import('./profiles.js').then(m => !gone && m.editProfile(root, C, i, preset,
-      { CODECS, RANGES, saving, renamed, refuse, opts, head, back, templates, gone: () => gone })).catch(e => !gone && refuse(e));
-    if (was.profile) return openProfile();
+    const openProfile = name => import('./profiles.js').then(m => !gone && m.editProfile(root, C, i, name,
+      { CODECS, RANGES, saving, renamed, refuse, opts, head, up, listHash, templates, gone: () => gone })).catch(refuse);
+    if (was.profile || chosen) return openProfile(chosen?.name);
     const steps = was.steps.map(norm), original = JSON.stringify(steps);
     paint(root, ladderPage(C, i, was));
     const form = root.querySelector('form'), button = root.querySelector('[form="f-ladder"]'), ol = form.querySelector('.lsteps');
@@ -236,7 +249,7 @@ export function render(root, { ladder }) {
         form.querySelector('.group').insertAdjacentHTML('afterbegin', `<label class="cell">Start from${inline('Start from',
           [['', 'Empty Ladder'], ...quality_ladders.map(l => [l.name, l.name])], '', 'data-preset')}</label>`);
         form.querySelector('[data-preset]').onchange = e => openProfile(e.target.value);
-      }).catch(e => !gone && refuse(e));
+      }).catch(refuse);
     } else {
       form.querySelector('.group').insertAdjacentHTML('beforeend', '<button type="button" class="cell" data-convert>Convert to Download Profile</button>');
       form.querySelector('[data-convert]').onclick = () => openProfile();
@@ -300,12 +313,12 @@ export function render(root, { ladder }) {
     });
   }
 
-  Promise.all([state(), ladder ? null : api('/api/upgrades/groups')]).then(([, groups]) => {
+  Promise.all([state(), profiles ? templates() : ladder ? null : api('/api/upgrades/groups')]).then(([, data]) => {
     if (gone) return;
     C = S.config;
-    ladder ? editor(ladder === 'new' ? -1 : +ladder) : page(groups);
-  }, e => {
-    if (!gone) paint(root, `${back('#/settings/downloads', 'Downloads')}${failed('Quality', 'Can’t Load Quality', e.message)}`);
-  });
+    if (ladder || preset) return editor(preset || ladder === 'new' ? -1 : +ladder, data?.quality_ladders);
+    if (profiles) paint(root, profileList(C, data.quality_ladders));
+    else page(data);
+  }, loadError);
   return () => { gone = true; };
 }
