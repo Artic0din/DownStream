@@ -99,7 +99,7 @@ export function collectOpts(container, text, prefix, specs) {
 }
 
 export function render(root) {
-  let config = null, tag = '', specs = [], dlOpts = [], profiles = [], alive = true, dirty = false;
+  let config = null, tag = '', dlOpts = [], hints = '', alive = true, dirty = false;
   let draftDef = null, draftSvc = {}, dirtySvc = new Set(), defRev = 0, svcRev = {};  // edits counted, so a save tells those made while it was on its way
   root.innerHTML = `${head()}${skeleton(3)}<span class="sr" role="status">Loading download options</span>`;
   const eeSpecs = () => explicitEmptySpecs(dlOpts.length ? dlOpts : S?.dl_options);
@@ -116,7 +116,7 @@ export function render(root) {
   async function loadSvc(next) {
     snap();
     tag = next;
-    specs = [], profiles = [];
+    hints = '';
     draw();
     if (!tag) return;
     const [sp, pr] = await Promise.all([
@@ -124,20 +124,20 @@ export function render(root) {
       api(`/api/profiles/${encodeURIComponent(tag)}`).catch(() => ({ profiles: [] })),
     ]);
     if (!alive || tag !== next) return;
-    snap();
-    specs = Array.isArray(sp) ? sp : [];
-    profiles = pr.profiles || [];
-    draw();
+    const specs = Array.isArray(sp) ? sp : [], profiles = pr.profiles || [];
+    hints = [
+      specs.length && `Service flags: ${specs.slice(0, 10).map(o => `<code>${esc(o.flag)}</code>`).join(', ')}`,
+      profiles.length && `Profiles: ${profiles.map(p => `<code>${esc(p)}</code>`).join(', ')}`,
+    ].filter(Boolean).join('<br>');
+    const panel = root.querySelector('.opt-hints');
+    panel.innerHTML = hints;
+    panel.hidden = !hints;
   }
 
   function draw(err = '') {
     const services = [...new Set([...(S?.services || []), ...Object.keys(config.service_defaults || {})])].sort((a, b) => svc(a).localeCompare(svc(b)));
     const cur = (tag && config.service_defaults?.[tag]) || { options: {}, service_options: {} };
     const ee = eeSpecs(), skip = new Set(ee.map(s => s.flag));
-    const hints = [
-      specs.length && `Service flags: ${specs.slice(0, 10).map(o => `<code>${esc(o.flag)}</code>`).join(', ')}`,
-      profiles.length && `Profiles: ${profiles.map(p => `<code>${esc(p)}</code>`).join(', ')}`,
-    ].filter(Boolean).join('<br>');
     const defVal = draftDef ? draftDef.text : fmtOpts(config.defaults, skip);
     const sOptVal = draftSvc[tag] ? draftSvc[tag].opt : fmtOpts(cur.options, skip);
     const sOwnVal = draftSvc[tag] ? draftSvc[tag].own : fmtOpts(cur.service_options);
@@ -153,7 +153,7 @@ export function render(root) {
       ${tag ? `${field('svc_options', `${svc(tag)} Download Options`, { type: 'textarea', value: sOptVal })}
         ${explicitEmptyFields('svc', draftSvc[tag] ? draftSvc[tag].ee : cur.options, ee, !!draftSvc[tag])}
         ${field('svc_own', `${svc(tag)} Service Options`, { type: 'textarea', value: sOwnVal })}
-        ${hints ? `<div class="opt-hints">${hints}</div>` : ''}` : '<div class="cell"><span class="quiet">Pick a service to override its flags</span></div>'}
+        <div class="opt-hints"${hints ? '' : ' hidden'}>${hints}</div>` : '<div class="cell"><span class="quiet">Pick a service to override its flags</span></div>'}
       </div></section></div></form>`);
   }
 
