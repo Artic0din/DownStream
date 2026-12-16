@@ -115,7 +115,7 @@ function available({ search, status, waiting }, verb = status === 'imported' ? '
 function movie(root, m, u = m.setup) {  // u: the preferences shown, what was typed when the movie is drawn again
   const at = turn, imported = m.status === 'imported', top = best(m), retry = m.status !== 'downloading' && m.waiting;
   const disk = fullFile(m.file);
-  root.dataset.was = stands(m);
+  root.dataset.was = stands(m), root.dataset.prefs = JSON.stringify(m.setup);
   const ladders = [['', 'Default'], ['off', 'Off'], ...(S?.config?.quality_ladders || []).map(l => [l.name, l.name])];
   const act = (attr, cls, icon, label) => `<button class="btn ${cls}" type="button" ${attr}>${ic(icon)}${label}</button>`;
   const search = m.search ? `<button class="icon-btn" type="button" data-search aria-label="Search Again" title="Search Again">${ic('search')}</button>`
@@ -180,8 +180,9 @@ function open(root, tmdb, again, mine = turn, keep = again) {  // mine: the scre
     cache.movies = a;
     const m = a.movies.find(x => x.tmdbId === +tmdb), form = root.querySelector('[data-setup]'), first = seen === null;
     seen = a.ended;
-    if (again && m && root.dataset.was === stands(m)) { if (first && last > seen) open(root, tmdb, true); return; }  // another movie's import: nothing here changed
-    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m, keep && form ? values(form) : m.setup)
+    const hold = typeof keep === 'function' ? keep() : keep;
+    if (again && m && root.dataset.was === stands(m) && (hold || root.dataset.prefs === JSON.stringify(m.setup))) { if (first && last > seen) open(root, tmdb, true); return; }
+    !a.radarr ? paint(root, noRadarr()) : m ? movie(root, m, hold && form ? values(form) : m.setup)
       : paint(root, failed('Movies', 'Can’t Find This Movie', 'Radarr doesn’t list it any more.'));
     if (first && last > seen) seen = last, open(root, tmdb, true);  // an import that ended as /api/movies answered, told by the stream first (#257)
   }, e => mine === turn && now === asked && !again && paint(root, cantLoad(e)));  // a refresh that fails keeps what shows
@@ -192,9 +193,10 @@ export function render(root, { tmdb }) {
   const m = cache.movies?.radarr && cache.movies.movies.find(x => x.tmdbId === +tmdb);
   if (m) movie(root, m);
   else root.innerHTML = `<h1 class="sr" id="view-h">Movies</h1><div class="sk feature-sk" aria-hidden="true"></div>${skeleton(3)}`;
-  let ids = seen = null;  // ids: this movie's runs, as the shelf has them: a download that starts, ends or fails changes where it stands (#259)
+  let ids = seen = null, dirty = false;
+  if (m) root.addEventListener('input', () => { dirty = true; }, { capture: true, once: true });
   last = 0;
-  open(root, tmdb, !!m);
+  open(root, tmdb, !!m, turn, () => dirty || !!root.querySelector('form:focus-within'));
   // that, or an import that ends after /api/movies answered: the movie shown as it stands now, without leaving (#257)
   return live((cards, queue) => { const now = movieIds(cards, tmdb), more = (last = +ended(queue)) !== (seen ?? last);
     if (more || ids !== null && now !== ids) { if (more) seen = last; open(root, tmdb, true); } ids = now; });

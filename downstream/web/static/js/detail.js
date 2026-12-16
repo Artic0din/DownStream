@@ -194,11 +194,11 @@ function upgradesOf(root, s, fn, onLeave) {
     const mine = ++asked;
     clearTimeout(timer);
     if (!root.isConnected) return Promise.resolve();
-    return Promise.all([api(`/api/upgrades${q && `?${q}`}`), api(`/api/upgrades?tvdb=${s.tvdbId}${q && `&${q}`}`)]).then(([all, U]) => {
+    return api(`/api/upgrades${q && `?${q}`}`).then(all => api(`/api/upgrades?tvdb=${s.tvdbId}${q && `&${q}`}`).then(U => {
       if (mine !== asked || !root.isConnected) return;
       fn(U, all);
       if ((running = all.scan.running)) timer = setTimeout(read, 1500);
-    }, () => { if (running && mine === asked && root.isConnected) timer = setTimeout(read, 1500); });  // else nothing drawn of them
+    })).catch(() => { if (running && mine === asked && root.isConnected) timer = setTimeout(read, 1500); });  // else nothing drawn of them
   };
   return read;
 }
