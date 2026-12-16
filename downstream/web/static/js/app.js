@@ -1,5 +1,5 @@
 
-const app = document.getElementById('app'), announcer = document.getElementById('live');
+const app = document.getElementById('app'), announcer = document.getElementById('live'), keyboard = () => app.matches('.kbd');
 const NO_ANSWER = 'DownStream stopped answering. Check that it is running, then try again.';
 const NOT_LOADED = 'This screen didn’t load. Try again.';
 export const LATE = Symbol('late');
@@ -174,10 +174,10 @@ const focusOn = el => {
   if (el.matches('h1')) el.tabIndex = -1;
   el.focus({ preventScroll: true });
 };
-function show(update) {
+function show(update, kbd = keyboard()) {
   const changed = !!app.firstElementChild;
   for (const d of app.querySelectorAll(':scope > dialog[open]')) d.close();
-  if (changed && document.startViewTransition) document.startViewTransition(() => update(changed));
+  if (changed && document.startViewTransition && !kbd) document.startViewTransition(() => update(changed));
   else update(changed);
 }
 
@@ -232,27 +232,31 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit = ()
     ? `<button class="btn sm" type="button" data-close>${esc(cancel)}</button>` : ''}</span><h2 id="sheet-t" tabindex="-1">${esc(title)}</h2>
     <span>${action ? `<button class="btn sm primary">${esc(action)}</button>` : ''}</span></div>${body}</form>`;
   seat();
-  const form = d.querySelector('form');
-  form.addEventListener('click', e => {
-    const close = e.target.closest('[data-close]');
-    if (close) e.preventDefault();
-    if (close && !off(close)) d.close(close.value);
-  });
-  form.addEventListener('input', e => unmark(e.target));
-  form.addEventListener('submit', e => {
+  const f = d.querySelector('form'), clear = () => f.querySelector('#sheet-err')?.remove();
+  f.onclick = e => {
+    const b = e.target.closest('[data-close]');
+    if (b) e.preventDefault();
+    if (b && !off(b)) d.close(b.value);
+  };
+  f.oninput = e => { unmark(e.target); clear(); };
+  f.onsubmit = e => {
     e.preventDefault();
-    const button = e.submitter || form.querySelector('.primary');
-    button && busy(button, button.textContent.trim(), async () => {
-      try { await submit(form); } catch (error) {
-        form.querySelector('#sheet-err')?.remove();
-        form.insertAdjacentHTML('beforeend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(error.message)}</p>`);
+    const b = e.submitter || f.querySelector('.primary');
+    b && busy(b, b.textContent.trim(), async () => {
+      clear();
+      try {
+        if (await submit(f) === LATE) return LATE;
+      } catch (e) {
+        (b.closest('.bar-h') || b).insertAdjacentHTML('afterend', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(e.message)}</p>`);
+        focusOn(b);
+        b.scrollIntoView({ block: 'center' });
         return LATE;
       }
-      if (form.isConnected) d.close('ok');
+      if (f.isConnected) d.close('ok');
     });
-  });
+  };
   if (!d.open) d.showModal();
-  focusOn(form.querySelector('[aria-invalid="true"]') || form.querySelector('h2'));
+  focusOn(f.querySelector('[aria-invalid="true"]') || f.querySelector('h2'));
   return d;
 }
 
@@ -471,11 +475,11 @@ function loadStyle(name) {
 const styles = n => { const l = styleNames(n); return l.length ? Promise.all(l.map(loadStyle)) : null; };
 const wear = n => { const on = new Set(styleNames(n)); stylesheets.forEach((l, k) => { l.media = on.has(k) ? 'all' : 'not all'; }); };
 
-async function route() {
+async function route(kbd = keyboard()) {
   const found = ROUTES.find(([pattern]) => pattern.test(location.hash));
   if (!found) {
     history.replaceState(null, '', '#/series');
-    return route();
+    return route(kbd);
   }
   const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
   syncErr = '';
@@ -513,7 +517,7 @@ async function route() {
     }
     if (changed) focusOn(main.querySelector('h1'));
     if (!asked) state().catch(() => {});
-  });
+  }, kbd);
 }
 
 function enter() {
@@ -548,6 +552,8 @@ async function signOut(button) {
   });
 }
 
+addEventListener('keydown', () => app.classList.add('kbd'), true);
+addEventListener('pointerdown', () => app.classList.remove('kbd'), true);
 for (const type of ['pointerdown', 'pointerup', 'pointercancel']) app.addEventListener(type, e => {
   if (e.pointerType === 'touch' && e.isPrimary) e.target.closest('.tile')?.classList.toggle('pressed', type === 'pointerdown');
 });
@@ -564,14 +570,14 @@ app.addEventListener('click', e => {
 });
 addEventListener('hashchange', async () => {
   if (shown !== 'app') return;
-  const next = location.hash, mine = ++turn;
+  const next = location.hash, mine = ++turn, kbd = keyboard();
   if (guarded) {
     const ok = await guarded(next);
     if (mine !== turn || shown !== 'app') return;
     if (ok === false) history.replaceState(null, '', place);
     if (location.hash === place && leave) return;
   }
-  route();
+  route(kbd);
 });
 
 function signIn(err = '', password = '', note) {
