@@ -3961,13 +3961,8 @@ async def _refresh_series(
         legacy_probe_signature=legacy_probe_signature,
     )
 
-    if policy:
-        if not plan.to_probe:
-            return None
-        if cached_entry:
-            current_tags = sorted(
-                set(current_tags).union(cached_entry.get("configured_services") or (), plan.removed_tags)
-            )
+    if policy and not plan.to_probe:
+        return None
 
     ladder = _series_ladder(show, config)
 

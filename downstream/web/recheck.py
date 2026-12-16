@@ -127,6 +127,7 @@ class Runner:
         self.task: asyncio.Task | None = None
         self.current: Run | None = None
         self.last: dict | None = None
+        self._lock = asyncio.Lock()
 
     async def status(self) -> dict:
         if self.last is None:
@@ -140,20 +141,21 @@ class Runner:
     ) -> bool:
         if mode is None and not policy.days:
             return False
-        await self.status()
-        if self.current:
-            return False
-        now = self.coord.now().timestamp()
-        if mode is None and self.last:
-            unavailable = self.last.get("aborted") or (self.last.get("error") and not self.last.get("total"))
-            delay = 3600 if unavailable else policy.ttl.total_seconds()
-            if now < self.last.get("finished_at", 0) + delay:
+        async with self._lock:
+            await self.status()
+            if self.current:
                 return False
-        if mode is not None:
-            policy = replace(policy, mode=mode)
-        self.current = Run(policy.mode, now)
-        self.task = asyncio.create_task(self._run(policy, self.current, work))
-        return True
+            now = self.coord.now().timestamp()
+            if mode is None and self.last:
+                unavailable = self.last.get("aborted") or (self.last.get("error") and not self.last.get("total"))
+                delay = 3600 if unavailable else policy.ttl.total_seconds()
+                if now < self.last.get("finished_at", 0) + delay:
+                    return False
+            if mode is not None:
+                policy = replace(policy, mode=mode)
+            self.current = Run(policy.mode, now)
+            self.task = asyncio.create_task(self._run(policy, self.current, work))
+            return True
 
     async def _run(self, policy: Policy, run: Run, work: Callable[[Policy, Run], Awaitable[None]]) -> None:
         try:
