@@ -19,22 +19,31 @@ def require_clean_head(tips):
 
 def main():
     tips = set()
+    bases = set()
+    new_branch = False
     for line in sys.stdin:
         fields = line.split()
         if len(fields) != 4:
             sys.exit("Push blocked. Invalid pre-push input.")
-        local_ref, oid, _, remote_oid = fields
+        local_ref, oid, remote_ref, remote_oid = fields
         if len(oid) not in (40, 64) or len(remote_oid) != len(oid) or not re.fullmatch("[0-9a-f]+", oid + remote_oid):
             sys.exit("Push blocked. Invalid Git object ID.")
         if local_ref == "(delete)" and oid == "0" * len(oid):
             continue
         tips.add(git("rev-parse", "--verify", f"{oid}^{{commit}}"))
+        if remote_oid != "0" * len(remote_oid):
+            bases.add(git("rev-parse", "--verify", f"{remote_oid}^{{commit}}"))
+        elif remote_ref.startswith("refs/heads/"):
+            new_branch = True
 
     if tips:
         require_clean_head(tips)
         allowed = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME")
         env = {key: os.environ[key] for key in allowed if key in os.environ}
-        subprocess.run(["python3", "tools/ci/check_local.py"], env=env, check=True)
+        args = [arg for base in sorted(bases) for arg in ("--base", base)]
+        if new_branch:
+            args.append("--new-branch")
+        subprocess.run(["python3", "tools/ci/check_local.py", *args], env=env, check=True)
         require_clean_head(tips)
 
 

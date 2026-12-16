@@ -16,7 +16,13 @@ hook=$(git rev-parse --git-path hooks/pre-push) &&
   cp -n tools/ci/pre-push "$hook"
 ```
 
-With the hook installed, `git push` runs the full suite automatically unless you only delete refs. Push from a clean checkout with every branch and tag you push pointing to `HEAD`. Leave the worktree untouched until the push finishes. To run the suite directly, use `python3 tools/ci/check_local.py`.
+Push from a clean checkout with every outgoing branch and tag pointing to `HEAD`. Leave it untouched until the push finishes. Deleting refs alone skips checks.
+
+The hook tests changes since the previous remote tip. For a new branch, it uses the common ancestor with the main or integration branch. Earlier copies of the hook use the local remote-tracking refs. Refresh the copy after comparing it with `tools/ci/pre-push` to pick up the exact remote tip. Preserve any custom hook logic.
+
+Run `python3 tools/ci/check_local.py --list` to preview the affected tests. Omit `--list` to run them. Use `--base <commit>` to choose a comparison point. The script compares committed files at `HEAD`. It groups tests by screen, adapter and Python module. Shared files can select a wider group. Keep these mappings current when adding features.
+
+PRs use the same rules for the diff from the PR base to the merge result. Manual CI runs check the last commit. GitHub runs the full unit, process and Chromium suites nightly. Keep pre-publish security and image checks enabled.
 
 ## Agent skills
 

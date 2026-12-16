@@ -58,6 +58,26 @@ def test_checks_once_per_push_including_annotated_tags_and_skips_deletions(tmp_p
     assert (tmp_path / "runs").read_text() == "checked\nchecked\n"
 
 
+def test_hook_passes_previous_remote_tip_even_without_an_upstream(tmp_path):
+    git = prepare_repo(
+        tmp_path,
+        """import sys
+Path('../args').write_text(' '.join(sys.argv[1:]))
+""",
+    )
+    git("push", "origin", "HEAD:refs/heads/topic")
+    assert (tmp_path / "args").read_text() == "--new-branch"
+    first = git("rev-parse", "HEAD").stdout.strip()
+    git("commit", "--allow-empty", "-m", "one")
+    git("commit", "--allow-empty", "-m", "two")
+    git("push", "origin", "HEAD:refs/heads/topic")
+    assert (tmp_path / "args").read_text() == f"--base {first}"
+    second = git("rev-parse", "HEAD").stdout.strip()
+    git("commit", "--allow-empty", "-m", "three")
+    git("push", "origin", "HEAD:refs/heads/topic", "HEAD:refs/heads/other")
+    assert (tmp_path / "args").read_text() == f"--base {second} --new-branch"
+
+
 @pytest.mark.parametrize("state", ["unstaged", "staged", "untracked", "other-tip", "non-commit"])
 def test_rejects_unchecked_content_before_running_checks(tmp_path, state):
     git = prepare_repo(tmp_path)

@@ -1,8 +1,8 @@
 import os
 import re
-import shlex
+import subprocess
+import sys
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -71,22 +71,18 @@ def test_ci_event_routing(github_ci, github_jobs):
     assert github_ci["concurrency"]["group"] == "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
     assert github_ci["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
     assert "if" not in github_jobs["lint-and-security"]
-    security = github_jobs["lint-and-security"]["steps"]
-    assert any(
-        step.get("run")
-        == "uv run pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py "
-        "tests/test_backup_secret_redaction.py -q"
-        and "if" not in step
-        and not step.get("continue-on-error")
-        for step in security
-    )
+    steps = github_jobs["lint-and-security"]["steps"]
+    affected = next(s for s in steps if "tools/ci/check_local.py" in s.get("run", ""))
+    assert "github.event_name == 'pull_request'" in affected["if"]
+    assert "github.event.pull_request.base.sha" in affected["env"]["BASE"]
+    assert '--base "$BASE"' in affected["run"]
     for name in ("test-unit", "test-playwright"):
-        assert github_jobs[name]["if"] == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+        assert github_jobs[name]["if"] == "github.event_name == 'schedule'"
 
     smoke = github_jobs["docker-build-and-smoke"]
     publish = github_jobs["docker-publish"]
     assert smoke["needs"] == publish["needs"] == ["lint-and-security"]
-    assert smoke["if"] == "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'"
+    assert "needs.lint-and-security.outputs.image" in smoke["if"]
     assert publish["if"] == (
         "github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))"
     )
@@ -108,68 +104,155 @@ def test_downstream_console_scripts_declared():
     assert scripts.get("downstream-dl") == "downstream.downloader.core.__main__:main"
 
 
+def test_nightly_covers_both_unit_orders_process_security_and_chromium(github_jobs):
+    unit = github_jobs["test-unit"]["steps"]
+    passes = [s for s in unit if "--ignore=tests/web/beta" in s.get("run", "")]
+    assert [s["env"]["TZ"] for s in passes] == ["Australia/Melbourne", "UTC"]
+    assert "tests/downloader tests/web tests/services" in passes[0]["run"]
+    assert "tests/services tests/web tests/downloader" in passes[1]["run"]
+    commands = _job_uv_commands(unit)
+    assert any("check_baseline_parity.py compare" in c for c in commands)
+    assert any('-m "process"' in c for c in commands)
+    assert any("tests/test_container_packaging.py" in c for c in commands)
+    security = _job_uv_commands(github_jobs["lint-and-security"]["steps"])
+    assert any("test_unified_route_auth_matrix.py" in c and "test_backup_secret_redaction.py" in c for c in security)
+    assert any("tests/web/beta -q" in c for c in _job_uv_commands(github_jobs["test-playwright"]["steps"]))
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected", "excluded"),
+    [
+        ("docs/setup.md", set(), {"tests/"}),
+        (".env.example", {"tests/test_container_packaging.py"}, {"tests/web/"}),
+        (
+            "downstream/web/jobs.py",
+            {
+                "tests/web/test_startup_recovery.py",
+                "tests/web/test_jobs.py",
+                "tests/web/test_workers.py",
+                "tests/web/test_recovery_scenarios.py",
+            },
+            {"tests/services/"},
+        ),
+        ("tests/web/test_deleted.py", set(), {"tests/"}),
+        ("tests/downloader/remote/e2e/test_live_search.py", set(), {"tests/"}),
+        ("tests/web/fixtures/sonarr-v5-test.json", {"tests/web/test_sonarr_events.py"}, {"tests/web/beta/"}),
+        ("tests/web/test_movies.py", {"tests/web/test_movies.py"}, {"tests/web/beta/"}),
+        (
+            "downstream/web/static/css/catchup.css",
+            {
+                "tests/web/beta/test_beta_catchup_stats.py",
+                "tests/web/beta/test_beta_parity_and_layout.py",
+                "tests/web/test_css_hygiene.py",
+            },
+            {"tests/services/", "tests/downloader/", "tests/web/beta/test_beta_movies.py"},
+        ),
+        (
+            "downstream/web/static/js/movies.js",
+            {"tests/web/beta/test_beta_movies.py", "tests/web/test_js_hygiene.py"},
+            {"tests/services/"},
+        ),
+        (
+            "downstream/services/TEN/__init__.py",
+            {
+                "tests/services/TEN/test_ten.py",
+                "tests/services/test_adapter_conventions.py",
+                "tests/services/test_auth_contracts.py",
+                "tests/services/test_search_contracts.py",
+            },
+            {"tests/services/NF/", "tests/web/"},
+        ),
+        (
+            "downstream/downloader/core/downloaders/requests.py",
+            {"tests/downloader/downloaders/test_ranges.py"},
+            {"tests/services/", "tests/web/"},
+        ),
+        ("tools/ci/pre-push", {"tests/web/test_pre_push.py"}, {"tests/web/beta/"}),
+        (
+            "downstream/downloader/core/download_archive.py",
+            {"tests/downloader/core/test_download_archive.py"},
+            {"tests/web/", "tests/downloader/core/test_hls_keys.py"},
+        ),
+        ("downstream/server.py", {"tests/test_unified_route_auth_matrix.py"}, {"tests/web/beta/"}),
+    ],
+)
+def test_affected_test_selection(changed, expected, excluded):
+    selected = check_local.select_tests({changed})
+    assert expected <= selected
+    assert not any(path.startswith(tuple(excluded)) for path in selected)
+    assert all((ROOT / path).is_file() for path in selected)
+
+
+def test_changed_files_cover_the_whole_branch_and_both_sides_of_renames(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args], cwd=tmp_path, text=True
+        ).strip()
+
+    git("init", "--template=", "-b", "main")
+    (tmp_path / "old name").touch()
+    git("add", ".")
+    git("commit", "-m", "base")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("switch", "-c", "topic")
+    git("mv", "old name", "new name")
+    git("commit", "-m", "rename")
+    first = git("rev-parse", "HEAD")
+    (tmp_path / "second").touch()
+    git("add", ".")
+    git("commit", "-m", "second")
+    monkeypatch.setattr(check_local, "ROOT", tmp_path)
+    assert check_local.changed_files([]) == {"old name", "new name", "second"}
+    assert check_local.changed_files([first]) == {"second"}
+    assert check_local.changed_files([first, "origin/main"]) == {"old name", "new name", "second"}
+    git("update-ref", "refs/remotes/origin/topic", first)
+    assert check_local.changed_files([]) == {"second"}
+    assert check_local.changed_files([first], new_branch=True) == {"old name", "new name", "second"}
+    assert check_local.changed_files(["HEAD"]) == set()
+
+
+def test_ci_runs_only_affected_tests_and_skips_documentation(monkeypatch, tmp_path):
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(sys, "argv", ["check_local.py", "--github", "--base", "base"])
+    changes = {"docs/guide.md"}
+    monkeypatch.setattr(check_local, "changed_files", lambda bases, new_branch: changes)
+    calls = []
+    monkeypatch.setattr(check_local, "run", lambda *args: calls.append(args))
+    check_local.main()
+    assert not calls
+    assert output.read_text() == "image=false\nwheel=false\n"
+
+    changes.add("tools/ci/check_wheel_manifest.py")
+    check_local.main()
+    assert output.read_text().endswith("image=false\nwheel=true\n")
+    changes.clear()
+    calls.clear()
+
+    changes.update({"downstream/web/static/css/catchup.css", "tests/web/beta/test_beta_catchup_stats.py"})
+    check_local.main()
+    assert output.read_text().endswith("image=true\nwheel=true\n")
+    unit, install, browser = calls
+    assert "tests/web/test_css_hygiene.py" in unit
+    assert "playwright" in install and "chromium" in install
+    assert "no:asyncio" in browser and "no:aiohttp" in browser
+    assert browser.count("tests/web/beta/test_beta_catchup_stats.py") == 1
+    assert all("tests/web/beta" not in command and "tests/downloader" not in command for command in calls)
+
+
 @pytest.mark.parametrize("missing", ["ffmpeg", "ffprobe"])
-def test_local_checks_require_media_tools(missing):
-    with (
-        patch("shutil.which", side_effect=lambda name: None if name == missing else name),
-        patch("subprocess.run") as run,
-    ):
-        with pytest.raises(SystemExit, match=missing):
-            check_local.main()
-        run.assert_not_called()
-
-
-def test_local_checks_match_github_ci(monkeypatch, tmp_path, github_jobs):
-    monkeypatch.setenv("TZ", "UTC")
-    monkeypatch.setenv("DOWNSTREAM_BASELINE_OUT", "inherited.json")
-    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
-
-    def build_wheel(args, **kwargs):
-        if args[:3] == ["uv", "build", "--wheel"]:
-            output = Path(args[args.index("--out-dir") + 1])
-            assert output.parent == tmp_path
-            (output / "downstream-1.0-py3-none-any.whl").touch()
-
-    with patch("shutil.which", return_value="/bin/tool"), patch("subprocess.run", side_effect=build_wheel) as run:
+def test_downloader_preflight_rejects_missing_media_tools(monkeypatch, missing):
+    monkeypatch.setattr(sys, "argv", ["check_local.py"])
+    monkeypatch.setattr(
+        check_local, "changed_files", lambda bases, new_branch: {"tests/downloader/core/test_ffmpeg_decodes.py"}
+    )
+    monkeypatch.setattr(check_local, "run", lambda *args: None)
+    monkeypatch.setattr("shutil.which", lambda cmd: None if cmd == missing else "/bin/tool")
+    with pytest.raises(SystemExit, match=missing):
         check_local.main()
-    assert os.environ["TZ"] == "UTC"
-    assert os.environ["DOWNSTREAM_BASELINE_OUT"] == "inherited.json"
-    commands = [item.args[0] for item in run.call_args_list]
-    output = next(args[-1] for args in commands if args[:2] == ["uv", "build"])
-    assert not Path(output).exists()
-    unit_envs = []
-    for item in run.call_args_list:
-        assert item.kwargs["cwd"] == ROOT
-        assert item.kwargs["check"] is True
-        env = item.kwargs["env"]
-        assert env["PATH"] == os.environ["PATH"]
-        if "tools.ci.baseline_plugin" in item.args[0]:
-            unit_envs.append(env)
-        else:
-            assert env["TZ"] == "Australia/Melbourne"
-            assert "DOWNSTREAM_BASELINE_OUT" not in env
-    assert [env["TZ"] for env in unit_envs] == ["Australia/Melbourne", "UTC"]
-    paths = [Path(env["DOWNSTREAM_BASELINE_OUT"]) for env in unit_envs]
-    assert len(set(paths)) == 2
-    assert all(path.parent.parent == tmp_path and not path.parent.exists() for path in paths)
-    ci_units = [
-        step["env"] for step in github_jobs["test-unit"]["steps"] if "--ignore=tests/web/beta" in step.get("run", "")
-    ]
-    assert [env["TZ"] for env in ci_units] == ["Australia/Melbourne", "UTC"]
-    baselines = {env["DOWNSTREAM_BASELINE_OUT"]: str(path) for env, path in zip(ci_units, paths, strict=True)}
-    expected_local = []
-    for name in ("lint-and-security", "test-unit", "test-playwright"):
-        for cmd in _job_uv_commands(github_jobs[name]["steps"]):
-            if cmd.startswith(("uv sync ", "uv run python -c ")):
-                continue
-            if "--ignore=tests/web/beta" not in cmd:
-                cmd = cmd.replace(" -p tools.ci.baseline_plugin", "")
-            cmd = cmd.replace("uv run pytest ", "uv run --group test pytest ")
-            cmd = cmd.replace("playwright install --with-deps", "playwright install --only-shell")
-            expected_local.append([baselines.get(arg, arg) for arg in shlex.split(cmd)])
-    for args in expected_local:
-        if args == ["uv", "build", "--wheel"]:
-            args.extend(["--out-dir", output])
-        elif args[-1] in ("tools/ci/check_wheel_manifest.py", "tools/ci/verify_wheel_runtime.py"):
-            args.append(str(Path(output) / "downstream-1.0-py3-none-any.whl"))
-    assert commands == expected_local, "Sync tools/ci/check_local.py with .github/workflows/ci.yml"
