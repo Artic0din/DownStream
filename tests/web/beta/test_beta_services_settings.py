@@ -772,6 +772,7 @@ def test_options_saved_with_an_edit_on_its_way_show_defaults_another_tab_saved(d
 
 
 def test_settings_open_while_sonarr_is_down(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
     page.route(
         re.compile(r"/api/state$"),
         lambda route: route.fulfill(status=502, content_type="text/plain", body="Sonarr is unreachable"),
@@ -779,6 +780,13 @@ def test_settings_open_while_sonarr_is_down(downstream, tmp_path, page: Page):
     visit(downstream, tmp_path, page, "settings/connections")
     expect(page.get_by_role("region", name="Sonarr").get_by_label("URL")).to_have_value(SONARR_URL)
     expect(page.get_by_role("region", name="Downloader")).to_be_visible()
+    radarr = page.get_by_role("region", name="Radarr")
+    radarr.get_by_label("URL").fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    page.get_by_role("button", name="Save", exact=True).click()
+    nav = page.get_by_role("navigation", name="DownStream")
+    expect(nav.get_by_role("link", name="Movies")).to_be_visible()
+    expect(nav.get_by_role("link", name="Settings")).to_be_in_viewport(ratio=1)
 
 
 def test_a_version_downloader_does_not_give_still_draws_settings(downstream, tmp_path, page: Page):
@@ -1796,6 +1804,69 @@ def test_movies_follows_the_last_saved_radarr_url_in_settings(downstream, tmp_pa
     expect(movies).to_be_hidden()
     expect(settings).to_be_in_viewport(ratio=1)
     assert not visits
+
+
+def test_movies_stays_visible_when_series_answers_after_the_radarr_save(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    held = []
+    page.route("**/api/state", lambda route: held.append((route, route.fetch())))
+    visit(downstream, tmp_path, page, "settings/connections")
+    radarr = page.get_by_role("region", name="Radarr")
+    radarr.get_by_label("URL").fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    save = page.get_by_role("button", name="Save", exact=True)
+    save.click()
+    expect(save).to_be_disabled()
+    nav = page.get_by_role("navigation", name="DownStream")
+    expect(nav.get_by_role("link", name="Movies")).to_be_visible()
+
+    route, response = held[0]
+    route.fulfill(response=response)
+    expect(nav.get_by_role("link", name="Series, 2")).to_be_visible()
+    expect(nav.get_by_role("link", name="Movies")).to_be_visible()
+    expect(nav.get_by_role("link", name="Settings")).to_be_in_viewport(ratio=1)
+
+
+def test_saving_a_radarr_draft_from_the_settings_index_shows_movies(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    visit(downstream, tmp_path, page, "settings/connections")
+    nav = page.get_by_role("navigation", name="DownStream")
+    radarr = page.get_by_role("region", name="Radarr")
+    radarr.get_by_label("URL").fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    page.get_by_role("main").get_by_role("link", name="Settings", exact=True).click()
+    expect(page.get_by_role("main").get_by_role("link", name=re.compile(r"^Connections"))).to_contain_text("Unsaved")
+    expect(nav.get_by_role("link", name="Movies")).to_be_hidden()
+    nav.get_by_role("link", name="Services").click()
+    page.get_by_role("dialog").get_by_role("button", name="Save Changes").click()
+    expect(page.get_by_role("region", name="Apple TV+")).to_be_visible()
+    expect(nav.get_by_role("link", name="Movies")).to_be_visible()
+
+
+def test_a_late_save_does_not_bring_movies_back_after_removing_radarr(downstream, tmp_path, page: Page):
+    page.set_viewport_size({"width": 1280, "height": 480})
+    held = hold_saves(page)
+    visit(downstream, tmp_path, page, "settings/connections")
+    main = page.get_by_role("main")
+    radarr = main.get_by_role("region", name="Radarr")
+    url = radarr.get_by_label("URL")
+    url.fill(RADARR_URL)
+    radarr.get_by_label("API Key").fill(RADARR_KEY)
+    save = page.get_by_role("button", name="Save", exact=True)
+    save.click()
+    first = held_one(page, held)
+    response = first.fetch()
+
+    main.get_by_role("link", name="Settings", exact=True).click()
+    main.get_by_role("link", name=re.compile(r"^Connections")).click()
+    expect(url).to_have_value(RADARR_URL)
+    url.fill("")
+    save.click()
+    expect(save).to_be_disabled()
+    with page.expect_request_finished(lambda request: request == first.request):
+        first.fulfill(response=response)
+    expect(url).to_have_value("")
+    expect(page.get_by_role("navigation").get_by_role("link", name="Movies")).to_be_hidden()
 
 
 def test_radarr_is_tested_and_saved_in_settings_without_its_key_coming_back(downstream, tmp_path, page: Page):
