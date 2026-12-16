@@ -1,5 +1,5 @@
 // Settings: the connections to Sonarr, Radarr and Downloader and the folders each sees, the account, and backups
-import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, guard, ic, language, paint, radarrSaved, save, say, sheet, skeleton, unmark, values,
+import { LATE, api, busy, chosen, confirmed, connected, copy, day, esc, failed, field, glyph, goRow, guard, ic, language, nav, paint, save, say, sheet, skeleton, unmark, values,
   withPassword } from 'app';
 
 const KEYS = ['sonarr_api_key', 'radarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
@@ -85,7 +85,7 @@ async function saveSettings(before, changes, extra) {
   const config = await save(before, changes, undefined, extra);
   if (mine === era && changes.settings?.radarr_url !== undefined && order > lastRadarrSave) {
     lastRadarrSave = order;
-    radarrSaved(config);
+    nav(!!config.settings?.radarr_url, { saved: true });
   }
   return config;
 }

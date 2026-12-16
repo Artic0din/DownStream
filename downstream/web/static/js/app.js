@@ -141,7 +141,7 @@ export async function api(path, body, method = body === undefined ? 'GET' : 'POS
 }
 
 export let S = null;
-let asked = 0, got = 0, signed = 0;
+let asked = 0, got = 0, signed = 0, savedAt = 0, movies = false;
 export function state() {
   const mine = ++asked;
   return api('/api/state').then(answer => {
@@ -149,10 +149,10 @@ export function state() {
     if (mine <= signed) answer.authentication = S.authentication;
     S = answer;
     got = mine;
-    counts(mine > radarrSavedAt ? S.config : null);
+    nav(mine > savedAt ? !!S.config?.settings?.radarr_url : movies);
   });
 }
-export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, counts(); }
+export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, nav(); }
 export const svc = tag => S?.service_names[tag] || tag;
 
 export function save(config, unit, edits, extra = {}) {
@@ -312,7 +312,7 @@ function watch() {
     const before = runs?.map(c => c.id).join(), was = queue;
     runs = p, queue = e.lastEventId;
     if (runs.map(c => c.id).join() !== before || queue !== was || Date.now() - askedAt > 5000) ask();
-    counts();
+    nav();
     watchers.forEach(fn => fn(runs, queue));
   };
   const again = () => mine === stream && shown === 'app' && !document.hidden && watch();
@@ -335,14 +335,11 @@ let busyNow = null, asking = null, again = false, askedAt = 0;
 export function ask() {
   askedAt = Date.now();
   if (asking) return void (again = true);
-  const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, counts(); }, () => {})
+  const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, nav(); }, () => {})
     .finally(() => { if (asking !== mine) return; asking = null; if (again) again = false, ask(); });
 }
-let movies = false, radarrSavedAt = 0;
-export function radarrSaved(config) { radarrSavedAt = asked; counts(config); }
-function counts(config) {
-  const hadMovies = movies;
-  if (config) movies = !!config.settings?.radarr_url;
+export function nav(next = movies, { saved } = {}) {
+  if (saved) savedAt = asked;
   const b = busyNow, waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
     ...(c.sources || []).map(x => x.service), ...Object.values(c.season_pages || {}).map(p => p.service)]));
@@ -352,14 +349,14 @@ function counts(config) {
   const plain = { '#/series': S?.series?.length, '#/downloads': b && b.running + b.queued };
   for (const link of app.querySelectorAll(':is(.side, .tabbar, .mbar) a')) {
     link.querySelector('.dot, .n')?.remove();
-    const href = link.getAttribute('href'), name = link.textContent.trim(), w = need[href];
-    link.hidden = href === '#/movies' && !movies;
-    const n = !w && link.closest('.side') && plain[href];
+    const href = link.hash, name = link.textContent.trim(), w = need[href], n = !w && link.closest('.side') && plain[href];
+    link.hidden = href === '#/movies' && !next;
     if (w || n) link.setAttribute('aria-label', w ? href === INBOX[0] ? `${name}, ${w} unread` : needing(name, w) : `${name}, ${n}`);
     else link.removeAttribute('aria-label');
     link.insertAdjacentHTML('beforeend', w ? badge(w) : n ? `<span class="n num" aria-hidden="true"> ${n}</span>` : '');
   }
-  if (hadMovies !== movies) revealCurrentPlace();
+  if (next !== movies) revealCurrentPlace();
+  movies = next;
 }
 
 let syncing = false, synced = false, syncPosting = false, syncTimer = 0, syncSeq = 0, syncPollTimer = 0;
@@ -506,7 +503,7 @@ async function route() {
     wear(worn);
     const sideTop = app.querySelector('.side')?.scrollTop ?? 0;
     app.innerHTML = shell(hash);
-    counts();
+    nav();
     app.querySelector('.side').scrollTop = sideTop;
     revealCurrentPlace();
     document.title = `${label} – DownStream`;
