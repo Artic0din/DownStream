@@ -342,8 +342,8 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
     esc(rel.suggestion.day ?? 0)}, ${rel.seen} seen)</div></div><button class="btn sm" type="button" data-apply-rel>Apply</button></div>` : '';
   const profNote = profs.profiles?.length ? `Known: ${profs.profiles.join(', ')}` : '';
   const svcOptNote = Array.isArray(svcOpts) && svcOpts.length ? `Flags: ${svcOpts.slice(0, 6).map(o => o.flag).join(', ')}` : '';
-  const origSince = (u.since || '').slice(0, 10), dayNames = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
-  const bcDaysVal = Array.isArray(bc.days) ? bc.days.map(x => dayNames[x] ?? x).join(', ') : '';
+  const origSince = (u.since || '').slice(0, 10), dayNames = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+  const bcDaysVal = Array.isArray(bc.days) ? bc.days.map(x => dayNames[x]?.slice(0, 3) ?? x).join(', ') : '';
   const dlOnlyVal = u.download_only === true ? 'true' : u.download_only === false ? 'false' : '';
   const upPrioVal = u.upgrade_by_service_priority === true ? 'true' : u.upgrade_by_service_priority === false ? 'false' : '';
   const section = title => `<details class="group"><summary class="cell go">${title}${ic('chev', 'chev')}</summary>`;
@@ -427,17 +427,17 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         const [p1, p2] = raw.split('|').map(x => x.trim()), prevSp = u.season_pages?.[k];
         season_pages[k] = { ...(prevSp?.season ? { season: prevSp.season } : {}), ...(p2 ? { service: p1, url: p2 } : { url: p1 }) };
       }
-      const parseDay = tok => {
-        const t = tok.trim().toLowerCase().slice(0, 3);
-        const i = dayNames.indexOf(t);
-        return i >= 0 ? i : /^[0-6]$/.test(tok.trim()) ? Number(tok.trim()) : null;
-      };
-      const bcStart = g('bc_start').trim(), bcTime = g('bc_time').trim();
-      const bcDays = g('bc_days').split(/[,\s]+/).map(parseDay).filter(x => x !== null);
-      const broadcast = bcStart || bcTime || bcDays.length ? { ...bc, start: bcStart, from: g('bc_from').trim() || bc.from || 'S01E01',
+      const current = values(form), changes = {};
+      const changed = Object.keys({ ...saved, ...current }).filter(name => name !== 'hide_schedule' && saved[name] !== current[name]);
+      const bcStart = g('bc_start').trim(), bcTime = g('bc_time').trim(), days = g('bc_days').trim().toLowerCase();
+      const bcDays = days.split(/[,\s]+/).filter(Boolean).map(token =>
+        /^[0-6]$/.test(token) ? Number(token) : dayNames.findIndex(day => day === token || day.slice(0, 3) === token));
+      const scheduling = bcStart || bcTime || days || changed.some(name => name.startsWith('bc_') && g(name).trim());
+      const broadcast = scheduling ? { ...bc, start: bcStart, from: g('bc_from').trim() || bc.from || 'S01E01',
         time: bcTime, every: g('bc_every') || 'weekly', days: bcDays, per_evening: Number(g('bc_per') || 1), gap: Number(g('bc_gap') || 0) } : null;
       if (broadcast && !bcStart) reject(form.elements.bc_start, 'Enter the first episode date.');
       if (broadcast && !bcTime) reject(form.elements.bc_time, 'Enter the broadcast time.');
+      if (days && (!bcDays.length || bcDays.includes(-1))) reject(form.elements.bc_days, 'Enter days such as mon, thu or numbers from 0 to 6.');
       const fallback = g('fb_service') || g('fb_title').trim() ? { ...fb, service: g('fb_service'), title: g('fb_title').trim(),
         options: fb.options || {}, service_options: fb.service_options || {} } : null;
       if (fallback && !fallback.service) reject(form.elements.fb_service, 'Choose a fallback service.');
@@ -484,8 +484,6 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         main_off: form.elements.main_off.checked,
         sonarrs,
       };
-      const current = values(form), changes = {};
-      const changed = Object.keys({ ...initial, ...current }).filter(name => name !== 'hide_schedule' && initial[name] !== current[name]);
       for (const name of changed) {
         const key = name.startsWith('bc_') ? 'broadcast' : name.startsWith('fb_') ? 'fallback'
           : name === 'ser_sonarrs' ? 'sonarrs' : name.startsWith('ser_') ? 'options' : name;
@@ -517,8 +515,12 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
           if (Object.keys(changes[name]).length !== lines.length) reject(form.elements[name], 'Use one key and value per line, separated by a colon or equals sign.');
         }
       }
+      const panel = form.querySelector('.series-settings');
+      form.querySelector('.primary').focus();
+      panel.inert = true;
       try { S.config = await save(S.config, `series:${s.tvdbId}`, changes); }
       catch (error) {
+        panel.inert = false;
         if (error.status !== 400 || !form.isConnected || !d.open) throw error;
         const fields = changed.map(name => form.elements[name]).filter(el => !el.disabled && el.type !== 'checkbox');
         if (fields.length === 1) reject(fields[0], error.message);
@@ -537,20 +539,23 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         }
         throw error;
       }
+      saved = current;
       if (hideNow !== (S.config.hidden_series || []).includes(s.tvdbId)) {
         try {
           S.config.hidden_series = await api('/api/hidden', { tvdbId: s.tvdbId, hidden: hideNow });
         } catch (err) {
-          if (root.isConnected && d.open) onSaved();
+          panel.inert = false;
+          form.elements.hide_schedule.focus();
           throw new Error(`Series settings saved, but Hide from Schedule failed: ${err.message}`);
         }
       }
-      if (root.isConnected && d.open) { say('Saved'); onSaved(); }
+      if (root.isConnected && d.open) say('Saved');
     },
   });
   const form = d.querySelector('form'), initial = values(form);
+  let saved = initial, applies = 0;
+  d.addEventListener('close', () => { if (saved !== initial && root.isConnected) onSaved(); }, { once: true });
   form.addEventListener('change', e => syncExplicitEmpty(e.target));
-  let applies = 0;
   form.addEventListener('click', async e => {
     const b = e.target.closest('button');
     if (b?.matches('[data-apply-rel]')) {  // learnt on the saved zone's clock: on one typed since, asked again on that one

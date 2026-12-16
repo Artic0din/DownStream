@@ -1399,6 +1399,64 @@ def test_series_settings_save_common_and_sonarr_edits_without_rewriting_other_op
     assert saved() == {**before, "skip_upgrades": True, "sonarrs": changed}
 
 
+def test_series_settings_prevent_edits_during_both_save_requests(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    hidden = sheet.get_by_label("Hide from Schedule")
+    hidden.check()
+    since = sheet.get_by_label("Download Since")
+    since.fill("2026-10-01")
+    held: list[Route] = []
+    screen.route(re.compile(r"/api/(ui/config|hidden)$"), lambda route: held.append(route), times=2)
+    since.press("Enter")
+    for path in ("/api/ui/config", "/api/hidden"):
+        wait_until(lambda: screen.evaluate("1") and held)
+        route = held.pop()
+        assert route.request.url.endswith(path)
+        box = since.bounding_box()
+        screen.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        screen.keyboard.type("9")
+        expect(since).to_have_value("2026-10-01")
+        route.continue_()
+    expect(sheet).not_to_be_visible()
+    screen.reload()
+    settings.click()
+    expect(since).to_have_value("2026-10-01")
+    expect(hidden).to_be_checked()
+
+
+def test_series_settings_allow_correction_after_hide_from_schedule_fails(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    hidden = sheet.get_by_label("Hide from Schedule")
+    skip = sheet.get_by_label("Skip Quality Upgrades")
+    hidden.check()
+    skip.check()
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    options = sheet.get_by_label("Service Options")
+    options.fill("--region us")
+    screen.route("**/api/hidden", lambda route: route.abort(), times=1)
+    save = sheet.get_by_role("button", name="Save")
+    save.click()
+    expect(sheet.get_by_role("alert")).to_contain_text("Hide from Schedule failed")
+    expect(hidden).to_be_focused()
+    expect(hidden).to_be_checked()
+    skip.uncheck()
+    options.fill("--region us\n--limit 3")
+    save.click()
+    expect(sheet).not_to_be_visible()
+    screen.reload()
+    settings.click()
+    expect(hidden).to_be_checked()
+    expect(skip).not_to_be_checked()
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    assert set(options.input_value().splitlines()) == {"--region us", "--limit 3"}
+
+
 def test_editing_one_service_option_keeps_the_other_flags_intact(downstream, tmp_path, screen):
     config = configured(tmp_path)
     flags = {"--limit": 3, "--preview": False, "--label": "New  York", "--other": "Los  Angeles"}
@@ -1451,6 +1509,76 @@ def test_series_settings_reveal_the_field_to_correct(downstream, tmp_path, scree
     field.fill(correction)
     save.click()
     expect(sheet).not_to_be_visible()
+
+
+@pytest.mark.parametrize(
+    ("label", "value", "saved"),
+    [
+        ("First Episode Code", "S02E03", "S02E03"),
+        ("Cadence", "daily", "daily"),
+        ("Episodes per Evening", "2", "2"),
+        ("Minutes Between Episodes", "45", "45"),
+        ("Days (mon, tue...)", "MON, Thursday 6", "mon, thu, sun"),
+    ],
+)
+def test_series_settings_keep_a_partial_broadcast_until_date_and_time_are_set(
+    downstream, tmp_path, screen, label, value, saved
+):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    field = sheet.get_by_label(label, exact=True)
+    if label == "Cadence":
+        field.select_option(value)
+    else:
+        field.fill(value)
+    save = sheet.get_by_role("button", name="Save")
+    for required, correction in (("First Episode Date", "2026-10-01"), ("Broadcast Time", "20:30")):
+        broadcast.click()
+        save.click()
+        expect(sheet.get_by_label(required)).to_be_focused()
+        expect(field).to_have_value(value)
+        sheet.get_by_label(required).fill(correction)
+    save.click()
+    expect(sheet).not_to_be_visible()
+    screen.reload()
+    settings.click()
+    broadcast.click()
+    expect(field).to_have_value(saved)
+
+
+def test_series_settings_reject_invalid_days_and_allow_clearing_a_broadcast(downstream, tmp_path, screen):
+    config = configured(tmp_path)
+    config["series"][900001]["broadcast"] = {
+        "start": "2026-10-01",
+        "time": "20:30",
+        "days": [3],
+        "from": "S02E03",
+        "per_evening": 2,
+        "gap": 45,
+    }
+    server = opened(downstream, tmp_path, screen, "/900001", config)
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    days = sheet.get_by_label("Days (mon, tue...)")
+    save = sheet.get_by_role("button", name="Save")
+    for invalid in ("mon, 7", "monkey"):
+        days.fill(invalid)
+        broadcast.click()
+        save.click()
+        expect(days).to_be_focused()
+        expect(days).to_have_value(invalid)
+    for label in ("First Episode Date", "Broadcast Time", "Days (mon, tue...)"):
+        sheet.get_by_label(label).fill("")
+    save.click()
+    expect(sheet).not_to_be_visible()
+    saved = screen.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]
+    assert "broadcast" not in saved["series"]["900001"]
 
 
 def test_series_settings_focus_the_missing_broadcast_time_instead_of_the_entered_date(downstream, tmp_path, page):
