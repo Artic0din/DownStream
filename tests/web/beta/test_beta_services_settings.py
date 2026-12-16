@@ -733,6 +733,23 @@ def test_a_worker_renamed_or_removed_takes_its_routing_choice_with_it(downstream
     assert not server.config().get("service_defaults", {}).get("ATVP", {}).get("worker")
 
 
+def test_service_hints_arriving_before_typing_keep_download_options_focused(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings/options")
+    per_service = page.get_by_role("region", name="Per-Service Options")
+    service = per_service.get_by_label(re.compile(r"Download Options$"))
+    held = []
+    page.route("**/api/profiles/ATVP", lambda route: held.append(route))
+    with page.expect_request("**/api/profiles/ATVP"):
+        per_service.get_by_label("Service", exact=True).select_option("ATVP")
+    service.focus()
+    held[0].fulfill(json={"profiles": ["Cinema"]})
+    expect(per_service.get_by_text("Profiles: Cinema")).to_be_visible()
+    expect(service).to_be_focused()
+    page.keyboard.insert_text("--quality 2160")
+    expect(service).to_have_value("--quality 2160")
+    expect(page.get_by_role("button", name="Save")).to_be_enabled()
+
+
 def test_options_saved_with_an_edit_on_its_way_show_defaults_another_tab_saved(downstream, tmp_path, page: Page):
     held = hold_saves(page)
     server = visit(downstream, tmp_path, page, "settings/options")
