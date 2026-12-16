@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from downstream.migration import LEGACY_ENV_ALIASES, legacy_web_config_path, resolve_env, strip_legacy_web_keys
+from downstream.migration import LEGACY_ENV_ALIASES, LEGACY_WEB_SETTING_KEYS, legacy_web_config_path, resolve_env
 from downstream.web import recheck
 from downstream.web.files import PRIVATE, file_stamp, write_atomic
 
@@ -152,7 +152,9 @@ def _freeze_value(value: Any, *, _active: set[int] | None = None, strict: bool =
             return MappingProxyType({k: _freeze_value(v, _active=active, strict=strict) for k, v in value.items()})
         finally:
             active.remove(obj_id)
-    if isinstance(value, list):
+    if isinstance(value, set):
+        return frozenset(value)
+    if isinstance(value, (list, tuple)):
         obj_id = id(value)
         active = _active if _active is not None else set()
         if obj_id in active:
@@ -244,7 +246,7 @@ class SettingsSnapshot:
 
     @classmethod
     def from_settings(cls, settings: Mapping[str, Any], *, data_dir: Path) -> SettingsSnapshot:
-        values = copy.deepcopy(dict(settings))
+        values = dict(settings)
         debug = values.get("debug") in (True, "true", "on", 1)
         sonarr_url = str(values.get("sonarr_url") or "").rstrip("/")
         sonarr_headers = {"X-Api-Key": str(values.get("sonarr_api_key") or "")}
@@ -338,6 +340,7 @@ class ConfigStore:
         self._snapshot: ConfigSnapshot = EMPTY_SNAPSHOT
         self._settings: SettingsSnapshot | None = None
         self._settings_generation: int = -1
+        self._normalized: tuple[int, object, Mapping[str, Any]] | None = None
 
     @property
     def load_error(self) -> str | None:
@@ -362,6 +365,10 @@ class ConfigStore:
             if val := self._custom_env_getter(alias):
                 return val
         return None
+
+    def settings_env_signature(self) -> tuple[str | None, ...]:
+        """Use the same canonical names, aliases and coordinator overrides as load_settings."""
+        return tuple(self._resolve_setting_env(name) for name in SETTINGS_FROM_ENV.values())
 
     def config_path(self) -> Path:
         return self._config_path() if callable(self._config_path) else self._config_path
@@ -546,7 +553,7 @@ class ConfigStore:
                 self._snapshot = new_snapshot
                 if edited:
                     self._settings = SettingsSnapshot.from_settings(
-                        self.load_settings(parsed),
+                        self.load_settings(new_snapshot.raw),
                         data_dir=self.data_dir(),
                     )
                     self._settings_generation = gen
@@ -573,13 +580,14 @@ class ConfigStore:
         return self.snapshot().auth()
 
     def load_settings(self, config: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        raw = self.read_copy() if config is None else dict(config)
-        cleaned = strip_legacy_web_keys(raw) if isinstance(raw, dict) else {}
+        raw = self.read_copy() if config is None else config
         from_env = {k: val for k, env_name in SETTINGS_FROM_ENV.items() if (val := self._resolve_setting_env(env_name))}
-        raw_settings = cleaned.get("settings")
-        own = (
-            {k: v for k, v in raw_settings.items() if v not in (None, "")} if isinstance(raw_settings, Mapping) else {}
-        )
+        settings = raw.get("settings")
+        own = {}
+        if isinstance(settings, Mapping):
+            own = {k: v for k, v in settings.items() if k not in LEGACY_WEB_SETTING_KEYS and v not in (None, "")}
+            if config is not None and isinstance(settings, dict) and own:
+                own = copy.deepcopy(own)  # Mutable callers keep their own settings, never copy the series.
         return {**SETTINGS_DEFAULTS, **from_env, **own}
 
     def settings_snapshot(self, config: Mapping[str, Any] | None = None) -> SettingsSnapshot:
@@ -589,7 +597,7 @@ class ConfigStore:
             with self._cache_lock:
                 if self._settings is not None and self._settings_generation == snap.generation:
                     return self._settings
-            computed = SettingsSnapshot.from_settings(self.load_settings(snap.copy()), data_dir=self.data_dir())
+            computed = SettingsSnapshot.from_settings(self.load_settings(snap.raw), data_dir=self.data_dir())
             with self._cache_lock:
                 if self._snapshot.generation == snap.generation:
                     self._settings = computed
@@ -612,17 +620,36 @@ class ConfigStore:
         ladders_fn: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         """Return the full normalized 10-key web config dictionary."""
-        config = self.read_copy()
-        ladders_resolver = ladders_fn or self._ladders_fn
+        return self._normalize(self.read_copy(), ladders_fn or self._ladders_fn)
+
+    def read_normalized_readonly(
+        self, ladders_fn: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None
+    ) -> Mapping[str, Any]:
+        """Share the frozen sections of one generation, including any derived defaults."""
+        snap = self.snapshot()
+        resolver = ladders_fn or self._ladders_fn
+        with self._cache_lock:
+            cached = self._normalized
+            if cached is not None and cached[0] == snap.generation and cached[1] is resolver:
+                return cached[2]
+        normalized = _freeze_value(self._normalize(dict(snap.raw), resolver))
+        with self._cache_lock:
+            if self._snapshot is snap:
+                self._normalized = (snap.generation, resolver, normalized)
+        return normalized
+
+    def _normalize(
+        self, config: dict[str, Any], ladders_resolver: Callable[[dict[str, Any]], list[dict[str, Any]]] | None
+    ) -> dict[str, Any]:
         quality_ladders = (
             ladders_resolver(config)
             if ladders_resolver is not None
-            else (config.get("quality_ladders") if isinstance(config.get("quality_ladders"), list) else [])
+            else (config.get("quality_ladders") if isinstance(config.get("quality_ladders"), (list, tuple)) else [])
         )
 
-        def _as_dict(key: str) -> dict[str, Any]:
+        def _as_dict(key: str) -> Mapping[str, Any]:
             val = config.get(key)
-            return val if isinstance(val, dict) else {}
+            return val if isinstance(val, Mapping) else {}
 
         tmdb_countries = config.get("tmdb_countries")
         hidden_series = config.get("hidden_series")
@@ -635,9 +662,9 @@ class ConfigStore:
             "movies": _as_dict("movies"),  # kept through every save of the page, as series are
             "notifications": _as_dict("notifications"),
             "tmdb_countries": tmdb_countries
-            if isinstance(tmdb_countries, list) and tmdb_countries
+            if isinstance(tmdb_countries, (list, tuple)) and tmdb_countries
             else [self.load_settings(config)["country"]],
-            "hidden_series": hidden_series if isinstance(hidden_series, list) else [],
+            "hidden_series": hidden_series if isinstance(hidden_series, (list, tuple)) else [],
             "quality_ladders": quality_ladders,
             **({"scoring_rules": config["scoring_rules"]} if "scoring_rules" in config else {}),
         }

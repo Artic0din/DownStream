@@ -322,7 +322,7 @@ def explicit_empty_value(kind: str) -> list[str] | str:
     return [] if kind in ("list", "int_list") else ""
 
 
-def dl_specs() -> list[dict]:
+def _build_dl_specs() -> list[dict]:
     return [
         {
             "flag": flag_of(n),
@@ -335,6 +335,13 @@ def dl_specs() -> list[dict]:
         }
         for n, k, h, c in DL_OPTIONS
     ]
+
+
+_DL_SPECS = _build_dl_specs()
+
+
+def dl_specs() -> list[dict]:
+    return [{**spec, "choices": spec["choices"].copy()} for spec in _DL_SPECS]
 
 
 def service_specs(service: dict) -> list[dict]:

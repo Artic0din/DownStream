@@ -10,6 +10,7 @@ from typing import Any
 import requests
 
 from downstream.downloader.core.utils.redact import no_credentials
+from downstream.web import _arr_http
 
 RADARR_API = "api/v3"
 STATUS_TIMEOUT = 10
@@ -27,7 +28,7 @@ class RadarrKeyError(ValueError):
 
 def _call(method: str, url: str, key: str, path: str, *, timeout: float = READ_TIMEOUT, **kwargs: Any) -> Any:
     try:
-        r = requests.request(
+        r = _arr_http.request(
             method,
             f"{url.rstrip('/')}/{RADARR_API}/{path}",
             headers={"X-Api-Key": key},

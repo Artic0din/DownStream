@@ -5267,7 +5267,45 @@ def no_cdm(tag: str, config: dict | None = None, engine: SyncEngine | None = Non
     )
 
 
-def release_group_of(show: dict, config: dict) -> tuple[str, str]:
+def release_group_defaults() -> Callable[[str], tuple[str, str]]:
+    """Resolve downstream.yaml defaults lazily, once per list of series."""
+    coord = current_coordinator()
+
+    @functools.cache
+    def dl_config():
+        try:
+            return coord.engine.system.config().dl
+        except (EngineError, requests.RequestException, ValueError):
+            return None
+
+    @functools.cache
+    def file_tag() -> str:
+        if folder := str(coord.settings().get("downloader_config_dir") or ""):
+            try:
+                own = yaml.safe_load((Path(folder) / "downstream.yaml").read_text(encoding="utf8")) or {}
+            except (OSError, yaml.YAMLError):
+                return ""
+            if isinstance(own, dict):
+                return str(own.get("tag") or "").strip()
+        return ""
+
+    @functools.cache
+    def resolve(service: str) -> tuple[str, str]:
+        if (dl_cfg := dl_config()) is None:
+            return "", ""
+        tag = str(options.from_dl_config(dl_cfg, service).get("tag") or "").strip() if service else ""
+        if tag:
+            return tag, "Downloader's downstream.yaml (dl:)"
+        if tag := file_tag():
+            return tag, "downstream.yaml (tag:)"
+        return "", ""
+
+    return resolve
+
+
+def release_group_of(
+    show: dict, config: dict, *, defaults: Callable[[str], tuple[str, str]] | None = None
+) -> tuple[str, str]:
     """The release group the series' downloads carry, and where it is set: the Group Tag of its download options
     (series, then service, then every series), else the tag under dl: in its Downloader's downstream.yaml. ("", "") when
     none is set or its Downloader can't be asked. serve's /api/config does not report downstream.yaml's own tag: (nor its
@@ -5275,27 +5313,14 @@ def release_group_of(show: dict, config: dict) -> tuple[str, str]:
     dl = stacked(show, config)[0]
     if tag := str(dl.get("--tag") or dl.get("tag") or "").strip():  # saved by its flag, as the page adds it
         return tag, ""
-    coord = current_coordinator()
     try:
-        dl_cfg = coord.engine.system.config().dl
         service_tag = show.get("service") or ""
         if not service_tag and is_multi_source(show):
             ordered = sources.ordered_sources(show, config)
             service_tag = ordered[0]["service"] if ordered else ""
-        tag = str(options.from_dl_config(dl_cfg, service_tag).get("tag") or "").strip() if service_tag else ""
+        return (defaults or release_group_defaults())(service_tag)
     except (EngineError, requests.RequestException, ValueError):
         return "", ""
-    if tag:
-        return tag, "Downloader's downstream.yaml (dl:)"
-    # its own tag: (config leaves it out): read from the file when a config folder is configured
-    if folder := str(coord.settings().get("downloader_config_dir") or ""):
-        try:
-            own = yaml.safe_load((Path(folder) / "downstream.yaml").read_text(encoding="utf8")) or {}
-        except (OSError, yaml.YAMLError):
-            own = {}
-        if isinstance(own, dict) and (tag := str(own.get("tag") or "").strip()):
-            return tag, "downstream.yaml (tag:)"
-    return "", ""
 
 
 # ---- A series of separate programmes (documentaries, specials): each Sonarr episode is its own title on the service ----

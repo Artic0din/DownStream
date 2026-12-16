@@ -1411,3 +1411,302 @@ def test_web_handlers_offload_blocking_disk_io_and_open_paths_fast_path(tmp_path
     session_resp = asyncio.run(web.session(session_req))
     assert session_resp.status == 200
     assert session_threads and loop_thread not in session_threads
+
+
+def test_readonly_config_refreshes_without_deepcopy(tmp_path, monkeypatch):
+    from downstream.web.config_store import ConfigStore
+
+    path = tmp_path / "config.yaml"
+    path.write_text("settings: {workers: [{name: one}]}\nseries: {1: {sources: [{service: NF}]}}")
+    store = ConfigStore(path)
+    monkeypatch.setattr(copy, "deepcopy", lambda *_: pytest.fail("read-only config copied"))
+    first = store.read_normalized_readonly()
+    assert first is store.read_normalized_readonly()
+    assert store.settings_snapshot().values["workers"][0]["name"] == "one"
+    assert first["tmdb_countries"] == ("AU",)
+    with pytest.raises(TypeError):
+        first["series"][1]["sources"][0]["service"] = "X"
+    path.write_text("series: {2: {service: SBS}}")
+    assert store.read_normalized_readonly()["series"] == {2: {"service": "SBS"}}
+    assert first["series"][1]["sources"][0]["service"] == "NF"
+
+
+def test_session_and_cookie_checks_skip_config_copy(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    auth = {"password": "set", "secret": "s1"}
+    web.write_config({**web.read_config(), "auth": auth})
+    req = SimpleNamespace(cookies={web.SESSION_COOKIE: web.session_value(auth)}, headers={}, remote="127.0.0.1")
+    monkeypatch.setattr(copy, "deepcopy", lambda *_: pytest.fail("session copied config"))
+    assert web._session_payload(req, web.COORDINATOR)["logged_in"]
+    monkeypatch.setattr(web, "proxy_user", lambda _: pytest.fail("looked up proxy for valid cookie"))
+    assert web.signed_in(req, auth)
+
+
+def test_upgrade_groups_reads_downloader_settings_once(tmp_path, monkeypatch):
+    from downstream.downloader.core.engine import FakeEngine
+
+    web = _reload_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    coord = web.COORDINATOR
+    sync.set_engine(FakeEngine())
+    series = {i: {"service": "NF"} for i in range(1, 21)}
+    series[1]["options"] = {"--tag": "Own"}
+    web.write_config({**web.read_config(), "settings": {"downloader_config_dir": str(tmp_path)}, "series": series})
+    (tmp_path / "downstream.yaml").write_text("tag: Default")
+    calls, loads = [], []
+    original_load = sync.yaml.safe_load
+    monkeypatch.setattr(coord.engine.system, "config", lambda: calls.append(1) or SimpleNamespace(dl={}))
+    monkeypatch.setattr(sync.yaml, "safe_load", lambda text: loads.append(text) or original_load(text))
+    result = json.loads(asyncio.run(web.upgrade_groups(None)).text)
+    assert result == {
+        "groups": [
+            {"group": "Default", "where": "downstream.yaml (tag:)", "series": list(range(2, 21))},
+            {"group": "Own", "where": "", "series": [1]},
+        ],
+        "none": [],
+    }
+    assert len(calls) == len(loads) == 1
+
+
+def test_movie_listing_skips_absent_folders_and_reuses_unchanged_state(tmp_path, monkeypatch):
+    downloads = tmp_path / "downloads"
+    monkeypatch.setenv("DOWNLOADS", str(downloads))
+    web = _reload_web(tmp_path, monkeypatch)
+    movies, coord = web.movies, web.COORDINATOR
+    folder = downloads / "radarr-2"
+    folder.mkdir(parents=True)
+    (folder / "film.mkv").touch()
+    path = movies.state_path(coord)
+    path.write_text('{"1":{"failed":{"why":"before"}}}')
+    reads, stats, requests = [], [], []
+    original_read, original_stat = movies.read_json, type(path).stat
+
+    def count_read(file, *args, **kwargs):
+        if file == path:
+            reads.append(file)
+        return original_read(file, *args, **kwargs)
+
+    def count_stat(file, *args, **kwargs):
+        if file.parent == downloads and file.name.startswith("radarr-") and file != folder:
+            stats.append(file)
+        return original_stat(file, *args, **kwargs)
+
+    def library(*args):
+        requests.append(1)
+        return [{"tmdbId": i, "title": f"Movie {i}"} for i in range(1, 31)]
+
+    monkeypatch.setattr(movies.radarr, "radarr_movies", library)
+    monkeypatch.setattr(movies, "read_json", count_read)
+    monkeypatch.setattr(type(path), "stat", count_stat)
+    for _ in range(2):
+        rows = {row["tmdbId"]: row for row in movies.listing("url", "key", coord)}
+        assert rows[1]["why"] == "before"
+        assert rows[2]["waiting"] and rows[2]["status"] == "downloading"
+    path.write_text('{"1":{"failed":{"why":"after"}}}')
+    assert movies.listing("url", "key", coord)[0]["why"] == "after"
+    assert len(requests) == 3
+    assert len(reads) == 2
+    assert stats == []
+
+
+def test_public_config_cache_is_scoped_masked_and_tracks_environment(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    coord = web.JobCoordinator(data_dir=tmp_path / "other")
+    coord.data_dir().mkdir()
+    config = web.read_config(coord)
+    config["auth"] = {"password": "private-password"}
+    config["settings"] = {"workers": [{"name": "one", "api_key": "private-key"}]}
+    config["series"] = {1: {"sources": [{"service": "NF", "options": {"--proxy": "http://user:private-pass@host"}}]}}
+    web.write_config(config, coord)
+    monkeypatch.delenv("DOWNSTREAM_DOWNLOADS", raising=False)
+    monkeypatch.setenv("UNSHACKLE_DOWNLOADS", "/first")
+    first = web._public_config_cached(coord)
+    assert first == web.public_config(web.read_config(coord))
+    assert "private-" not in json.dumps(first)
+    assert first["settings"]["downloader_downloads"] == "/first"
+    assert web._public_config_cached(coord) is first
+    monkeypatch.setenv("UNSHACKLE_DOWNLOADS", "/second")
+    assert web._public_config_cached(coord)["settings"]["downloader_downloads"] == "/second"
+    monkeypatch.setenv("DOWNSTREAM_DOWNLOADS", "/canonical")
+    assert web._public_config_cached(coord)["settings"]["downloader_downloads"] == "/canonical"
+    web.write_config({**config, "series": {}}, coord)
+    assert web._public_config_cached(coord)["series"] == {}
+
+
+def test_backup_listing_reuses_metadata_and_refreshes_both_sources(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    file = folder / "downstream-2026-12-01-0000.yaml"
+    file.write_text("saved")
+    scans = []
+    original = web.os.scandir
+
+    def counted(path):
+        if path == folder:
+            scans.append(path)
+        return original(path)
+
+    monkeypatch.setattr(web.os, "scandir", counted)
+    assert web.backups_info()["saved"][0]["size"] == 5
+    assert web.backups_info()["count"] == 1 and scans == [folder]
+    (tmp_path / "backup_offsite.json").write_text('{"ok": true}')
+    assert web.backups_info()["offsite"] == {"ok": True}
+    file.unlink()
+    assert web.backups_info()["count"] == 0
+
+
+def test_run_summary_reuses_history_but_refreshes_cards_clears_and_observations(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    coord, sync = web.COORDINATOR, web.sonarr_sync
+    coord.runs_dir().mkdir()
+    services = [{"tag": "NF", "auth_methods": ["cookies"]}]
+    card = {"tvdbId": 1, "service": "NF", "auth_failure": True, "outcome": "failed", "started": "1", "ended": "2"}
+    for i in range(3):
+        web.write_atomic(coord.runs_dir() / f"{i}.json", json.dumps(card))
+    calls = []
+    failures = sync.authentication_failures
+    monkeypatch.setattr(sync, "authentication_failures", lambda row: calls.append(row) or failures(row))
+
+    def summary():
+        return web._run_summary(coord, services, services)
+
+    assert summary().authentication["NF"]["state"] == "needs_user_action"
+    assert summary().health[1]["failing"] == 3 and len(calls) == 3
+    web.write_atomic(coord.data_path(sync.AUTHENTICATION_CLEARS_FILE.name), '{"":{"NF":"3"}}')
+    assert summary().authentication["NF"]["state"] == "unknown"
+    web.write_atomic(coord.data_path("authentication.json"), '{"":{"NF":{"state":"validated","observed_at":"4"}}}')
+    assert summary().authentication["NF"]["state"] == "validated"
+    web.write_atomic(
+        coord.runs_dir() / "2.json", json.dumps({**card, "outcome": "downloaded", "auth_failure": False, "ended": "5"})
+    )
+    assert summary().health == {}
+    assert summary().authentication["NF"]["validated_at"] == "5"
+    services[0]["auth_methods"].clear()
+    assert summary().authentication["NF"]["state"] == "anonymous"
+
+
+def test_shared_recheck_inputs_keep_movie_and_tv_login_rules_separate(tmp_path, monkeypatch):
+    from downstream.downloader.core.engine import FakeEngine
+
+    web = _reload_web(tmp_path, monkeypatch)
+    fake = FakeEngine(services=[{"tag": "NF", "has_search": True, "auth_methods": ["cookies"]}])
+    web.sonarr_sync.set_engine(fake)
+    web.COORDINATOR.runs_dir().mkdir()
+    web.write_atomic(web.COORDINATOR.runs_dir() / "1.json", '{"service":"NF","ended":"2","outcome":"downloaded"}')
+    result = json.loads(asyncio.run(web.recheck_status(SimpleNamespace(query={"services": "1"}))).text)
+    assert result["tv"]["services"] == ["NF"] and result["movies"]["services"] == []
+    calls = [c[0] for c in fake.calls]
+    assert calls.count("catalogue.list_services") == calls.count("auth.list_profiles") == 1
+
+
+def test_warm_catalogue_skips_thread_until_module_replacement(monkeypatch):
+    from downstream.downloader.core import services
+    from downstream.downloader.core.api import service_catalogue
+    from downstream.downloader.core.engine._catalogue import EmbeddedCatalogue
+
+    async def run(_name, operation, *, policy):
+        return await operation(SimpleNamespace(services=None, admin=False, allows=lambda *_: False))
+
+    catalogue = EmbeddedCatalogue(SimpleNamespace(run=run))
+    monkeypatch.setattr(services.Services, "get_tags", lambda: ["DEMO"])
+    monkeypatch.setattr(service_catalogue, "SERVICE_DETAILS", {})
+    monkeypatch.setitem(services.MODULES, "DEMO", SimpleNamespace(AUTH_METHODS=["cookies"]))
+    calls = []
+    original = asyncio.to_thread
+
+    async def dispatch(fn, *args):
+        calls.append(fn)
+        return await original(fn, *args)
+
+    monkeypatch.setattr(asyncio, "to_thread", dispatch)
+    cold = asyncio.run(catalogue.list_services())
+    assert cold.services[0]["auth_methods"] == ["cookies"]
+    assert asyncio.run(catalogue.list_services()) == cold and len(calls) == 1
+    monkeypatch.setitem(services.MODULES, "DEMO", SimpleNamespace(AUTH_METHODS=["pairing"]))
+    assert asyncio.run(catalogue.list_services()).services[0]["auth_methods"] == ["pairing"]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("client", ["sonarr", "radarr"])
+async def test_arr_connections_reuse_transport_without_replaying_cookies(client):
+    from aiohttp.test_utils import TestServer
+    from downstream.web import radarr, sonarr
+
+    seen = []
+
+    async def answer(request):
+        seen.append((request.transport, request.headers["X-Api-Key"], request.headers.get("Cookie")))
+        response = aiohttp.web.json_response({"version": "1"})
+        response.set_cookie("session", "unused")
+        return response
+
+    app = aiohttp.web.Application()
+    app.router.add_get("/{path:.*}", answer)
+    lookup = sonarr.sonarr_status if client == "sonarr" else radarr.radarr_status
+    async with TestServer(app) as server:
+        url = str(server.make_url("/"))
+        assert await asyncio.to_thread(lambda: [lookup(url, key) for key in ("one", "two")]) == ["1", "1"]
+    assert seen[0][0] is seen[1][0]
+    assert [row[1:] for row in seen] == [("one", None), ("two", None)]
+
+
+def test_counts_reads_one_consistent_inbox(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    calls = []
+
+    def read():
+        calls.append(1)
+        return {"items": [{"at": "2", "action": {"kind": "confirm-audio"}}, {"at": "3"}]}
+
+    monkeypatch.setattr(web.sonarr_sync, "read_inbox", read)
+    counts = json.loads(asyncio.run(web.counts(None)).text)
+    assert (counts["audio_questions"], counts["unread"], len(calls)) == (1, 2, 1)
+
+
+def test_idle_sonarr_watcher_only_starts_workers_for_pending_events(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    coord = web.COORDINATOR
+    queue = web.event_queue(coord)
+    workers = []
+    tick = 0
+
+    async def advance(_):
+        nonlocal tick
+        tick += 1
+        if tick == 2:
+            queue.configure("", "url", "key")
+        if tick == 4:
+            assert queue.accept("", "url", "key", {"eventType": "Download"})
+        if tick == 7:
+            raise asyncio.CancelledError
+
+    async def dispatch(fn, coordinator):
+        workers.append(tick)
+        if tick == 5:  # A busy sweep left the first attempt pending without changing the file.
+            queue.complete("", queue.pending()[""])
+        return False
+
+    monkeypatch.setattr(web.asyncio, "sleep", advance)
+    monkeypatch.setattr(web, "_run_in_daemon_thread", dispatch)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(web.watch_sonarr_events(coord))
+    assert workers == [4, 5]
+
+
+def test_recheck_status_starts_both_libraries_before_waiting_for_either(tmp_path, monkeypatch):
+    web = _reload_web(tmp_path, monkeypatch)
+    started = set()
+    ready = asyncio.Event()
+
+    async def services(coord, library, config):
+        started.add(library)
+        if len(started) == 2:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), timeout=1)
+        return [library], {}
+
+    monkeypatch.setattr(web, "_library_services", services)
+    result = json.loads(asyncio.run(web.recheck_status(SimpleNamespace(query={"services": "1"}))).text)
+    assert result["tv"]["services"] == ["tv"]
+    assert result["movies"]["services"] == ["movies"]

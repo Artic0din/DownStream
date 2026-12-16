@@ -19,6 +19,7 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 import requests
 
 from downstream.downloader.core.utils.redact import no_credentials
+from downstream.web import _arr_http
 
 T = TypeVar("T")
 
@@ -156,7 +157,7 @@ def _request_raw(
     on_response: Callable[[str, str, Mapping[str, Any] | None, requests.Response], None] | None = None,
 ) -> requests.Response:
     try:
-        response = requests.request(
+        response = _arr_http.request(
             method,
             f"{target.url}/{SONARR_API}/{path}",
             headers=target.headers,
