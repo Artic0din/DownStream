@@ -37,6 +37,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import ExitStack, suppress
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import NamedTuple
 from urllib.parse import urlencode, parse_qs, unquote, urlparse
 
@@ -423,7 +424,11 @@ def brand_fallbacks(links: list[dict], shown: list[dict], domains: dict[str, str
 
 def network_services(network: str) -> tuple[str, ...]:
     """The service codes a network's catch-up may be under (BBC One: iP), by the network's first words."""
-    name = str(network or "").lower().strip()
+    return _network_services(str(network or "").lower().strip())
+
+
+@functools.lru_cache(maxsize=512)
+def _network_services(name: str) -> tuple[str, ...]:
     # TVDB tags a network by country when names clash ("ABC (US)", "Seven (AU)"): matched without its tag, unless the
     # tag is another country than the one a shared name means here
     tagged = re.search(r"\s*\(([a-z]{2})\)$", name)
@@ -1572,7 +1577,16 @@ def sonarr_series(coordinator: JobCoordinator | None = None) -> list[dict]:
     coord = sonarr_sync.current_coordinator(coordinator)
     target = sonarr_sync.sonarr_target(coordinator=coord)
     raw = sonarr_sync._sonarr_client(coord).series_list(target, max_age=SONARR_SERIES_TTL)
-    return sorted((series_entry(s) for s in raw), key=lambda s: s["title"].lower())
+    # Sonarr returns a shallow copy of the list, sharing the rows until the next fetch.
+    cached = coord._series_entries
+    if series_entry is _SERIES_ENTRY_IMPL and cached is not None:
+        previous, entries = cached
+        if len(previous) == len(raw) and all(a is b for a, b in zip(previous, raw)):
+            return entries
+    entries = sorted((series_entry(s) for s in raw), key=lambda s: s["title"].lower())
+    if series_entry is _SERIES_ENTRY_IMPL:
+        coord._series_entries = (raw, entries)
+    return entries
 
 
 def known_order(tvdb: int, settings: dict, *, coordinator: JobCoordinator | None = None) -> str:
@@ -1654,6 +1668,9 @@ def series_entry(s: dict) -> dict:
             else {}
         ),
     }
+
+
+_SERIES_ENTRY_IMPL = series_entry
 
 
 def utc_iso(at: datetime) -> str:
@@ -1883,7 +1900,9 @@ async def state(request):
         scheduled = {}  # Sonarr's dates, as before
     series = [{**s, "nextAiring": scheduled[s["tvdbId"]]} if s["tvdbId"] in scheduled else s for s in series]
     others, only_there = await asyncio.to_thread(sonarrs_of_series, {s["tvdbId"] for s in series})
-    series = sorted(series + only_there, key=lambda s: s["title"].lower())
+    if only_there:
+        series = sorted(series + only_there, key=lambda s: s["title"].lower())
+    installed = set(services)
     update, news, backups = await asyncio.to_thread(_load_state_files)
     return web.json_response(
         {
@@ -1907,7 +1926,7 @@ async def state(request):
             "metadata_language": metadata_language(),
             "backups": backups,
             "network_services": {
-                str(s["tvdbId"]): tag for s in series if (tag := service_for_network(s.get("network"), set(services)))
+                str(s["tvdbId"]): tag for s in series if (tag := service_for_network(s.get("network"), installed))
             },
             "instances": {str(k): v for k, v in (await asyncio.to_thread(instances_of_series)).items()},
             "sonarrs_of": {str(k): v for k, v in others.items()},
@@ -2151,28 +2170,37 @@ async def saved_config(request):
     """The config and the backups as /api/state gives them, without asking Sonarr: Settings opens to put a wrong Sonarr
     address right, and Backups to restore what broke. A backups folder it cannot list is Backups' to say, not Settings'."""
     coord = _coordinator(request)
-    with sonarr_sync.on_coordinator(coord):
-        try:
-            backups = await asyncio.to_thread(backups_info)
-        except OSError as e:
-            backups = {"error": f"Can’t read the backups folder {coord.data_path('backups')}: {e.strerror or e}"}
+
+    def read_settings():
+        with sonarr_sync.on_coordinator(coord):
+            try:
+                backups = backups_info()
+            except OSError as e:
+                backups = {"error": f"Can’t read the backups folder {coord.data_path('backups')}: {e.strerror or e}"}
+            return _public_config_cached(coord), backups
+
     try:
         entries = await _async_all_services(request)
-        services = sorted(s["tag"] for s in entries)
-        service_names = _service_names(entries)
     except EngineError:
-        services, service_names = [], {}
-    with sonarr_sync.on_coordinator(coord):
-        public = await asyncio.to_thread(_public_config_cached, coord)
-    return web.json_response(
-        {
+        entries = []
+    public, backups = await asyncio.to_thread(read_settings)
+    # dl_specs returns fresh copies, so compare their contents alongside the live catalogue.
+    specs = options.dl_specs()
+    key = (tuple((s["tag"], s.get("help"), s.get("url")) for s in entries), specs)
+    cached = coord._config_response
+    if cached is not None and cached[0] is public and cached[1] is backups and cached[2] == key:
+        body = cached[3]
+    else:
+        payload = {
             "config": public,
             "backups": backups,
-            "dl_options": options.dl_specs(),
-            "services": services,
-            "service_names": service_names,
+            "dl_options": specs,
+            "services": sorted(s["tag"] for s in entries),
+            "service_names": _service_names(entries),
         }
-    )
+        body = json.dumps(payload).encode()
+        coord._config_response = (public, backups, key, body)
+    return web.Response(body=body, content_type="application/json")
 
 
 def _worker_has_active_attempt(coord: JobCoordinator, worker_name: str) -> bool:
@@ -6395,7 +6423,7 @@ def _is_embedded_config_dir(conf: Path) -> bool:
     """True when conf points at the live embedded engine's active config file."""
     try:
         live_conf = sonarr_sync.current_coordinator().engine.system.paths().config
-        return live_conf.resolve() == conf.resolve()
+        return live_conf == conf or live_conf.resolve() == conf.resolve()
     except (EngineError, OSError, AttributeError):
         return False
 
@@ -6416,7 +6444,18 @@ def cookies_folder() -> Path:
 
 def services_in_use() -> list[str]:
     """Each service a managed series downloads from: its own, its sources', its season pages' and its fallback's."""
-    return eligibility.series_used_services(_read_config_readonly())
+    return _used_services(sonarr_sync.current_coordinator(), _read_config_readonly())
+
+
+def _used_services(coord: JobCoordinator, config: Mapping) -> list[str]:
+    if not isinstance(config, MappingProxyType):
+        return eligibility.series_used_services(config)
+    cached = coord._used_services
+    if cached is not None and cached[0] is config:
+        return cached[1].copy()
+    used = eligibility.series_used_services(config)
+    coord._used_services = (config, used.copy())
+    return used
 
 
 def cookie_state() -> dict:
@@ -6453,7 +6492,7 @@ async def _cookie_state_async(
 
     def _scan_local() -> tuple[Path, dict, list[str], list[str]]:
         folder = cookies_folder()
-        used = services_in_use() if config is None else eligibility.series_used_services(config)
+        used = services_in_use() if config is None else _used_services(coord, config)
         return folder, cookies.list_all(folder), used, cached_unwritable_files(folder)
 
     with sonarr_sync.on_coordinator(coord):
@@ -16080,7 +16119,11 @@ def run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
 
 
 def _cards_with_queue(active: JobCoordinator, disk_cards: list[dict], active_runs: frozenset) -> list[dict]:
-    cards = [
+    return active.queued_cards() + _history_cards(disk_cards, active_runs)
+
+
+def _history_cards(disk_cards: list[dict], active_runs: frozenset) -> list[dict]:
+    return [
         card
         if card.get("ended")
         else {
@@ -16089,8 +16132,6 @@ def _cards_with_queue(active: JobCoordinator, disk_cards: list[dict], active_run
         }
         for card in disk_cards
     ]
-    queued = active.queued_cards()
-    return queued + cards  # picked with others, waiting their turn
 
 
 _RUN_CARDS_IMPL = run_cards
@@ -16436,50 +16477,67 @@ async def health_of_series(request):
     return web.json_response({str(k): v for k, v in summary.health.items()})
 
 
-def live_run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
-    """Queued and active running cards only, without reading completed history files."""
-    active_coord = sonarr_sync.current_coordinator(coordinator)
-    waiting_map = active_coord.waiting
-    runs_dir = active_coord.runs_dir()
-    active_runs = active_coord.active_runs
-    queued = [c for c in list(waiting_map.values()) if c.get("outcome") == "running"]
-    active = []
-    if runs_dir.exists():
-        for run_id in sorted(active_runs, reverse=True):
+def _active_cards(coord: JobCoordinator):
+    for run_id in sorted(coord.active_runs, reverse=True):
+        card = coord.active_run_cards.get(run_id)
+        if card is None:
             try:
-                card = json.loads((runs_dir / f"{run_id}.json").read_text())
+                card = json.loads((coord.runs_dir() / f"{run_id}.json").read_text())
             except (OSError, ValueError):
                 continue
-            if not isinstance(card, dict):
-                continue
-            if card.get("ended"):
-                if card.get("outcome") == "running":
-                    active.append(card)
-            else:
-                active.append({**card, "outcome": "running"})
-    return queued + active
+        if isinstance(card, dict):
+            yield card
+
+
+def live_run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
+    """Queued and active running cards only, without reading completed history files."""
+    coord = sonarr_sync.current_coordinator(coordinator)
+    queued = [c for c in list(coord.waiting.values()) if c.get("outcome") == "running"]
+    return queued + [
+        {**card, "outcome": "running"}
+        for card in _active_cards(coord)
+        if not card.get("ended") or card.get("outcome") == "running"
+    ]
+
+
+def _with_retries(cards: list[dict], at: dict) -> list[dict]:
+    if not at:
+        return cards
+    return [
+        {**c, "retry_at": t} if (t := at.get((c.get("instance") or "", c.get("episodeId")))) else c for c in cards
+    ]
+
+
+def _history_json(coord: JobCoordinator) -> bytes:
+    later = deferred_retries(coord)
+    at = {(e.get("sonarr") or "", e.get("episode")): e.get("at") for e in later}
+    if run_cards is not _RUN_CARDS_IMPL:
+        return json.dumps(_with_retries(run_cards(), at)).encode()
+
+    disk = cards_on_disk()
+    active = frozenset(coord.active_runs)
+    queued = copy.deepcopy(coord.queued_cards())
+    cached = coord._runs_response
+    if cached is not None and cached[0] is disk and cached[1:4] == (active, queued, at):
+        return cached[4]
+    cards = queued + _history_cards(disk, active)
+    body = json.dumps(_with_retries(cards, at)).encode()
+    coord._runs_response = (disk, active, queued, at, body)
+    return body
 
 
 async def runs(request):
     """The history's cards; ?live=1: only those going on (a series' page asks every few seconds)."""
     coord = _coordinator(request)
-    active_runs = coord.active_runs
-    waiting_map = coord.waiting
-    runs_dir = coord.runs_dir()
     with sonarr_sync.on_coordinator(coord):
-        if request.query.get("live") and run_cards is _RUN_CARDS_IMPL:
-            if not active_runs and not waiting_map:
-                return web.json_response([])
-            return web.json_response(await asyncio.to_thread(live_run_cards))
-        cards = await asyncio.to_thread(run_cards) if runs_dir.exists() or waiting_map or active_runs else []
-    if request.query.get("live"):
-        cards = [c for c in cards if c.get("outcome") == "running"]
-    elif cards and (later := await asyncio.to_thread(deferred_retries, coord)):  # Retry Later's time on its cards
-        at = {(e.get("sonarr") or "", e.get("episode")): e.get("at") for e in later}
-        cards = [
-            {**c, "retry_at": t} if (t := at.get((c.get("instance") or "", c.get("episodeId")))) else c for c in cards
-        ]
-    return web.json_response(cards)
+        if request.query.get("live"):
+            if run_cards is _RUN_CARDS_IMPL:
+                if not coord.active_runs and not coord.waiting:
+                    return web.json_response([])
+                return web.json_response(await asyncio.to_thread(live_run_cards))
+            cards = await asyncio.to_thread(run_cards)
+            return web.json_response([c for c in cards if c.get("outcome") == "running"])
+        return web.Response(body=await asyncio.to_thread(_history_json, coord), content_type="application/json")
 
 
 async def _stream_signed_in(request, coord: JobCoordinator | None, by_proxy: str) -> bool:
@@ -16548,18 +16606,8 @@ async def runs_live(request):
 
 
 def live_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
-    active = sonarr_sync.current_coordinator(coordinator)
-    runs_dir = active.runs_dir()
-    active_runs = active.active_runs
-    cards = []
-    for run_id in sorted(active_runs, reverse=True):
-        try:
-            parsed = json.loads((runs_dir / f"{run_id}.json").read_text())
-            if isinstance(parsed, dict):
-                cards.append({**parsed, "outcome": "running"})
-        except (OSError, ValueError):
-            continue  # being written: the next tick
-    return cards
+    coord = sonarr_sync.current_coordinator(coordinator)
+    return [{**card, "outcome": "running"} for card in _active_cards(coord)]
 
 
 class _LogStep(NamedTuple):

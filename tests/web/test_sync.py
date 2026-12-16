@@ -11165,6 +11165,7 @@ def test_history_cleanup_never_deletes_a_run_still_going(tmp_path, monkeypatch):
     for run_id in ids:
         (sync.RUNS_DIR / f"{run_id}.json").write_text("{}")
         (sync.RUNS_DIR / f"{run_id}.log").write_text("output")
+    (sync.RUNS_DIR / f"{ids[1]}.log.old").touch()
     monkeypatch.setattr(sync.EpisodeRun, "active", {ids[0]})
     sync.prune_runs()
     assert sorted(p.name for p in sync.RUNS_DIR.iterdir()) == sorted(
@@ -15056,3 +15057,50 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
     with pytest.raises(EngineError, match="upstream outage"):
         sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine)
     assert len(seen) == 1
+
+
+def test_follow_job_keeps_live_progress_between_durable_updates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from downstream.web import web
+
+    sync = load(tmp_path, monkeypatch)
+    run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual")
+    path = sync.RUNS_DIR / f"{run.id}.json"
+    clock = 0.0
+    monkeypatch.setattr(sync, "time", SimpleNamespace(monotonic=lambda: clock, sleep=lambda _: None))
+    fake = FakeEngine(services=SERVICES)
+    snapshots = []
+    writes = []
+    write = sync.write_atomic
+
+    def record(target, data, *args, **kwargs):
+        if target == path:
+            writes.append(json.loads(data)["live"].get("progress"))
+        return write(target, data, *args, **kwargs)
+
+    def poll(job_id, **kwargs):
+        nonlocal clock
+        tick = int(clock * 2)
+        if tick:
+            live, = web.live_cards(coordinator=run.coordinator)
+            assert live == web.live_run_cards(coordinator=run.coordinator)[0]
+            assert live["live"]["progress"] == tick - 1
+            assert live["tracks"][0]["progress"] == tick - 1
+            snapshots.append(json.loads(path.read_text())["live"]["progress"])
+        clock += 0.5
+        if tick == 13:
+            return {"status": "completed", "progress": 100, "output_files": ["file.mkv"]}
+        if tick == 11:
+            run.card["title"] = "Revised"
+        return {"status": "downloading", "progress": tick, "track_progress": [{"label": "Video", "progress": tick}]}
+
+    fake.on_call("jobs.get", poll)
+    monkeypatch.setattr(sync, "write_atomic", record)
+    assert sync.follow_job(fake.sync(), {}, run, poll=0.5, job_id="existing") == ["file.mkv"]
+    assert snapshots == [0] * 10 + [10, 11, 11]
+    assert writes == [None, 0, 10, 11, 100]
+    run.finish("downloaded")
+    assert json.loads(path.read_text())["outcome"] == "downloaded"
+    assert run.id not in run.coordinator.active_run_cards
+    assert not web.live_cards(coordinator=run.coordinator)
