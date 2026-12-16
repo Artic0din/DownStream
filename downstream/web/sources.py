@@ -42,6 +42,7 @@ SHARED_SERIES_KEYS: tuple[str, ...] = (
     "audio_accept",
     "audio_prefer",
     "subs_accept",
+    "season_ladders",
     "ladder",
     "skip_upgrades",
     "download_only",
@@ -225,6 +226,8 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
                 materialized["fallback_profiles"] = str(entry["fallback_profiles"])
             if entry.get("ladder"):
                 materialized["ladder"] = str(entry["ladder"])
+                if show.get("season_ladders"):
+                    materialized["_source_priority"] = str(entry["ladder"])
             for bypass_key in (
                 "_bypass_track_defaults",
                 "_bypass_generate_dv",
@@ -233,6 +236,8 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
             ):
                 if bypass_key in entry:
                     materialized[bypass_key] = bool(entry[bypass_key])
+            if "_before_manual" in entry:
+                materialized["_before_manual"] = entry["_before_manual"] or show.get("ladder", "")
             out.append(materialized)
         return out
 
@@ -416,11 +421,20 @@ def rank_candidates(
     fallback_order: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Return copies of ``candidates`` ordered best-first by quality, then service priority."""
-    return quality.rank_candidates(
+    scored = any(c.get("decision") for c in candidates)
+    if scored:
+        candidates = sorted(candidates, key=lambda c: c["service"])
+        fallback_order = ()
+    ranked = quality.rank_candidates(
         candidates,
         ladder=ladder,
         priority_fn=lambda svc: priority_rank(svc, show, config, fallback_order=fallback_order),
     )
+    if scored:
+        from .profiles import rank
+
+        ranked.sort(key=lambda c: rank(c.get("decision")))
+    return ranked
 
 
 def should_upgrade_candidate(

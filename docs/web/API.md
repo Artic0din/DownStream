@@ -94,7 +94,11 @@ for this download only, one or both:
 {"tvdbId": 361753, "episodes": ["S02E05"], "vcodec": "H.264", "quality": 1080}
 ```
 
-They take the place of the series' quality ladder (of the series, its service or Settings) for these episodes, queued
+With a [streaming profile](streaming-profiles.md), an explicit codec or height narrows the eligible tracks.
+The profile still checks compatibility, languages and minimum score. A remote server that cannot list tracks
+cannot verify a profile selection.
+
+With a traditional ladder, these choices take the place of the series' quality ladder (of the series, its service or Settings) for these episodes, queued
 ones included: a ladder of one step, that codec at that height in any range, is checked against the episode's tracks as
 a ladder is, its best track there downloaded (the best range and bitrate). The ladder's audio and subtitle order still
 applies, and a series without a ladder is checked the same way. When the service has no

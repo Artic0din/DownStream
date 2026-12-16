@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from downstream.web import eligibility, quality, sources
+from downstream.web import eligibility, options, profiles, quality, sources, sync
 
 TITLE_QUALIFIER = re.compile(r"\s*\((?:\d{4}|[A-Z]{2})\)\s*$")
 ACCESSIBLE_EDITION = re.compile(r"(?:^|[/_-])(?:auslan|audio[_-]descri(?:ption|bed))(?=[/._-]|$)")
@@ -945,6 +945,8 @@ def probe_service_availability(
                         ladder=ladder,
                         generate_dv=generate_dv,
                     )
+                    if season_quality and ("profile" in (ladder or {}) or (show or {}).get("season_ladders")):
+                        season_quality["sample_parts"] = profiles.sample_parts(parts)
             except Exception as err:
                 track_failed = True
                 if _is_auth_error(err):
@@ -996,6 +998,35 @@ def _season_sort_key(season_key: str) -> tuple[int, str]:
     return (int(season_key), season_key) if season_key.isdigit() else (999_999, season_key)
 
 
+def _season_estimate(
+    ladder: Mapping[str, Any] | None,
+    show: Mapping[str, Any] | None,
+    config: Mapping[str, Any] | None,
+    season: str,
+    tag: str,
+    evidence: Sequence[Mapping[str, Any]],
+) -> profiles.Decision | None:
+    page = next((src for src in sources.series_sources(show) if src["service"] == tag), {"service": tag})
+    if str(season).isdigit():
+        page = sync.season_page(page, int(season))
+    ladder = ladder or sync.ladder_of(page, dict(config or {}))
+    if not ladder or "profile" not in ladder:
+        return None
+    page = sync.profile_page(page, dict(ladder), dict(config or {}))
+    req = options.resolve_dl_params({}, tag, options.config_flag_layers(config, tag, page))
+    return profiles.select(ladder, tag, evidence, req, sync.profile_source(page, dict(config or {})))
+
+
+def _season_ladder(
+    ladder: Mapping[str, Any] | None, show: Mapping[str, Any] | None, config: Mapping[str, Any] | None, season: str
+) -> Mapping[str, Any] | None:
+    if override := ((show or {}).get("season_ladders") or {}).get(str(season)):
+        ladder = next((l for l in (config or {}).get("quality_ladders", ()) if l["name"] == override), None)
+    if ladder and "profile" in ladder and "_rules" not in ladder:
+        return profiles.resolve(dict(ladder), config or {})
+    return ladder
+
+
 def compute_season_winners(
     service_results: Sequence[Mapping[str, Any]],
     *,
@@ -1040,6 +1071,7 @@ def compute_season_winners(
 
     winners: dict[str, dict[str, Any]] = {}
     for season_key in all_seasons:
+        active = _season_ladder(ladder, show, config, season_key)
         candidates: list[dict[str, Any]] = []
         for row in eligible_rows:
             seasons_map = row.get("seasons")
@@ -1052,10 +1084,19 @@ def compute_season_winners(
             season_quality = season_info.get("quality")
             step, track, video_label = quality.evaluate_season_quality(
                 season_quality if isinstance(season_quality, Mapping) else None,
-                ladder=ladder,
+                ladder=active,
                 generate_dv=_gen_dv(tag),
             )
             audio_label = str(season_quality.get("audio") or "") if isinstance(season_quality, Mapping) else ""
+            estimate = None
+            if choice := _season_estimate(
+                active, show, config, season_key, tag, (season_quality or {}).get("sample_parts") or []
+            ):
+                if choice.reasons:
+                    continue
+                estimate = choice.public()
+                step, track = choice.tier, choice.parts[0]["video"]
+                video_label, audio_label = quality.track_label(track), quality.audio_label(choice.parts[0]["audio"])
             candidates.append(
                 {
                     "service": tag,
@@ -1067,6 +1108,7 @@ def compute_season_winners(
                     "step": step,
                     "ladder_step": step,
                     "track": track,
+                    **({"decision": estimate} if estimate else {}),
                 }
             )
         if not candidates:
@@ -1074,7 +1116,7 @@ def compute_season_winners(
 
         ranked = sources.rank_candidates(
             candidates,
-            ladder=ladder,
+            ladder=active,
             show=show,
             config=config,
         )
@@ -1111,7 +1153,8 @@ def compute_season_winners(
             "video": winner["video"],
             "audio": winner["audio"],
             "step": winner["step"],
-            "reason": reason,
+            "reason": "Season estimate" if winner.get("decision") else reason,
+            **({"estimate": winner["decision"]} if winner.get("decision") else {}),
             "alternatives": alternatives,
         }
 
@@ -1176,9 +1219,10 @@ def recompute_availability_view(
                     continue
                 season_quality = season_info.get("quality")
                 if isinstance(season_quality, Mapping):
+                    active = _season_ladder(ladder, show, config, season_key)
                     step, matched_track, _ = quality.evaluate_season_quality(
                         season_quality,
-                        ladder=ladder,
+                        ladder=active,
                         generate_dv=_gen_dv(tag),
                     )
                     updated_quality = {
@@ -1191,6 +1235,19 @@ def recompute_availability_view(
                         if step is not None and matched_track is not None
                         else "",
                     }
+                    updated_quality.pop("estimate", None)
+                    if choice := _season_estimate(
+                        active, show, config, season_key, tag, season_quality.get("sample_parts") or []
+                    ):
+                        part = choice.parts[0] if not choice.reasons else {}
+                        updated_quality.update(
+                            estimate=choice.public(),
+                            step=choice.tier if part else None,
+                            matched_track=part.get("video"),
+                            matched_video=quality.track_label(part.get("video")),
+                            video=quality.track_label(part.get("video")),
+                            audio=quality.audio_label(part.get("audio")),
+                        )
                     rebuilt_seasons[str(season_key)] = {**dict(season_info), "quality": updated_quality}
                 else:
                     rebuilt_seasons[str(season_key)] = dict(season_info)

@@ -10,7 +10,7 @@ from typing import Any
 
 import langcodes
 
-from downstream.web import quality, sources
+from downstream.web import profiles, quality, sources
 from downstream.web import sync as sonarr_sync
 
 _VIDEO_CODEC_DISPLAY: dict[str, str] = {
@@ -829,6 +829,33 @@ def compute_default_selection(
     chapters_only_blocked = bool(
         req.get("video_only") or req.get("audio_only") or req.get("subs_only")
     ) and not req.get("chapters_only")
+    if ladder and "profile" in ladder and show and config:
+        decision = profiles.select(
+            ladder, str(show.get("service")), raw_parts, req, sonarr_sync.profile_source(dict(show), dict(config))
+        )
+        part = decision.parts[0] if decision.parts and not decision.reasons else {}
+
+        def ids(rows: Sequence[Mapping[str, Any]], selected: Sequence[dict]) -> list[str]:
+            return [
+                row["id"]
+                for row in rows
+                if any(
+                    all(
+                        str(row.get(k) or "") == str(track.get(k) or "")
+                        for k in track.keys() & row.keys()
+                        if k not in ("width", "is_original", "hdr10_base", "hdr10plus")
+                    )
+                    for track in selected
+                )
+            ]
+
+        return {
+            "video": next(iter(ids(video, [part["video"]])), None) if part else None,
+            "audio": ids(audio, [part["audio"], *part["other_audio"]]) if part else [],
+            "subtitles": ids(subtitles, part.get("subtitles") or []),
+            "chapters": bool(chapters) and not req.get("no_chapters") and not chapters_only_blocked,
+            "estimate": decision.public(),
+        }
     default_video, video_range, video_max_kbps = _default_video_id(video, ladder, req, raw_parts)
     defaults: dict[str, Any] = {
         "video": default_video,

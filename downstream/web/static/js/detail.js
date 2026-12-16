@@ -2,7 +2,8 @@
 // 'setup' or 'episodes'.
 import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, redraw, save, say, sheet, skeleton, state, svc,
   turn, unmark, values, when } from 'app';
-import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
+import { ask } from './profile-preview.js';
+import { aired, amb, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, upcoming, weekday } from './series.js';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, syncExplicitEmpty } from './options.js';
 import { availLine, fullFile, qualityName, seasonPills, seriesAvailability, serviceLogo, serviceLogos, upgradeDescription } from './availability.js';
@@ -800,7 +801,7 @@ function detail(root, s, u, watch, onLeave) {
         return;
       }
       const btn = t.isConnected ? t : root.querySelector(`[data-redl="${id}"]`);
-      const options = { sonarr: where.sonarr, replace: true, service: up?.service, ...(fid ? { files: () => ({ [id]: fid }) } : {}) };
+      const options = { sonarr: where.sonarr, replace: true, service: up?.decision ? '' : up?.service, upgrade: !!up?.decision, ...(fid ? { files: () => ({ [id]: fid }) } : {}) };
       download([[[id], options]], btn, sent, refresh, root);
     }
     if (t?.dataset.dlSeason != null) {
@@ -1497,7 +1498,7 @@ function episodes(root, s, u, watch, onLeave) {
         return null;
       }
     }
-    return { up, disk, groups: Map.groupBy(sel.up, id => upgrades.get(id).service || '') };
+    return { up, disk, groups: Map.groupBy(sel.up, id => upgrades.get(id).decision ? null : upgrades.get(id).service || '') };
   }
   const upgrades = upgradesOf(root, s, answer => qt.setUpgrades(answer.items), onLeave);
   follow(watch, s, sent, (c, ended) => {
@@ -1639,7 +1640,8 @@ function episodes(root, s, u, watch, onLeave) {
       const files = await confirmSelection(sel);
       if (!files || !root.isConnected) return;
       const upAsks = [...files.groups]
-        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, files: () => Object.fromEntries(ids.map(id => [id, files.up[id]])), service }]);
+        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, service, upgrade: service === null,
+          files: selected => Object.fromEntries(selected.map(id => [id, files.up[id]])) }]);
       download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => files.disk }], ...upAsks], t, sent, refresh, root);
     }
   });
