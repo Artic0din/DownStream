@@ -126,7 +126,7 @@ let view;
 function tileState(s, mine) {
   const run = mine.find(running);
   if (mine.some(c => c.prompt)) return { flag: ['warn', 'ask', 'Question'] };
-  if (signs(s)) return { flag: ['bad auth', 'key', 'Needs Sign-In'] };
+  if (signs(s)) return { flag: ['signin', 'key', 'Needs Sign-In'] };
   if (S.health[s.tvdbId]) return { flag: ['bad', 'bang', 'Failing'] };
   if (held(s)) return { flag: ['warn', 'pause', 'Held'] };
   if (unmonitored(s)) return { flag: ['neutral', 'pause', 'Unmonitored'] };
@@ -138,12 +138,11 @@ function tileState(s, mine) {
 function tile(s, mine) {
   const u = S.config.series[s.tvdbId], st = u ? tileState(s, mine) : {}, r = release(s.tvdbId, s.nextAiring), n = u && !unmonitored(s) && s.missing;
   const sub = st.sub || (upcoming(r) ? soon(r) : u ? svc(u.service) : s.network || '');
-  const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', '), count = n ? `${n} missing` : '';
+  const name = [s.title, n && plural(n, 'missing episode', 'missing episodes'), st.flag?.[2], sub].filter(Boolean).join(', '), count = n ? `<span class="count">${n} missing</span>` : '';
   if (view === 'list') return `<a class="tile row" href="#/series/${s.tvdbId}">${mini(s)}<span class="t"><b class="ell">${esc(s.title)}</b>
-    <span class="sub ell">${esc(st.flag?.[2] || sub)}</span></span>${count && `<span class="count">${count}</span>`}</a>`;
+    <span class="sub ell">${esc(st.flag?.[2] || sub)}</span></span>${count}</a>`;
   return `<a class="tile" href="#/series/${s.tvdbId}">${s.poster ? `<div class="poster" aria-hidden="true">${img(s.poster)}`
-    : `<div class="poster type" style="--cw:${count.length};--hue:${s.tvdbId * 47}" aria-hidden="true"><span class="k">${esc([s.network, s.year].filter(Boolean)
-    .join(' · '))}</span><span class="pt">${esc(s.title)}</span>`}${count && `<span class="count">${count}</span>`}
+    : `<div class="poster type" style="--hue:${s.tvdbId * 47}" aria-hidden="true"><span class="k">${esc(s.year || '')}</span><span class="pt">${esc(s.title)}</span>`}${count}
     ${st.flag ? `<span class="flag ${st.flag[0]}">${ic(st.flag[1])}${st.flag[2]}</span>` : ''}
     ${st.line == null ? '' : `<span class="line"><i style="--p:${st.line}%"></i></span>`}</div>
     ${s.poster ? `<div class="name ell" aria-hidden="true">${esc(s.title)}</div>` : ''}<span class="sr">${esc(name)}</span>
