@@ -68,9 +68,18 @@ def test_ci_event_routing(github_ci, github_jobs):
         "schedule": [{"cron": "17 16 * * *"}],
         "workflow_dispatch": None,
     }
-    assert "${{ github.event_name }}" in github_ci["concurrency"]["group"]
+    assert github_ci["concurrency"]["group"] == "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
     assert github_ci["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
     assert "if" not in github_jobs["lint-and-security"]
+    security = github_jobs["lint-and-security"]["steps"]
+    assert any(
+        step.get("run")
+        == "uv run pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py "
+        "tests/test_backup_secret_redaction.py -q"
+        and "if" not in step
+        and not step.get("continue-on-error")
+        for step in security
+    )
     for name in ("test-unit", "test-playwright"):
         assert github_jobs[name]["if"] == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
 
@@ -82,7 +91,10 @@ def test_ci_event_routing(github_ci, github_jobs):
         "github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))"
     )
     steps = publish["steps"]
-    smoke_index = next(i for i, step in enumerate(steps) if "verify_container_runtime.py" in step.get("run", ""))
+    verify = "python3 tools/ci/verify_container_runtime.py downstream-ci:smoke --user 1026:100"
+    smoke_index = next(i for i, step in enumerate(steps) if step.get("run") == verify)
+    assert "if" not in steps[smoke_index]
+    assert not steps[smoke_index].get("continue-on-error")
     push_index = next(i for i, step in enumerate(steps) if "docker push " in step.get("run", ""))
     assert smoke_index < push_index
 

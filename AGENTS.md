@@ -6,6 +6,8 @@ Stan Android TV service discovery or device-pairing QR: read `docs/reference/sta
 
 ## Local checks
 
+Use this hook only in trusted clones. It runs code from the checkout with your local file permissions. Review unfamiliar changes in an isolated environment before pushing them.
+
 Install the hook once per clone from the repository root. If you already use a pre-push hook or a custom `core.hooksPath`, integrate `tools/ci/pre-push` there and pass it Git's original input.
 
 ```sh
@@ -14,7 +16,7 @@ hook=$(git rev-parse --git-path hooks/pre-push) &&
   cp -n tools/ci/pre-push "$hook"
 ```
 
-With the hook installed, `git push` runs the full suite automatically unless you only delete refs. Push from a clean checkout with every branch and tag you push pointing to `HEAD`. To run the suite directly, use `python3 tools/ci/check_local.py`.
+With the hook installed, `git push` runs the full suite automatically unless you only delete refs. Push from a clean checkout with every branch and tag you push pointing to `HEAD`. Leave the worktree untouched until the push finishes. To run the suite directly, use `python3 tools/ci/check_local.py`.
 
 ## Agent skills
 

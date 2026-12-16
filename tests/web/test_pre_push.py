@@ -97,13 +97,17 @@ def test_rejects_failed_or_stale_checks(tmp_path, script):
     assert git("ls-remote", "origin").stdout == ""
 
 
-def test_suite_does_not_inherit_the_pushing_repository(tmp_path):
+def test_suite_does_not_inherit_the_pushing_repository_or_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_PRIVATE_VALUE", "canary")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/test/agent")
     git = prepare_repo(
         tmp_path,
         """import os
 import subprocess
 local = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).splitlines()
 assert not set(local).intersection(os.environ)
+assert "TEST_PRIVATE_VALUE" not in os.environ
+assert "SSH_AUTH_SOCK" not in os.environ
 """,
     )
     git("--git-dir", str(tmp_path / "work/.git"), "--work-tree", str(tmp_path / "work"), "push", "origin", "main")

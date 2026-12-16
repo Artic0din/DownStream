@@ -32,9 +32,8 @@ def main():
 
     if tips:
         require_clean_head(tips)
-        env = os.environ.copy()
-        for key in git("rev-parse", "--local-env-vars").splitlines():
-            env.pop(key, None)
+        allowed = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME")
+        env = {key: os.environ[key] for key in allowed if key in os.environ}
         subprocess.run(["python3", "tools/ci/check_local.py"], env=env, check=True)
         require_clean_head(tips)
 

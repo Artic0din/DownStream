@@ -17,9 +17,7 @@ STATIC_CHECKS = (
     "uv run python tools/ci/check_zero_residue.py",
 )
 TEST_CHECKS = (
-    "uv run --group test pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py "
-    "tests/test_backup_secret_redaction.py tests/test_unified_in_process_runtime.py "
-    "tests/test_container_packaging.py -q",
+    "uv run --group test pytest -c pyproject.toml tests/test_unified_in_process_runtime.py tests/test_container_packaging.py -q",
     'uv run --group test pytest -c pyproject.toml tests/downloader -m "process" -q',
     "uv run --group test playwright install --only-shell chromium",
     "uv run --group test pytest -c pyproject.toml -p no:asyncio -p no:aiohttp -n 2 --dist loadfile "
@@ -48,6 +46,10 @@ def main() -> None:
         (wheel,) = Path(output).glob("downstream-*.whl")
         run("uv run python tools/ci/check_wheel_manifest.py", str(wheel))
         run("uv run python tools/ci/verify_wheel_runtime.py", str(wheel))
+    run(
+        "uv run --group test pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py "
+        "tests/test_backup_secret_redaction.py -q"
+    )
     with TemporaryDirectory(prefix="downstream-baselines-") as output:
         directories = ("tests/downloader", "tests/web", "tests/services")
         unit_runs = (
