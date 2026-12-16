@@ -398,10 +398,26 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
         return state
 
     changed(page, "state", only_there)
+    replace(
+        page,
+        "probe/900001",
+        body=json.dumps(
+            {
+                "titles": [{"key": "S01E01"}],
+                "checked": NOW.isoformat(),
+                "available": {"1001": {"source": "DSNP"}},
+                "qualities": {"1": {"service": "DSNP", "video": "2160p HEVC DV"}},
+            }
+        ),
+    )
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("button", name="Download 2 Episodes")).to_be_visible()
+    expect(on_screen(page, "Not checked yet")).to_be_visible()
+    expect(page.locator(".hero .service-logo")).to_have_count(0)
     page.get_by_role("button", name="Check Episodes", exact=True).click()  # its ladder offers Check for Upgrades too
     expect(on_screen(page, re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
+    expect(page.locator(".hero .acts").get_by_role("img", name="Apple TV+")).to_be_visible()
+    assert "900001" not in server.web.read_json(server.web.SERVICE_LISTS, {})
     page.get_by_role("button", name="Download Harbor Lights S01E04").click()
     wait_until(
         lambda: any(c.get("instance") == "sonarr-4k" for c in server.web.live_run_cards()),
@@ -1744,7 +1760,7 @@ def test_an_episode_aired_but_not_out_yet_is_next_not_missing(downstream, tmp_pa
     expect(missing).not_to_contain_text("Episode 5")
 
 
-def test_series_detail_and_episodes_show_available_quality_and_unavailable_before_download(downstream, tmp_path, page):
+def test_series_and_episodes_separate_service_samples_from_disk_and_omit_negative_labels(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     aired_s2 = (NOW - timedelta(days=2)).isoformat().replace("+00:00", "Z")
     server.sonarr.added.append(
@@ -1769,7 +1785,7 @@ def test_series_detail_and_episodes_show_available_quality_and_unavailable_befor
             "available": {str(1000 + n): {"service": f"S01E0{n}"} for n in range(1, 5)},
             "titles": [{"key": f"S01E0{n}"} for n in range(1, 5)],
         },
-        qualities={"1": {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}},
+        qualities={"1": {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}, "2": {"video": "720p AVC SDR"}},
     )
     changed(
         page,
@@ -1781,37 +1797,48 @@ def test_series_detail_and_episodes_show_available_quality_and_unavailable_befor
     )
     page.goto(f"{server.url}/#/series/900001")
     missing_sec = page.locator('[data-k="missing"]')
-    expect(missing_sec).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos")
-    expect(missing_sec).to_contain_text("Not on Apple TV+")
+    expect(missing_sec.locator(".qavail")).to_have_text(["2160p", "2160p"])
+    expect(missing_sec).not_to_contain_text("Not on")
+    expect(missing_sec.get_by_role("img", name="Apple TV+").first).to_have_accessible_description(
+        re.compile("Season sample.*2160p H.265 Dolby Vision")
+    )
 
     s1_btn = page.get_by_role("button", name=re.compile(r"^Season 1"))
     s2_btn = page.get_by_role("button", name=re.compile(r"^Season 2"))
-    expect(s1_btn).to_contain_text("2160p HEVC DV · EC3 5.1 Atmos")
-    expect(s2_btn).to_contain_text("Not on Apple TV+")
+    pills = ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
+    expect(s1_btn.locator(".qpill")).to_have_text(pills)
+    expect(s2_btn).not_to_contain_text("Not on")
+    expect(s2_btn.locator(".service-logo")).to_have_count(0)
 
     s1_btn.click()
     s1_panel = page.locator('[data-season-panel="1"]')
-    expect(s1_panel).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos")
+    expect(s1_panel.locator(".qavail")).to_have_text(["2160p"] * 4)
+    expect(s1_panel.locator(".qmeta").first).to_contain_text("On disk")
+    expect(s1_panel.locator(".offer .service-logo").first).to_have_accessible_description(
+        re.compile("Higher resolution than on disk")
+    )
     s1_panel.get_by_role("button", name="Redownload Harbor Lights S01E01").click()
     confirm = page.get_by_role("alertdialog", name="Replace S01E01?")
     expect(confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
     expect(confirm).to_contain_text("On disk: 720p · H.264 · 1.2 GB")
-    expect(confirm).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos.")
+    expect(confirm).to_contain_text("Apple TV+ 2160p (season sample)")
     confirm.get_by_role("button", name="Cancel").click()
     expect(page.get_by_role("alertdialog")).to_have_count(0)
     assert_accessible(page)
 
     page.goto(f"{server.url}/#/series/900001/episodes")
-    expect(page.locator('[data-sq="1"]')).to_contain_text("2160p HEVC DV · EC3 5.1 Atmos")
-    expect(page.locator('[data-sq="2"]')).to_contain_text("Not on Apple TV+")
-    expect(page.locator('[data-ep="1003"]')).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos")
-    expect(page.locator('[data-ep="1021"]')).to_contain_text("Not on Apple TV+")
+    expect(page.locator('[data-sq="1"] .qpill')).to_have_text(
+        ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
+    )
+    expect(page.locator('[data-sq="2"]')).to_be_empty()
+    expect(page.locator('[data-ep="1003"] .qavail')).to_have_text("2160p")
+    expect(page.locator('[data-ep="1021"] .qavail')).to_have_count(0)
     page.locator('.tick[data-kind="disk"][value="1001"]').check()
     page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode").click()
     ep_confirm = page.get_by_role("alertdialog", name="Replace 1 Episode?")
     expect(ep_confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
     expect(ep_confirm).to_contain_text("On disk: 720p · H.264 · 1.2 GB")
-    expect(ep_confirm).to_contain_text("Available on Apple TV+: 2160p HEVC DV · EC3 5.1 Atmos.")
+    expect(ep_confirm).to_contain_text("Apple TV+ 2160p (season sample)")
     ep_confirm.get_by_role("button", name="Cancel").click()
     expect(page.get_by_role("alertdialog")).to_have_count(0)
     assert_accessible(page)
@@ -1832,18 +1859,21 @@ def test_check_episodes_preserves_cached_qualities_then_updates_with_fresh_probe
     q_routes = held(page, "probe/qualities")
     page.goto(f"{server.url}/#/series/900001")
     s1_btn = page.get_by_role("button", name=re.compile(r"^Season 1"))
-    expect(s1_btn).to_contain_text("720p AVC SDR · AAC 2.0")
+    expect(s1_btn.locator(".qpill")).to_have_text(["720p", "H.264", "SDR", "AAC", "2.0"])
 
+    stan = {"service": "STAN", "status": "found", "seasons": {"1": {"episode_numbers": [1]}}}
+    replace(page, "series/900001/availability", body=json.dumps({"services": [stan]}))
     with page.expect_response(re.compile(r"/api/probe$")):
         page.get_by_role("button", name="Check Episodes").click()
+    expect(s1_btn.locator('img[src="/services/STAN.png"]')).to_have_count(1)
     until(page, lambda: bool(q_routes))
     # Existing quality stays visible while refreshed quality is in flight.
-    expect(s1_btn).to_contain_text("720p AVC SDR · AAC 2.0")
-    expect(page.locator('[data-k="missing"]')).to_contain_text("Available on Apple TV+: 720p AVC SDR · AAC 2.0")
+    expect(s1_btn.locator(".qpill")).to_have_text(["720p", "H.264", "SDR", "AAC", "2.0"])
+    expect(page.locator('[data-k="missing"] .qavail').first).to_have_text("720p")
 
     q_routes.pop(0).continue_()
-    expect(s1_btn).to_contain_text("1080p AVC SDR")
-    expect(page.locator('[data-k="missing"]')).to_contain_text("Available on Apple TV+: 1080p AVC SDR")
+    expect(s1_btn.locator(".qpill").first).to_have_text("1080p")
+    expect(page.locator('[data-k="missing"] .qavail').first).to_have_text("1080p")
 
 
 def test_opening_series_with_unprobed_season_autofills_quality_once(downstream, tmp_path, page):
@@ -1860,12 +1890,12 @@ def test_opening_series_with_unprobed_season_autofills_quality_once(downstream, 
     asked = []
     page.on("request", lambda r: r.url.endswith("/api/probe/qualities") and asked.append(r.post_data_json))
     page.goto(f"{server.url}/#/series/900001")
-    expect(page.get_by_role("button", name=re.compile(r"^Season 1"))).to_contain_text("1080p AVC SDR")
-    expect(page.locator('[data-k="missing"]')).to_contain_text("Available on Apple TV+: 1080p AVC SDR")
+    expect(page.get_by_role("button", name=re.compile(r"^Season 1")).locator(".qpill").first).to_have_text("1080p")
+    expect(page.locator('[data-k="missing"] .qavail').first).to_have_text("1080p")
     assert len(asked) == 1 and asked[0]["seasons"] == [1]
 
     page.reload()
-    expect(page.get_by_role("button", name=re.compile(r"^Season 1"))).to_contain_text("1080p AVC SDR")
+    expect(page.get_by_role("button", name=re.compile(r"^Season 1")).locator(".qpill").first).to_have_text("1080p")
     page.wait_for_timeout(300)
     assert len(asked) == 1
 
@@ -1874,7 +1904,10 @@ def test_episodes_screen_preserves_selection_when_quality_arrives_and_skips_fail
     downstream, tmp_path, page
 ):
     config = configured(tmp_path)
-    config["series"][900001]["season_pages"] = {"2": {"service": "ATVP", "url": "https://tv.apple.com/s2"}}
+    config["series"][900001]["season_pages"] = {
+        "1": {"service": "DSNP", "url": "https://www.disneyplus.com/s1"},
+        "2": {"service": "ATVP", "url": "https://tv.apple.com/s2"},
+    }
     server = signed_in(downstream, tmp_path, page, config)
     s2_ep = {
         "id": 1021,
@@ -1896,13 +1929,114 @@ def test_episodes_screen_preserves_selection_when_quality_arrives_and_skips_fail
     expect(box).to_be_checked()
     q_routes.pop(0).fulfill(
         json={
-            "qualities": {"1": {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}},
+            "qualities": {
+                "1": {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"},
+                "2": {"video": "1080p AVC"},
+            },
             "qualities_checked": NOW.isoformat(),
-            "available": {str(1000 + n): {"service": f"S01E0{n}"} for n in range(1, 5)},
-            "pages": {},  # season 2's page failed (no count entry) -> never labelled "Not on Apple TV+"
+            "available": {"1001": {"service": "S01E01"}, "1021": {"service": "S02E01"}},
+            "pages": {"1": {"count": 4}, "2": {"error": "offline"}},
         }
     )
-    expect(page.locator('[data-sq="1"]')).to_contain_text("2160p HEVC DV · EC3 5.1 Atmos")
+    expect(page.locator('[data-sq="1"] .qpill')).to_have_text(
+        ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
+    )
+    expect(page.locator('[data-ep="1001"]').get_by_role("img", name="Disney+")).to_be_visible()
+    expect(page.locator('[data-ep="1002"] .qavail')).to_have_count(0)
     expect(box).to_be_checked()
-    expect(page.locator('[data-sq="2"]')).not_to_contain_text("Not on Apple TV+")
-    expect(page.locator('[data-ep="1021"]')).not_to_contain_text("Not on Apple TV+")
+    expect(page.locator('[data-sq="2"]')).to_be_empty()
+    expect(page.locator('[data-ep="1021"] .qavail')).to_have_count(0)
+
+
+def test_service_logos_follow_episode_ids_and_exact_coverage_across_series_views(downstream, tmp_path, screen):
+    server = signed_in(downstream, tmp_path, screen)
+    listing = {
+        "titles": [{"key": "S01E03"}],
+        "checked": NOW.isoformat(),
+        "available": {"1001": {"source": "ATVP"}, "1003": {"source": "ATVP"}},
+        "sources": {
+            "ATVP": {
+                "service": "ATVP",
+                "untrusted": True,
+                "available": {
+                    "1001": {"service": "S02E01"},
+                    "1002": {"service": "S02E02", "match": "title"},
+                    "1003": {"service": "S02E03", "match": "title", "same": True},
+                },
+            },
+            "DSNP:first": {"service": "DSNP", "available": {"1003": {}}},
+            "DSNP:second": {"service": "DSNP", "available": {"1003": {}}},
+            "CONFLICT": {"available": {"1002": {}}, "number_conflicts": [1002]},
+            "BAD": {"service": "BAD", "available": {"1002": {}}, "untrusted": True},
+            "ERROR": {"service": "ERROR", "available": {"1002": {}}, "error": "offline"},
+        },
+        "qualities": {
+            "1": {
+                "service": "DSNP",
+                "video": "2160p HEVC DV",
+                "by_service": {"ATVP": {"video": "1080p AVC SDR"}, "DSNP": {"video": "2160p HEVC DV"}},
+            }
+        },
+        "elsewhere": {
+            "1": {"service": "NF", "count": 1, "episode_titles": {"NF": ["Episode 1"], "BINGE": ["Episode 1"]}}
+        },
+    }
+    replace(screen, "probe/900001", body=json.dumps(listing))
+    found = {
+        "services": [
+            {
+                "service": "STAN",
+                "status": "found",
+                "seasons": {
+                    "1": {
+                        "episodes": 3,
+                        "episode_titles": ["Episode 1", "Episode 4", "Episode 3"],
+                        "sample_episode": "S01E04",
+                        "quality": {"height": 720},
+                    }
+                },
+            },
+            {
+                "service": "BINGE",
+                "status": "found",
+                "seasons": {"1": {"episodes": 4, "episode_numbers": [2], "episode_titles": ["Episode 2", "Episode 2"]}},
+            },
+            {"service": "HIDDEN", "status": "needs_auth", "seasons": {"1": {"episode_numbers": [2]}}},
+        ]
+    }
+    replace(screen, r"series/900001/availability\?cached=1", body=json.dumps(found))
+    actions = []
+    screen.on("request", lambda r: actions.append(r.url) if r.method == "POST" or "refresh=" in r.url else None)
+    screen.goto(f"{server.url}/#/series/900001")
+    head = screen.locator('[data-season-toggle="1"]')
+    expect(screen.locator(".hero .acts .service-logo")).to_have_count(5)
+    expect(head.locator(".trail .service-logo")).to_have_count(5)
+    expect(head.locator(".season-quality")).to_have_attribute("title", "Season sample from Disney+")
+    head.click()
+    expect(screen.locator(".s-panel .ep").first.locator('.offer:has(img[src="/services/ATVP.png"])')).to_have_text(
+        "1080p"
+    )
+    expect(screen.locator(".s-panel .ep").first.locator('img[src="/services/NF.png"]')).to_have_count(1)
+    expect(screen.locator(".s-panel .ep").first.locator('img[src="/services/BINGE.png"]')).to_have_count(1)
+    for row in (
+        screen.locator("[data-season-panel] .ep").filter(has_text="Episode 3"),
+        screen.locator('[data-k="missing"] .ep').filter(has_text="Episode 3"),
+    ):
+        expect(row.locator(".qavail .service-logo")).to_have_count(3)
+        for tag, resolution in (("ATVP", "1080p"), ("DSNP", "2160p"), ("STAN", "720p")):
+            expect(row.locator(f'.offer:has(img[src="/services/{tag}.png"])')).to_have_text(resolution)
+        expect(row.locator(".qavail")).not_to_contain_text("AVC")
+    expect(screen.get_by_role("button", name="Redownload Harbor Lights S01E01")).to_be_visible()
+    expect(screen.locator("[data-season-panel] .ep").filter(has_text="Episode 2").locator(".qavail")).to_have_count(0)
+    assert_accessible(screen)
+    screen.get_by_role("link", name="All Episodes").click()
+    expect(screen.locator('[data-ep="1003"] .qavail .service-logo')).to_have_count(3)
+    expect(screen.locator(".ep-sec-head .service-logo")).to_have_count(5)
+    expect(screen.locator('[data-ep="1004"] .qavail')).to_have_text("720p")
+    expect(screen.locator('[data-ep="1004"] .service-logo')).to_have_accessible_description(re.compile("S01E04"))
+    screen.get_by_role("button", name="Available 3").click()
+    expect(screen.locator('[data-ep="1002"]')).to_be_hidden()
+    expect(screen.locator('[data-ep="1004"]')).to_be_visible()
+    assert not actions
+    screen.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
+    assert_accessible(screen)

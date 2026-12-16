@@ -66,7 +66,7 @@ def test_upgrades_check_then_download_replacing_the_file(downstream, tmp_path, s
     assert_accessible(screen)
     screen.get_by_role("button", name="Check for Upgrades").click()
     expect(pick(screen, "Episode 1")).to_be_visible(timeout=SLOW)
-    expect(on_screen(screen, "720p AVC SDR → 1080p AVC SDR")).to_have_count(2)
+    expect(on_screen(screen, "Upgrade to 1080p")).to_have_count(2)
     expect(on_screen(screen, re.compile(r"^Checked "))).to_be_visible()
     expect(on_screen(screen, "2 Episodes · 1080p")).to_be_visible()
     expect(screen.get_by_role("button", name="Download")).to_be_disabled()

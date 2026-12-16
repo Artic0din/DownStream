@@ -161,9 +161,9 @@ def test_availability_loads_lists_services_refreshes_and_recovers_from_errors(do
 
     avail = avail_region(screen)
     expect(avail.get_by_role("button", name="Add Stan")).to_be_visible()
-    expect(avail.get_by_text("Seasons 1–6 · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_text("Seasons 1–6 · 2160p H.265 Dolby Vision")).to_be_visible()
     expect(avail.get_by_text("Purchase")).to_be_visible()
-    expect(avail.get_by_text("Seasons 1–7 · 1080p AVC SDR")).to_be_visible()
+    expect(avail.get_by_text("Seasons 1–7 · 1080p H.264 SDR")).to_be_visible()
     assert_accessible(screen)
 
     with screen.expect_request(re.compile(r"/api/series/900002/availability\?refresh=1")):
@@ -230,10 +230,10 @@ def test_multi_service_setup_live_season_plan_reorder_and_detail_pills(downstrea
 
     # Initial Season Plan reflects Ryan's FBI scenario: Stan 4K beats 1080p, ATVP > PMTP > Binge on 1080p
     plan = plan_region(screen)
-    expect(plan.get_by_text("Seasons 1–6: Stan · 2160p HEVC DV")).to_be_visible()
-    expect(plan.get_by_text("Season 7: Apple TV+ · 1080p AVC SDR")).to_be_visible()
-    expect(plan.get_by_text("Season 8: Paramount+ · 1080p AVC SDR")).to_be_visible()
-    expect(plan.get_by_text("Season 9: Binge · 1080p AVC SDR")).to_be_visible()
+    expect(plan.get_by_text("Seasons 1–6: Stan · 2160p H.265 Dolby Vision")).to_be_visible()
+    expect(plan.get_by_text("Season 7: Apple TV+ · 1080p H.264 SDR")).to_be_visible()
+    expect(plan.get_by_text("Season 8: Paramount+ · 1080p H.264 SDR")).to_be_visible()
+    expect(plan.get_by_text("Season 9: Binge · 1080p H.264 SDR")).to_be_visible()
 
     # Attach Stan, Apple TV+, Paramount+, and Binge
     avail.get_by_role("button", name="Add Stan").click()
@@ -253,9 +253,9 @@ def test_multi_service_setup_live_season_plan_reorder_and_detail_pills(downstrea
     # Reorder Paramount+ above Apple TV+: triggers cached ?priority=... preview and updates Season 7 live
     with screen.expect_request(re.compile(r"/api/series/900002/availability\?priority=PMTP%2CATVP%2CBINGE%2CSTAN")):
         prio.get_by_role("button", name="Move Paramount+ Up").click()
-    expect(plan.get_by_text("Seasons 1–6: Stan · 2160p HEVC DV")).to_be_visible()
-    expect(plan.get_by_text("Seasons 7–8: Paramount+ · 1080p AVC SDR")).to_be_visible()
-    expect(plan.get_by_text("Season 9: Binge · 1080p AVC SDR")).to_be_visible()
+    expect(plan.get_by_text("Seasons 1–6: Stan · 2160p H.265 Dolby Vision")).to_be_visible()
+    expect(plan.get_by_text("Seasons 7–8: Paramount+ · 1080p H.264 SDR")).to_be_visible()
+    expect(plan.get_by_text("Season 9: Binge · 1080p H.264 SDR")).to_be_visible()
     expect(prio.get_by_role("button", name="Use Default Order")).to_be_visible()
 
     # Save multi-service configuration and confirm Series Detail shows Services + winning service quality pills
@@ -271,9 +271,14 @@ def test_multi_service_setup_live_season_plan_reorder_and_detail_pills(downstrea
     expect(svc_link).to_contain_text("4 services")
 
     # Wait for automatic post-save multi-service probe to populate season quality pills
-    expect(screen.locator(".s-head", has_text="Season 1")).to_contain_text("Stan · 2160p HEVC DV", timeout=10_000)
-    expect(screen.locator(".s-head", has_text="Season 7")).to_contain_text("Paramount+ · 1080p AVC SDR")
-    expect(screen.locator(".s-head", has_text="Season 9")).to_contain_text("Binge · 1080p AVC SDR")
+    for n, name, video in (
+        (1, "Stan", ["2160p", "H.265", "Dolby Vision"]),
+        (7, "Paramount+", ["1080p", "H.264", "SDR"]),
+        (9, "Binge", ["1080p", "H.264", "SDR"]),
+    ):
+        head = screen.locator(f'[data-season-toggle="{n}"]')
+        expect(head.locator(".trail").get_by_role("img", name=name)).to_be_visible(timeout=10_000)
+        expect(head.locator(".qpill")).to_contain_text(video, timeout=10_000)
     assert_accessible(screen)
 
     # Per-series Upgrade for Higher-Priority Service override in Series Settings sheet
@@ -381,8 +386,8 @@ def test_upgrades_shows_target_service_and_targets_each_winning_service(downstre
     )
 
     screen.goto(f"{server.url}/#/downloads/upgrades")
-    expect(on_screen(screen, "1080p AVC SDR → 2160p HEVC DV · Stan")).to_be_visible()
-    expect(on_screen(screen, "Binge → Apple TV+ (1080p AVC SDR)")).to_be_visible()
+    expect(on_screen(screen, "Upgrade to 2160p on Stan")).to_be_visible()
+    expect(on_screen(screen, "Switch to Apple TV+")).to_be_visible()
     assert_accessible(screen)
 
     screen.get_by_role("button", name="Select All of Harbor Lights").click()
@@ -806,22 +811,22 @@ def test_availability_single_service_retry_and_refresh_updates_row_and_plan(down
     held_stan[0].fulfill(json=after_retry_stan)
 
     expect(avail.get_by_role("button", name="Add Stan")).to_be_visible()
-    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
-    expect(plan_region(screen).get_by_text("Season 1: Stan · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p H.265 Dolby Vision")).to_be_visible()
+    expect(plan_region(screen).get_by_text("Season 1: Stan · 2160p H.265 Dolby Vision")).to_be_visible()
     assert_accessible(screen)
 
     # 2. Refresh on needs_auth row sends ?service=PMTP and promotes row to found + updates Season Plan.
     with screen.expect_request(re.compile(r"/api/series/900002/availability\?service=PMTP$")):
         avail.get_by_role("button", name="Refresh Paramount+").click()
     expect(avail.get_by_role("button", name="Add Paramount+")).to_be_visible()
-    expect(plan_region(screen).get_by_text("Season 2: Paramount+ · 1080p AVC SDR")).to_be_visible()
+    expect(plan_region(screen).get_by_text("Season 2: Paramount+ · 1080p H.264 SDR")).to_be_visible()
     assert_accessible(screen)
 
     # 3. Refresh on found row sends ?service=ATVP and updates row + Season Plan cleanly.
     with screen.expect_request(re.compile(r"/api/series/900002/availability\?service=ATVP$")):
         avail.get_by_role("button", name="Refresh Apple TV+").click()
-    expect(avail.get_by_text("Seasons 1–2 · 1080p AVC SDR")).to_be_visible()
-    expect(plan_region(screen).get_by_text("Season 2: Apple TV+ · 1080p AVC SDR")).to_be_visible()
+    expect(avail.get_by_text("Seasons 1–2 · 1080p H.264 SDR")).to_be_visible()
+    expect(plan_region(screen).get_by_text("Season 2: Apple TV+ · 1080p H.264 SDR")).to_be_visible()
     assert_accessible(screen)
 
     assert any(url.endswith("/api/series/900002/availability?service=STAN") for url in seen_urls)
@@ -961,20 +966,20 @@ def test_availability_row_refresh_serializes_concurrent_clicks_and_surfaces_inli
 
     with screen.expect_request(re.compile(r"/api/series/900002/availability\?service=ATVP")):
         held_stan[0].fulfill(json=after_stan)
-    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p H.265 Dolby Vision")).to_be_visible()
     assert len(held_atvp) == 1
     with screen.expect_request(re.compile(r"/api/series/900002/availability\?priority=STAN%2CATVP$")):
         held_atvp[0].fulfill(json=after_both)
 
-    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
-    expect(avail.get_by_text("Seasons 1–2 · 1080p AVC SDR")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p H.265 Dolby Vision")).to_be_visible()
+    expect(avail.get_by_text("Seasons 1–2 · 1080p H.264 SDR")).to_be_visible()
     assert_accessible(screen)
 
     # A failed row refresh (HTTP 502) displays the error inline on the retained row and keeps Refresh enabled.
     fail_stan["mode"] = "http502"
     avail.get_by_role("button", name="Refresh Stan").click()
     expect(avail.get_by_text("Stan probe timed out")).to_be_visible()
-    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p H.265 Dolby Vision")).to_be_visible()
     expect(avail.get_by_role("button", name="Refresh Stan")).to_be_enabled()
     assert_accessible(screen)
 
@@ -982,7 +987,7 @@ def test_availability_row_refresh_serializes_concurrent_clicks_and_surfaces_inli
     fail_stan["mode"] = "row_error"
     avail.get_by_role("button", name="Refresh Stan").click()
     expect(avail.get_by_text("Provider 503 on Stan")).to_be_visible()
-    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p H.265 Dolby Vision")).to_be_visible()
     expect(avail.get_by_role("button", name="Refresh Stan")).to_be_enabled()
     assert_accessible(screen)
 
@@ -999,5 +1004,5 @@ def test_availability_row_refresh_serializes_concurrent_clicks_and_surfaces_inli
     )
     avail.get_by_role("button", name="Refresh", exact=True).click()
     expect(avail.get_by_text("Full refresh timeout on Stan")).to_be_visible()
-    expect(avail.get_by_text("Season 1 · 2160p HEVC DV")).to_be_visible()
+    expect(avail.get_by_text("Season 1 · 2160p H.265 Dolby Vision")).to_be_visible()
     assert_accessible(screen)

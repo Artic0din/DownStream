@@ -5,6 +5,7 @@ import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph,
 import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, upcoming, weekday } from './series.js';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
+import { availLine, qualityName, seasonPills, seriesAvailability, serviceLogo, serviceLogos, upgradeDescription } from './availability.js';
 import { formatEpisodeSpans, openTrackPicker, parseRangeExpr } from './tracks.js';
 
 // Out: aired and its release time gone (aired 07:00 but out 09:30 is still next, not missing)
@@ -50,7 +51,7 @@ const still = (e, s) => e.still ? `<div class="thumb">${img(e.still)}</div>` : s
   : `<div class="thumb none" aria-hidden="true">${ic('series')}</div>`;
 const epMeta = e => `${esc(e.combined || code(e))}${e.airDateUtc ? ` · ${day(e.airDateUtc)}` : ''}${e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : ''}`;
 function fullFile(f) {
-  if (!f) return 'On disk';
+  if (!f) return '';
   const hdr = f.track?.range && f.track.range !== 'SDR' ? f.track.range : '';
   const br = f.videoBitrate || f.averageBitrate;
   const mbps = br ? `${(br / 1e6).toFixed(1)} Mbps` : '';
@@ -58,37 +59,21 @@ function fullFile(f) {
   const al = f.audioLanguages?.length ? f.audioLanguages.join('/') : '';
   const sl = f.subtitles?.length ? `Subs: ${f.subtitles.slice(0, 3).join('/')}` : '';
   const gb = f.size ? `${(f.size / 1e9).toFixed(1)} GB` : '';
-  const parts = [f.height && `${f.height}p`, f.video, hdr, mbps, aud, al, sl, gb, f.releaseGroup].filter(Boolean);
-  return parts.length ? parts.join(' · ') : 'On disk';
+  const parts = [f.height && `${f.height}p`, qualityName(f.video), qualityName(hdr), mbps, qualityName(aud), al, sl, gb, f.releaseGroup].filter(Boolean);
+  return parts.join(' · ');
 }
 function effectiveOrder(list, prio = []) {
   const order = prio?.length ? prio : S.config.settings.service_priority || [];
   const rank = tag => { const i = order.indexOf(tag); return i >= 0 ? i : order.length; };
   return [...list].sort((a, b) => rank(a.service) - rank(b.service));
 }
-const qualText = q => [q?.video, q?.audio].filter(Boolean).join(' · ');
-const seasonSvc = (u, n) => svc(u.season_pages?.[String(n)]?.service || u.service);
-const pageFailed = (probe, u, n) => Boolean(u.season_pages?.[String(n)]?.url) && !(probe?.pages?.[String(n)] && 'count' in probe.pages[String(n)]);
-const availLine = av => av.text ? `<div class="qavail ${av.kind}">${esc(av.text)}</div>` : '';
-function epAvail(probe, e, u, checking, trusty) {
-  if (!probe) return { kind: 'none', text: '' };
-  const n = e.seasonNumber, qObj = probe.qualities?.[String(n)], svcName = qObj?.service ? svc(qObj.service) : seasonSvc(u, n), q = qualText(qObj);
-  const listed = String(e.id) in (probe.available || {}), failedPage = pageFailed(probe, u, n);
-  if (failedPage) return { kind: 'none', text: '' };
-  if (trusty && !listed) return aired(e) ? { kind: 'unavailable', text: `Not on ${svcName}` } : { kind: 'none', text: '' };
-  if (q && (listed || !trusty)) return { kind: 'known', text: `Available on ${svcName}: ${q}` };
-  return checking.has(n) && (listed || !trusty) ? { kind: 'checking', text: 'Checking quality…' } : { kind: 'none', text: '' };
+function onDisk(e, hasPill = false) {
+  const details = fullFile(e.file);
+  if (!e.hasFile || hasPill && !details) return '';
+  return `<span class="qmeta"><strong>On disk</strong>${details ? ` · ${esc(details)}` : ''}</span>`;
 }
-function seasonBadge(probe, n, list, u, checking, trusty) {
-  if (!probe || n <= 0) return '';
-  const listed = list.some(e => String(e.id) in (probe.available || {})), qObj = probe.qualities?.[String(n)];
-  const q = [qObj?.service && svc(qObj.service), qualText(qObj)].filter(Boolean).join(' · ');
-  if (pageFailed(probe, u, n)) return '';
-  if (q && (listed || !trusty)) return `<span class="qpill">${esc(q)}</span>`;
-  if (checking.has(n) && (listed || !trusty)) return '<span class="qpill muted" aria-hidden="true">Checking quality…</span>';
-  if (trusty && list.some(aired) && !listed) return `<span class="qpill muted">Not on ${esc(seasonSvc(u, n))}</span>`;
-  return '';
-}
+const sameUpgrade = (a, b) => !b?.running && a?.service === b?.service && a?.better === b?.better && a?.episodeFileId === b?.episodeFileId;
+const upgradeLabel = (up, u, e) => upgradeDescription(up, u.season_pages?.[e.seasonNumber]?.service || u.service);
 function missingQualSeasons(probe, eps, trusty) {
   if (!probe) return [];
   const quals = probe.qualities || {}, avail = probe.available || {};
@@ -97,15 +82,28 @@ function missingQualSeasons(probe, eps, trusty) {
     : new Set((probe.titles || []).map(t => t.page ?? +t.key?.match(/^S(\d+)/)?.[1]).filter(n => n > 0));
   return [...nums].filter(n => !(String(n) in quals)).sort((a, b) => a - b);
 }
-function qualityTracker(root, s, u, where, getProbe, setProbe, getEps, onChange, { probeIfMissing = false } = {}) {
+function qualityTracker(root, s, u, where, getEps, onChange, { probeIfMissing = false } = {}) {
   const checking = new Set();
   let seq = 0, autoDone = false, probeLoaded = false;
-  const trusty = () => Boolean(getProbe()?.available) && (!where.sonarr || !!getProbe()?._fresh);
+  let probe = null, cached = null, upgrades = [], listing;
+  const rebuild = () => { listing = seriesAvailability(u, getEps(), probe, cached, upgrades); };
+  const update = () => { rebuild(); if (getEps()) onChange(); };
+  rebuild();
+  let lookup = 0;
+  const loadServices = (query = '') => {
+    const mine = ++lookup;
+    api(`/api/series/${s.tvdbId}/availability${query}`).then(a => {
+      if (!root.isConnected || mine !== lookup || !a?.services) return;
+      cached = a;
+      update();
+    }, () => {});
+  };
+  loadServices('?cached=1');
   const fetch = (seasons = [], refresh = false) => {
-    const p = getProbe(), eps = getEps();
+    const p = probe, eps = getEps();
     if (!p && !probeIfMissing) return;
-    const avail = p?.available || {}, canReuseAvail = Boolean(p?.available && (!where.sonarr || p._fresh));
-    const targets = seasons.length ? seasons : eps ? [...new Set(eps.filter(e => e.seasonNumber > 0 && (!trusty() || String(e.id) in avail)).map(e => e.seasonNumber))]
+    const avail = p?.available;
+    const targets = seasons.length ? seasons : eps ? [...new Set(eps.filter(e => e.seasonNumber > 0 && (!avail || String(e.id) in avail)).map(e => e.seasonNumber))]
       : [...new Set((p?.titles || []).map(t => t.page ?? +t.key?.match(/^S(\d+)/)?.[1]).filter(n => n > 0))];
     const mySeq = ++seq;
     checking.clear();
@@ -113,26 +111,19 @@ function qualityTracker(root, s, u, where, getProbe, setProbe, getEps, onChange,
     if (eps) onChange();
     api('/api/probe/qualities', {
       tvdbId: s.tvdbId, show: u, seriesId: where.id, title: s.title,
-      ...(where.sonarr ? { sonarr: where.sonarr, ...(canReuseAvail ? { available: p.available } : {}) } : {}),
+      ...(where.sonarr ? { sonarr: where.sonarr, available: avail } : {}),
       ...(seasons.length ? { seasons } : {}), ...(refresh ? { refresh: true } : {}),
     }).then(res => {
       if (mySeq !== seq || !root.isConnected) return;
-      const cur = getProbe() || {};
-      const next = { ...cur, qualities: res.qualities || {}, ...(res.qualities_checked ? { qualities_checked: res.qualities_checked } : {}) };
-      if (!cur.available || (where.sonarr && !cur._fresh)) {
-        next.available = res.available || {};
-        if (res.pages) next.pages = res.pages;
-        next._fresh = true;
-      }
-      setProbe(next);
+      probe = probe?.available ? { ...probe, qualities: res.qualities || {} } : { ...probe, ...res };
     }, () => {}).finally(() => {
       if (mySeq !== seq || !root.isConnected) return;
       checking.clear();
-      if (getEps()) onChange();
+      update();
     });
   };
   const auto = () => {
-    const p = getProbe(), eps = getEps();
+    const p = probe, eps = getEps();
     if (autoDone || !eps || !probeLoaded) return;
     if (!p) {
       if (!probeIfMissing || !eps.some(e => e.seasonNumber > 0 && aired(e))) return;
@@ -140,27 +131,32 @@ function qualityTracker(root, s, u, where, getProbe, setProbe, getEps, onChange,
       fetch([], false);
       return;
     }
-    const miss = where.sonarr && !p._fresh ? [] : missingQualSeasons(p, eps, trusty());
-    if (!miss.length && !(where.sonarr && !p._fresh && probeIfMissing)) return;
+    const miss = missingQualSeasons(p, eps, !!p.available);
+    if (!miss.length) return;
     autoDone = true;
     fetch(miss, false);
   };
-  return { checking, trusty, fetch, auto, markLoaded: () => { probeLoaded = true; }, markDone: () => { autoDone = true; probeLoaded = true; } };
+  return {
+    checking, auto, rebuild, get listing() { return listing; },
+    readMainListing: () => where.sonarr ? Promise.resolve(null) : api(`/api/probe/${s.tvdbId}`),
+    setUpgrades(items) { upgrades = items; update(); },
+    loaded(p) { probeLoaded = true; probe = p; update(); auto(); },
+    checked(p) {
+      autoDone = probeLoaded = true;
+      probe = { ...p, qualities: p.qualities || probe?.qualities };
+      update();
+      fetch([], true);
+      loadServices();
+    },
+  };
 }
-function replaceNote(probe, list, u, checking, trusty) {
-  if (!probe || !list.length) return '';
-  if (list.length === 1) {
-    const ep = list[0], name = seasonSvc(u, ep.seasonNumber), av = epAvail(probe, ep, u, checking, trusty), disk = fullFile(ep.file);
-    return av.kind === 'known' ? `${disk !== 'On disk' ? `\nOn disk: ${disk}` : ''}\n${av.text}.`
-      : av.kind === 'unavailable' ? `\nNot listed on ${name}.` : '';
-  }
-  const seen = new Map();
-  for (const ep of list) {
-    const name = seasonSvc(u, ep.seasonNumber), av = epAvail(probe, ep, u, checking, trusty);
-    if (av.kind === 'known' || av.kind === 'unavailable') seen.set(ep.seasonNumber, av.kind === 'unavailable' ? `Not listed on ${name}` : av.text);
-  }
-  const vals = [...new Set(seen.values())];
-  return !vals.length ? '' : vals.length === 1 ? `\n${vals[0]}.` : [...seen].map(([n, t]) => `\nS${String(n).padStart(2, '0')}: ${t}.`).join('');
+function replaceNote(listing, list) {
+  const disk = list.length === 1 && fullFile(list[0].file);
+  const options = list.map(ep => listing.episodes.get(ep.id).services.map(({ service, resolution, sample }) =>
+    `${svc(service)}${resolution ? ` ${resolution}${sample ? ' (season sample)' : ''}` : ''}`).join(' · '));
+  const summary = new Set(options).size === 1 ? options[0] && `\n${options[0]}`
+    : options.map((labels, i) => labels && `\n${code(list[i])} · ${labels}`).join('');
+  return `${disk ? `\nOn disk: ${disk}` : ''}${summary}`;
 }
 // A download going on for an episode, or sent from this screen: what its row says instead of offering it
 const firstCards = list => { const m = new Map(); for (const c of list) if (!m.has(c.episodeId)) m.set(c.episodeId, c); return m; };
@@ -495,8 +491,9 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
 /* ---------- Detail: Next + collapsed Seasons left; Service (+ Stop Managing) + Missing right ---------- */
 function detail(root, s, u, watch, onLeave) {
   const sent = new Set(), where = home(s), openSeasons = new Set();
-  let h = S.health[s.tvdbId], eps = null, epMap = new Map(), err = '', cardMap = new Map(), asked = 0, U = null, all = null, scan = null, ours = false, probeData = null;
-  const qt = qualityTracker(root, s, u, where, () => probeData, p => { probeData = p; }, () => eps, () => draw());
+  let h = S.health[s.tvdbId], eps = null, epMap = new Map(), err = '', cardMap = new Map(), asked = 0, U = null, all = null, scan = null, ours = false;
+  let scanError = '';
+  const qt = qualityTracker(root, s, u, where, () => eps, () => draw());
   const missing = () => unmonitored(s) ? [] : (eps || []).filter(e => e.seasonNumber > 0 && e.monitored && !e.hasFile && due(s.tvdbId, e));
   const idle = () => missing().filter(e => !trail(e, cardMap, sent));
   const checked = p => p ? `<div><div>${listed(p.titles)}</div><div class="s">Checked ${when(p.checked)}</div></div>`
@@ -519,14 +516,19 @@ function detail(root, s, u, watch, onLeave) {
   more(root);
   const at = k => root.querySelector(`[data-k="${k}"]`), listing = root.querySelector('[data-listing]');
   const retry = () => ({ sonarr: where.sonarr, retry: !!h });
-  const seasonTrail = e => trail(e, cardMap, sent) || (e.hasFile
-    ? `<button class="btn sm" type="button" data-redl="${e.id}" aria-label="Redownload ${esc(s.title)} ${code(e)}">Redownload</button>`
-    : aired(e) ? `<button class="btn sm" type="button" data-dl="${e.id}" aria-label="Download ${esc(s.title)} ${code(e)}">Download</button>`
-    : `<span class="quiet">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'TBA'}</span>`);
+  const seasonTrail = e => {
+    const up = qt.listing.episodes.get(e.id).upgrade;
+    const verb = up ? 'Upgrade' : 'Redownload';
+    return trail(e, cardMap, sent) || (up?.running ? '<span class="status">Downloading</span>' : e.hasFile
+      ? `<button class="btn sm" type="button" data-redl="${e.id}" aria-label="${verb} ${esc(s.title)} ${code(e)}">${verb}</button>`
+      : aired(e) ? `<button class="btn sm" type="button" data-dl="${e.id}" aria-label="Download ${esc(s.title)} ${code(e)}">Download</button>`
+      : `<span class="quiet">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'TBA'}</span>`);
+  };
   const seasonRow = e => {
-    const q = e.hasFile ? fullFile(e.file) : '', av = epAvail(probeData, e, u, qt.checking, qt.trusty());
+    const { services } = qt.listing.episodes.get(e.id);
     return `<div class="ep ${e.hasFile ? 'disk' : !aired(e) ? 'dim' : ''}">${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>
-      ${q ? `<div class="qmeta">${esc(q)}</div>` : ''}${availLine(av)}</div><div class="trail" data-sep="${e.id}">${seasonTrail(e)}</div></div>`;
+      ${onDisk(e)}<span data-offers>${availLine(services, e.file?.height, trail(e, cardMap, sent))}</span></div>
+      <div class="trail" data-sep="${e.id}">${seasonTrail(e)}</div></div>`;
   };
   const drawSeasons = () => {
     if (!eps) return fill(at('seasons'), `<div class="sec"><h2>Seasons</h2></div>${skeleton(3)}`);
@@ -536,10 +538,10 @@ function detail(root, s, u, watch, onLeave) {
       const list = bySeason.get(n), onDisk = list.filter(e => e.hasFile).length;
       const missIds = list.filter(e => e.monitored && !e.hasFile && due(s.tvdbId, e) && !trail(e, cardMap, sent)).map(e => e.id);
       const isOpen = openSeasons.has(n), label = n ? `Season ${n}` : 'Specials';
-      const badge = seasonBadge(probeData, n, list, u, qt.checking, qt.trusty());
+      const season = qt.listing.seasons.get(n), badge = seasonPills(season, qt.checking.has(n));
       return `<div class="group"><button class="cell s-head" type="button" data-season-toggle="${n}" aria-expanded="${isOpen}" aria-controls="sp-${n}">
-        <div><div class="t">${label} ${badge}</div><div class="s">${onDisk} of ${list.length} on disk</div></div>
-        <span class="trail">${ic('chev', 'chev')}</span></button>
+        <div><div class="t">${label}</div><div class="s">${onDisk} of ${list.length} on disk</div></div>
+        <span class="trail">${serviceLogos(season.services)}${ic('chev', 'chev')}</span>${badge}</button>
         <div class="s-panel" id="sp-${n}" data-season-panel="${n}" ${isOpen ? '' : 'hidden'}>
         ${missIds.length ? `<div class="s-bar"><span class="quiet">${plural(missIds.length, 'missing episode', 'missing episodes')}</span>
           <button class="btn sm primary" type="button" data-dl-season="${n}">${ic('down')}Download Missing</button></div>` : ''}
@@ -551,7 +553,7 @@ function detail(root, s, u, watch, onLeave) {
     if (!root.isConnected) return;
     const n = idle().length, act = h ? `${ic('retry')}Retry` : `${ic('down')}Download ${plural(n, 'Episode', 'Episodes')}`;
     fill(at('acts'), `${n ? `<button class="btn primary lg" type="button" data-all>${act}</button>` : ''}
-      <a class="btn lg ${n || !eps ? '' : 'primary'}" href="#/series/${s.tvdbId}/episodes">All Episodes</a>`);
+      <a class="btn lg ${n || !eps ? '' : 'primary'}" href="#/series/${s.tvdbId}/episodes">All Episodes</a>${serviceLogos(qt.listing.services)}`);
     fill(at('up'), up());
     root.querySelectorAll('[data-ep]').forEach(el => {
       const ep = epMap.get(+el.dataset.ep);
@@ -560,7 +562,10 @@ function detail(root, s, u, watch, onLeave) {
     });
     if (eps) root.querySelectorAll('[data-sep]').forEach(el => {
       const ep = epMap.get(+el.dataset.sep);
-      if (ep) fill(el, seasonTrail(ep));
+      if (!ep) return;
+      const { services, upgrade } = qt.listing.episodes.get(ep.id);
+      if (upgrade) fill(el.previousElementSibling.querySelector('[data-offers]'), availLine(services, ep.file?.height, trail(ep, cardMap, sent)));
+      fill(el, seasonTrail(ep));
     });
   };
   // Its upgrades beside Missing: the check going on with Stop, how many (opening Episodes), Check for Upgrades when never
@@ -570,7 +575,7 @@ function detail(root, s, u, watch, onLeave) {
     if (scan?.running && scan.sonarr === where.sonarr && (scan.series === s.title || ours && !scan.series)) return `<span class="sec-acts">
       <span class="status"><span class="spin" aria-hidden="true"></span>${scan.stopping ? 'Stopping' : 'Checking for Upgrades'}</span>
       <button class="btn sm" type="button" data-upstop ${scan.stopping ? 'disabled' : ''}>Stop</button></span>`;
-    const n = (U?.items || []).filter(i => !i.running && !sent.has(i.episodeId) && !cardMap.has(i.episodeId)).length;
+    const n = (U?.items || []).filter(i => qt.listing.episodes.get(i.episodeId)?.upgrade && !i.running && !sent.has(i.episodeId) && !cardMap.has(i.episodeId)).length;
     if (n) return `<a class="jump" href="#/series/${s.tvdbId}/episodes">${plural(n, 'Upgrade', 'Upgrades')}${ic('chev')}</a>`;
     // never checked: not by its own check, nor a full check since it was set up (one with nothing to better leaves it unlisted)
     const never = U && !U.scanned && (!all?.checked || (u.since || '') > all.checked);
@@ -580,21 +585,22 @@ function detail(root, s, u, watch, onLeave) {
     // a check asked from here: its end is said; stopped if it was seen stopping (the file's stopped may be an older check's)
     const ended = ours && !whole.scan.running, stopped = scan?.stopping;
     U = answer, all = whole, scan = whole.scan, ours = ours && !ended;
-    fill(at('up'), up());
+    qt.setUpgrades(U.items);
     if (ended) say(stopped ? 'Check stopped' : U.items.length ? `${plural(U.items.length, 'upgrade', 'upgrades')} found`
       : whole.errors ? 'Check incomplete' : 'No upgrades found');  // as Upgrades says it
   }, onLeave);
   const draw = () => {
     const rows = missing(), e = eps && nextEp(eps, s.tvdbId), r = e && release(s.tvdbId, e.airDateUtc);
+    const issue = scanError ? `<p class="fnote bad">${ic('alert')}${esc(scanError)}</p>` : '';
     fill(at('missing'), unmonitored(s) ? '' : err ? `<div class="sec"><h2>Missing</h2></div><div class="group"><div class="inline-err">${ic('alert')}<span>${esc(err)}</span></div>
       <button class="cell go" type="button" data-again>Try Again</button></div>`
       : !eps ? `<div class="sec"><h2>Missing</h2></div>${skEps(3)}`
-      : rows.length ? `<div class="sec"><h2>Missing <span class="n num" aria-hidden="true">${rows.length}</span></h2><span data-k="up"></span></div><div class="eps">${rows.map(e => {
-        const av = epAvail(probeData, e, u, qt.checking, qt.trusty());
+      : rows.length ? `<div class="sec"><h2>Missing <span class="n num" aria-hidden="true">${rows.length}</span></h2><span data-k="up"></span></div>${issue}<div class="eps">${rows.map(e => {
+        const av = qt.listing.episodes.get(e.id).services;
         return `<div class="ep">${still(e, s)}<div><div class="t">${esc(e.title)}</div><div class="s">${epMeta(e)}</div>${availLine(av)}</div>
         <div class="trail" data-ep="${e.id}" data-sx="${code(e)}"></div></div>`;
       }).join('')}</div>`
-      : `<div class="sec"><h2>Missing</h2><span data-k="up"></span></div><p class="quiet">${!eps.length ? 'No Episodes in Sonarr'
+      : `<div class="sec"><h2>Missing</h2><span data-k="up"></span></div>${issue}<p class="quiet">${!eps.length ? 'No Episodes in Sonarr'
         : eps.some(aired) ? 'Every aired episode is in Sonarr.' : 'No episodes have aired'}</p>`);
     fill(at('next'), r ? `<div class="sec"><h2>Next</h2></div><div class="group"><div class="cell"><div><div class="t">${epLine(code(e), e.title)}</div>
       <div class="s">${later(r)}</div></div></div></div>` : '');
@@ -605,7 +611,7 @@ function detail(root, s, u, watch, onLeave) {
     const mine = ++asked;  // the latest read wins: an older list answered late is dropped
     err = '';
     draw();
-    episodesOf(s).then(answer => { if (mine === asked) eps = answer, epMap = new Map(answer.map(e => [e.id, e])); }, e => mine === asked && (err = e.message))
+    episodesOf(s).then(answer => { if (mine === asked) eps = answer, epMap = new Map(answer.map(e => [e.id, e])), qt.rebuild(); }, e => mine === asked && (err = e.message))
       .then(() => { if (mine === asked && root.isConnected) { draw(); qt.auto(); } });
   };
   // A run that ended may have ended a failing streak: the failures are read again
@@ -630,11 +636,18 @@ function detail(root, s, u, watch, onLeave) {
     if (t?.matches('[data-again]')) eps = null, load();
     if (t?.matches('[data-dl]')) download([[[+t.dataset.dl], retry()]], t, sent, refresh);
     if (t?.matches('[data-redl]')) {
-      const id = +t.dataset.redl, ep = epMap.get(id), fid = ep?.episodeFileId;
-      const note = replaceNote(probeData, ep ? [ep] : [], u, qt.checking, qt.trusty());
-      if (!await confirmed(`Replace ${code(ep)}?`, 'Replace', `Replaces the file on disk of ${code(ep)} ${ep.title}.${note}`) || !root.isConnected) return;
+      const id = +t.dataset.redl, ep = epMap.get(id), up = qt.listing.episodes.get(id).upgrade;
+      const fid = up?.episodeFileId || ep.episodeFileId, verb = up ? 'Upgrade' : 'Replace';
+      const note = up ? `\n${upgradeLabel(up, u, ep)}` : replaceNote(qt.listing, [ep]);
+      if (!await confirmed(`${verb} ${code(ep)}?`, verb, `Replaces the file on disk of ${code(ep)} ${ep.title}.${note}`) || !root.isConnected) return;
+      const current = qt.listing.episodes.get(id)?.upgrade;
+      if (!sameUpgrade(up, current) || trail(ep, cardMap, sent) || !epMap.get(id)?.hasFile || epMap.get(id).episodeFileId !== ep.episodeFileId) {
+        say(`${code(ep)} changed. Review it again before replacing it.`, root);
+        return;
+      }
       const btn = t.isConnected ? t : root.querySelector(`[data-redl="${id}"]`);
-      download([[[id], { sonarr: where.sonarr, replace: true, ...(fid ? { files: () => ({ [id]: fid }) } : {}) }]], btn, sent, refresh, root);
+      const options = { sonarr: where.sonarr, replace: true, service: up?.service, ...(fid ? { files: () => ({ [id]: fid }) } : {}) };
+      download([[[id], options]], btn, sent, refresh, root);
     }
     if (t?.dataset.dlSeason != null) {
       const n = +t.dataset.dlSeason;
@@ -651,12 +664,12 @@ function detail(root, s, u, watch, onLeave) {
     if (t?.matches('[data-all]')) download([[idle().map(e => e.id), retry()]], t, sent, refresh);
     // A check of this series alone, or Stop; refused (one is running), the server's words under Missing
     for (const [k, path] of [['upcheck', 'check'], ['upstop', 'stop']]) if (t?.matches(`[data-${k}]`)) busy(t, k === 'upcheck' ? 'Checking' : 'Stopping', async () => {
-      const sec = t.closest('.sec');
-      unoops(sec);
+      scanError = '';
+      unoops(t.closest('.sec'));
       const error = await api(`/api/upgrades/${path}`, path === 'stop' ? {} : { series: [s.tvdbId], ...(where.sonarr ? { sonarr: where.sonarr } : {}) })
         .then(() => null, e => e);
       if (!root.isConnected) return LATE;
-      if (error) oops(sec, error.message);
+      if (error) { scanError = error.message; say(scanError); draw(); }
       else ours = ours || path === 'check';
       await upgrades();
       return LATE;
@@ -667,13 +680,8 @@ function detail(root, s, u, watch, onLeave) {
       const stop = remoteAsks(root.querySelector('[data-ask]'), s, pages(u).map(p => p.service), 'Listing episodes');
       const p = await api('/api/probe', ask).catch(e => e).finally(stop);
       if (!root.isConnected || myProbe !== probeSeq) return LATE;  // left or superseded since
-      if (!(p instanceof Error)) probeData = { ...p, qualities: p.qualities || probeData?.qualities, _fresh: true };
       listing.innerHTML = p instanceof Error ? refused(p.message) : checked(p);
-      if (!(p instanceof Error)) {
-        qt.markDone();
-        if (eps) draw();
-        qt.fetch([], true);
-      }
+      if (!(p instanceof Error)) qt.checked(p);
       say(p instanceof Error ? `Check Failed: ${p.message}` : listed(p.titles));
       return LATE;
     });
@@ -684,30 +692,20 @@ function detail(root, s, u, watch, onLeave) {
     }
   });
   let probeSeq = 0;
-  const loadAvailQual = () => multiSrc && api(`/api/series/${s.tvdbId}/availability`).then(A => {
-    if (!root.isConnected || probeData?.qualities || !Object.keys(A?.configured_winners || {}).length) return;
-    probeData = { ...(probeData || {}), qualities: A.configured_winners };
-    if (eps) draw();
-  }, () => {});
   if (recheck !== s.tvdbId) {
     const myProbe = ++probeSeq;
-    api(`/api/probe/${s.tvdbId}`).then(p => {
+    qt.readMainListing().then(p => {
       if (!root.isConnected || myProbe !== probeSeq) return '';
-      probeData = p;
-      qt.markLoaded();
-      if (eps) { draw(); qt.auto(); }
-      if (!p?.qualities) loadAvailQual();
+      qt.loaded(p);
       return checked(p);
     }, e => myProbe === probeSeq ? refused(e.message) : '').then(html => { if (root.isConnected && myProbe === probeSeq && html) listing.innerHTML = html; });
   } else {
     recheck = 0;
-    loadAvailQual();
     root.querySelector('[data-check]').click();
   }
 }
 
 /* ---------- Live availability across configured services (GET /api/series/{tvdb}/availability) ---------- */
-const initials = tag => svc(tag).split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase();
 function seasonRange(nums) {
   const n = [...new Set(nums.map(Number).filter(x => x > 0))].sort((a, b) => a - b), runs = [];
   for (const x of n) { const r = runs.at(-1); r && x === r[1] + 1 ? r[1] = x : runs.push([x, x]); }
@@ -716,7 +714,7 @@ function seasonRange(nums) {
 function bestVideo(seasons) {
   const qs = Object.values(seasons || {}).map(x => x?.quality).filter(q => q?.video);
   qs.sort((a, b) => (a.step ?? 999) - (b.step ?? 999) || (b.height || 0) - (a.height || 0));
-  return qs[0]?.video || '';
+  return qualityName(qs[0]?.video);
 }
 function availBlock(s, A, st) {
   const attached = new Set(st.sources.map(x => x.service));
@@ -730,13 +728,13 @@ function availBlock(s, A, st) {
   const row = r => {
     const tag = r.service, name = r.name || svc(tag), err = st.rowErr[tag] || (r.status === 'found' && r.error) || '';
     const errLine = err ? `<div class="s bad">${esc(err)}</div>` : '';
-    if (r.status === 'needs_auth') return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
+    if (r.status === 'needs_auth') return `<div class="cell lead wrow">${serviceLogo(tag)}
       <div><div class="t">${esc(name)}</div><div class="s">Sign in required</div>${errLine}</div><span class="trail">${refBtn(tag, name)}<a class="btn sm" data-signin
       href="#/services?signin=${encodeURIComponent(tag)}&return=${encodeURIComponent(`#/series/${s.tvdbId}/setup`)}">Sign In</a></span></div>`;
-    if (r.status === 'error') return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span>
+    if (r.status === 'error') return `<div class="cell lead wrow">${serviceLogo(tag)}
       <div><div class="t">${esc(name)}</div><div class="s bad">${esc(err || r.error || 'Check failed')}</div></div><span class="trail">${refBtn(tag, name, true)}</span></div>`;
     const on = attached.has(tag), sub = [seasonRange(Object.keys(r.seasons || {})), bestVideo(r.seasons)].filter(Boolean).join(' · ');
-    return `<div class="cell lead wrow"><span class="mono sm" aria-hidden="true">${esc(initials(tag))}</span><div><div class="t">${esc(name)}${
+    return `<div class="cell lead wrow">${serviceLogo(tag)}<div><div class="t">${esc(name)}${
       r.label ? ` <span class="qpill">${esc(r.label)}</span>` : ''}</div><div class="s">${esc(sub)}</div>${errLine}</div><span class="trail">${refBtn(tag, name)}<button
       type="button" class="btn sm" data-toggle-src="${esc(tag)}" data-url="${esc(r.url || '')}" aria-pressed="${on}" aria-label="${on ? 'Added' : 'Add'} ${
       esc(name)}">${on ? `${ic('check')}Added` : 'Add'}</button></span></div>`;
@@ -761,7 +759,7 @@ function seasonPlan(A, st) {
     const entry = raw[String(n)];
     const w = attached ? [entry, ...(entry?.alternatives || [])].find(c => c && attached.has(c.service)) : entry;
     if (!w?.service) continue;
-    const last = groups.at(-1), name = w.name || svc(w.service), video = w.video || '';
+    const last = groups.at(-1), name = w.name || svc(w.service), video = qualityName(w.video);
     if (last && n === last.to + 1 && w.service === last.service && video === last.video) last.to = n;
     else groups.push({ from: n, to: n, service: w.service, name, video });
   }
@@ -1092,16 +1090,15 @@ const VERBS = { miss: ['Download', 'Downloads'], disk: ['Replace', 'Replaces the
 const EP_FILTERS = [['all', 'All'], ['miss', 'Missing'], ['disk', 'On Disk'], ['up', 'Upgrades'], ['avail', 'Available']];
 function episodes(root, s, u, watch, onLeave) {
   const sent = new Set(), selected = new Set(), collapsed = new Set(), where = home(s);
-  let eps = null, epMap = new Map(), bySeason = new Map(), epEls = new Map(), cardMap = new Map(), upMap = new Map();
-  let asked = 0, U = null, probeData = null, statusFilter = 'all', query = '', lastClickedId = null, shiftHeld = false, epSig = '';
-  const qt = qualityTracker(root, s, u, where, () => probeData, p => { probeData = p; }, () => eps, () => refresh(), { probeIfMissing: true });
+  let eps = null, epMap = new Map(), bySeason = new Map(), epEls = new Map(), cardMap = new Map();
+  let asked = 0, statusFilter = 'all', query = '', lastClickedId = null, shiftHeld = false, epSig = '';
+  const qt = qualityTracker(root, s, u, where, () => eps, () => refresh(), { probeIfMissing: true });
   const infoOf = e => {
-    const t = trail(e, cardMap, sent), f = e.hasFile ? fullFile(e.file) : '', up = !t && e.hasFile && upMap.get(e.id);
-    const kind = t ? 'busy' : up ? 'up' : e.hasFile ? 'disk' : !aired(e) ? 'unaired' : 'miss';
+    const { services, upgrade } = qt.listing.episodes.get(e.id);
+    const t = trail(e, cardMap, sent) || (upgrade?.running ? '<span class="status">Downloading</span>' : '');
+    const kind = t ? 'busy' : upgrade ? 'up' : e.hasFile ? 'disk' : !aired(e) ? 'unaired' : 'miss';
     const selectable = kind === 'miss' || kind === 'disk' || kind === 'up';
-    const av = up ? { kind: 'none', text: '' } : epAvail(probeData, e, u, qt.checking, qt.trusty());
-    const available = qt.trusty() ? String(e.id) in (probeData?.available || {}) : av.kind === 'known' || (aired(e) && av.kind !== 'unavailable');
-    return { t, f, up, kind, selectable, av, available };
+    return { t, up: upgrade, kind, selectable, services, available: !!services.length };
   };
   const epSeasons = () => [...bySeason.keys()].sort((a, b) => b - a);
   const matchesStatus = (e, info) => statusFilter === 'all' ? true : statusFilter === 'miss' ? info.kind === 'miss'
@@ -1114,15 +1111,11 @@ function episodes(root, s, u, watch, onLeave) {
       .some(v => String(v || '').toLocaleLowerCase().includes(q));
   };
   function row(e, info = infoOf(e)) {
-    const { t, f, up, kind, selectable, av } = info;
-    const upTxt = up && (up.upgrade_reason === 'service'
-      ? `${up.current_service ? `${svc(up.current_service)} → ` : ''}${svc(up.service)} (${up.better})`
-      : `${up.file} → ${up.better}${up.service ? ` · ${svc(up.service)}` : ''}`);
+    const { t, kind, selectable, services } = info;
     const dateStr = e.airDateUtc ? day(e.airDateUtc) : '';
     const rtStr = e.runtime ? `<span class="wide-only"> · ${esc(e.runtime)} min</span>` : '';
-    const avHtml = av.text ? `<span class="qavail ${av.kind}">${esc(av.text)}</span>` : '';
-    const meta = [dateStr && `<span class="ep-date">${dateStr}${rtStr}</span>`, upTxt && `<span class="up">${ic('up')}<span>${esc(upTxt)}</span></span>`,
-      f && `<span class="qmeta">${esc(f)}</span>`, avHtml].filter(Boolean).join('');
+    const meta = [dateStr && `<span class="ep-date">${dateStr}${rtStr}</span>`, onDisk(e, kind === 'disk'),
+      availLine(services, e.file?.height, t)].filter(Boolean).join('');
     const epCode = `<span class="ep-code num">${esc(e.combined || code(e))}</span>`;
     const main = `<span class="ep-main"><span class="t">${esc(e.title)}</span>${meta ? `<span class="ep-meta">${meta}</span>` : ''}</span>`;
     if (t) return `<div class="ep-row busy"><span class="ep-pad" aria-hidden="true"></span>${epCode}${main}<span class="trail">${t}</span></div>`;
@@ -1130,7 +1123,7 @@ function episodes(root, s, u, watch, onLeave) {
       <span class="ep-pill dim">${e.airDateUtc ? later(release(s.tvdbId, e.airDateUtc)) : 'Not announced'}</span></div>`;
     const on = selected.has(e.id);
     const pill = kind === 'up' ? '<span class="ep-pill up">Upgrade</span>'
-      : kind === 'disk' ? '<span class="ep-pill disk">On Disk</span>' : '<span class="ep-pill miss">Missing</span>';
+      : kind === 'disk' ? '<span class="ep-pill disk">On disk</span>' : '<span class="ep-pill miss">Missing</span>';
     return `<label class="ep-row pick ${kind}${on ? ' on' : ''}"><input class="tick" type="checkbox" value="${e.id}" data-kind="${kind}"${
       on ? ' checked' : ''}>${epCode}${main}${pill}</label>`;
   }
@@ -1225,11 +1218,11 @@ function episodes(root, s, u, watch, onLeave) {
   };
   const buildListMarkup = () => epSeasons().map(n => {
     const label = n ? `Season ${n}` : 'Specials', list = bySeason.get(n) || [], isCol = collapsed.has(n);
-    return `<section class="ep-sec" data-season-sec="${n}" aria-labelledby="sn-${n}"><div class="sec ep-sec-head"><span class="sec-h">
-      <button class="ep-col-btn" type="button" data-ep-season-toggle="${n}" aria-expanded="${!isCol}" aria-controls="ep-s-${n}"
-        aria-label="${isCol ? 'Expand' : 'Collapse'} ${label}">${ic('chev', 'chev')}</button>
+    return `<section class="ep-sec" data-season-sec="${n}" aria-labelledby="sn-${n}"><div class="sec ep-sec-head"><div class="sec-h">
       <h2 id="sn-${n}">${label}</h2><span class="ep-scount num" data-sc="${n}">${list.length}</span>
-      <span data-sq="${n}">${seasonBadge(probeData, n, list, u, qt.checking, qt.trusty())}</span></span><span class="sec-acts">
+      <span data-sq="${n}"></span></div><div class="ep-services"><span data-logos></span>
+      <button class="ep-col-btn" type="button" data-ep-season-toggle="${n}" aria-expanded="${!isCol}" aria-controls="ep-s-${n}"
+        aria-label="${isCol ? 'Expand' : 'Collapse'} ${label}">${ic('chev', 'chev')}</button></div><span class="sec-acts">
       <button class="btn sm" type="button" data-season-all="${n}" hidden></button>${
       ['miss', 'up'].map(k => `<button class="btn sm" type="button" data-season="${label}" data-kind="${k}" hidden></button>`).join('')}</span></div>
       <div class="group ep-list" id="ep-s-${n}"${isCol ? ' hidden' : ''}>${list.map(e => `<div data-ep="${e.id}"></div>`).join('')}</div></section>`;
@@ -1272,7 +1265,9 @@ function episodes(root, s, u, watch, onLeave) {
       if (listEl) listEl.hidden = isCol;
       if (tog) { tog.setAttribute('aria-expanded', String(!isCol)); tog.setAttribute('aria-label', `${isCol ? 'Expand' : 'Collapse'} ${label}`); }
       const sq = secEl.querySelector(`[data-sq="${sn}"]`);
-      if (sq) fill(sq, seasonBadge(probeData, sn, list, u, qt.checking, qt.trusty()));
+      const season = qt.listing.seasons.get(sn);
+      fill(sq, seasonPills(season, qt.checking.has(sn)));
+      fill(secEl.querySelector('[data-logos]'), serviceLogos(season.services));
     }
     const fempty = root.querySelector('[data-ep-empty]');
     if (fempty) fempty.hidden = totalShown > 0;
@@ -1287,6 +1282,7 @@ function episodes(root, s, u, watch, onLeave) {
   function show(answer) {
     const again = eps;
     eps = answer;
+    qt.rebuild();
     epMap = new Map(eps.map(e => [e.id, e]));
     bySeason = Map.groupBy(eps, e => e.seasonNumber);
     if (!root.isConnected) return;
@@ -1321,34 +1317,41 @@ function episodes(root, s, u, watch, onLeave) {
     refresh();
     say(`${m.size} selected`, root);
   };
-  async function confirmSelection(sel) {
+  async function confirmSelection(sel, manual = false) {
     const picked = Object.entries(sel).filter(([, ids]) => ids.length);
     const total = picked.reduce((acc, [, ids]) => acc + ids.length, 0);
     const kList = picked.map(([k]) => k), v = kList.length > 1 ? 'Review' : VERBS[kList[0]]?.[0] || 'Download';
-    const diskEps = sel.disk.map(id => epMap.get(id)).filter(Boolean);
-    const note = replaceNote(probeData, diskEps, u, qt.checking, qt.trusty());
+    const snapshot = epMap;
+    const diskEps = sel.disk.map(id => snapshot.get(id));
+    const upgrades = new Map(sel.up.map(id => [id, qt.listing.episodes.get(id)?.upgrade]));
+    if (picked.some(([, ids]) => ids.some(id => !snapshot.has(id))) || sel.up.some(id => !upgrades.get(id))) return null;
+    const note = manual ? '' : replaceNote(qt.listing, diskEps) + sel.up.map(id => {
+      const ep = epMap.get(id);
+      return `\n${code(ep)} · ${upgradeLabel(upgrades.get(id), u, ep)}`;
+    }).join('');
     const text = picked.map(([k, ids]) => `${VERBS[k][1]} ${ids.map(id => epMap.get(id)).map(e => `${code(e)} ${e.title}`).join(', ')}.`).join('\n') + note;
-    const upSet = new Set(sel.up), diskSet = new Set(sel.disk);
-    const up = Object.fromEntries((U?.items || []).filter(i => i.episodeFileId && upSet.has(i.episodeId)).map(i => [i.episodeId, i.episodeFileId]));
+    const diskSet = new Set(sel.disk);
+    const up = Object.fromEntries(sel.up.map(id => [id, upgrades.get(id).episodeFileId || epMap.get(id).episodeFileId]).filter(([, fid]) => fid));
     const disk = Object.fromEntries((eps || []).filter(e => e.episodeFileId && diskSet.has(e.id)).map(e => [e.id, e.episodeFileId]));
     const w = v === 'Review' ? 'Download' : v;
     if (v !== 'Download' && !await confirmed(`${w} ${plural(total, 'Episode', 'Episodes')}?`, w, text)) return null;
-    return { up, disk };
+    if (!root.isConnected) return null;
+    for (const [id, offer] of upgrades) {
+      const ep = epMap.get(id), info = ep && infoOf(ep);
+      if (info?.kind !== 'up' || !sameUpgrade(offer, info.up) || snapshot.get(id).episodeFileId !== ep.episodeFileId) {
+        say('Episodes changed. Review your selection before replacing files.', root);
+        return null;
+      }
+    }
+    return { up, disk, groups: Map.groupBy(sel.up, id => upgrades.get(id).service || '') };
   }
-  const upgrades = upgradesOf(root, s, answer => {
-    U = answer;
-    upMap = new Map((U?.items || []).filter(i => !i.running).map(i => [i.episodeId, i]));
-    if (eps) refresh();
-  }, onLeave);
+  const upgrades = upgradesOf(root, s, answer => qt.setUpgrades(answer.items), onLeave);
   follow(watch, s, sent, (c, ended) => {
     cardMap = firstCards(c);
     if (ended) load(), upgrades();
     else if (eps) refresh();
   });
-  api(`/api/probe/${s.tvdbId}`).then(p => { probeData = p; qt.markLoaded(); if (eps && root.isConnected) { refresh(); qt.auto(); } }, () => {
-    qt.markLoaded();
-    if (eps && root.isConnected) qt.auto();
-  });
+  qt.readMainListing().catch(() => null).then(p => { if (root.isConnected) qt.loaded(p); });
   load();
   upgrades();
   root.addEventListener('pointerdown', e => { shiftHeld = e.shiftKey; });
@@ -1449,7 +1452,7 @@ function episodes(root, s, u, watch, onLeave) {
             const k = infoOf(ep).kind;
             if (sel[k]) sel[k].push(id);
           }
-          const files = await confirmSelection(sel);
+          const files = await confirmSelection(sel, true);
           if (!files || !root.isConnected) return;
           const fileMap = { ...files.disk, ...files.up };
           const missSet = new Set(sel.miss), repSet = new Set([...sel.disk, ...sel.up]);
@@ -1481,8 +1484,8 @@ function episodes(root, s, u, watch, onLeave) {
       const sel = Object.fromEntries(Object.keys(VERBS).map(k => [k, of(k)]));
       const files = await confirmSelection(sel);
       if (!files || !root.isConnected) return;
-      const upAsks = [...Map.groupBy(sel.up, id => upMap.get(id)?.service || '').entries()]
-        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, files: () => files.up, ...(service ? { service } : {}) }]);
+      const upAsks = [...files.groups]
+        .map(([service, ids]) => [ids, { sonarr: where.sonarr, replace: true, files: () => Object.fromEntries(ids.map(id => [id, files.up[id]])), service }]);
       download([[sel.miss, { sonarr: where.sonarr }], [sel.disk, { sonarr: where.sonarr, replace: true, files: () => files.disk }], ...upAsks], t, sent, refresh, root);
     }
   });

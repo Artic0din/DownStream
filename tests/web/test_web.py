@@ -1430,6 +1430,9 @@ def test_every_icon_the_page_names_is_served_before_login(tmp_path, monkeypatch)
     html = (STATIC / "index.html").read_text()
     icons = set(re.findall(r'<link rel="(?:icon|apple-touch-icon)"[^>]*href="(/[^"]+)"', html))
     assert icons == {"/icon-16.png", "/icon-32.png", "/apple-touch-icon.png"}
+    logos = {f"/services/{path.name}" for path in (STATIC / "services").glob("*.png")}
+    assert "/services/DSNP.png" in logos
+    icons.update(logos)
 
     async def go():
         async with TestClient(TestServer(web.app)) as client:
@@ -1583,7 +1586,8 @@ def test_manual_refresh_searches_other_services_and_returns_suggestions(tmp_path
         return suggestion
 
     monkeypatch.setattr(web, "seasons_elsewhere", search)
-    web.keep_service_list(1, show, found, elsewhere=old)
+    primary = {**found, "available": {"42": {"service": "S01E01"}}} if other_sonarr else found
+    web.keep_service_list(1, show, primary, elsewhere=old)
     before = json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere_checked"]
 
     class Request:
@@ -1603,6 +1607,7 @@ def test_manual_refresh_searches_other_services_and_returns_suggestions(tmp_path
         result.get("elsewhere_error") == {None: None, "limited": "Too many requests", "invalid": "bad season"}[failure]
     )
     assert (inst, web.seasons_elsewhere) in calls
+    assert json.loads(web.SERVICE_LISTS.read_text())["1"]["available"] == primary["available"]
     assert json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere"] == (old if failure else suggestion)
     if failure:
         assert json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere_checked"] == before
@@ -1663,6 +1668,16 @@ def test_older_probe_finishing_last_cannot_replace_newer_conflicts(tmp_path, mon
     monkeypatch.setattr(web.time, "time_ns", lambda: saved["probe_started"] - 10_000)
     fresh = web.probe_series(show, 10, "fresh")
     assert web.keep_service_list(1, show, fresh)
+
+
+def test_older_elsewhere_result_cannot_overwrite_newer_coverage(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    show = {"service": "IV", "title": "https://iview/show"}
+    checked = web.keep_service_list(1, show, {"available": {}, "titles": []})
+    latest = {"2": {"service": "SBS", "count": 3}}
+    web.keep_elsewhere(1, show, latest, checked, 20)
+    web.keep_elsewhere(1, show, {}, checked, 10)
+    assert json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere"] == latest
 
 
 def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monkeypatch):
@@ -2122,7 +2137,9 @@ def test_a_season_missing_from_its_service_is_found_on_another_and_kept(tmp_path
     monkeypatch.setattr(
         web,
         "list_titles",
-        lambda show: [{"type": "episode", "season": s, "number": n} for s, n in listings[show["service"]]],
+        lambda show: [
+            {"type": "episode", "season": s, "number": n, "name": f"Story {n}"} for s, n in listings[show["service"]]
+        ],
     )
     monkeypatch.setattr(web.time, "sleep", lambda s: None)
     found = {"available": {1: {"service": "S01E01"}}}  # S01 is on BINGE
@@ -2133,9 +2150,21 @@ def test_a_season_missing_from_its_service_is_found_on_another_and_kept(tmp_path
     ]  # never the series' own service, nor one that cannot search
     # S03 is also found even though it is on disk; S04 has a page and S06 has not aired.
     assert got == {
-        "2": {"service": "STAN", "url": "https://stan/x", "count": 2, "season": 2},
-        "5": {"service": "STAN", "url": "https://stan/x", "count": 1, "season": 5},
-        "3": {"service": "NF", "url": "https://nf/x", "count": 1, "season": 3},
+        "2": {
+            "service": "STAN",
+            "url": "https://stan/x",
+            "count": 2,
+            "season": 2,
+            "episode_titles": {"STAN": ["Story 1", "Story 2"]},
+        },
+        "5": {
+            "service": "STAN",
+            "url": "https://stan/x",
+            "count": 1,
+            "season": 5,
+            "episode_titles": {"STAN": ["Story 1", "Story 1", "Story 9"], "NF": ["Story 1", "Story 2"]},
+        },
+        "3": {"service": "NF", "url": "https://nf/x", "count": 1, "season": 3, "episode_titles": {"NF": ["Story 1"]}},
     }
     # accepted as the page saves it: the season is asked of that service under its own number
     accepted = {
@@ -24022,6 +24051,11 @@ def test_post_probe_qualities_probes_missing_refreshes_persists_and_isolates_coo
             9, {"service": "ATVP", "title": "alt-show"}, {"available": {"101": {"service": "S01E01"}}, "titles": []}
         )
 
+    stored = json.loads(web.SERVICE_LISTS.read_text())
+    flags = {"untrusted": True, "number_conflicts": [404], "sources": {"ATVP": {"available": found["available"]}}}
+    stored["7"].update(flags)
+    web.SERVICE_LISTS.write_text(json.dumps(stored))
+
     async def go():
         h = {"X-DownStream": "1"}
         async with TestClient(TestServer(web.app)) as client:
@@ -24081,6 +24115,7 @@ def test_post_probe_qualities_probes_missing_refreshes_persists_and_isolates_coo
     (bad_st, st1, b1, st2, b2, err_st, err_txt, st_502, txt_502, st_sonarr), alt_st, alt_b = asyncio.run(go())
     assert bad_st == 400
     assert st1 == 200
+    assert {key: b1[key] for key in flags} == flags
     assert b1["qualities"] == {
         "1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"},
         "2": {"video": "1080p HEVC SDR", "audio": "EC3 5.1"},
