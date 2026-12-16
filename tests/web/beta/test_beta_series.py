@@ -1814,6 +1814,299 @@ def test_series_settings_keeps_edits_and_save_in_reach_after_a_server_failure(do
     expect(alert).to_have_count(0)
 
 
+def test_series_settings_escape_then_continue_keeps_the_draft_and_focus(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    screen.get_by_text("Naming", exact=True).click()
+    pattern = screen.get_by_label("File Name Pattern")
+    pattern.fill("My draft")
+    screen.keyboard.press("Escape")
+    prompt = screen.get_by_role("dialog", name="Save Changes to Series Settings?")
+    expect(prompt.get_by_role("button", name="Continue Editing")).to_be_focused()
+    screen.keyboard.press("Enter")
+    expect(pattern).to_have_value("My draft")
+    expect(pattern).to_be_focused()
+    naming = screen.get_by_text("Naming", exact=True)
+    naming.click()
+    expect(pattern).to_be_hidden()
+    screen.get_by_role("button", name="Cancel", exact=True).click()
+    prompt.get_by_role("button", name="Continue Editing").click()
+    expect(naming).to_be_focused()
+    naming.press("Enter")
+    expect(pattern).to_have_value("My draft")
+
+
+def test_series_settings_cancel_and_discard_leave_without_saving(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    writes = []
+    page.on("request", lambda r: writes.append(r.url) if r.method == "PUT" or r.url.endswith("/api/hidden") else None)
+    settings = page.get_by_role("button", name="Series Settings")
+    settings.click()
+    hide = page.get_by_role("switch", name="Hide from Schedule")
+    hide.check()
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    page.get_by_role("button", name="Continue Editing").click()
+    expect(hide).to_be_focused()
+    expect(hide).to_be_checked()
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    page.get_by_role("button", name="Discard Changes").click()
+    expect(settings).to_be_focused()
+    settings.click()
+    expect(hide).not_to_be_checked()
+    assert writes == []
+
+
+def series_settings_from_list(downstream, tmp_path, page: Page):
+    opened(downstream, tmp_path, page)
+    page.get_by_role("link", name=re.compile("^Harbor Lights")).click()
+    settings = page.get_by_role("button", name="Series Settings")
+    settings.click()
+    return settings
+
+
+def held_series_saves(page: Page) -> list[Route]:
+    saves: list[Route] = []
+    page.route("**/api/ui/config", lambda r: saves.append(r) if r.request.method == "PUT" else r.fallback())
+    return saves
+
+
+def test_series_settings_back_can_be_interrupted_and_retried(downstream, tmp_path, page):
+    series_settings_from_list(downstream, tmp_path, page)
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Back draft")
+    page.go_back()
+    prompt = page.get_by_role("dialog", name="Save Changes to Series Settings?")
+    expect(prompt).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(pattern).to_have_value("Back draft")
+    expect(pattern).to_be_focused()
+    page.go_back()
+    prompt.get_by_role("button", name="Discard Changes").click()
+    expect(page).to_have_url(re.compile(r"#/series$"))
+    expect(heading(page, "Managed")).to_be_visible()
+    page.go_forward()
+    page.get_by_role("button", name="Series Settings").click()
+    expect(pattern).to_have_value("Harbor Lights")
+
+
+def test_series_settings_save_before_back_writes_once_then_navigates(downstream, tmp_path, page):
+    settings = series_settings_from_list(downstream, tmp_path, page)
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Saved pattern")
+    saves = held_series_saves(page)
+    page.go_back()
+    page.get_by_role("button", name="Save Changes").click()
+    until(page, lambda: saves)
+    expect(pattern).to_have_value("Saved pattern")
+    pattern.press("Enter")
+    page.keyboard.press("Escape")
+    expect(heading(page, "Managed")).not_to_be_visible()
+    assert saves[0].request.post_data_json["series"]["900001"]["file_name"] == "Saved pattern"
+    with page.expect_response("**/api/ui/config"):
+        saves[0].continue_()
+    expect(heading(page, "Managed")).to_be_visible()
+    expect(page).to_have_url(re.compile(r"#/series$"))
+    assert len(saves) == 1
+    page.go_forward()
+    settings.click()
+    expect(pattern).to_have_value("Saved pattern")
+
+
+def test_series_settings_validation_keeps_the_draft_on_the_series(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides = page.get_by_label("Per-Sonarr Overrides (JSON)")
+    overrides.fill("{")
+    page.get_by_text("Sonarr Overrides", exact=True).click()
+    page.evaluate("location.hash = '#/schedule'")
+    page.get_by_role("button", name="Save Changes").click()
+    message = "Per-Sonarr Overrides must be valid JSON"
+    expect(on_screen(page, message)).to_be_visible()
+    expect(overrides).to_have_accessible_description(message)
+    expect(overrides).to_be_focused()
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(overrides).to_have_value("{")
+    overrides.fill("")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+
+
+def test_series_settings_back_waits_for_an_existing_save_and_keeps_a_failed_draft(downstream, tmp_path, page):
+    series_settings_from_list(downstream, tmp_path, page)
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Retry me")
+    saves = held_series_saves(page)
+    page.get_by_role("button", name="Save", exact=True).click()
+    until(page, lambda: saves)
+    page.go_back()
+    saves[0].abort()
+    expect(page.get_by_role("alert")).to_contain_text("DownStream stopped answering")
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(pattern).to_have_value("Retry me")
+    expect(pattern).to_be_editable()
+    page.go_back()
+    page.get_by_role("button", name="Save Changes").click()
+    until(page, lambda: len(saves) == 2)
+    with page.expect_response("**/api/ui/config"):
+        saves[1].continue_()
+    expect(heading(page, "Managed")).to_be_visible()
+    assert len(saves) == 2
+
+
+def test_series_settings_only_warn_on_unload_or_close_while_changed(downstream, tmp_path, page):
+    settings = series_settings_from_list(downstream, tmp_path, page)
+    page.get_by_text("Broadcast Schedule", exact=True).click()
+    cadence = page.get_by_label("Cadence")
+    expect(cadence).to_have_value("weekly")
+    warnings = []
+
+    def stay(dialog):
+        warnings.append(dialog.type)
+        dialog.dismiss()
+
+    page.on("dialog", stay)
+    cadence.select_option("daily")
+    with page.expect_event("dialog"):
+        page.evaluate("location.reload()")
+    expect(cadence).to_have_value("daily")
+    cadence.select_option("weekly")
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    expect(settings).to_be_focused()
+    settings.click()
+    expect(cadence).to_have_value("weekly")
+    page.go_back()
+    expect(heading(page, "Managed")).to_be_visible()
+    page.go_forward()
+    settings.click()
+    saves = held_series_saves(page)
+    page.get_by_role("button", name="Save", exact=True).click()
+    until(page, lambda: saves)
+    page.evaluate("location.reload()")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    assert warnings == ["beforeunload"]
+
+
+def test_series_settings_partial_save_preserves_the_unsaved_schedule_choice(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Saved before the schedule update")
+    hide = page.get_by_role("switch", name="Hide from Schedule")
+    hide.check()
+    page.route("**/api/hidden", lambda r: r.abort(), times=1)
+    page.evaluate("location.hash = '#/series'")
+    page.get_by_role("button", name="Save Changes").click()
+    expect(page.get_by_role("alert")).to_contain_text("Hide from Schedule failed")
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(hide).to_be_checked()
+    hide.uncheck()
+    pattern.fill("Harbor Lights")
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Continue Editing").click()
+    hide.check()
+    page.get_by_role("button", name="Save", exact=True).click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.get_by_role("button", name="Series Settings").click()
+    expect(hide).to_be_checked()
+
+
+def test_series_settings_keeps_edits_made_while_the_save_is_pending(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900001")
+    suggestion = {"time": "06:00", "day": 1, "episodes": 3, "between": [None, None]}
+    learned = {"suggestion": suggestion, "seen": 3}
+    page.route("**/api/series/900001/release", lambda r: r.fulfill(json=learned))
+    pending = held(page, r"series/900001/release\?zone=Europe%2FParis")
+    settings = page.get_by_role("button", name="Series Settings")
+    settings.click()
+    release = page.get_by_text("Release Schedule", exact=True)
+    release.click()
+    at = page.get_by_label("Release Time", exact=True)
+    at.fill("12:00")
+    page.get_by_label("Release Time Zone").fill("Europe/Paris")
+    page.get_by_role("button", name="Apply", exact=True).click()
+    until(page, lambda: pending)
+    saves = held(page, "ui/config")
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Save Changes").click()
+    until(page, lambda: saves)
+    pending[0].fulfill(json=learned)
+    expect(at).to_have_value("06:00")
+    page.on("dialog", lambda dialog: dialog.dismiss())
+    with page.expect_event("dialog", timeout=3000) as warning:
+        page.evaluate("location.reload()")
+    assert warning.value.type == "beforeunload"
+    with page.expect_response("**/api/ui/config"):
+        saves[0].continue_()
+    expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+    expect(at).to_have_value("06:00")
+    at.focus()
+    expect(at).to_be_focused()
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Discard Changes").click()
+    settings.click()
+    release.click()
+    expect(at).to_have_value("12:00")
+
+
+def test_series_settings_continue_preserves_forward_without_navigation_api(downstream, tmp_path, page):
+    page.add_init_script("Object.defineProperty(window, 'navigation', {value: undefined})")
+    page.route("**/js/history.js*", lambda route: route.abort())
+    opened(downstream, tmp_path, page, "/900001")
+    page.get_by_role("navigation").get_by_role("link", name="Schedule").click()
+    expect(heading(page, "Schedule")).to_be_visible()
+    page.go_back()
+    page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Forward draft")
+    page.go_forward()
+    page.get_by_role("button", name="Continue Editing").click()
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(pattern).to_have_value("Forward draft")
+    page.go_forward()
+    page.get_by_role("button", name="Discard Changes").click()
+    expect(heading(page, "Schedule")).to_be_visible()
+
+
+@pytest.mark.parametrize("start", ["#/services?return=%23%2Fseries", "#/series/900001"])
+def test_series_settings_repeated_back_still_asks_once_and_restores_the_original_entry(
+    downstream, tmp_path, page, start
+):
+    page.add_init_script("Object.defineProperty(window, 'navigation', {value: undefined})")
+    server = signed_in(downstream, tmp_path, page)
+    page.goto(f"{server.url}/{start}")
+    first = f"{server.url}/{start.split('?')[0]}"
+    expect(page).to_have_url(first)
+    page.evaluate("location.hash = '#/settings/quality/9999'")
+    expect(page).to_have_url(re.compile(r"#/settings/quality$"))
+    page.evaluate("location.hash = '#/series/900001'")
+    page.get_by_role("button", name="Series Settings").click()
+    page.get_by_text("Naming", exact=True).click()
+    pattern = page.get_by_label("File Name Pattern")
+    pattern.fill("Keep editing")
+    page.go_back()
+    prompt = page.get_by_role("dialog", name="Save Changes to Series Settings?")
+    expect(prompt).to_be_visible()
+    page.go_back()
+    expect(page).to_have_url(first)
+    with page.expect_event("framenavigated", timeout=3000):
+        prompt.get_by_role("button", name="Continue Editing").click()
+    page.evaluate("location.hash = '#/schedule'")
+    prompt.get_by_role("button", name="Continue Editing").click()
+    expect(page).to_have_url(re.compile(r"#/series/900001$"))
+    expect(pattern).to_have_value("Keep editing")
+    expect(pattern).to_be_focused()
+    page.go_back()
+    prompt.get_by_role("button", name="Discard Changes").click()
+    expect(heading(page, "Quality")).to_be_visible()
+
+
 def test_a_learned_release_time_applied_after_typing_a_zone_is_on_that_zone_clock(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "/900001")
     asked = []
