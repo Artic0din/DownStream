@@ -718,6 +718,44 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
     assert_accessible(page)
 
 
+@pytest.mark.parametrize("motion", ["reduce", "no-preference"])
+def test_catchup_toggle_stays_in_place_when_the_episode_count_wraps(downstream, tmp_path, screen: Page, motion):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    screen.emulate_media(reduced_motion=motion)
+    screen.goto(f"{server.url}/#/downloads/catchup")
+    card = screen.get_by_role("region", name="Harbor Lights")
+    count = card.get_by_text("2 Episodes", exact=True)
+    toggle = card.locator("[data-expand]")
+    arrow = toggle.locator(".chev")
+    panel = screen.locator(f"#{toggle.get_attribute('aria-controls')}")
+    toggle.focus()
+
+    def centres(expanded):
+        expect(toggle).to_be_focused()
+        expect(toggle).to_have_accessible_name("Hide" if expanded else "Episodes")
+        expect(toggle).to_have_attribute("aria-expanded", str(expanded).lower())
+        expect(panel).to_be_visible(visible=expanded)
+        expect(arrow).to_have_css("rotate", "90deg" if expanded else "none")
+        expect(count).to_be_visible()
+        lines = count.evaluate("""el => {
+            const text = document.createRange();
+            text.selectNodeContents(el);
+            return [...text.getClientRects()].map(r => r.right);
+        }""")
+        assert max(lines) <= card.locator(".sc-acts").bounding_box()["x"]
+        if screen.viewport_size["width"] == 390 and not expanded:
+            assert len(lines) == 2
+        return [box["y"] + box["height"] / 2 for box in (toggle.bounding_box(), arrow.bounding_box())]
+
+    baseline = centres(False)
+    for _ in range(2):
+        screen.keyboard.press("Enter")
+        assert centres(True) == pytest.approx(baseline, abs=1)
+        screen.keyboard.press("Space")
+        assert centres(False) == pytest.approx(baseline, abs=1)
+
+
 def test_catchup_cards_collapsed_by_default_with_expand_and_select_all(downstream, tmp_path, screen: Page):
     page = screen
     cfg = configured(tmp_path)
