@@ -271,9 +271,14 @@ def test_multi_service_setup_live_season_plan_reorder_and_detail_pills(downstrea
     expect(svc_link).to_contain_text("4 services")
 
     # Wait for automatic post-save multi-service probe to populate season quality pills
-    expect(screen.locator(".s-head", has_text="Season 1")).to_contain_text("Stan · 2160p HEVC DV", timeout=10_000)
-    expect(screen.locator(".s-head", has_text="Season 7")).to_contain_text("Paramount+ · 1080p AVC SDR")
-    expect(screen.locator(".s-head", has_text="Season 9")).to_contain_text("Binge · 1080p AVC SDR")
+    for n, name, video in (
+        (1, "Stan", "2160p HEVC DV"),
+        (7, "Paramount+", "1080p AVC SDR"),
+        (9, "Binge", "1080p AVC SDR"),
+    ):
+        head = screen.locator(f'[data-season-toggle="{n}"]')
+        expect(head.locator(".trail").get_by_role("img", name=name)).to_be_visible(timeout=10_000)
+        expect(head.locator(".qpill")).to_contain_text(video.split(), timeout=10_000)
     assert_accessible(screen)
 
     # Per-series Upgrade for Higher-Priority Service override in Series Settings sheet

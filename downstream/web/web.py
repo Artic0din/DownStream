@@ -1708,7 +1708,7 @@ def _build_page() -> tuple[dict[str, str], str, str]:
         for path, version in versions.items():
             html = html.replace(f'"{path}"', f'"{path}?v={version}"')
         addresses = {path: f"{path}?v={version}" for path, version in sorted(versions.items())}
-        imports = json.dumps({"imports": {"app": addresses["/js/app.js"], **addresses}})
+        imports = json.dumps({"imports": {"app": addresses["/js/app.js"], **addresses}}, separators=(",", ":"))
         importmap_hash = base64.b64encode(hashlib.sha256(imports.encode("utf8")).digest()).decode("ascii")
         html = re.sub(
             r'<script type="importmap">.*?</script>',
@@ -3822,6 +3822,16 @@ async def series_availability(request):
         else:
             raise web.HTTPBadRequest(text="Invalid refresh parameter")
 
+    cached_only = request.query.get("cached") == "1"
+    cache_path = coord.data_path("availability_cache.json")
+    cache = None
+    if cached_only:
+        if force_refresh or requested_services:
+            raise web.HTTPBadRequest(text="Cached availability cannot request a refresh")
+        cache = await asyncio.to_thread(read_json_cached, cache_path, {})
+        if tvdb_str not in cache:
+            return web.json_response({"tvdb_id": tvdb, "cached": True, "services": []})
+
     snapshot_started = time.time_ns()
     with sonarr_sync.on_coordinator(coord):
         config = await asyncio.to_thread(read_config)
@@ -3917,8 +3927,8 @@ async def series_availability(request):
         coordinator=coord,
     )
 
-    cache_path = coord.data_path("availability_cache.json")
-    cache = await asyncio.to_thread(read_json_cached, cache_path, {})
+    if cache is None:
+        cache = await asyncio.to_thread(read_json_cached, cache_path, {})
     raw_hit = cache.get(tvdb_str)
     cached_entry = raw_hit if isinstance(raw_hit, Mapping) else None
 
@@ -3947,7 +3957,11 @@ async def series_availability(request):
         probe_show = src if src is not None else {"service": service_tag}
         return sonarr_sync.generate_dv_of(probe_show, config)
 
-    if plan.to_probe:
+    if cached_only:
+        is_cache_hit = True
+        compatible_rows = [*plan.kept_rows.values(), *plan.cached_rows_for_delta.values()]
+        hit = {**(cached_entry or {}), "services": compatible_rows}
+    elif plan.to_probe:
         is_cache_hit = False
         probe_started = snapshot_started
 
@@ -10883,13 +10897,22 @@ SERVICE_LIST_MATCHING = 2  # bump when title-matching rules change: kept listing
 service_lists_lock = threading.Lock()  # the sync's threads and the page's checks write it at once
 
 
+def keep_elsewhere(tvdb: int, show: dict, elsewhere: dict, expected_checked: str) -> None:
+    lists_path = sonarr_sync.current_coordinator().data_path("service_lists.json")
+    with service_lists_lock:
+        lists = read_json(lists_path, {})
+        listing = lists.get(str(tvdb))
+        if same_listing(listing, show) and listing.get("checked") == expected_checked:
+            listing.update(elsewhere=elsewhere, elsewhere_checked=datetime.now(timezone.utc).isoformat())
+            write_atomic(lists_path, json.dumps(lists))
+
+
 def keep_service_list(
     tvdb: int,
     show: dict,
     found: dict,
     qualities: dict | None = None,
     elsewhere: dict | None = None,
-    expected_checked: str | None = None,
     qualities_patch: dict | None = None,
     qualities_started: int = 0,
     advance_checked: bool = True,
@@ -10937,10 +10960,6 @@ def keep_service_list(
             return None  # another probe began later and already saved its result
         multi = sonarr_sync.is_multi_source(show)
         cfg = _read_config_raw() if multi else None
-        if expected_checked is not None and (
-            not same_listing(was, show, config=cfg) or was.get("checked") != expected_checked
-        ):
-            return None  # a newer refresh owns the listing now
         kept = (
             {
                 k: was[k]
@@ -10993,7 +11012,7 @@ def keep_service_list(
             primary_title = str(eff_show["title"])
             multi_fields = {}
         lists[str(tvdb)] = {
-            "checked": expected_checked or now,
+            "checked": now,
             **({"probe_started": started} if started else {}),
             "service": primary_service,
             "title": primary_title,
@@ -11276,21 +11295,17 @@ def _season_qualities_multi(
                 if series_ladder is not None
                 else None
             )
-            if climbed is not None:
-                step_num: int | None = climbed[0]
-                best_video = climbed[1]
-            else:
-                step_num = None
-                best_video = quality.best_video_track(parts)
-            video_str = quality.track_label(best_video)
+            available_video = quality.best_video_track(parts)
+            step_num, selected_video = climbed if climbed is not None else (None, available_video)
             audio_str = quality.audio_label(best_audio)
             season_candidates.append(
                 {
                     "service": tag,
                     "title": str(src["title"]),
                     "ladder_step": step_num,
-                    "track": best_video,
-                    "video": video_str,
+                    "track": selected_video,
+                    "video": quality.track_label(selected_video),
+                    "available_video": quality.track_label(available_video),
                     "audio": audio_str,
                 }
             )
@@ -11311,7 +11326,7 @@ def _season_qualities_multi(
         for cand in ranked:
             by_service.setdefault(
                 cand["service"],
-                {"video": cand["video"], "audio": cand["audio"], "step": cand["ladder_step"]},
+                {"video": cand["available_video"], "audio": cand["audio"], "step": cand["ladder_step"]},
             )
         winner = ranked[0]
         if len(ranked) == 1:
@@ -11507,7 +11522,7 @@ def refresh_service_lists(now: datetime) -> int:
 
 def seasons_elsewhere(show: dict, serie: dict, found: dict, *, inst: Mapping | None = None) -> dict:
     """The seasons missing from the series' service found on another one, offered on its page: {season: {"service",
-    "url", "count"}}. Only aired seasons with none of their episodes on the service and no page of
+    "url", "count", "episode_numbers"}}. Only aired seasons with none of their episodes on the service and no page of
     their own; asked of each other service that searches, by the one result of the series' title whose listing holds
     at least half of the season's aired episodes under that season's number."""
     now = datetime.now(timezone.utc).isoformat()
@@ -11546,16 +11561,20 @@ def seasons_elsewhere(show: dict, serie: dict, found: dict, *, inst: Mapping | N
             season,
             aired,
         ) in wanted.items():  # shortcut: by the season's own numbers; a service numbering it otherwise is not found
-            held = len(
-                aired & {t.get("number") for t in listed if int(t.get("season") or 0) == season}
-            )  # a split episode once
-            if str(season) not in out and held * 2 >= len(aired):
-                out[str(season)] = {
-                    "service": service["tag"],
-                    "url": url,
-                    "count": held,
-                    **({"season": season} if season != 1 else {}),
-                }
+            held = aired & {t.get("number") for t in listed if int(t.get("season") or 0) == season}
+            if len(held) * 2 < len(aired):
+                continue
+            key = str(season)
+            if key in out:
+                out[key].setdefault("alternatives", {})[service["tag"]] = sorted(held)
+                continue
+            out[key] = {
+                "service": service["tag"],
+                "url": url,
+                "count": len(held),
+                "episode_numbers": sorted(held),
+                **({"season": season} if season != 1 else {}),
+            }
         time.sleep(SERVICE_LIST_PAUSE)
     return out
 
@@ -11681,7 +11700,12 @@ async def probe(request):
             )
             saved_qualities = {}
             if body.get("tvdbId"):
-                checked = await asyncio.to_thread(keep_service_list, int(body["tvdbId"]), show, found)
+                main_sonarr = inst is None
+                if not main_sonarr:
+                    prior = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
+                    checked = prior.get("checked") if same_listing(prior, show) else None
+                else:
+                    checked = await asyncio.to_thread(keep_service_list, int(body["tvdbId"]), show, found)
                 elsewhere_series = {
                     "id": int(body.get("seriesId") or 0),
                     "title": str(body.get("title") or ""),
@@ -11692,19 +11716,16 @@ async def probe(request):
                     )
                 except (EngineError, requests.RequestException, ValueError) as err:
                     found["elsewhere_error"] = no_credentials(err)
-                    found["elsewhere"] = read_json(lists_path, {}).get(str(body["tvdbId"]), {}).get("elsewhere", {})
-                else:
-                    await asyncio.to_thread(
-                        keep_service_list,
-                        int(body["tvdbId"]),
-                        show,
-                        found,
-                        elsewhere=found["elsewhere"],
-                        expected_checked=checked,
-                    )
-                saved_hit = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
-                if same_listing(saved_hit, show):
-                    saved_qualities = {k: saved_hit[k] for k in ("qualities", "qualities_checked") if k in saved_hit}
+                    saved = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
+                    found["elsewhere"] = saved.get("elsewhere", {}) if same_listing(saved, show) else {}
+                if checked and "elsewhere_error" not in found:
+                    await asyncio.to_thread(keep_elsewhere, int(body["tvdbId"]), show, found["elsewhere"], checked)
+                if main_sonarr:
+                    saved_hit = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
+                    if same_listing(saved_hit, show):
+                        saved_qualities = {
+                            k: saved_hit[k] for k in ("qualities", "qualities_checked") if k in saved_hit
+                        }
         found.pop("_probe_started", None)
         return web.json_response({**found, **saved_qualities, "checked": datetime.now(timezone.utc).isoformat()})
     except EngineError as e:
@@ -11922,7 +11943,7 @@ async def probe_qualities(request):
             "qualities": merged,
             "qualities_checked": qualities_checked,
             "available": found.get("available") or {},
-            **({"pages": found["pages"]} if "pages" in found else {}),
+            **{k: found[k] for k in ("pages", "sources", "untrusted", "number_conflicts") if k in found},
         }
 
     def _run_scoped() -> dict:
@@ -15950,6 +15971,7 @@ async def sync_log(request):
 SESSION_COOKIE = "downloader_session"
 SESSION_DAYS = 30
 STATIC = {
+    **{f"/services/{f.name}": "image/png" for f in (HERE / "static" / "services").glob("*.png")},
     "/apple-touch-icon.png": "image/png",
     "/wordmark.svg": "image/svg+xml",  # the logo, drawn on the sign-in screen
     "/icon-32.png": "image/png",

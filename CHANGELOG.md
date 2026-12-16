@@ -107,6 +107,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- Series and movies now show service logos. Episode rows separate on-disk details from service resolutions and
+  offer Upgrade for matches in the Upgrades tab. (#338)
 - **Downloads puts what needs you first, and a failed run offers its fix.** On a phone, waiting imports, questions and the
   tools sit above History. A failed run's log offers the step that fixes it, and its raw log opens with View Details.
   The Schedule's Next Sync is wider, counts late episodes, and sits under the days on a tablet. (#195)

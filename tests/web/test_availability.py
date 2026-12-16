@@ -1367,6 +1367,8 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
     assert track_calls == ["S02E06", "S03E04", "S04E02", "S05E02", "S06E01", "S07E05"]
     assert row["label"] == "2018 · Purchase"
     assert row["entitlement"] == "Episodes available"
+    assert row["seasons"]["1"]["episode_numbers"] == [1, 2, 3, 4, 5]
+    assert row["seasons"]["3"]["episode_numbers"] == [1, 2, 4]
     assert row["seasons"]["1"]["quality"]["video"] == "2160p HEVC DV"
     assert row["seasons"]["1"]["quality_probed_at"] == t0.isoformat()
     assert row["seasons"]["6"]["quality_probed_at"] == t_3d.isoformat()
@@ -1848,6 +1850,13 @@ async def test_availability_delta_merge_add_change_remove_and_targeted_service_r
             await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
         ).status == 200
 
+        passive = "/api/series/349422/availability?cached=1"
+        cold = await client.get(passive)
+        assert cold.status == 200 and (await cold.json())["services"] == []
+        assert not any(_calls_for_service(fake, tag) for tag in ("ATVP", "BINGE", "PMTP", "STAN"))
+        assert not web_mod.AVAILABILITY_CACHE.exists()
+        assert (await client.get(passive + "&refresh=1")).status == 400
+
         # 1. Cold probe populates all 4 services with per-service signatures & timestamps.
         r1 = await client.get("/api/series/349422/availability")
         assert r1.status == 200 and (await r1.json())["cached"] is False
@@ -1892,6 +1901,9 @@ async def test_availability_delta_merge_add_change_remove_and_targeted_service_r
         cfg["series"][349422]["title"] = "https://www.stan.com.au/watch/fbi-v2"
         cfg["series"][349422]["sources"][0]["title"] = "https://www.stan.com.au/watch/fbi-v2"
         web_mod.write_config(cfg)
+        cached = await client.get(passive)
+        assert {row["service"] for row in (await cached.json())["services"]} == {"ATVP", "BINGE", "PMTP", "NF"}
+        assert not any(_calls_for_service(fake, tag) for tag in ("ATVP", "BINGE", "PMTP", "STAN", "NF"))
         r_url = await client.get("/api/series/349422/availability")
         assert r_url.status == 200
         d_url = await r_url.json()

@@ -94,6 +94,7 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     server = shelf(downstream, tmp_path, screen)
     movie_page(server, screen)
     expect(screen.get_by_role("region", name="Available On")).to_have_count(0)  # not searched yet
+    expect(screen.locator(".hero .service-logo")).to_have_count(0)
     expect(screen.get_by_role("button", name=re.compile("^Download"))).to_have_count(0)
     assert_accessible(screen)
 
@@ -101,6 +102,10 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     expect(screen.locator("#live")).to_have_text("Found on 2 services")
     rows = found.get_by_role("listitem")
     expect(rows).to_have_count(2)
+    for i, (tag, name) in enumerate((("ATVP", "Apple TV+"), ("DSNP", "Disney+"))):
+        for area in (screen.locator(".hero .acts"), rows.nth(i)):
+            expect(area.get_by_role("img", name=name)).to_be_visible()
+            expect(area.locator(f'img[alt="{name}"]')).to_have_attribute("src", f"/services/{tag}.png")
     expect(rows.nth(0)).to_contain_text(re.compile(r"Apple TV\+.*2160p HEVC DV · 15\.2 Mbps.*Audio: English, French"))
     expect(rows.nth(0)).to_contain_text("Subtitles: English")
     expect(rows.nth(1)).to_contain_text(re.compile(r"Disney\+.*1080p AVC SDR · 6\.4 Mbps"))
@@ -131,8 +136,13 @@ def test_the_movies_ladder_decides_the_best_and_a_match_outside_it_cannot_be_dow
     server = downstream({**with_radarr(tmp_path), "quality_ladders": [LADDER]})
     server.sonarr.radarr = [FILM]
     server.log_in(page)
+    page.route("**/services/DSNP.png", lambda route: route.fulfill(status=404))
     movie_page(server, page)
     search_services(page)
+    fallback = page.locator(".hero").get_by_role("img", name="Disney+")
+    expect(fallback).to_be_visible()
+    expect(fallback.locator("img")).to_be_hidden()
+    assert "DSNP" in fallback.evaluate("el => getComputedStyle(el, '::after').content")
     page.get_by_label("Quality").select_option("1080p")
     page.get_by_role("button", name="Save").click()
     expect(page.locator("#live")).to_have_text("Saved")
@@ -186,6 +196,7 @@ def test_a_movie_found_nowhere_says_so_with_the_services_that_failed(downstream,
     expect(found.get_by_role("heading", name="Not Found on Configured Services")).to_be_visible()
     expect(found).to_contain_text("Searched 2 services")
     expect(found).to_contain_text("Disney+: Login refused")
+    expect(screen.locator(".hero .service-logo")).to_have_count(0)
     assert "hunter2" not in screen.content()
     expect(screen.get_by_role("button", name="Search Again")).to_be_enabled()
     expect(screen.get_by_role("button", name=re.compile("^Download"))).to_have_count(0)

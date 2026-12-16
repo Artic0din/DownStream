@@ -49,7 +49,10 @@ def opened(
 
 
 def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, screen):
-    opened(downstream, tmp_path, screen)
+    server = opened(downstream, tmp_path, screen)
+    screen.locator('[data-season-toggle="1"]').click()
+    panel = screen.locator('[data-season-panel="1"]')
+    expect(panel.get_by_role("button", name=re.compile("^Redownload"))).to_have_count(2)
     check = screen.get_by_role("button", name="Check for Upgrades")
     expect(check).to_be_visible()  # never checked
     assert_accessible(screen)
@@ -59,6 +62,9 @@ def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, scree
     found = screen.get_by_role("link", name="2 Upgrades")
     expect(found).to_be_visible(timeout=SLOW)
     expect(screen.locator("#live")).to_have_text("2 upgrades found")
+    expect(panel.get_by_role("button", name=re.compile("^Upgrade"))).to_have_count(2)
+    for episode_id in (1001, 1002):
+        expect(panel.locator(f'[data-redl="{episode_id}"]')).to_have_text("Upgrade")
     assert_accessible(screen)
     found.click()
     expect(screen.get_by_role("heading", name="Episodes", exact=True)).to_be_visible()
@@ -68,6 +74,10 @@ def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, scree
     assert_accessible(screen)
     screen.emulate_media(color_scheme="dark")
     assert_accessible(screen)
+    screen.goto(f"{server.url}/#/downloads/upgrades")
+    upgrades = screen.locator(".scards .tick")
+    expect(upgrades).to_have_count(2)
+    assert sorted(upgrades.evaluate_all("inputs => inputs.map(i => i.value)")) == ["1001", "1002"]
 
 
 def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_path, screen):
@@ -262,3 +272,93 @@ def test_a_full_check_with_nothing_to_better_counts_as_checked(downstream, tmp_p
 
     opened(downstream, tmp_path, page, before=full)
     expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+
+
+def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(downstream, tmp_path, screen):
+    items = [
+        {
+            "episodeId": 1001,
+            "episodeFileId": 1501,
+            "file": "720p AVC SDR",
+            "better": "2160p HEVC DV",
+            "service": "DSNP",
+        },
+        {
+            "episodeId": 1002,
+            "episodeFileId": 1502,
+            "file": "1080p AVC SDR",
+            "better": "1080p AVC SDR",
+            "current_service": "DSNP",
+            "service": "ATVP",
+            "upgrade_reason": "service",
+        },
+    ]
+    screen.route("**/api/upgrades?tvdb=900001", lambda route: route.fulfill(json={"items": items, "scanned": True}))
+    calls = []
+    screen.route(
+        "**/api/ui/download", lambda route: (calls.append(route.request.post_data_json), route.fulfill(json={}))
+    )
+    opened(downstream, tmp_path, screen)
+    screen.locator('[data-season-toggle="1"]').click()
+    for n, (tag, label) in enumerate(
+        (("DSNP", "720p AVC SDR → 2160p HEVC DV · Disney+"), ("ATVP", "Disney+ → Apple TV+ (1080p AVC SDR)")), 1
+    ):
+        row = screen.locator(".s-panel .ep").filter(has_text=f"Episode {n}")
+        expect(row).to_contain_text(label)
+        expect(row.locator(f'.qavail img[src="/services/{tag}.png"]')).to_have_count(1)
+        button = row.get_by_role("button", name=f"Upgrade Harbor Lights S01E0{n}")
+        button.click()
+        dialog = screen.get_by_role("alertdialog", name=f"Upgrade S01E0{n}?")
+        expect(dialog).to_contain_text(label)
+        dialog.get_by_role("button", name="Cancel").click()
+        expect(dialog).to_have_count(0)
+        assert len(calls) == n - 1
+        button.click()
+        dialog.get_by_role("button", name="Upgrade").click()
+        expect(row).to_contain_text("Queued")
+        expect(button).to_have_count(0)
+        assert len(calls) == n
+        assert calls[-1] == {
+            "episodeIds": [1000 + n],
+            "episodeFileIds": {str(1000 + n): 1500 + n},
+            "replace": True,
+            "service": tag,
+        }
+    screen.wait_for_function(SETTLED)
+    assert_accessible(screen)
+
+
+def test_season_does_not_offer_a_running_or_replaced_upgrade(downstream, tmp_path, page):
+    items = [
+        {"episodeId": 1001, "episodeFileId": 1501, "running": True, "service": "ATVP", "better": "2160p"},
+        {"episodeId": 1002, "episodeFileId": 42, "service": "ATVP", "better": "2160p"},
+    ]
+    page.route("**/api/upgrades?tvdb=900001", lambda route: route.fulfill(json={"items": items, "scanned": True}))
+    opened(downstream, tmp_path, page)
+    page.locator('[data-season-toggle="1"]').click()
+    expect(page.locator(".s-panel").get_by_role("button", name=re.compile("^Upgrade"))).to_have_count(0)
+    expect(page.locator('[data-sep="1001"]')).to_have_text("Downloading")
+    expect(page.get_by_role("button", name="Redownload Harbor Lights S01E02")).to_be_visible()
+    expect(page.get_by_role("main").get_by_role("link", name=re.compile("Upgrade"))).to_have_count(0)
+
+
+def test_all_episodes_confirms_and_queues_each_upgrade_on_its_own_service(downstream, tmp_path, page):
+    items = [
+        {"episodeId": 1001, "episodeFileId": 1501, "service": "ATVP", "file": "720p", "better": "1080p"},
+        {"episodeId": 1002, "episodeFileId": 1502, "service": "DSNP", "file": "720p", "better": "2160p"},
+    ]
+    page.route("**/api/upgrades?tvdb=900001", lambda route: route.fulfill(json={"items": items, "scanned": True}))
+    calls = []
+    page.route("**/api/ui/download", lambda route: (calls.append(route.request.post_data_json), route.fulfill(json={})))
+    opened(downstream, tmp_path, page, "/episodes")
+    page.get_by_role("button", name="Select Upgrades, Season 1").click()
+    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Upgrade 2 Episodes").click()
+    dialog = page.get_by_role("alertdialog")
+    expect(dialog).to_contain_text("720p → 1080p · Apple TV+")
+    expect(dialog).to_contain_text("720p → 2160p · Disney+")
+    dialog.get_by_role("button", name="Upgrade").click()
+    expect(page.locator("#live")).to_have_text("2 episodes queued")
+    assert calls == [
+        {"episodeIds": [1001], "episodeFileIds": {"1001": 1501}, "service": "ATVP", "replace": True},
+        {"episodeIds": [1002], "episodeFileIds": {"1002": 1502}, "service": "DSNP", "replace": True},
+    ]

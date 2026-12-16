@@ -1,5 +1,6 @@
 // Radarr's movies (#132): the shelf, and one movie: the services that have it, best first, and its download (#273). Params: tmdb, for one movie.
 import { S, api, banner, busy, empty, esc, failed, field, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
+import { serviceLogo, serviceLogos } from './availability.js';
 
 const STATUS = { missing: 'Missing', downloading: 'Downloading', imported: 'On Disk' };
 const word = m => m.why && m.status === 'missing' ? 'Failed' : STATUS[m.status];
@@ -68,7 +69,7 @@ const stands = m => [m.status, m.why, m.waiting, m.search?.searched_at].join(); 
 const spoken = (label, codes) => codes.length ? `${label}: ${codes.slice(0, 4).map(language).join(', ')}${codes.length > 4 ? ` +${codes.length - 4}` : ''}` : '';
 function available({ search, status, waiting }, verb = status === 'imported' ? 'Redownload' : 'Download') {
   if (!search) return '';
-  const n = search.searched.length, rows = search.matches.map((h, i) => `<div class="cell" role="listitem"><div><div class="t">${esc(svc(h.service))}</div>${
+  const n = search.searched.length, rows = search.matches.map((h, i) => `<div class="cell lead" role="listitem">${serviceLogo(h.service)}<div><div class="t">${esc(svc(h.service))}</div>${
     h.quality ? `<div class="s">${esc(h.quality)}</div>` : ''}${h.track_error ? `<div class="s bad">${esc(h.track_error)}</div>`
     : h.step_label ? `<div class="s"><span class="qpill">Step ${esc(h.ladder_step)}: ${esc(h.step_label)}</span></div>` : ''}${
     [spoken('Audio', h.audio), spoken('Subtitles', h.subtitles)].filter(Boolean).map(l => `<div class="s">${esc(l)}</div>`).join('')}</div><button class="btn sm"
@@ -93,7 +94,8 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
     <div class="meta">${[m.year, word(m)].filter(Boolean).map(esc).join('<span aria-hidden="true">·</span>')}</div>
     ${m.overview ? `<p class="over clamp3">${esc(m.overview)}</p>` : ''}<div class="acts">${m.status === 'downloading' ? '<a class="btn" href="#/downloads">Open Downloads</a>'
     : retry ? act('data-dl', 'primary', 'retry', 'Retry Import') : top ? act('data-dl', 'primary', 'down', imported ? 'Redownload Best' : 'Download Best') + search : search}
-    </div></div></div></section>${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}${available(m)}
+    ${serviceLogos(m.search?.matches.map(h => h.service) || [])}</div></div></div></section>
+    ${m.why ? banner('bad', 'bang', m.waiting ? 'Last Import Failed' : 'Last Download Failed', esc(m.why)) : ''}${available(m)}
     <form data-setup novalidate><div class="sec"><h2 id="mv-setup">Preferences</h2></div><div class="group" role="group" aria-labelledby="mv-setup">
     <div class="fcell"><label for="mv-ladder">Quality</label><select class="field" id="mv-ladder" name="ladder">${
     ladders.map(([v, l]) => `<option value="${esc(v)}" ${v === (u.ladder || '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>

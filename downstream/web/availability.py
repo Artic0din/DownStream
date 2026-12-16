@@ -906,6 +906,11 @@ def probe_service_availability(
         rep_ep = max(eps, key=_episode_number)
         rep_key = f"S{season_num:02d}E{_episode_number(rep_ep):02d}"
         season_key = str(season_num)
+        coverage = {
+            "episodes": len(eps),
+            "episode_numbers": sorted({n for ep in eps if (n := _episode_number(ep)) > 0}),
+            "sample_episode": rep_key,
+        }
 
         reused_quality: dict[str, Any] | None = None
         reused_q_ts: str | None = None
@@ -933,8 +938,7 @@ def probe_service_availability(
 
         if reused_quality is not None and reused_q_ts is not None:
             seasons_out[season_key] = {
-                "episodes": len(eps),
-                "sample_episode": rep_key,
+                **coverage,
                 "quality": reused_quality,
                 "quality_probed_at": reused_q_ts,
             }
@@ -970,8 +974,7 @@ def probe_service_availability(
                     else:
                         season_quality = None
         season_entry: dict[str, Any] = {
-            "episodes": len(eps),
-            "sample_episode": rep_key,
+            **coverage,
             "quality": season_quality,
         }
         if season_quality is not None and quality_ts:

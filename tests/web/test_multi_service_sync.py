@@ -487,7 +487,9 @@ def test_multi_service_probe_series_season_qualities_and_listing_persistence(tmp
         svc = page["service"]
         code = req["wanted"][0]
         if svc == "STAN" and code == "S01E01":
-            return [_track_part(height=2160, width=3840, codec="HEVC", range_="DV", atmos=True)]
+            part = _track_part(height=2160, width=3840, codec="HEVC", range_="DV", atmos=True)
+            part["video"].extend(_track_part()["video"])
+            return [part]
         return [_track_part(height=1080, width=1920, codec="AVC", range_="SDR")]
 
     monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
@@ -507,6 +509,10 @@ def test_multi_service_probe_series_season_qualities_and_listing_persistence(tmp
     assert qualities["8"]["service"] == "PMTP"
     assert "1080p" in qualities["8"]["video"]
     assert qualities["8"]["reason"] == "Only available source"
+
+    limited = web.season_qualities({**show, "ladder": "1080p"}, serie, found, seasons={1}, pause=0)
+    assert limited["1"]["video"] == "1080p AVC SDR"
+    assert limited["1"]["by_service"]["STAN"]["video"] == "2160p HEVC DV"
 
     # Persist in service_lists.json and validate same_listing invalidation on priority/source changes
     web.keep_service_list(349464, show, found, qualities=qualities)

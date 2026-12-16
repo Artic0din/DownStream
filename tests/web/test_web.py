@@ -1430,6 +1430,9 @@ def test_every_icon_the_page_names_is_served_before_login(tmp_path, monkeypatch)
     html = (STATIC / "index.html").read_text()
     icons = set(re.findall(r'<link rel="(?:icon|apple-touch-icon)"[^>]*href="(/[^"]+)"', html))
     assert icons == {"/icon-16.png", "/icon-32.png", "/apple-touch-icon.png"}
+    logos = {f"/services/{path.name}" for path in (STATIC / "services").glob("*.png")}
+    assert "/services/DSNP.png" in logos
+    icons.update(logos)
 
     async def go():
         async with TestClient(TestServer(web.app)) as client:
@@ -1583,7 +1586,8 @@ def test_manual_refresh_searches_other_services_and_returns_suggestions(tmp_path
         return suggestion
 
     monkeypatch.setattr(web, "seasons_elsewhere", search)
-    web.keep_service_list(1, show, found, elsewhere=old)
+    primary = {**found, "available": {"42": {"service": "S01E01"}}} if other_sonarr else found
+    web.keep_service_list(1, show, primary, elsewhere=old)
     before = json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere_checked"]
 
     class Request:
@@ -1603,6 +1607,7 @@ def test_manual_refresh_searches_other_services_and_returns_suggestions(tmp_path
         result.get("elsewhere_error") == {None: None, "limited": "Too many requests", "invalid": "bad season"}[failure]
     )
     assert (inst, web.seasons_elsewhere) in calls
+    assert json.loads(web.SERVICE_LISTS.read_text())["1"]["available"] == primary["available"]
     assert json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere"] == (old if failure else suggestion)
     if failure:
         assert json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere_checked"] == before
@@ -2133,9 +2138,16 @@ def test_a_season_missing_from_its_service_is_found_on_another_and_kept(tmp_path
     ]  # never the series' own service, nor one that cannot search
     # S03 is also found even though it is on disk; S04 has a page and S06 has not aired.
     assert got == {
-        "2": {"service": "STAN", "url": "https://stan/x", "count": 2, "season": 2},
-        "5": {"service": "STAN", "url": "https://stan/x", "count": 1, "season": 5},
-        "3": {"service": "NF", "url": "https://nf/x", "count": 1, "season": 3},
+        "2": {"service": "STAN", "url": "https://stan/x", "count": 2, "season": 2, "episode_numbers": [1, 2]},
+        "5": {
+            "service": "STAN",
+            "url": "https://stan/x",
+            "count": 1,
+            "season": 5,
+            "episode_numbers": [1],
+            "alternatives": {"NF": [1, 2]},
+        },
+        "3": {"service": "NF", "url": "https://nf/x", "count": 1, "season": 3, "episode_numbers": [1]},
     }
     # accepted as the page saves it: the season is asked of that service under its own number
     accepted = {

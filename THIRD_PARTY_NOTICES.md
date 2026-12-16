@@ -12,6 +12,11 @@ On **2026-12-07**, Ryan Foyle (`Artic0din`) created **DownStream** as a hard-for
 
 Subsequent phases unify these trees into the single `downstream` Python package and `aiohttp` server (`#55`–`#59`).
 
+## Service artwork
+
+The icons in `downstream/web/static/services/` come from the services' Australian App Store listings.
+They identify the available streaming services. Each service retains its own trademarks and artwork.
+
 ## Additional Third-Party Licences
 
 ### agent-scripts (MIT)
