@@ -67,7 +67,16 @@
 .qmeta { display: block; font-size: var(--t-cap); color: var(--label-2); }
 .qmeta strong { font-weight: 600; }
 .ep .t, .qmeta, .offer, .eptop .back { overflow-wrap: anywhere; }
-.sheet .adv-sec { margin-top: var(--s4); } .sheet .adv-sec h3 { margin: 0 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
+.sheet[open]:has(.series-settings), .sheet form:has(> .series-settings) { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.sheet:has(.series-settings) :is(.grab, .bar-h) { flex: none; }
+.sheet:has(.series-settings) .bar-h h2 { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.series-settings { overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: var(--s3); }
+.series-settings + [role="alert"] { max-height: 20vh; overflow-y: auto; overflow-wrap: anywhere; }
+.series-settings summary { cursor: pointer; }
+.series-settings summary::-webkit-details-marker { display: none; }
+.series-settings details[open] .chev { rotate: 90deg; }
+.series-settings summary:focus-visible { outline-offset: -2px; box-shadow: none; }
+.series-settings summary:active { background: var(--control-2); }
 /* blurred by a layer of its own: a backdrop filter on .eptop would pin the phone's selection bar to it, not to the screen */
 .eptop::before { content: ""; position: absolute; inset: 0; z-index: -1; background: color-mix(in oklch, var(--bg) 86%, transparent); -webkit-backdrop-filter: blur(24px);
   backdrop-filter: blur(24px); }

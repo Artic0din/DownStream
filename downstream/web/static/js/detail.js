@@ -1,10 +1,10 @@
 // One series (#451): its detail, its set-up (all a series not managed shows) and its episodes. Params: tvdb, and view
 // 'setup' or 'episodes'.
 import { S, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, redraw, save, say, sheet, skeleton, state, svc,
-  turn, unmark, when } from 'app';
+  turn, unmark, values, when } from 'app';
 import { aired, amb, ask, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
   queued, release, running, thisYear, unmonitored, upcoming, weekday } from './series.js';
-import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
+import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, syncExplicitEmpty } from './options.js';
 import { availLine, qualityName, seasonPills, seriesAvailability, serviceLogo, serviceLogos, upgradeDescription } from './availability.js';
 import { formatEpisodeSpans, openTrackPicker, parseRangeExpr } from './tracks.js';
 
@@ -346,28 +346,31 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
   const bcDaysVal = Array.isArray(bc.days) ? bc.days.map(x => dayNames[x] ?? x).join(', ') : '';
   const dlOnlyVal = u.download_only === true ? 'true' : u.download_only === false ? 'false' : '';
   const upPrioVal = u.upgrade_by_service_priority === true ? 'true' : u.upgrade_by_service_priority === false ? 'false' : '';
-  const body = `<div class="adv-sec"><h3>Schedule & Timing</h3><div class="group">${tog('hide_schedule', 'Hide from Schedule', hidden)}
+  const section = title => `<details class="group"><summary class="cell go">${title}${ic('chev', 'chev')}</summary>`;
+  const body = `<div class="group">${tog('hide_schedule', 'Hide from Schedule', hidden)}
     ${field('since', 'Download Since', { value: origSince, attrs: 'placeholder="YYYY-MM-DD"' })}
+    ${sel('ladder', 'Quality Priority', ladders, u.ladder)}
+    ${tog('skip_upgrades', 'Skip Quality Upgrades', !!u.skip_upgrades)}
+    ${sel('upgrade_by_service_priority', 'Upgrade for Higher-Priority Service', [['', 'Inherit Global'], ['true', 'On'], ['false', 'Off']], upPrioVal)}
+    ${sel('download_only', 'Download Only', [['', 'Inherit Global'], ['true', 'Download Only'], ['false', 'Import to Sonarr']], dlOnlyVal)}</div>
+    ${section('Audio & Subtitles')}
+    ${field('audio_accept', 'Accepted Audio Languages', { value: u.audio_accept || '', attrs: 'placeholder="en, fr"' })}
+    ${field('audio_prefer', 'Preferred Audio Language', { value: u.audio_prefer || '', attrs: 'placeholder="en"' })}
+    ${field('subs_accept', 'Accepted Subtitles', { value: u.subs_accept || '', attrs: 'placeholder="en"' })}</details>
+    ${section('Release Schedule')}
     ${field('release_time', 'Release Time', { value: u.release_time || '', attrs: 'placeholder="23:30"' })}
     ${field('release_zone', 'Release Time Zone', { value: u.release_zone || '', attrs: 'placeholder="Local" autocapitalize="off" spellcheck="false"' })}
     ${field('release_day', 'Release Day Offset', { value: String(u.release_day ?? 0), type: 'number', attrs: 'min="-14" max="1"' })}
-    ${field('release_gap', 'Gap Between Episodes (min)', { value: String(u.release_gap ?? 0), type: 'number', attrs: 'min="0" max="600"' })}${sug}</div></div>
-    <div class="adv-sec"><h3>Broadcast</h3><div class="group">
+    ${field('release_gap', 'Gap Between Episodes (min)', { value: String(u.release_gap ?? 0), type: 'number', attrs: 'min="0" max="600"' })}${sug}</details>
+    ${section('Broadcast Schedule')}
     ${field('bc_start', 'First Episode Date', { value: bc.start || '', attrs: 'placeholder="YYYY-MM-DD"' })}
     ${field('bc_from', 'First Episode Code', { value: bc.from || '', attrs: 'placeholder="S01E01"' })}
     ${field('bc_time', 'Broadcast Time', { value: bc.time || '', attrs: 'placeholder="20:00"' })}
     ${sel('bc_every', 'Cadence', [['weekly', 'Weekly'], ['daily', 'Daily']], bc.every || 'weekly')}
     ${field('bc_days', 'Days (mon, tue...)', { value: bcDaysVal, attrs: 'placeholder="mon, thu"' })}
     ${field('bc_per', 'Episodes per Evening', { value: bc.per_evening ? String(bc.per_evening) : '', type: 'number', attrs: 'min="1" max="9"' })}
-    ${field('bc_gap', 'Minutes Between Episodes', { value: bc.gap ? String(bc.gap) : '', type: 'number', attrs: 'min="0" max="600"' })}</div></div>
-    <div class="adv-sec"><h3>Quality & Audio</h3><div class="group">${sel('ladder', 'Quality Priority', ladders, u.ladder)}
-    ${tog('skip_upgrades', 'Skip Quality Upgrades', !!u.skip_upgrades)}
-    ${sel('upgrade_by_service_priority', 'Upgrade for Higher-Priority Service', [['', 'Inherit Global'], ['true', 'On'], ['false', 'Off']], upPrioVal)}
-    ${sel('download_only', 'Download Only', [['', 'Inherit Global'], ['true', 'Download Only'], ['false', 'Import to Sonarr']], dlOnlyVal)}
-    ${field('audio_accept', 'Accepted Audio Languages', { value: u.audio_accept || '', attrs: 'placeholder="en, fr"' })}
-    ${field('audio_prefer', 'Preferred Audio Language', { value: u.audio_prefer || '', attrs: 'placeholder="en"' })}
-    ${field('subs_accept', 'Accepted Subtitles', { value: u.subs_accept || '', attrs: 'placeholder="en"' })}</div></div>
-    <div class="adv-sec"><h3>Numbering & Naming</h3><div class="group">
+    ${field('bc_gap', 'Minutes Between Episodes', { value: bc.gap ? String(bc.gap) : '', type: 'number', attrs: 'min="0" max="600"' })}</details>
+    ${section('Episode Numbering')}
     ${field('season_offset', 'Season Offset', { value: String(u.season_offset ?? 0), type: 'number' })}
     ${field('season_offset_from', 'Season Offset From', { value: String(u.season_offset_from ?? 1), type: 'number', attrs: 'min="1"' })}
     ${field('episode_offset', 'Episode Offset', { value: String(u.episode_offset ?? 0), type: 'number' })}
@@ -375,27 +378,49 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
     ${field('episode_map', 'Episode Map (S01E01: S01E02)', { type: 'textarea', value: fmtKV(u.episode_map) })}
     ${field('parts', 'Parts per Episode', { value: u.parts ? String(u.parts) : '', type: 'number', attrs: 'min="0" max="4"' })}
     ${tog('join_parts', 'Join Multi-Part Episodes', u.join_parts !== false)}
-    ${sel('episode_name', 'Episode Title Mode', [['joined', 'Joined Parts'], ['keep', 'Keep Service Title'], ['always', 'Always Service Title']], u.episode_name || 'joined')}
-    ${field('file_name', 'File Name Pattern', { value: u.file_name || '' })}
     ${tog('programmes', 'Each Episode Is Own Programme', !!u.programmes)}
     ${field('programme_map', 'Programme Map (S01E01: url)', { type: 'textarea', value: fmtKV(u.programme_map) })}
     ${field('season_pages', 'Season Pages (season: service|url)', { type: 'textarea',
       value: Object.entries(u.season_pages || {}).map(([k, v]) => `${k}: ${v.service ? `${v.service}|` : ''}${v.url || ''}`).join('\n') })}
+    </details>
+    ${section('Naming')}
+    ${sel('episode_name', 'Episode Title Mode', [['joined', 'Joined Parts'], ['keep', 'Keep Service Title'], ['always', 'Always Service Title']], u.episode_name || 'joined')}
+    ${field('file_name', 'File Name Pattern', { value: u.file_name || '' })}
     <div class="cell"><div><div class="t">Sonarr Episode Titles</div><div class="s">Switch titles to your country language</div></div>
-      <button class="btn sm" type="button" data-local-lang>Use Local Titles</button></div></div></div>
-    <div class="adv-sec"><h3>Options, Fallback & Sonarrs</h3><div class="group">
+      <button class="btn sm" type="button" data-local-lang>Use Local Titles</button></div></details>
+    ${section('Download Options')}
     ${field('options', 'Download Options (--flag value)', { type: 'textarea', value: fmtOpts(u.options, eeSkip) })}
-    ${explicitEmptyFields('ser', u.options, eeSpecs)}
+    ${explicitEmptyFields('ser', u.options, eeSpecs)}</details>
+    ${section('Service Overrides')}
     ${field('service_options', 'Service Options (--flag value)', { type: 'textarea', value: fmtOpts(u.service_options), note: svcOptNote })}
     ${field('fallback_profiles', 'Fallback Profiles', { value: u.fallback_profiles || '', note: profNote })}
     ${sel('fb_service', 'Fallback Service', svcs, fb.service)}
-    ${field('fb_title', 'Fallback Title / URL', { value: fb.title || '' })}
+    ${field('fb_title', 'Fallback Title / URL', { value: fb.title || '' })}</details>
+    ${section('Sonarr Overrides')}
     ${tog('main_off', 'Skip Main Sonarr (Extra Sonarrs Only)', !!u.main_off)}
-    ${field('ser_sonarrs', 'Per-Sonarr Overrides (JSON)', { type: 'textarea', value: u.sonarrs ? JSON.stringify(u.sonarrs, null, 2) : '' })}</div></div>`;
-  const d = sheet(`${s.title} Settings`, body, {
+    ${field('ser_sonarrs', 'Per-Sonarr Overrides (JSON)', { type: 'textarea', value: u.sonarrs ? JSON.stringify(u.sonarrs, null, 2) : '' })}</details>`;
+  const d = sheet(`${s.title} Settings`, `<div class="series-settings">${body}</div>`, {
     action: 'Save',
-    submit: async form => {
+    submit: async () => {
       const g = n => form.elements[n]?.value ?? '';
+      const reject = (input, message) => {
+        const group = input.closest('details');
+        if (group) group.open = true;
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+        requestAnimationFrame(() => {
+          if (input.matches(':focus')) input.scrollIntoView({ block: 'center' });
+        });
+        throw new Error(message);
+      };
+      const invalid = form.querySelector(':invalid');
+      if (invalid) reject(invalid, invalid.validationMessage);
+      let options;
+      try { options = collectOpts(form, g('options'), 'ser', eeSpecs); }
+      catch (error) {
+        const missing = [...form.querySelectorAll('[data-ee-val]:enabled')].find(el => !/[^,\s]/.test(el.value));
+        reject(missing || form.elements.options, error.message);
+      }
       const hideNow = form.elements.hide_schedule.checked;
       const season_pages = {};
       for (const [k, raw] of Object.entries(parseKV(g('season_pages')))) {
@@ -411,12 +436,20 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
       const bcDays = g('bc_days').split(/[,\s]+/).map(parseDay).filter(x => x !== null);
       const broadcast = bcStart || bcTime || bcDays.length ? { ...bc, start: bcStart, from: g('bc_from').trim() || bc.from || 'S01E01',
         time: bcTime, every: g('bc_every') || 'weekly', days: bcDays, per_evening: Number(g('bc_per') || 1), gap: Number(g('bc_gap') || 0) } : null;
+      if (broadcast && !bcStart) reject(form.elements.bc_start, 'Enter the first episode date.');
+      if (broadcast && !bcTime) reject(form.elements.bc_time, 'Enter the broadcast time.');
       const fallback = g('fb_service') || g('fb_title').trim() ? { ...fb, service: g('fb_service'), title: g('fb_title').trim(),
         options: fb.options || {}, service_options: fb.service_options || {} } : null;
-      let sonarrs = u.sonarrs;
+      if (fallback && !fallback.service) reject(form.elements.fb_service, 'Choose a fallback service.');
+      if (fallback && !fallback.title) reject(form.elements.fb_title, 'Enter the fallback title or URL.');
+      let sonarrs = null;
       if (g('ser_sonarrs').trim()) {
-        try { sonarrs = JSON.parse(g('ser_sonarrs')); } catch { throw new Error('Per-Sonarr Overrides must be valid JSON'); }
-      } else sonarrs = null;
+        try { sonarrs = JSON.parse(g('ser_sonarrs')); } catch { reject(form.elements.ser_sonarrs, 'Per-Sonarr Overrides must be valid JSON'); }
+        const isMap = v => v && typeof v === 'object' && !Array.isArray(v);
+        if (!isMap(sonarrs) || !Object.values(sonarrs).every(isMap)) {
+          reject(form.elements.ser_sonarrs, 'Use a JSON object with settings for each Sonarr.');
+        }
+      }
       const dlOnly = g('download_only'), upPrio = g('upgrade_by_service_priority'), sinceIn = g('since').trim();
       const edits = {
         since: sinceIn === origSince ? u.since : sinceIn,
@@ -444,14 +477,66 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         programmes: form.elements.programmes.checked,
         programme_map: parseKV(g('programme_map')),
         season_pages,
-        options: collectOpts(form, g('options'), 'ser', eeSpecs),
-        service_options: parseOpts(g('service_options')),
+        options,
+        service_options: {},
         fallback_profiles: g('fallback_profiles').trim(),
         fallback,
         main_off: form.elements.main_off.checked,
-        ...(sonarrs ? { sonarrs } : { sonarrs: null }),
+        sonarrs,
       };
-      S.config = await save(S.config, `series:${s.tvdbId}`, edits);
+      const current = values(form), changes = {};
+      const changed = Object.keys({ ...initial, ...current }).filter(name => name !== 'hide_schedule' && initial[name] !== current[name]);
+      for (const name of changed) {
+        const key = name.startsWith('bc_') ? 'broadcast' : name.startsWith('fb_') ? 'fallback'
+          : name === 'ser_sonarrs' ? 'sonarrs' : name.startsWith('ser_') ? 'options' : name;
+        changes[key] = edits[key];
+      }
+      if ('release_zone' in changes || 'release_time' in changes) {
+        changes.release_time = edits.release_time;
+        changes.release_zone = edits.release_zone;
+      }
+      for (const input of form.querySelectorAll('[data-ee-val]:enabled')) {
+        const flag = input.dataset.eeVal;
+        if (initial[input.name] === input.value) options[flag] = u.options[flag];
+      }
+      for (const name of Object.keys(changes)) {
+        if (name === 'options' || name === 'service_options') {
+          for (const [flag, value] of Object.entries(u[name] || {})) {
+            if (value === '' && !Object.hasOwn(changes[name], flag)) changes[name][flag] = value;
+          }
+          const original = new Set(initial[name].split('\n')), seen = new Set();
+          for (const line of current[name].split('\n')) {
+            if (!line.trim()) continue;
+            const [, flag, value] = line.trim().match(/^(-\S+)(?:\s+(.*))?$/) || [];
+            if (!flag || seen.has(flag)) reject(form.elements[name], 'Use one distinct flag per line, starting with a dash.');
+            seen.add(flag);
+            changes[name][flag] = original.has(line) ? u[name][flag] : value ?? true;
+          }
+        } else if (name.endsWith('_map') || name === 'season_pages') {
+          const lines = current[name].split('\n').filter(line => line.trim());
+          if (Object.keys(changes[name]).length !== lines.length) reject(form.elements[name], 'Use one key and value per line, separated by a colon or equals sign.');
+        }
+      }
+      try { S.config = await save(S.config, `series:${s.tvdbId}`, changes); }
+      catch (error) {
+        if (error.status !== 400 || !form.isConnected || !d.open) throw error;
+        const fields = changed.map(name => form.elements[name]).filter(el => !el.disabled && el.type !== 'checkbox');
+        if (fields.length === 1) reject(fields[0], error.message);
+        const subject = error.message.toLowerCase().replace(/^the /, '').split(' of ')[0];
+        const aliases = {
+          'audio upgrade language': 'audio_prefer', 'required subtitle languages': 'subs_accept', 'start date': 'since',
+          'episode table': 'episode_map', 'season numbers': 'season_map', 'programme urls': 'programme_map', 'fallback url': 'fb_title',
+        };
+        const named = fields.find(el => el.name === aliases[subject] || el.labels[0]?.textContent.toLowerCase() === subject);
+        if (named) reject(named, error.message);
+        const typed = fields.filter(el => el.localName !== 'select');
+        if (typed.length === 1) reject(typed[0], error.message);
+        for (const input of fields) {
+          const group = input.closest('details');
+          if (group) group.open = true;
+        }
+        throw error;
+      }
       if (hideNow !== (S.config.hidden_series || []).includes(s.tvdbId)) {
         try {
           S.config.hidden_series = await api('/api/hidden', { tvdbId: s.tvdbId, hidden: hideNow });
@@ -463,9 +548,10 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
       if (root.isConnected && d.open) { say('Saved'); onSaved(); }
     },
   });
-  d.querySelector('form').addEventListener('change', e => syncExplicitEmpty(e.target));
+  const form = d.querySelector('form'), initial = values(form);
+  form.addEventListener('change', e => syncExplicitEmpty(e.target));
   let applies = 0;
-  d.querySelector('form').addEventListener('click', async e => {
+  form.addEventListener('click', async e => {
     const b = e.target.closest('button');
     if (b?.matches('[data-apply-rel]')) {  // learnt on the saved zone's clock: on one typed since, asked again on that one
       const field = d.querySelector('[name="release_zone"]'), zone = field.value.trim(), n = ++applies;
