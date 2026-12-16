@@ -374,7 +374,7 @@ def convert(value, kind: str):
         if isinstance(value, str):
             return value.strip().lower() not in ("false", "0", "no", "off", "")
         return bool(value)
-    if kind in ("list", "int_list") and isinstance(value, list):
+    if kind in ("list", "int_list") and isinstance(value, (list, tuple)):
         items = [part.strip() for v in value for part in str(v).split(",") if part.strip()]
         return [int(v.rstrip("pP")) for v in items] if kind == "int_list" else items
     text = str(value).strip()

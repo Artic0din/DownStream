@@ -1670,9 +1670,9 @@ export function render(root, { tvdb, view }) {
   state().then(() => {
     if (!root.isConnected || !S) return;
     const s = S.series.find(s => s.tvdbId === +tvdb);
-    if (!s) return replace(failed('Series', 'Can’t Find This Series', 'Sonarr doesn’t list it any more.'));
+    if (!s) return seen && !clean() ? say('Sonarr doesn’t list this series any more.') : replace(failed('Series', 'Can’t Find This Series', 'Sonarr doesn’t list it any more.'));
     if (!seen) show(s);
     else if (clean() && before !== inputs(s)) replace('', s);
-  }, e => replace(loadFailed(e)));
+  }, e => { if (seen && !clean()) say(e.message); else replace(loadFailed(e)); });
   return stop;
 }

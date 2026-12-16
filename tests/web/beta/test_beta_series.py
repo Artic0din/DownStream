@@ -2902,3 +2902,20 @@ def test_service_logos_follow_episode_ids_and_exact_coverage_across_series_views
     assert not actions
     screen.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(screen)
+
+
+def test_cached_series_setup_keeps_edits_when_state_refresh_fails(downstream, tmp_path, page: Page):
+    opened(downstream, tmp_path, page)
+    expect(page.get_by_role("link", name=re.compile("Harbor Lights"))).to_be_visible()
+    held: list[Route] = []
+    page.route("**/api/state", lambda route: held.append(route), times=1)
+    page.evaluate("() => { location.hash = '#/series/900001/setup'; }")
+    series_input = page.get_by_role("main").get_by_label("Series", exact=True)
+    expect(series_input).to_be_visible()
+    series_input.fill("custom-locator-123")
+    wait_until(lambda: bool(held))
+    with page.expect_response("**/api/state"):
+        held[0].fulfill(status=502, body=DOWN, content_type="text/plain")
+    expect(series_input).to_be_visible()
+    expect(series_input).to_have_value("custom-locator-123")
+    expect(page.locator("#live")).to_contain_text(DOWN)

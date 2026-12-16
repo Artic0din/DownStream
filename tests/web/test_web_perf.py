@@ -1764,3 +1764,10 @@ def test_config_response_and_used_services_refresh_with_inputs(tmp_path, monkeyp
     assert web.services_in_use() == ["STAN"]
     web.write_atomic(tmp_path / "backup_offsite.json", '{"ok":true}')
     assert json.loads(saved())["backups"]["offsite"] == {"ok": True}
+
+
+def test_options_convert_accepts_frozen_tuple_lists():
+    from downstream.web import options
+
+    assert options.convert(("a", "b"), "list") == ["a", "b"]
+    assert options.convert(("1080p", "720p"), "int_list") == [1080, 720]

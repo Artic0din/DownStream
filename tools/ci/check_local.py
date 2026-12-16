@@ -189,6 +189,7 @@ def select_tests(changes: set[str]) -> set[str]:
             if stem in {"sw", "manifest"}:
                 selected.add("tests/web/test_pwa_and_notifications.py")
         elif path.startswith("downstream/web/"):
+            selected.add("tests/web/test_file_stamp.py")
             for group in WEB_MODULES.get(stem, stem).split():
                 target = f"tests/web/test_{group}.py"
                 selected.add(target if (ROOT / target).is_file() else "tests/web/test_web.py")

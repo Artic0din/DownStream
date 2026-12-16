@@ -61,7 +61,7 @@ class Vaults:
         self.unreported: dict[tuple[UUID | str, str], KeySource] = {}
         self.tally: tuple[set[UUID], int] | None = None
         self.lock = Lock()
-        self._pool: ThreadPoolExecutor | None = None
+        self._pools: dict[Vault, ThreadPoolExecutor] = {}
         self._inflight = 0
         self._closing = False
         self._closed = False
@@ -87,13 +87,15 @@ class Vaults:
         """The tables a lookup reads, in order: the service's own, then the generic one."""
         return (self.service,) if self.service.lower() == GENERIC else (self.service, GENERIC)
 
-    def _executor(self) -> ThreadPoolExecutor:
+    def _executor(self, vault: Vault) -> ThreadPoolExecutor:
         with self.lock:
             if self._closed:
                 raise RuntimeError("Vaults closed")
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(thread_name_prefix="vault")
-            return self._pool
+            pool = self._pools.get(vault)
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vault")
+                self._pools[vault] = pool
+            return pool
 
     def get_key(self, kid: UUID | str) -> tuple[str | None, KeySource | None]:
         """Get Key from the first Vault it can by KID (Key ID) and Service.
@@ -134,10 +136,10 @@ class Vaults:
                     return self.supplied(kid, key, source)
             if not remote:
                 return None, None
-            pool = self._executor()
             futures: dict[Future[str | None], Vault] = {}
             try:
                 for vault in remote:
+                    pool = self._executor(vault)
                     with self.lock:
                         self._inflight += 1
                     try:
@@ -173,8 +175,11 @@ class Vaults:
             self._close_vaults()
 
     def _close_vaults(self) -> None:
-        if self._pool is not None:
-            self._pool.shutdown(wait=False)
+        with self.lock:
+            pools = list(self._pools.values())
+            self._pools.clear()
+        for pool in pools:
+            pool.shutdown(wait=False)
         for vault in self.vaults:
             try:
                 vault.close()
@@ -456,7 +461,8 @@ class Vaults:
                 return 0
             self._inflight += 1
         try:
-            return sum(self._executor().map(write, vaults))
+            futures = [self._executor(vault).submit(write, vault) for vault in vaults]
+            return sum(future.result() for future in futures)
         finally:
             self._finish_inflight(None)
 

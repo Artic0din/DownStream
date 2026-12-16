@@ -83,3 +83,15 @@ def test_close_waits_for_a_push(monkeypatch) -> None:
     monkeypatch.setattr(remote, "add_key", push)
     assert stores.add_key("kid", "aa" * 16) == 1
     assert closed.is_set()
+
+
+def test_slow_vault_does_not_stall_fast_vault() -> None:
+    slow = FakeVault("slow", None, delay=0.5)
+    fast = FakeVault("fast", "bb" * 16, delay=0.005)
+    with make(slow, fast) as stores:
+        for i in range(20):
+            start = time.monotonic()
+            key, source = stores.get_key(f"kid-{i}")
+            elapsed = time.monotonic() - start
+            assert (key, source) == ("bb" * 16, fast)
+            assert elapsed < 0.25, f"lookup {i} stalled for {elapsed:.3f}s behind slow vault"

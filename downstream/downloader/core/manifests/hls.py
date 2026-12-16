@@ -912,9 +912,8 @@ class HLS:
                     else:
                         with open(file, "rb") as segment:
                             shutil.copyfileobj(segment, x, 1024 * 1024)
-            if delete:
-                for file in via:
-                    file.unlink()
+                    if delete:
+                        file.unlink()
 
         # Downloads are complete. Consume numbered files in order and keep only the current block's spans.
         remaining = deque(sorted(file for file in segment_save_dir.iterdir() if file.stem.isdigit()))

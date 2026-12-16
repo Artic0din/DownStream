@@ -7480,11 +7480,7 @@ def backups_info() -> dict:
     coord = sonarr_sync.current_coordinator()
     folder = coord.data_path("backups")
     offsite = coord.data_path("backup_offsite.json")
-    try:
-        info = folder.stat()
-        folder_stamp = (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)
-    except FileNotFoundError:
-        folder_stamp = ()
+    folder_stamp = _optional_stamp(folder)
     try:
         key = (folder, folder_stamp, _optional_stamp(offsite))
     except OSError:
