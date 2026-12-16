@@ -403,24 +403,22 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
     action: 'Save',
     submit: async () => {
       const g = n => form.elements[n]?.value ?? '';
-      const reject = (input, message) => {
-        const group = input.closest('details');
+      form.querySelectorAll('[aria-invalid="true"]').forEach(unmark);
+      const invalid = (el, message) => {
+        if (el.hasAttribute('aria-invalid')) return;
+        const group = el.closest('details'), id = `${el.id}-error`;
         if (group) group.open = true;
-        input.setAttribute('aria-invalid', 'true');
-        input.focus();
-        requestAnimationFrame(() => {
-          if (input.matches(':focus')) input.scrollIntoView({ block: 'center' });
-        });
-        throw new Error(message);
+        el.setAttribute('aria-invalid', 'true');
+        el.setAttribute('aria-describedby', id);
+        el.closest('.fcell').insertAdjacentHTML('beforeend', `<p class="fnote bad" role="alert" id="${esc(id)}">${ic('alert')}${esc(message)}</p>`);
       };
-      const invalid = form.querySelector(':invalid');
-      if (invalid) reject(invalid, invalid.validationMessage);
-      let options;
-      try { options = collectOpts(form, g('options'), 'ser', eeSpecs); }
-      catch (error) {
-        const missing = [...form.querySelectorAll('[data-ee-val]:enabled')].find(el => !/[^,\s]/.test(el.value));
-        reject(missing || form.elements.options, error.message);
-      }
+      const reveal = el => {
+        el.focus({ preventScroll: true });
+        el.closest('.fcell').scrollIntoView({ block: 'center' });
+        return LATE;
+      };
+      for (const el of form.querySelectorAll(':invalid')) invalid(el, el.validationMessage);
+      const options = collectOpts(form, g('options'), 'ser', eeSpecs, invalid);
       const hideNow = form.elements.hide_schedule.checked;
       const season_pages = {};
       for (const [k, raw] of Object.entries(parseKV(g('season_pages')))) {
@@ -435,20 +433,20 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
       const scheduling = bcStart || bcTime || days || changed.some(name => name.startsWith('bc_') && g(name).trim());
       const broadcast = scheduling ? { ...bc, start: bcStart, from: g('bc_from').trim() || bc.from || 'S01E01',
         time: bcTime, every: g('bc_every') || 'weekly', days: bcDays, per_evening: Number(g('bc_per') || 1), gap: Number(g('bc_gap') || 0) } : null;
-      if (broadcast && !bcStart) reject(form.elements.bc_start, 'Enter the first episode date.');
-      if (broadcast && !bcTime) reject(form.elements.bc_time, 'Enter the broadcast time.');
-      if (days && (!bcDays.length || bcDays.includes(-1))) reject(form.elements.bc_days, 'Enter days such as mon, thu or numbers from 0 to 6.');
+      if (broadcast && !bcStart) invalid(form.elements.bc_start, 'Enter the first episode date.');
+      if (broadcast && !bcTime) invalid(form.elements.bc_time, 'Enter the broadcast time.');
+      if (days && (!bcDays.length || bcDays.includes(-1))) invalid(form.elements.bc_days, 'Enter days such as mon, thu or numbers from 0 to 6.');
       const fallback = g('fb_service') || g('fb_title').trim() ? { ...fb, service: g('fb_service'), title: g('fb_title').trim(),
         options: fb.options || {}, service_options: fb.service_options || {} } : null;
-      if (fallback && !fallback.service) reject(form.elements.fb_service, 'Choose a fallback service.');
-      if (fallback && !fallback.title) reject(form.elements.fb_title, 'Enter the fallback title or URL.');
+      if (fallback && !fallback.service) invalid(form.elements.fb_service, 'Choose a fallback service.');
+      if (fallback && !fallback.title) invalid(form.elements.fb_title, 'Enter the fallback title or URL.');
       let sonarrs = null;
       if (g('ser_sonarrs').trim()) {
-        try { sonarrs = JSON.parse(g('ser_sonarrs')); } catch { reject(form.elements.ser_sonarrs, 'Per-Sonarr Overrides must be valid JSON'); }
-        const isMap = v => v && typeof v === 'object' && !Array.isArray(v);
-        if (!isMap(sonarrs) || !Object.values(sonarrs).every(isMap)) {
-          reject(form.elements.ser_sonarrs, 'Use a JSON object with settings for each Sonarr.');
-        }
+        try {
+          sonarrs = JSON.parse(g('ser_sonarrs'));
+          const isMap = v => v && typeof v === 'object' && !Array.isArray(v);
+          if (!isMap(sonarrs) || !Object.values(sonarrs).every(isMap)) invalid(form.elements.ser_sonarrs, 'Use a JSON object with settings for each Sonarr.');
+        } catch { invalid(form.elements.ser_sonarrs, 'Per-Sonarr Overrides must be valid JSON'); }
       }
       const dlOnly = g('download_only'), upPrio = g('upgrade_by_service_priority'), sinceIn = g('since').trim();
       const edits = {
@@ -506,15 +504,20 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
           for (const line of current[name].split('\n')) {
             if (!line.trim()) continue;
             const [, flag, value] = line.trim().match(/^(-\S+)(?:\s+(.*))?$/) || [];
-            if (!flag || seen.has(flag)) reject(form.elements[name], 'Use one distinct flag per line, starting with a dash.');
+            if (!flag || seen.has(flag)) {
+              invalid(form.elements[name], 'Use one distinct flag per line, starting with a dash.');
+              break;
+            }
             seen.add(flag);
             changes[name][flag] = original.has(line) ? u[name][flag] : value ?? true;
           }
         } else if (name.endsWith('_map') || name === 'season_pages') {
           const lines = current[name].split('\n').filter(line => line.trim());
-          if (Object.keys(changes[name]).length !== lines.length) reject(form.elements[name], 'Use one key and value per line, separated by a colon or equals sign.');
+          if (Object.keys(changes[name]).length !== lines.length) invalid(form.elements[name], 'Use one key and value per line, separated by a colon or equals sign.');
         }
       }
+      const first = form.querySelector('[aria-invalid="true"]');
+      if (first) return reveal(first);
       const panel = form.querySelector('.series-settings');
       form.querySelector('.primary').focus();
       panel.inert = true;
@@ -523,16 +526,18 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
         panel.inert = false;
         if (error.status !== 400 || !form.isConnected || !d.open) throw error;
         const fields = changed.map(name => form.elements[name]).filter(el => !el.disabled && el.type !== 'checkbox');
-        if (fields.length === 1) reject(fields[0], error.message);
         const subject = error.message.toLowerCase().replace(/^the /, '').split(' of ')[0];
         const aliases = {
           'audio upgrade language': 'audio_prefer', 'required subtitle languages': 'subs_accept', 'start date': 'since',
           'episode table': 'episode_map', 'season numbers': 'season_map', 'programme urls': 'programme_map', 'fallback url': 'fb_title',
         };
         const named = fields.find(el => el.name === aliases[subject] || el.labels[0]?.textContent.toLowerCase() === subject);
-        if (named) reject(named, error.message);
         const typed = fields.filter(el => el.localName !== 'select');
-        if (typed.length === 1) reject(typed[0], error.message);
+        const target = named || (fields.length === 1 ? fields[0] : typed.length === 1 && typed[0]);
+        if (target) {
+          invalid(target, error.message);
+          return reveal(target);
+        }
         for (const input of fields) {
           const group = input.closest('details');
           if (group) group.open = true;
@@ -545,8 +550,10 @@ async function seriesSettingsSheet(root, s, u, onSaved) {
           S.config.hidden_series = await api('/api/hidden', { tvdbId: s.tvdbId, hidden: hideNow });
         } catch (err) {
           panel.inert = false;
+          const message = `Series settings saved, but Hide from Schedule failed: ${err.message}`;
+          panel.insertAdjacentHTML('beforebegin', `<p class="fnote bad" id="sheet-err" role="alert">${ic('alert')}${esc(message)}</p>`);
           form.elements.hide_schedule.focus();
-          throw new Error(`Series settings saved, but Hide from Schedule failed: ${err.message}`);
+          return LATE;
         }
       }
       if (root.isConnected && d.open) say('Saved');

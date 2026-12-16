@@ -1501,12 +1501,15 @@ def test_series_settings_reveal_the_field_to_correct(downstream, tmp_path, scree
     toggle.click()
     save = sheet.get_by_role("button", name="Save")
     save.click()
-    expect(sheet.get_by_role("alert")).to_be_in_viewport(ratio=1)
+    alert = sheet.get_by_role("alert")
+    expect(alert).to_be_in_viewport(ratio=1)
+    expect(field).to_have_accessible_description(alert.inner_text())
     expect(field).to_be_focused()
     expect(field).to_be_in_viewport(ratio=1)
     expect(field).to_have_value(invalid)
     expect(save).to_be_in_viewport(ratio=1)
     field.fill(correction)
+    expect(alert).to_have_count(0)
     save.click()
     expect(sheet).not_to_be_visible()
 
@@ -1581,10 +1584,10 @@ def test_series_settings_reject_invalid_days_and_allow_clearing_a_broadcast(down
     assert "broadcast" not in saved["series"]["900001"]
 
 
-def test_series_settings_focus_the_missing_broadcast_time_instead_of_the_entered_date(downstream, tmp_path, page):
-    opened(downstream, tmp_path, page, "/900001")
-    page.get_by_role("button", name="Series Settings").click()
-    sheet = page.get_by_role("dialog")
+def test_series_settings_focus_the_missing_broadcast_time_instead_of_the_entered_date(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
     broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
     broadcast.click()
     sheet.get_by_label("First Episode Date").fill("2026-10-01")
@@ -1594,13 +1597,13 @@ def test_series_settings_focus_the_missing_broadcast_time_instead_of_the_entered
     expect(sheet.get_by_label("First Episode Date")).to_have_value("2026-10-01")
 
 
-def test_series_settings_reveal_an_empty_custom_priority(downstream, tmp_path, page):
+def test_series_settings_reveal_an_empty_custom_priority(downstream, tmp_path, screen):
     config = configured(tmp_path)
     flags = {"--quality": 720, "--tag": "New  York", "--sub-track-name-template": " {name} ", "--sub-format": ""}
     config["series"][900001]["options"] = flags
-    server = opened(downstream, tmp_path, page, "/900001", config)
-    page.get_by_role("button", name="Series Settings").click()
-    sheet = page.get_by_role("dialog")
+    server = opened(downstream, tmp_path, screen, "/900001", config)
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
     options = sheet.get_by_text("Download Options", exact=True)
     options.click()
     sheet.get_by_label("Range Priority", exact=True).select_option("custom")
@@ -1611,27 +1614,155 @@ def test_series_settings_reveal_an_empty_custom_priority(downstream, tmp_path, p
     sheet.get_by_label("Range Priority", exact=True).select_option("clear")
     sheet.get_by_role("button", name="Save").click()
     expect(sheet).not_to_be_visible()
-    saved = page.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]
+    saved = screen.request.get(f"{server.url}/api/ui/config", headers=HEADERS).json()["config"]
     assert saved["series"]["900001"]["options"] == {**flags, "--range-priority": {"clear": True}}
 
 
-def test_series_settings_do_not_shift_a_release_learned_while_editing_the_zone(downstream, tmp_path, page):
-    server = opened(downstream, tmp_path, page, "/900001")
-    page.get_by_role("button", name="Series Settings").click()
-    sheet = page.get_by_role("dialog")
+def test_series_settings_do_not_shift_a_release_learned_while_editing_the_zone(downstream, tmp_path, screen):
+    server = opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
     sheet.get_by_text("Release Schedule", exact=True).click()
     sheet.get_by_label("Release Time Zone").fill("Europe/Paris")
     url = f"{server.url}/api/ui/config"
-    series = page.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"]
-    learned = save_config(page, server.url, {"series:900001": {**series, "release_time": "14:00"}})
+    series = screen.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"]
+    learned = save_config(screen, server.url, {"series:900001": {**series, "release_time": "14:00"}})
     assert learned.ok
-    before = page.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"]
+    before = screen.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"]
     assert before["release_time"] == "14:00" and "release_zone" not in before
-    with page.expect_response(url) as saved:
+    with screen.expect_response(url) as saved:
         sheet.get_by_role("button", name="Save").click()
     assert saved.value.status == 409
     expect(sheet.get_by_role("alert")).to_contain_text("changed elsewhere")
-    assert page.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"] == before
+    assert screen.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"] == before
+
+
+def test_series_settings_reveals_invalid_overrides_and_clears_the_error_on_correction(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides.fill("{oops")
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    sheet.get_by_role("button", name="Save").click()
+
+    message = "Per-Sonarr Overrides must be valid JSON"
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    expect(overrides).to_be_in_viewport(ratio=1)
+    expect(overrides).to_be_focused()
+    expect(overrides).to_have_value("{oops")
+    expect(overrides).to_have_attribute("aria-invalid", "true")
+    expect(overrides).to_have_accessible_description(message)
+
+    overrides.fill("{}")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    expect(overrides).not_to_have_attribute("aria-invalid", "true")
+    expect(overrides).to_have_accessible_description("")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).to_have_count(0)
+
+
+def test_series_settings_focuses_invalid_options_before_overrides(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    screen.get_by_role("button", name="Series Settings").click()
+    sheet = screen.get_by_role("dialog")
+    save = sheet.get_by_role("button", name="Save")
+    options = sheet.get_by_label("Download Options")
+    priority = sheet.get_by_label("Range Priority", exact=True)
+    value = sheet.get_by_label("Range Priority value")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
+    broadcast.click()
+    date = sheet.get_by_label("First Episode Date")
+    date.fill("2026-10-01")
+    broadcast.click()
+    section = sheet.get_by_text("Download Options", exact=True)
+    section.click()
+    options.fill("--range-priority SDR")
+    priority.select_option("custom")
+    section.click()
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides.fill("{oops")
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    save.click()
+
+    time = sheet.get_by_label("Broadcast Time")
+    expect(time).to_be_focused()
+    expect(time).to_have_accessible_description("Enter the broadcast time.")
+    expect(options).to_be_visible()
+    expect(overrides).to_be_visible()
+    date.fill("")
+    section.click()
+    save.click()
+    expect(time).not_to_have_attribute("aria-invalid", "true")
+    message = "Use the Range Priority control instead of typing --range-priority here"
+    expect(options).to_be_focused()
+    expect(options).to_have_accessible_description(message)
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    expect(value).to_have_accessible_description("Range Priority needs a value, or choose Clear (empty)")
+    expect(overrides).to_have_accessible_description("Per-Sonarr Overrides must be valid JSON")
+    options.fill("")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    save.click()
+
+    message = "Range Priority needs a value, or choose Clear (empty)"
+    expect(value).to_be_focused()
+    expect(value).to_have_accessible_description(message)
+    expect(on_screen(sheet, message)).to_have_count(1)
+    expect(on_screen(sheet, "Per-Sonarr Overrides must be valid JSON")).to_have_count(1)
+    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
+    priority.select_option("inherit")
+    expect(on_screen(sheet, message)).to_have_count(0)
+    save.click()
+    expect(overrides).to_be_focused()
+    expect(overrides).to_have_value("{oops")
+
+
+def test_series_settings_keeps_edits_and_save_in_reach_after_a_server_failure(downstream, tmp_path, screen):
+    opened(downstream, tmp_path, screen, "/900001")
+    settings = screen.get_by_role("button", name="Series Settings")
+    settings.click()
+    sheet = screen.get_by_role("dialog")
+    release = sheet.get_by_label("Release Time", exact=True)
+    sheet.get_by_text("Release Schedule", exact=True).click()
+    release.fill("23:30")
+    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    overrides.fill("{}")
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    save = sheet.get_by_role("button", name="Save")
+    errors = iter(["DownStream is restarting", "Try again shortly"])
+    screen.route(
+        "**/api/ui/config",
+        lambda route: route.fulfill(status=502, content_type="text/plain", body=next(errors)),
+        times=2,
+    )
+    with screen.expect_response("**/api/ui/config") as failed:
+        sheet.get_by_label("Fallback Title / URL").press("Enter")
+    assert failed.value.status == 502
+
+    alert = sheet.get_by_role("alert")
+    expect(alert).to_have_text("DownStream is restarting")
+    expect(alert).to_be_in_viewport(ratio=1)
+    expect(save).to_be_in_viewport(ratio=1)
+    expect(save).to_be_focused()
+    expect(release).to_have_value("23:30")
+    expect(overrides).to_have_value("{}")
+
+    save.click()
+    expect(alert).to_have_text("Try again shortly")
+    expect(alert).to_have_count(1)
+    overrides.fill("")
+    expect(alert).to_have_count(0)
+    with screen.expect_response("**/api/ui/config") as retried:
+        save.click()
+    assert retried.value.ok
+    expect(sheet).to_have_count(0)
+    settings.click()
+    sheet.get_by_text("Release Schedule", exact=True).click()
+    expect(release).to_have_value("23:30")
+    expect(alert).to_have_count(0)
 
 
 def test_a_learned_release_time_applied_after_typing_a_zone_is_on_that_zone_clock(downstream, tmp_path, page):

@@ -71,7 +71,7 @@
 .sheet:has(.series-settings) :is(.grab, .bar-h) { flex: none; }
 .sheet:has(.series-settings) .bar-h h2 { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .series-settings { overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: var(--s3); }
-.series-settings + [role="alert"] { max-height: 20vh; overflow-y: auto; overflow-wrap: anywhere; }
+.sheet form:has(> .series-settings) .fnote.bad { max-height: 20vh; overflow-y: auto; overflow-wrap: anywhere; }
 .series-settings summary { cursor: pointer; }
 .series-settings summary::-webkit-details-marker { display: none; }
 .series-settings details[open] .chev { rotate: 90deg; }
