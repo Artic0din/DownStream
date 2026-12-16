@@ -1951,7 +1951,15 @@ def test_service_logos_follow_episode_ids_and_exact_coverage_across_series_views
         "checked": NOW.isoformat(),
         "available": {"1001": {"source": "ATVP"}, "1003": {"source": "ATVP"}},
         "sources": {
-            "ATVP": {"service": "ATVP", "available": {"1001": {}, "1003": {}}},
+            "ATVP": {
+                "service": "ATVP",
+                "untrusted": True,
+                "available": {
+                    "1001": {"service": "S02E01"},
+                    "1002": {"service": "S02E02", "match": "title"},
+                    "1003": {"service": "S02E03", "match": "title", "same": True},
+                },
+            },
             "DSNP:first": {"service": "DSNP", "available": {"1003": {}}},
             "DSNP:second": {"service": "DSNP", "available": {"1003": {}}},
             "CONFLICT": {"available": {"1002": {}}, "number_conflicts": [1002]},
@@ -1995,6 +2003,9 @@ def test_service_logos_follow_episode_ids_and_exact_coverage_across_series_views
     expect(head.locator(".trail .service-logo")).to_have_count(5)
     expect(head.locator(".season-quality")).to_have_attribute("title", "Season sample from Disney+")
     head.click()
+    expect(screen.locator(".s-panel .ep").first.locator('.offer:has(img[src="/services/ATVP.png"])')).to_have_text(
+        "1080p"
+    )
     expect(screen.locator(".s-panel .ep").first.locator('img[src="/services/NF.png"]')).to_have_count(1)
     expect(screen.locator(".s-panel .ep").first.locator('img[src="/services/BINGE.png"]')).to_have_count(1)
     for row in (
