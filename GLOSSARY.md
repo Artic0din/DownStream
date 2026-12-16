@@ -37,3 +37,4 @@ The next acceptable **Source** for an episode when the first choice is missing o
 
 **Upgrade**:
 A proposed replacement for a file on disk that improves picture quality or matches the current quality on a service with higher **Service priority**.
+A streaming profile can also recommend a higher-scoring replacement within a tier, including an audio-only improvement when enabled.

@@ -7238,7 +7238,7 @@ def _probe_and_rank_episode_sources(
             if choice.reasons:
                 probe_errors.append((page, ep_code, ValueError(", ".join(choice.reasons))))
                 continue
-            step, track, decision = choice.tier, choice.parts[0]["video"], choice.public()
+            step, track, decision = choice.tier, choice.parts[0]["video"], choice.public(page["title"])
         elif src_ladder is not None:
             climbed = quality.climb(src_ladder, parts, gen_dv)
             if climbed is None:
@@ -7302,20 +7302,12 @@ def _probe_and_rank_episode_sources(
             }
         )
 
-    ranked = sorted(
+    ranked = sources.rank_candidates(
         candidates,
-        key=lambda c: (
-            profiles.rank(c.get("decision"))
-            + sources.candidate_rank_key(
-                c["service"],
-                ladder_step=c["step"],
-                ladder=series_ladder,
-                track=c["track"],
-                show=show,
-                config=config,
-                fallback_order=fallback_order,
-            )
-        ),
+        ladder=series_ladder,
+        show=show,
+        config=config,
+        fallback_order=fallback_order,
     )
     if target and not strict_target:
         preferred = [c for c in ranked if c["service"] == target]
@@ -7370,7 +7362,10 @@ def apply_ladder_tracks(
         choice = profiles.select(ladder, show["service"], episodes, request, show)
         if choice.reasons or not choice.tier:
             raise ValueError(", ".join(choice.reasons))
-        if show.get("_profile_stamp") and choice.public()["stamp"] != show["_profile_stamp"]:
+        if (
+            show.get("_profile_stamp")
+            and choice.public(request.get("title_id") or show.get("title"))["stamp"] != show["_profile_stamp"]
+        ):
             raise ValueError("Selected tracks changed. Review this download again.")
         for key in (
             _MANUAL_TRACK_YAML_KEYS
@@ -11155,15 +11150,6 @@ def _run_episodes_in_context(
                     multi_cancelled = False
                     multi_failed_early = False
                     all_probed_cleanly = False
-                    strict_upgrade = bool(
-                        target_service
-                        and (
-                            replace
-                            or multi_show.get("_bypass_track_defaults")
-                            or bool((extra or {}).get("profile_stamps"))
-                            or multi_show.get("_strict_target_service") == target_service
-                        )
-                    )
                     try:
                         if rank_episode_sources is _DEFAULT_RANK_EPISODE_SOURCES:
                             ranked_candidates, probe_errors, _, all_probed_cleanly = _probe_and_rank_episode_sources(
@@ -11197,6 +11183,19 @@ def _run_episodes_in_context(
                         else:
                             probe_errors.append((show, service_sxxeyy, e))
                             ranked_candidates = []
+
+                    if stamp := ((extra or {}).get("profile_stamps") or {}).get(str(base_ep["id"])):
+                        ranked_candidates = [
+                            c for c in ranked_candidates if (c.get("decision") or {}).get("stamp") == stamp
+                        ]
+                        if not ranked_candidates:
+                            probe_errors.append(
+                                (
+                                    show,
+                                    service_sxxeyy,
+                                    ValueError("Selected tracks changed. Review this download again."),
+                                )
+                            )
 
                     if multi_cancelled:
                         shutil.rmtree(out, ignore_errors=True)
@@ -11908,14 +11907,7 @@ def _run_episodes_in_context(
                         missing = output_state.missing_suffix
                         target_names = (
                             target_service
-                            if multi
-                            and target_service
-                            and (
-                                replace
-                                or multi_show.get("_bypass_track_defaults")
-                                or bool((extra or {}).get("profile_stamps"))
-                                or multi_show.get("_strict_target_service") == target_service
-                            )
+                            if multi and strict_upgrade
                             else (
                                 ", ".join(s["service"] for s in sources.ordered_sources(multi_show, config))
                                 if multi

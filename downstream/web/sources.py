@@ -419,13 +419,16 @@ def rank_candidates(
     fallback_order: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Return copies of ``candidates`` ordered best-first by quality, then service priority."""
+    scored = any(c.get("decision") for c in candidates)
+    if scored:
+        candidates = sorted(candidates, key=lambda c: c["service"])
+        fallback_order = ()
     ranked = quality.rank_candidates(
         candidates,
         ladder=ladder,
         priority_fn=lambda svc: priority_rank(svc, show, config, fallback_order=fallback_order),
     )
-
-    if any(c.get("decision") for c in ranked):
+    if scored:
         from .profiles import rank
 
         ranked.sort(key=lambda c: rank(c.get("decision")))

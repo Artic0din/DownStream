@@ -18,7 +18,7 @@ const button = (k, text) => `<button class="btn sm" type="button" data-act="${k}
 
 export async function editProfile(root, C, i, preset, helpers) {
   const { CODECS, RANGES, saving, renamed, refuse, opts, head, back, gone } = helpers;
-  const templates = await api('/api/profiles/preview', { templates: true });
+  const templates = await helpers.templates();
   if (gone()) return;
   const existing = C.quality_ladders[i], groups = templates.quality_ladders;
   const draft = structuredClone(existing || groups.find(l => l.name === preset));

@@ -455,7 +455,7 @@ def judged(
     """The film with the picture its ladder would take there, or the service's best when there is none to take."""
     if ladder and "profile" in ladder:
         choice = profiles.select(ladder, film.service, parts, request)
-        film = replace(film, decision=choice.public())
+        film = replace(film, decision=choice.public(film.title_id))
         if choice.reasons:
             return replace(film, track_error=", ".join(choice.reasons))
         parts = [

@@ -311,3 +311,33 @@ def test_unknown_bitrate_cannot_bypass_exclusions_on_indistinguishable_video():
     assert profiles.select(ladder, "NF", parts).reasons
     parts[0]["video"].pop(0)
     assert profiles.select(ladder, "NF", parts).tier == 1
+
+
+def test_profile_ties_use_picture_before_unconfigured_service_order(monkeypatch, tmp_path):
+    cfg = config_for()
+    cfg["quality_ladders"][2]["profile"]["rules"] = []
+    show = {"sources": [{"service": svc, "title": svc} for svc in ("NF", "ATVP")]}
+    ep = {"seasonNumber": 1, "episodeNumber": 1}
+    rates = {"NF": 5000, "ATVP": 6000}
+    monkeypatch.setattr(sync, "resolve_worker", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(sync, "wrong_number", lambda *a: None)
+    monkeypatch.setattr(sync, "download_request", lambda *a: {})
+    monkeypatch.setattr(sync, "list_tracks", lambda page, *a: listing(rates[page["service"]]))
+
+    def winner():
+        return sync.rank_episode_sources(show, ep, cfg, tmp_path)[0]["service"]
+
+    assert winner() == "ATVP"
+    rates["ATVP"] = 5000
+    assert winner() == "ATVP"
+    cfg["settings"]["service_priority"] = ["NF"]
+    assert winner() == "NF"
+
+
+def test_uncertain_access_and_payment_are_distinct():
+    from downstream.web import profiles
+
+    assert profiles.access_error({"availability": {"access": "unknown"}}) == "Needs confirmation: access unknown"
+    assert profiles.access_error({"availability": {"paid": True}}) == "Payment required"
+    assert profiles.access_error({"availability": {"access": "denied"}}) == "Access denied"
+    assert not profiles.access_error({"availability": {"paid": True, "access": "granted"}})

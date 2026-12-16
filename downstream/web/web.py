@@ -3563,6 +3563,7 @@ async def profile_preview(request: web.Request) -> web.Response:
         return web.json_response(
             [
                 {
+                    "complete": not report.failures,
                     "matches": [m.decision for m in report.matches if m.ladder_fit],
                     "failures": [
                         {"service": m.service, "reason": m.track_error} for m in report.matches if not m.ladder_fit
@@ -13814,14 +13815,16 @@ async def _submit_download(coord: JobCoordinator, body: dict):
             include_current=profile_upgrade,
         )
         by_id = {str(r["id"]): r["matches"] for r in reports}
-        if any(not choices for choices in by_id.values()) or any(
-            not any(d["stamp"] == stamp for d in by_id.get(k, [])) for k, stamp in stamps.items()
-        ):
-            raise web.HTTPConflict(text="No matching tracks remain. Review the download again.")
-        if profile_upgrade and any(not choices[0].get("comparison", {}).get("upgrade") for choices in by_id.values()):
-            raise web.HTTPConflict(text="The replacement no longer meets the upgrade policy. Check upgrades again.")
-        if target_service:
-            stamps = {k: values[0]["stamp"] for k, values in by_id.items()}
+        if stamps.keys() - by_id.keys():
+            raise web.HTTPConflict(text="Profile changed. Review the download again.")
+        for key, choices in by_id.items():
+            selected = next((d for d in choices if key not in stamps or d["stamp"] == stamps[key]), None)
+            if not selected:
+                raise web.HTTPConflict(text="No matching tracks remain. Review the download again.")
+            if profile_upgrade and not selected.get("comparison", {}).get("upgrade"):
+                raise web.HTTPConflict(text="The replacement no longer meets the upgrade policy. Check upgrades again.")
+            if target_service:
+                stamps[key] = selected["stamp"]
         if stamps:
             extra = {**(extra or {}), "profile_stamps": stamps}
     found_for = body.get("episodeFileIds", {})  # Replace from upgrade finds: the file each was checked against (#535)

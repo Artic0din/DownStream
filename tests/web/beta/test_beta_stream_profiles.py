@@ -1,3 +1,4 @@
+import pytest
 from playwright.sync_api import expect
 
 from beta_harness import SERIES, configured, jobs_for, on_screen, wait_until
@@ -120,17 +121,28 @@ def test_movie_manual_choice_rechecks_tracks(downstream, tmp_path, page):
     assert server.downloader.job_options[key]["vbitrate"] == 4200
 
 
-def test_manual_episode_source_survives_revalidation(downstream, tmp_path, page):
+@pytest.mark.parametrize(("second", "rate"), [("DSNP", 5000), ("ATVP", 4200), ("ATVP", 5000)])
+def test_manual_episode_source_survives_revalidation(downstream, tmp_path, page, second, rate):
     cfg = {**configured(tmp_path), **templates()}
     cfg["settings"]["quality_ladder"] = "1080p Quality HDR"
     cfg["series"][900001]["sources"] = [
         {"service": "ATVP", "title": SERIES[0][3]},
-        {"service": "DSNP", "title": "harbor"},
+        {"service": second, "title": "harbor"},
     ]
     server = downstream(cfg)
-    for tag, title in (("ATVP", SERIES[0][3]), ("DSNP", "harbor")):
+    started = []
+    start = server.downloader._start_job
+
+    def record(service, title_id, **kwargs):
+        started.append((service, title_id))
+        return start(service, title_id, **kwargs)
+
+    server.downloader.engine.on_call("jobs.start", record)
+    for tag, title in (("ATVP", SERIES[0][3]), (second, "harbor")):
         server.downloader.tracks_payload_by_source[tag, title] = {
-            "video": [{"codec": "HEVC", "range": "HDR10", "height": 1080, "bitrate": 5000}],
+            "video": [
+                {"codec": "HEVC", "range": "HDR10", "height": 1080, "bitrate": rate if title == "harbor" else 5000}
+            ],
             "audio": [{"language": "en", "is_original": True, "channels": "5.1", "atmos": False, "codec": "EC3"}],
             "subtitles": [{"language": "en"}],
         }
@@ -140,10 +152,12 @@ def test_manual_episode_source_survives_revalidation(downstream, tmp_path, page)
     page.locator("[data-get]").click()
     dialog = page.get_by_role("dialog", name="Review Download")
     expect(dialog.get_by_text("Recommended · Tier 1 · 950 points")).to_be_visible()
-    dialog.get_by_label("Source").select_option(label="Disney+")
+    dialog.get_by_label("Source").select_option(label="Disney+" if second == "DSNP" else "Apple TV+ · Listing 2")
     dialog.get_by_role("button", name="Download", exact=True).click()
     wait_until(lambda: jobs_for(server, "S01E03"), 10)
-    assert jobs_for(server, "S01E03")[0]["service"] == "DSNP"
+    job = jobs_for(server, "S01E03")[0]
+    assert job["service"] == second and started == [(second, "harbor")]
+    assert server.downloader.job_options[job["job_id"]]["vbitrate"] == rate
 
 
 def test_manual_redownload_explains_unknown_disk_without_claiming_an_upgrade(downstream, tmp_path, page):
@@ -213,3 +227,26 @@ def test_unsaved_movie_rule_does_not_change_the_saved_search(downstream, tmp_pat
     page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
     expect(page.get_by_role("button", name="Search Services")).to_be_visible()
     expect(page.locator("[data-found]")).to_have_count(0)
+
+
+def test_incomplete_profile_check_is_distinct_from_no_match(downstream, tmp_path, page):
+    server_with_tracks(downstream, tmp_path, page, "series/900001/episodes", active=True)
+    page.route(
+        "**/api/profiles/preview",
+        lambda route: route.fulfill(
+            json=[
+                {
+                    "id": 1003,
+                    "code": "S01E03",
+                    "matches": [],
+                    "failures": [{"service": "ATVP", "reason": "Timeout"}],
+                    "complete": False,
+                }
+            ]
+        ),
+    )
+    page.locator('.tick[value="1003"]').check()
+    page.locator("[data-get]").click()
+    dialog = page.get_by_role("dialog", name="Review Download")
+    expect(dialog.get_by_text("Check incomplete")).to_be_visible()
+    expect(dialog.get_by_text("No eligible source")).to_have_count(0)

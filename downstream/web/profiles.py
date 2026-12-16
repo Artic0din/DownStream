@@ -80,9 +80,9 @@ class Decision:
     options: dict = field(default_factory=dict)
     score_first: bool = False
 
-    def public(self) -> dict:
+    def public(self, listing: object = "") -> dict:
         result = asdict(self)
-        result["stamp"] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
+        result["stamp"] = hashlib.sha256(json.dumps([str(listing), result], sort_keys=True).encode()).hexdigest()
         return result
 
 
@@ -241,8 +241,12 @@ def _allowed(track: Row, codes: list[str]) -> bool:
 
 def access_error(item: Row) -> str:
     access = item.get("availability") or {}
-    if access.get("access") in ("denied", "unknown") or (access.get("paid") and access.get("access") != "granted"):
-        return "Access not confirmed or payment required"
+    if access.get("access") == "unknown":
+        return "Needs confirmation: access unknown"
+    if access.get("paid") and access.get("access") != "granted":
+        return "Payment required"
+    if access.get("access") == "denied":
+        return "Access denied"
     return ""
 
 

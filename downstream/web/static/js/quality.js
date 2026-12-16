@@ -222,17 +222,21 @@ export function render(root, { ladder }) {
       history.replaceState(history.state, '', '#/settings/quality');
       return redraw();
     }
+    let presets;
+    const templates = () => presets ??= api('/api/profiles/preview', { templates: true });
     const openProfile = preset => import('./profiles.js').then(m => !gone && m.editProfile(root, C, i, preset,
-      { CODECS, RANGES, saving, renamed, refuse, opts, head, back, gone: () => gone })).catch(e => !gone && refuse(e));
+      { CODECS, RANGES, saving, renamed, refuse, opts, head, back, templates, gone: () => gone })).catch(e => !gone && refuse(e));
     if (was.profile) return openProfile();
     const steps = was.steps.map(norm), original = JSON.stringify(steps);
     paint(root, ladderPage(C, i, was));
     const form = root.querySelector('form'), button = root.querySelector('[form="f-ladder"]'), ol = form.querySelector('.lsteps');
     if (fresh) {
-      const presets = ['Maximum Quality', '4K HDR', '1080p Quality HDR', '1080p Balanced', '1080p Compatibility'];
-      form.querySelector('.group').insertAdjacentHTML('afterbegin', `<label class="cell">Start from${inline('Start from',
-        [['', 'Empty Ladder'], ...presets.map(n => [n, n])], '', 'data-preset')}</label>`);
-      form.querySelector('[data-preset]').onchange = e => openProfile(e.target.value);
+      templates().then(({ quality_ladders }) => {
+        if (gone) return;
+        form.querySelector('.group').insertAdjacentHTML('afterbegin', `<label class="cell">Start from${inline('Start from',
+          [['', 'Empty Ladder'], ...quality_ladders.map(l => [l.name, l.name])], '', 'data-preset')}</label>`);
+        form.querySelector('[data-preset]').onchange = e => openProfile(e.target.value);
+      }).catch(e => !gone && refuse(e));
     } else {
       form.querySelector('.group').insertAdjacentHTML('beforeend', '<button type="button" class="cell" data-convert>Convert to Download Profile</button>');
       form.querySelector('[data-convert]').onclick = () => openProfile();

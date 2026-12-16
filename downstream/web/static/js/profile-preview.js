@@ -22,11 +22,14 @@ export function decisionView(d, recommended = false) {
 }
 
 export function profileReport(report, choose = false) {
+  const name = (d, i) => report.matches.some((other, n) => n !== i && other.service === d.service)
+    ? `${svc(d.service)} · Listing ${i + 1}` : svc(d.service);
+  const empty = report.complete === false ? 'Check incomplete' : 'No eligible source';
   return `<section><div class="sec"><h2>${esc(report.code || 'Movie')}</h2></div><div class="group">
-    ${report.matches.map((d, i) => `<div class="cell"><div><h3>${esc(svc(d.service))}</h3>${decisionView(d, !i)}</div></div>`).join('') || '<div class="cell">No eligible source</div>'}
+    ${report.matches.map((d, i) => `<div class="cell"><div><h3>${esc(name(d, i))}</h3>${decisionView(d, !i)}</div></div>`).join('') || `<div class="cell">${empty}</div>`}
     ${report.failures.map(r => `<div class="cell"><span class="bad">${esc(svc(r.service))} · ${esc(r.reason)}</span></div>`).join('')}
     ${choose && report.matches.length > 1 ? `<label class="cell">Source<select class="field inline" name="source-${esc(report.id)}"><option value="">Automatic</option>
-      ${report.matches.map((d, i) => `<option value="${i}">${esc(svc(d.service))}</option>`).join('')}</select></label>` : ''}
+      ${report.matches.map((d, i) => `<option value="${i}">${esc(name(d, i))}</option>`).join('')}</select></label>` : ''}
     </div></section>`;
 }
 export async function reviewDownload(body) {
