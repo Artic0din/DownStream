@@ -100,7 +100,7 @@ def test_1_setup_from_a_new_install(downstream, screen):
         "**/api/setup", lambda route: route.fulfill(status=400, content_type="text/plain", body=error), times=1
     )
     finish.click()
-    expect(screen.get_by_text(error)).to_be_visible()
+    expect(on_screen(screen, error)).to_be_visible()
     expect(finish).to_be_focused()
     expect(finish).to_have_accessible_description(error)
     finish.click()
