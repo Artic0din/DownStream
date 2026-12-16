@@ -510,3 +510,17 @@ def test_all_and_inherited_audio_languages_survive_queue_selection():
         sync.apply_ladder_tracks({"service": "NF"}, params, ladder, parts)
         assert set(params["a_lang"]) == expected
         assert params["exact_lang"]
+
+
+def test_independent_track_scoring_keeps_the_full_decision_and_stamp():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for())
+    parts = listing()
+    parts[0]["video"].extend(listing(9000, "HDR10P")[0]["video"])
+    parts[0]["audio"].append({**parts[0]["audio"][0], "language": "en", "atmos": True})
+    fast = profiles.select(ladder, "NF", parts).public("listing")
+    # A non-matching rejection requires checking every combination without changing the result.
+    ladder["_rules"].append({"name": "Other service", "field": "service", "value": "AMZN", "reject": True})
+    assert profiles.select(ladder, "NF", parts).public("listing") == fast
+    assert fast["score"] == 1850

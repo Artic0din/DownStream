@@ -4,7 +4,9 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from . import quality
@@ -81,7 +83,7 @@ class Decision:
     score_first: bool = False
 
     def public(self, listing: object = "") -> dict:
-        result = asdict(self)
+        result = deepcopy(vars(self))
         result["stamp"] = hashlib.sha256(json.dumps([str(listing), result], sort_keys=True).encode()).hexdigest()
         return result
 
@@ -95,16 +97,22 @@ def rank(decision: Row | None) -> tuple[int, ...]:
     return (0, *cost, tier) if decision["score_first"] else (0, tier, *cost)
 
 
+@lru_cache(maxsize=128)
+def _channel_count(value: str) -> int:
+    return sum(quality.audio_layout(value))
+
+
 def _channels(track: Row) -> float | None:
-    layout = quality.audio_layout(track.get("channels"))
-    return sum(layout) or None
+    return _channel_count(str(track.get("channels") or 0)) or None
 
 
 def _matches(rule: Row, part: Row, service: str) -> bool | None:
     video, audio = part["video"], part["audio"]
     key, value = rule["field"], rule["value"]
-    if rule.get("height") and quality.eq_height(video) != rule["height"]:
-        return False if quality.eq_height(video) else None
+    if rule.get("height") or key == "height":
+        height = quality.eq_height(video)
+        if rule.get("height") and height != rule["height"]:
+            return False if height else None
     if rule.get("codec") and video.get("codec") != rule["codec"]:
         return False if video.get("codec") else None
     if key in ("above_kbps", "below_kbps"):
@@ -113,7 +121,7 @@ def _matches(rule: Row, part: Row, service: str) -> bool | None:
             return None
         return rate > value if key == "above_kbps" else rate < value
     if key == "height":
-        return quality.eq_height(video) == value if quality.eq_height(video) else None
+        return height == value if height else None
     if key in ("codec", "range"):
         return video[key] == value if video.get(key) else None
     if key == "service":
@@ -129,7 +137,7 @@ def _matches(rule: Row, part: Row, service: str) -> bool | None:
         return None
     if key in ("min_channels", "channels"):
         count = _channels(audio)
-        needed = sum(quality.audio_layout(value))
+        needed = _channel_count(str(value or 0))
         if not count:
             return None
         return count >= needed if key == "min_channels" else count == needed
@@ -140,7 +148,12 @@ def _matches(rule: Row, part: Row, service: str) -> bool | None:
 
 
 def language_code(value: Any) -> str:
-    head, dash, tail = str(value or "").lower().partition("-")
+    return _language_code(str(value or ""))
+
+
+@lru_cache(maxsize=512)
+def _language_code(value: str) -> str:
+    head, dash, tail = value.lower().partition("-")
     return "" if head == "und" else quality.LANGS.get(head, head) + dash + tail
 
 
@@ -398,6 +411,23 @@ def _common_tracks(pools: list[list[dict]], keys: tuple[str, ...]) -> list[list[
     return result
 
 
+_AUDIO_FIELDS = {"audio_codec", "atmos", "original", "min_channels", "channels", "language"}
+
+
+def _points(rules: list[Row], part: Row, service: str) -> tuple[int, bool]:
+    """Minimum guaranteed points and whether any rule is unknown, for one independent track."""
+    total = 0
+    unknown = False
+    for rule in rules:
+        match = _matches(rule, part, service)
+        if match:
+            total += rule["points"]
+        elif match is None:
+            unknown = True
+            total += min(0, rule["points"])
+    return total, unknown
+
+
 def select(
     ladder: Row, service: str, parts: Sequence[Row], request: Row | None = None, show: Row | None = None
 ) -> Decision:
@@ -455,6 +485,19 @@ def select(
             return track["language"] == code
         return lang(track, code)
 
+    def format_key(group: list[dict]) -> tuple:
+        first = group[0]
+        return first.get("codec"), first.get("channels"), first.get("atmos")
+
+    compatible: dict[tuple, list[dict]] = {}
+    for code in dict.fromkeys(required):
+        for group in audio:
+            if matches(group[0], code):
+                key = (code, format_key(group))
+                prior = compatible.get(key)
+                if prior is None or quality.audio_track_rank_key(group[0]) > quality.audio_track_rank_key(prior[0]):
+                    compatible[key] = group
+
     bundles = []
     for primary in audio:
         if accepted and not any(lang(primary[0], code) for code in accepted):
@@ -465,15 +508,10 @@ def select(
         for code in required:
             if any(matches(group[0], code) for group in selected):
                 continue
-            compatible = [
-                group
-                for group in audio
-                if matches(group[0], code)
-                and all(group[0].get(k) == primary[0].get(k) for k in ("codec", "channels", "atmos"))
-            ]
-            if not compatible:
+            partner = compatible.get((code, format_key(primary)))
+            if partner is None:
                 break
-            selected.append(max(compatible, key=lambda group: quality.audio_track_rank_key(group[0])))
+            selected.append(partner)
         else:
             bundles.append(selected)
     if not bundles:
@@ -485,6 +523,30 @@ def select(
         ],
         ("height", "codec", "range"),
     )
+    # Without cross-track conditions, rank combinations by adding independent scores.
+    # Explain just the best bundle per video or the last rejection.
+    rules = ladder["_rules"]
+    independent = (
+        len(parts) == 1
+        and not specific
+        and not any(r.get("reject") or r.get("height") or r.get("codec") for r in rules)
+    )
+    score_first = policy.get("order") == "score"
+    minimum = policy.get("min_score")
+    if independent:
+        audio_rules = [r for r in rules if r["field"] in _AUDIO_FIELDS]
+        video_rules = [r for r in rules if r["field"] not in _AUDIO_FIELDS]
+        base = {
+            "subtitles": subs[0],
+            "unlisted_subtitles": parts[0].get("subtitles") is None and not req.get("no_subs"),
+        }
+        audio_scores = []
+        for bundle in bundles:
+            primary_track = bundle[0][0]
+            points, unknown = _points(audio_rules, {"video": {}, "audio": primary_track}, service)
+            tie = (-int(primary_track.get("bitrate") or 0), primary_track["language"], primary_track["codec"])
+            audio_scores.append((bundle, points, unknown, tie))
+
     best: Decision | None = None
     best_key: tuple | None = None
     for videos in video:
@@ -510,7 +572,27 @@ def select(
         ):
             rejected.reasons = ["Dolby Vision without verified HDR fallback"]
             continue
-        for audios, *extra in bundles:
+        tier = max(t for t in tiers if t)
+        if best and not score_first and best.tier is not None and tier > best.tier:
+            continue
+        video_key = tuple(-i for i in quality.video_track_rank_key(videos[0]))
+        if independent:
+            points, unknown = _points(video_rules, {**base, "video": videos[0], "audio": {}}, service)
+            candidate = None
+            candidate_key = None
+            for bundle, audio_points, audio_unknown, tie in audio_scores:
+                total = points + audio_points
+                if minimum is not None and total < minimum:
+                    continue
+                cost = (True, 0) if unknown or audio_unknown else (False, -total)
+                pair_key = (cost, tie)
+                if candidate_key is None or pair_key < candidate_key:
+                    candidate_key, candidate = pair_key, bundle
+            # Preserve the original last rejection if every bundle missed the minimum.
+            contenders = [candidate if candidate is not None else bundles[-1]]
+        else:
+            contenders = bundles
+        for audios, *extra in contenders:
             selection: list[dict] = [
                 dict(video=v, audio=a, subtitles=s, other_audio=[group[i] for group in extra])
                 for i, (v, a, s) in enumerate(zip(videos, audios, subs))
@@ -518,9 +600,7 @@ def select(
             for part, raw in zip(selection, parts):
                 if raw.get("subtitles") is None and not req.get("no_subs"):
                     part["unlisted_subtitles"] = True
-            decision = Decision(
-                service, max(t for t in tiers if t), parts=selection, score_first=policy.get("order") == "score"
-            )
+            decision = Decision(service, tier, parts=selection, score_first=score_first)
             if specific:
                 constraint = Decision(service, parts=selection)
                 score(restriction, constraint)
@@ -533,7 +613,7 @@ def select(
                 continue
             key = (
                 *rank(vars(decision)),
-                *(-i for i in quality.video_track_rank_key(videos[0])),
+                *video_key,
                 -int(audios[0].get("bitrate") or 0),
                 audios[0]["language"],
                 audios[0]["codec"],

@@ -88,3 +88,9 @@ def test_load_all_imports_every_service(two_services: None) -> None:
     assert list(services.MODULES) == ["EXAMPLE"]
     assert services.ALIASES == {"EXAMPLE": ("ex",)}
     assert services.failed_tags(services.LOAD_ERRORS) == {"OTHER"}
+
+
+def test_alias_lookup_skips_unrelated_static_services(two_services: None, tmp_path: Path) -> None:
+    (tmp_path / "OTHER" / "__init__.py").write_text("class OTHER:\n    ALIASES = ('second',)\n")
+    assert services.Services.get_tag("SECOND") == "OTHER"
+    assert list(services.MODULES) == ["OTHER"]

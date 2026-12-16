@@ -1351,3 +1351,13 @@ def test_the_tracks_reply_restores_the_manifest_snapshot() -> None:
     reply = json_copy({**serialize_tracks_reply(movie(), tracks, [], None, lambda data: data), **capture(tracks)})
     decoded = apply_tracks_reply(reply, movie(), requests.Session())
     assert [str(t.id) for t in decoded if "dash" in t.data] == [str(t.id) for t in tracks]
+
+
+def test_track_data_drops_cycles_and_nested_unsupported_values() -> None:
+    from downstream.downloader.core.wire import serialize_track_data
+
+    track = video()
+    cycle = []
+    cycle.append(cycle)
+    track.data = {"safe": (1, {None: False}), "cycle": cycle, "bad": [{"value": object()}], "dash": {}}
+    assert serialize_track_data(track) == {"safe": (1, {None: False})}

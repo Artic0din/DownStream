@@ -1198,14 +1198,19 @@ class Services(click.Group):
         This method returns the original input value if it does not match a service tag.
         """
         value_lower = value.lower()
-        tags = [path.parent.stem for path in SERVICES]
+        paths = list(SERVICES)
+        tags = [path.parent.stem for path in paths]
 
         for tag in tags:
             if value_lower == tag.lower():
                 return tag
 
-        for tag in tags:
+        for path, tag in zip(paths, tags, strict=True):
             if tag not in ALIASES:
+                aliases = _extract_aliases_from_source(path, tag)
+                if isinstance(aliases, tuple) and not any(value_lower == alias.lower() for alias in aliases):
+                    continue
+                # Confirm a static hit before letting a broken plugin claim an alias.
                 ensure_loaded(tag)
             if any(value_lower == alias.lower() for alias in ALIASES.get(tag, ())):
                 return tag

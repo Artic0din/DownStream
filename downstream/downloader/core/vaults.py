@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 import logging
 import time
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from functools import partial
 from threading import Lock
@@ -61,6 +61,7 @@ class Vaults:
         self.unreported: dict[tuple[UUID | str, str], KeySource] = {}
         self.tally: tuple[set[UUID], int] | None = None
         self.lock = Lock()
+        self._pool: ThreadPoolExecutor | None = None
         self._inflight = 0
         self._closing = False
         self._closed = False
@@ -85,6 +86,14 @@ class Vaults:
     def tags(self) -> tuple[str, ...]:
         """The tables a lookup reads, in order: the service's own, then the generic one."""
         return (self.service,) if self.service.lower() == GENERIC else (self.service, GENERIC)
+
+    def _executor(self) -> ThreadPoolExecutor:
+        with self.lock:
+            if self._closed:
+                raise RuntimeError("Vaults closed")
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(thread_name_prefix="vault")
+            return self._pool
 
     def get_key(self, kid: UUID | str) -> tuple[str | None, KeySource | None]:
         """Get Key from the first Vault it can by KID (Key ID) and Service.
@@ -125,7 +134,7 @@ class Vaults:
                     return self.supplied(kid, key, source)
             if not remote:
                 return None, None
-            pool = ThreadPoolExecutor(len(remote), thread_name_prefix="vault-lookup")
+            pool = self._executor()
             futures: dict[Future[str | None], Vault] = {}
             try:
                 for vault in remote:
@@ -148,7 +157,8 @@ class Vaults:
             finally:
                 # a slow vault must not hold up a content key another vault already returned; the
                 # ones already running still finish and land in candidates through the callback
-                pool.shutdown(wait=False, cancel_futures=True)
+                for pending in futures:
+                    pending.cancel()
         finally:
             self._finish_inflight(None)
 
@@ -163,6 +173,8 @@ class Vaults:
             self._close_vaults()
 
     def _close_vaults(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
         for vault in self.vaults:
             try:
                 vault.close()
@@ -170,7 +182,7 @@ class Vaults:
                 log.debug(f"Could not close Vault '{vault.name}': {brief(e)}")
 
     def close(self) -> None:
-        """Close all loaded vaults immediately when idle, or once the last in-flight remote lookup finishes."""
+        """Close all loaded vaults immediately when idle, or once the last lookup or write finishes."""
         should_close = False
         with self.lock:
             self._closing = True
@@ -436,10 +448,17 @@ class Vaults:
         own timeout and does not delay the others.
         """
         vaults = [v for v in self._live() if v != excluding and not v.no_push]
-        if not vaults:
-            return 0
-        with ThreadPoolExecutor(len(vaults), thread_name_prefix="vault-push") as pool:
-            return sum(pool.map(lambda vault: self.push_key(vault, kid, key), vaults))
+        return self._push(vaults, lambda vault: self.push_key(vault, kid, key))
+
+    def _push(self, vaults: list[Vault], write: Callable[[Vault], int]) -> int:
+        with self.lock:
+            if not vaults or self._closing or self._closed:
+                return 0
+            self._inflight += 1
+        try:
+            return sum(self._executor().map(write, vaults))
+        finally:
+            self._finish_inflight(None)
 
     def push_key(self, vault: Vault, kid: UUID | str, key: str) -> int:
         """Push one Content Key to one Vault. Returns 1 if the Vault stored it, 0 otherwise."""
@@ -473,8 +492,7 @@ class Vaults:
         vaults = [vault for vault in self._live() if not vault.no_push and local in (None, vault.local)]
         if not vaults or not kid_keys:
             return 0
-        with ThreadPoolExecutor(len(vaults), thread_name_prefix="vault-push") as pool:
-            return sum(pool.map(lambda vault: self._push_keys(vault, kid_keys), vaults))
+        return self._push(vaults, lambda vault: self._push_keys(vault, kid_keys))
 
     def _push_keys(self, vault: Vault, kid_keys: dict[UUID | str, str]) -> int:
         """Push Content Keys to one Vault. Returns 1 if the Vault accepted them, 0 on any failure."""

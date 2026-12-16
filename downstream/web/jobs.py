@@ -769,6 +769,10 @@ def _parse_store_document(raw: bytes) -> StoreDocument:
         "Unknown job store schema",
     )
     records = tuple(map(DownstreamJob.from_dict, _expect(document["jobs"], list)))
+    return _store_from_records(document, records)
+
+
+def _store_from_records(document: dict, records: tuple[DownstreamJob, ...]) -> StoreDocument:
     child_ids = [child.id for job in records for child in job.children]
     job_ids = {job.id for job in records}
     _require(
@@ -804,11 +808,21 @@ def _parse_store_document(raw: bytes) -> StoreDocument:
     )
 
 
-def _encode_store_document(updated: StoreDocument) -> bytes:
-    document: dict[str, object] = {
-        "schema_version": SCHEMA_VERSION,
-        "jobs": [job.to_dict() for job in updated.jobs],
-    }
+def _encode_store_document(
+    updated: StoreDocument, previous: dict[str, tuple[DownstreamJob, bytes]]
+) -> tuple[bytes, dict[str, tuple[DownstreamJob, bytes]]]:
+    # Jobs and their nested request data are immutable. Reuse only the exact instance we verified.
+    encoded: dict[str, tuple[DownstreamJob, bytes]] = {}
+    for job in updated.jobs:
+        cached = previous.get(job.id)
+        if cached is not None and cached[0] is job:
+            encoded[job.id] = cached
+        else:
+            raw = json.dumps(job.to_dict(), allow_nan=False, separators=(",", ":")).encode()
+            restored = DownstreamJob.from_dict(json.loads(raw, object_pairs_hook=_unique_object))
+            _require(restored == job, "Encoded job records differ from the originals")
+            encoded[job.id] = job, raw
+    document: dict[str, object] = {"schema_version": SCHEMA_VERSION}
     if updated.staged_job_ids:
         document["staged_job_ids"] = sorted(updated.staged_job_ids)
     if updated.staged_baselines:
@@ -822,10 +836,24 @@ def _encode_store_document(updated: StoreDocument) -> bytes:
         document["paused_job_ids"] = list(updated.paused_job_ids)
     if updated.legacy_migrated:
         document["legacy_migrated"] = True
-    return json.dumps(document, allow_nan=False, indent=2).encode("utf-8")
+    header = json.dumps(document, allow_nan=False, separators=(",", ":")).encode()
+    _require(_store_from_records(document, updated.jobs) == updated, "Invalid job store metadata")
+    records = b",".join(raw for _, raw in encoded.values())
+    return header[:-1] + b',"jobs":[' + records + b"]}", encoded
 
 
-def _publish_store(target: Path, data: bytes, before: bytes | None) -> None:
+_Stamp = tuple[int, int, int, int, int]
+
+
+def _store_stamp(target: Path) -> _Stamp | None:
+    try:
+        # POSIX ctime changes even when an editor restores the previous size and mtime.
+        return (*file_stamp(target), target.stat().st_ctime_ns if os.name == "posix" else 0)
+    except FileNotFoundError:
+        return None
+
+
+def _publish_store(target: Path, data: bytes, before: bytes | None) -> _Stamp | None:
     if before is None:
         _sync_ancestors(target.parent)
     with ExitStack() as cleanup:
@@ -839,7 +867,9 @@ def _publish_store(target: Path, data: bytes, before: bytes | None) -> None:
         write_atomic(target, data, mode=PRIVATE)
         if directory_fd is not None:
             _fsync_directory_fd(directory_fd)
+        stamp = _store_stamp(target)
         _require(_read_bytes(target) == data, "Saved job records differ")
+        return stamp
 
 
 def _sync_ancestors(directory: Path) -> None:
@@ -1416,7 +1446,8 @@ class JobStore:
         self._max_terminal_jobs = max_terminal_jobs
         self._target_path()
         self._snapshot_lock = Lock()
-        self._snapshot: tuple[tuple[int, int, int, int] | None, bytes, StoreDocument] | None = None
+        self._encoded_jobs: dict[str, tuple[DownstreamJob, bytes]] = {}
+        self._snapshot: tuple[_Stamp | None, bytes, StoreDocument] | None = None
 
     def _resolve_max_terminal_jobs(self, override: int | None = None) -> int | None:
         limit = (
@@ -1430,13 +1461,7 @@ class JobStore:
         )
         return limit
 
-    def _stat_key(self, target: Path) -> tuple[int, int, int, int] | None:
-        try:
-            return file_stamp(target)
-        except FileNotFoundError:
-            return None
-
-    def _parse_document(self, raw: bytes, *, stat_key: tuple[int, int, int, int] | None = None) -> StoreDocument:
+    def _parse_document(self, raw: bytes, *, stat_key: _Stamp | None = None) -> StoreDocument:
         with self._snapshot_lock:
             snapshot = self._snapshot
             if snapshot is not None and snapshot[1] == raw:
@@ -1450,18 +1475,20 @@ class JobStore:
 
     def _read_document(self, target: Path) -> tuple[bool, StoreDocument]:
         """Read ``target``, hitting the stat-validated snapshot without reading bytes when idle."""
-        stat_key = self._stat_key(target)
+        stat_key = _store_stamp(target)
         if stat_key is not None:
             with self._snapshot_lock:
                 snapshot = self._snapshot
-                if snapshot is not None and snapshot[0] == stat_key and time_ns() - stat_key[0] >= 2_000_000_000:
-                    return True, snapshot[2]
+                if snapshot is not None and snapshot[0] == stat_key:
+                    precise = stat_key[0] % 1_000_000 and stat_key[4] % 1_000_000
+                    if precise or time_ns() - stat_key[0] >= 2_000_000_000:
+                        return True, snapshot[2]
         raw = _read_bytes(target)
         if raw is None:
             with self._snapshot_lock:
                 self._snapshot = None
             return False, StoreDocument((), frozenset())
-        after_stat = self._stat_key(target)
+        after_stat = _store_stamp(target)
         if stat_key is None or stat_key != after_stat:
             return True, _parse_store_document(raw)
         return True, self._parse_document(raw, stat_key=stat_key)
@@ -1568,21 +1595,16 @@ class JobStore:
                         )
                     if not force and updated == existing and (before is not None or not initialize):
                         return existing.jobs
-                    data = _encode_store_document(updated)
-                    verified = _parse_store_document(data)
-                    _require(
-                        verified == updated,
-                        "Encoded job records differ from the originals",
-                    )
+                    data, encoded = _encode_store_document(updated, {} if initialize or force else self._encoded_jobs)
                     if self._target_path() != target or _read_bytes(target) != before:
                         continue
                     if before_write is not None:
                         before_write()
-                    _publish_store(target, data, before)
-                    post_stat = self._stat_key(target)
+                    post_stat = _publish_store(target, data, before)
                     with self._snapshot_lock:
-                        self._snapshot = post_stat, data, verified
-                    return verified.jobs
+                        self._snapshot = post_stat, data, updated
+                        self._encoded_jobs = encoded
+                    return updated.jobs
         except (AttemptConflict, LegacyQueueConversionError):
             raise
         except (OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
