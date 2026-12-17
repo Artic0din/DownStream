@@ -322,7 +322,7 @@ def test_non_sxx_episode_keys_do_not_throw_in_detail_and_setup(downstream, tmp_p
     panel = page.get_by_role("dialog", name="Episode matching")
     expect(panel).to_be_visible()
     panel.get_by_role("button", name="Check match", exact=True).click()
-    expect(panel.get_by_text("3 episodes found")).to_be_visible()
+    expect(panel.locator(".m31-good")).to_contain_text("3 episodes")
     assert not errors, f"Uncaught pageerror on non-Sxx keys in setup: {errors}"
 
 

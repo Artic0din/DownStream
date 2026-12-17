@@ -246,7 +246,6 @@ export function buildMatchSaveEdits(
       config?.episode_offset ||
       Object.keys(config?.episode_map ?? {}).length > 0,
   );
-  const unseenNumbering = !changedPage && hasHiddenNumbering;
   const mapped: Record<string, number> = {};
   if (!changedPage && config.season_map) {
     const shown = new Set(seasons.map(({ season }) => String(season)));
@@ -279,10 +278,7 @@ export function buildMatchSaveEdits(
     service: draft.service,
     title: draft.title.trim(),
     season_map: mapped,
-    ...(unseenNumbering ? {} : { sonarr_order: series.order || 'official' }),
-    ...(changedPage && hasHiddenNumbering
-      ? { episode_map: {}, season_offset: 0, episode_offset: 0 }
-      : {}),
+    ...(hasHiddenNumbering ? {} : { sonarr_order: series.order || 'official' }),
     ...(changedService ? { release_time: '', release_day: 0, release_zone: '' } : {}),
     ...fallbackEdit,
   };

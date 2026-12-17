@@ -213,7 +213,7 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     panel.get_by_role("button", name="Search", exact=True).click()
     panel.get_by_role("button", name=re.compile("The Long Field")).click()
     panel.get_by_role("button", name="Check match", exact=True).click()
-    expect(panel.get_by_text(re.compile(r"\d+ episodes found"))).to_be_visible()  # what the probe found
+    expect(panel.get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
     panel.get_by_role("button", name="Use suggested", exact=True).click()  # Sonarr's season 1 is the service's 2
     panel.get_by_role("button", name="Review changes", exact=True).click()
     panel.get_by_role("button", name="Save match", exact=True).click()
@@ -227,6 +227,14 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     )
     expect(panel).to_be_hidden()
     assert_accessible(screen)
+
+    screen.get_by_role("button", name="Series setup", exact=True).click()
+    expect(panel).to_be_visible()
+    panel.get_by_role("button", name="Stop Managing", exact=True).click()
+    panel.locator("[data-match-confirm-stop]").click()
+    wait_until(lambda: 900002 not in server.config()["series"])
+    expect(heading(screen, "Library")).to_be_visible()
+    expect(screen.get_by_role("link", name=re.compile(r"The Long Field.*Available to manage"))).to_be_visible()
 
 
 def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
