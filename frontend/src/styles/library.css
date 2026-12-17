@@ -974,6 +974,7 @@
 }
 
 .lib-row-logos {
+  min-width: 0;
   display: flex;
   align-items: center;
 }
@@ -1302,7 +1303,7 @@
   }
 
   .lib-row {
-    grid-template-columns: 32px minmax(0, 1fr) auto;
+    grid-template-columns: 32px minmax(0, 1fr) fit-content(40%);
     gap: 3px 9px;
     padding: 10px 12px;
   }
@@ -1349,6 +1350,10 @@
   .lib-row-logos {
     grid-column: 3;
     grid-row: 1;
+    justify-content: flex-end;
+  }
+
+  .lib-row-logos .service-logos {
     justify-content: flex-end;
   }
 

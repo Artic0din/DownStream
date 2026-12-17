@@ -539,7 +539,11 @@ dialog.global-search { width: min(710px, 96vw); max-width: none; max-height: min
 .gs-copy { min-width: 0; display: grid; gap: 2px; }
 .gs-copy .t { font: 600 var(--t-sub)/1.3 var(--font); }
 .gs-copy .s { font-size: var(--t-foot); color: var(--label-2); }
-.gs-svcs { display: flex; align-items: center; gap: 4px; }
+.gs-svcs, .service-logos { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.service-logo { display: inline-grid; place-items: center; flex: none; width: 26px; aspect-ratio: 1; border-radius: 23%; overflow: hidden;
+    background: var(--control-2); box-shadow: inset 0 0 0 0.5px var(--sep); font: 700 9px/1 var(--font); color: var(--label); }
+.service-logo img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.service-logo:not(:has(img:not([hidden])))::after { content: attr(data-tag); }
 
 /* Command Palette */
 dialog.cmd-palette { width: min(440px, 94vw); max-width: none; max-height: min(480px, calc(100dvh - 100px)); margin: 84px auto auto;
