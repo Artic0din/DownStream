@@ -1186,3 +1186,23 @@ def test_pool_checkout_retries_on_concurrent_close_and_protects_active_reads(tmp
             active_result["conn"].execute("SELECT 1")
     finally:
         db.close()
+
+
+def test_runs_state_db_binds_custom_runs_dir_in_migrator(tmp_path: Path):
+    from downstream.web.coordinator import JobCoordinator
+
+    data_dir = tmp_path / "data"
+    custom_runs = tmp_path / "custom_cards"
+    custom_runs.mkdir(parents=True)
+    (custom_runs / "r-custom.json").write_text(
+        json.dumps({"id": "r-custom", "outcome": "downloaded"}),
+        encoding="utf-8",
+    )
+    coord = JobCoordinator(data_dir=data_dir, runs_dir=custom_runs)
+    db, resolved = coord.runs_state_db()
+    try:
+        assert resolved == custom_runs.resolve()
+        db.migrate_all()
+        assert db.get_run("r-custom") == {"id": "r-custom", "outcome": "downloaded"}
+    finally:
+        db.close()

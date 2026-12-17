@@ -49,7 +49,7 @@ from downstream.web.sonarr import HttpSonarrClient, SonarrClient, SonarrTarget
 log = logging.getLogger("downstream.web.coordinator")
 
 
-def _register_default_migrators(db: state_db.StateDB) -> None:
+def _register_default_migrators(db: state_db.StateDB, *, runs_dir: Path | None = None) -> None:
     def _migrate_availability(target: state_db.StateDB) -> None:
         try:
             target.migrate_json_dict_cache(
@@ -64,7 +64,7 @@ def _register_default_migrators(db: state_db.StateDB) -> None:
     db.register_migrator(state_db.AVAILABILITY_STORE, _migrate_availability)
     db.register_migrator(
         state_db.RUNS_STORE,
-        lambda target: target.migrate_runs_dir(target.path.parent / "runs"),
+        lambda target: target.migrate_runs_dir(runs_dir if runs_dir is not None else target.path.parent / "runs"),
     )
 
 
@@ -400,7 +400,7 @@ class JobCoordinator:
             return self.state_db(), target_runs
         db_root = target_runs.parent if target_runs.name == "runs" else target_runs
         db = state_db.StateDB.for_path(db_root / "state.db")
-        _register_default_migrators(db)
+        _register_default_migrators(db, runs_dir=target_runs)
         return db, target_runs
 
     def state_db(self) -> state_db.StateDB:
