@@ -13,13 +13,16 @@ from beta_harness import (
     DROPPED_BY_THE_SERVER,
     HEADERS,
     MOVED_DOWNLOADS,
+    PASSWORD,
     PASTED_TITLE,
     SONARR_KEY,
     DOWNLOADER_KEY,
     assert_accessible,
     configured,
     leaves,
+    on_screen,
     rich,
+    seed_downloads,
     vite_asset,
     wait_until,
 )
@@ -379,3 +382,287 @@ def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp
     wait_until(lambda: screen.evaluate("streams[0]?.readyState === EventSource.CLOSED"))
     screen.clock.fast_forward(5_000)  # the wait before the stream is tried again
     expect(screen.get_by_role("heading", name="DownStream")).to_be_visible()  # sign-in, with nothing pressed
+
+
+def _until_route(page: Page, check, timeout_ms: int = 5_000) -> None:
+    """Pump Playwright's event loop while waiting on an intercepted route."""
+    for _ in range(timeout_ms // 50):
+        if check():
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError(f"route condition still not true after {timeout_ms} ms")
+
+
+def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page):
+    seed_downloads(tmp_path)
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    app_url = _app_url()
+
+    old_live_card = {
+        "id": "run-old-approval",
+        "series": "Harbor Lights",
+        "tvdbId": 900001,
+        "sxxeyy": "S01E02",
+        "title": "Episode 2",
+        "service": "ATVP",
+        "outcome": "running",
+        "step": "downloading",
+        "episodeId": 1002,
+    }
+    phase = {"stage": "session1"}
+    held_state = []
+    held_session2 = []
+
+    def handle_state(route):
+        if phase["stage"] == "hold_state":
+            held_state.append(route)
+            return
+        resp = route.fetch()
+        body = resp.json()
+        if phase["stage"] == "needs_signin":
+            body["authentication"] = {
+                **body.get("authentication", {}),
+                "ATVP": {**body.get("authentication", {}).get("ATVP", {}), "needs_user_action": True},
+            }
+        route.fulfill(response=resp, json=body)
+
+    def handle_busy(route):
+        if phase["stage"] == "session2_delayed":
+            held_session2.append(route)
+            return
+        resp = route.fetch()
+        body = resp.json()
+        if phase["stage"] in {"session1", "needs_signin", "hold_state"}:
+            body["approvals"] = [
+                {
+                    "service": "ATVP",
+                    "message": "Approve previous session\nCode: OLD-1234",
+                    "run": old_live_card["id"],
+                }
+            ]
+        route.fulfill(response=resp, json=body)
+
+    def handle_runs_or_leftovers(route):
+        if phase["stage"] == "session2_delayed":
+            held_session2.append(route)
+            return
+        route.continue_()
+
+    page.route(re.compile(r"/api/state$"), handle_state)
+    page.route(re.compile(r"/api/busy$"), handle_busy)
+    page.route(re.compile(r"/api/(?:runs|leftovers)$"), handle_runs_or_leftovers)
+    page.route(
+        re.compile(r"/api/runs/live$"),
+        lambda route: (
+            route.fulfill(
+                body=f"data: {json.dumps([old_live_card])}\n\n",
+                content_type="text/event-stream",
+            )
+            if phase["stage"] != "session2_delayed"
+            else route.fulfill(body="data: []\n\n", content_type="text/event-stream")
+        ),
+    )
+
+    # 1. Same-session reload on Series restores filter and view state.
+    page.goto(f"{server.url}/#/series")
+    page.get_by_label("Show").select_option("miss")
+    page.get_by_role("button", name="List").click()
+    page.reload()
+    expect(page.get_by_label("Show")).to_have_value("miss")
+    expect(page.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+
+    # 2. Hold a /api/state refresh across a config save: saved config must outlast the older refresh.
+    phase["stage"] = "hold_state"
+    page.evaluate("url => import(url).then(({ state }) => { window.__heldState = state(); })", app_url)
+    _until_route(page, lambda: len(held_state) == 1)
+    stale_answer = held_state[0].fetch().json()
+    saved_path = page.evaluate(
+        """async ([url, downloads]) => {
+      const { S, save } = await import(url);
+      const saved = await save(S.config, 'settings', { sonarr_downloads: downloads });
+      return saved.settings.sonarr_downloads;
+    }""",
+        [app_url, MOVED_DOWNLOADS],
+    )
+    assert saved_path == MOVED_DOWNLOADS
+    held_state.pop(0).fulfill(json=stale_answer)
+    page.evaluate("() => window.__heldState")
+    assert (
+        page.evaluate("url => import(url).then(m => m.S.config.settings.sonarr_downloads)", app_url) == MOVED_DOWNLOADS
+    )
+
+    # 3. Series Setup stores sign-in return draft in memory (never sessionStorage).
+    phase["stage"] = "needs_signin"
+    page.evaluate("url => import(url).then(({ state }) => state())", app_url)
+    page.goto(f"{server.url}/#/series/900002")
+    page.get_by_role("button", name="Choose Service").click()
+    page.get_by_role("dialog").get_by_role("button", name="Apple TV+").click()
+    sign_in_link = page.get_by_role("link", name="Sign In to Apple TV+")
+    expect(sign_in_link).to_be_visible()
+    sign_in_link.click()
+    expect(page.get_by_role("heading", name="Services", exact=True)).to_be_visible()
+    setup_storage_keys = page.evaluate("() => Object.keys(sessionStorage).filter(k => k.startsWith('ds:setup:'))")
+    assert setup_storage_keys == []
+    # Same-session return to Setup restores the in-memory draft (Apple TV+ stays selected),
+    # then re-stores a draft before signing out so Session 2 must prove it was cleared.
+    page.goto(f"{server.url}/#/series/900002/setup")
+    expect(page.get_by_role("button", name="Service Apple TV+")).to_be_visible()
+    page.evaluate(
+        "url => import(url).then(({ setSetupDraft }) => setSetupDraft(900002, { service: 'ATVP', title: 'Old Session Draft' }))",
+        app_url,
+    )
+
+    # 4. Downloads populates module-level history, approvals, and live rows in Session 1.
+    page.goto(f"{server.url}/#/downloads")
+    expect(on_screen(page, "OLD-1234")).to_be_visible()
+    expect(on_screen(page, "Harbor Lights").first).to_be_visible()
+
+    # 5. Mount Series (so its leave() writes ds:series:state), hold its refresh, and sign out.
+    phase["stage"] = "hold_state"
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_label("Show")).to_have_value("miss")
+    _until_route(page, lambda: len(held_state) == 1)
+    page.evaluate("url => import(url).then(({ session }) => session.signOut())", app_url)
+    expect(page.get_by_label("Password")).to_be_visible()
+
+    # Critical ordering: ds:* sessionStorage keys must be empty AFTER series.js leave() ran.
+    remaining_ds_keys = page.evaluate("() => Object.keys(sessionStorage).filter(k => k.startsWith('ds:'))")
+    assert remaining_ds_keys == []
+
+    # Release the stale held refresh from Session 1; it must not leak into Session 2.
+    if held_state:
+        try:
+            held_state.pop(0).fulfill(json=stale_answer)
+        except Exception:
+            held_state.clear()
+
+    # 6. Sign in to Session 2 with Downloads reads delayed: zero previous-session rows, approvals, or drafts.
+    phase["stage"] = "session2_delayed"
+    page.get_by_label("Password").fill(PASSWORD)
+    page.get_by_role("button", name="Sign In").click()
+    expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(page.get_by_label("Show")).to_have_value("")
+    expect(page.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "false")
+
+    page.evaluate("location.hash = '#/downloads'")
+    expect(page.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
+    _until_route(page, lambda: len(held_session2) >= 2)
+    expect(page.get_by_text("OLD-1234")).to_have_count(0)
+    expect(page.locator("main .hrow")).to_have_count(0)
+    expect(page.locator("main .ask")).to_have_count(0)
+
+    page.evaluate("location.hash = '#/series/900002'")
+    expect(page.get_by_role("button", name="Choose Service")).to_be_visible()
+    expect(page.get_by_role("link", name="Sign In to Apple TV+")).to_have_count(0)
+
+    for route in held_session2:
+        try:
+            route.abort()
+        except Exception:
+            pass
+
+
+def test_proxy_user_change_on_visibility_resume_resets_session_state(downstream, tmp_path, page: Page):
+    seed_downloads(tmp_path)
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+
+    state = {"user": "alice", "hold_bob_downloads": False}
+    held_bob = []
+    alice_card = {
+        "id": "run-alice-1",
+        "series": "Harbor Lights",
+        "tvdbId": 900001,
+        "sxxeyy": "S01E02",
+        "title": "Episode 2",
+        "service": "ATVP",
+        "outcome": "running",
+        "step": "downloading",
+        "episodeId": 1002,
+    }
+
+    def handle_session(route):
+        route.fulfill(
+            json={
+                "configured": True,
+                "logged_in": True,
+                "proxy_user": state["user"],
+                "expires": None,
+                "password_changed": 1700000000,
+                "api_key": {"set": False, "created": None},
+            }
+        )
+
+    def handle_busy(route):
+        if state["hold_bob_downloads"]:
+            held_bob.append(route)
+            return
+        resp = route.fetch()
+        body = resp.json()
+        if state["user"] == "alice":
+            body["approvals"] = [
+                {
+                    "service": "ATVP",
+                    "message": "Alice approval\nCode: ALICE-99",
+                    "run": alice_card["id"],
+                }
+            ]
+        route.fulfill(response=resp, json=body)
+
+    def handle_runs_or_leftovers(route):
+        if state["hold_bob_downloads"]:
+            held_bob.append(route)
+            return
+        route.continue_()
+
+    page.route(re.compile(r"/api/session$"), handle_session)
+    page.route(re.compile(r"/api/busy$"), handle_busy)
+    page.route(re.compile(r"/api/(?:runs|leftovers)$"), handle_runs_or_leftovers)
+    page.route(
+        re.compile(r"/api/runs/live$"),
+        lambda route: (
+            route.fulfill(
+                body=f"data: {json.dumps([alice_card])}\n\n",
+                content_type="text/event-stream",
+            )
+            if state["user"] == "alice"
+            else route.fulfill(body="data: []\n\n", content_type="text/event-stream")
+        ),
+    )
+
+    page.goto(f"{server.url}/#/downloads")
+    expect(on_screen(page, "ALICE-99")).to_be_visible()
+
+    page.goto(f"{server.url}/#/series")
+    page.get_by_label("Show").select_option("miss")
+    expect(page.get_by_label("Show")).to_have_value("miss")
+
+    # Switch proxy_user to bob and resume the hidden tab.
+    state["user"] = "bob"
+    state["hold_bob_downloads"] = True
+    page.evaluate(
+        """() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }"""
+    )
+
+    expect(page.get_by_label("Show")).to_have_value("")
+    wait_until(lambda: "bob" in (page.evaluate("() => sessionStorage.getItem('ds:session:id') || ''")))
+
+    # Re-entering Downloads with Bob's reads delayed must show zero Alice history or approvals.
+    page.evaluate("location.hash = '#/downloads'")
+    expect(page.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
+    _until_route(page, lambda: len(held_bob) >= 2)
+    expect(page.get_by_text("ALICE-99")).to_have_count(0)
+    expect(page.locator("main .hrow")).to_have_count(0)
+    expect(page.locator("main .ask")).to_have_count(0)
+
+    for route in held_bob:
+        try:
+            route.abort()
+        except Exception:
+            pass

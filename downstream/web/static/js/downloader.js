@@ -1,5 +1,5 @@
 // Downloader: its version, jobs, upkeep, log, tools and features (GET /api/status?full=1); view "yaml", its downstream.yaml
-import { LATE, S, api, banner, busy, confirmed, empty, esc, failed, field, glyph, ic, paint, say, sheet, size, skeleton, state, svc, time, when } from 'app';
+import { LATE, S, api, banner, busy, confirmed, empty, esc, failed, field, glyph, ic, paint, registerResetHook, say, sheet, size, skeleton, state, svc, time, when } from 'app';
 import { withPassword } from './forms.js';
 
 const back = (href, label) => `<div class="navrow"><a class="back" href="${href}">${ic('back')}${label}</a></div>`;
@@ -11,6 +11,7 @@ const initials = tag => svc(tag).split(/\s+/).map(w => w[0]).join('').slice(0, 2
 const UPKEEP = [['clear-cache', 'Cache and Sign-Ins', 'Clear'], ['clear-temp', 'Temporary Files', 'Clear'],
   ['refresh-services', 'Service List', 'Refresh'], ['clear-finished', 'Finished Jobs', 'Clear']];
 let restartNext = false;  // a yaml save that changed serve: asks for its restart here
+registerResetHook(() => { restartNext = false; });
 
 export function render(root, { view }) {
   return view === 'yaml' ? yaml(root) : tools(root);

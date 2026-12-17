@@ -19,11 +19,14 @@ import settingsCss from '../css/settings.css?url';
 import statsCss from '../css/stats.css?url';
 import upgradesCss from '../css/upgrades.css?url';
 import {
-  createLiveController,
   createSessionController,
   createSyncController,
   parseSessionPayload,
 } from '../../../../frontend/src/api/index.ts';
+import {
+  createQueryBridge,
+  queryKeys,
+} from '../../../../frontend/src/query/index.ts';
 
 const STYLE_URLS = {
   'actions.css': actionsCss,
@@ -160,34 +163,44 @@ export async function busy(button, label, work) {
 }
 export const session = createSessionController();
 const isApp = () => session.getSnapshot().status === 'app';
+let movies = false;
+export let S = null, cache = {};
+export const queryBridge = createQueryBridge({
+  session,
+  getNavTurn: () => turn,
+  onStateUpdate: (answer, allowMoviesNavUpdate) => {
+    S = answer;
+    nav(allowMoviesNavUpdate ? !!S.config?.settings?.radarr_url : movies);
+  },
+  onStateSync: next => { S = next; },
+  onNavChange: () => nav(),
+});
+cache = queryBridge.getCache();
+export const queryClient = queryBridge.queryClient;
+export const registerResetHook = fn => queryBridge.registerResetHook(fn);
+export const beginServiceSignIn = owner => queryBridge.signInLock.begin(owner);
+export const endServiceSignIn = owner => queryBridge.signInLock.end(owner);
+export const getSetupDraft = tvdb => queryBridge.drafts.getSetupDraft(tvdb);
+export const setSetupDraft = (tvdb, draft) => queryBridge.drafts.setSetupDraft(tvdb, draft);
+export const takeSetupDraft = tvdb => queryBridge.drafts.takeSetupDraft(tvdb);
+export const clearSetupDrafts = () => queryBridge.drafts.clearSetupDrafts();
+
 export function api(path, body, method = body === undefined ? 'GET' : 'POST') {
+  if (method === 'GET' && body === undefined) {
+    return queryBridge.fetchShared(path, { legacy: true });
+  }
   return session.http.legacyApi(path, body, method);
 }
 
-export let S = null, cache = {};
-let asked = 0, got = 0, signed = 0, savedAt = 0, movies = false;
 export function state() {
-  const mine = ++asked;
-  return api('/api/state').then(answer => {
-    if (mine < got) return;
-    if (mine <= signed) answer.authentication = S.authentication;
-    if (mine <= cache.savedAt) answer.config = cache.config;
-    S = answer;
-    got = mine;
-    nav(mine > savedAt ? !!S.config?.settings?.radarr_url : movies);
-  });
+  return queryBridge.fetchState({ legacy: true }).then(() => undefined);
 }
-export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, nav(); }
+export function signIns(authentication) {
+  queryBridge.updateSignIns(authentication);
+}
 export const svc = tag => S?.service_names[tag] || tag;
 export function save(config, unit, edits, extra = {}) {
-  const currentCache = cache;
-  return session.http.legacySaveConfig(config, unit, edits, extra).then(saved => {
-    currentCache.savedAt = asked;
-    currentCache.config = saved;
-    const last = currentCache.settings;
-    if (last) currentCache.settings = { ...last, saved: { ...last.saved, config: saved } };
-    return saved;
-  });
+  return queryBridge.saveConfig(config, unit, edits, extra, { legacy: true });
 }
 
 export const afterPaint = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve)));
@@ -302,11 +315,7 @@ export function confirmed(title, action, text = '', danger = true) {
 export const banner = (cls, icon, title, text = '', action = '') => `<div class="group callout" role="${cls === 'bad' ? 'alert' : 'status'}" tabindex="-1">
   <div class="banner">${glyph(`${cls} lg`, icon)}<div><div class="t">${title}</div>${text ? `<div class="s">${text}</div>` : ''}</div>${action || '<span></span>'}</div></div>`;
 export const size = bytes => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
-const liveController = createLiveController({
-  session,
-  onRuns: () => nav(),
-  onCounts: () => nav(),
-});
+const liveController = queryBridge.live;
 export function live(fn) {
   return liveController.subscribe(fn);
 }
@@ -314,7 +323,7 @@ export function ask() {
   return liveController.askCounts();
 }
 export function nav(next = movies, { saved } = {}) {
-  if (saved) savedAt = asked;
+  if (saved) queryBridge.markNavSaved();
   const b = liveController.getCounts(), runs = liveController.getRuns();
   const waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
@@ -523,7 +532,7 @@ async function route(kbd = keyboard()) {
       main.innerHTML = failed(label, `Can’t Load ${label}`, NOT_LOADED);
     }
     if (changed) focusOn(main.querySelector('h1'));
-    if (!S && asked === got) state().catch(() => {});
+    if (!S && !queryClient.isFetching({ queryKey: queryKeys.state })) state().catch(() => {});
   }, kbd);
 }
 
@@ -581,7 +590,7 @@ addEventListener('hashchange', async () => {
   }
   route(kbd);
 });
-function resetAppUi() {
+function unmountAndResetAppUi(clearChrome = false) {
   place = '';
   navSeq++;
   mountedTurn = bumpTurn();
@@ -589,10 +598,8 @@ function resetAppUi() {
   syncErr = '';
   leave?.();
   leave = () => {};
-  S = null;
-  cache = {};
-  got = ++asked;
   movies = false;
+  if (clearChrome && app) app.replaceChildren();
 }
 function renderSignIn(err = '', password = '', note = undefined) {
   auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',
@@ -608,14 +615,37 @@ function renderSignIn(err = '', password = '', note = undefined) {
   });
 }
 let handledSessionGen = session.getGeneration();
+let previousSessionStatus = session.getSnapshot().status;
 session.subscribe(snap => {
   if (snap.generation === handledSessionGen) return;
+  const prevStatus = previousSessionStatus;
   handledSessionGen = snap.generation;
+  previousSessionStatus = snap.status;
   if (snap.status === 'app') {
+    if (prevStatus === 'app') {
+      void queryBridge.resetSession({
+        beforeClearStorage: () => unmountAndResetAppUi(true),
+        nextSession: snap.session,
+        clearStorage: true,
+      });
+      S = queryBridge.getState();
+      cache = queryBridge.getCache();
+    } else if (prevStatus === 'loading' || snap.session) {
+      queryBridge.verifySessionStorage(snap.session);
+    } else {
+      void queryBridge.syncSessionIdentity();
+    }
     enterAppUi();
-  } else if (snap.status === 'signin') {
-    resetAppUi();
-    renderSignIn('', '', snap.signInNote ?? undefined);
+  } else if (snap.status === 'signin' || snap.status === 'setup') {
+    void queryBridge.resetSession({
+      beforeClearStorage: () => unmountAndResetAppUi(false),
+      clearStorage: true,
+    });
+    S = queryBridge.getState();
+    cache = queryBridge.getCache();
+    if (snap.status === 'signin') {
+      renderSignIn('', '', snap.signInNote ?? undefined);
+    }
   }
 });
 

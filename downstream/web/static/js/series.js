@@ -1,4 +1,4 @@
-import { S, api, day, empty, epLine, esc, failed, glyph, ic, img, live, paint, say, state, svc, time, turn } from 'app';
+import { S, api, day, empty, epLine, esc, failed, glyph, ic, img, live, paint, registerResetHook, say, state, svc, time, turn } from 'app';
 
 export const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 export const code = e => `S${String(e.seasonNumber).padStart(2, '0')}E${String(e.episodeNumber).padStart(2, '0')}`;
@@ -171,6 +171,7 @@ function feature({ kind, s, c }, next) {
 const searchBox = cls => `<form class="search ${cls}" role="search">${ic('search')}<input type="search" aria-label="Search Series" placeholder="Search"
   autocomplete="off" spellcheck="false"></form>`;
 let nextOf = null, redraw = () => {};
+registerResetHook(() => { nextOf = null; view = undefined; redraw = () => {}; });
 
 export function render(root) {
   let raw = {};
