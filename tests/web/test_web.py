@@ -12614,6 +12614,28 @@ def test_a_scheduled_upgrades_check_and_a_clicked_one_together_start_one_scan(tm
     assert scans == [("", set())]  # the click's; the scheduled check found it running
 
 
+def test_upgrades_never_says_a_check_ended_without_what_it_found(tmp_path, monkeypatch):
+    # Upgrades stops reading once a check is said to be over: one that ends while the list is read must not come back
+    # as over with the list from before it, or the page stays on Not Checked Yet
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    web.upgrade_scan.update(running=True)
+    cards = web.run_cards
+
+    def check_ends_meanwhile():
+        web.write_atomic(web.upgrades_file(""), json.dumps({"checked": "2026-12-17T00:00:00+00:00", "items": []}))
+        web.upgrade_scan.update(running=False)
+        return cards()
+
+    monkeypatch.setattr(web, "run_cards", check_ends_meanwhile)
+    answer = json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)
+    assert answer["scan"]["running"] or answer["checked"] == "2026-12-17T00:00:00+00:00"
+
+
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
     # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
     # Replace would download over that new file
