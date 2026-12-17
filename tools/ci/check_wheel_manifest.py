@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import zipfile
 from pathlib import Path
@@ -19,14 +20,16 @@ REQUIRED_FILES = (
     "downstream/__init__.py",
     "downstream/downloader/downstream-example.yaml",
     "downstream/web/CHANGELOG.md",
-    "downstream/web/static/index.html",
-    "downstream/web/static/js/app.js",
-    "downstream/web/static/css/app.css",
-    "downstream/web/static/js/downloader.js",
-    "downstream/web/static/css/downloader.css",
+    "downstream/web/dist/index.html",
+    "downstream/web/dist/manifest.json",
+    "downstream/web/dist/THIRD_PARTY_LICENSES.txt",
+    "downstream/web/static/wordmark.svg",
+    "downstream/web/static/sw.js",
+    "downstream/web/static/manifest.webmanifest",
+    "downstream/web/static/i18n/en.json",
 )
 
-FORBIDDEN_PARTS = frozenset({"tests", "reference", "__pycache__", "EXAMPLE", "MUSIC_EXAMPLE", "_repos"})
+FORBIDDEN_PARTS = frozenset({"tests", "reference", "__pycache__", "EXAMPLE", "MUSIC_EXAMPLE", "_repos", "node_modules"})
 FORBIDDEN_SUFFIXES = (".wvd", ".prd", ".pyc", ".pyo", ".DS_Store")
 
 
@@ -37,10 +40,58 @@ def check_wheel(wheel_path: Path) -> list[str]:
 
     with zipfile.ZipFile(wheel_path) as zf:
         names = set(zf.namelist())
+        manifest_raw = (
+            zf.read("downstream/web/dist/manifest.json").decode("utf-8")
+            if "downstream/web/dist/manifest.json" in names
+            else None
+        )
+        licenses_raw = (
+            zf.read("downstream/web/dist/THIRD_PARTY_LICENSES.txt").decode("utf-8")
+            if "downstream/web/dist/THIRD_PARTY_LICENSES.txt" in names
+            else None
+        )
 
     for required in REQUIRED_FILES:
         if required not in names:
             errors.append(f"Missing required file in wheel: {required}")
+
+    if licenses_raw is not None and not licenses_raw.strip():
+        errors.append("Bundled THIRD_PARTY_LICENSES.txt in wheel is empty")
+
+    if manifest_raw is not None:
+        try:
+            manifest = json.loads(manifest_raw)
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid downstream/web/dist/manifest.json in wheel: {exc}")
+            manifest = None
+        if isinstance(manifest, dict):
+            if "index.html" not in manifest:
+                errors.append("downstream/web/dist/manifest.json is missing entry 'index.html'")
+            for key, entry in manifest.items():
+                if key.startswith("/") or (isinstance(entry, dict) and str(entry.get("src", "")).startswith("/")):
+                    errors.append(f"Host-absolute path leaked into manifest.json: {key}")
+                if not isinstance(entry, dict):
+                    errors.append(f"Non-object manifest entry for {key!r}")
+                    continue
+                files_to_check: list[str] = []
+                if isinstance(entry.get("file"), str):
+                    files_to_check.append(entry["file"])
+                for field in ("css", "assets"):
+                    vals = entry.get(field)
+                    if isinstance(vals, list):
+                        files_to_check.extend(v for v in vals if isinstance(v, str))
+                for rel in files_to_check:
+                    member = f"downstream/web/dist/{rel}"
+                    if member not in names:
+                        errors.append(f"Manifest dependency missing from wheel: {member}")
+                for dep_field in ("imports", "dynamicImports"):
+                    deps = entry.get(dep_field)
+                    if isinstance(deps, list):
+                        for dep in deps:
+                            if not isinstance(dep, str) or dep not in manifest:
+                                errors.append(f"Manifest {dep_field} target missing for {key!r}: {dep!r}")
+        elif manifest is not None:
+            errors.append("downstream/web/dist/manifest.json must be a JSON object")
 
     for tag in sorted(EXPECTED_SERVICES):
         for rel in (f"downstream/services/{tag}/__init__.py", f"downstream/services/{tag}/config.yaml"):

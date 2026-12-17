@@ -443,15 +443,18 @@ def test_a_retry_of_another_run_answered_once_narrow_leaves_the_open_log(downstr
 def test_a_retry_answered_while_the_next_screen_loads_leaves_it_to_load(downstream, tmp_path, page):
     page.set_viewport_size({"width": 390, "height": 844})
     held, css = [], []
+    from beta_harness import vite_asset
+
+    stats_css = vite_asset("stats.css")
     page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
-    page.route(re.compile(r"/css/stats\.css(\?.*)?$"), lambda route: css.append(route))
+    page.route(f"**{stats_css}", lambda route: css.append(route))
     answer(page, "runs", [FAILED])
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     page.evaluate(
         "location.hash = '#/downloads/stats'"
     )  # left before the server answers; Stats waits for its stylesheet
-    page.wait_for_function("() => document.querySelector('link[href*=\"/css/stats.css\"]')")
+    page.wait_for_function("href => document.querySelector(`link[href='${href}']`)", arg=stats_css)
     assert held, "the retry was not asked"
     held[0].fulfill(content_type="application/json", body="{}")
     page.wait_for_timeout(300)

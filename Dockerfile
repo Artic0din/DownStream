@@ -42,6 +42,19 @@ RUN set -eux; \
     rm -rf /tmp/tools
 
 
+FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS frontend-builder
+
+RUN npm install -g pnpm@12.29.0
+
+WORKDIR /src
+COPY frontend/package.json frontend/pnpm-lock.yaml ./frontend/
+RUN pnpm --dir frontend install --frozen-lockfile
+
+COPY frontend ./frontend
+COPY downstream/web/static ./downstream/web/static
+RUN pnpm --dir frontend run build
+
+
 FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb /uv /usr/local/bin/uv
@@ -59,11 +72,12 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_NO_CACHE=1
 
 WORKDIR /src
-COPY pyproject.toml uv.lock README.md LICENSE THIRD_PARTY_NOTICES.md ./
+COPY pyproject.toml uv.lock hatch_build.py README.md LICENSE THIRD_PARTY_NOTICES.md ./
 RUN uv sync --locked --no-dev --no-install-project
 
 COPY CHANGELOG.md ./
 COPY downstream ./downstream
+COPY --from=frontend-builder /src/downstream/web/dist ./downstream/web/dist
 RUN uv build --wheel --out-dir /tmp/dist \
     && uv pip install --python /opt/venv/bin/python --no-deps --compile-bytecode /tmp/dist/downstream-*.whl \
     && rm -rf /tmp/dist

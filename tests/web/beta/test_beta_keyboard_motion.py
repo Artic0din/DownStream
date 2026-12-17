@@ -123,9 +123,12 @@ def test_screen_changes_crossfade_only_for_pointer_navigation(
 
     schedule = nav.get_by_role("link", name="Schedule")
     if click_during_load:
+        from beta_harness import vite_asset
+
+        schedule_css = vite_asset("schedule.css")
         held = []
-        page.route("**/css/schedule.css*", lambda route: held.append(route))
-        with page.expect_request("**/css/schedule.css*"):
+        page.route(f"**{schedule_css}", lambda route: held.append(route))
+        with page.expect_request(f"**{schedule_css}"):
             schedule.press("Enter")
         page.get_by_role("heading", name="Harbor Lights", exact=True).click()
         held[0].continue_()

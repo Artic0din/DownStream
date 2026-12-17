@@ -150,16 +150,19 @@ def test_only_the_first_finger_drags_and_cancellation_resets(settings, touch):
 
 
 def test_choose_tracks_drag_cancels_and_restores_focus(page, mobile):
+    from beta_harness import vite_asset
+
+    drag_js = vite_asset("drag.js")
     requests = []
     page.on("request", lambda request: requests.append(request.url.partition("?")[0]))
     page.goto(f"{mobile}/#/series/900001/episodes")
     page.locator('.tick[value="1003"]').check()
     opener = page.get_by_role("button", name="Choose Tracks")
-    assert f"{mobile}/js/drag.js" not in requests
+    assert f"{mobile}{drag_js}" not in requests
     opener.click()
     sheet = page.get_by_role("dialog", name="Choose Tracks")
     expect(sheet.locator(".grab")).to_be_visible()
-    assert f"{mobile}/js/drag.js" in requests
+    assert f"{mobile}{drag_js}" in requests
     settle(sheet)
     x, y = grab(page, sheet)
     page.mouse.move(x, y + 200)
@@ -309,8 +312,10 @@ def test_a_slow_first_load_shows_the_grip_only_when_it_can_drag(page, folders):
     page.route(
         "**/api/library/browse?*", lambda route: route.fulfill(json={"path": "/", "parent": None, "dirs": ["/Library"]})
     )
+    from beta_harness import vite_asset
+
     scripts = []
-    page.route("**/js/*", lambda route: scripts.append(route))
+    page.route(f"**{vite_asset('drag.js')}", lambda route: scripts.append(route))
     folders.click()
     sheet = page.get_by_role("dialog", name="As DownStream Sees It")
     expect(sheet.get_by_role("button", name="Library")).to_be_visible()

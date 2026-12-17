@@ -83,7 +83,7 @@ log = logging.getLogger("downstream.server_runtime")
 RESTART_KEYS: tuple[str, ...] = ("remote_only", "services_refresh_interval", "max_concurrent_downloads")
 """``serve.*`` keys a hot-reload cannot apply because they fix startup routes or background tasks."""
 
-WIDEVINE_DEVICE_PATTERN: str = r"(?!(?:api|js|css|playready|health)$)[^/]+"
+WIDEVINE_DEVICE_PATTERN: str = r"(?!(?:api|js|css|assets|playready|health)(?=/|$))[^/]+"
 """Regex guard for Widevine ``/{device}/*`` routes so they never shadow UI or API prefixes."""
 
 RING_LOGGERS: tuple[str, ...] = (

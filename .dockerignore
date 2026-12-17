@@ -1,15 +1,21 @@
-# Allowlist-first build context: exclude everything except package metadata, docs shipped in wheel, and downstream/.
+# Allowlist-first build context: exclude everything except package metadata, docs shipped in wheel, frontend/, and downstream/.
 *
 !pyproject.toml
 !uv.lock
+!hatch_build.py
 !README.md
 !LICENSE
 !THIRD_PARTY_NOTICES.md
 !CHANGELOG.md
+!frontend/
+!frontend/**
 !downstream/
 !downstream/**
 
-# Explicitly deny private assets, caches, local config, and credentials anywhere in downstream/.
+# Explicitly deny build outputs, node_modules, private assets, caches, local config, and credentials.
+frontend/node_modules/
+frontend/dist/
+downstream/web/dist/
 **/__pycache__/
 **/*.py[cod]
 **/.DS_Store

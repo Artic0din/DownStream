@@ -128,6 +128,7 @@ warning and prints the `directories` lines to add.
 | --- | --- | --- |
 | [Python](https://www.python.org/) | 3.11.5 to 3.14 | Running downstream itself |
 | [uv](https://docs.astral.sh/uv/) | ≥ 0.5 | Installing and running downstream |
+| [Node.js](https://nodejs.org/) & [pnpm](https://pnpm.io/) | Node 26.14, pnpm 12.29 | Building the web UI from a git clone or `uv tool install git+...` (not needed for Docker or prebuilt wheels) |
 | [FFmpeg](https://ffmpeg.org/) | ≥ 6.0, or ≥ 8.0 for H.266 | Media processing and analysis |
 | [MKVToolNix](https://mkvtoolnix.download/) | ≥ 80 | MKV muxing and metadata editing |
 | [shaka-packager](https://github.com/shaka-project/shaka-packager) | 2.6.1, or ≥ 3.10.0 | DRM decryption |
@@ -163,8 +164,12 @@ also installs the dependencies on the first run.
 ```shell title="Run from a git clone"
 git clone https://github.com/downstream-dl/downstream.git
 cd downstream
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend build
 uv run downstream setup
 ```
+
+`uv sync` installs Python dependencies without requiring Node or pnpm, while running the web UI from a source checkout requires building the frontend assets once with `pnpm --dir frontend build` (re-run after frontend edits). Installing from a source URL with `uv tool install git+...` runs the Hatchling build hook, which also requires Node 26 and pnpm 12.29 on `PATH` to build the wheel. Prebuilt wheels, source distributions (sdists), and the Docker image ship the built web UI with no Node or pnpm runtime required.
 
 Every command shown elsewhere in these docs works the same way from a clone.
 Prefix it with `uv run`:

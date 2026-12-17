@@ -17,6 +17,7 @@ import argparse
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -467,12 +468,25 @@ def verify_wheel(wheel_path: Path, python_version: str = "3.13") -> None:
 
             code, html = http_request(f"{base_url}/", opener=opener)
             assert code == 200 and b"DownStream" in html, f"Unexpected / response ({code})"
+            html_text = html.decode("utf-8")
+            script_match = re.search(r'<script\b[^>]*\bsrc="(/assets/[^"]+\.js)"', html_text)
+            assert script_match is not None, f"Missing Vite entry script in /: {html_text[:400]!r}"
+            style_match = re.search(r'<link\b[^>]*rel="stylesheet"[^>]*\bhref="(/assets/[^"]+\.css)"', html_text)
+            assert style_match is not None, f"Missing Vite entry stylesheet in /: {html_text[:400]!r}"
 
-            code, js = http_request(f"{base_url}/js/app.js", opener=opener)
-            assert code == 200 and len(js) > 500, f"Unexpected /js/app.js response ({code}, {len(js)} bytes)"
+            code, js = http_request(f"{base_url}{script_match.group(1)}", opener=opener)
+            assert code == 200 and len(js) > 500, (
+                f"Unexpected {script_match.group(1)} response ({code}, {len(js)} bytes)"
+            )
 
-            code, css = http_request(f"{base_url}/css/downloader.css", opener=opener)
-            assert code == 200 and len(css) > 100, f"Unexpected /css/downloader.css response ({code})"
+            code, css = http_request(f"{base_url}{style_match.group(1)}", opener=opener)
+            assert code == 200 and len(css) > 100, f"Unexpected {style_match.group(1)} response ({code})"
+
+            try:
+                stale_code, _ = http_request(f"{base_url}/assets/stale-nonexistent.js", opener=opener)
+            except urllib.error.HTTPError as exc:
+                stale_code = exc.code
+            assert stale_code == 404, f"Expected 404 for stale chunk, got {stale_code}"
 
             code, _ = http_request(
                 f"{base_url}/api/login",

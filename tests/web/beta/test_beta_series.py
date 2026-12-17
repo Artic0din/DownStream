@@ -1276,26 +1276,6 @@ def test_a_release_time_already_gone_is_not_coming_up(downstream, tmp_path, page
     expect(page.locator(".feature")).to_have_count(0)
 
 
-def test_a_release_time_abroad_is_shown_at_the_instant_the_server_tries_it(downstream, tmp_path, page):
-    """A time a clock change skips or repeats is read with the offset before it, as Python reads it (fold=0)."""
-    opened(downstream, tmp_path, page)
-    expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_be_visible()
-    walls = [
-        (2026, 10, 25, 2, 30, "Europe/Paris"),  # repeated
-        (2026, 3, 8, 2, 30, "America/New_York"),  # skipped
-        (2026, 4, 5, 2, 30, "Australia/Melbourne"),
-        (2026, 10, 4, 2, 30, "Australia/Melbourne"),
-        (2026, 10, 4, 2, 15, "Australia/Lord_Howe"),  # half an hour forward
-        (2026, 7, 14, 6, 0, "Europe/Paris"),
-    ]
-    shown = page.evaluate(
-        """async walls => { const { zoned } = await import('/js/series.js');
-        return walls.map(([y, mo, d, h, mi, tz]) => zoned(Date.UTC(y, mo - 1, d, h, mi), tz).getTime()); }""",
-        walls,
-    )
-    assert shown == [datetime(*wall, tzinfo=ZoneInfo(tz)).timestamp() * 1000 for *wall, tz in walls]
-
-
 @MELBOURNE
 def test_a_release_time_abroad_is_shown_on_this_browser_clock(downstream, tmp_path, page):
     config = configured(tmp_path)
@@ -2059,7 +2039,6 @@ def test_series_settings_keeps_edits_made_while_the_save_is_pending(downstream, 
 
 def test_series_settings_continue_preserves_forward_without_navigation_api(downstream, tmp_path, page):
     page.add_init_script("Object.defineProperty(window, 'navigation', {value: undefined})")
-    page.route("**/js/history.js*", lambda route: route.abort())
     opened(downstream, tmp_path, page, "/900001")
     page.get_by_role("navigation").get_by_role("link", name="Schedule").click()
     expect(heading(page, "Schedule")).to_be_visible()

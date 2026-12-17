@@ -452,10 +452,13 @@ def test_a_screens_fresh_sign_ins_outlast_an_older_state(downstream, tmp_path, s
     until(screen, lambda: held)
     place(screen, "Services").click()
     expect(screen.get_by_role("heading", name="Services", exact=True)).to_be_visible()
+    from beta_harness import vite_asset
+
+    app_js = vite_asset("app.js")
     held[0].fulfill(json=stale)
     until(
         screen,
-        lambda: screen.evaluate("() => import('app').then(m => m.S.series.length)") == 1,
+        lambda: screen.evaluate("url => import(url).then(m => m.S.series.length)", app_js) == 1,
     )  # the older answer is in
     expect(place(screen, "Services")).to_have_accessible_name("Services")
 

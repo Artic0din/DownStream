@@ -267,8 +267,10 @@ def test_a_late_answer_while_the_next_screen_loads_draws_nothing(downstream, tmp
     server.log_in(page)
     page.add_init_script(NET)
     state, module = [], []
+    from beta_harness import vite_asset
+
     page.route(re.compile(r"/api/state$"), lambda route: state.append(route))
-    page.route(re.compile(r"/js/stats\.js(\?|$)"), lambda route: module.append(route))
+    page.route(f"**{vite_asset('stats.js')}", lambda route: module.append(route))
     page.goto(f"{server.url}/{hash}")
     until(page, lambda: len(state) > 0)
     go(page, "#/downloads/stats")

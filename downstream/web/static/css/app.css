@@ -267,7 +267,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .auth .sec { margin: var(--s2) 0 0; }
 .auth fieldset > .fnote { margin-top: var(--s2); }
 .wordmark { display: block; width: 264px; max-width: 100%; aspect-ratio: 1676 / 206; margin: 0 auto; background: currentColor;
-  mask: url(../wordmark.svg) center / contain no-repeat; }
+  mask: url(/wordmark.svg) center / contain no-repeat; }
 @media (forced-colors: active) {
   .wordmark { background: CanvasText; }
   .mbar [aria-current] { border: 3px double LinkText; }
@@ -391,6 +391,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 .titlebar.pg { flex-wrap: wrap; align-items: flex-end; } .titlebar.pg > h1 { flex: 1 1 auto; } .titlebar.pg > .tb-acts { margin-left: 0; flex-wrap: wrap; }
 @container app (min-width: 800px) { .navrow.narrow-only + .titlebar { padding-top: var(--s8); } }
 .callout { margin-bottom: var(--s5); } .callout:focus { outline: none; }
+.stale-host { width: 100%; max-width: var(--max); margin: var(--s4) auto 0; padding: 0 var(--pad); }
 .thumb { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-thumb); overflow: hidden; background: var(--surface-2); }
 .thumb img, .poster img { width: 100%; height: 100%; object-fit: cover; }
 .thumb::after, .poster::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }

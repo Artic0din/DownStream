@@ -610,17 +610,26 @@ def test_sse_survives_bad_json_backs_off_and_pauses_when_hidden(downstream, tmp_
 
 
 def test_movies_loads_versioned_stylesheets_without_import_waterfall(downstream, tmp_path, page: Page):
+    from urllib.parse import urlsplit
+    from beta_harness import vite_asset
+
     server = downstream(with_radarr(tmp_path))
     server.sonarr.radarr = [FILM]
     server.log_in(page)
-    css_urls: list[str] = []
-    page.on("response", lambda r: css_urls.append(r.url) if "/css/" in r.url else None)
+    css_paths: list[str] = []
+    page.on(
+        "response",
+        lambda r: (
+            css_paths.append(urlsplit(r.url).path)
+            if urlsplit(r.url).path.startswith("/assets/") and urlsplit(r.url).path.endswith(".css")
+            else None
+        ),
+    )
     page.goto(f"{server.url}/#/movies")
     expect(page.get_by_role("heading", name="Movies", exact=True)).to_be_visible()
-    by_name = {re.search(r"/css/([^?]+)", u).group(1): u for u in css_urls}
     for name in ("series.css", "detail.css", "movies.css"):
-        assert name in by_name, f"Expected {name} to load for Movies, saw {css_urls}"
-        assert "?v=" in by_name[name], f"Expected cache-busted ?v= URL for {name}, got {by_name[name]}"
+        expected = vite_asset(name)
+        assert expected in css_paths, f"Expected hashed asset {name} ({expected}) to load for Movies, saw {css_paths}"
 
 
 def test_downloads_encodes_special_ids_in_action_urls(downstream, tmp_path, page: Page):

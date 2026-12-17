@@ -1974,10 +1974,13 @@ def test_cached_settings_keep_the_shell_and_edits_during_refresh(downstream, tmp
     assert not main.evaluate("element => element.isConnected")
     answer = route.fetch().json()
     answer["config"]["settings"]["cache_dir"] = "/srv/elsewhere"
+    from beta_harness import vite_asset
+
     with page.expect_response("**/api/ui/config"):
         route.fulfill(json=answer)
     page.wait_for_function(
-        "async () => (await import('app')).cache.settings.saved.config.settings.cache_dir === '/srv/elsewhere'"
+        "async url => (await import(url)).cache.settings.saved.config.settings.cache_dir === '/srv/elsewhere'",
+        arg=vite_asset("app.js"),
     )
     expect(cache).to_have_value("/srv/mine")
     expect(cache).to_be_focused()

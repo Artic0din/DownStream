@@ -1,8 +1,6 @@
 """Guard browser scripts and HTTP responses against DOM XSS and weak CSP headers."""
 
 import asyncio
-import base64
-import hashlib
 import re
 from pathlib import Path
 
@@ -15,7 +13,7 @@ JS_DIR = ROOT / "downstream" / "web" / "static" / "js"
 FRONTEND_SRC = ROOT / "frontend" / "src"
 FORBIDDEN_SINKS = re.compile(r"\b(?:document\.write|eval\s*\(|new\s+Function\s*\()")
 FRONTEND_HTML_SINKS = re.compile(r"\b(?:dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML)\b")
-IMPORTMAP_RE = re.compile(r'<script type="importmap">(.*?)</script>', re.DOTALL)
+IMPORTMAP_RE = re.compile(r'<script[^>]*type=["\']importmap["\']', re.IGNORECASE)
 INLINE_SCRIPT_RE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 EXTERNAL_LINK_RE = re.compile(r'<a\b[^>]*\btarget="_blank"[^>]*>', re.DOTALL)
 
@@ -46,13 +44,17 @@ def _parse_csp(header: str) -> dict[str, list[str]]:
 
 def test_no_eval_or_document_write_sinks():
     assert JS_DIR.is_dir(), f"Missing JS directory: {JS_DIR}"
+    legacy_files = sorted(JS_DIR.glob("*.js"))
+    frontend_files = _frontend_script_files()
+    assert legacy_files, f"Expected legacy JS files under {JS_DIR}"
+    assert frontend_files, f"Expected frontend TS/TSX files under {FRONTEND_SRC}"
     violations: list[str] = []
-    for path in sorted(JS_DIR.glob("*.js")):
+    for path in legacy_files:
         text = path.read_text(encoding="utf8")
         for match in FORBIDDEN_SINKS.finditer(text):
             lineno = text.count("\n", 0, match.start()) + 1
             violations.append(f"{path.name}:{lineno} `{match.group(0).strip()}`")
-    for path in _frontend_script_files():
+    for path in frontend_files:
         text = path.read_text(encoding="utf8")
         rel = path.relative_to(ROOT).as_posix()
         for match in FORBIDDEN_SINKS.finditer(text):
@@ -87,7 +89,7 @@ def test_security_headers_enforce_strict_csp():
     assert directives.get("form-action") == ["'self'"]
 
 
-def test_index_response_csp_hashes_importmap_without_unsafe_inline():
+def test_index_response_enforces_strict_script_csp_without_inline_scripts():
     async def fetch() -> tuple[str, str, str]:
         async with TestClient(TestServer(web.build_app())) as client:
             page_resp = await client.get("/")
@@ -99,21 +101,18 @@ def test_index_response_csp_hashes_importmap_without_unsafe_inline():
 
     html, page_csp, manifest_csp = asyncio.run(fetch())
 
-    match = IMPORTMAP_RE.search(html)
-    assert match is not None, "Expected rewritten importmap script in index response"
-    importmap_body = match.group(1)
-    expected_hash = base64.b64encode(hashlib.sha256(importmap_body.encode("utf8")).digest()).decode("ascii")
+    assert IMPORTMAP_RE.search(html) is None, "Legacy inline importmap must be removed from Vite index response"
 
     inline_scripts = [
         (attrs, body)
         for attrs, body in INLINE_SCRIPT_RE.findall(html)
         if not re.search(r"\bsrc\s*=", attrs, re.IGNORECASE)
     ]
-    assert len(inline_scripts) == 1, f"Expected only the importmap inline script, found {len(inline_scripts)}"
+    assert len(inline_scripts) == 0, f"Expected zero inline scripts in index response, found {len(inline_scripts)}"
 
     page_directives = _parse_csp(page_csp)
     assert page_directives.get("default-src") == ["'self'"]
-    assert set(page_directives.get("script-src", [])) == {"'self'", f"'sha256-{expected_hash}'"}
+    assert page_directives.get("script-src") == ["'self'"]
     assert "'unsafe-inline'" not in page_directives.get("script-src", [])
     assert "'unsafe-eval'" not in page_directives.get("script-src", [])
     assert page_directives.get("style-src") and "'self'" in page_directives["style-src"]

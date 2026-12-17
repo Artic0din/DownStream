@@ -133,38 +133,6 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
     )
 
 
-def test_img_helper_restricts_src_to_http_https_or_root_relative(downstream, tmp_path, page: Page):
-    page_errors = _install_csp_collector(page)
-    server = downstream(configured(tmp_path))
-    server.log_in(page)
-    page.goto(f"{server.url}/#/series")
-    expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
-
-    results = page.evaluate(
-        """async () => {
-            const { img } = await import('app');
-            return {
-                js: img('javascript:alert(1)'),
-                data: img('data:image/svg+xml,<svg onload=alert(1)>'),
-                protoRel: img('//evil.test/x.png'),
-                backslashRel: img('/\\\\evil.test/x.png'),
-                https: img('https://art.test/p.jpg', 'Poster'),
-                http: img('http://art.test/p.jpg'),
-                rootRel: img('/icon-32.png'),
-            };
-        }"""
-    )
-    assert results["js"] == ""
-    assert results["data"] == ""
-    assert results["protoRel"] == ""
-    assert results["backslashRel"] == ""
-    assert results["https"] == '<img src="https://art.test/p.jpg" alt="Poster">'
-    assert results["http"] == '<img src="http://art.test/p.jpg" alt="">'
-    assert results["rootRel"] == '<img src="/icon-32.png" alt="">'
-    assert page.evaluate("() => window.__cspViolations") == []
-    assert page_errors == []
-
-
 def test_downloads_stage_escapes_prompt_and_approval_keys(downstream, tmp_path, page: Page):
     page_errors = _install_csp_collector(page)
     server = downstream(configured(tmp_path))

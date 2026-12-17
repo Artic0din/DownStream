@@ -4,7 +4,6 @@ import hashlib
 import importlib
 import json
 import re
-import shutil
 import sys
 import threading
 from pathlib import Path
@@ -33,7 +32,7 @@ from downstream.downloader.core.engine import (
 from downstream.downloader.core.remote_protocol import APIErrorCode
 
 STATIC = Path(__file__).parents[2] / "downstream" / "web" / "static"
-STYLESHEET_LINK = re.compile(r'<link rel="stylesheet" href="(/css/[^"]+\.css)(?:\?v=([0-9a-f]+))?">')
+STYLESHEET_LINK = re.compile(r'<link\b[^>]*rel="stylesheet"[^>]*href="(/assets/[^"]+\.css)"')
 
 
 def _engine_error(
@@ -1424,7 +1423,7 @@ def test_every_icon_the_page_names_is_served_before_login(tmp_path, monkeypatch)
     importlib.reload(downstream.web.sync)
     web = importlib.reload(downstream.web.web)
     web.reset_password("a-password")  # set up: anything not open now needs a session
-    html = (STATIC / "index.html").read_text()
+    html = web.page_html()
     icons = set(re.findall(r'<link rel="(?:icon|apple-touch-icon)"[^>]*href="(/[^"]+)"', html))
     assert icons == {"/icon-16.png", "/icon-32.png", "/apple-touch-icon.png"}
     logos = {f"/services/{path.name}" for path in (STATIC / "services").glob("*.png")}
@@ -1457,9 +1456,7 @@ def test_the_logo_the_sign_in_screen_draws_is_served_before_login(tmp_path, monk
     importlib.reload(downstream.web.sync)
     web = importlib.reload(downstream.web.web)
     web.reset_password("a-password")
-    masks = re.findall(
-        r"mask: url\(\.\.(/[^)]+)\)", (STATIC / "css" / "app.css").read_text()
-    )  # ../: from /css/ to the root
+    masks = re.findall(r"mask: url\((/[^)]+)\)", (STATIC / "css" / "app.css").read_text())
     assert masks == ["/wordmark.svg"]
 
     async def go():
@@ -6991,89 +6988,90 @@ def test_the_page_style_and_scripts_are_served_like_the_page(tmp_path, monkeypat
                 assert await response.json() == {"configured": True, "logged_in": False}
             html = await (await client.get("/")).text()
             assert 'id="app"' in html
+            assert 'type="importmap"' not in html
             links = STYLESHEET_LINK.findall(html)
-            assert [path for path, _ in links] == ["/css/app.css"]
-            for path, version in links:
-                async with client.get(f"{path}?v={version}") as response:
-                    assert response.status == 200
-                    assert response.content_type == "text/css"
-                    content = await response.read()
-                    assert version == hashlib.sha256(content).hexdigest()[:10]
+            assert len(links) == 1
+            entry_css = links[0]
+            script_match = re.search(r'<script\b[^>]*type="module"[^>]*src="(/assets/[^"]+\.js)"', html)
+            assert script_match is not None
+            entry_js = script_match.group(1)
 
-            version = hashlib.sha256((STATIC / "js" / "app.js").read_bytes()).hexdigest()[:10]
+            manifest = json.loads((web.HERE / "dist" / "manifest.json").read_text(encoding="utf8"))
+            assert entry_js == f"/{manifest['index.html']['file']}"
+            assert entry_css == f"/{manifest['index.html']['css'][0]}"
+
+            disk_assets = {
+                f"/assets/{p.name}": p for p in sorted((web.HERE / "dist" / "assets").iterdir()) if p.is_file()
+            }
+            served_assets = web.dist_assets()
+            assert set(served_assets) == set(disk_assets)
+            for asset_path, file_path in disk_assets.items():
+                assert re.fullmatch(r"/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", asset_path), asset_path
+                assert served_assets[asset_path][0] == file_path.resolve()
+            entry_js_body = await (await client.get(entry_js)).read()
+            assert (
+                hashlib.sha256(entry_js_body).hexdigest()
+                == hashlib.sha256(disk_assets[entry_js].read_bytes()).hexdigest()
+            )
+            entry_css_raw = await (await client.get(entry_css)).read()
+            assert (
+                hashlib.sha256(entry_css_raw).hexdigest()
+                == hashlib.sha256(disk_assets[entry_css].read_bytes()).hexdigest()
+            )
+
+            from yarl import URL
+
             got = {}
             for path in (
+                "/",
+                entry_js,
+                entry_css,
+                "/assets/stale-0123456789.js",
+                "/assets/nope.js",
+                "/assets/../web.py",
+                "/assets/%2e%2e/web.py",
+                "/assets/%2e%2e%2fweb.py",
+                "/manifest.json",
+                "/THIRD_PARTY_LICENSES.txt",
                 "/js/app.js",
-                f"/js/app.js?v={version}",
-                "/js/app.js?v=0123456789",
-                "/js/nope.js",
-                "/js/../web.py",
             ):
-                r = await client.get(path)
+                target = URL.build(path=path, encoded=True) if "%" in path else path
+                r = await client.get(target)
                 got[path] = (
                     r.status,
                     r.headers.get("Cache-Control"),
                     r.headers.get("Content-Type", "").split(";")[0],
                 )
-            # the script tag and the import map name one address, so a screen's import "app" is the page's own module
-            assert f'<script type="module" src="/js/app.js?v={version}"></script>' in html
-            imports = json.loads(re.search(r'<script type="importmap">(.*?)</script>', html).group(1))["imports"]
-            screens = {
-                f"/{f.parent.name}/{f.name}": f"/{f.parent.name}/{f.name}?v={hashlib.sha256(f.read_bytes()).hexdigest()[:10]}"
-                for f in [
-                    *(STATIC / "js").glob("*.js"),
-                    *(STATIC / "css").glob("*.css"),
-                ]
-                if f.name != "app.js"
-            }  # each screen and stylesheet the repository has
-            assert imports == {
-                "app": f"/js/app.js?v={version}",
-                "/js/app.js": f"/js/app.js?v={version}",
-                **screens,
-            }
-            return version, got
+            entry_css_body = await (await client.get(entry_css)).text()
+            assert "--lightningcss-light" not in entry_css_body
+            assert "light-dark(" in entry_css_body
+            return entry_js, entry_css, got
 
-    version, got = asyncio.run(go())
-    assert got["/js/app.js"] == (200, "no-cache", "text/javascript")
-    assert got[f"/js/app.js?v={version}"] == (
-        200,
-        "max-age=31536000, immutable",
-        "text/javascript",
-    )
-    assert (
-        got["/js/app.js?v=0123456789"][0] == 404
-    )  # a tab from before an update: its screen says it can't load, not mixed
-    assert got["/js/nope.js"][0] in (401, 404) and got["/js/../web.py"][0] in (401, 404)
+    entry_js, entry_css, got = asyncio.run(go())
+    assert got["/"] == (200, "no-cache", "text/html")
+    assert got[entry_js] == (200, "max-age=31536000, immutable", "text/javascript")
+    assert got[entry_css] == (200, "max-age=31536000, immutable", "text/css")
+    assert got["/assets/stale-0123456789.js"][0] == 404
+    assert got["/assets/nope.js"][0] == 404
+    assert got["/assets/../web.py"][0] in (401, 404)
+    assert got["/assets/%2e%2e/web.py"][0] in (401, 404)
+    assert got["/assets/%2e%2e%2fweb.py"][0] == 404
+    assert got["/manifest.json"][0] in (401, 404)
+    assert got["/THIRD_PARTY_LICENSES.txt"][0] in (401, 404)
+    assert got["/js/app.js"][0] in (401, 404)
 
 
-def test_the_import_map_sends_every_script_to_its_current_version(tmp_path, monkeypatch):
-    """A screen loaded on demand (import("./series.js")) is the current one, and its import "./app.js" is the shell the
-    page has, not a second copy. A screen's own stylesheet is there too, for the shell to load at its version."""
+def test_missing_frontend_dist_fails_fast_with_build_command(tmp_path, monkeypatch):
     monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path / "data"))
     import downstream.web.sync
     import downstream.web.web
 
     importlib.reload(downstream.web.sync)
     web = importlib.reload(downstream.web.web)
-    shutil.copytree(STATIC, tmp_path / "static")
-    (tmp_path / "static" / "js" / "series.js").write_text('import { api } from "./app.js";\n')
     monkeypatch.setattr(web, "HERE", tmp_path)
-    monkeypatch.setitem(web.PAGE_FILES, "/js/series.js", "text/javascript")
-    (tmp_path / "static" / "css" / "catchup.css").write_text(".catchup { color: red }\n")
-    monkeypatch.setitem(web.PAGE_FILES, "/css/catchup.css", "text/css")
-    version = {
-        f"/{f.parent.name}/{f.name}": hashlib.sha256(f.read_bytes()).hexdigest()[:10]
-        for f in [
-            *(tmp_path / "static" / "js").glob("*.js"),
-            *(tmp_path / "static" / "css").glob("*.css"),
-        ]
-    }
-    imports = json.loads(re.search(r'<script type="importmap">(.*?)</script>', web.page_html()).group(1))["imports"]
-    assert imports == {
-        "app": f"/js/app.js?v={version['/js/app.js']}",
-        **{path: f"{path}?v={v}" for path, v in version.items()},
-    }
-    assert imports["/css/catchup.css"] == f"/css/catchup.css?v={version['/css/catchup.css']}"
+    monkeypatch.setattr(web, "page_cache", ((), {}, ""))
+    with pytest.raises(web.FrontendBuildMissingError, match=r"pnpm --dir frontend build"):
+        web.build_app()
 
 
 def test_the_service_worker_is_served_before_login(tmp_path, monkeypatch):
@@ -8606,22 +8604,22 @@ def test_the_page_files_come_compressed_and_kept_for_good(tmp_path, monkeypatch)
 
     async def go():
         async with TestClient(TestServer(web.app)) as client:
-            html = await (await client.get("/")).text()
-            path, version = STYLESHEET_LINK.findall(html)[-1]
+            page = await client.get("/")
+            html = await page.text()
+            path = STYLESHEET_LINK.findall(html)[-1]
             versioned = await client.get(
-                f"{path}?v={version}",
+                path,
                 headers={"Accept-Encoding": "gzip"},
                 auto_decompress=False,
             )
-            plain = await client.get(path)
             return (
                 versioned.headers.get("Content-Encoding"),
                 versioned.headers["Cache-Control"],
-                plain.headers["Cache-Control"],
+                page.headers["Cache-Control"],
             )
 
-    encoding, versioned, plain = asyncio.run(go())
-    assert encoding == "gzip" and "immutable" in versioned and plain == "no-cache"
+    encoding, versioned, page_cache_hdr = asyncio.run(go())
+    assert encoding == "gzip" and "immutable" in versioned and page_cache_hdr == "no-cache"
 
 
 def test_an_episode_only_link_gives_way_to_the_series_found_by_its_title(tmp_path, monkeypatch):
