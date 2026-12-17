@@ -365,18 +365,33 @@ def test_cached_detail_refreshes_the_sonarr_link_after_an_external_edit(downstre
     server = downstream(config)
     server.sonarr.changed[1] = {"monitored": False, "titleSlug": "harbor-lights"}
     server.log_in(page)
+    page.add_init_script("""{
+        const original = window.fetch;
+        window.fetch = async (input, init) => {
+            const url = new URL(input instanceof Request ? input.url : input, location.href);
+            if (window.holdState && url.pathname === '/api/state') {
+                window.refreshCount++;
+                await window.holdState;
+            }
+            return original(input, init);
+        };
+    }""")
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
+    expect(page.locator(".lib-open").first).to_be_visible()
 
-    held = []
-    # Hold the next state read before the address changes, so a poll cannot paint the new link first.
-    page.route("**/api/state", lambda route: held.append(route), times=1)
+    # Hold the detail refresh so the cached link can be checked before the new address arrives.
+    page.evaluate("""() => {
+        window.refreshCount = 0;
+        window.holdState = new Promise(resolve => { window.releaseState = resolve; });
+    }""")
     config = server.config()
     config["settings"]["sonarr_public_url"] = "https://new.example.com"
     server.web.write_config(config)
-    with page.expect_request("**/api/state"):
-        page.evaluate("location.hash = '#/series/900001'")
+    page.evaluate("location.hash = '#/series/900001'")
     link = page.get_by_role("link", name="Open in Sonarr")
     expect(link).to_have_attribute("href", "https://old.example.com/series/harbor-lights")
-    held[0].continue_()
+    page.wait_for_function("window.refreshCount > 0")
+    page.evaluate("window.releaseState()")
     expect(link).to_have_attribute("href", "https://new.example.com/series/harbor-lights")
+    assert page.evaluate("window.refreshCount") == 1
