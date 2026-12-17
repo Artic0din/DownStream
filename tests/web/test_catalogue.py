@@ -287,3 +287,26 @@ async def test_failed_schedule_keeps_custom_airing_but_refreshes_titles(db, tmp_
     restored = catalogue.Shelf(db, "tv", lambda: "one", lambda: server._tv_catalogue(coord), artwork.Artwork(tmp_path))
     row = (await restored.read(refresh=True))["series"][0]
     assert (row["title"], row["nextAiring"]) == ("new", "custom")
+
+
+@pytest.mark.parametrize("restore", [False, True])
+async def test_refresh_callback_failure_keeps_catalogue_available(db, tmp_path, caplog, restore):
+    data = {"art": {}, "series": [{"title": "One"}]}
+    if restore:
+        db.set_cache_entry("catalogue.v1", "tv", {"source": "one", "data": data})
+
+    def fetch():
+        assert not restore
+        return data
+
+    def broken_callback(snapshot):
+        raise ValueError("invalid instance")
+
+    marker = 0
+    shelf = catalogue.Shelf(db, "tv", lambda: "one", fetch, artwork.Artwork(tmp_path), lambda: marker)
+    shelf.on_refresh = broken_callback
+    marker = 1
+    assert await shelf.read() == data
+    assert shelf.published == (0 if restore else 1)
+    assert await shelf.read() == data
+    assert "ValueError" in caplog.text
