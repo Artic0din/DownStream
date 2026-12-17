@@ -1,173 +1,136 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useAppRuntime, useAppState } from '../../app/index';
+import { useAppRuntime, useAppState, useNavigation } from '../../app/index';
 import { queryKeys, type MoviesPayload, type StatePayload } from '../../query/index';
 import {
-  Banner,
   EmptyState,
-  Glyph,
   Icon,
   SafeImage,
+  ServiceLogo,
   Sheet,
   Skeleton,
-  day,
   epLine,
   say,
-  time,
-  type GlyphTone,
   type IconName,
 } from '../../ui/index';
-import { asAppState, weekday } from '../series/seriesHelpers';
+import { asAppState, uses, weekday } from '../series/seriesHelpers';
 import type { SeriesItem } from '../series/types';
 import { useDownloadAsk } from '../series/useDownloadAsk';
+import {
+  buildIssueSummary,
+  buildWeekBuckets,
+  dayHeading,
+  epAtMs,
+  firstNonEmptyDayIndex,
+  formatNextSyncLabel,
+  formatReleaseTime,
+  formatTimezoneLabel,
+  localDayKey,
+  movedFromLabel,
+  shiftLocalDayKey,
+  spanLabel,
+  stripDayNumber,
+  stripWeekday,
+  type CalendarEpisode,
+  type LateEpisode,
+  type ReleaseFilter,
+  type ScheduleDayBucket,
+  type ScheduleMovie,
+  type SchedulePayload,
+  type ScheduleViewMode,
+} from './scheduleHelpers';
 
 const EARLY = 14;
-const UTC_OPTS: Intl.DateTimeFormatOptions = { timeZone: 'UTC' };
 const FINALE: Record<string, string> = {
-  season: 'Season Finale',
-  series: 'Series Finale',
-  midseason: 'Mid-Season Finale',
+  season: 'Season finale',
+  series: 'Series finale',
+  midseason: 'Mid-Season finale',
 };
-
-interface CalendarEpisode {
-  tvdbId: number;
-  series: string;
-  sxxeyy: string;
-  title?: string;
-  release?: string;
-  airDateUtc?: string;
-  hasFile?: boolean;
-  waitingImport?: boolean;
-  managed?: boolean;
-  finale?: string;
-}
-
-interface LateEpisode {
-  tvdbId: number;
-  episodeId?: number;
-  series: string;
-  sxxeyy: string;
-  title?: string;
-  release?: string;
-  airDateUtc?: string;
-  run?: string;
-  instance?: string;
-  sonarr?: string;
-}
-
-interface SchedulePayload {
-  nextSync: string;
-  missing: LateEpisode[];
-}
-
-interface NetworkEntry {
-  name?: string;
-  providers?: Array<{ name?: string }>;
-}
-
-interface ScheduleMovie {
-  tmdbId: number;
-  title: string;
-  fanart?: string | null;
-  digitalRelease?: string | null;
-}
 
 interface WeekData {
   start: string;
   cal: CalendarEpisode[];
   sch: SchedulePayload;
-  nets: Record<string, NetworkEntry | undefined>;
   fetchedAt: number;
 }
 
-// Local-date YYYY-MM-DD key using local components (zero UTC date drift).
-function localDayKey(atMs: number): string {
-  const d = new Date(atMs);
-  const y = String(d.getFullYear());
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const dt = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${dt}`;
-}
-
-function keyUtcMs(k: string, offsetDays = 0): number {
-  return Date.parse(k) + offsetDays * 864e5;
-}
-
-function shiftKey(k: string, offsetDays = 0): string {
-  return new Date(keyUtcMs(k, offsetDays)).toISOString().slice(0, 10);
-}
-
-function epAtMs(e: { release?: string; airDateUtc?: string }): number {
-  return Date.parse(e.release || e.airDateUtc || '');
-}
-
-function namedDay(k: string, todayKey: string): string | undefined {
-  const diff = (keyUtcMs(k) - keyUtcMs(todayKey)) / 864e5;
-  return ['Yesterday', 'Today', 'Tomorrow'][diff + 1];
-}
-
-function longDay(k: string): string {
-  return day(keyUtcMs(k), { ...UTC_OPTS, weekday: 'long', day: 'numeric', month: 'long' });
-}
-
-function spanLabel(k: string): string {
-  const a = keyUtcMs(k);
-  const b = keyUtcMs(k, 6);
-  const monthA = day(a, { ...UTC_OPTS, month: 'short' });
-  const monthB = day(b, { ...UTC_OPTS, month: 'short' });
-  return `${day(a, { ...UTC_OPTS, day: 'numeric' })}${
-    monthA === monthB ? '' : ` ${monthA}`
-  }–${day(b, { ...UTC_OPTS, day: 'numeric', month: 'short' })}`;
-}
-
-function markFor(e: CalendarEpisode): [GlyphTone, IconName | '', string] | null {
-  if (e.hasFile) {
-    return ['ok', 'check', 'Downloaded'];
-  }
-  if (e.waitingImport) {
-    return ['warn', 'tray', 'Ready to Import'];
-  }
-  if (!e.managed) {
-    return ['neutral', '', 'Available to Manage'];
-  }
-  const fin = e.finale ? FINALE[e.finale] : undefined;
-  if (fin) {
-    return ['neutral', '', fin];
-  }
-  return null;
+interface SavedScheduleUiState {
+  start: string;
+  mode: ScheduleViewMode;
+  selectedDayIndex: number;
+  releaseFilter: ReleaseFilter;
+  issuesExpanded: boolean;
 }
 
 let cachedWeek: WeekData | null = null;
+let savedUiState: SavedScheduleUiState | null = null;
+
+function readScrollTop(): number {
+  if (typeof document === 'undefined') {
+    return 0;
+  }
+  return document.querySelector<HTMLElement>('.scroll')?.scrollTop ?? 0;
+}
 
 export function ScheduleScreen() {
   const runtime = useAppRuntime();
   const { state: rawState } = useAppState();
   const state = asAppState(rawState);
+  const {
+    goBackTo,
+    openBell,
+    setNextSyncLabel,
+    saveReturnAnchor,
+    consumeReturnAnchor,
+  } = useNavigation();
   const { ask, reviewSheet } = useDownloadAsk();
 
   const [today] = useState(() => localDayKey(Date.now()));
-  const [start, setStart] = useState(today);
+  const [start, setStart] = useState(() => savedUiState?.start ?? today);
+  const [mode, setMode] = useState<ScheduleViewMode>(() => savedUiState?.mode ?? 'day');
+  const [selectedDayIndex, setSelectedDayIndex] = useState(
+    () => savedUiState?.selectedDayIndex ?? 0,
+  );
+  const [releaseFilter, setReleaseFilter] = useState<ReleaseFilter>(
+    () => savedUiState?.releaseFilter ?? 'all',
+  );
+  const [issuesExpanded, setIssuesExpanded] = useState(
+    () => savedUiState?.issuesExpanded ?? false,
+  );
+
   const [data, setData] = useState<WeekData | null>(() =>
-    cachedWeek?.start === today && state ? cachedWeek : null,
+    cachedWeek?.start === (savedUiState?.start ?? today) && state ? cachedWeek : null,
   );
   const [error, setError] = useState('');
   const [movies, setMovies] = useState<ScheduleMovie[]>([]);
   const [moviesError, setMoviesError] = useState('');
+  const [moviesRetrying, setMoviesRetrying] = useState(false);
   const [sentKeys, setSentKeys] = useState<Set<string>>(() => new Set());
   const [dlBusyKey, setDlBusyKey] = useState<string | null>(null);
+  const [clockTick, setClockTick] = useState(() => Date.now());
 
   const [hiddenSheetOpen, setHiddenSheetOpen] = useState(false);
   const [sheetError, setSheetError] = useState('');
-  // Optimistic checked state per tvdbId while saves are queued/in-flight.
   const [pendingSwitchChecked, setPendingSwitchChecked] = useState<Record<number, boolean>>({});
 
   const mountedRef = useRef(true);
   const askedRef = useRef(0);
+  const moviesAskRef = useRef(0);
   const savingChainRef = useRef<Promise<void>>(Promise.resolve());
   const lastSeqRef = useRef<Map<number, number>>(new Map());
   const sheetOpenRef = useRef(false);
+  const restoredAnchorRef = useRef(false);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const hiddenBtnRef = useRef<HTMLButtonElement | null>(null);
-  const laterBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    savedUiState = {
+      start,
+      mode,
+      selectedDayIndex,
+      releaseFilter,
+      issuesExpanded,
+    };
+  }, [start, mode, selectedDayIndex, releaseFilter, issuesExpanded]);
 
   useEffect(() => {
     sheetOpenRef.current = hiddenSheetOpen;
@@ -176,13 +139,18 @@ export function ScheduleScreen() {
   useEffect(() => {
     return runtime.registerResetHook(() => {
       cachedWeek = null;
+      savedUiState = null;
     });
   }, [runtime]);
 
   useEffect(() => {
     mountedRef.current = true;
+    const timer = window.setInterval(() => {
+      setClockTick(Date.now());
+    }, 30_000);
     return () => {
       mountedRef.current = false;
+      window.clearInterval(timer);
     };
   }, []);
 
@@ -191,10 +159,18 @@ export function ScheduleScreen() {
     stateRef.current = state;
   }, [state]);
 
-  const findSeries = (tvdbId: number, fallbackTitle: string): Partial<SeriesItem> & { title: string } => {
-    const found = state?.series.find((s) => s.tvdbId === tvdbId);
-    return found ?? { title: fallbackTitle };
-  };
+  const resolveServiceName = useCallback(
+    (tag: string) => state?.service_names[tag] ?? tag,
+    [state?.service_names],
+  );
+
+  const findSeries = useCallback(
+    (tvdbId: number, fallbackTitle: string): Partial<SeriesItem> & { title: string } => {
+      const found = state?.series.find((s) => s.tvdbId === tvdbId);
+      return found ?? { title: fallbackTitle };
+    },
+    [state?.series],
+  );
 
   const loadWeek = useCallback(
     (targetStart: string) => {
@@ -205,7 +181,7 @@ export function ScheduleScreen() {
 
       void Promise.all([
         runtime.http.request<CalendarEpisode[]>(
-          `/api/calendar?start=${shiftKey(targetStart, -2)}&days=${String(10 + EARLY)}`,
+          `/api/calendar?start=${shiftLocalDayKey(targetStart, -2)}&days=${String(10 + EARLY)}`,
         ),
         runtime.http.request<SchedulePayload>('/api/schedule'),
       ]).then(
@@ -217,40 +193,11 @@ export function ScheduleScreen() {
             start: targetStart,
             cal,
             sch,
-            nets: snap?.nets ?? {},
             fetchedAt: Date.now(),
           };
           cachedWeek = nextWeek;
           setData(nextWeek);
-
-          const tmdbIds = [
-            ...new Set(
-              cal
-                .map((e) => stateRef.current?.series.find((s) => s.tvdbId === e.tvdbId)?.tmdbId)
-                .filter((id): id is number => typeof id === 'number' && id > 0),
-            ),
-          ].slice(0, 50);
-
-          if (tmdbIds.length > 0) {
-            void runtime.http
-              .request<Record<string, NetworkEntry | undefined>>(
-                `/api/networks?tmdb=${tmdbIds.join(',')}`,
-              )
-              .then((nets) => {
-                if (!mountedRef.current || mine !== askedRef.current) {
-                  return;
-                }
-                setData((prev) => {
-                  if (!prev || prev.start !== targetStart) {
-                    return prev;
-                  }
-                  const updated = { ...prev, nets };
-                  cachedWeek = updated;
-                  return updated;
-                });
-              })
-              .catch(() => {});
-          }
+          setClockTick(Date.now());
         },
         (caught: unknown) => {
           if (!mountedRef.current || mine !== askedRef.current) {
@@ -270,35 +217,124 @@ export function ScheduleScreen() {
     loadWeek(start);
   }, [start, loadWeek]);
 
-  // Load digital movie releases once per mount.
-  useEffect(() => {
-    let alive = true;
+  const fetchMovies = useCallback(() => {
+    const mine = ++moviesAskRef.current;
     void runtime.http.request<MoviesPayload>('/api/movies').then(
       (res) => {
-        if (!alive) {
+        if (!mountedRef.current || mine !== moviesAskRef.current) {
           return;
         }
         const list = (res.movies as unknown as ScheduleMovie[]).filter((m) =>
           Boolean(m.digitalRelease),
         );
         setMovies(list);
+        setMoviesError('');
+        setMoviesRetrying(false);
       },
       (caught: unknown) => {
-        if (!alive) {
+        if (!mountedRef.current || mine !== moviesAskRef.current) {
           return;
         }
         setMoviesError(caught instanceof Error ? caught.message : String(caught));
+        setMoviesRetrying(false);
       },
     );
-    return () => {
-      alive = false;
-    };
   }, [runtime]);
+
+  const handleRetryMovies = useCallback(() => {
+    setMoviesRetrying(true);
+    fetchMovies();
+  }, [fetchMovies]);
+
+  useEffect(() => {
+    fetchMovies();
+  }, [fetchMovies]);
 
   const hiddenSeries = useMemo(
     () => state?.config.hidden_series ?? [],
     [state?.config.hidden_series],
   );
+
+  const hiddenSet = useMemo(() => new Set(hiddenSeries), [hiddenSeries]);
+
+  const activeData = data?.start === start ? data : null;
+  const radarrOffline = Boolean(moviesError);
+
+  const visibleLate = useMemo(
+    () => (activeData?.sch.missing ?? []).filter((e) => !hiddenSet.has(e.tvdbId)),
+    [activeData?.sch.missing, hiddenSet],
+  );
+
+  const nextSyncText = useMemo(
+    () => formatNextSyncLabel(activeData?.sch.nextSync, clockTick),
+    [activeData?.sch.nextSync, clockTick],
+  );
+
+  useEffect(() => {
+    if (nextSyncText) {
+      setNextSyncLabel(nextSyncText);
+    }
+  }, [nextSyncText, setNextSyncLabel]);
+
+  const buckets = useMemo(
+    () =>
+      activeData
+        ? buildWeekBuckets({
+            start,
+            cal: activeData.cal,
+            movies: radarrOffline ? [] : movies,
+            hiddenSet,
+            filter: releaseFilter,
+          })
+        : [],
+    [activeData, start, radarrOffline, movies, hiddenSet, releaseFilter],
+  );
+
+  // Restore scroll & focus when returning from a title detail screen.
+  useEffect(() => {
+    if (!activeData || restoredAnchorRef.current) {
+      return;
+    }
+    restoredAnchorRef.current = true;
+    const anchor = consumeReturnAnchor('/schedule');
+    if (!anchor) {
+      return;
+    }
+    const scroller = document.querySelector<HTMLElement>('.scroll');
+    if (scroller) {
+      scroller.scrollTop = anchor.scrollTop;
+      requestAnimationFrame(() => {
+        if (scroller.isConnected) {
+          scroller.scrollTop = anchor.scrollTop;
+        }
+      });
+    }
+    if (anchor.focusSelector) {
+      const target = document.querySelector<HTMLElement>(anchor.focusSelector);
+      target?.focus({ preventScroll: true });
+    }
+  }, [activeData, consumeReturnAnchor]);
+
+  const handleShiftWeek = (deltaWeeks: number) => {
+    setSelectedDayIndex(0);
+    setStart((prev) => (deltaWeeks === 0 ? today : shiftLocalDayKey(prev, deltaWeeks * 7)));
+  };
+
+  const handleFilterChange = (nextFilter: ReleaseFilter) => {
+    setReleaseFilter(nextFilter);
+    if (activeData) {
+      const nextBuckets = buildWeekBuckets({
+        start,
+        cal: activeData.cal,
+        movies: radarrOffline ? [] : movies,
+        hiddenSet,
+        filter: nextFilter,
+      });
+      setSelectedDayIndex(firstNonEmptyDayIndex(nextBuckets));
+    } else {
+      setSelectedDayIndex(0);
+    }
+  };
 
   const handleToggleHidden = (tvdbId: number, checked: boolean) => {
     const hidden = !checked;
@@ -387,159 +423,377 @@ export function ScheduleScreen() {
       });
   };
 
-  const isThisWeek = start === today;
-  const end = shiftKey(start, 7);
-  const activeData = data?.start === start ? data : null;
-
-  const { upNextEp, groupedDays, dayKeys } = useMemo(() => {
-    if (!activeData) {
-      return {
-        upNextEp: null as CalendarEpisode | null,
-        groupedDays: new Map<string, { films: ScheduleMovie[]; eps: CalendarEpisode[] }>(),
-        dayKeys: [] as string[],
-      };
-    }
-    const hiddenSet = new Set(hiddenSeries);
-    const shown = activeData.cal
-      .filter((e) => {
-        const ms = epAtMs(e);
-        if (!ms) {
-          return false;
-        }
-        const k = localDayKey(ms);
-        return k >= start && k < end && !hiddenSet.has(e.tvdbId);
-      })
-      .sort((a, b) => epAtMs(a) - epAtMs(b));
-
-    const next = isThisWeek
-      ? shown.find(
-          (e) =>
-            Boolean(e.managed) &&
-            !e.hasFile &&
-            !e.waitingImport &&
-            epAtMs(e) > activeData.fetchedAt,
-        ) ?? null
-      : null;
-
-    const map = new Map<string, { films: ScheduleMovie[]; eps: CalendarEpisode[] }>();
-    const ensure = (k: string) => {
-      let bucket = map.get(k);
-      if (!bucket) {
-        bucket = { films: [], eps: [] };
-        map.set(k, bucket);
-      }
-      return bucket;
-    };
-
-    for (const m of movies) {
-      if (m.digitalRelease && m.digitalRelease >= start && m.digitalRelease < end) {
-        ensure(m.digitalRelease).films.push(m);
-      }
-    }
-    for (const e of shown) {
-      if (e !== next) {
-        ensure(localDayKey(epAtMs(e))).eps.push(e);
-      }
-    }
-    return {
-      upNextEp: next,
-      groupedDays: map,
-      dayKeys: [...map.keys()].sort(),
-    };
-  }, [activeData, hiddenSeries, start, end, isThisWeek, movies]);
-
-  const renderThumb = (fanart: string | null | undefined, icon: IconName = 'series') =>
-    fanart ? (
-      <div className="thumb">
-        <SafeImage src={fanart} alt="" decoding="async" loading="lazy" />
-      </div>
-    ) : (
-      <div className="thumb none">
-        <Icon name={icon} />
-      </div>
-    );
-
   const sortedSeriesForSheet = useMemo(
     () => [...(state?.series ?? [])].sort((a, b) => a.title.localeCompare(b.title)),
     [state?.series],
   );
 
+  const issueSummary = buildIssueSummary(radarrOffline, visibleLate.length);
+  const hasIssues = radarrOffline || visibleLate.length > 0;
+  const timezoneLabel = formatTimezoneLabel(state?.config.settings?.timezone);
+
+  const renderPoster = (src: string | null | undefined, icon: IconName) =>
+    src ? (
+      <span className="sched-poster">
+        <SafeImage src={src} alt="" decoding="async" loading="lazy" />
+      </span>
+    ) : (
+      <span className="sched-poster none" aria-hidden="true">
+        <Icon name={icon} />
+      </span>
+    );
+
+  const renderEmptyRow = () => {
+    if (radarrOffline && releaseFilter === 'movies') {
+      return (
+        <div className="sched-empty-row">
+          <span>Movie dates unavailable</span>
+          <button
+            className="btn sm"
+            type="button"
+            disabled={moviesRetrying}
+            onClick={handleRetryMovies}
+          >
+            {moviesRetrying ? 'Retrying…' : 'Retry'}
+          </button>
+        </div>
+      );
+    }
+    return <div className="sched-empty-row">No releases scheduled</div>;
+  };
+
+  const renderDayBlock = (bucket: ScheduleDayBucket) => {
+    const heading = dayHeading(bucket.key, today);
+    const hasRows = bucket.films.length > 0 || bucket.eps.length > 0;
+
+    return (
+      <section className="sched-block" aria-labelledby={`d-${bucket.key}`} key={bucket.key}>
+        <h2 id={`d-${bucket.key}`}>{heading}</h2>
+        <div className="sched-rows">
+          {hasRows ? (
+            <>
+              {bucket.films.map((movie) => {
+                const rowKey = `film-${String(movie.tmdbId)}`;
+                return (
+                  <a
+                    className="sched-item"
+                    href={`#/movies/${String(movie.tmdbId)}`}
+                    data-schedule-key={rowKey}
+                    key={rowKey}
+                    onClick={() => {
+                      saveReturnAnchor('/schedule', {
+                        scrollTop: readScrollTop(),
+                        focusSelector: `[data-schedule-key="${rowKey}"]`,
+                      });
+                    }}
+                  >
+                    <time className="num">All day</time>
+                    {renderPoster(movie.poster || movie.fanart, 'play')}
+                    <span className="sched-copy">
+                      <b>{movie.title}</b>
+                      <small>Digital release</small>
+                    </span>
+                    <Icon name="chev" className="chev" />
+                  </a>
+                );
+              })}
+
+              {bucket.eps.map((ep, idx) => {
+                const series = findSeries(ep.tvdbId, ep.series);
+                const seriesConfig = state?.config.series?.[String(ep.tvdbId)];
+                const isManaged = state?.config.series
+                  ? Boolean(seriesConfig)
+                  : Boolean(ep.managed);
+                const primaryService = uses(seriesConfig)[0];
+                const movedFrom = movedFromLabel(ep);
+                const finaleLabel = ep.finale ? FINALE[ep.finale] : undefined;
+                const rowKey = `ep-${String(ep.tvdbId)}-${ep.sxxeyy}-${String(idx)}`;
+
+                const primaryTag: { label: string; tone: 'ok' | 'warn' | 'neutral' } = ep.hasFile
+                  ? { label: 'Downloaded', tone: 'ok' }
+                  : ep.waitingImport
+                    ? { label: 'Ready to Import', tone: 'warn' }
+                    : isManaged
+                      ? { label: 'Managed', tone: 'ok' }
+                      : { label: 'Available to manage', tone: 'neutral' };
+
+                return (
+                  <a
+                    className="sched-item"
+                    href={`#/series/${String(ep.tvdbId)}`}
+                    data-schedule-key={rowKey}
+                    key={rowKey}
+                    onClick={() => {
+                      saveReturnAnchor('/schedule', {
+                        scrollTop: readScrollTop(),
+                        focusSelector: `[data-schedule-key="${rowKey}"]`,
+                      });
+                    }}
+                  >
+                    <time className="num">{formatReleaseTime(epAtMs(ep))}</time>
+                    {renderPoster(series.poster || series.fanart, 'series')}
+                    <span className="sched-copy">
+                      <b>{series.title}</b>
+                      <small>{epLine(ep.sxxeyy, ep.title)}</small>
+                      <span className="sched-tags">
+                        <small className={`sched-tag ${primaryTag.tone}`}>
+                          {primaryTag.label}
+                        </small>
+                        {finaleLabel ? (
+                          <small className="sched-tag neutral">{finaleLabel}</small>
+                        ) : null}
+                      </span>
+                      {movedFrom ? <small className="change-tag">{movedFrom}</small> : null}
+                    </span>
+                    {primaryService ? (
+                      <ServiceLogo
+                        tag={primaryService}
+                        resolveServiceName={resolveServiceName}
+                        decorative
+                      />
+                    ) : null}
+                    <Icon name="chev" className="chev" />
+                  </a>
+                );
+              })}
+            </>
+          ) : (
+            renderEmptyRow()
+          )}
+        </div>
+      </section>
+    );
+  };
+
+  const selectedBucket = buckets[selectedDayIndex] ?? buckets[0];
+  const nonEmptyBuckets = buckets.filter((b) => b.films.length + b.eps.length > 0);
+
   return (
-    <>
-      <div className="titlebar">
+    <div className="sched-page">
+      <div className="sched-top">
+        <button
+          className="back"
+          type="button"
+          onClick={() => {
+            goBackTo('/');
+          }}
+        >
+          <Icon name="back" />
+          Home
+        </button>
         <h1 ref={headingRef} className="large" id="view-h" tabIndex={-1}>
           Schedule
         </h1>
-        <button
-          ref={hiddenBtnRef}
-          className="btn"
-          type="button"
-          data-sheet=""
-          disabled={!state}
-          onClick={() => {
-            setSheetError('');
-            setHiddenSheetOpen(true);
-          }}
-        >
-          {'Hidden Series '}
-          <span className="num" data-n="">
-            {state ? hiddenSeries.length : ''}
-          </span>
-        </button>
       </div>
 
-      <div className="weekbar">
-        <div className="pager" role="group" aria-label="Week">
+      <div className="sched-bar">
+        <div className="sched-range" role="group" aria-label="Week">
           <button
-            className="icon-btn"
+            className="sched-range-btn"
             type="button"
             data-week="-1"
-            aria-label="Earlier Week"
+            aria-label="Previous week"
             disabled={Boolean(error)}
             onClick={() => {
-              setStart((prev) => shiftKey(prev, -7));
+              handleShiftWeek(-1);
             }}
           >
-            <Icon name="back" className="b" />
+            <Icon name="back" />
           </button>
-          <span className="pg num" aria-live="polite" data-span="">
+          <b className="num" aria-live="polite" data-span="">
             {spanLabel(start)}
-          </span>
+          </b>
           <button
-            ref={laterBtnRef}
-            className="icon-btn"
+            className="sched-range-btn"
             type="button"
             data-week="1"
-            aria-label="Later Week"
+            aria-label="Next week"
             disabled={Boolean(error)}
             onClick={() => {
-              setStart((prev) => shiftKey(prev, 7));
+              handleShiftWeek(1);
             }}
           >
-            <Icon name="back" className="b fwd" />
+            <Icon name="back" className="fwd" />
+          </button>
+          <button
+            className="sched-range-today"
+            type="button"
+            data-week="0"
+            disabled={Boolean(error)}
+            onClick={() => {
+              handleShiftWeek(0);
+            }}
+          >
+            Today
           </button>
         </div>
-        <button
-          className="btn sm"
-          type="button"
-          data-week="0"
-          hidden={isThisWeek}
-          onClick={() => {
-            setStart(today);
-            laterBtnRef.current?.focus();
-          }}
-        >
-          This Week
-        </button>
+
+        <div className="sched-controls">
+          <div className="sched-switch" role="group" aria-label="Schedule view">
+            <button
+              type="button"
+              aria-pressed={mode === 'day'}
+              onClick={() => {
+                setMode('day');
+              }}
+            >
+              Day
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === 'week'}
+              onClick={() => {
+                setMode('week');
+              }}
+            >
+              Week
+            </button>
+          </div>
+
+          <select
+            className="sched-select"
+            aria-label="Filter releases"
+            value={releaseFilter}
+            onChange={(event) => {
+              handleFilterChange(event.target.value as ReleaseFilter);
+            }}
+          >
+            <option value="all">All releases</option>
+            <option value="tv">TV Shows</option>
+            <option value="movies">Movies</option>
+            <option value="changes">Date changes</option>
+          </select>
+
+          <button
+            ref={hiddenBtnRef}
+            className="sched-pill-btn"
+            type="button"
+            data-sheet=""
+            disabled={!state}
+            onClick={() => {
+              setSheetError('');
+              setHiddenSheetOpen(true);
+            }}
+          >
+            {`Hidden series · ${state ? String(hiddenSeries.length) : '0'}`}
+          </button>
+        </div>
       </div>
 
-      {moviesError ? (
-        <Banner
-          tone="bad"
-          icon="bang"
-          title="Can’t Load Movie Releases"
-          text={moviesError}
-        />
+      {!error ? (
+        <section className="sched-status-wrap" aria-label="Schedule status">
+          <div className="sched-summary">
+            <button
+              type="button"
+              className={hasIssues ? 'sched-issues-toggle has-issues' : 'sched-issues-toggle'}
+              aria-expanded={issuesExpanded}
+              onClick={() => {
+                setIssuesExpanded((prev) => !prev);
+              }}
+            >
+              <span>{issueSummary}</span>
+              <span aria-hidden="true">{issuesExpanded ? '−' : '+'}</span>
+            </button>
+
+            <button
+              type="button"
+              className="sched-next-btn"
+              onClick={() => {
+                openBell({ tab: 'activity' });
+              }}
+            >
+              <span className="num">{nextSyncText ?? 'Next sync'}</span>
+              <Icon name="chev" />
+            </button>
+          </div>
+
+          {issuesExpanded ? (
+            <div className="sched-issues">
+              {radarrOffline ? (
+                <div className="sched-issue-row" role="alert">
+                  <div className="sched-issue-copy">
+                    <b>Movie releases unavailable</b>
+                    <small>Can’t reach Radarr. TV is up to date.</small>
+                  </div>
+                  <div className="sched-issue-acts">
+                    <button
+                      className="btn sm"
+                      type="button"
+                      disabled={moviesRetrying}
+                      onClick={handleRetryMovies}
+                    >
+                      {moviesRetrying ? 'Retrying…' : 'Retry'}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {visibleLate.map((ep, idx) => {
+                const series = findSeries(ep.tvdbId, ep.series);
+                const sn =
+                  ep.instance ||
+                  ep.sonarr ||
+                  (series.id == null ? state?.sonarrs_of[String(ep.tvdbId)]?.[0]?.name ?? '' : '');
+                const key = `${sn}:${String(ep.episodeId ?? '')}`;
+                const isSent = sentKeys.has(key);
+                const isBusy = dlBusyKey === key;
+                const runHref = ep.run
+                  ? `#/downloads/log/${encodeURIComponent(ep.run)}`
+                  : `#/series/${String(ep.tvdbId)}`;
+
+                return (
+                  <div className="sched-issue-row" key={`${key}-${String(idx)}`}>
+                    <div className="sched-issue-copy">
+                      <b>{`${series.title} · ${ep.sxxeyy}`}</b>
+                      <small>{`Late since ${weekday(epAtMs(ep))}`}</small>
+                    </div>
+                    <div className="sched-issue-acts">
+                      <a
+                        className="btn sm"
+                        href={runHref}
+                        onClick={() => {
+                          saveReturnAnchor('/schedule', { scrollTop: readScrollTop() });
+                        }}
+                      >
+                        Run log
+                      </a>
+                      {ep.episodeId ? (
+                        isSent ? (
+                          <span className="status">Queued</span>
+                        ) : (
+                          <button
+                            className="btn sm primary"
+                            type="button"
+                            data-dl={ep.episodeId}
+                            data-sonarr={sn}
+                            aria-busy={isBusy ? 'true' : undefined}
+                            aria-label={
+                              isBusy ? 'Downloading' : `Download ${series.title} ${ep.sxxeyy}`
+                            }
+                            onClick={() => {
+                              handleDownloadLate(ep);
+                            }}
+                          >
+                            {isBusy ? <span className="spin" /> : 'Download'}
+                          </button>
+                        )
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {!radarrOffline && visibleLate.length === 0 ? (
+                <div className="sched-issue-row clear">
+                  <div className="sched-issue-copy">
+                    <span className="sched-issue-clear">All clear</span>
+                    <small>No outages or late episodes.</small>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
       ) : null}
 
       <div data-body="">
@@ -564,289 +818,50 @@ export function ScheduleScreen() {
           />
         ) : !activeData ? (
           <>
-            {isThisWeek ? <div className="sk feature-sk" aria-hidden="true" /> : null}
-            <div className="sched" aria-hidden="true">
-              <div className="days">
-                <div className="sec">
+            <div className="sched-strip" aria-hidden="true">
+              {Array.from({ length: 7 }, (_, i) => (
+                <div className="sched-strip-sk" key={i}>
                   <i className="sk" />
                 </div>
-                <div className="airs">
-                  {Array.from({ length: 4 }, (_, i) => (
-                    <div className="air" key={i}>
-                      <div className="thumb sk" />
-                      <div>
-                        <i className="sk" />
-                        <i className="sk" />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-              <section className="sync" aria-labelledby="ns-h">
-                <div className="sec">
-                  <h2 id="ns-h">Next Sync</h2>
-                </div>
-                <Skeleton rows={2} />
-              </section>
+              ))}
             </div>
+            <Skeleton rows={4} />
             <span className="sr" role="status">
               Loading the schedule
             </span>
           </>
-        ) : (
+        ) : mode === 'day' ? (
           <>
-            {upNextEp ? (() => {
-              const s = findSeries(upNextEp.tvdbId, upNextEp.series);
-              const ms = epAtMs(upNextEp);
-              const k = localDayKey(ms);
-              const t = time(ms);
-              const nDay = namedDay(k, today);
-              const tonight = nDay === 'Today' && Number(t.slice(0, 2)) >= 17;
-              const ambientSrc = s.fanart || s.poster;
-              const isLong = Array.from(s.title).length > 24;
-
-              return (
-                <section className="stage card feature upnext" aria-labelledby="ft-h">
-                  <div className="in">
-                    {ambientSrc ? (
-                      <div className="amb" aria-hidden="true">
-                        <SafeImage src={ambientSrc} alt="" />
-                      </div>
-                    ) : null}
-                    {s.fanart ? (
-                      <div className="band">
-                        <SafeImage src={s.fanart} alt="" />
-                      </div>
-                    ) : null}
-                    <div className="copy">
-                      <span className="status">
-                        <Glyph tone="neutral" icon="clock" />
-                        {`Up Next · ${tonight ? 'Tonight' : nDay || longDay(k)} ${t}`}
-                      </span>
-                      <h2 className="logo" id="ft-h">
-                        {s.fanart && s.clearlogo ? (
-                          <SafeImage src={s.clearlogo} alt={s.title} />
-                        ) : (
-                          <span className={isLong ? 'tt long' : 'tt'}>{s.title}</span>
-                        )}
-                      </h2>
-                      <div className="meta">{epLine(upNextEp.sxxeyy, upNextEp.title)}</div>
-                      <div className="acts">
-                        <a className="btn primary" href={`#/series/${String(upNextEp.tvdbId)}`}>
-                          Open Series
-                        </a>
-                      </div>
-                    </div>
-                  </div>
-                </section>
-              );
-            })() : null}
-
-            <div className="sched">
-              <div className="days">
-                {dayKeys.length > 0 ? (
-                  dayKeys.map((k) => {
-                    const bucket = groupedDays.get(k);
-                    const nDay = namedDay(k, today);
-                    return (
-                      <section className="day" aria-labelledby={`d-${k}`} key={k}>
-                        <div className="sec">
-                          <h2 id={`d-${k}`}>
-                            {nDay ? (
-                              <>
-                                {`${nDay} `}
-                                <span className="n">
-                                  {day(keyUtcMs(k), { ...UTC_OPTS, day: 'numeric', month: 'short' })}
-                                </span>
-                              </>
-                            ) : (
-                              longDay(k)
-                            )}
-                          </h2>
-                        </div>
-                        <div className="airs">
-                          {bucket?.films.map((m) => (
-                            <a
-                              className="air"
-                              href={`#/movies/${String(m.tmdbId)}`}
-                              key={`film-${String(m.tmdbId)}`}
-                            >
-                              {renderThumb(m.fanart, 'play')}
-                              <div className="atext">
-                                <div className="t ell">{m.title}</div>
-                                <div className="s">Digital Release</div>
-                              </div>
-                            </a>
-                          ))}
-                          {bucket?.eps.map((e, idx) => {
-                            const s = findSeries(e.tvdbId, e.series);
-                            const m = markFor(e);
-                            const entry = s.tmdbId ? activeData.nets[String(s.tmdbId)] : undefined;
-                            const provs =
-                              (entry?.providers ?? [])
-                                .slice(0, 2)
-                                .map((p) => p.name)
-                                .filter((name): name is string => Boolean(name))
-                                .join(' · ') ||
-                              entry?.name ||
-                              '';
-                            const dim = !e.managed || Boolean(e.hasFile);
-
-                            return (
-                              <a
-                                className={dim ? 'air dim' : 'air'}
-                                href={`#/series/${String(e.tvdbId)}`}
-                                key={`ep-${String(e.tvdbId)}-${e.sxxeyy}-${String(idx)}`}
-                              >
-                                <div className="shot">
-                                  {renderThumb(s.fanart, 'series')}
-                                  <span className="time num">{time(epAtMs(e))}</span>
-                                </div>
-                                <div className="atext">
-                                  <div className="t ell">{s.title}</div>
-                                  <div className="s clamp2">
-                                    {`${epLine(e.sxxeyy, e.title)}${provs ? ` · ${provs}` : ''}`}
-                                  </div>
-                                  {m ? (
-                                    <div className="ast">
-                                      <span
-                                        className={
-                                          m[0] === 'neutral' ? 'status' : `status ${m[0]}`
-                                        }
-                                      >
-                                        {m[1] ? <Glyph tone={m[0]} icon={m[1]} /> : null}
-                                        {m[2]}
-                                      </span>
-                                    </div>
-                                  ) : null}
-                                </div>
-                              </a>
-                            );
-                          })}
-                        </div>
-                      </section>
-                    );
-                  })
-                ) : upNextEp ? (
-                  <section className="day" aria-labelledby="d-rest">
-                    <div className="sec">
-                      <h2 id="d-rest">Also This Week</h2>
-                    </div>
-                    <div className="group">
-                      <div className="cell">
-                        <span className="quiet">
-                          {hiddenSeries.length ? 'Nothing else shown' : 'Nothing else airs'}
-                        </span>
-                      </div>
-                    </div>
-                  </section>
-                ) : (
-                  <EmptyState
-                    icon="cal"
-                    title={`Nothing Airs ${isThisWeek ? 'This' : 'That'} Week`}
-                    action={
-                      <button
-                        className="btn"
-                        type="button"
-                        data-week="1"
-                        onClick={() => {
-                          setStart((prev) => shiftKey(prev, 7));
-                          laterBtnRef.current?.focus();
-                        }}
-                      >
-                        Later Week
-                      </button>
-                    }
-                  />
-                )}
-              </div>
-
-              <section className="sync" aria-labelledby="ns-h">
-                <div className="sec">
-                  <h2 id="ns-h">Next Sync</h2>
-                  {activeData.sch.missing.length > 0 ? (
-                    <span className="status warn">
-                      <Glyph tone="warn" icon="bang" />
-                      <span className="num">{`${String(activeData.sch.missing.length)} Late`}</span>
-                    </span>
-                  ) : null}
-                  <span className="status">
-                    <Glyph tone="neutral" icon="sync" />
-                    <span className="num">{time(activeData.sch.nextSync)}</span>
-                  </span>
-                </div>
-
-                <div className="group">
-                  {activeData.sch.missing.length > 0 ? (
-                    activeData.sch.missing.map((e, idx) => {
-                      const s = findSeries(e.tvdbId, e.series);
-                      const sn =
-                        e.instance ||
-                        e.sonarr ||
-                        (s.id == null ? state?.sonarrs_of[String(e.tvdbId)]?.[0]?.name ?? '' : '');
-                      const key = `${sn}:${String(e.episodeId ?? '')}`;
-                      const isSent = sentKeys.has(key);
-                      const isBusy = dlBusyKey === key;
-
-                      return (
-                        <div className="cell lead late" key={`${key}-${String(idx)}`}>
-                          <a
-                            className="late-go"
-                            href={
-                              e.run
-                                ? `#/downloads/log/${encodeURIComponent(e.run)}`
-                                : `#/series/${String(e.tvdbId)}`
-                            }
-                          >
-                            {renderThumb(s.fanart, 'series')}
-                            <div>
-                              <div className="t clamp2">{e.series}</div>
-                              <div className="s clamp2">{epLine(e.sxxeyy, e.title)}</div>
-                              <div className="s warn">
-                                {'Late since '}
-                                <span className="when">{weekday(epAtMs(e))}</span>
-                              </div>
-                            </div>
-                          </a>
-                          {e.episodeId ? (
-                            isSent ? (
-                              <span className="status">Queued</span>
-                            ) : (
-                              <button
-                                className="btn sm"
-                                type="button"
-                                data-dl={e.episodeId}
-                                data-sonarr={sn}
-                                aria-busy={isBusy ? 'true' : undefined}
-                                aria-label={
-                                  isBusy
-                                    ? 'Downloading'
-                                    : `Download ${e.series} ${e.sxxeyy}`
-                                }
-                                onClick={() => {
-                                  handleDownloadLate(e);
-                                }}
-                              >
-                                {isBusy ? <span className="spin" /> : 'Download'}
-                              </button>
-                            )
-                          ) : (
-                            <Icon name="chev" className="chev" />
-                          )}
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div className="cell">
-                      <span className="quiet">Nothing is late</span>
-                    </div>
-                  )}
-                </div>
-              </section>
+            <div className="sched-strip" role="group" aria-label="Days of the week">
+              {buckets.map((bucket, idx) => {
+                const count = bucket.films.length + bucket.eps.length;
+                return (
+                  <button
+                    key={bucket.key}
+                    type="button"
+                    data-day={idx}
+                    aria-pressed={idx === selectedDayIndex}
+                    onClick={() => {
+                      setSelectedDayIndex(idx);
+                    }}
+                  >
+                    <span>{stripWeekday(bucket.key)}</span>
+                    <strong className="num">{stripDayNumber(bucket.key)}</strong>
+                    <small className="num">{count}</small>
+                  </button>
+                );
+              })}
             </div>
+            {selectedBucket ? renderDayBlock(selectedBucket) : null}
           </>
+        ) : nonEmptyBuckets.length > 0 ? (
+          nonEmptyBuckets.map((bucket) => renderDayBlock(bucket))
+        ) : (
+          <div className="sched-rows">{renderEmptyRow()}</div>
         )}
       </div>
+
+      <footer className="sched-meta">{timezoneLabel}</footer>
 
       <Sheet
         open={hiddenSheetOpen}
@@ -902,6 +917,6 @@ export function ScheduleScreen() {
         </div>
       </Sheet>
       {reviewSheet}
-    </>
+    </div>
   );
 }
