@@ -96,14 +96,16 @@ def test_ci_writes_outputs_and_runs_only_the_browser_tests_a_change_reaches(monk
     assert output.read_text() == "image=false\nwheel=false\n"
 
     changes.add("tools/ci/check_wheel_manifest.py")
+    output.write_text("")
     check_local.main()
-    assert output.read_text().endswith("image=false\nwheel=true\n")
+    assert output.read_text() == "image=false\nwheel=true\n"
     assert not calls
 
     changes.clear()
     changes.add("frontend/src/features/detail/DetailPage.tsx")
+    output.write_text("")
     check_local.main()
-    assert output.read_text().endswith("image=true\nwheel=true\n")
+    assert output.read_text() == "image=true\nwheel=true\n"
     install, browser, late = calls
     assert "playwright" in install and "chromium" in install
     assert "no:asyncio" in browser and BETA + "test_beta_series.py" in browser
