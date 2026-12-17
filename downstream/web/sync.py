@@ -70,6 +70,7 @@ import contextvars
 import copy
 import errno
 import functools
+import glob
 import hashlib
 import inspect
 import json
@@ -83,7 +84,7 @@ import threading
 import unicodedata
 import uuid
 import time
-from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -111,7 +112,7 @@ from downstream.downloader.core.engine import (
 )
 from downstream.downloader.core.placement import fit_utf8_name, stage_beside
 from downstream.migration import legacy_web_config_path, resolve_env
-from downstream.web import i18n, jobs, options, profiles, quality, sources
+from downstream.web import i18n, jobs, options, profiles, quality, sources, state_db
 from downstream.web.cdm import NO_CDM
 from downstream.web.config_store import (
     SETTINGS_DEFAULTS as SETTINGS_DEFAULTS,
@@ -1399,7 +1400,6 @@ def recover_submission(
 ) -> jobs.AttemptObservation:
     coord = current_coordinator(coordinator)
     active_store = store or coord.job_store()
-    active_runs_dir = runs_dir or coord.runs_dir()
     try:
         active_engine = engine or coord.resolve_engine(submission.backend, allow_cached=True)
         records = active_store.load()
@@ -1416,11 +1416,8 @@ def recover_submission(
             for other in job.children
             if other.submission and child and other.id != child.id and other.state in jobs.ACTIVE_CHILD_STATES
         ]
-        for path in active_runs_dir.glob("*.json"):
-            try:
-                card = read_json(path, {}, strict=True, invalid_raises=True)
-            except (OSError, EngineError, ValueError):
-                continue
+        db, _ = _runs_db(coord, runs_dir=runs_dir)
+        for card in db.list_claimed_run_jobs():
             if not isinstance(card, dict):
                 continue
             if isinstance(identifier := card.get("job_id"), str) and identifier:
@@ -1635,16 +1632,163 @@ def take_out(card_id: str) -> dict | None:
     return current_coordinator().take_out(card_id)
 
 
+def _runs_db(
+    coordinator: JobCoordinator | None = None,
+    *,
+    runs_dir: Path | None = None,
+) -> tuple[state_db.StateDB, Path]:
+    coord = current_coordinator(coordinator)
+    db, target_runs = coord.runs_state_db(runs_dir)
+    db.ensure_store_migrated(state_db.RUNS_STORE, lambda target: target.migrate_runs_dir(target_runs))
+    return db, target_runs
+
+
+def read_run_card(
+    run_id: str,
+    *,
+    coordinator: JobCoordinator | None = None,
+    runs_dir: Path | None = None,
+    strict: bool = False,
+) -> dict | None:
+    try:
+        db, _ = _runs_db(coordinator, runs_dir=runs_dir)
+        return db.get_run(run_id)
+    except OSError:
+        if strict:
+            raise
+        return None
+
+
+def write_run_card(
+    run_id: str,
+    card: Mapping,
+    *,
+    coordinator: JobCoordinator | None = None,
+    runs_dir: Path | None = None,
+) -> None:
+    db, _ = _runs_db(coordinator, runs_dir=runs_dir)
+    db.upsert_run(run_id, card)
+
+
+def run_card_exists(
+    run_id: str,
+    *,
+    coordinator: JobCoordinator | None = None,
+    runs_dir: Path | None = None,
+) -> bool:
+    try:
+        db, _ = _runs_db(coordinator, runs_dir=runs_dir)
+        return db.run_exists(run_id)
+    except OSError:
+        return False
+
+
+def run_card_ended(
+    run_id: str,
+    *,
+    coordinator: JobCoordinator | None = None,
+    runs_dir: Path | None = None,
+) -> bool:
+    try:
+        db, _ = _runs_db(coordinator, runs_dir=runs_dir)
+        return db.run_is_ended(run_id)
+    except OSError:
+        return False
+
+
+def delete_run_cards(
+    run_ids: Sequence[str],
+    *,
+    coordinator: JobCoordinator | None = None,
+    runs_dir: Path | None = None,
+    remove_sidecars: bool = True,
+) -> int:
+    ids = list(dict.fromkeys(str(rid) for rid in run_ids if rid))
+    if not ids:
+        return 0
+    db, target_runs = _runs_db(coordinator, runs_dir=runs_dir)
+    deleted = db.delete_runs(ids)
+    archive_dir = target_runs / ".migrated-json"
+    for run_id in ids:
+        if remove_sidecars and target_runs.is_dir():
+            for path in target_runs.glob(f"{glob.escape(run_id)}.*"):
+                path.unlink(missing_ok=True)
+        else:
+            (target_runs / f"{run_id}.json").unlink(missing_ok=True)
+        (archive_dir / f"{run_id}.json").unlink(missing_ok=True)
+    return deleted
+
+
+def list_run_cards(
+    *,
+    coordinator: JobCoordinator | None = None,
+    runs_dir: Path | None = None,
+) -> list[dict]:
+    db, _ = _runs_db(coordinator, runs_dir=runs_dir)
+    return [card for _, card in db.list_all_runs_with_ids()]
+
+
+def recent_run_cards(
+    limit: int,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
+    db, _ = _runs_db(coordinator)
+    return db.list_recent_runs(limit)
+
+
+def runs_for_batches(
+    batches: Sequence[str],
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> list[dict]:
+    db, _ = _runs_db(coordinator)
+    return db.list_runs_by_batches(batches)
+
+
+def has_unconfirmed_runs(*, coordinator: JobCoordinator | None = None) -> bool:
+    db, _ = _runs_db(coordinator)
+    return db.has_unconfirmed_runs()
+
+
+def latest_run_for_episode(
+    episode_id: int,
+    instance: str = "",
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> dict | None:
+    db, _ = _runs_db(coordinator)
+    return db.latest_run_for_episode(episode_id, instance)
+
+
+def latest_runs_for_episodes(
+    episode_ids: Sequence[int],
+    instance: str = "",
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> dict[int, dict]:
+    db, _ = _runs_db(coordinator)
+    return db.latest_runs_for_episodes(episode_ids, instance)
+
+
+def find_run_backend_by_job_id(
+    job_id: str,
+    *,
+    coordinator: JobCoordinator | None = None,
+) -> str | None:
+    db, _ = _runs_db(coordinator)
+    return db.find_run_backend_by_job_id(job_id)
+
+
 def cancel_queued(card: dict, *, runs_dir: Path | None = None) -> None:
     """A queued episode that won't start: kept in its job and the history as "cancelled", not dropped."""
-    target_dir = runs_dir or current_coordinator().runs_dir()
     now = datetime.now(timezone.utc)
     run_id = f"{now:%Y%m%d-%H%M%S-%f}-{card['tvdbId']}-{card['sxxeyy']}"
-    target_dir.mkdir(parents=True, exist_ok=True)
     done = {k: v for k, v in card.items() if k != "waiting"}
-    write_atomic(
-        target_dir / f"{run_id}.json",
-        json.dumps({**done, "id": run_id, "outcome": "cancelled", "ended": now.isoformat()}),
+    write_run_card(
+        run_id,
+        {**done, "id": run_id, "outcome": "cancelled", "ended": now.isoformat()},
+        runs_dir=runs_dir,
     )
 
 
@@ -2850,14 +2994,16 @@ class EpisodeRun:
         was stopped or picked by hand keeps its own card. The failure last told carries over: told once."""
         if self.card.get("childId"):
             return
-        runs_dir = self.coordinator.runs_dir()
+        db, runs_dir = _runs_db(self.coordinator)
         active_runs = self.coordinator.active_runs
         attempts = 1
-        for path in sorted(runs_dir.glob(f"*-{self.card['tvdbId']}-{self.card['sxxeyy']}.json")):
-            try:
-                c = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue
+        consumed_ids: list[str] = []
+        for run_id, c in db.list_runs_by_episode_with_ids(
+            self.card["tvdbId"],
+            self.card["sxxeyy"],
+            self.card.get("instance", ""),
+            ascending=True,
+        ):
             if not isinstance(c, dict) or not isinstance(c.get("id"), str):
                 continue
             cut_off = not c.get("ended") and c["id"] not in active_runs
@@ -2882,21 +3028,23 @@ class EpisodeRun:
                 with (runs_dir / f"{self.id}.log").open("ab") as mine:
                     mine.write(log.read_bytes())
             attempts += c.get("attempts", 1)
-            for old in runs_dir.glob(f"{c['id']}.*"):
-                old.unlink(missing_ok=True)
+            consumed_ids.append(run_id)
+        if consumed_ids:
+            delete_run_cards(consumed_ids, coordinator=self.coordinator)
         self.card["attempts"] = attempts
 
     def fold_checks(self) -> None:
         """This episode's earlier "not out yet" cards, taken into this one: their count, and their logs before its own."""
         if self.card.get("childId"):
             return
-        runs_dir = self.coordinator.runs_dir()
-        earlier = []
-        for path in sorted(runs_dir.glob(f"*-{self.card['tvdbId']}-{self.card['sxxeyy']}.json")):
-            try:
-                c = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue
+        db, runs_dir = _runs_db(self.coordinator)
+        earlier: list[tuple[str, dict]] = []
+        for run_id, c in db.list_runs_by_episode_with_ids(
+            self.card["tvdbId"],
+            self.card["sxxeyy"],
+            self.card.get("instance", ""),
+            ascending=True,
+        ):
             if (
                 isinstance(c, dict)
                 and isinstance(c.get("id"), str)
@@ -2905,30 +3053,28 @@ class EpisodeRun:
                 and c.get("ended")
                 and c.get("instance", "") == self.card.get("instance", "")
             ):
-                earlier.append(c)
+                earlier.append((run_id, c))
         if not earlier:
             self.card.setdefault("checks", 1)
             return
         log = runs_dir / f"{self.id}.log"
         mine = log.read_bytes() if log.exists() else b""
         before = b"".join(
-            (runs_dir / f"{c['id']}.log").read_bytes() for c in earlier if (runs_dir / f"{c['id']}.log").exists()
+            (runs_dir / f"{c['id']}.log").read_bytes() for _, c in earlier if (runs_dir / f"{c['id']}.log").exists()
         )
         write_atomic(log, before + mine)
-        for c in earlier:
+        for _, c in earlier:
             carry_authentication_failures(self.card, c)
-        self.card["checks"] = sum(c.get("checks", 1) for c in earlier) + 1
-        self.card["first_check"] = earlier[0].get("first_check") or earlier[0]["started"]
-        for c in earlier:
-            for path in runs_dir.glob(f"{c['id']}.*"):
-                path.unlink(missing_ok=True)
+        self.card["checks"] = sum(c.get("checks", 1) for _, c in earlier) + 1
+        self.card["first_check"] = earlier[0][1].get("first_check") or earlier[0][1]["started"]
+        delete_run_cards([run_id for run_id, _ in earlier], coordinator=self.coordinator)
 
     def publish_progress(self) -> None:
         if self.id in self.coordinator.active_runs:
             self.coordinator.active_run_cards[self.id] = copy.deepcopy(self.card)
 
     def save(self) -> None:
-        write_atomic(self.coordinator.runs_dir() / f"{self.id}.json", json.dumps(self.card))
+        write_run_card(self.id, self.card, coordinator=self.coordinator)
         self.publish_progress()
 
 
@@ -2941,32 +3087,34 @@ def tell_failure(run: EpisodeRun, cause: str, send) -> None:
 
 def prune_runs(coordinator: JobCoordinator | None = None) -> None:
     active = current_coordinator(coordinator)
-    runs_dir = active.runs_dir()
+    db, runs_dir = _runs_db(active)
     active_runs = active.active_runs
     snap = active.settings_snapshot()
     keep = snap.runs_keep
     max_days = snap.runs_max_days
     files: dict[str, list[str]] = {}
-    cards = []
     try:
         with os.scandir(runs_dir) as entries:
             for entry in entries:
                 # Run ids contain no dots. Sidecars can have more than one suffix.
-                stem, dot, suffix = entry.name.partition(".")
+                stem, dot, _suffix = entry.name.partition(".")
                 if not stem or not dot:
                     continue
                 files.setdefault(stem, []).append(entry.name)
-                if suffix == "json":
-                    cards.append(stem)
     except FileNotFoundError:
-        return
-    cards.sort(reverse=True)  # ids start with the time: newest first
+        pass
+    cards = db.list_run_ids_desc()  # ids start with the time: newest first
     too_old = (datetime.now(timezone.utc) - timedelta(days=max_days)).strftime("%Y%m%d")
+    pruned_ids: list[str] = []
     for index, stem in enumerate(cards):
         if (index < keep and stem[:8] >= too_old) or stem in active_runs:
             continue
-        for name in files[stem]:
-            (runs_dir / name).unlink(missing_ok=True)
+        pruned_ids.append(stem)
+    if pruned_ids:
+        delete_run_cards(pruned_ids, coordinator=active, remove_sidecars=False)
+        for stem in pruned_ids:
+            for name in files.get(stem, ()):
+                (runs_dir / name).unlink(missing_ok=True)
 
 
 class JobFailed(Exception):
@@ -3377,7 +3525,11 @@ def clean_approval_history() -> dict[str, int]:
             continue
 
     cards = []
-    for path in RUNS_DIR.glob("*.json") if RUNS_DIR.exists() else []:
+    card_paths = list(RUNS_DIR.glob("*.json")) if RUNS_DIR.exists() else []
+    migrated_dir = RUNS_DIR / ".migrated-json"
+    if migrated_dir.is_dir():
+        card_paths.extend(migrated_dir.glob("*.json"))
+    for path in card_paths:
         try:
             card = json.loads(path.read_text())
         except (OSError, ValueError):
@@ -3391,6 +3543,35 @@ def clean_approval_history() -> dict[str, int]:
         known_values.update(values)
         cards.append((path, card, values))
 
+    # Also scrub already-migrated SQLite run cards without creating state.db or triggering migration.
+    db_cards: list[tuple[str, dict, set[str]]] = []
+    coord = current_coordinator()
+    db_root = (
+        coord.data_dir()
+        if RUNS_DIR.resolve(strict=False) == (coord.data_dir() / "runs").resolve(strict=False)
+        else (RUNS_DIR.parent if RUNS_DIR.name == "runs" else RUNS_DIR)
+    )
+    existing_db_path = db_root / "state.db"
+    existing_db: state_db.StateDB | None = None
+    if existing_db_path.is_file():
+        existing_db = state_db.StateDB.for_path(existing_db_path)
+        try:
+            with existing_db.read() as conn:
+                has_runs = (
+                    conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone()
+                    is not None
+                )
+            if has_runs:
+                for run_id, card in existing_db.list_all_runs_with_ids():
+                    notice, action = card.get("notice"), card.get("action")
+                    legacy_job = {"action_needed": action} if isinstance(action, dict) else {}
+                    legacy_approval = {"message": str(notice)} if notice else approval_from_job(legacy_job)
+                    values = approval_fragments(legacy_job, legacy_approval)
+                    known_values.update(values)
+                    db_cards.append((run_id, card, values))
+        except OSError:
+            existing_db = None
+
     for item in kept_inbox:
         if not isinstance(item, dict):
             continue
@@ -3400,7 +3581,7 @@ def clean_approval_history() -> dict[str, int]:
                 inbox_changed |= cleaned != item[key]
                 item[key] = cleaned
 
-    changed_cards = set()
+    changed_cards: set[str] = set()
     for path, card, own_values in cards:
         retained = "\n".join(str(card.get(key) or "") for key in ("cause", "detail", "told"))
         values = own_values | {value for value in known_values if value in retained}
@@ -3414,7 +3595,26 @@ def clean_approval_history() -> dict[str, int]:
                 card[key] = cleaned
         if changed:
             write_atomic(path, json.dumps(card))
-            changed_cards.add(path)
+            changed_cards.add(path.stem)
+
+    if existing_db is not None and db_cards:
+        dependent_updates: list[tuple[str, dict]] = []
+        for run_id, card, own_values in db_cards:
+            retained = "\n".join(str(card.get(key) or "") for key in ("cause", "detail", "told"))
+            values = own_values | {value for value in known_values if value in retained}
+            if not values:
+                continue
+            changed = False
+            for key in ("cause", "detail", "told"):
+                if card.get(key):
+                    cleaned = without_approval(str(card[key]), values)
+                    changed |= cleaned != card[key]
+                    card[key] = cleaned
+            if changed:
+                dependent_updates.append((run_id, card))
+                changed_cards.add(run_id)
+        if dependent_updates:
+            existing_db.upsert_runs(dependent_updates)
 
     if SENT_FILE.exists():
         sent = read_json(SENT_FILE, [])
@@ -3446,7 +3646,18 @@ def clean_approval_history() -> dict[str, int]:
         card.pop("notice", None)
         card.pop("action", None)
         write_atomic(path, json.dumps(card))
-        changed_cards.add(path)
+        changed_cards.add(path.stem)
+    if existing_db is not None and db_cards:
+        source_updates: list[tuple[str, dict]] = []
+        for run_id, card, own_values in db_cards:
+            if not own_values or not ("notice" in card or "action" in card):
+                continue
+            card.pop("notice", None)
+            card.pop("action", None)
+            source_updates.append((run_id, card))
+            changed_cards.add(run_id)
+        if source_updates:
+            existing_db.upsert_runs(source_updates)
     if inbox is not None and counts["inbox"]:
         inbox["items"] = kept_inbox
         write_atomic(INBOX_FILE, json.dumps(inbox))
@@ -8324,15 +8535,10 @@ def retained_audio_folders() -> tuple[set[str], bool]:
             continue
         episode_id = child.request.sonarr_episode_id
         if cards is None:
-            cards = []
-            if RUNS_DIR.is_dir():
-                for path in sorted(RUNS_DIR.glob("*.json"), reverse=True):
-                    try:
-                        parsed = json.loads(path.read_text())
-                    except (OSError, ValueError):
-                        continue
-                    if isinstance(parsed, dict):
-                        cards.append(parsed)
+            try:
+                cards = list_run_cards()
+            except OSError:
+                cards = []
         matched = next(
             (
                 card
@@ -8485,11 +8691,8 @@ def import_into_sonarr(
         import_episode(ep, out, replace=True, covered=[members[n] for n in numbers], replace_all=True, **inst_kw)
     else:
         import_episode(ep, out, replace=True, **inst_kw)
-    for card in sorted(current_coordinator().runs_dir().glob(f"*-{tvdb}-S{season:02}E{number:02}.json"), reverse=True):
-        try:
-            c = json.loads(card.read_text())
-        except (OSError, ValueError):
-            continue
+    db, _ = _runs_db(coord)
+    for run_id, c in db.list_runs_by_episode_with_ids(tvdb, f"S{season:02}E{number:02}", inst, ascending=False):
         if not isinstance(c, dict):
             continue
         if c.get("instance", "") != inst:
@@ -8503,7 +8706,7 @@ def import_into_sonarr(
                 outcome="downloaded",
                 detail="Imported by hand" if by_hand else "Imported anyway: it replaced the library's file",
             )
-            write_atomic(card, json.dumps(c))
+            db.upsert_run(run_id, c)
         break
     if not videos_in(out):
         shutil.rmtree(out, ignore_errors=True)
@@ -9811,9 +10014,18 @@ def settle_publish_journals(records: Iterable[jobs.DownstreamJob], coordinator: 
         if child.attempt_job_id
     }
     runs_dir = coord.runs_dir()
-    for journal in sorted((runs_dir / "publish-journals").glob("*.json")):
-        card = read_json(runs_dir / journal.name, {})  # the run that wrote it: its card shares the staging's name
-        if isinstance(card, dict) and (card.get("batch"), card.get("childId")) in live:
+    journals_dir = runs_dir / "publish-journals"
+    if not journals_dir.is_dir():
+        return
+    for journal in sorted(journals_dir.glob("*.json")):
+        try:
+            card = read_run_card(journal.stem, coordinator=coord, strict=True)
+        except OSError:
+            continue
+        if card is None:
+            if live:
+                continue
+        elif (card.get("batch"), card.get("childId")) in live:
             continue
         _discard_staging(_staging_root(coord) / journal.stem, coord)
 

@@ -745,7 +745,7 @@ def test_replace_keeps_a_file_sonarr_imported_while_the_replacement_downloaded(t
     assert not commands()  # file 11 is not overwritten
     assert list(json.loads(seen.read_text())) == ["206"]  # file 11 is not the one it brought: no answer for it
     assert (tmp_path / "downloader-111-S02E05" / "Show.S02E05.mkv").exists()  # waits in the downloads folder
-    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert card["outcome"] == "kept" and card["cause"] == (
         "Not replaced: Sonarr imported another file for this episode while the replacement downloaded"
     )
@@ -905,7 +905,7 @@ def test_history_has_the_download_and_the_episode_not_out_yet(tmp_path, monkeypa
     use_tools(monkeypatch, sync, fake_tools([], dl, {}))
     assert sync.main() == 0
     cards = sorted(
-        (json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")),
+        sync.list_run_cards(),
         key=lambda c: c["sxxeyy"],
     )
     assert [(c["sxxeyy"], c["kind"], c["outcome"]) for c in cards] == [
@@ -1106,7 +1106,7 @@ def test_a_run_redacts_credentials_before_saving_a_failure(tmp_path, monkeypatch
         lambda settings, level, title, message, details=None: sent.append(message) or True,
     )
     sync.notify({}, "error", "Failed", "X-Secret-Key: example-sensitive-value")
-    card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
+    card = sync.read_run_card(run.id)
     assert "example-sensitive-value" not in (tmp_path / "runs" / f"{run.id}.log").read_text()
     assert sync.read_inbox()["items"][0]["message"] == "X-Secret-Key: ***"
     assert sent == ["X-Secret-Key: ***"]
@@ -1120,14 +1120,14 @@ def test_a_failed_or_unavailable_run_records_failure_code_and_stage_on_its_card(
     run.failure_code = "AUTH_FAILED"
     run.failure_stage = "storage"
     run.finish("failed", "Download failed")
-    card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
+    card = sync.read_run_card(run.id)
     assert card["failure_code"] == "AUTH_FAILED"
     assert card["failure_stage"] == "storage"
 
     ok_run = sync.EpisodeRun(episode(111, 2, 6), {"service": "RTLP"}, "manual", "S02E06")
     ok_run.failure_code = "STALE"
     ok_run.finish("downloaded", "")
-    ok_card = json.loads((tmp_path / "runs" / f"{ok_run.id}.json").read_text())
+    ok_card = sync.read_run_card(ok_run.id)
     assert "failure_code" not in ok_card and "failure_stage" not in ok_card
 
 
@@ -1145,7 +1145,7 @@ def test_a_signed_url_keeps_no_query_in_a_run_or_what_it_tells(tmp_path, monkeyp
         lambda settings, level, title, message, details=None: sent.append(message) or True,
     )
     sync.notify({}, "error", "Failed", error)
-    card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
+    card = sync.read_run_card(run.id)
     log = (tmp_path / "runs" / f"{run.id}.log").read_text()
     for text in (
         log,
@@ -1261,7 +1261,7 @@ def test_a_run_keeps_every_track_it_saw_and_its_parts(tmp_path, monkeypatch):
     fake.on_call("jobs.get", lambda job_id, **kw: next(states))
     sync.set_engine(fake.sync())
     sync.run_job({"service": "RTLP", "title_id": "t"}, run, poll=0)
-    card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
+    card = sync.read_run_card(run.id)
     assert card["step"] == "downloading" and card["job_id"] == "job1" and card["episodeId"] == 205
     assert [{k: t[k] for k in ("label", "progress")} for t in card["tracks"]] == [
         {
@@ -1276,7 +1276,7 @@ def test_a_run_keeps_every_track_it_saw_and_its_parts(tmp_path, monkeypatch):
     ]
     assert all(isinstance(t.get("took"), int) for t in card["tracks"])  # each done track: how long it took
     run.finish("failed", "en not found in tracks")
-    card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
+    card = sync.read_run_card(run.id)
     assert (card["outcome"], card["cause"]) == ("failed", "en not found in tracks")
 
 
@@ -1299,7 +1299,7 @@ def test_two_tracks_named_alike_stay_two(tmp_path, monkeypatch):
     fake.on_call("jobs.get", lambda job_id, **kw: next(states))
     sync.set_engine(fake.sync())
     sync.run_job({"service": "RTLP", "title_id": "t"}, run, poll=0)
-    card = json.loads((tmp_path / "runs" / f"{run.id}.json").read_text())
+    card = sync.read_run_card(run.id)
     assert [t["label"] for t in card["tracks"]] == ["subtitle fr", "subtitle fr"]
 
 
@@ -1352,7 +1352,7 @@ def test_a_download_with_its_own_numbering_leaves_the_series_as_it_is(tmp_path, 
         ["S02E05"],
     ]  # this download's numbering, then the series' own again
     assert "episode_map" not in sync.read_file()["series"][111]
-    cards = [json.loads(f.read_text()) for f in sorted(sync.RUNS_DIR.glob("*.json"))]  # oldest first
+    cards = list(reversed(sync.list_run_cards()))  # oldest first
     assert [c.get("numbering") for c in cards] == [
         {"episode_map": {"S02E05": "S09E01.2"}},
         None,
@@ -1447,7 +1447,7 @@ def test_the_next_download_starts_while_the_one_before_is_imported(tmp_path, mon
     go_on.set()
     batch.join(5)
     assert events.index(("import", 5)) < events.index(("import", 6))  # finished in the order they came
-    cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")]
+    cards = sync.list_run_cards()
     assert sorted(c["outcome"] for c in cards) == ["downloaded", "downloaded"] and len({c["batch"] for c in cards}) == 1
 
 
@@ -1499,7 +1499,7 @@ def test_a_job_can_lose_a_queued_episode_or_stop(tmp_path, monkeypatch):
             "outcome": "running",
         }
     )
-    kept = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*S02E08.json")]
+    kept = [c for c in sync.list_run_cards() if c.get("sxxeyy") == "S02E08"]
     assert [(c["outcome"], c["batch"], "waiting" in c, bool(c["ended"])) for c in kept] == [
         ("cancelled", "b", False, True)
     ]  # still in its job
@@ -1601,10 +1601,7 @@ def test_in_a_job_an_episode_has_one_card_whatever_its_tries(tmp_path, monkeypat
     first.finish("failed", "timeout")
     again = sync.EpisodeRun(ep, {"service": "RMCP"}, "manual", "S25E01", "job-b")  # retried in its job
     again.finish("downloaded")
-    cards = sorted(
-        (c["batch"], c["outcome"], c.get("attempts", 1))
-        for c in (json.loads(p.read_text()) for p in tmp_path.glob("*.json"))
-    )
+    cards = sorted((c["batch"], c["outcome"], c.get("attempts", 1)) for c in sync.list_run_cards())
     assert cards == [
         ("job-a", "stopped", 1),
         ("job-b", "downloaded", 2),
@@ -1975,7 +1972,7 @@ def test_an_import_sonarr_did_not_do_is_an_import_left_to_do(tmp_path, monkeypat
     [message] = discord_messages()
     assert "Import needed: Show S02E05" in message and "disk full" in message
     assert (tmp_path / "downloader-111-S02E05" / "Show.S02E05.mkv").exists()  # kept, to import
-    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert card["outcome"] == "import"
 
 
@@ -2046,7 +2043,7 @@ def test_a_login_failure_points_to_the_cookies(tmp_path, monkeypatch):
     [message] = discord_messages()
     assert "Sign-in failed on RTLP: Show S02E05" in message and "Update them in Services." in message
     assert "Services & Devices" not in message
-    [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert "auth_failures" not in card  # free text alone is not retained as classified authentication evidence
 
 
@@ -2061,7 +2058,7 @@ def test_a_classified_login_failure_is_kept_as_authentication_evidence(tmp_path,
 
     monkeypatch.setattr(sync, "run_job", refused)
     assert sync.main() == 1
-    [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert set(card["auth_failures"]) == {"RTLP"}
 
 
@@ -2089,7 +2086,7 @@ def test_a_classified_programme_lookup_failure_is_kept_as_authentication_evidenc
 
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
 
-    [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert set(card["auth_failures"]) == {"RTLP"}
     assert card["auth_failure_backends"] == {"RTLP": ""}
 
@@ -2109,7 +2106,7 @@ def test_a_classified_language_preflight_failure_is_kept_as_authentication_evide
 
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
 
-    [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert set(card["auth_failures"]) == {"RTLP"}
 
 
@@ -2263,16 +2260,16 @@ def test_checks_fold_into_the_next_attempt(tmp_path, monkeypatch):
         run = sync.EpisodeRun(ep, {"service": "DSNP"}, "burst")
         run.say(f"check {i}")
         run.finish("unavailable", "Not on DSNP yet")
-    cards = sorted(tmp_path.glob("*.json"))
+    cards = sync.list_run_cards()
     assert len(cards) == 1  # one line in the history
-    card = sync.json.loads(cards[0].read_text())
+    card = cards[0]
     assert card["checks"] == 3 and card["outcome"] == "unavailable" and card["first_check"] < card["started"]
-    log = cards[0].with_suffix(".log").read_text()
+    log = (tmp_path / f"{card['id']}.log").read_text()
     assert log.index("check 0") < log.index("check 1") < log.index("check 2")  # every check, oldest first
     run = sync.EpisodeRun(ep, {"service": "DSNP"}, "auto")
     run.finish("downloaded")
-    card = sync.json.loads(sorted(tmp_path.glob("*.json"))[0].read_text())
-    assert len(list(tmp_path.glob("*.json"))) == 1 and card["outcome"] == "downloaded" and card["checks"] == 4
+    cards = sync.list_run_cards()
+    assert len(cards) == 1 and cards[0]["outcome"] == "downloaded" and cards[0]["checks"] == 4
 
 
 def test_a_retry_takes_the_place_of_the_failed_attempts(tmp_path, monkeypatch):
@@ -2293,15 +2290,15 @@ def test_a_retry_takes_the_place_of_the_failed_attempts(tmp_path, monkeypatch):
     run = sync.EpisodeRun(ep, {"service": "MLT"}, "retry")
     run.say("third")
     run.finish("downloaded")
-    cards = list(tmp_path.glob("*.json"))
+    cards = sync.list_run_cards()
     assert len(cards) == 1  # one line in the history, updated
-    card = sync.json.loads(cards[0].read_text())
+    card = cards[0]
     assert card["outcome"] == "downloaded" and card["attempts"] == 3
-    log = cards[0].with_suffix(".log").read_text()
+    log = (tmp_path / f"{card['id']}.log").read_text()
     assert log.index("failed") < log.index("stopped") < log.index("third")
     other = sync.EpisodeRun(ep, {"service": "MLT"}, "manual")  # anything but a retry: a line of its own
     other.finish("failed")
-    assert len(list(tmp_path.glob("*.json"))) == 2
+    assert len(sync.list_run_cards()) == 2
 
 
 def test_a_click_on_an_episode_waiting_in_downloads_says_why_nothing_happens(tmp_path, monkeypatch):
@@ -2312,7 +2309,7 @@ def test_a_click_on_an_episode_waiting_in_downloads_says_why_nothing_happens(tmp
     config = sync.read_file()
     assert sync.sync(config, {}, [ep]) == 0 and not (tmp_path / "runs").exists()  # the automatic sync: quiet
     sync.sync(config, {}, [ep], manual=True, kind="manual")
-    cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")]
+    cards = sync.list_run_cards()
     assert [(c["outcome"], c["cause"]) for c in cards] == [
         ("failed", "A download of this episode already waits in the downloads folder")
     ]
@@ -2445,7 +2442,7 @@ def test_job_authentication_is_run_owned_transient_and_terminal_only_on_disk(tmp
             "observation": {"state": "renewing", "method": "pairing"},
         },
     ]
-    cards = [json.loads(path.read_text()) for path in (tmp_path / "runs").glob("*.json")]
+    cards = sync.list_run_cards()
     assert all("authentication" not in card for card in cards)
 
     first.set_authentication({"state": "authenticated", "method": "pairing"})
@@ -2464,7 +2461,7 @@ def test_job_authentication_is_run_owned_transient_and_terminal_only_on_disk(tmp
     first.finish("downloaded")
     second.finish("failed")
     assert sync.EpisodeRun.authentications() == []
-    persisted = json.loads((tmp_path / "runs" / f"{first.id}.json").read_text())
+    persisted = sync.read_run_card(first.id)
     assert persisted["authentication"] == {
         "state": "authenticated",
         "method": "pairing",
@@ -4058,7 +4055,7 @@ def test_an_episode_in_two_parts_waits_for_both(tmp_path, monkeypatch):
     assert sync.main() == 0
     assert not (tmp_path / "downloader-222-S34E05").exists()  # nothing kept, nothing imported
     assert not commands()
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert card["outcome"] == "unavailable" and "(1 of 2 parts)" in card["cause"]
 
     # The second part is out: both are joined and imported as one episode.
@@ -4478,7 +4475,7 @@ def test_a_job_that_fails_after_its_first_part_imports_nothing(tmp_path, monkeyp
     assert sync.main() == 1
     assert not commands()  # part 1 alone is not the episode
     assert (tmp_path / "downloader-111-S02E05" / "Show.S02E05.Part.1.mkv").exists()  # kept, to look at
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert card["outcome"] == "failed" and card["cause"] == "No licence for part 2"
 
 
@@ -4516,9 +4513,7 @@ def test_an_episode_picked_by_hand_that_an_offset_puts_before_the_first_ends_in_
     use_tools(monkeypatch, sync, fake_tools(calls, lambda out, wanted: out.mkdir(), {}))
     sync.main([101])
     assert not calls  # nothing asked of the service
-    card = json.loads(
-        next((tmp_path / "runs").glob("*.json")).read_text()
-    )  # what Activity and Catch-Up (#509) learn it by
+    card = sync.list_run_cards()[0]  # what Activity and Catch-Up (#509) learn it by
     assert (card["episodeId"], card["outcome"], bool(card["ended"])) == (
         101,
         "failed",
@@ -4536,9 +4531,7 @@ def test_a_release_check_that_an_offset_puts_before_the_first_episode_leaves_no_
     use_tools(monkeypatch, sync, fake_tools(calls, lambda out, wanted: out.mkdir(), {}))
     sync.main([101], kind="burst")  # the release watch's own pick (web.py): nobody asked, so no failure to show
     assert not calls
-    assert not list(
-        (tmp_path / "runs").glob("*.json")
-    )  # a failed burst card would stop the window's checks (web.burst_failed)
+    assert not sync.list_run_cards()  # a failed burst card would stop the window's checks (web.burst_failed)
 
 
 def test_a_link_planted_in_the_downloads_folder_is_never_written_through(tmp_path, monkeypatch):
@@ -4712,7 +4705,7 @@ def test_an_episode_its_number_misses_is_found_by_its_title(tmp_path, monkeypatc
     ]  # S02E01 isn't listed and its title is: asked there at once
     assert listed == [201]  # the series listed once: S02E02 is looked up in that same list
     assert imported == [201]
-    cards = {c["sxxeyy"]: c for c in (json.loads(f.read_text()) for f in sync.RUNS_DIR.glob("*.json"))}
+    cards = {c["sxxeyy"]: c for c in sync.list_run_cards()}
     assert cards["S02E01"]["serviceEpisode"] == "S01E07"
     assert cards["S02E01"]["numbering"]["episode_map"] == {"S02E01": "S01E07"}  # a retry asks for S01E07 again
     assert cards["S02E02"]["outcome"] == "unavailable" and "numbering" not in cards["S02E02"]
@@ -4760,7 +4753,7 @@ def test_a_bursts_failures_make_one_card_told_once(tmp_path, monkeypatch):
         "burst",
     ):  # the release burst, the next sync, a burst again
         sync.sync(sync.read_file(), {}, [episode(111, 2, 5)], kind=kind)
-    cards = [json.loads(f.read_text()) for f in sync.RUNS_DIR.glob("*.json")]
+    cards = sync.list_run_cards()
     assert len(cards) == 1 and cards[0]["attempts"] == 4  # one line in Activity, its tries counted
     assert set(cards[0]["auth_failures"]) == {"RTLP"}
     assert (
@@ -4779,7 +4772,7 @@ def test_inherited_authentication_failure_keeps_its_service_identity(tmp_path, m
     retry.card["service"] = "SECOND"
     retry.finish("failed")
 
-    [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert card["auth_failures"] == {"FIRST": card["auth_failures"]["FIRST"]}
 
 
@@ -4793,7 +4786,7 @@ def test_a_fresh_preflight_failure_replaces_inherited_authentication_evidence(tm
     retry = sync.EpisodeRun(ep, {"service": "FIRST"}, "retry")
     retry.finish("failed", auth_failed=True)
 
-    [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert card["auth_failures"]["FIRST"] > inherited_at
 
 
@@ -4807,7 +4800,7 @@ def test_unavailable_checks_keep_inherited_authentication_evidence(tmp_path, mon
         check = sync.EpisodeRun(ep, {"service": "FIRST"}, "auto")
         check.finish("unavailable")
 
-    [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert set(card["auth_failures"]) == {"FIRST"}
 
 
@@ -4821,7 +4814,7 @@ def test_fallback_success_clears_only_that_service_authentication_failure(tmp_pa
     retry.card["service"] = "SECOND"
     retry.finish("downloaded")
 
-    [card] = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert set(card["auth_failures"]) == {"FIRST"}
 
 
@@ -4877,7 +4870,7 @@ def test_an_episode_in_none_of_the_accepted_languages_waits_undownloaded(tmp_pat
         warnings[:1] == [("warning", "No fr or en audio yet: Show S02E06")]
         and len([w for w in warnings if "audio" in w[1]]) == 1
     )
-    cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")]
+    cards = sync.list_run_cards()
     assert {c["outcome"] for c in cards if c["sxxeyy"] == "S02E06"} == {"unavailable"}
     assert "de, de-AT" in next(c["cause"] for c in cards if c["sxxeyy"] == "S02E06")
     assert all(
@@ -4913,7 +4906,7 @@ def test_nothing_is_downloaded_without_room_and_a_click_says_why(tmp_path, monke
     sync.sync(sync.read_file(), {}, [episode(111, 2, 5)])  # the automatic sync: quiet, the health alert tells it
     assert downloads == [] and not (tmp_path / "runs").exists()
     sync.sync(sync.read_file(), {}, [episode(111, 2, 5)], manual=True, kind="manual")
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert downloads == [] and card["outcome"] == "failed" and "Only 2.0 GB free" in card["cause"]
     sync.apply_settings({**sync.SETTINGS, "min_free_gb": 0})  # 0: never checked
     assert sync.free_space_problem() == ""
@@ -5010,7 +5003,7 @@ def test_a_refused_login_is_tried_again_with_the_fallback_profiles(tmp_path, mon
     for name in ("finalize", "check_audio", "import_episode"):
         monkeypatch.setattr(sync, name, lambda *a, **k: None)
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert tried == ["default", "alt", "backup"] and card["outcome"] == "downloaded" and card["profile"] == "backup"
 
     tried.clear()
@@ -5045,7 +5038,7 @@ def test_a_fallback_profile_with_missing_language_clears_the_authentication_fail
 
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
 
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert card["outcome"] == "unavailable"
     assert "auth_failures" not in card
     assert sync.read_authentication_observations()[""]["RTLP"]["state"] == "validated"
@@ -5069,7 +5062,7 @@ def test_classified_login_failure_survives_later_fallback_transport_failure(tmp_
     monkeypatch.setattr(sync, "notify", lambda *args, **kwargs: None)
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
 
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert set(card["auth_failures"]) == {"RTLP"}
 
 
@@ -5111,7 +5104,7 @@ def test_fallback_authentication_keeps_its_identity_across_its_profile_retries(t
 
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
 
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert tried == [
         ("RTLP", "default"),
         ("MLT", "default"),
@@ -5162,7 +5155,7 @@ def test_an_episode_without_full_subtitles_in_a_required_language_waits(tmp_path
     assert downloads == ["S02E05"] and [w for w in warnings if "subtitles" in w] == [
         "No fr subtitles yet: Show S02E06"
     ]  # forced French lines are not subtitles
-    cards = {json.loads(p.read_text())["sxxeyy"]: json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")}
+    cards = {c["sxxeyy"]: c for c in sync.list_run_cards()}
     assert cards["S02E06"]["outcome"] == "unavailable" and "(it has en)" in cards["S02E06"]["cause"]
 
     (tmp_path / "ep").mkdir()
@@ -5244,7 +5237,7 @@ def test_a_quality_ladder_takes_its_first_step_the_episode_has_and_nothing_outsi
 
     sync.sync(config, {}, [episode(111, 2, 6)], manual=True, kind="manual")
     assert len(downloads) == 1  # 2160p DV and 480p are outside the ladder: nothing downloaded
-    cards = {json.loads(p.read_text())["sxxeyy"]: json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")}
+    cards = {c["sxxeyy"]: c for c in sync.list_run_cards()}
     assert (
         cards["S02E06"]["outcome"] == "failed"
         and "None of the quality ladder 1080p's steps" in cards["S02E06"]["cause"]
@@ -5343,7 +5336,7 @@ def test_a_download_with_its_own_codec_and_height_takes_them_over_the_ladder_and
         ["DV"],
     )  # the next download: the series' ladder again
     assert config["series"][111]["ladder"] == "4K, then 1080p" and "asked_video" not in config["series"][111]
-    cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")]
+    cards = sync.list_run_cards()
     assert sorted(str(c.get("video_override")) for c in cards).count(str({"vcodec": "AVC", "quality": 1080})) == 2
 
     # a codec alone: the best height in it; a height the service doesn't have: nothing else downloaded
@@ -5365,9 +5358,7 @@ def test_a_download_with_its_own_codec_and_height_takes_them_over_the_ladder_and
         video={"quality": 720},
     )
     assert len(downloads) == 4
-    card = next(
-        c for c in (json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")) if c["sxxeyy"] == "S02E09"
-    )
+    card = next(c for c in sync.list_run_cards() if c["sxxeyy"] == "S02E09")
     assert card["outcome"] == "failed" and "asked for this download (720p any codec any range)" in card["cause"]
 
 
@@ -5423,7 +5414,7 @@ def test_a_download_asked_in_one_audio_language_asks_it_first_and_accepts_it(tmp
         "fr",
         "fr",
     ]  # the queued card and the job on disk keep it, for a queue again and a restart
-    cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")]
+    cards = sync.list_run_cards()
     assert [c.get("audio_override") for c in cards] == ["fr", "fr"]
     assert config["series"][111]["options"] == {"--a-lang": "en"} and "asked_audio" not in config["series"][111]
     sync.sync(config, {}, [episode(111, 2, 7)], manual=True, kind="manual")
@@ -5486,7 +5477,7 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_in_it(tmp_p
         replace=True,
     )
     assert imported == []
-    [card] = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")]
+    [card] = sync.list_run_cards()
     assert card["outcome"] == "failed" and "No fr audio in the download (it has en)" in card["cause"]
     sync.sync(config, {}, [episode(111, 2, 6)], manual=True, kind="manual", audio="fr")
     assert imported == [episode(111, 2, 6)["id"]]
@@ -5517,7 +5508,7 @@ def test_a_download_asked_in_one_audio_language_keeps_it_on_an_attempt_the_servi
         audio="fr",
         replace=True,
     )
-    [card] = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")]
+    [card] = sync.list_run_cards()
     assert card["outcome"] == "unavailable" and card.get("audio_override") == "fr" and card.get("replace") is True
 
 
@@ -5558,7 +5549,7 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_with_proof_
             replace=True,
         )
     assert imported == []
-    causes = [json.loads(p.read_text())["cause"] for p in (tmp_path / "runs").glob("*.json")]
+    causes = [c["cause"] for c in sync.list_run_cards()]
     assert len(causes) == 2 and all("No fr audio in the download (it has no language tag)" in c for c in causes)
     name[0] = "Show.mkv"
     sync.sync(
@@ -5596,7 +5587,7 @@ def test_a_download_only_series_is_downloaded_never_imported_nor_cleaned(tmp_pat
     monkeypatch.setattr(sync, "import_episode", lambda *a, **k: imported.append(a))
     assert sync.main() == 0
     assert not imported and (tmp_path / "downloader-111-S02E05" / "Show.S02E05.mkv").exists()
-    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    card = sync.list_run_cards()[0]
     assert card["outcome"] == "kept" and card["cause"].startswith("Download only")
     assert "Downloaded, not imported: Show S02E05" in discord_messages()[0]
     assert sync.clean_leftovers(now=datetime.now().timestamp() + 30 * 86400) == []  # waits for an import by hand
@@ -5742,7 +5733,7 @@ def test_a_number_its_title_gives_to_another_episode_is_not_downloaded(tmp_path,
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     sync.sync(sync.read_file(), {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert asked == []  # listed under its number, but its title says another episode
-    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    card = sync.list_run_cards()[0]
     assert card["outcome"] == "failed" and "is another episode, by its title" in card["cause"]
 
     sync.title_matches.clear()
@@ -5774,9 +5765,11 @@ def asked_by_title(sync, monkeypatch, listing) -> list:
 
 
 def outcomes(tmp_path) -> dict:
+    from downstream.web import sync
+
     return {
         card["sxxeyy"]: (card["outcome"], card.get("cause", ""))
-        for card in (json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+        for card in sync.list_run_cards(runs_dir=tmp_path / "runs")
     }
 
 
@@ -5838,7 +5831,7 @@ def test_a_retry_of_a_number_found_by_title_still_checks_its_siblings(tmp_path, 
     asked = asked_by_title(sync, monkeypatch, listing)
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert asked == ["S03E01"]
-    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    card = sync.list_run_cards()[0]
     numbering = web.check_numbering(card["numbering"], "the retried download")  # as a retry reads it
     assert numbering == {"season_map": {2: 3}, "episode_map": {"S02E05": "S03E01"}}
 
@@ -5949,7 +5942,7 @@ def test_an_untrusted_listing_refuses_downloads_by_number_but_honours_episode_ma
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     sync.sync(sync.read_file(), {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert asked == []
-    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    card = sync.list_run_cards()[0]
     assert card["outcome"] == "failed"
     assert "does not match this series' titles" in card["cause"]
 
@@ -6061,7 +6054,7 @@ def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypa
         9905,
     ]  # the main Sonarr's list never answers for the other's ids
     cards = sorted(
-        (json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json")),
+        sync.list_run_cards(),
         key=lambda c: c["id"],
     )
     assert [(c.get("instance"), c["series"], c["outcome"]) for c in cards] == [
@@ -6531,7 +6524,7 @@ def test_a_series_falls_back_on_another_service_when_its_own_has_nothing(tmp_pat
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert asked == [("RTLP", "S09E05", ""), ("MLT", "S02E06", "")] and imported == [205]
-    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    card = sync.list_run_cards()[0]
     assert card["service"] == "MLT" and card["fallback"] == "RTLP" and card["outcome"] == "downloaded"
 
 
@@ -6585,7 +6578,7 @@ def test_the_language_fallback_finishes_when_the_fallback_service_delivers(tmp_p
 
     config, asked = fallback_run(sync, tmp_path, monkeypatch, own)
     sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert asked == [("S02E05", "RTLP", "default"), ("S02E05", "MLT", "default")]
     assert card["outcome"] == "downloaded" and card["service"] == "MLT" and card["fallback"] == "RTLP"
 
@@ -6791,7 +6784,7 @@ def test_the_preferred_audio_is_added_to_the_file_it_has(tmp_path, monkeypatch):
     ]
     assert merge[-3:-1] == ["--default-track-flag", "0:1"]
     assert imported == [(["Show - S02E05.mkv"], True)]  # the joined file only, in place of the library's
-    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    card = sync.list_run_cards()[0]
     assert card["kind"] == "upgrade" and card["outcome"] == "downloaded"
     assert sync.read_authentication_observations()[""]["RTLP"]["state"] == "needs_user_action"
 
@@ -6847,8 +6840,7 @@ def test_the_preferred_audio_is_added_to_the_file_it_has(tmp_path, monkeypatch):
         lambda payload, run=None: (_ for _ in ()).throw(PermissionError("denied")),
     )
     assert sync.add_track(205, "fr") is True
-    newest = max((tmp_path / "runs").glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
-    assert json.loads(newest.read_text())["outcome"] == "failed"
+    assert sync.list_run_cards()[0]["outcome"] == "failed"
 
 
 def test_the_audio_question_names_the_language_and_the_service(tmp_path, monkeypatch):
@@ -6931,7 +6923,7 @@ def test_audio_only_authentication_failure_is_kept_as_evidence(tmp_path, monkeyp
     )
 
     assert sync.add_track(205, "fr") is True
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert set(card["auth_failures"]) == {"RTLP"}
 
 
@@ -6983,7 +6975,7 @@ def test_authentication_observation_write_failure_still_finishes_the_run(tmp_pat
 
     assert run.id not in sync.EpisodeRun.active
     assert pruned == [True]
-    assert json.loads((sync.RUNS_DIR / f"{run.id}.json").read_text())["outcome"] == "downloaded"
+    assert sync.read_run_card(run.id)["outcome"] == "downloaded"
 
 
 def test_the_added_audio_is_written_as_a_matroska_file_whatever_the_library_file_is_called(tmp_path, monkeypatch):
@@ -7121,7 +7113,7 @@ def test_a_failed_audio_join_leaves_no_partial_file_for_import(tmp_path, monkeyp
     folder = tmp_path / "downloader-111-S02E05"
     assert not (folder / "Show - S02E05.mkv").exists() and not folder.exists()  # nothing left for Import to pick up
     assert imported == []
-    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    card = sync.list_run_cards()[0]
     assert card["outcome"] == "failed"
     assert {
         "stuck": "mkvmerge did not finish within 1 h 00 min",
@@ -7397,7 +7389,7 @@ def test_the_import_catch_all_follows_the_series_notification_setting(tmp_path, 
         config = sync.read_file()
         config["series"][111]["notify"] = mode
         sync.sync(config, {}, [episode(111, 2, number)], manual=True, kind="manual")
-    cards = {c["sxxeyy"]: c for c in (json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))}
+    cards = {c["sxxeyy"]: c for c in sync.list_run_cards()}
     assert [c["outcome"] for _, c in sorted(cards.items())] == ["failed", "failed"]
     assert all("ValueError: disk exploded" in c["cause"] for c in cards.values())
     assert sent == [("error", "Not imported: Show S02E06")] and boxed == [
@@ -8660,7 +8652,7 @@ def test_a_number_the_service_doesnt_list_is_asked_where_its_title_is(tmp_path, 
     monkeypatch.setattr(sync, "notify", lambda *a, **k: None)
     sync.sync(sync.read_file(), {}, [episode(111, 2, 5)], manual=True, kind="manual")
     assert asked == ["S04E21"]  # never the S02E05 it doesn't list
-    card = next(json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json"))
+    card = sync.list_run_cards()[0]
     assert card["numbering"]["episode_map"] == {"S02E05": "S04E21"}  # a retry asks the same again
     log = next((tmp_path / "runs").glob("*.log")).read_text()
     assert "not listed on RTLP as S02E05; found by its title as S04E21 instead" in log
@@ -10201,7 +10193,7 @@ def test_a_shared_listing_error_still_fails_the_ladder(tmp_path, monkeypatch):
         respond=lambda *a: EngineError(APIErrorCode.SERVICE_ERROR, "manifest down"),
     )
     assert len(asked) == 3 and downloads == []
-    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert "manifest down" in card["cause"]
 
 
@@ -10228,7 +10220,7 @@ def test_a_shared_listing_authentication_failure_still_stops_the_attempt(tmp_pat
         respond=lambda *a: EngineError(APIErrorCode.AUTH_FAILED, "Authentication failed"),
     )
     assert len(asked) == 1 and downloads == []
-    [card] = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    [card] = sync.list_run_cards()
     assert set(card["auth_failures"]) == {"RTLP"}
 
 
@@ -10764,7 +10756,7 @@ def test_a_sign_in_refused_on_the_fallback_service_is_retried_there_with_its_own
     shutil.rmtree(tmp_path / "runs")
     sync.sync(config, {}, [episode(111, 1, 5)], manual=True, kind="manual")
     assert asked[-1] == ("MLT", "S02E05", "alt") and imported == [105]
-    card = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert card["service"] == "MLT" and card["profile"] == "alt" and card["outcome"] == "downloaded"
 
 
@@ -11168,9 +11160,9 @@ def test_history_cleanup_never_deletes_a_run_still_going(tmp_path, monkeypatch):
     (sync.RUNS_DIR / f"{ids[1]}.log.old").touch()
     monkeypatch.setattr(sync.EpisodeRun, "active", {ids[0]})
     sync.prune_runs()
-    assert sorted(p.name for p in sync.RUNS_DIR.iterdir()) == sorted(
-        f"{i}.{ext}" for i in (ids[0], ids[2], ids[3]) for ext in ("json", "log")
-    )
+    assert sorted(sync._runs_db()[0].list_run_ids_desc()) == sorted([ids[0], ids[2], ids[3]])
+    assert sorted(p.name for p in sync.RUNS_DIR.glob("*.log*")) == sorted(f"{i}.log" for i in (ids[0], ids[2], ids[3]))
+    assert not (sync.RUNS_DIR / ".migrated-json" / f"{ids[1]}.json").exists()
 
 
 def test_durable_pause_all_round_trip(tmp_path, monkeypatch):
@@ -11587,7 +11579,7 @@ def test_review_worker_resolves_existing_work(tmp_path, monkeypatch, condition):
     child = store.get_job(batch).children[0]
     if condition == "auth_failed":
         assert child.failure == jobs.FailureClassification("shared", "provider_access")
-        cards = [json.loads(path.read_text()) for path in sync.RUNS_DIR.glob("*.json")]
+        cards = sync.list_run_cards()
         assert any(card.get("cause") == "Sign in again" for card in cards)
     else:
         assert child.state == "completed"
@@ -12880,7 +12872,7 @@ def test_direct_skip_reporting(
     sync.run_direct_child(job, job.children[0])
 
     assert store.get_job(batch).state == expected_job_state
-    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    cards = sync.list_run_cards()
     assert len(cards) == 1
     assert cards[0]["outcome"] == expected_card_outcome
     assert cards[0]["cause"] == expected_cause
@@ -12978,7 +12970,7 @@ def test_sonarr_archive_hit_finishes_kept_without_fallback(tmp_path, monkeypatch
     sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
 
     assert store.get_job(batch).state == "completed"
-    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    cards = sync.list_run_cards()
     assert len(cards) == 1
     assert cards[0]["outcome"] == "kept"
     assert cards[0]["cause"] == "Skipped: already in completion archive"
@@ -13028,7 +13020,7 @@ def test_sonarr_multipart_partial_archive_hit_stays_unavailable(tmp_path, monkey
     sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
 
     assert store.get_job(batch).state == "failed"
-    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    cards = sync.list_run_cards()
     assert len(cards) == 1
     assert cards[0]["outcome"] == "unavailable"
     assert cards[0]["cause"] == "Not on RTLP yet (1 of 2 parts)"
@@ -13073,7 +13065,7 @@ def test_sonarr_multipart_requires_all_parts_before_import(tmp_path, monkeypatch
 
     sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
 
-    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    cards = sync.list_run_cards()
     assert len(cards) == 1
     if part_count < 2:
         assert commands() == []
@@ -13126,7 +13118,7 @@ def test_sonarr_explicit_part_selection_imports_one_file(tmp_path, monkeypatch, 
 
     assert len(commands()) == 1
     assert store.get_job(batch).state == "completed"
-    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    cards = sync.list_run_cards()
     assert len(cards) == 1
     assert cards[0]["outcome"] == "downloaded"
 
@@ -13177,7 +13169,7 @@ def test_sonarr_resumed_fallback_explicit_part_imports_without_deleting(tmp_path
 
     assert len(commands()) == 1
     assert store.get_job(batch).state == "completed"
-    cards = [json.loads(p.read_text()) for p in sync.RUNS_DIR.glob("*.json")]
+    cards = sync.list_run_cards()
     assert len(cards) == 1
     assert cards[0]["outcome"] == "downloaded"
 
@@ -13216,7 +13208,7 @@ def test_sonarr_multipart_failed_partial_download_clears_folder_for_retry(tmp_pa
 
     sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual")
     assert not out.exists()
-    first_card = json.loads(next(sync.RUNS_DIR.glob("*.json")).read_text())
+    first_card = sync.list_run_cards()[0]
     assert first_card["outcome"] == "failed"
 
     sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual")
@@ -13323,7 +13315,7 @@ def test_sonarr_resumed_early_failed_fallback_multipart_uses_probe_selector(tmp_
     sync.run_episodes(config, dict(sync.SETTINGS), [ep], manual=True, replace=False, kind="manual", batch=batch)
     assert not out.exists()
     assert store.get_job(batch).state == "failed"
-    card = json.loads(next(sync.RUNS_DIR.glob("*.json")).read_text())
+    card = sync.list_run_cards()[0]
     assert card["reported_service"] == "DSNP"
     assert card["reported_wanted"] == ["S02E05"]
 
@@ -15066,18 +15058,17 @@ def test_follow_job_keeps_live_progress_between_durable_updates(tmp_path, monkey
 
     sync = load(tmp_path, monkeypatch)
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "RTLP"}, "manual")
-    path = sync.RUNS_DIR / f"{run.id}.json"
     clock = 0.0
     monkeypatch.setattr(sync, "time", SimpleNamespace(monotonic=lambda: clock, sleep=lambda _: None))
     fake = FakeEngine(services=SERVICES)
     snapshots = []
     writes = []
-    write = sync.write_atomic
+    real_write = sync.write_run_card
 
-    def record(target, data, *args, **kwargs):
-        if target == path:
-            writes.append(json.loads(data)["live"].get("progress"))
-        return write(target, data, *args, **kwargs)
+    def record(run_id, card, *args, **kwargs):
+        if run_id == run.id:
+            writes.append((card.get("live") or {}).get("progress"))
+        return real_write(run_id, card, *args, **kwargs)
 
     def poll(job_id, **kwargs):
         nonlocal clock
@@ -15087,7 +15078,7 @@ def test_follow_job_keeps_live_progress_between_durable_updates(tmp_path, monkey
             assert live == web.live_run_cards(coordinator=run.coordinator)[0]
             assert live["live"]["progress"] == tick - 1
             assert live["tracks"][0]["progress"] == tick - 1
-            snapshots.append(json.loads(path.read_text())["live"]["progress"])
+            snapshots.append(sync.read_run_card(run.id)["live"]["progress"])
         clock += 0.5
         if tick == 13:
             return {"status": "completed", "progress": 100, "output_files": ["file.mkv"]}
@@ -15096,11 +15087,47 @@ def test_follow_job_keeps_live_progress_between_durable_updates(tmp_path, monkey
         return {"status": "downloading", "progress": tick, "track_progress": [{"label": "Video", "progress": tick}]}
 
     fake.on_call("jobs.get", poll)
-    monkeypatch.setattr(sync, "write_atomic", record)
+    monkeypatch.setattr(sync, "write_run_card", record)
     assert sync.follow_job(fake.sync(), {}, run, poll=0.5, job_id="existing") == ["file.mkv"]
     assert snapshots == [0] * 10 + [10, 11, 11]
     assert writes == [None, 0, 10, 11, 100]
     run.finish("downloaded")
-    assert json.loads(path.read_text())["outcome"] == "downloaded"
+    assert sync.read_run_card(run.id)["outcome"] == "downloaded"
     assert run.id not in run.coordinator.active_run_cards
     assert not web.live_cards(coordinator=run.coordinator)
+
+
+def test_approval_cleanup_scrubs_already_migrated_sqlite_runs_and_migrated_json(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    code = "SQLITE-PAIR-9999"
+    url = "https://example.invalid/activate-sqlite"
+    sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    # Seed legacy JSON files and migrate them into SQLite (creating runs/.migrated-json/).
+    (sync.RUNS_DIR / "a-source.json").write_text(
+        json.dumps(
+            {
+                "id": "a-source",
+                "notice": f"Enter code: {code}",
+                "action": {"url": url, "code": code},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sync.RUNS_DIR / "z-dependent.json").write_text(
+        json.dumps({"id": "z-dependent", "detail": f"Pairing failed for {code} at {url}"}),
+        encoding="utf-8",
+    )
+    assert len(sync.list_run_cards()) == 2
+    assert (sync.RUNS_DIR / ".migrated-json" / "a-source.json").is_file()
+
+    counts = sync.clean_approval_history()
+    assert counts["cards"] == 2
+    src = sync.read_run_card("a-source")
+    dep = sync.read_run_card("z-dependent")
+    assert src is not None and "notice" not in src and "action" not in src
+    assert dep is not None and code not in dep["detail"] and url not in dep["detail"]
+    # Archived .migrated-json copies are scrubbed too so approval codes do not linger on disk.
+    archived_src = (sync.RUNS_DIR / ".migrated-json" / "a-source.json").read_text(encoding="utf-8")
+    archived_dep = (sync.RUNS_DIR / ".migrated-json" / "z-dependent.json").read_text(encoding="utf-8")
+    assert code not in archived_src and url not in archived_src
+    assert code not in archived_dep and url not in archived_dep

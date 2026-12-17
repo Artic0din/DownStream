@@ -726,7 +726,7 @@ def test_schema_upgrades_from_v1_to_v2_and_creates_cache_entries(tmp_path: Path)
     try:
         db.ensure_ready()
         with db.read() as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == state_db.SCHEMA_VERSION
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             assert "cache_entries" in tables
         db.set_cache_entry("availability_cache", "349422", {"checked": "2026-06-01T00:00:00Z", "services": []})
@@ -836,3 +836,236 @@ def test_migrate_json_dict_cache_handles_non_utf8_and_write_on_commit_skips_roll
         assert committed == ["ran"]
     finally:
         db.close()
+
+
+def test_schema_upgrades_from_v2_to_v3_and_creates_runs_table_and_indexes(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    raw = sqlite3.connect(db_path)
+    raw.executescript(
+        """
+        CREATE TABLE schema_migrations (
+            store TEXT PRIMARY KEY NOT NULL,
+            source_path TEXT NOT NULL,
+            migrated_at TEXT NOT NULL,
+            row_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE store_revisions (
+            store TEXT PRIMARY KEY NOT NULL,
+            rev INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE cache_entries (
+            store TEXT NOT NULL,
+            key TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (store, key)
+        );
+        PRAGMA user_version = 2;
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    db = StateDB(db_path)
+    try:
+        db.ensure_ready()
+        with db.read() as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == state_db.SCHEMA_VERSION
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            assert "runs" in tables
+            assert {
+                "idx_runs_tvdb_ep_inst",
+                "idx_runs_batch",
+                "idx_runs_episode_inst",
+                "idx_runs_unconfirmed",
+                "idx_runs_open",
+                "idx_runs_job_id",
+            }.issubset(indexes)
+    finally:
+        db.close()
+
+
+def test_runs_crud_incremental_rev_and_indexed_queries(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        card1 = {
+            "id": "20260601-100000-000001-101-S01E01",
+            "started": "2026-06-01T10:00:00+00:00",
+            "ended": "2026-06-01T10:05:00+00:00",
+            "outcome": "failed",
+            "series": "Show A",
+            "tvdbId": 101,
+            "sxxeyy": "S01E01",
+            "episodeId": 501,
+            "instance": "",
+            "service": "STAN",
+            "backend": "worker-1",
+            "kind": "manual",
+            "batch": "b-1",
+            "childId": "b-1:ep:501",
+            "job_id": "job-1",
+        }
+        card2 = {
+            "id": "20260602-100000-000001-101-S01E01",
+            "started": "2026-06-02T10:00:00+00:00",
+            "ended": None,
+            "outcome": None,
+            "series": "Show A",
+            "tvdbId": 101,
+            "sxxeyy": "S01E01",
+            "episodeId": 501,
+            "instance": "",
+            "service": "STAN",
+            "backend": "worker-2",
+            "kind": "manual",
+            "batch": "b-2",
+            "childId": "b-2:ep:501",
+            "job_id": "",
+            "unconfirmed_job": {"backend": "worker-2", "job_id": "unc-2"},
+        }
+        db.upsert_run(card1["id"], card1)
+        db.upsert_run(card2["id"], card2)
+
+        assert db.run_exists(card1["id"]) is True
+        assert db.run_exists("missing") is False
+        assert db.run_is_ended(card1["id"]) is True
+        assert db.run_is_ended(card2["id"]) is False
+        assert db.get_run(card1["id"]) == card1
+        assert db.has_unconfirmed_runs() is True
+        assert db.find_run_backend_by_job_id("job-1") == "worker-1"
+        assert [c["id"] for c in db.list_runs_by_episode(101, "S01E01", "", ascending=True)] == [
+            card1["id"],
+            card2["id"],
+        ]
+        assert [c["id"] for c in db.list_runs_by_batches(["b-1"])] == [card1["id"]]
+        assert [c["id"] for c in db.list_recent_runs(1)] == [card2["id"]]
+        assert db.latest_run_for_episode(501, "")["id"] == card2["id"]
+        assert list(db.latest_runs_for_episodes([501], "").keys()) == [501]
+        assert {c["id"] for c in db.list_claimed_run_jobs()} == {card1["id"], card2["id"]}
+
+        # Incremental rev read parses only updated cards, 0 on unchanged or delete.
+        entries: dict[str, tuple[int, dict]] = {}
+        parses = 0
+
+        def counting_loads(raw: str):
+            nonlocal parses
+            parses += 1
+            return json.loads(raw)
+
+        tok1, cards1, changed1 = db.read_runs_incremental(None, entries, loads=counting_loads)
+        assert changed1 is True and len(cards1) == 2 and parses == 2
+
+        tok2, cards2, changed2 = db.read_runs_incremental(tok1, entries, loads=counting_loads)
+        assert changed2 is False and tok2 == tok1 and parses == 2
+
+        card2_updated = {
+            **card2,
+            "ended": "2026-06-02T10:10:00+00:00",
+            "outcome": "downloaded",
+            "unconfirmed_job": None,
+        }
+        db.upsert_run(card2["id"], card2_updated)
+        assert db.has_unconfirmed_runs() is False
+        parses = 0
+        tok3, cards3, changed3 = db.read_runs_incremental(tok2, entries, loads=counting_loads)
+        assert changed3 is True and parses == 1 and cards3[0]["outcome"] == "downloaded"
+
+        parses = 0
+        assert db.delete_runs([card1["id"]]) == 1
+        tok4, cards4, changed4 = db.read_runs_incremental(tok3, entries, loads=counting_loads)
+        assert changed4 is True and parses == 0 and [c["id"] for c in cards4] == [card2["id"]]
+    finally:
+        db.close()
+
+
+def test_migrate_runs_dir_archives_valid_keeps_corrupt_logs_and_journals(tmp_path: Path):
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    (runs_dir / "publish-journals").mkdir()
+    valid_id = "20260601-120000-000001-101-S01E01"
+    (runs_dir / f"{valid_id}.json").write_text(
+        json.dumps({"id": valid_id, "tvdbId": 101, "sxxeyy": "S01E01", "outcome": "downloaded"}),
+        encoding="utf-8",
+    )
+    (runs_dir / f"{valid_id}.log").write_text("log output\n", encoding="utf-8")
+    (runs_dir / "corrupt-card.json").write_text("{broken json", encoding="utf-8")
+    (runs_dir / "publish-journals" / f"{valid_id}.json").write_text('{"journal": true}', encoding="utf-8")
+
+    db = StateDB(tmp_path / "state.db")
+    try:
+        assert db.migrate_runs_dir(runs_dir) is True
+        assert db.is_migrated(state_db.RUNS_STORE) is True
+        assert db.get_run(valid_id)["outcome"] == "downloaded"
+        assert not (runs_dir / f"{valid_id}.json").exists()
+        assert (runs_dir / ".migrated-json" / f"{valid_id}.json").is_file()
+        assert (runs_dir / f"{valid_id}.log").is_file()
+        assert (runs_dir / "publish-journals" / f"{valid_id}.json").is_file()
+        assert (runs_dir / "corrupt-card.json").is_file()
+
+        # Interrupted post-commit archive: copy valid card back to runs/ and re-run -> archived without reimport.
+        (runs_dir / f"{valid_id}.json").write_text(
+            (runs_dir / ".migrated-json" / f"{valid_id}.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (runs_dir / ".migrated-json" / f"{valid_id}.json").unlink()
+        assert db.migrate_runs_dir(runs_dir) is False
+        assert not (runs_dir / f"{valid_id}.json").exists()
+        assert (runs_dir / ".migrated-json" / f"{valid_id}.json").is_file()
+    finally:
+        db.close()
+
+
+def test_runs_incremental_cache_invalidates_on_delete_reinsert_and_generation_change(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        entries: dict[str, tuple[int, dict]] = {}
+        db.upsert_run("r1", {"id": "r1", "outcome": "failed"})
+        tok1, cards1, changed1 = db.read_runs_incremental(None, entries)
+        assert changed1 is True and cards1 == [{"id": "r1", "outcome": "failed"}]
+
+        # Delete and re-insert the exact same run_id -> monotonic rev must invalidate cached entry.
+        assert db.delete_runs(["r1"]) == 1
+        db.upsert_run("r1", {"id": "r1", "outcome": "downloaded"})
+        tok2, cards2, changed2 = db.read_runs_incremental(tok1, entries)
+        assert changed2 is True and cards2 == [{"id": "r1", "outcome": "downloaded"}]
+
+        # Close and replace DB on disk -> generation bump clears cached_entries even if new row has matching rev.
+        db.close()
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{db.path}{suffix}")
+            if p.exists():
+                p.unlink()
+        db.upsert_run("r1", {"id": "r1", "outcome": "stopped"})
+        tok3, cards3, changed3 = db.read_runs_incremental(tok2, entries)
+        assert changed3 is True and tok3.generation != tok2.generation
+        assert cards3 == [{"id": "r1", "outcome": "stopped"}]
+
+        # Verify find_run_backend_by_job_id uses partial index idx_runs_job_id.
+        with db.read() as conn:
+            plan = " ".join(
+                str(row[3])
+                for row in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT backend FROM runs WHERE job_id = ? AND job_id != '' ORDER BY id DESC LIMIT 1",
+                    ("job-1",),
+                ).fetchall()
+            )
+            assert "idx_runs_job_id" in plan
+    finally:
+        db.close()
+
+    # Fresh install (row_count=0): a later reappearing JSON file is warned & left untouched, not archived.
+    fresh_dir = tmp_path / "fresh_runs"
+    db2 = StateDB(tmp_path / "fresh.db")
+    try:
+        assert db2.migrate_runs_dir(fresh_dir) is False
+        assert db2.is_migrated(state_db.RUNS_STORE) is True
+        db2.upsert_run("r-new", {"id": "r-new", "outcome": "downloaded"})
+        fresh_dir.mkdir()
+        straggler = fresh_dir / "r-new.json"
+        straggler.write_text('{"id": "r-new"}', encoding="utf-8")
+        assert db2.migrate_runs_dir(fresh_dir) is False
+        assert straggler.is_file()
+        assert not (fresh_dir / ".migrated-json" / "r-new.json").exists()
+    finally:
+        db2.close()

@@ -519,3 +519,47 @@ def test_an_io_error_after_the_journal_goes_puts_it_back(env, monkeypatch):
     assert sync._discard_staging(stage, sync.COORDINATOR)
     assert not journal.exists() and not stage.exists()
     assert _contents(out) == {name: f"new {name}" for name in FILES}
+
+
+def test_startup_preserves_staging_on_state_db_error_during_journal_owner_lookup(env, monkeypatch):
+    from downstream.web.state_db import StateDBError
+
+    sync, run, stage, out = env
+    real_move = sync._move_with_exdev_fallback
+    _kill_on_move(sync, monkeypatch, 2)
+    with pytest.raises(Killed):
+        _publish(sync, run, stage, out)
+    monkeypatch.setattr(sync, "_move_with_exdev_fallback", real_move)
+    monkeypatch.setattr(sync, "read_run_card", lambda *_a, **_k: (_ for _ in ()).throw(StateDBError("busy")))
+
+    sync.settle_publish_journals([], sync.COORDINATOR)
+
+    assert sync._publish_journal_path(stage, sync.COORDINATOR).is_file()
+    assert stage.is_dir()
+    assert (out / "movie.mkv").read_text() == "new movie.mkv"
+
+
+def test_startup_missing_run_row_preserves_staging_only_when_live_attempts_exist(env, monkeypatch):
+    sync, run, stage, out = env
+    real_move = sync._move_with_exdev_fallback
+    _kill_on_move(sync, monkeypatch, 2)
+    with pytest.raises(Killed):
+        _publish(sync, run, stage, out)
+    monkeypatch.setattr(sync, "_move_with_exdev_fallback", real_move)
+
+    # Delete the run row from SQLite to simulate a pruned/missing run card.
+    sync.delete_run_cards([run.id], coordinator=sync.COORDINATOR, remove_sidecars=False)
+    store = sync.job_store()
+    store.start_child_attempt(run.card["batch"], run.card["childId"], "attempt-live", backend="")
+    live_records = store.load()
+
+    # With a live attempt present, confirmed missing row preserves staging & journal.
+    sync.settle_publish_journals(live_records, sync.COORDINATOR)
+    assert sync._publish_journal_path(stage, sync.COORDINATOR).is_file()
+    assert stage.is_dir()
+
+    # With no live attempts, confirmed missing row settles journal and restores backups.
+    sync.settle_publish_journals([], sync.COORDINATOR)
+    assert not sync._publish_journal_path(stage, sync.COORDINATOR).exists()
+    assert not stage.exists()
+    assert _contents(out) == {"movie.en.srt": "old movie.en.srt", "movie.mkv": "old movie.mkv"}

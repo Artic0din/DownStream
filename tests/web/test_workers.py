@@ -332,8 +332,8 @@ def test_default_builtin_engine_path_unchanged(tmp_path, monkeypatch):
     assert store.get_job(batch).state == "completed"
     assert (out / "film.mkv").read_bytes() == b"builtin-bytes"
     assert seen_starts and ".downstream-staging" in seen_starts[0]
-    card = next(iter((tmp_path / "runs").glob("*.json")))
-    assert json.loads(card.read_text())["backend"] == ""
+    cards = sync.list_run_cards()
+    assert len(cards) == 1 and cards[0]["backend"] == ""
 
 
 @responses.activate
@@ -483,7 +483,7 @@ def test_per_service_worker_routing_direct_sonarr_and_concurrency_cap(tmp_path, 
             encoding="utf-8",
         )
         assert sync.sync(sync.read_file(), {}, [ep], manual=True, kind="manual") == 0
-        cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json") if p.stat().st_size]
+        cards = sync.list_run_cards()
         sonarr_card = next(c for c in cards if c.get("episodeId") == 101)
         assert sonarr_card["backend"] == "eu-worker"
         assert sonarr_card["setup"]["via"] == "worker eu-worker"
@@ -667,7 +667,7 @@ def test_atomic_direct_staging_publish_and_rollback(tmp_path, monkeypatch):
         sync.run_direct_child(store.get_job(b_conf), store.get_job(b_conf).children[0])
         assert store.get_job(b_conf).state == "failed"
         assert existing_file.read_bytes() == b"original-bytes"
-        conf_cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json") if p.stat().st_size]
+        conf_cards = sync.list_run_cards()
         assert any("Destination file already exists" in c.get("cause", "") for c in conf_cards)
 
         # With --existing-file-policy replace, replacement succeeds atomically (plus auxiliary outputs!).
@@ -805,7 +805,7 @@ def test_stale_worker_results_rejected_before_direct_publish_import_and_durable_
         sync.run_direct_child(store.get_job(batch_d), store.get_job(batch_d).children[0])
         assert store.get_job(batch_d).children[0].state == "stopped"
         assert not out_direct.exists() or list(out_direct.iterdir()) == []
-        cards_d = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json") if p.stat().st_size]
+        cards_d = sync.list_run_cards()
         assert any(
             c.get("childId") == child_id_d and c["outcome"] == "stale" and c.get("stale_result") is True
             for c in cards_d
@@ -1104,7 +1104,7 @@ def test_fallback_service_preflight_failure_after_worker_attempt_does_not_strand
         assert len(saved_jobs) == 1
         assert saved_jobs[0].state == "failed"
         assert saved_jobs[0].children[0].state == "failed"
-        cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json") if p.stat().st_size]
+        cards = sync.list_run_cards()
         assert cards and cards[0]["outcome"] == "failed"
         assert "stale_result" not in cards[0]
     finally:
@@ -1256,7 +1256,7 @@ def test_restart_recovery_remote_worker_archive_skip_finishes_kept(tmp_path, mon
         job = store.get_job(batch)
         assert job is not None and job.state == "completed"
         assert not staging_dir.exists()
-        cards = [json.loads(p.read_text()) for p in (tmp_path / "runs").glob("*.json") if p.stat().st_size]
+        cards = sync.list_run_cards()
         assert len(cards) == 1 and cards[0]["outcome"] == "kept"
     finally:
         sync.COORDINATOR.close_workers()

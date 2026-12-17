@@ -760,8 +760,8 @@ def test_isolated_unqueue_custom_loop_registration_and_out_of_order_executor(
     req = SimpleNamespace(match_info={"episode_id": "99"}, query={}, app=app)
     resp = asyncio.run(web.unqueue(req))
     assert resp.status == 200
-    assert list(isolated.runs_dir().glob("*.json"))
-    assert not list(web.sonarr_sync.RUNS_DIR.glob("*.json"))
+    assert web.sonarr_sync.list_run_cards(coordinator=isolated)
+    assert not web.sonarr_sync.list_run_cards(coordinator=web.COORDINATOR)
 
     # Out-of-order configure_executor teardown keeps asyncio.to_thread working until last app exits.
     async def exercise_executors() -> None:
@@ -1170,18 +1170,18 @@ def test_two_isolated_apps_admit_execute_pause_resume_stop_and_delete_independen
 
             assert coord_a.job_store().get_job(batch_a).state == "completed"
             assert coord_b.job_store().get_job(batch_b).state in jobs.TERMINAL_JOB_STATES
-            assert len(list(coord_a.runs_dir().glob("*.json"))) == 3
-            assert len(list(coord_b.runs_dir().glob("*.json"))) >= 2
+            assert len(sync.list_run_cards(coordinator=coord_a)) == 3
+            assert len(sync.list_run_cards(coordinator=coord_b)) >= 2
 
             # 6. Delete batch_b on app_b leaves batch_a's history intact, then delete batch_a on app_a.
             del_b = await client_b.delete(f"/api/jobs/{batch_b}", headers=ui_headers, cookies=cookies_b)
             assert del_b.status == 200, await del_b.text()
-            assert not list(coord_b.runs_dir().glob("*.json"))
-            assert len(list(coord_a.runs_dir().glob("*.json"))) == 3
+            assert not sync.list_run_cards(coordinator=coord_b)
+            assert len(sync.list_run_cards(coordinator=coord_a)) == 3
 
             del_a = await client_a.delete(f"/api/jobs/{batch_a}", headers=ui_headers, cookies=cookies_a)
             assert del_a.status == 200, await del_a.text()
-            assert not list(coord_a.runs_dir().glob("*.json"))
+            assert not sync.list_run_cards(coordinator=coord_a)
 
             # Default process globals stayed completely clean throughout.
             assert not sync.running_jobs
@@ -1400,9 +1400,9 @@ def test_isolated_resume_queue_and_pause_resume_launch_durable_records_per_coord
     for t in list(coord_b.sync_threads):
         t.join(timeout=5)
     assert coord_b.job_store().get_job(admitted_b.job_id).state == "completed"
-    assert len(list(coord_b.runs_dir().glob("*.json"))) == 1
-    assert not list(coord_a.runs_dir().glob("*.json")) if coord_a.runs_dir().exists() else True
-    assert not (sync.RUNS_DIR.exists() and list(sync.RUNS_DIR.glob("*.json")))
+    assert len(sync.list_run_cards(coordinator=coord_b)) == 1
+    assert not sync.list_run_cards(coordinator=coord_a)
+    assert not sync.list_run_cards(coordinator=sync.COORDINATOR)
     assert not sync.running_jobs
     assert not sync.EpisodeRun.active
 
@@ -1569,9 +1569,9 @@ def test_isolated_audio_add_adopts_retained_attempt_without_resubmitting(
     assert submitted_default == []
     assert imported == [(801, out_dir, True)]
     assert coord_a.job_store().get_job(batch).state == "completed"
-    assert len(list(coord_a.runs_dir().glob("*.json"))) == 1
-    assert not (coord_b.runs_dir().exists() and list(coord_b.runs_dir().glob("*.json")))
-    assert not (sync.RUNS_DIR.exists() and list(sync.RUNS_DIR.glob("*.json")))
+    assert len(sync.list_run_cards(coordinator=coord_a)) == 1
+    assert not sync.list_run_cards(coordinator=coord_b)
+    assert not sync.list_run_cards(coordinator=sync.COORDINATOR)
     assert not sync.running_jobs
 
 

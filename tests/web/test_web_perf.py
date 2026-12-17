@@ -1188,7 +1188,7 @@ def test_cards_on_disk_reparses_only_changed_file_during_active_download(tmp_pat
     monkeypatch.setattr(web.json, "loads", counting_loads)
 
     for tick in range(1, 6):
-        web.write_atomic(active, json.dumps({"id": active.stem, "episodeId": 9999, "progress": tick}))
+        web.sonarr_sync.write_run_card(active.stem, {"id": active.stem, "episodeId": 9999, "progress": tick})
         cards = web.cards_on_disk()
         assert len(cards) == 51
         assert cards[0]["progress"] == tick
@@ -1197,7 +1197,7 @@ def test_cards_on_disk_reparses_only_changed_file_during_active_download(tmp_pat
 
     # Deleting a card removes it immediately without re-parsing untouched cards.
     loads_calls = 0
-    active.unlink()
+    web.sonarr_sync.delete_run_cards([active.stem])
     cards = web.cards_on_disk()
     assert len(cards) == 50
     assert loads_calls == 0
@@ -1220,7 +1220,7 @@ def test_cards_on_disk_serializes_concurrent_readers_without_stampede(tmp_path, 
     web.write_atomic(active, json.dumps({"id": active.stem, "episodeId": 9999, "progress": 0}))
     assert len(web.cards_on_disk()) == 21
 
-    web.write_atomic(active, json.dumps({"id": active.stem, "episodeId": 9999, "progress": 50}))
+    web.sonarr_sync.write_run_card(active.stem, {"id": active.stem, "episodeId": 9999, "progress": 50})
 
     loads_calls = 0
     loads_lock = threading.Lock()
@@ -1580,9 +1580,7 @@ def test_run_summary_reuses_history_but_refreshes_cards_clears_and_observations(
     assert summary().authentication["NF"]["state"] == "unknown"
     web.write_atomic(coord.data_path("authentication.json"), '{"":{"NF":{"state":"validated","observed_at":"4"}}}')
     assert summary().authentication["NF"]["state"] == "validated"
-    web.write_atomic(
-        coord.runs_dir() / "2.json", json.dumps({**card, "outcome": "downloaded", "auth_failure": False, "ended": "5"})
-    )
+    sync.write_run_card("2", {**card, "outcome": "downloaded", "auth_failure": False, "ended": "5"})
     assert summary().health == {}
     assert summary().authentication["NF"]["validated_at"] == "5"
     services[0]["auth_methods"].clear()
@@ -1737,7 +1735,7 @@ def test_run_response_refreshes_on_queue_active_retry_and_disk_changes(tmp_path,
     assert json.loads(history())[0]["paused"] is True
     web.write_atomic(web._deferred_file(coord), '[{"episode":1,"at":123}]')
     assert json.loads(history())[1]["retry_at"] == 123
-    web.write_atomic(path, '{"id":"one","ended":"now","outcome":"failed"}')
+    web.sonarr_sync.write_run_card("one", {"id": "one", "ended": "now", "outcome": "failed"})
     assert json.loads(history())[1]["outcome"] == "failed"
 
 

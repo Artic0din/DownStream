@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[2]
 # cards_on_disk pairs directory st_mtime_ns with an explicit 2s coarse-clock re-read window.
 ALLOWED_RAW_MTIME_NS = {
     ("downstream/web/files.py", "file_stamp"),
-    ("downstream/web/web.py", "cards_on_disk"),
 }
 
 

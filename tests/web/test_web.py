@@ -1201,14 +1201,9 @@ def test_clearing_the_history_spares_running_downloads(tmp_path, monkeypatch):
         (tmp_path / f"{rid}.log").write_text("x")
     monkeypatch.setattr(web.sonarr_sync.EpisodeRun, "active", {"c", "d"})  # c still finishing, d running
     assert web.forget_runs(lambda c: c.get("outcome") != "failed") == 1
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
-        "b.json",
-        "b.log",
-        "c.json",
-        "c.log",
-        "d.json",
-        "d.log",
-    ]
+    assert sorted(c["id"] for c in web.sonarr_sync.list_run_cards()) == ["b", "c", "d"]
+    assert sorted(p.name for p in tmp_path.glob("*.log")) == ["b.log", "c.log", "d.log"]
+    assert not (tmp_path / ".migrated-json" / "a.json").exists()
     assert web.forget_runs(lambda c: False) == 1  # b; c and d are active
 
 
@@ -1232,7 +1227,9 @@ def test_an_interrupted_download_can_be_deleted_and_cleared(tmp_path, monkeypatc
     assert json.loads(asyncio.run(web.delete_run(request)).text) == {"deleted": 1}
     assert not list(tmp_path.glob("20260101-*"))
     assert web.forget_runs(lambda c: False) == 1  # Clear all takes "cut", spares "live"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["live.json", "live.log"]
+    assert [c["id"] for c in web.sonarr_sync.list_run_cards()] == ["live"]
+    assert [p.name for p in tmp_path.glob("*.log")] == ["live.log"]
+    assert not (tmp_path / ".migrated-json" / "cut.json").exists()
 
 
 def test_one_version_everywhere():
@@ -6071,17 +6068,16 @@ def test_a_release_burst_stops_at_a_failure_not_at_not_out_yet(tmp_path, monkeyp
     now = datetime.now(timezone.utc).isoformat()
 
     def card(outcome, kind="burst", ended=now):
-        (web.sonarr_sync.RUNS_DIR / "20261005-000100-000001-440843-S02E05.json").write_text(
-            json.dumps(
-                {
-                    "id": "20261005-000100-000001-440843-S02E05",
-                    "episodeId": 9,
-                    "kind": kind,
-                    "outcome": outcome,
-                    "started": ended,
-                    "ended": ended,
-                }
-            )
+        web.sonarr_sync.write_run_card(
+            "20261005-000100-000001-440843-S02E05",
+            {
+                "id": "20261005-000100-000001-440843-S02E05",
+                "episodeId": 9,
+                "kind": kind,
+                "outcome": outcome,
+                "started": ended,
+                "ended": ended,
+            },
         )
         web.COORDINATOR._cards_cache = (0, [])  # read afresh
 
@@ -10082,7 +10078,7 @@ def test_a_diagnostic_holds_no_host_in_the_card_the_command_the_cause_or_the_log
     )  # the rest stays
     assert '"--proxy": "nordvpn:fr"' in text  # a provider and region names no machine of the user's
     card["setup"]["proxy"] = "nordvpn:fr"
-    (tmp_path / "r1.json").write_text(json.dumps(card))
+    web.sonarr_sync.write_run_card("r1", card)
     assert '"proxy": "nordvpn:fr"' in web.diagnostic("r1")
 
 
@@ -15204,7 +15200,7 @@ def test_a_job_over_is_deleted_whole_and_one_going_on_is_not(tmp_path, monkeypat
             assert (await browser.delete(f"/api/jobs/{batch}", headers=page)).status == 404
 
     asyncio.run(go())
-    assert [p.stem for p in web.sonarr_sync.RUNS_DIR.glob("*.json")] == [other]  # another download kept
+    assert [c["id"] for c in web.sonarr_sync.list_run_cards()] == [other]  # another download kept
 
 
 def test_a_jobs_queue_is_kept_on_disk_and_picked_up_after_a_restart(tmp_path, monkeypatch):
@@ -16356,7 +16352,7 @@ def test_episode_42_queued_in_two_sonarrs_has_a_card_in_each_cancelled_on_its_ow
     request = SimpleNamespace(match_info={"episode_id": "42"}, query={"sonarr": "sonarr-4k"})  # its cross in Activity
     assert asyncio.run(web.unqueue(request)).status == 200
     assert state("sonarr-4k") == "cancelled" and not queued_downloads(web)
-    cancelled = [json.loads(p.read_text()) for p in web.sonarr_sync.RUNS_DIR.glob("*.json")]
+    cancelled = web.sonarr_sync.list_run_cards()
     assert sorted((c["outcome"], c.get("instance", "")) for c in cancelled) == [
         ("cancelled", ""),
         ("cancelled", "sonarr-4k"),
@@ -16479,9 +16475,7 @@ def test_stop_ignores_the_job_of_a_try_that_ended_and_still_stops_the_run(tmp_pa
     request = SimpleNamespace(match_info={"run_id": run_id}, app={})
     assert json.loads(asyncio.run(web.stop_run(request)).text) == {"stopping": True}
     assert cancelled == [] and run_id in sync.stop_waiting
-    (sync.RUNS_DIR / f"{run_id}.json").write_text(
-        json.dumps({"id": run_id, "job_id": "live", "live": {"status": "downloading"}})
-    )
+    sync.write_run_card(run_id, {"id": run_id, "job_id": "live", "live": {"status": "downloading"}})
     asyncio.run(web.stop_run(request))  # a job going on: cancelled as before
     assert cancelled == ["live"]
 
@@ -16493,9 +16487,7 @@ def test_stop_is_done_when_the_job_loop_already_cancelled_the_job_but_not_when_s
     sync = web.sonarr_sync
     run_id = "20261116-000000-123456-1-S01E02"
     sync.RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    (sync.RUNS_DIR / f"{run_id}.json").write_text(
-        json.dumps({"id": run_id, "job_id": "live", "live": {"status": "downloading"}})
-    )
+    sync.write_run_card(run_id, {"id": run_id, "job_id": "live", "live": {"status": "downloading"}})
     monkeypatch.setattr(sync.EpisodeRun, "active", {run_id})
 
     def refused(job_id, **_):
@@ -24343,3 +24335,51 @@ def test_season_qualities_uses_configured_worker_and_preserves_partial_results_o
         qualities_started=remove_t - 500,
     )
     assert "1" not in json.loads(web.SERVICE_LISTS.read_text())["11"]["qualities"]
+
+
+def test_still_on_serve_sqlite_fast_exit_and_latest_run_overrides_older_unconfirmed(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    fake = FakeEngine()
+    checked: list[str] = []
+    fake.on_call("jobs.get", lambda job_id, **_: checked.append(job_id) or {"status": "downloading"})
+    sync.set_engine(fake)
+
+    # 1. No unconfirmed runs -> fast-exit returns None without querying Downloader.
+    sync.write_run_card(
+        "20261101-100000-000001-111-S01E01",
+        {"id": "20261101-100000-000001-111-S01E01", "episodeId": 10, "instance": "", "outcome": "failed"},
+    )
+    assert web.still_on_serve([10], "") is None
+    assert checked == []
+
+    # 2. Latest run has unconfirmed_job -> blocks while job is still downloading.
+    sync.write_run_card(
+        "20261102-100000-000001-111-S01E01",
+        {
+            "id": "20261102-100000-000001-111-S01E01",
+            "episodeId": 10,
+            "sxxeyy": "S01E01",
+            "instance": "",
+            "unconfirmed_job": {"job_id": "unc-10"},
+        },
+    )
+    reason = web.still_on_serve([10], "")
+    assert reason and "S01E01" in reason
+    assert checked == ["unc-10"]
+
+    # 3. Newer run for the same (episode_id, instance) without unconfirmed_job supersedes the older one.
+    checked.clear()
+    sync.write_run_card(
+        "20261103-100000-000001-111-S01E01",
+        {
+            "id": "20261103-100000-000001-111-S01E01",
+            "episodeId": 10,
+            "sxxeyy": "S01E01",
+            "instance": "",
+            "outcome": "failed",
+            "ended": "2026-11-03T10:01:00+00:00",
+        },
+    )
+    assert web.still_on_serve([10], "") is None
+    assert checked == []
