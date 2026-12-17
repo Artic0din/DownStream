@@ -1,0 +1,769 @@
+"""Stdlib SQLite WAL state store foundation for DownStream's web & scheduler subsystem.
+
+Provides a single-file, zero-dependency SQLite store (``<data_dir>/state.db``) shared per resolved
+path across threads and ``JobCoordinator`` instances:
+
+- ``StateDBError(OSError)`` wraps all ``sqlite3.Error`` failures so existing ``OSError`` error
+  boundaries remain intact on full-disk, read-only, or lock-timeout conditions.
+- Atomic ``0o600`` creation before ``sqlite3.connect()`` so ``state.db``, ``-wal``, ``-shm``, and
+  any quarantined copies stay owner-only.
+- ``PRAGMA journal_mode = WAL`` + ``PRAGMA synchronous = FULL`` on local filesystems, negotiated
+  once under ``_write_lock`` with automatic denylist fallback to ``DELETE`` + ``EXTRA`` on known
+  network filesystems (NFS/SMB/CIFS/SSHFS/9p).
+- Exact corruption quarantine (only ``SQLITE_CORRUPT``, ``SQLITE_NOTADB``, or ``PRAGMA quick_check``
+  returning a non-``ok`` row) — never quarantines on ``SQLITE_BUSY`` or transient I/O errors.
+- Persisted ``store_revisions`` table bumped inside each write transaction for cross-thread and
+  cross-process cache validation (avoiding connection-local ``PRAGMA data_version`` traps).
+- Thread-local connection pool with ``check_same_thread=False`` and dead-thread pruning so
+  cross-thread ``close()`` checkpoints and releases handles cleanly without leaking ``StateDB``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import re
+import sqlite3
+import stat
+import tempfile
+import threading
+import weakref
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, NamedTuple, TypeVar
+
+from downstream.web.files import FSYNC_UNSUPPORTED_ERRNOS, PRIVATE, fsync_directory, fsync_file
+
+log = logging.getLogger("downstream.web.state_db")
+
+SCHEMA_VERSION = 1
+DEFAULT_BUSY_TIMEOUT_MS = 10_000
+WAL_AUTOCHECKPOINT_PAGES = 1000
+
+# Network filesystems where SQLite WAL shared-memory locking is unsafe.
+NETWORK_FS_TYPES = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb",
+        "smb2",
+        "smb3",
+        "smbfs",
+        "fuse.sshfs",
+        "sshfs",
+        "9p",
+        "glusterfs",
+        "ceph",
+        "afs",
+        "ncpfs",
+    }
+)
+
+_CORRUPT_BASE_CODES = frozenset(
+    {
+        getattr(sqlite3, "SQLITE_CORRUPT", 11),
+        getattr(sqlite3, "SQLITE_NOTADB", 26),
+    }
+)
+
+_REGISTRY_LOCK = threading.Lock()
+_REGISTRY: weakref.WeakValueDictionary[Path, StateDB] = weakref.WeakValueDictionary()
+
+T = TypeVar("T")
+
+
+class CacheToken(NamedTuple):
+    """Cross-thread/cross-process cache key validated inside a read transaction."""
+
+    path: Path
+    generation: int
+    revision: int
+
+
+class StateDBError(OSError):
+    """Storage error raised by ``StateDB``; subclasses ``OSError`` to preserve caller error boundaries."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sqlite_errorcode: int | None = None,
+        sqlite_errorname: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.sqlite_errorcode = sqlite_errorcode
+        self.sqlite_errorname = sqlite_errorname
+
+
+def _base_errorcode(exc: BaseException) -> int | None:
+    code = getattr(exc, "sqlite_errorcode", None)
+    return (code & 0xFF) if isinstance(code, int) else None
+
+
+def _is_corruption_error(exc: BaseException) -> bool:
+    code = _base_errorcode(exc)
+    if code is not None:
+        return code in _CORRUPT_BASE_CODES
+    if isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        return "not a database" in msg or "malformed" in msg
+    return False
+
+
+def _wrap_sqlite_error(exc: sqlite3.Error, context: str) -> StateDBError:
+    return StateDBError(
+        f"{context}: {exc}",
+        sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
+        sqlite_errorname=getattr(exc, "sqlite_errorname", None),
+    )
+
+
+def _chmod_private(path: Path) -> None:
+    if os.name == "nt":
+        return
+    try:
+        current = stat.S_IMODE(path.stat().st_mode)
+        if current & 0o077:
+            os.chmod(path, PRIVATE)
+    except OSError:
+        pass
+
+
+def _ensure_private_file(path: Path) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise StateDBError(f"Cannot create directory for {path}: {exc}") from exc
+    if os.name == "nt":
+        return
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags, PRIVATE)
+    except FileExistsError:
+        _chmod_private(path)
+        return
+    except OSError as exc:
+        raise StateDBError(f"Cannot create private database file {path}: {exc}") from exc
+    os.close(fd)
+    _chmod_private(path)
+
+
+def _detect_filesystem_type(path: Path) -> str | None:
+    """Return the active mounted filesystem type for ``path`` on Linux via ``/proc/mounts``, or ``None``."""
+    mounts = Path("/proc/mounts")
+    if not mounts.is_file():
+        return None
+    try:
+        target = str(path.resolve(strict=False))
+        best_len = -1
+        best_type: str | None = None
+        for raw_line in mounts.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = raw_line.split()
+            if len(parts) < 3:
+                continue
+            mount_point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])
+            fstype = parts[2].lower()
+            if target == mount_point or target.startswith(mount_point.rstrip("/") + "/"):
+                # Linux /proc/mounts lists mounts chronologically; >= picks the active overmount.
+                if len(mount_point) >= best_len:
+                    best_len = len(mount_point)
+                    best_type = fstype
+        return best_type
+    except OSError:
+        return None
+
+
+def _network_fs_match(fstype: str | None) -> str | None:
+    if not fstype:
+        return None
+    lower = fstype.lower()
+    if lower in NETWORK_FS_TYPES or lower.startswith(("nfs", "smb", "cifs")):
+        return lower
+    return None
+
+
+def _tighten_sidecars(db_path: Path) -> None:
+    _chmod_private(db_path)
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{db_path}{suffix}")
+        if sidecar.exists():
+            _chmod_private(sidecar)
+    with contextlib.suppress(OSError):
+        for corrupt in db_path.parent.glob(f"{db_path.name}.corrupt-*"):
+            _chmod_private(corrupt)
+
+
+def _close_connections(conns: Sequence[sqlite3.Connection]) -> None:
+    for conn in conns:
+        with contextlib.suppress(sqlite3.Error, OSError):
+            conn.close()
+
+
+@dataclass
+class _PoolConfig:
+    """Mutable connection settings decoupled from ``StateDB`` so ``weakref.finalize`` holds no ref to ``self``."""
+
+    path: Path
+    busy_timeout_ms: int
+    journal_mode: str = "wal"
+
+
+def _open_configured_connection(cfg: _PoolConfig) -> sqlite3.Connection:
+    _ensure_private_file(cfg.path)
+    timeout_sec = max(0.05, cfg.busy_timeout_ms / 1000.0)
+    try:
+        conn = sqlite3.connect(
+            cfg.path,
+            timeout=timeout_sec,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+    except sqlite3.Error as exc:
+        raise _wrap_sqlite_error(exc, f"Cannot open state database {cfg.path}") from exc
+
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {int(cfg.busy_timeout_ms)}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA mmap_size = 0")
+        if cfg.journal_mode == "wal":
+            conn.execute("PRAGMA synchronous = FULL")
+            conn.execute(f"PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES}")
+        else:
+            conn.execute("PRAGMA synchronous = EXTRA")
+        return conn
+    except sqlite3.Error as exc:
+        _close_connections((conn,))
+        raise _wrap_sqlite_error(exc, f"Cannot configure state database {cfg.path}") from exc
+
+
+def _checkpoint_and_close_pool(pool: _ConnectionPool, write_lock: threading.Lock, cfg: _PoolConfig) -> None:
+    """Close pooled handles under ``write_lock``, then run a best-effort WAL TRUNCATE on a local handle."""
+    with write_lock:
+        pool.close_all()
+        if cfg.journal_mode == "wal" and cfg.path.exists() and Path(f"{cfg.path}-wal").exists():
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(cfg.path, timeout=0.5, isolation_level=None)
+                conn.execute("PRAGMA busy_timeout = 500")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except (sqlite3.Error, OSError):
+                pass
+            finally:
+                if conn is not None:
+                    _close_connections((conn,))
+
+
+class _ConnectionPool:
+    """Per-thread SQLite connection pool with dead-thread pruning and cross-thread close().
+
+    Mirrors ``downstream.downloader.vaults.SQLite.ConnectionFactory`` with ``isolation_level=None``
+    for explicit transaction control, without holding a back-reference to ``StateDB``.
+    """
+
+    def __init__(self, cfg: _PoolConfig) -> None:
+        self._cfg = cfg
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._connections: dict[int, tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = {}
+        self._generation = 0
+
+    def _prune_dead_locked(self) -> list[sqlite3.Connection]:
+        stale: list[sqlite3.Connection] = []
+        for tid in list(self._connections):
+            thread_ref, conn = self._connections[tid]
+            thread = thread_ref()
+            if thread is None or not thread.is_alive():
+                del self._connections[tid]
+                stale.append(conn)
+        return stale
+
+    def get(self) -> sqlite3.Connection:
+        with self._lock:
+            generation = self._generation
+            stale = self._prune_dead_locked()
+        _close_connections(stale)
+
+        if getattr(self._local, "generation", None) == generation and hasattr(self._local, "conn"):
+            return self._local.conn
+
+        conn = _open_configured_connection(self._cfg)
+        current = threading.current_thread()
+        tid = threading.get_ident()
+        replaced: sqlite3.Connection | None = None
+        aborted: sqlite3.Connection | None = None
+        with self._lock:
+            if self._generation != generation:
+                aborted = conn
+            else:
+                prev = self._connections.get(tid)
+                if prev is not None and prev[1] is not conn:
+                    replaced = prev[1]
+                self._connections[tid] = (weakref.ref(current), conn)
+        if aborted is not None:
+            _close_connections((aborted,))
+            raise StateDBError(f"State database {self._cfg.path} was closed while opening a connection")
+        if replaced is not None:
+            _close_connections((replaced,))
+        self._local.conn = conn
+        self._local.generation = generation
+        return conn
+
+    def open_count(self) -> int:
+        with self._lock:
+            stale = self._prune_dead_locked()
+            count = len(self._connections)
+        _close_connections(stale)
+        return count
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._generation += 1
+            conns = [conn for _, conn in self._connections.values()]
+            self._connections.clear()
+        _close_connections(conns)
+
+
+class StateDB:
+    """Shared SQLite WAL state database scoped to one resolved ``state.db`` path."""
+
+    def __init__(self, path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> None:
+        self.path = path.resolve(strict=False)
+        self._cfg = _PoolConfig(path=self.path, busy_timeout_ms=busy_timeout_ms)
+        self._write_lock = threading.Lock()
+        self._pool = _ConnectionPool(self._cfg)
+        self._initialized = False
+        self._generation = 0
+        self._active_users = 0
+        self._warned_network_fs = False
+        self.recovered_from_corruption = False
+        self.quarantined_path: Path | None = None
+        self._migrators: list[tuple[str, Callable[[StateDB], Any]]] = []
+        self._corruption_handlers: list[Callable[[Path], None]] = []
+        # Pass only decoupled objects so _finalizer never holds a strong reference back to self.
+        self._finalizer = weakref.finalize(self, _checkpoint_and_close_pool, self._pool, self._write_lock, self._cfg)
+
+    @classmethod
+    def for_path(cls, path: Path) -> StateDB:
+        """Return the process-shared ``StateDB`` for ``path.resolve()``."""
+        resolved = path.resolve(strict=False)
+        with _REGISTRY_LOCK:
+            existing = _REGISTRY.get(resolved)
+            if existing is not None:
+                return existing
+            created = cls(resolved)
+            _REGISTRY[resolved] = created
+            return created
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def journal_mode(self) -> str:
+        self.ensure_ready()
+        return self._cfg.journal_mode
+
+    def open_connection_count(self) -> int:
+        return self._pool.open_count()
+
+    def register_migrator(self, name: str, fn: Callable[[StateDB], Any]) -> None:
+        """Register an idempotent store migrator invoked by ``migrate_all()``."""
+        with self._write_lock:
+            if any(existing_name == name for existing_name, _ in self._migrators):
+                return
+            self._migrators.append((name, fn))
+
+    def register_corruption_handler(self, fn: Callable[[Path], None]) -> None:
+        """Register a callback run immediately after corruption quarantine recreates the DB."""
+        with self._write_lock:
+            self._corruption_handlers.append(fn)
+
+    def acquire_lifecycle(self) -> None:
+        """Increment reference count for an aiohttp app lifecycle sharing this ``StateDB``."""
+        with self._write_lock:
+            self._active_users += 1
+
+    def release_lifecycle(self) -> bool:
+        """Decrement lifecycle refcount; checkpoint and close atomically when the last user exits."""
+        with self._write_lock:
+            self._active_users = max(0, self._active_users - 1)
+            if self._active_users > 0:
+                return False
+            self._close_locked()
+            return True
+
+    def close_if_unused(self) -> bool:
+        """Close under ``_write_lock`` only when no active aiohttp lifecycle holds a reference."""
+        with self._write_lock:
+            if self._active_users > 0:
+                return False
+            self._close_locked()
+            return True
+
+    def _negotiate_journal_mode_locked(self, conn: sqlite3.Connection) -> None:
+        """Negotiate persistent journal mode once per open lifecycle under ``_write_lock``."""
+        net_fs = _network_fs_match(_detect_filesystem_type(self.path))
+        if net_fs is not None:
+            if not self._warned_network_fs:
+                log.warning(
+                    "Detected network filesystem (%s) for %s; falling back to DELETE journal mode + EXTRA sync",
+                    net_fs,
+                    self.path,
+                )
+                self._warned_network_fs = True
+            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.execute("PRAGMA synchronous = EXTRA")
+            self._cfg.journal_mode = "delete"
+        else:
+            mode_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            actual_mode = str(mode_row[0]).lower() if mode_row else ""
+            if actual_mode == "wal":
+                conn.execute("PRAGMA synchronous = FULL")
+                conn.execute(f"PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES}")
+                self._cfg.journal_mode = "wal"
+            else:
+                log.warning(
+                    "Filesystem refused WAL mode for %s (got %r); falling back to DELETE + EXTRA sync",
+                    self.path,
+                    actual_mode,
+                )
+                conn.execute("PRAGMA journal_mode = DELETE")
+                conn.execute("PRAGMA synchronous = EXTRA")
+                self._cfg.journal_mode = "delete"
+        _tighten_sidecars(self.path)
+
+    def _quarantine_corrupt_locked(self) -> Path:
+        self._pool.close_all()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        quarantine_base = self.path.with_name(f"{self.path.name}.corrupt-{stamp}")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            src = Path(f"{self.path}{suffix}")
+            if src.exists():
+                dst = Path(f"{quarantine_base}{suffix}")
+                os.replace(src, dst)
+                _chmod_private(dst)
+        fsync_directory(self.path.parent, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+        self._generation += 1
+        self.recovered_from_corruption = True
+        self.quarantined_path = quarantine_base
+        log.error(
+            "Quarantined corrupt SQLite state database %s to %s and recreated a clean database",
+            self.path,
+            quarantine_base,
+        )
+        return quarantine_base
+
+    def _init_schema_locked(self, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ver_row = conn.execute("PRAGMA user_version").fetchone()
+            current_ver = int(ver_row[0]) if ver_row else 0
+            if current_ver < 1:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        store TEXT PRIMARY KEY NOT NULL,
+                        source_path TEXT NOT NULL,
+                        migrated_at TEXT NOT NULL,
+                        row_count INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS store_revisions (
+                        store TEXT PRIMARY KEY NOT NULL,
+                        rev INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+
+    def _ensure_ready_locked(self) -> tuple[Path | None, tuple[Callable[[Path], None], ...]]:
+        """Initialize under ``_write_lock``; returns ``(quarantined_path, handlers)`` to invoke outside lock."""
+        if self._initialized:
+            return None, ()
+        try:
+            conn = self._pool.get()
+            rows = conn.execute("PRAGMA quick_check(1)").fetchall()
+            if rows != [("ok",)]:
+                raise StateDBError(
+                    f"Integrity check failed for {self.path}: {rows!r}",
+                    sqlite_errorcode=getattr(sqlite3, "SQLITE_CORRUPT", 11),
+                )
+            self._negotiate_journal_mode_locked(conn)
+            self._init_schema_locked(conn)
+            self._initialized = True
+            return None, ()
+        except (StateDBError, sqlite3.Error) as exc:
+            cause = exc.__cause__ if isinstance(exc, StateDBError) and exc.__cause__ is not None else exc
+            if not (_is_corruption_error(exc) or _is_corruption_error(cause)):
+                if isinstance(exc, StateDBError):
+                    raise
+                raise _wrap_sqlite_error(exc, f"Cannot initialize state database {self.path}") from exc
+            quarantined = self._quarantine_corrupt_locked()
+            try:
+                conn = self._pool.get()
+                self._negotiate_journal_mode_locked(conn)
+                self._init_schema_locked(conn)
+                self._initialized = True
+            except sqlite3.Error as recreate_exc:
+                raise _wrap_sqlite_error(
+                    recreate_exc, f"Cannot recreate state database {self.path} after quarantine"
+                ) from recreate_exc
+            return quarantined, tuple(self._corruption_handlers)
+
+    def ensure_ready(self) -> None:
+        """Open, integrity-check, negotiate journal mode, and initialize schema once per open lifecycle."""
+        if self._initialized:
+            return
+        with self._write_lock:
+            quarantined, handlers = self._ensure_ready_locked()
+        if quarantined is not None:
+            for handler in handlers:
+                handler(quarantined)
+
+    @contextmanager
+    def _transaction(self, conn: sqlite3.Connection, begin_sql: str, label: str) -> Iterator[sqlite3.Connection]:
+        try:
+            conn.execute(begin_sql)
+        except sqlite3.Error as exc:
+            raise _wrap_sqlite_error(exc, f"Cannot begin {label} transaction on {self.path}") from exc
+        try:
+            yield conn
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise _wrap_sqlite_error(exc, f"{label.capitalize()} failed on {self.path}") from exc
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+        else:
+            try:
+                conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise _wrap_sqlite_error(exc, f"Commit failed on {self.path}") from exc
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        """Execute a consistent multi-statement read snapshot inside an explicit ``BEGIN`` transaction."""
+        self.ensure_ready()
+        conn = self._pool.get()
+        with self._transaction(conn, "BEGIN", "read") as tx_conn:
+            yield tx_conn
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        """Execute an exclusive write transaction under non-reentrant ``_write_lock`` + ``BEGIN IMMEDIATE``."""
+        while True:
+            with self._write_lock:
+                quarantined, handlers = self._ensure_ready_locked()
+                if quarantined is None:
+                    conn = self._pool.get()
+                    with self._transaction(conn, "BEGIN IMMEDIATE", "write") as tx_conn:
+                        yield tx_conn
+                    return
+            for handler in handlers:
+                handler(quarantined)
+
+    def read_revision(self, conn: sqlite3.Connection, store: str) -> int:
+        row = conn.execute("SELECT rev FROM store_revisions WHERE store = ?", (store,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def bump_revision(self, conn: sqlite3.Connection, store: str) -> int:
+        conn.execute(
+            """
+            INSERT INTO store_revisions(store, rev) VALUES (?, 1)
+            ON CONFLICT(store) DO UPDATE SET rev = rev + 1
+            """,
+            (store,),
+        )
+        return self.read_revision(conn, store)
+
+    def cache_token(self, conn: sqlite3.Connection, store: str) -> CacheToken:
+        """Cross-thread/cross-process cache key validated inside the caller's read transaction."""
+        return CacheToken(self.path, self._generation, self.read_revision(conn, store))
+
+    def _migration_row_count(self, store: str) -> int | None:
+        with self.read() as conn:
+            row = conn.execute("SELECT row_count FROM schema_migrations WHERE store = ?", (store,)).fetchone()
+            return int(row[0]) if row is not None else None
+
+    def is_migrated(self, store: str) -> bool:
+        return self._migration_row_count(store) is not None
+
+    def migrate_store(
+        self,
+        store: str,
+        source_path: Path,
+        load_rows: Callable[[Path], Sequence[T]],
+        insert_rows: Callable[[sqlite3.Connection, Sequence[T]], int],
+        *,
+        archive_source: Callable[[Path], None] | None = None,
+        archive_path: Path | None = None,
+    ) -> bool:
+        """Idempotently migrate one legacy JSON store into SQLite.
+
+        Uses plain ``INSERT`` with exact row-count verification inside ``BEGIN IMMEDIATE``, then
+        archives ``source_path`` to ``<name>.migrated`` after commit. Finishes interrupted
+        post-commit renames (when ``row_count > 0``) and warns if a legacy file unexpectedly
+        reappears after migration or fresh install.
+        """
+        archived = archive_path or source_path.with_name(f"{source_path.name}.migrated")
+
+        def _archive_safely(src: Path) -> None:
+            if archive_source is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    archive_source(src)
+                return
+            was_private = False
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    was_private = (stat.S_IMODE(src.stat().st_mode) & 0o077) == 0
+            try:
+                os.replace(src, archived)
+            except FileNotFoundError:
+                return
+            if was_private:
+                _chmod_private(archived)
+            fsync_directory(archived.parent, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+
+        def _source_exists(path: Path) -> bool:
+            try:
+                os.stat(path)
+                return True
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise StateDBError(f"Cannot inspect legacy file {path}: {exc}") from exc
+
+        migrated_count = self._migration_row_count(store)
+        if migrated_count is not None:
+            if _source_exists(source_path):
+                if migrated_count == 0 or archived.exists():
+                    log.warning(
+                        "Legacy file %s reappeared after store %r was already migrated to %s; ignoring legacy file",
+                        source_path,
+                        store,
+                        self.path,
+                    )
+                else:
+                    with self._write_lock:
+                        if _source_exists(source_path) and not archived.exists():
+                            _archive_safely(source_path)
+            return False
+
+        if not _source_exists(source_path):
+            now_iso = datetime.now(timezone.utc).isoformat()
+            with self.write() as conn:
+                if conn.execute("SELECT 1 FROM schema_migrations WHERE store = ?", (store,)).fetchone():
+                    return False
+                conn.execute(
+                    "INSERT INTO schema_migrations(store, source_path, migrated_at, row_count) VALUES (?, ?, ?, 0)",
+                    (store, str(source_path), now_iso),
+                )
+            return False
+
+        try:
+            rows = load_rows(source_path)
+        except FileNotFoundError:
+            if self.is_migrated(store):
+                return False
+            raise
+        expected = len(rows)
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        with self.write() as conn:
+            if conn.execute("SELECT 1 FROM schema_migrations WHERE store = ?", (store,)).fetchone():
+                return False
+            inserted = insert_rows(conn, rows)
+            if inserted != expected:
+                raise StateDBError(f"Migration for {store!r} inserted {inserted} rows, expected {expected}")
+            conn.execute(
+                "INSERT INTO schema_migrations(store, source_path, migrated_at, row_count) VALUES (?, ?, ?, ?)",
+                (store, str(source_path), now_iso, inserted),
+            )
+            self.bump_revision(conn, store)
+
+        with self._write_lock:
+            if source_path.exists():
+                _archive_safely(source_path)
+        return True
+
+    def migrate_all(self) -> None:
+        """Ensure DB is initialized and execute all registered store migrators idempotently."""
+        self.ensure_ready()
+        with self._write_lock:
+            migrators = tuple(self._migrators)
+        for _name, fn in migrators:
+            fn(self)
+
+    def backup_to(self, dest_path: Path) -> Path:
+        """Create a consistent, owner-only (``0o600``) online SQLite snapshot at ``dest_path``."""
+        self.ensure_ready()
+        if dest_path.resolve(strict=False) == self.path:
+            raise StateDBError(f"Backup destination {dest_path} must not overwrite the live state database")
+        try:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", suffix=".tmp", dir=dest_path.parent)
+            os.close(fd)
+        except OSError as exc:
+            raise StateDBError(f"Cannot prepare backup destination {dest_path}: {exc}") from exc
+        tmp = Path(tmp_name)
+        _chmod_private(tmp)
+        dst_conn: sqlite3.Connection | None = None
+        try:
+            dst_conn = sqlite3.connect(tmp, isolation_level=None)
+            with self.read() as src_conn:
+                src_conn.backup(dst_conn)
+            dst_conn.close()
+            dst_conn = None
+            _chmod_private(tmp)
+            fsync_file(tmp)
+            os.replace(tmp, dest_path)
+            _chmod_private(dest_path)
+            fsync_directory(dest_path.parent, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+            return dest_path
+        except sqlite3.Error as exc:
+            raise _wrap_sqlite_error(exc, f"Backup of {self.path} to {dest_path} failed") from exc
+        finally:
+            if dst_conn is not None:
+                _close_connections((dst_conn,))
+            if tmp.exists():
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+
+    def _close_locked(self) -> None:
+        self._pool.close_all()
+        if self._cfg.journal_mode == "wal" and self.path.exists() and Path(f"{self.path}-wal").exists():
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(self.path, timeout=0.5, isolation_level=None)
+                conn.execute("PRAGMA busy_timeout = 500")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except (sqlite3.Error, OSError):
+                pass
+            finally:
+                if conn is not None:
+                    _close_connections((conn,))
+        self._initialized = False
+        self._generation += 1
+
+    def close(self) -> None:
+        """Close every tracked connection and run a best-effort WAL TRUNCATE checkpoint under ``_write_lock``."""
+        with self._write_lock:
+            self._close_locked()

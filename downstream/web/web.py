@@ -18563,21 +18563,25 @@ def register_background_loops(coordinator: JobCoordinator, *, overwrite: bool = 
 register_background_loops(COORDINATOR, overwrite=True)
 
 
-def _build_cleanup_ctx(coordinator: JobCoordinator) -> list:
+def _build_app_lifecycle(coordinator: JobCoordinator) -> tuple[list, list]:
     async def rechecks(_app):
         yield
         await asyncio.gather(*(runner.stop() for runner in coordinator.rechecks.values()))
 
-    return [
+    start_loops, stop_loops_ctx = coordinator.background_lifecycle()
+    cleanup_ctx = [
         configure_executor,
+        coordinator.state_db_cleanup_ctx(),
         flush_networks_on_cleanup,
         stop_downloader,
         rechecks,
-        coordinator.background_cleanup_ctx(),
+        stop_loops_ctx,
     ]
+    on_startup = [restore_queue, start_loops]
+    return cleanup_ctx, on_startup
 
 
-UI_CLEANUP_CTX = _build_cleanup_ctx(COORDINATOR)
+UI_CLEANUP_CTX, _UI_ON_STARTUP = _build_app_lifecycle(COORDINATOR)
 
 
 def build_app(**options) -> web.Application:
@@ -18606,14 +18610,18 @@ def build_app(**options) -> web.Application:
     scoped_engine = (
         explicit_coordinator.async_engine if (explicit_coordinator is not None and "engine" not in options) else None
     )
+    if explicit_coordinator is not None:
+        ui_cleanup_ctx, ui_on_startup = _build_app_lifecycle(coordinator)
+    else:
+        ui_cleanup_ctx, ui_on_startup = UI_CLEANUP_CTX, _UI_ON_STARTUP
     return _create_unified_app(
         ui_routes=UI_ROUTES,
         v1_routes=V1_ROUTES,
         ui_middlewares=[same_origin_only, password_required],
         v1_middlewares=[same_origin_only, password_required],
         ui_security_headers=security_headers,
-        ui_cleanup_ctx=_build_cleanup_ctx(coordinator) if explicit_coordinator is not None else UI_CLEANUP_CTX,
-        ui_on_startup=[restore_queue],
+        ui_cleanup_ctx=ui_cleanup_ctx,
+        ui_on_startup=ui_on_startup,
         coordinator=coordinator,
         app_engine=scoped_engine,
         **options,
@@ -18680,6 +18688,7 @@ def main() -> None:
     if any(cleaned.values()):
         counts = ", ".join(f"{name}={count}" for name, count in cleaned.items())
         print(f"Removed retained device-approval data: {counts}", flush=True)
+    COORDINATOR.state_db().migrate_all()
     if partial := sonarr_sync.remove_partial_merges():
         print(f"Removed {partial} audio merge(s) cut short by the last stop", flush=True)
     announce_setup_code()

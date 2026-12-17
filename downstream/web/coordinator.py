@@ -9,6 +9,7 @@ Lock ordering (strictly outer -> inner, never inverted):
 2. ``jobs_lock``
 3. ``capacity_lock``
 4. ``slots`` (``threading.Condition``)
+5. ``state_db._write_lock`` (leaf lock; never acquires coordinator locks or runs network/config I/O)
 
 ``config_store.lock`` is independent of the job locks above and never acquires them.
 """
@@ -38,7 +39,7 @@ from downstream.downloader.core.engine import (
     get_default_engine,
     get_default_loop_bridge,
 )
-from downstream.web import jobs, recheck
+from downstream.web import jobs, recheck, state_db
 from downstream.web.config_store import ConfigStore, SettingsSnapshot
 from downstream.web.files import no_credentials
 from downstream.web.push import Push
@@ -251,6 +252,8 @@ class JobCoordinator:
         self._job_store_factory = job_store_factory
         self._job_store_lock = threading.Lock()
         self._cached_job_store: tuple[Path, jobs.JobStore] | None = None
+        self._state_db_lock = threading.Lock()
+        self._cached_state_db: tuple[Path, state_db.StateDB] | None = None
         self._pause_all_hook = pause_all_hook
         self._engine_hook = engine_hook
         self._settings_provider = settings_provider
@@ -285,7 +288,7 @@ class JobCoordinator:
         if engine is not None:
             self.set_engine(engine)
 
-        # Strict lock ordering: upgrades_lock -> jobs_lock -> capacity_lock -> slots.
+        # Strict lock ordering: upgrades_lock -> jobs_lock -> capacity_lock -> slots -> state_db._write_lock.
         self.upgrades_lock = threading.Lock()
         self.jobs_lock = threading.Lock()
         self.capacity_lock = threading.Lock()
@@ -362,6 +365,51 @@ class JobCoordinator:
 
     def data_path(self, filename: str) -> Path:
         return self.data_dir() / filename
+
+    def state_db_path(self) -> Path:
+        return self.data_path("state.db")
+
+    def state_db(self) -> state_db.StateDB:
+        """Return the ``StateDB`` for the current ``data_dir()``, tracking dynamic path changes."""
+        target = self.state_db_path().resolve(strict=False)
+        previous: state_db.StateDB | None = None
+        with self._state_db_lock:
+            cached = self._cached_state_db
+            if cached is not None and cached[0] == target:
+                return cached[1]
+            if cached is not None:
+                previous = cached[1]
+            db = state_db.StateDB.for_path(target)
+            self._cached_state_db = (target, db)
+        if previous is not None:
+            previous.close_if_unused()
+        return db
+
+    def close_state_db(self) -> None:
+        """Release the cached ``StateDB`` if no active aiohttp lifecycle still uses it."""
+        with self._state_db_lock:
+            cached = self._cached_state_db
+            self._cached_state_db = None
+        if cached is not None:
+            cached[1].close_if_unused()
+
+    def state_db_cleanup_ctx(self):
+        """Reference-counted aiohttp ``cleanup_ctx`` opening ``state_db`` early and closing it last."""
+
+        async def _context(_app: Any):
+            db = self.state_db()
+            db.acquire_lifecycle()
+            try:
+                await asyncio.to_thread(db.migrate_all)
+                yield
+            finally:
+                await asyncio.to_thread(db.release_lifecycle)
+                with self._state_db_lock:
+                    current = self._cached_state_db[1] if self._cached_state_db is not None else None
+                if current is not None and current is not db:
+                    await asyncio.to_thread(current.close_if_unused)
+
+        return _context
 
     @property
     def active_runs(self) -> set[str]:
@@ -1704,3 +1752,23 @@ class JobCoordinator:
     def background_cleanup_ctx(self, *, stop_timeout: float = 2.0):
         """Return an aiohttp ``cleanup_ctx`` hook supervising all registered background loops."""
         return self.loops.aiohttp_cleanup_ctx(stop_timeout=stop_timeout)
+
+    def background_lifecycle(self, *, stop_timeout: float = 2.0):
+        """Return ``(on_startup, cleanup_ctx)`` so loops start after ``restore_queue`` and stop first."""
+        runs: dict[int, list[LoopRun]] = {}
+
+        async def _start(app: Any) -> None:
+            runs.setdefault(id(app), []).append(self.loops.start_run())
+
+        async def _stop_ctx(app: Any):
+            try:
+                yield
+            finally:
+                stack = runs.get(id(app))
+                if stack:
+                    run = stack.pop()
+                    if not stack:
+                        runs.pop(id(app), None)
+                    await run.stop(timeout=stop_timeout)
+
+        return _start, _stop_ctx
