@@ -12626,7 +12626,7 @@ def test_upgrades_never_says_a_check_ended_without_what_it_found(tmp_path, monke
     done = "2026-12-17T00:00:00+00:00"
     web.upgrade_scan.update(running=True, stop=False)
     web.upgrade_errors[""] = 0
-    read, cards = web.read_json, web.run_cards
+    read = web.read_json
     listed = lambda: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)
 
     def check_ends_as_its_file_is_read(path, *args, **kwargs):
@@ -12643,11 +12643,14 @@ def test_upgrades_never_says_a_check_ended_without_what_it_found(tmp_path, monke
     again = listed()  # read again: over, with what it found
     assert (again["scan"]["running"], again["checked"], again["errors"]) == (False, done, 1)
 
-    def check_starts_meanwhile():
-        web.upgrade_scan.update(running=True)
-        return cards()
+    find = {"tvdbId": 1, "sxxeyy": "S01E01", "episodeId": 1, "episodeFileId": 7}
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": done, "items": [find]}))
 
-    monkeypatch.setattr(web, "run_cards", check_starts_meanwhile)
+    def check_starts_meanwhile(finds, **_):  # Sonarr asked for the files: the last wait before the reply
+        web.upgrade_scan.update(running=True)
+        return {f["episodeId"]: f["episodeFileId"] for f in finds}
+
+    monkeypatch.setattr(web, "files_now", check_starts_meanwhile)
     assert listed()["scan"]["running"]  # one started while the list was read: the page keeps reading
 
 
