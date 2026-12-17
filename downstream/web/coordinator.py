@@ -20,6 +20,7 @@ import asyncio
 import collections
 import contextlib
 import itertools
+import logging
 import threading
 import time
 import uuid
@@ -44,6 +45,24 @@ from downstream.web.config_store import ConfigStore, SettingsSnapshot
 from downstream.web.files import no_credentials
 from downstream.web.push import Push
 from downstream.web.sonarr import HttpSonarrClient, SonarrClient, SonarrTarget
+
+log = logging.getLogger("downstream.web.coordinator")
+
+
+def _register_default_migrators(db: state_db.StateDB) -> None:
+    def _migrate_availability(target: state_db.StateDB) -> None:
+        try:
+            target.migrate_json_dict_cache(
+                state_db.AVAILABILITY_STORE,
+                target.path.parent / "availability_cache.json",
+                updated_at_fn=lambda v: str(v.get("checked") or "") if isinstance(v, Mapping) else "",
+                value_filter=lambda v: isinstance(v, dict),
+            )
+        except state_db.LegacyStoreFormatError as exc:
+            log.warning("Skipping malformed legacy availability_cache.json: %s", exc)
+
+    db.register_migrator(state_db.AVAILABILITY_STORE, _migrate_availability)
+
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
 DEFAULT_ASKED_AT_ONCE = 20
@@ -380,6 +399,7 @@ class JobCoordinator:
             if cached is not None:
                 previous = cached[1]
             db = state_db.StateDB.for_path(target)
+            _register_default_migrators(db)
             self._cached_state_db = (target, db)
         if previous is not None:
             previous.close_if_unused()

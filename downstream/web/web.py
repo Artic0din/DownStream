@@ -66,6 +66,7 @@ from downstream.web import (
     sonarr,
     sonarr_events,
     sources,
+    state_db,
     tracks,
 )
 from downstream.web.files import (
@@ -3858,18 +3859,101 @@ async def suggest(request):
 
 
 AVAILABILITY_CACHE = sonarr_sync.DATA / "availability_cache.json"
-AVAILABILITY_CACHE_LOCK = threading.Lock()
+AVAILABILITY_STORE = state_db.AVAILABILITY_STORE
 AVAILABILITY_CACHE_HOURS = 24
 AVAILABILITY_QUALITY_TTL_DAYS = 7
-_AVAILABILITY_MEMBERSHIP_SEEN: dict[tuple[Path, str], tuple[int, list[str]]] = {}
+MAX_SQLITE_INT = (1 << 63) - 1
 
 
-def _record_availability_membership(path: Path, tvdb_key: str, started_ns: int, current_tags: Sequence[str]) -> None:
-    tags = sorted({str(t).strip() for t in current_tags if isinstance(t, str) and t.strip()})
-    with AVAILABILITY_CACHE_LOCK:
-        prev = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, tvdb_key))
-        if prev is None or started_ns >= prev[0]:
-            _AVAILABILITY_MEMBERSHIP_SEEN[(path, tvdb_key)] = (started_ns, tags)
+def _parse_positive_int_id(raw: str, label: str = "ID") -> int:
+    if not raw or len(raw) > 19 or not raw.isascii() or not raw.isdigit():
+        raise web.HTTPBadRequest(text=f"Invalid {label}")
+    value = int(raw)
+    if value < 1 or value > MAX_SQLITE_INT:
+        raise web.HTTPBadRequest(text=f"Invalid {label}")
+    return value
+
+
+def _availability_updated_at(entry: object) -> str:
+    return str(entry.get("checked") or "") if isinstance(entry, Mapping) else ""
+
+
+def _availability_target(
+    target: JobCoordinator | state_db.StateDB | Path,
+) -> tuple[state_db.StateDB, str, Path]:
+    if isinstance(target, JobCoordinator):
+        return target.state_db(), AVAILABILITY_STORE, target.data_path("availability_cache.json")
+    if isinstance(target, state_db.StateDB):
+        return target, AVAILABILITY_STORE, target.path.parent / "availability_cache.json"
+    resolved = Path(target).resolve(strict=False)
+    db = state_db.StateDB.for_path(resolved.parent / "state.db")
+    store = (
+        AVAILABILITY_STORE if resolved.name == "availability_cache.json" else f"{AVAILABILITY_STORE}:{resolved.name}"
+    )
+    return db, store, resolved
+
+
+def _ensure_availability_migrated(db: state_db.StateDB, store: str, legacy_path: Path) -> None:
+    db.ensure_store_migrated(
+        store,
+        lambda target: target.migrate_json_dict_cache(
+            store,
+            legacy_path,
+            updated_at_fn=_availability_updated_at,
+            value_filter=lambda v: isinstance(v, dict),
+        ),
+    )
+
+
+def _read_availability_entry(
+    target: JobCoordinator | state_db.StateDB | Path,
+    tvdb_key: str,
+) -> dict[str, object] | None:
+    db, store, legacy_path = _availability_target(target)
+    try:
+        _ensure_availability_migrated(db, store, legacy_path)
+        entry = db.get_cache_entry(store, str(tvdb_key))
+    except OSError:
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def _read_availability_entries(
+    target: JobCoordinator | state_db.StateDB | Path,
+    tvdb_keys: Sequence[str] | None = None,
+    *,
+    strict: bool = False,
+) -> dict[str, dict[str, object]]:
+    db, store, legacy_path = _availability_target(target)
+    try:
+        _ensure_availability_migrated(db, store, legacy_path)
+        entries = db.get_cache_entries(store, tvdb_keys)
+    except OSError:
+        if strict:
+            raise
+        return {}
+    return {k: v for k, v in entries.items() if isinstance(v, dict)}
+
+
+def _write_availability_entry(
+    target: JobCoordinator | state_db.StateDB | Path,
+    tvdb_key: str,
+    entry: Mapping[str, object],
+) -> None:
+    db, store, legacy_path = _availability_target(target)
+    _ensure_availability_migrated(db, store, legacy_path)
+    payload = dict(entry)
+    db.set_cache_entry(store, str(tvdb_key), payload, updated_at=_availability_updated_at(payload))
+
+
+def _record_availability_membership(
+    target: JobCoordinator | state_db.StateDB | Path,
+    tvdb_key: str,
+    started_ns: int,
+    current_tags: Sequence[str],
+) -> None:
+    db, store, _ = _availability_target(target)
+    db.record_availability_membership(store, tvdb_key, started_ns, current_tags)
 
 
 def _series_ladder(show: Mapping[str, object] | None, config: Mapping[str, object]) -> dict | None:
@@ -3998,52 +4082,72 @@ def _availability_probe_signature(
     return full_sig
 
 
-def _merge_availability_cache(path: Path, tvdb_key: str, **update) -> dict[str, object]:
+def _merge_availability_cache(
+    target: JobCoordinator | state_db.StateDB | Path,
+    tvdb_key: str,
+    **update,
+) -> dict[str, object]:
     try:
-        return _merge_availability_batch(path, {tvdb_key: update})[tvdb_key]
+        return _merge_availability_batch(target, {tvdb_key: update})[tvdb_key]
     except OSError as error:
-        print(f"Could not update {path.name}: {type(error).__name__}", flush=True)
+        label = target.name if isinstance(target, Path) else AVAILABILITY_STORE
+        print(f"Could not update {label}: {type(error).__name__}", flush=True)
         return availability.merge_availability_cache_entry(None, **update)
 
 
-def _merge_availability_batch(path: Path, updates: dict[str, dict]) -> dict:
-    """Merge each series with any newer interactive results, under one cache lock and one atomic write."""
-    with AVAILABILITY_CACHE_LOCK:
-        current = read_json(path, {}, strict=True, invalid_raises=True)
-        if not isinstance(current, dict):
-            current = {}
-        changed = False
+def _merge_availability_batch(
+    target: JobCoordinator | state_db.StateDB | Path,
+    updates: dict[str, dict],
+) -> dict[str, dict[str, object]]:
+    """Merge only touched series rows inside one SQLite write transaction."""
+    db, store, legacy_path = _availability_target(target)
+    _ensure_availability_migrated(db, store, legacy_path)
+    if not updates:
+        return {}
+    merged_entries: dict[str, dict[str, object]] = {}
+    pending_membership: list[tuple[str, int, list[str]]] = []
+
+    def _record_committed_membership() -> None:
+        for key, started, tags in pending_membership:
+            db.record_availability_membership_locked(store, key, started, tags)
+
+    with db.write(on_commit=_record_committed_membership) as conn:
+        existing_map = db.get_cache_entries_in(conn, store, list(updates))
+        to_upsert: dict[str, dict[str, object]] = {}
         for key, update in updates.items():
-            observed = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, key))
-            existing = current.get(key)
+            observed = db.get_availability_membership_locked(store, key)
+            existing = existing_map.get(key)
             merged = availability.merge_availability_cache_entry(
                 existing if isinstance(existing, Mapping) else None,
                 **update,
                 observed_membership=observed,
             )
+            merged_entries[key] = merged
             if merged != existing:
-                current[key] = merged
-                changed = True
-        if changed:
-            write_atomic(path, json.dumps(current))
-            with _json_cache_lock:
-                _json_cache.pop(path, None)
-        for key in updates:
-            observed = _AVAILABILITY_MEMBERSHIP_SEEN.get((path, key))
-            started = int(current[key].get("membership_started") or 0)
-            if observed is None or started >= observed[0]:
-                _AVAILABILITY_MEMBERSHIP_SEEN[(path, key)] = (
-                    started,
-                    list(current[key].get("configured_services") or []),
+                to_upsert[key] = merged
+        if to_upsert:
+            db.upsert_cache_entries_in(
+                conn,
+                store,
+                to_upsert,
+                updated_at_fn=_availability_updated_at,
+            )
+        for key, entry in merged_entries.items():
+            pending_membership.append(
+                (
+                    key,
+                    int(entry.get("membership_started") or 0),
+                    list(entry.get("configured_services") or []),
                 )
-        return current
+            )
+    return merged_entries
 
 
 async def series_availability(request):
     """Live multi-service season & quality availability for one Sonarr series, cached 24 hours."""
     coord = _coordinator(request)
-    tvdb_str = request.match_info["tvdb"]
-    tvdb = int(tvdb_str)
+    tvdb = _parse_positive_int_id(request.match_info["tvdb"], "series ID")
+    tvdb_str = str(tvdb)
 
     raw_priority = request.query.get("priority")
     preview_priority: list[str] | None = None
@@ -4073,14 +4177,14 @@ async def series_availability(request):
             raise web.HTTPBadRequest(text="Invalid refresh parameter")
 
     cached_only = request.query.get("cached") == "1"
-    cache_path = coord.data_path("availability_cache.json")
     cache = None
     if cached_only:
         if force_refresh or requested_services:
             raise web.HTTPBadRequest(text="Cached availability cannot request a refresh")
-        cache = await asyncio.to_thread(read_json_cached, cache_path, {})
-        if tvdb_str not in cache:
+        entry = await asyncio.to_thread(_read_availability_entry, coord, tvdb_str)
+        if entry is None:
             return web.json_response({"tvdb_id": tvdb, "cached": True, "services": []})
+        cache = {tvdb_str: entry}
 
     snapshot_started = time.time_ns()
     with sonarr_sync.on_coordinator(coord):
@@ -4180,7 +4284,6 @@ async def _refresh_series(
 ):
     tvdb = int(serie["tvdbId"])
     tvdb_str = str(tvdb)
-    cache_path = coord.data_path("availability_cache.json")
     config, cookie_files, auth_status = context["config"], context["cookie_files"], context["auth_status"]
     attached_sources = sources.series_sources(show)
     target_services = availability.configured_services(
@@ -4218,8 +4321,9 @@ async def _refresh_series(
     )
 
     if cache is None:
-        cache = await asyncio.to_thread(read_json_cached, cache_path, {})
-    raw_hit = cache.get(tvdb_str)
+        raw_hit = await asyncio.to_thread(_read_availability_entry, coord, tvdb_str)
+    else:
+        raw_hit = cache.get(tvdb_str)
     cached_entry = raw_hit if isinstance(raw_hit, Mapping) else None
 
     plan_now = coord.now()
@@ -4321,7 +4425,7 @@ async def _refresh_series(
         )
         if policy:
             return update, not any(availability.probe_failed(row) for row in probed["services"])
-        hit = await asyncio.to_thread(_merge_availability_cache, cache_path, tvdb_str, **update)
+        hit = await asyncio.to_thread(_merge_availability_cache, coord, tvdb_str, **update)
         raw_merged_started = hit.get("service_probe_started")
         merged_started_map = raw_merged_started if isinstance(raw_merged_started, Mapping) else {}
         transient_errors = {
@@ -4349,7 +4453,7 @@ async def _refresh_series(
         existing_checked = str(cached_entry.get("checked") or "") if cached_entry is not None else ""
         hit = await asyncio.to_thread(
             _merge_availability_cache,
-            cache_path,
+            coord,
             tvdb_str,
             probed_rows=(),
             kept_rows=plan.kept_rows,
@@ -4363,7 +4467,7 @@ async def _refresh_series(
         )
     else:
         is_cache_hit = True
-        _record_availability_membership(cache_path, tvdb_str, snapshot_started, current_tags)
+        await asyncio.to_thread(_record_availability_membership, coord, tvdb_str, snapshot_started, current_tags)
         hit = dict(cached_entry) if cached_entry is not None else {"checked": plan_now.isoformat()}
         hit["services"] = [row for group in plan.kept_rows.values() for row in group]
 
@@ -4475,14 +4579,16 @@ async def _run_recheck(coord: JobCoordinator, library: str, policy: recheck.Poli
             entries, failed = await asyncio.to_thread(_tv_library, coord)
             if failed:
                 run.error = "Could not read one or more Sonarr libraries."
-            cache = await asyncio.to_thread(read_json_cached, coord.data_path("availability_cache.json"), {})
+            targets = policy.titles(library, entries)
+            tvdb_keys = [str(int(item["tvdbId"])) for item in targets if item.get("tvdbId") is not None]
+            cache = await asyncio.to_thread(_read_availability_entries, coord, tvdb_keys, strict=True)
 
             async def series_probe(serie):
                 show = config["series"].get(serie["tvdbId"]) or {}
                 return await _refresh_series(coord, serie, show, context, snapshot_started, cache=cache, policy=policy)
 
-            save = functools.partial(_merge_availability_batch, coord.data_path("availability_cache.json"))
-            await run.check(policy.titles(library, entries), "tvdbId", series_probe, save)
+            save = functools.partial(_merge_availability_batch, coord)
+            await run.check(targets, "tvdbId", series_probe, save)
 
 
 async def _start_recheck(coord, library, settings, mode=None):

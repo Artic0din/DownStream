@@ -733,10 +733,10 @@ async def test_availability_endpoint_cache_dynamic_recompute_preview_refresh_aut
 
         # 9. Stale (>24h) cache triggers automatic re-probe.
         calls_before_stale = _probe_call_count(fake)
-        cache_data = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))
-        cache_data["349422"]["checked"] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
-        web_mod.AVAILABILITY_CACHE.write_text(json.dumps(cache_data), encoding="utf-8")
-        web_mod._invalidate_json_cache(web_mod.AVAILABILITY_CACHE)
+        cache_entry = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert cache_entry is not None
+        cache_entry["checked"] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        web_mod._write_availability_entry(web_mod.AVAILABILITY_CACHE, "349422", cache_entry)
 
         r_stale = await client.get("/api/series/349422/availability")
         assert r_stale.status == 200
@@ -815,7 +815,10 @@ async def test_availability_endpoint_uses_isolated_coordinator_cache_dir(
         assert body["cached"] is False
         assert body["winners"]["1"]["service"] == "STAN"
 
-    assert (isolated_dir / "availability_cache.json").is_file()
+    assert (isolated_dir / "state.db").is_file()
+    assert web_mod._read_availability_entry(coord, "349422") is not None
+    assert web_mod._read_availability_entry(default_dir / "availability_cache.json", "349422") is None
+    assert not (isolated_dir / "availability_cache.json").exists()
     assert not (default_dir / "availability_cache.json").exists()
 
 
@@ -922,7 +925,8 @@ async def test_availability_cache_invalidates_on_url_options_cookies_auth_and_re
         # 1. Cold probe populates cache with probe_signature and probe_started.
         r1 = await client.get("/api/series/349422/availability")
         assert r1.status == 200 and (await r1.json())["cached"] is False
-        cache_entry = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        cache_entry = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert cache_entry is not None
         assert cache_entry.get("probe_signature")
         assert int(cache_entry.get("probe_started") or 0) > 0
 
@@ -959,7 +963,8 @@ async def test_availability_cache_invalidates_on_url_options_cookies_auth_and_re
         assert r5.status == 200 and (await r5.json())["cached"] is False
 
         # 6. Older-started concurrent probe cannot overwrite a newer-started cached entry.
-        before = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        before = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert before is not None
         newer_ts = int(before["probe_started"])
         older_ts = min(newer_ts, int(before["membership_started"])) - 10_000
         web_mod._merge_availability_cache(
@@ -974,7 +979,8 @@ async def test_availability_cache_invalidates_on_url_options_cookies_auth_and_re
             checked=datetime.now(timezone.utc).isoformat(),
             membership_started=older_ts,
         )
-        after = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        after = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert after is not None
         assert after["probe_started"] == newer_ts
         assert after["probe_signature"] == before["probe_signature"]
         assert after["configured_services"] == before["configured_services"]
@@ -1472,7 +1478,8 @@ async def test_apple_partial_outage_keeps_the_failed_offer_and_updates_the_other
         monkeypatch.setattr(fake._catalogue, "list_titles", list_titles)
         fake._catalogue.titles[("ATVP", offers[0]["url"])] = _episode_list({1: 3})
         view = await (await client.get(url)).json()
-        disk = json.loads(web.AVAILABILITY_CACHE.read_text())["349422"]
+        disk = web._read_availability_entry(web.AVAILABILITY_CACHE, "349422")
+        assert disk is not None
         for rows in (view["services"], disk["services"]):
             assert {r["catalog"] for r in rows} == {"subscription", "itunes"}
             for row in rows:
@@ -2103,7 +2110,8 @@ async def test_availability_delta_merge_add_change_remove_and_targeted_service_r
         # 1. Cold probe populates all 4 services with per-service signatures & timestamps.
         r1 = await client.get("/api/series/349422/availability")
         assert r1.status == 200 and (await r1.json())["cached"] is False
-        cache_entry = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        cache_entry = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert cache_entry is not None
         assert set(cache_entry["service_signatures"]) == {"ATVP", "BINGE", "PMTP", "STAN"}
         assert set(cache_entry["service_probe_started"]) == {"ATVP", "BINGE", "PMTP", "STAN"}
 
@@ -2191,7 +2199,8 @@ async def test_availability_delta_merge_add_change_remove_and_targeted_service_r
         assert "NF" not in d_rm["configured_services"]
         assert all(row["service"] != "NF" for row in d_rm["services"])
         assert _probe_call_count(fake) == 0
-        pruned_cache = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        pruned_cache = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert pruned_cache is not None
         assert "NF" not in pruned_cache["configured_services"]
         assert "NF" not in pruned_cache["service_signatures"]
 
@@ -2289,7 +2298,8 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         assert len(_calls_for_service(fake, "STAN")) > 0
         for other in ("ATVP", "PMTP", "BINGE"):
             assert _calls_for_service(fake, other) == []
-        partial_disk = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        partial_disk = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert partial_disk is not None
         assert partial_disk["configured_services"] == ["ATVP", "BINGE", "PMTP", "STAN"]
         assert [row["service"] for row in partial_disk["services"]] == ["STAN"]
         assert partial_disk["probe_signature"] == ""
@@ -2303,7 +2313,8 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         assert _calls_for_service(fake, "STAN") == []
         for missing in ("ATVP", "PMTP", "BINGE"):
             assert len(_calls_for_service(fake, missing)) > 0
-        converged = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        converged = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert converged is not None
         assert converged["configured_services"] == ["ATVP", "BINGE", "PMTP", "STAN"]
         assert converged["probe_signature"] != ""
 
@@ -2347,8 +2358,7 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
             "configured_services": list(converged["configured_services"]),
             "services": legacy_services,
         }
-        web_mod.AVAILABILITY_CACHE.write_text(json.dumps({"349422": legacy_entry}), encoding="utf-8")
-        web_mod._invalidate_json_cache(web_mod.AVAILABILITY_CACHE)
+        web_mod._write_availability_entry(web_mod.AVAILABILITY_CACHE, "349422", legacy_entry)
 
         # Only Apple needs a new probe when migrating a fresh pre-split cache.
         fake.calls.clear()
@@ -2392,7 +2402,8 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         assert "Upstream 503 timeout" in stan_err["error"]
         assert "1" in stan_err["seasons"]
         assert d_err["winners"]["1"]["service"] == "STAN"
-        disk_after_err = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        disk_after_err = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert disk_after_err is not None
         stan_disk = next(row for row in disk_after_err["services"] if row["service"] == "STAN")
         assert stan_disk["status"] == "found"
         assert stan_disk["error"] == ""
@@ -2439,8 +2450,7 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         # A stale cache with a current signature rediscovers Apple's offers without repeating track calls.
         legacy_entry["probe_signature"] = converged["probe_signature"]
         legacy_entry["checked"] = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
-        web_mod.AVAILABILITY_CACHE.write_text(json.dumps({"349422": legacy_entry}), encoding="utf-8")
-        web_mod._invalidate_json_cache(web_mod.AVAILABILITY_CACHE)
+        web_mod._write_availability_entry(web_mod.AVAILABILITY_CACHE, "349422", legacy_entry)
 
         fake.calls.clear()
         r_leg_delta = await client.get("/api/series/349422/availability")
@@ -2450,7 +2460,8 @@ async def test_availability_partial_cache_convergence_and_legacy_cache_compatibi
         assert "catalogue.list_titles" in call_kinds
         assert "catalogue.list_tracks" not in call_kinds
         assert [args[0] for args, _ in fake.recorded("catalogue.search")] == ["ATVP"]
-        migrated = json.loads(web_mod.AVAILABILITY_CACHE.read_text(encoding="utf-8"))["349422"]
+        migrated = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+        assert migrated is not None
         assert set(migrated["service_signatures"]) == {"ATVP", "BINGE", "PMTP", "STAN"}
         assert all(row.get("probed_at") for row in migrated["services"])
 
@@ -2567,3 +2578,163 @@ def test_recomputed_winner_uses_refreshed_cached_match() -> None:
     view = availability.recompute_availability_view(rows, ladder=FOUR_K_LADDER, show=None, config={})
     assert view["winners"]["1"]["video"] == "2160p HEVC DV"
     assert evidence["matched_video"] == "old"
+
+
+async def test_availability_startup_migrates_legacy_json_and_serves_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod, fake, password, app = _setup_delta_app(tmp_path, monkeypatch)
+    # Seed a fresh entry, export it back as legacy availability_cache.json, wipe state.db, and restart.
+    async with TestClient(TestServer(app)) as client:
+        assert (
+            await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        ).status == 200
+        assert (await client.get("/api/series/349422/availability")).status == 200
+    saved = web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "349422")
+    assert saved is not None
+    web_mod.COORDINATOR.close_state_db()
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{tmp_path / 'state.db'}{suffix}")
+        if p.exists():
+            p.unlink()
+    legacy_path = tmp_path / "availability_cache.json"
+    legacy_path.write_text(json.dumps({"349422": saved, "99999": {"checked": "2026-01-01T00:00:00Z", "services": []}}))
+
+    fake.calls.clear()
+    app2 = web_mod.build_app(
+        engine=fake,
+        register_loops=False,
+        serve_cfg={"api_secret": "dl-secret-delta"},
+        enable_docs=False,
+        enable_dashboard=False,
+        serve_widevine=False,
+        serve_playready=False,
+    )
+    async with TestClient(TestServer(app2)) as client:
+        assert (
+            await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        ).status == 200
+        assert not legacy_path.exists()
+        assert (tmp_path / "availability_cache.json.migrated").is_file()
+        resp = await client.get("/api/series/349422/availability")
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["cached"] is True
+        assert _probe_call_count(fake) == 0
+        assert web_mod._read_availability_entry(web_mod.AVAILABILITY_CACHE, "99999") is not None
+
+
+async def test_availability_malformed_legacy_json_does_not_block_startup_and_stays_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bad_bytes = b'\xff\xfe{"349422": {"checked": "broken"'
+    (tmp_path / "availability_cache.json").write_bytes(bad_bytes)
+    web_mod, fake, password, app = _setup_delta_app(tmp_path, monkeypatch)
+
+    async with TestClient(TestServer(app)) as client:
+        assert (
+            await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        ).status == 200
+        # App starts cleanly; endpoint probes live and leaves malformed file intact without marking migrated.
+        resp = await client.get("/api/series/349422/availability")
+        assert resp.status == 200
+        assert (await resp.json())["cached"] is False
+    assert (tmp_path / "availability_cache.json").read_bytes() == bad_bytes
+    assert not (tmp_path / "availability_cache.json.migrated").exists()
+    assert not web_mod.COORDINATOR.state_db().is_migrated(web_mod.AVAILABILITY_STORE)
+
+
+async def test_availability_endpoint_rejects_overflow_and_zero_series_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web_mod, _fake, password, app = _setup_delta_app(tmp_path, monkeypatch)
+    with pytest.raises(web_mod.web.HTTPBadRequest):
+        web_mod._parse_positive_int_id("²", "series ID")
+    with pytest.raises(web_mod.web.HTTPBadRequest):
+        web_mod._parse_positive_int_id("١٢٣", "series ID")
+    async with TestClient(TestServer(app)) as client:
+        assert (
+            await client.post("/api/login", json={"password": password}, headers={"X-DownStream": "1"})
+        ).status == 200
+        assert (await client.get("/api/series/0/availability")).status == 400
+        assert (await client.get("/api/series/999999999999999999999999999999/availability")).status == 400
+        assert (await client.get(f"/api/series/{(1 << 63)}/availability")).status == 400
+
+
+def test_availability_single_row_update_preserves_other_rows_and_handles_concurrent_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import concurrent.futures
+
+    web_mod = _reload_web(tmp_path, monkeypatch)
+    coord = JobCoordinator(data_dir=tmp_path)
+    db = coord.state_db()
+    try:
+        untouched_ts = "2026-01-01T00:00:00+00:00"
+        web_mod._write_availability_entry(
+            coord,
+            "100",
+            {"checked": untouched_ts, "probe_signature": "keep-me", "services": []},
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        def worker(idx: int) -> dict[str, object]:
+            tag = f"SVC{idx}"
+            return web_mod._merge_availability_cache(
+                coord,
+                "349422",
+                probed_rows=[{"service": tag, "status": "found", "probed_at": now_iso, "seasons": {"1": {}}}],
+                kept_rows={},
+                current_tags=[f"SVC{i}" for i in range(6)],
+                service_signatures={f"SVC{i}": f"sig-{i}" for i in range(6)},
+                full_probe_signature="full-sig",
+                probe_started=1_000_000 + idx,
+                checked=now_iso,
+                membership_started=1_000_000,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(worker, range(6)))
+
+        with db.read() as conn:
+            row_100 = conn.execute(
+                "SELECT updated_at, payload_json FROM cache_entries WHERE store = ? AND key = ?",
+                (web_mod.AVAILABILITY_STORE, "100"),
+            ).fetchone()
+        assert row_100 is not None
+        assert row_100[0] == untouched_ts
+        assert json.loads(row_100[1])["probe_signature"] == "keep-me"
+
+        merged = web_mod._read_availability_entry(coord, "349422")
+        assert merged is not None
+        assert {row["service"] for row in merged["services"]} == {f"SVC{i}" for i in range(6)}
+        assert merged["probe_signature"] == "full-sig"
+
+        # Membership observations share StateDB._write_lock with writes, so a newer cache hit
+        # cannot interleave inside an active write and is strictly ordered before/after it.
+        entered = threading.Event()
+        release = threading.Event()
+        obs_done = threading.Event()
+
+        def hold_write() -> None:
+            with db.write():
+                entered.set()
+                release.wait(timeout=2.0)
+
+        def record_membership() -> None:
+            web_mod._record_availability_membership(coord, "349422", 2_000_000, ["SVC0"])
+            obs_done.set()
+
+        t_hold = threading.Thread(target=hold_write)
+        t_obs = threading.Thread(target=record_membership)
+        t_hold.start()
+        assert entered.wait(timeout=2.0)
+        t_obs.start()
+        assert not obs_done.wait(timeout=0.08)
+        release.set()
+        t_hold.join(timeout=2.0)
+        t_obs.join(timeout=2.0)
+        assert obs_done.is_set()
+        assert db.get_availability_membership(web_mod.AVAILABILITY_STORE, "349422") == (2_000_000, ["SVC0"])
+    finally:
+        coord.close_state_db()
