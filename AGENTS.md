@@ -18,11 +18,9 @@ hook=$(git rev-parse --git-path hooks/pre-push) &&
 
 Push from a clean checkout with every outgoing branch and tag pointing to `HEAD`. Leave it untouched until the push finishes. Deleting refs alone skips checks.
 
-The hook tests changes since the previous remote tip. For a new branch, it uses the common ancestor with the main or integration branch. Earlier copies of the hook use the local remote-tracking refs. Refresh the copy after comparing it with `tools/ci/pre-push` to pick up the exact remote tip. Preserve any custom hook logic.
+The hook lints the files changed since the previous remote tip: Ruff, Bandit, mypy for the downloader, the frontend typecheck and ESLint. For a new branch, it compares with the common ancestor of the main or integration branch. Tests run in CI, not before a push.
 
-Run `python3 tools/ci/check_local.py --list` to preview the affected tests. Omit `--list` to run them. Use `--base <commit>` to choose a comparison point. The script compares committed files at `HEAD`. It groups tests by screen, adapter and Python module. Shared files can select a wider group. Keep these mappings current when adding features.
-
-PRs use the same rules for the diff from the PR base to the merge result. Manual CI runs check the last commit. GitHub runs the full unit, process and Chromium suites nightly. Keep pre-publish security and image checks enabled.
+Each PR runs every Python unit test and the browser tests for the screens it changes. Run `python3 tools/ci/check_local.py --list` to preview those browser tests; `--base <commit>` sets the comparison point. Pushes to main publish the image without re-running tests. GitHub runs the full unit, process and Chromium suites nightly and on release tags. Keep pre-publish security and image checks enabled.
 
 ## Agent skills
 

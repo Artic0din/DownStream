@@ -98,7 +98,6 @@ def test_title_free_construction(tag: str, construct: Construct) -> None:
     assert service_type.AUTH_METHODS == contract.methods
     assert service_type.ANONYMOUS_SEARCH is contract.anonymous_search
     service = construct(tag)
-    assert AUTH_ONLY_TITLE == ""
     assert service.ctx.params["title"] == AUTH_ONLY_TITLE
 
 

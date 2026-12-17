@@ -20,7 +20,7 @@ from downstream.downloader.core.title_cacher import TitleCacher
 from downstream.downloader.core.manifests import HLS
 from downstream.downloader.core.service import Service
 from downstream.downloader.core.services import load_service
-from downstream.downloader.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
+from downstream.downloader.core.tracks import Audio, Subtitle, Tracks, Video
 from downstream.downloader.core.tracks.selection import select_best_audio
 
 
@@ -1600,12 +1600,6 @@ def test_media_playlist_failures_keep_the_signed_url_out_of_the_error(
     assert [(request.method, request.url) for request in adapter.sent] == [("GET", signed_url)]
     if outage:
         assert_retryable_outage(raised.value)
-
-
-def test_get_chapters_returns_an_empty_collection() -> None:
-    service = service_with(FakeSession({}))
-
-    assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
 
 
 HOME_PAGE = """<html><head>

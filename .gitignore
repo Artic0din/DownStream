@@ -19,7 +19,6 @@ frontend/dist/
 downstream/web/dist/
 
 # Local test & editor artifacts
-baseline/
 .DS_Store
 .env
 .env.*

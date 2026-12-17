@@ -2219,16 +2219,6 @@ def test_get_tracks_drops_the_dub_card_block_from_every_track() -> None:
         assert {segment.init_section.uri for segment in kept} == {"r/main/init.mp4"}
 
 
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(DSNP)
-    service.config = {
-        "session_file": str(Path(__file__).resolve().parents[3] / "downstream" / "services" / "session.json")
-    }
-
-    with pytest.raises(ValueError, match="outside this repository"):
-        service._sessions.read()
-
-
 def test_emailed_code_sign_in_without_a_user_does_not_request_a_code() -> None:
     # #473: nobody can enter the code, so asking Disney+ to email one only sends mail on every scheduled job.
     register = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"

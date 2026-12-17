@@ -1,10 +1,4 @@
-"""The core paths of #447, each at 390px and 1280px, written before the beta UI exists.
-
-Each is xfail(strict=True) until the issue that delivers it removes the mark: a pass before then fails the run.
-raises=NOT_BUILT_YET: an expect or a wait_until not met raises AssertionError, an action on a control not built yet
-Playwright's TimeoutError; anything else (a harness that breaks) errors out instead of hiding. Each test's first step
-is an expect the old UI cannot meet. test_beta_harness.py drives the server effects each one waits on through the API.
-"""
+"""The core paths of #447, each at 390px and 1280px."""
 
 import base64
 import re
@@ -18,7 +12,6 @@ from beta_harness import (
     HEADERS,
     JOB_PROMPT,
     MOVED_DOWNLOADS,
-    NOT_BUILT_YET,
     OVERWRITING,
     OVERWRITTEN,
     PASSWORD,
@@ -39,10 +32,6 @@ from beta_harness import (
     seed_history,
     wait_until,
 )
-
-
-def pending(issue: int, what: str):
-    return pytest.mark.xfail(strict=True, raises=NOT_BUILT_YET, reason=f"#{issue} delivers {what}")
 
 
 def nav(page: Page, name: str):
