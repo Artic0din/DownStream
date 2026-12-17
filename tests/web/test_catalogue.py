@@ -218,7 +218,8 @@ async def test_republish_while_pruning_does_not_leave_broken_artwork(db, tmp_pat
     assert key in cache.pending or path.exists()
 
 
-async def test_import_during_cold_read_wakes_sync(db, tmp_path):
+@pytest.mark.parametrize("live_stream", [False, True])
+async def test_import_during_cold_read_wakes_sync(db, tmp_path, live_stream):
     marker = 0
     started, release = threading.Event(), threading.Event()
 
@@ -232,7 +233,9 @@ async def test_import_during_cold_read_wakes_sync(db, tmp_path):
     try:
         assert await asyncio.to_thread(started.wait, 2)
         marker = 1
-        assert shelf.import_marker() == 0
+        if live_stream:
+            assert shelf.import_marker() == 0
+        assert shelf.wake.is_set() == live_stream
     finally:
         release.set()
         await reading
@@ -279,4 +282,8 @@ async def test_failed_schedule_keeps_custom_airing_but_refreshes_titles(db, tmp_
     monkeypatch.setattr(server, "broadcast_next", offline)
     monkeypatch.setattr(server, "sonarr_series", lambda: [{"tvdbId": 1, "title": "new", "nextAiring": "default"}])
     row = (await shelf.read(refresh=True))["series"][0]
+    assert (row["title"], row["nextAiring"]) == ("new", "custom")
+    db.close()
+    restored = catalogue.Shelf(db, "tv", lambda: "one", lambda: server._tv_catalogue(coord), artwork.Artwork(tmp_path))
+    row = (await restored.read(refresh=True))["series"][0]
     assert (row["title"], row["nextAiring"]) == ("new", "custom")
