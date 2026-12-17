@@ -981,7 +981,7 @@ export function SeriesOverviewView({
       </section>
 
       {health ? (
-        <div className="group" style={{ marginBottom: 14 }}>
+        <div className="group d24-mb-14">
           <div className="banner">
             <Glyph tone="bad" large icon="bang" />
             <div>
@@ -994,7 +994,7 @@ export function SeriesOverviewView({
       ) : null}
 
       {isUnmonitored ? (
-        <div className="group" style={{ marginBottom: 14 }}>
+        <div className="group d24-mb-14">
           <div className="banner">
             <Glyph tone="neutral" large icon="pause" />
             <div>
@@ -1055,7 +1055,7 @@ export function SeriesOverviewView({
       </div>
 
       {inlineError ? (
-        <p className="fnote bad" role="alert" style={{ marginBottom: 12 }}>
+        <p className="fnote bad d24-mb-12" role="alert">
           <Icon name="alert" />
           {inlineError}
         </p>
@@ -1403,7 +1403,7 @@ export function SeriesOverviewView({
               ) : null}
 
               {activeSelected.size === 0 ? (
-                <p className="quiet" style={{ marginTop: 12 }}>
+                <p className="quiet d24-mt-12">
                   No episodes selected.
                 </p>
               ) : null}

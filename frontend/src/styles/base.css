@@ -99,16 +99,11 @@ body { background: var(--bg); }
 .util-badge { position: absolute; top: -3px; right: -4px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--bad-fill);
   color: oklch(1 0 0); font: 700 11px/18px var(--font); text-align: center; }
 .util-dot { position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--warn-fill); }
-.mbar { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s3) var(--pad) 0 var(--pad-l); }
-.mbar .wordmark { width: 120px; margin: 0; }
-.mbar .acts { flex-wrap: nowrap; align-items: center; }
-.mbar .icon-btn .dot { position: absolute; top: -5px; left: 22px; } .mbar .icon-btn[aria-current] { background: var(--control-2-hover); }
 .swap { display: inline-grid; place-items: center; } .swap > * { grid-area: 1 / 1; } .swap.lbl > :not(.on) { visibility: hidden; }
 .sync .swap:not(.lbl) > * { opacity: 0; scale: 0.25; filter: blur(4px); transition: opacity 300ms var(--ease-out), scale 300ms var(--ease-out), filter 300ms var(--ease-out); }
 .sync .swap:not(.lbl) > .on { opacity: 1; scale: 1; filter: none; }
 .sync .swap > :not(.on) .spin { animation: none; }
 .btn.sync[aria-disabled="true"] { color: var(--label-2); }
-.side-foot { margin-top: auto; padding-top: var(--s4); display: grid; gap: var(--s2); }
 .group.ways { margin-top: var(--s7); }
 
 .btn { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 0 20px;
@@ -288,7 +283,6 @@ dialog[open]::backdrop { background: var(--scrim); }
   mask: url(/wordmark.svg) center / contain no-repeat; }
 @media (forced-colors: active) {
   .wordmark { background: CanvasText; }
-  .mbar [aria-current] { border: 3px double LinkText; }
   nav [aria-current] > span, [aria-pressed="true"], [aria-selected="true"], .seg label:has(:checked) { text-decoration: underline; }
   .switch::after { outline: 1px solid ButtonText; }
   progress.bar, progress.line { appearance: auto; -webkit-appearance: auto; }
@@ -296,7 +290,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 .steps { display: flex; justify-content: center; gap: 6px; }
 .steps i { width: 6px; height: 6px; border-radius: 3px; background: var(--label-3); }
 .steps i.on { width: 20px; background: var(--label); }
-.ok-line { display: inline-flex; align-items: center; gap: 6px; color: var(--ok); font: 600 var(--t-foot)/1.2 var(--font); }
 
 @container app (min-width: 701px) {
   .app > * { --side: 86px; --pad: var(--s7); --pad-l: calc(var(--side) + var(--pad)); --t-body: 0.9375rem; --t-sub: 0.875rem; font-size: var(--t-body); }
@@ -375,8 +368,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 @media (prefers-reduced-motion: reduce) { .bar.busy i { animation: none; width: 100%; opacity: 0.4; } }
 .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .tb-acts { display: flex; align-items: center; gap: var(--s3); }
-.jump { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; font: 600 var(--t-sub)/1 var(--font); color: var(--label-2); }
-.jump .ic { width: 16px; height: 16px; rotate: 90deg; stroke-width: 2.4; }
 .sec .n { margin-left: 3px; font-weight: 500; color: var(--label-2); } .sec .btn { align-self: center; } .sec h2:focus { outline: 0; } .sec > .sk { width: 120px; height: 20px; }
 .inline-err { display: flex; gap: var(--s2); align-items: flex-start; padding: var(--s3) var(--s4); color: var(--bad); font-size: var(--t-foot); }
 .inline-err .ic { width: 16px; height: 16px; margin-top: 1px; }
@@ -409,7 +400,6 @@ dialog[open]::backdrop { background: var(--scrim); }
 .titlebar.pg { flex-wrap: wrap; align-items: flex-end; } .titlebar.pg > h1 { flex: 1 1 auto; } .titlebar.pg > .tb-acts { margin-left: 0; flex-wrap: wrap; }
 @container app (min-width: 800px) { .navrow.narrow-only + .titlebar { padding-top: var(--s8); } }
 .callout { margin-bottom: var(--s5); } .callout:focus { outline: none; }
-.stale-host { width: 100%; max-width: var(--max); margin: var(--s4) auto 0; padding: 0 var(--pad); }
 .thumb { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-thumb); overflow: hidden; background: var(--surface-2); }
 .thumb img, .poster img { width: 100%; height: 100%; object-fit: cover; }
 .thumb::after, .poster::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--image-edge); pointer-events: none; }

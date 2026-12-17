@@ -854,7 +854,7 @@ function SeriesMatchPanelContent({
                   </label>
 
                   {needsSignIn ? (
-                    <div className="m31-line" style={{ marginTop: 12 }}>
+                    <div className="m31-line m31-mt-12">
                       <small className="m31-line-grow">
                         {`${svc(draft.service)} requires sign-in before checking matches.`}
                       </small>
@@ -927,7 +927,7 @@ function SeriesMatchPanelContent({
                         })}
                       </div>
                     ) : (
-                      <small style={{ marginTop: 8 }}>No search results found.</small>
+                      <small className="m31-mt-8">No search results found.</small>
                     )
                   ) : null}
                 </>
@@ -940,7 +940,7 @@ function SeriesMatchPanelContent({
                 waitingLabel="Checking match"
               />
 
-              <div className="m31-line" style={{ marginTop: 14 }}>
+              <div className="m31-line m31-mt-14">
                 <button
                   className="btn sm"
                   type="button"
@@ -1007,9 +1007,9 @@ function SeriesMatchPanelContent({
                   })}
                 </div>
               ) : (
-                <small style={{ marginTop: 8 }}>No seasons listed yet.</small>
+                <small className="m31-mt-8">No seasons listed yet.</small>
               )}
-              <div className="m31-line" style={{ marginTop: 14 }}>
+              <div className="m31-line m31-mt-14">
                 <button
                   className="btn sm"
                   type="button"
@@ -1085,8 +1085,8 @@ function SeriesMatchPanelContent({
           <>
             <div className="m31-card">
               <h3>Save this match?</h3>
-              <small style={{ marginTop: 6 }}>{saveSummary}</small>
-              {isHeld ? <p style={{ marginTop: 10 }}>New episodes will resume.</p> : null}
+              <small className="m31-mt-6">{saveSummary}</small>
+              {isHeld ? <p className="m31-mt-10">New episodes will resume.</p> : null}
               {saveError ? (
                 <div role="alert" ref={alertRef}>
                   {saveError}
@@ -1121,10 +1121,10 @@ function SeriesMatchPanelContent({
           <>
             <div className="m31-card">
               <h3>Keep saved numbering?</h3>
-              <small style={{ marginTop: 6 }}>
+              <small className="m31-mt-6">
                 {`Keep the saved season map for ${currentOrderLabel}. Any draft edits will be discarded.`}
               </small>
-              <p style={{ marginTop: 10 }}>New episodes will resume.</p>
+              <p className="m31-mt-10">New episodes will resume.</p>
               {saveError ? (
                 <div role="alert" ref={alertRef}>
                   {saveError}
@@ -1159,7 +1159,7 @@ function SeriesMatchPanelContent({
           <>
             <div className="m31-card">
               <h3>Discard unsaved changes?</h3>
-              <small style={{ marginTop: 6 }}>The saved match will stay unchanged.</small>
+              <small className="m31-mt-6">The saved match will stay unchanged.</small>
             </div>
             <footer className="m31-footer">
               <button
