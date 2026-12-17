@@ -1740,9 +1740,9 @@ def _csp_header() -> str:
     return (
         "default-src 'self'; "
         "script-src 'self'; "
-        "style-src 'self' 'unsafe-inline'; "
+        "style-src 'self'; "
         "style-src-elem 'self'; "
-        "style-src-attr 'unsafe-inline'; "
+        "style-src-attr 'none'; "
         "connect-src 'self'; "
         "img-src 'self' https: http:; "
         "frame-ancestors 'none'; "

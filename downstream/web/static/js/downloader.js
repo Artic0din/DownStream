@@ -24,10 +24,10 @@ function tools(root) {
   const row = (label, trail, cls = '') => `<div class="cell"><span>${label}</span><span class="trail ${cls}">${trail}</span></div>`;
   const job = j => {
     const [, name, code] = j.title.match(/^(.*?)\s+(S\d+E\d+)$/) || [, j.title, ''], on = j.status === 'downloading';
+    const prog = Math.max(0, Math.min(100, Number(j.progress) || 0));
     return `<div class="cell lead ujob"><span class="mono sm" aria-hidden="true">${esc(initials(j.service))}</span><div><div class="t clamp2">${esc(name)}</div>
-      ${on ? `<div class="bar" role="progressbar" aria-label="${esc(j.title)}" aria-valuenow="${j.progress}" aria-valuemin="0" aria-valuemax="100"
-        style="--p:${j.progress / 100}"><i></i></div>` : ''}
-      <div class="s">${code ? `<span class="num">${code}</span> · ` : ''}${esc(svc(j.service))} · ${on ? `<span class="num">${j.progress}%</span>` : 'Queued'}</div></div>
+      ${on ? `<progress class="bar" value="${prog}" max="100" aria-label="${esc(j.title)}" aria-valuenow="${Math.floor(prog)}" aria-valuemin="0" aria-valuemax="100"></progress>` : ''}
+      <div class="s">${code ? `<span class="num">${code}</span> · ` : ''}${esc(svc(j.service))} · ${on ? `<span class="num">${Math.floor(prog)}%</span>` : 'Queued'}</div></div>
       <button type="button" class="icon-btn" data-cancel="${esc(j.id)}" aria-label="Cancel ${esc(j.title)}">${ic('x')}</button></div>`;
   };
   // An action's row: its label, a note under it once it has answered, and its button

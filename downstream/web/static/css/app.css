@@ -61,6 +61,7 @@ body { background: var(--bg); }
 .ic { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .num { font-variant-numeric: tabular-nums; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.svg-sprite { position: absolute; width: 0; height: 0; }
 
 .material { background: var(--mat-bg, color-mix(in oklch, var(--elevated) 82%, transparent));
   -webkit-backdrop-filter: blur(28px) saturate(1.8); backdrop-filter: blur(28px) saturate(1.8); border: 1px solid transparent;
@@ -223,8 +224,12 @@ textarea.field { min-height: 120px; padding: 10px var(--s3); resize: vertical; f
 .stage .copy > :is(form, .acts) { margin-top: var(--s4); text-shadow: none; }
 .acts { display: flex; flex-wrap: wrap; gap: var(--s3); }
 
-.bar { position: relative; height: 4px; border-radius: 2px; margin-top: var(--s2); background: var(--control-2); overflow: hidden; }
-.bar i { position: absolute; inset: 0; border-radius: 2px; background: var(--label); transform-origin: left; scale: var(--p) 1; transition: scale 1s linear; }
+.bar { position: relative; display: block; width: 100%; height: 4px; border: 0; border-radius: 2px; margin-top: var(--s2); background: var(--control-2); overflow: hidden; }
+.bar i { position: absolute; inset: 0; border-radius: 2px; background: var(--label); }
+progress.bar { appearance: none; -webkit-appearance: none; }
+progress.bar::-webkit-progress-bar { background: transparent; border-radius: 2px; }
+progress.bar::-webkit-progress-value { background: var(--label); border-radius: 2px; transition: width 1s linear; }
+progress.bar::-moz-progress-bar { background: var(--label); border-radius: 2px; }
 .clamp2, .clamp3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .clamp3 { -webkit-line-clamp: 3; }
 .link { color: var(--label); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: from-font; }
 .act-code { display: grid; gap: var(--s2); }
@@ -273,6 +278,7 @@ dialog[open]::backdrop { background: var(--scrim); }
   .mbar [aria-current] { border: 3px double LinkText; }
   nav [aria-current] > span, [aria-pressed="true"], [aria-selected="true"], .seg label:has(:checked) { text-decoration: underline; }
   .switch::after { outline: 1px solid ButtonText; }
+  progress.bar, progress.line { appearance: auto; -webkit-appearance: auto; }
 }
 .steps { display: flex; justify-content: center; gap: 6px; }
 .steps i { width: 6px; height: 6px; border-radius: 3px; background: var(--label-3); }
@@ -318,7 +324,7 @@ dialog[open]::backdrop { background: var(--scrim); }
 @media (prefers-reduced-motion: reduce) {
   :root { --fade: 120ms linear both; }
   .sk { animation: none; }
-  .bar i { transition: none; }
+  .bar i, progress.bar::-webkit-progress-value { transition: none; }
   .sync .swap > * { scale: 1 !important; filter: none !important; }
   dialog, dialog[open], .sheet[open] { transition-property: opacity, overlay, display; transition-duration: 120ms; transition-timing-function: linear; }
   .sheet, .confirm { translate: none; scale: none; }

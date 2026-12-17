@@ -76,7 +76,8 @@ function approvalCard(a, c) {
 const FINISHING = { joining: c => c.parts ? `Joining ${c.parts} parts` : 'Joining', renaming: () => 'Renaming', importing: () => 'Importing' };
 function jobRow(c) {
   const L = c.live || {}, muxing = String(L.phase || '').startsWith('mux'), finishing = FINISHING[c.step]?.(c);
-  const raw = muxing ? c.mux && 100 * c.mux.done / c.mux.total : L.progress, p = raw == null ? raw : Math.min(100, Math.max(0, raw));
+  const raw = muxing ? c.mux && 100 * c.mux.done / c.mux.total : L.progress;
+  const num = raw == null || raw === '' ? NaN : Number(raw), p = Number.isFinite(num) ? Math.min(100, Math.max(0, num)) : null;
   const moving = !finishing && p != null;
   const stat = finishing ? [finishing] : muxing ? [c.mux ? `Muxing · ${gb(Math.min(c.mux.done, c.mux.total), 2)} of ${gb(c.mux.total, 2)} GB` : 'Muxing']
     : moving ? [[`${Math.floor(p)}%`, L.total_tracks ? `${L.completed_tracks} of ${L.total_tracks} tracks` : ''].filter(Boolean).join(' · '), L.speed] : [];
@@ -86,8 +87,9 @@ function jobRow(c) {
     ic('pause')}Pause Job</button><button class="btn sm" type="button" data-job-opts="${esc(c.batch)}" data-job-svc="${esc(c.service || '')}">Options</button>
     <button class="btn sm danger" type="button" data-job-stop="${esc(c.batch)}" aria-label="Stop Job, ${esc(c.series)}">${ic('stop', 'fill')}Stop Job</button></div>` : '';
   return `<div class="job" data-key="n:${esc(c.id)}">${thumb(c)}<div><div class="t">${esc(c.series)}${vo ? ` <span class="trk">${esc(vo)}</span>` : ''}</div>
-    <div class="s">${epLine(c.sxxeyy, c.title)}</div><div class="bar ${moving ? '' : 'busy'}" role="progressbar" aria-label="${esc(name(c))}" ${moving
-      ? `aria-valuenow="${Math.floor(p)}" aria-valuemin="0" aria-valuemax="100" style="--p:${p / 100}"` : ''}><i></i></div>
+    <div class="s">${epLine(c.sxxeyy, c.title)}</div>${moving
+      ? `<progress class="bar" value="${Math.max(0, Math.min(100, p))}" max="100" aria-label="${esc(name(c))}" aria-valuenow="${Math.floor(p)}" aria-valuemin="0" aria-valuemax="100"></progress>`
+      : `<div class="bar busy" role="progressbar" aria-label="${esc(name(c))}"><i></i></div>`}
     <div class="stat">${stat.map(x => `<span>${esc(x)}</span>`).join('')}</div>${trks ? `<div class="tracks">${trks}</div>` : ''}${batchActs}${note(`s:${c.id}`)}${
       c.batch ? `${note(`jp:${c.batch}`)}${note(`js:${c.batch}`)}` : ''}</div>
     ${finishing ? '<span></span>' : `<button class="icon-btn" type="button" data-stop="${esc(c.id)}" aria-label="Stop ${esc(name(c))}">${ic('stop', 'fill')}</button>`}</div>`;

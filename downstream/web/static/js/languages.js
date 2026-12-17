@@ -20,10 +20,12 @@ export function render(root) {
     : L.scan.running ? `<button class="btn" type="button" data-stop>${ic('stop', 'fill')}Stop</button>`
     : `<button class="btn" type="button" data-check>${ic('sync')}Check</button>`}</div>`;
   const never = () => !L.items.length && !L.checked && !L.scan.running;
-  const scan = () => `<div class="scan" role="status"><div class="scan-t"><span class="status"><span class="spin" aria-hidden="true"></span>Checking${
-    L.scan.series ? ` ${esc(L.scan.series)}` : ''}</span><span class="num quiet">${L.scan.done} of ${L.scan.total}</span></div><div class="bar"
-    role="progressbar" aria-label="Languages check" aria-valuenow="${L.scan.done}" aria-valuemin="0" aria-valuemax="${L.scan.total}"
-    style="--p:${L.scan.total ? L.scan.done / L.scan.total : 0}"><i></i></div></div>`;
+  const scan = () => {
+    const total = Math.max(0, Number(L.scan.total) || 0), done = Math.max(0, Number(L.scan.done) || 0);
+    return `<div class="scan" role="status"><div class="scan-t"><span class="status"><span class="spin" aria-hidden="true"></span>Checking${
+      L.scan.series ? ` ${esc(L.scan.series)}` : ''}</span><span class="num quiet">${done} of ${total}</span></div><progress class="bar"
+      value="${total ? Math.min(done, total) : 0}" max="${total || 1}" aria-label="Languages check" aria-valuenow="${done}" aria-valuemin="0" aria-valuemax="${total}"></progress></div>`;
+  };
   const line = () => note(err.poll) + (L.scan.running ? scan() : `${note(err.check)}${note(L.scan.errors && 'Not every series could be checked')}
     ${L.checked ? `<p class="quiet">${L.stopped ? 'Stopped' : 'Checked'} ${when(L.checked)}</p>` : ''}
     ${err.go ? `<div class="group callout" role="alert" tabindex="-1"><div class="banner">${glyph('bad lg', 'x')}<div><div class="t">${err.go.title}</div>

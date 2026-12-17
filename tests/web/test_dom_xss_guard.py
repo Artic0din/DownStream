@@ -11,8 +11,13 @@ from downstream.web import web
 ROOT = Path(__file__).resolve().parents[2]
 JS_DIR = ROOT / "downstream" / "web" / "static" / "js"
 FRONTEND_SRC = ROOT / "frontend" / "src"
+FRONTEND_INDEX = ROOT / "frontend" / "index.html"
 FORBIDDEN_SINKS = re.compile(r"\b(?:document\.write|eval\s*\(|new\s+Function\s*\()")
 FRONTEND_HTML_SINKS = re.compile(r"\b(?:dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML)\b")
+INLINE_STYLE_ATTR_RE = re.compile(
+    r"""(?:<[a-z](?:[^<>={}]|=(?!>)|=>|\{[^}]*\})*\sstyle\s*=\s*(?:["']|\{)|<style\b|setAttribute(?:NS)?\s*\([^)]*['"`]style['"`]|\.cssText\b)""",
+    re.IGNORECASE,
+)
 IMPORTMAP_RE = re.compile(r'<script[^>]*type=["\']importmap["\']', re.IGNORECASE)
 INLINE_SCRIPT_RE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 EXTERNAL_LINK_RE = re.compile(r'<a\b[^>]*\btarget="_blank"[^>]*>', re.DOTALL)
@@ -67,6 +72,24 @@ def test_no_eval_or_document_write_sinks():
     assert not violations, "Avoid unsafe DOM/eval sinks in browser scripts: " + ", ".join(violations)
 
 
+def test_no_inline_style_attributes_or_css_text_in_frontend():
+    violations: list[str] = []
+    targets = [FRONTEND_INDEX, *sorted(JS_DIR.glob("*.js")), *_frontend_script_files()]
+    for path in targets:
+        text = path.read_text(encoding="utf8")
+        rel = path.relative_to(ROOT).as_posix()
+        for match in INLINE_STYLE_ATTR_RE.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            violations.append(f"{rel}:{lineno} `{match.group(0).strip()}`")
+    assert not violations, "Inline style attributes and cssText violate style-src-attr 'none': " + ", ".join(violations)
+    # Guard self-checks: catch JSX arrow-prop style=, <style>, setAttributeNS, cssText; allow data-style=.
+    assert INLINE_STYLE_ATTR_RE.search("<button onClick={() => f()} style={{ color: 'red' }}>")
+    assert INLINE_STYLE_ATTR_RE.search("<style>body{}</style>")
+    assert INLINE_STYLE_ATTR_RE.search("el.setAttributeNS(null, 'style', 'color:red')")
+    assert INLINE_STYLE_ATTR_RE.search("el.style.cssText = 'color:red'")
+    assert not INLINE_STYLE_ATTR_RE.search('<div data-style="compact"></div>')
+
+
 def test_security_headers_enforce_strict_csp():
     csp = web.SECURITY_HEADERS.get("Content-Security-Policy", "")
     directives = _parse_csp(csp)
@@ -75,10 +98,11 @@ def test_security_headers_enforce_strict_csp():
     assert directives.get("script-src") == ["'self'"]
     assert "'unsafe-inline'" not in directives.get("script-src", [])
     assert "'unsafe-eval'" not in directives.get("script-src", [])
-    assert directives.get("style-src") and "'self'" in directives["style-src"]
+    assert directives.get("style-src") == ["'self'"]
+    assert "'unsafe-inline'" not in directives.get("style-src", [])
     assert "*" not in directives["style-src"]
     assert directives.get("style-src-elem") == ["'self'"]
-    assert directives.get("style-src-attr") == ["'unsafe-inline'"]
+    assert directives.get("style-src-attr") == ["'none'"]
     assert directives.get("connect-src") == ["'self'"]
     assert directives.get("img-src") and "'self'" in directives["img-src"]
     assert "https:" in directives["img-src"]
@@ -115,9 +139,10 @@ def test_index_response_enforces_strict_script_csp_without_inline_scripts():
     assert page_directives.get("script-src") == ["'self'"]
     assert "'unsafe-inline'" not in page_directives.get("script-src", [])
     assert "'unsafe-eval'" not in page_directives.get("script-src", [])
-    assert page_directives.get("style-src") and "'self'" in page_directives["style-src"]
+    assert page_directives.get("style-src") == ["'self'"]
+    assert "'unsafe-inline'" not in page_directives.get("style-src", [])
     assert page_directives.get("style-src-elem") == ["'self'"]
-    assert page_directives.get("style-src-attr") == ["'unsafe-inline'"]
+    assert page_directives.get("style-src-attr") == ["'none'"]
     assert page_directives.get("connect-src") == ["'self'"]
     assert page_directives.get("img-src") and "'self'" in page_directives["img-src"]
     assert "https:" in page_directives["img-src"]

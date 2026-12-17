@@ -49,9 +49,10 @@ export function render(root) {
     keep('acts', `${never() ? '' : sc.running ? `<button class="btn" type="button" data-stop ${sc.stopping ? 'disabled' : ''}>${ic('stop', 'fill')}Stop</button>`
       : `<button class="btn" type="button" data-check>${ic('sync')}Check</button>`}${U.items.length ? `<div class="selbar material" role="toolbar" aria-label="Selection">
       <span data-count role="status"></span><button class="btn primary" type="button" data-get>${ic('down')}Download</button></div>` : ''}`);
+    const scTotal = Math.max(0, Number(sc.total) || 0), scDone = Math.max(0, Number(sc.done) || 0);
     keep('scan', sc.running ? `<div class="scan" role="status"><div class="scan-t">${spin(sc.stopping ? 'Stopping' : `Checking ${esc(sc.series)}`)}
-      <span class="num quiet">${sc.done} of ${sc.total}</span></div><div class="bar" role="progressbar" aria-label="Upgrades check" aria-valuenow="${sc.done}"
-      aria-valuemin="0" aria-valuemax="${sc.total}" style="--p:${sc.total ? sc.done / sc.total : 0}"><i></i></div></div>`
+      <span class="num quiet">${scDone} of ${scTotal}</span></div><progress class="bar" value="${scTotal ? Math.min(scDone, scTotal) : 0}" max="${scTotal || 1}" aria-label="Upgrades check" aria-valuenow="${scDone}"
+      aria-valuemin="0" aria-valuemax="${scTotal}"></progress></div>`
       : `${err ? `<p class="fnote bad stamp">${ic('alert')}${esc(err)}</p>` : ''}${partial
         ? `<p class="fnote bad stamp">${ic('alert')}Some episodes couldn’t be checked.</p>` : ''}
       ${U.checked ? `<p class="quiet stamp">${U.stopped ? 'Stopped' : 'Checked'} ${when(U.checked)}</p>` : ''}`);
