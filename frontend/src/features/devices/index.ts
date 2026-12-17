@@ -1,1 +1,1 @@
-export { DevicesScreen } from './DevicesStub';
+export { DevicesScreen } from './DevicesScreen';

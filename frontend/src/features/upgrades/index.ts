@@ -1,1 +1,1 @@
-export { UpgradesScreen } from './UpgradesStub';
+export { UpgradesScreen } from './UpgradesScreen';

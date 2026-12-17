@@ -1,1 +1,1 @@
-export { LanguagesScreen } from './LanguagesStub';
+export { LanguagesScreen } from './LanguagesScreen';

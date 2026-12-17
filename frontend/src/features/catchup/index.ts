@@ -1,1 +1,1 @@
-export { CatchUpScreen } from './CatchUpStub';
+export { CatchUpScreen } from './CatchUpScreen';

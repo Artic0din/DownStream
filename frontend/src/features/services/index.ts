@@ -1,1 +1,1 @@
-export { ServicesScreen, type ServicesScreenProps } from './ServicesStub';
+export { ServicesScreen, type ServicesScreenProps } from './ServicesScreen';
