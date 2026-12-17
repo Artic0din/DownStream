@@ -3,7 +3,7 @@
 import pytest
 from playwright.sync_api import expect
 
-from beta_harness import FILM, configured, series, with_radarr
+from beta_harness import FILM, configured, series, vite_asset, with_radarr
 
 
 def assert_logos_fit(page, selector):
@@ -25,6 +25,23 @@ def assert_logos_fit(page, selector):
 def assert_no_sideways_scroll(page):
     for selector in ("html", ".scroll"):
         assert page.locator(selector).evaluate("el => el.scrollWidth - el.clientWidth") == 0
+
+
+def test_library_preloads_the_other_tab_without_fetching_its_data(downstream, tmp_path, page):
+    server = downstream(with_radarr(tmp_path), sweep=False)
+    server.sonarr.radarr = [FILM]
+    server.log_in(page)
+    requests = []
+    page.on("request", lambda req: requests.append(req.url))
+    script = server.url + vite_asset("movies.js")
+    with page.expect_response(script, timeout=5000) as preloaded:
+        page.goto(f"{server.url}/#/series")
+    assert preloaded.value.ok
+    expect(page.get_by_role("searchbox", name="Filter TV Shows")).to_be_visible()
+    assert server.url + "/api/movies" not in requests
+    page.get_by_role("button", name="Movies", exact=True).click()
+    expect(page.get_by_role("link", name=FILM["title"])).to_be_visible()
+    assert requests.count(script) == 1
 
 
 @pytest.mark.parametrize("width", [320, 390, 670, 761, 1280])
