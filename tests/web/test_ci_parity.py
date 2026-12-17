@@ -146,14 +146,31 @@ def test_run_uses_ci_python_when_the_host_prefers_another_minor(tmp_path, monkey
 
 def test_check_local_script_imports_ci_python_without_the_package():
     """pre-push and CircleCI run this file as a script, so tools.ci is not on sys.path."""
-    result = subprocess.run(
-        [sys.executable, "tools/ci/check_local.py", "--list"],
+    # -S skips the installed project, so this is the script path pre-push uses.
+    listed = subprocess.run(
+        [sys.executable, "-S", "tools/ci/check_local.py", "--list"],
         cwd=ROOT,
         capture_output=True,
         text=True,
     )
-    assert result.returncode == 0, result.stderr
-    assert "ModuleNotFoundError" not in result.stderr
+    assert listed.returncode == 0, listed.stderr
+    probe = (
+        "import check_local\n"
+        "try:\n"
+        "    import tools.ci.constants\n"
+        "except ModuleNotFoundError:\n"
+        "    print(check_local.CI_PYTHON)\n"
+        "else:\n"
+        "    raise SystemExit('package import succeeded')\n"
+    )
+    script_mode = subprocess.run(
+        [sys.executable, "-S", "-c", probe],
+        cwd=ROOT / "tools" / "ci",
+        capture_output=True,
+        text=True,
+    )
+    assert script_mode.returncode == 0, script_mode.stderr
+    assert script_mode.stdout.strip() == check_local.CI_PYTHON
 
 
 def test_a_push_only_lints_the_changed_files(monkeypatch):
