@@ -22,9 +22,10 @@ export function render(root) {
   const never = () => !L.items.length && !L.checked && !L.scan.running;
   const scan = () => {
     const total = Math.max(0, Number(L.scan.total) || 0), done = Math.max(0, Number(L.scan.done) || 0);
+    const max = total || 1, val = total ? Math.min(done, total) : 0;
     return `<div class="scan" role="status"><div class="scan-t"><span class="status"><span class="spin" aria-hidden="true"></span>Checking${
       L.scan.series ? ` ${esc(L.scan.series)}` : ''}</span><span class="num quiet">${done} of ${total}</span></div><progress class="bar"
-      value="${total ? Math.min(done, total) : 0}" max="${total || 1}" aria-label="Languages check" aria-valuenow="${done}" aria-valuemin="0" aria-valuemax="${total}"></progress></div>`;
+      value="${val}" max="${max}" aria-label="Languages check" aria-valuenow="${val}" aria-valuemin="0" aria-valuemax="${max}"></progress></div>`;
   };
   const line = () => note(err.poll) + (L.scan.running ? scan() : `${note(err.check)}${note(L.scan.errors && 'Not every series could be checked')}
     ${L.checked ? `<p class="quiet">${L.stopped ? 'Stopped' : 'Checked'} ${when(L.checked)}</p>` : ''}

@@ -15,7 +15,7 @@ FRONTEND_INDEX = ROOT / "frontend" / "index.html"
 FORBIDDEN_SINKS = re.compile(r"\b(?:document\.write|eval\s*\(|new\s+Function\s*\()")
 FRONTEND_HTML_SINKS = re.compile(r"\b(?:dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML)\b")
 INLINE_STYLE_ATTR_RE = re.compile(
-    r"""(?:<[a-z](?:[^<>={}]|=(?!>)|=>|\{[^}]*\})*\sstyle\s*=\s*(?:["']|\{)|<style\b|setAttribute(?:NS)?\s*\([^)]*['"`]style['"`]|\.cssText\b)""",
+    r"""(?:<[a-z](?:[^<>={}]|=(?!>)|=>|\{[^}]*\})*\sstyle\s*=\s*(?:["']|\{|[^\s>"'=]+)|<style\b|setAttribute(?:NS)?\s*\([^)]*['"`]style['"`]|\.cssText\b)""",
     re.IGNORECASE,
 )
 IMPORTMAP_RE = re.compile(r'<script[^>]*type=["\']importmap["\']', re.IGNORECASE)
@@ -82,8 +82,9 @@ def test_no_inline_style_attributes_or_css_text_in_frontend():
             lineno = text.count("\n", 0, match.start()) + 1
             violations.append(f"{rel}:{lineno} `{match.group(0).strip()}`")
     assert not violations, "Inline style attributes and cssText violate style-src-attr 'none': " + ", ".join(violations)
-    # Guard self-checks: catch JSX arrow-prop style=, <style>, setAttributeNS, cssText; allow data-style=.
+    # Guard self-checks: catch JSX arrow-prop style=, unquoted style=, <style>, setAttributeNS, cssText; allow data-style=.
     assert INLINE_STYLE_ATTR_RE.search("<button onClick={() => f()} style={{ color: 'red' }}>")
+    assert INLINE_STYLE_ATTR_RE.search("<div style=color:red>")
     assert INLINE_STYLE_ATTR_RE.search("<style>body{}</style>")
     assert INLINE_STYLE_ATTR_RE.search("el.setAttributeNS(null, 'style', 'color:red')")
     assert INLINE_STYLE_ATTR_RE.search("el.style.cssText = 'color:red'")

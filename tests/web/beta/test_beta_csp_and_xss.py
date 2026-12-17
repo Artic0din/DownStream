@@ -10,9 +10,23 @@ from beta_harness import (
     configured,
     on_screen,
     seed_downloads,
+    wait_until,
 )
 
 SKIPPED_TRANSITION = "Transition was skipped. New ViewTransition started"
+PUSH_ENDPOINT = "https://push.example/csp-check"
+FAKE_PUSH_SCRIPT = (
+    """(() => {
+  let sub = null, perm = 'default';
+  const made = endpoint => ({ endpoint, toJSON: () => ({ endpoint, keys: { p256dh: 'k', auth: 'a' } }),
+    unsubscribe: async () => { sub = null; return true; } });
+  PushManager.prototype.getSubscription = async function () { return sub; };
+  PushManager.prototype.subscribe = async function () { return sub = made('%s'); };
+  Object.defineProperty(Notification, 'permission', { configurable: true, get: () => perm });
+  Notification.requestPermission = async () => perm = 'granted';
+})()"""
+    % PUSH_ENDPOINT
+)
 
 
 def _install_csp_collector(page: Page) -> list[str]:
@@ -43,6 +57,7 @@ def _install_csp_collector(page: Page) -> list[str]:
 
 def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstream, tmp_path, page: Page):
     page_errors = _install_csp_collector(page)
+    page.add_init_script(FAKE_PUSH_SCRIPT)
     art_url = "http://art.test/fanart.svg"
     page.route(
         art_url,
@@ -110,6 +125,15 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
     ):
         page.goto(f"{server.url}/#/{route}")
         expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+
+    # Exercise PushManager registration flow under strict CSP.
+    page.goto(f"{server.url}/#/settings/notifications")
+    expect(page.get_by_role("heading", name="Notifications", exact=True)).to_be_visible()
+    push_switch = page.get_by_role("region", name="This Device").get_by_role("switch", name="Notifications")
+    expect(push_switch).not_to_be_checked()
+    push_switch.click()
+    expect(push_switch).to_be_checked()
+    wait_until(lambda: [s["endpoint"] for s in server.web.sonarr_sync.PUSH.subscriptions()] == [PUSH_ENDPOINT])
 
     # Exercise CSSOM drag gesture (drag.js element.style.* is allowed by style-src-attr 'none').
     page.set_viewport_size({"width": 390, "height": 844})
