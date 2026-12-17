@@ -92,7 +92,8 @@ jobs:
   lint-and-security:
     executor: ubuntu
     steps:
-      - checkout
+      - checkout:
+          method: full
       - ci-mode
       - setup:
           groups: --group dev --group test
