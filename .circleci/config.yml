@@ -2,6 +2,7 @@ version: 2.1
 
 # Modes, picked per job from the trigger: pr (any branch but main), main, tag (v*), nightly (scheduled).
 # A job with nothing to do in its mode halts, which CircleCI counts as a pass.
+# Caches are keyed by branch; a branch may restore main's cache, but main never restores a branch's.
 
 executors:
   ubuntu:
@@ -18,7 +19,7 @@ commands:
       - run:
           name: Pick the CI mode
           command: |
-            if [ "$TRIGGER_TYPE" = schedule ]; then mode=nightly
+            if [ "$TRIGGER_TYPE" = schedule ] || [ "$TRIGGER_TYPE" = scheduled_pipeline ]; then mode=nightly
             elif [ -n "${CIRCLE_TAG:-}" ]; then mode=tag
             elif [ "${CIRCLE_BRANCH:-}" = main ]; then mode=main
             else mode=pr
@@ -47,8 +48,8 @@ commands:
     steps:
       - restore_cache:
           keys:
-            - toolchain-v1-{{ arch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
-            - toolchain-v1-{{ arch }}-
+            - toolchain-v2-{{ arch }}-{{ .Branch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
+            - toolchain-v2-{{ arch }}-main-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
       - run:
           name: Install the pinned uv, Node and pnpm, then sync the workspace
           command: |
@@ -66,7 +67,7 @@ commands:
             uv sync --locked --python 3.13 << parameters.groups >>
             pnpm --dir frontend install --frozen-lockfile
       - save_cache:
-          key: toolchain-v1-{{ arch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
+          key: toolchain-v2-{{ arch }}-{{ .Branch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
           paths:
             - ~/.cache/uv
             - ~/.local/share/uv/python
