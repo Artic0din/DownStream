@@ -1,0 +1,331 @@
+version: 2.1
+
+# Modes, picked per job from the trigger: pr (any branch but main, or a manual run), main, tag (v*).
+# A job with nothing to do in its mode halts, which CircleCI counts as a pass.
+# Caches are keyed by branch; a branch may restore main's cache, but main never restores a branch's.
+
+executors:
+  ubuntu:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
+    environment:
+      UV_NO_SYNC: "1"
+      TRIGGER_TYPE: << pipeline.trigger.type >>
+
+commands:
+  ci-mode:
+    steps:
+      - run:
+          name: Pick the CI mode
+          command: |
+            if [ -n "${CIRCLE_TAG:-}" ]; then mode=tag
+            elif [ "${CIRCLE_BRANCH:-}" = main ] && [ "$TRIGGER_TYPE" != api ]; then mode=main
+            else mode=pr
+            fi
+            echo "export CI_MODE=$mode" >> "$BASH_ENV"
+            echo "CI mode: $mode (trigger: $TRIGGER_TYPE)"
+
+  halt-unless:
+    parameters:
+      condition:
+        type: string
+    steps:
+      - run:
+          name: Halt when this job has nothing to do
+          command: |
+            if ! ( << parameters.condition >> ); then
+              echo "Nothing to do in mode $CI_MODE"
+              circleci-agent step halt
+            fi
+
+  setup:
+    parameters:
+      groups:
+        type: string
+        default: --group test
+      cache:
+        type: string
+        default: test
+    steps:
+      - restore_cache:
+          keys:
+            - toolchain-v3-<< parameters.cache >>-node26.14.0-{{ arch }}-{{ .Branch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
+            - toolchain-v3-<< parameters.cache >>-node26.14.0-{{ arch }}-main-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
+      - run:
+          name: Install the pinned uv, Node and pnpm, then sync the workspace
+          command: |
+            set -euo pipefail
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL https://astral.sh/uv/0.13.12/install.sh | env UV_NO_MODIFY_PATH=1 sh
+            if [ ! -x "$HOME/.local/node/bin/node" ]; then
+              curl -fsSL https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-x64.tar.xz | tar -xJ -C "$HOME/.local"
+              rm -rf "$HOME/.local/node"
+              mv "$HOME/.local/node-v26.14.0-linux-x64" "$HOME/.local/node"
+            fi
+            export PATH="$HOME/.local/bin:$HOME/.local/node/bin:$PATH"
+            echo 'export PATH="$HOME/.local/bin:$HOME/.local/node/bin:$PATH"' >> "$BASH_ENV"
+            npm install -g --silent pnpm@12.29.0
+            uv sync --locked --python 3.13 << parameters.groups >>
+            pnpm --dir frontend install --frozen-lockfile
+      - save_cache:
+          key: toolchain-v3-<< parameters.cache >>-node26.14.0-{{ arch }}-{{ .Branch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
+          paths:
+            - ~/.cache/uv
+            - ~/.local/share/uv/python
+            - ~/.local/share/pnpm/store
+            - ~/.local/node
+
+  build-image:
+    steps:
+      - run:
+          name: Build unified linux/amd64 image
+          command: |
+            DOCKER_BUILDKIT=1 docker build \
+              --platform linux/amd64 \
+              --pull \
+              --build-arg "SOURCE_REVISION=${CIRCLE_SHA1}" \
+              -t downstream-ci:smoke \
+              .
+      - run:
+          name: Audit layers and smoke-test container under --user 1026:100
+          command: python3 tools/ci/verify_container_runtime.py downstream-ci:smoke --user 1026:100
+
+jobs:
+  lint-and-security:
+    executor: ubuntu
+    steps:
+      - checkout:
+          method: full
+      - ci-mode
+      - setup:
+          groups: --group dev --group test
+          cache: dev-test
+      - run:
+          name: Frontend typecheck, lint, test, and build
+          command: pnpm --dir frontend run check
+      - run:
+          name: Ruff check
+          command: uv run ruff check conftest.py hatch_build.py downstream tests tools
+      - run:
+          name: Ruff format check
+          command: uv run ruff format --check --exclude "*.md" conftest.py hatch_build.py downstream tests tools
+      - run:
+          name: Mypy
+          command: uv run mypy downstream/downloader
+      - run:
+          name: Bandit
+          command: uv run bandit -q -c pyproject.toml -r conftest.py hatch_build.py downstream tools --exclude '*/tests/*' --severity-level medium --confidence-level medium
+      - run:
+          name: Zero-residue identifier check
+          command: uv run python tools/ci/check_zero_residue.py
+      - run:
+          name: Browser tests for changed screens
+          command: |
+            mkdir -p /tmp/ci
+            export GITHUB_OUTPUT=/tmp/ci/outputs
+            : > "$GITHUB_OUTPUT"
+            if [ "$CI_MODE" = pr ]; then
+              git fetch --quiet origin main
+              python3 tools/ci/check_local.py --github --base "$(git merge-base origin/main HEAD)"
+            fi
+            cat "$GITHUB_OUTPUT"
+      - run:
+          name: Build wheel and verify manifest + read-only runtime
+          command: |
+            if [ "$CI_MODE" = pr ] && ! grep -qx 'wheel=true' /tmp/ci/outputs; then
+              echo "No wheel changes"
+              exit 0
+            fi
+            rm -rf dist
+            uv build --wheel
+            uv run python tools/ci/check_wheel_manifest.py
+            uv run python tools/ci/verify_wheel_runtime.py
+      - run:
+          name: Route authorization and backup secret redaction
+          environment:
+            TZ: Australia/Melbourne
+          command: |
+            if [ "$CI_MODE" = main ] || [ "$CI_MODE" = tag ]; then
+              uv run pytest -c pyproject.toml tests/test_unified_route_auth_matrix.py tests/test_backup_secret_redaction.py -q
+            fi
+      - run:
+          name: Gitleaks (8.30.1)
+          command: |
+            curl -fsSLo /tmp/gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+            echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tgz" | sha256sum -c -
+            tar xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+            /tmp/gitleaks detect --source . --log-opts="HEAD" --redact --no-banner
+      - persist_to_workspace:
+          root: /tmp/ci
+          paths:
+            - outputs
+
+  test-unit:
+    executor: ubuntu
+    steps:
+      - ci-mode
+      - halt-unless:
+          condition: '[ "$CI_MODE" != main ]'
+      - checkout
+      - setup
+      - run:
+          name: Build frontend
+          command: pnpm --dir frontend run build
+      - run:
+          name: Install FFmpeg and verify tzdata
+          command: |
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg tzdata
+            ffprobe -version | head -1
+            uv run python -c 'from zoneinfo import ZoneInfo; ZoneInfo("Australia/Melbourne")'
+      - run:
+          name: Unit tests
+          environment:
+            TZ: Australia/Melbourne
+          command: |
+            uv run pytest -c pyproject.toml -n auto --dist loadfile \
+              tests/downloader tests/web tests/services \
+              --ignore=tests/web/beta \
+              -m "not live and not slow and not process" -q
+      - run:
+          name: Unified server, route authorization, secret redaction, and container packaging tests
+          environment:
+            TZ: Australia/Melbourne
+          command: |
+            uv run pytest -c pyproject.toml -q \
+              tests/test_unified_in_process_runtime.py tests/test_container_packaging.py \
+              tests/test_unified_route_auth_matrix.py tests/test_backup_secret_redaction.py
+      - run:
+          name: Offline process tests
+          environment:
+            TZ: Australia/Melbourne
+          command: uv run pytest -c pyproject.toml tests/downloader -m "process" -q
+
+  test-playwright:
+    executor: ubuntu
+    steps:
+      - ci-mode
+      - halt-unless:
+          condition: '[ "$CI_MODE" = tag ]'
+      - checkout
+      - setup
+      - run:
+          name: Build frontend
+          command: pnpm --dir frontend run build
+      - run:
+          name: Install Chromium for Playwright and verify tzdata
+          command: |
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tzdata
+            uv run python -c 'from zoneinfo import ZoneInfo; ZoneInfo("Australia/Melbourne")'
+            uv run --group test playwright install --with-deps chromium
+      - run:
+          name: Beta UI Playwright tests
+          environment:
+            TZ: Australia/Melbourne
+          command: |
+            uv run pytest -c pyproject.toml -p no:asyncio -p no:aiohttp \
+              -n 2 --dist loadfile \
+              -o "pythonpath=. tests/web/beta" \
+              tests/web/beta -q
+
+  docker-build-and-smoke:
+    executor: ubuntu
+    steps:
+      - attach_workspace:
+          at: /tmp/ci
+      - ci-mode
+      - halt-unless:
+          condition: 'grep -qx "image=true" /tmp/ci/outputs'
+      - checkout
+      - build-image
+
+  docker-publish:
+    executor: ubuntu
+    environment:
+      IMAGE_OWNER: << pipeline.git.repo_owner >>
+    steps:
+      - ci-mode
+      - halt-unless:
+          condition: '[ "$CI_MODE" = main ] || [ "$CI_MODE" = tag ]'
+      - checkout
+      - run:
+          name: Validate release tag version (>= v1.0.0)
+          command: |
+            [ "$CI_MODE" = tag ] || exit 0
+            semver_re='^v[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+            if ! [[ "${CIRCLE_TAG}" =~ ${semver_re} ]]; then
+              echo "Refusing to publish tag ${CIRCLE_TAG}: must be OCI-valid SemVer >= v1.0.0 (e.g. v1.6.0)" >&2
+              exit 1
+            fi
+      - build-image
+      - run:
+          name: Log in to GHCR
+          command: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$IMAGE_OWNER" --password-stdin
+      - run:
+          name: Push smoke-tested image and promote exact digest
+          command: |
+            set -euo pipefail
+            owner="$(echo "$IMAGE_OWNER" | tr '[:upper:]' '[:lower:]')"
+            image="ghcr.io/${owner}/downstream"
+            sha_tag="${image}:sha-${CIRCLE_SHA1}"
+
+            # Push the exact local image verified by verify_container_runtime.py (no rebuild).
+            docker tag downstream-ci:smoke "${sha_tag}"
+            docker push "${sha_tag}"
+
+            expected_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${sha_tag}")"
+            test -n "${expected_digest}"
+            digest_ref="${image}@${expected_digest}"
+
+            promoted=()
+            create_args=(--prefer-index=false)
+            if [ "$CI_MODE" = main ]; then
+              create_args+=(--tag "${image}:latest")
+              promoted+=("${image}:latest")
+            else
+              version="${CIRCLE_TAG#v}"
+              create_args+=(--tag "${image}:${version}")
+              promoted+=("${image}:${version}")
+              if [[ "${version}" != *-* ]]; then
+                create_args+=(--tag "${image}:latest")
+                promoted+=("${image}:latest")
+              fi
+            fi
+
+            docker buildx imagetools create "${create_args[@]}" "${digest_ref}"
+            for tag in "${promoted[@]}"; do
+              actual_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${tag}")"
+              if [ "${actual_digest}" != "${expected_digest}" ]; then
+                echo "Digest mismatch for ${tag}: expected ${expected_digest}, got ${actual_digest}" >&2
+                exit 1
+              fi
+            done
+
+            echo "Published ${digest_ref} (${sha_tag}; promoted: ${promoted[*]})"
+
+workflows:
+  ci:
+    jobs:
+      - lint-and-security:
+          filters: &all
+            tags:
+              only: /^v.*/
+      - test-unit:
+          filters: *all
+      - test-playwright:
+          requires: [lint-and-security]
+          filters: *all
+      - docker-build-and-smoke:
+          requires: [lint-and-security]
+          filters: *all
+      - docker-publish:
+          requires: [lint-and-security, test-unit, test-playwright]
+          context: downstream-ghcr
+          serial-group: << pipeline.project.slug >>/ghcr-publish
+          filters:
+            branches:
+              only: main
+            tags:
+              only: /^v.*/

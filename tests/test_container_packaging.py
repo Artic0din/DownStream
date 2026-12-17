@@ -259,24 +259,25 @@ def test_dev_scripts_reference_current_paths_and_keep_offline_mode_offline() -> 
         assert "--offline" in text
 
 
-def test_ci_pr_docker_job_has_read_only_permissions() -> None:
-    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    smoke_job = ci["jobs"]["docker-build-and-smoke"]
-    assert smoke_job["permissions"] == {"contents": "read"}
-    publish_job = ci["jobs"]["docker-publish"]
-    assert publish_job["permissions"] == {"contents": "read", "packages": "write"}
-    assert publish_job["concurrency"] == {
-        "group": "ghcr-publish",
-        "cancel-in-progress": False,
-        "queue": "max",
-    }
-    assert "github.event_name == 'push'" in publish_job["if"]
-    for job_name, job in (("docker-build-and-smoke", smoke_job), ("docker-publish", publish_job)):
-        checkout = next((s for s in job["steps"] if "actions/checkout" in str(s.get("uses", ""))), None)
-        assert checkout is not None, f"{job_name} missing checkout step"
-        assert (checkout.get("with") or {}).get("persist-credentials") is False, (
-            f"{job_name} checkout must set persist-credentials: false"
-        )
+def test_ci_only_the_publish_job_touches_the_registry_token() -> None:
+    ci = yaml.safe_load((ROOT / ".circleci" / "config.yml").read_text(encoding="utf-8"))
+    jobs = ci["jobs"]
+    publish_steps = json.dumps(jobs["docker-publish"]["steps"])
+    assert "GHCR_TOKEN" in publish_steps
+    assert "--password-stdin" in publish_steps
+    for name, job in jobs.items():
+        if name != "docker-publish":
+            assert "GHCR_TOKEN" not in json.dumps(job), f"{name} must not read the registry token"
+
+    workflow = ci["workflows"]["ci"]
+    entries = {name: opts for job in workflow["jobs"] for name, opts in job.items()}
+    publish = entries["docker-publish"]
+    assert publish["context"] == "downstream-ghcr"
+    assert all("context" not in opts for name, opts in entries.items() if name != "docker-publish")
+    assert publish["serial-group"].endswith("/ghcr-publish")
+    assert publish["requires"] == ["lint-and-security", "test-unit", "test-playwright"]
+    assert publish["filters"]["branches"] == {"only": "main"}
+    assert publish["filters"]["tags"] == {"only": "/^v.*/"}
 
 
 def test_private_ip_regex_controls() -> None:
