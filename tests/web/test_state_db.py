@@ -1337,3 +1337,172 @@ def test_schema_v3_upgrades_to_v4_with_movies_state_and_cache_token(tmp_path: Pa
             assert not bad_db.is_migrated(state_db.MOVIES_STORE)
         finally:
             bad_db.close()
+
+
+def test_schema_v4_upgrades_to_v5_inbox_lifo_migration_and_indexed_counts(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE schema_migrations (
+            store TEXT PRIMARY KEY NOT NULL,
+            source_path TEXT NOT NULL,
+            migrated_at TEXT NOT NULL,
+            row_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE store_revisions (
+            store TEXT PRIMARY KEY NOT NULL,
+            rev INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE cache_entries (
+            store TEXT NOT NULL,
+            key TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (store, key)
+        );
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY NOT NULL,
+            rev INTEGER NOT NULL DEFAULT 1,
+            started TEXT NOT NULL DEFAULT '',
+            ended TEXT,
+            outcome TEXT,
+            series TEXT NOT NULL DEFAULT '',
+            tvdb_id INTEGER,
+            sxxeyy TEXT NOT NULL DEFAULT '',
+            episode_id INTEGER,
+            instance TEXT NOT NULL DEFAULT '',
+            service TEXT NOT NULL DEFAULT '',
+            backend TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            batch TEXT NOT NULL DEFAULT '',
+            child_id TEXT NOT NULL DEFAULT '',
+            job_id TEXT NOT NULL DEFAULT '',
+            has_unconfirmed_job INTEGER NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE movies_state (
+            tmdb_id TEXT PRIMARY KEY NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        PRAGMA user_version = 4;
+        """
+    )
+    conn.close()
+
+    # Tied timestamps in inbox.json must preserve exact LIFO list order (index 0 first) after migration.
+    tied = "2026-11-10T12:00:00+00:00"
+    legacy_path = tmp_path / "inbox.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "read_at": None,
+                "items": [
+                    {"id": "newest-tie", "at": tied, "level": "warning", "title": "First", "message": "m1"},
+                    {
+                        "id": "older-tie",
+                        "at": tied,
+                        "level": "warning",
+                        "title": "Second",
+                        "message": "m2",
+                        "action": {"kind": "confirm-audio", "id": "audio:1"},
+                    },
+                    {
+                        "id": "answered-audio",
+                        "at": "2026-11-10T11:00:00+00:00",
+                        "level": "warning",
+                        "title": "Done",
+                        "message": "m3",
+                        "action": {"kind": "confirm-audio", "id": "audio:2", "done": True},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    db = StateDB(db_path)
+    try:
+        db.ensure_ready()
+        with db.read() as rconn:
+            assert rconn.execute("PRAGMA user_version").fetchone()[0] == state_db.SCHEMA_VERSION
+            tables = {row[0] for row in rconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert {"inbox_meta", "inbox_items"} <= tables
+
+        assert db.migrate_inbox_file(legacy_path) is True
+        assert not legacy_path.exists()
+        assert (tmp_path / "inbox.json.migrated").is_file()
+
+        box = db.read_inbox()
+        assert box["read_at"] is None
+        assert [i["id"] for i in box["items"]] == ["newest-tie", "older-tie", "answered-audio"]
+        # Null read_at counts all 3 items as unread; only 1 confirm-audio is pending.
+        assert db.inbox_counts() == (1, 3)
+
+        # Verify query plans use partial audio index and (at DESC, seq DESC) index.
+        with db.read() as rconn:
+            audio_plan = " ".join(
+                str(row[3])
+                for row in rconn.execute(
+                    "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM inbox_items "
+                    "WHERE action_kind = 'confirm-audio' AND action_done = 0"
+                ).fetchall()
+            )
+            unread_plan = " ".join(
+                str(row[3])
+                for row in rconn.execute(
+                    "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM inbox_items "
+                    "WHERE at > COALESCE((SELECT read_at FROM inbox_meta WHERE id = 1), '')"
+                ).fetchall()
+            )
+            assert "idx_inbox_audio_pending" in audio_plan
+            assert "idx_inbox_at_seq" in unread_plan
+
+        # Marking read_at and resolving audio action updates indexed counts accurately.
+        with db.write() as wconn:
+            db.replace_inbox_in(wconn, "2026-11-10T11:30:00+00:00", box["items"])
+        assert db.inbox_counts() == (1, 2)
+        assert db.inbox_resolve_key("audio:1", too_old="2020-01-01T00:00:00+00:00", keep=200) == 1
+        assert db.inbox_counts() == (0, 2)
+
+        # Dedupe by key replaces prior item and places the newest tied item at index 0.
+        db.inbox_add_item(
+            {"id": "dup-1", "at": tied, "level": "warning", "title": "v1", "message": "a", "key": "exp:DSNP"},
+            too_old="2020-01-01T00:00:00+00:00",
+            keep=200,
+        )
+        db.inbox_add_item(
+            {"id": "dup-2", "at": tied, "level": "warning", "title": "v2", "message": "b", "key": "exp:DSNP"},
+            too_old="2020-01-01T00:00:00+00:00",
+            keep=200,
+        )
+        ids = [i["id"] for i in db.read_inbox()["items"]]
+        assert ids[0] == "dup-2" and "dup-1" not in ids
+    finally:
+        db.close()
+
+
+def test_clean_approval_history_scrubs_already_migrated_sqlite_inbox(tmp_path: Path, monkeypatch):
+    import importlib
+
+    import downstream.web.sync as sync_mod
+
+    sync = importlib.reload(sync_mod)
+    monkeypatch.setattr(sync, "DATA", tmp_path)
+    monkeypatch.setattr(sync, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(sync, "INBOX_FILE", tmp_path / "inbox.json")
+    monkeypatch.setattr(sync, "SENT_FILE", tmp_path / "notifications_sent.json")
+    code = "SQLITE-CODE-42"
+    url = "https://example.invalid/sqlite-approve"
+    sync.inbox_add("warning", f"DSNP needs you: {code}", "Open the action", action={"url": url, "code": code})
+    sync.inbox_add("error", f"Pairing failed for {code}", f"{url} refused {code}")
+    sync.inbox_add("success", "Download complete", "Show S01E01")
+    assert (tmp_path / "state.db").is_file()
+    assert not sync.INBOX_FILE.exists()
+
+    assert sync.clean_approval_history() == {"cards": 0, "logs": 0, "inbox": 1, "sent": 0}
+    items = sync.read_inbox()["items"]
+    assert [i["title"] for i in items] == ["Download complete", "Pairing failed for [approval removed]"]
+    assert code not in items[1]["message"] and url not in items[1]["message"]
+    assert sync.clean_approval_history() == {"cards": 0, "logs": 0, "inbox": 0, "sent": 0}

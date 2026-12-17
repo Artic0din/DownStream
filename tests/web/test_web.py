@@ -18583,7 +18583,7 @@ def test_v1_audio_cancellation_dismisses_confirmation(tmp_path, monkeypatch, can
             assert await asyncio.to_thread(prompted.wait, 5)
             await asyncio.to_thread(workers[0].join, 5)
             assert not workers[0].is_alive()
-            (action,) = [i["action"] for i in web.read_json(sync.INBOX_FILE, {})["items"]]
+            (action,) = [i["action"] for i in sync.read_inbox()["items"]]
             assert action["id"] == "audio:1" and not action.get("done")
 
             if cancel == "delete":
@@ -18610,7 +18610,7 @@ def test_v1_audio_cancellation_dismisses_confirmation(tmp_path, monkeypatch, can
                 assert (await client.post(url)).status == 200
             child = store.get_job(batch).children[0]
             assert child.state in ("cancelled", "stopped")
-            (action,) = [i["action"] for i in web.read_json(sync.INBOX_FILE, {})["items"]]
+            (action,) = [i["action"] for i in sync.read_inbox()["items"]]
             assert action["id"] == "audio:1" and action.get("done")
             started = []
             monkeypatch.setattr(web, "run_sync", lambda *args, **kwargs: started.append("whole"))

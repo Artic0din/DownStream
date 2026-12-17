@@ -100,6 +100,14 @@ def _register_default_migrators(db: state_db.StateDB, *, runs_dir: Path | None =
 
     db.register_migrator(state_db.MOVIES_STORE, _migrate_movies)
 
+    def _migrate_inbox(target: state_db.StateDB) -> None:
+        try:
+            target.migrate_inbox_file(target.path.parent / "inbox.json")
+        except state_db.LegacyStoreFormatError as exc:
+            log.warning("Skipping malformed legacy inbox.json: %s", exc)
+
+    db.register_migrator(state_db.INBOX_STORE, _migrate_inbox)
+
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
 DEFAULT_ASKED_AT_ONCE = 20

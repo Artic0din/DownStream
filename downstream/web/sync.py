@@ -214,9 +214,8 @@ AUTHENTICATION_BACKEND_IDENTITY_RE = re.compile(r"[0-9a-f]{64}")
 AUTHENTICATION_CLEANUP_ID_RE = re.compile(r"[0-9a-f]{32}")
 AUTHENTICATION_CLEANUPS_KEY = ".cleanup"
 AUTHENTICATION_CLEANUP_RETRY_SECONDS = 30
-INBOX_FILE = DATA / "inbox.json"  # every notification, for the page's bell: {"read_at": iso, "items": [...]}
+INBOX_FILE = DATA / "inbox.json"  # legacy inbox path (migrated one-time into state.db)
 INBOX_KEEP, INBOX_DAYS = 200, 60
-inbox_lock = threading.Lock()
 SERVICE_CHECKS_FILE = DATA / "service_checks.json"  # the daily check of each service: when it last ran, and its results
 SENT_FILE = DATA / "notifications_sent.json"  # the last messages sent out, and whether each address took them
 HELD_FILE = DATA / "notifications_held.json"  # what came in the quiet hours, sent together once they end
@@ -671,19 +670,71 @@ def notification_urls(settings: dict) -> list[str]:
     return urls or ([settings["discord_webhook"]] if settings.get("discord_webhook") else [])
 
 
+def _inbox_db(coordinator: JobCoordinator | None = None) -> tuple[state_db.StateDB, Path]:
+    coord = current_coordinator(coordinator)
+    return coord.state_db(), coord.data_path("inbox.json")
+
+
+def _ensure_inbox_migrated(db: state_db.StateDB, inbox_path: Path) -> None:
+    db.ensure_store_migrated(state_db.INBOX_STORE, lambda target: target.migrate_inbox_file(inbox_path))
+
+
+def _inbox_too_old() -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=INBOX_DAYS)).isoformat()
+
+
 def read_inbox(strict: bool = False) -> dict:
-    return read_json(current_coordinator().data_path("inbox.json"), {"read_at": None, "items": []}, strict)
+    db, inbox_path = _inbox_db()
+    try:
+        _ensure_inbox_migrated(db, inbox_path)
+        return db.read_inbox(strict=strict)
+    except OSError:
+        if strict:
+            raise
+        return {"read_at": None, "items": []}
+
+
+_READ_INBOX_IMPL = read_inbox
+
+
+def inbox_counts(coordinator: JobCoordinator | None = None) -> tuple[int, int]:
+    """Return ``(pending_audio_questions, unread_count)`` using indexed SQLite queries."""
+    db, inbox_path = _inbox_db(coordinator)
+    try:
+        _ensure_inbox_migrated(db, inbox_path)
+        return db.inbox_counts()
+    except OSError:
+        return (0, 0)
+
+
+def inbox_audio_question_count(coordinator: JobCoordinator | None = None) -> int:
+    db, inbox_path = _inbox_db(coordinator)
+    try:
+        _ensure_inbox_migrated(db, inbox_path)
+        return db.inbox_audio_question_count()
+    except OSError:
+        return 0
+
+
+def inbox_unread_count(coordinator: JobCoordinator | None = None) -> int:
+    db, inbox_path = _inbox_db(coordinator)
+    try:
+        _ensure_inbox_migrated(db, inbox_path)
+        return db.inbox_unread_count()
+    except OSError:
+        return 0
 
 
 def change_inbox(change) -> dict:
-    """Read, change and write the inbox under its lock; what was written."""
-    inbox_path = current_coordinator().data_path("inbox.json")
-    with inbox_lock:
-        inbox = read_inbox(strict=True)
+    """Read, change and write the inbox inside one SQLite write transaction; return what was written."""
+    db, inbox_path = _inbox_db()
+    _ensure_inbox_migrated(db, inbox_path)
+    with db.write() as conn:
+        inbox = db.read_inbox_in(conn, strict=True)
         change(inbox)
-        too_old = (datetime.now(timezone.utc) - timedelta(days=INBOX_DAYS)).isoformat()
-        inbox["items"] = [i for i in inbox["items"] if i["at"] >= too_old][:INBOX_KEEP]
-        write_atomic(inbox_path, json.dumps(inbox))
+        too_old = _inbox_too_old()
+        inbox["items"] = [i for i in inbox["items"] if str(i.get("at") or "") >= too_old][:INBOX_KEEP]
+        db.replace_inbox_in(conn, inbox.get("read_at"), inbox["items"])
         return inbox
 
 
@@ -713,25 +764,16 @@ def inbox_add(
     if service:
         item["service"] = service  # the page opens that service's row in Services
 
-    def add(inbox):
-        inbox["items"] = [
-            item,
-            *(i for i in inbox["items"] if not key or i.get("key") != key),
-        ]
-
-    change_inbox(add)
+    db, inbox_path = _inbox_db()
+    _ensure_inbox_migrated(db, inbox_path)
+    db.inbox_add_item(item, too_old=_inbox_too_old(), keep=INBOX_KEEP)
 
 
 def inbox_resolve(key: str) -> None:
     """The action with this code (or id) is done: no longer waiting for the person."""
-
-    def done(inbox):
-        for i in inbox["items"]:
-            action = i.get("action") or {}
-            if key and key in (action.get("code"), action.get("id")):
-                i["action"]["done"] = True
-
-    change_inbox(done)
+    db, inbox_path = _inbox_db()
+    _ensure_inbox_migrated(db, inbox_path)
+    db.inbox_resolve_key(key, too_old=_inbox_too_old(), keep=INBOX_KEEP)
 
 
 def close_question(key: str) -> None:
@@ -3501,18 +3543,30 @@ def clean_approval_history() -> dict[str, int]:
     """Remove legacy retained approvals while preserving unrelated history."""
     counts = {"cards": 0, "logs": 0, "inbox": 0, "sent": 0}
     known_values: set[str] = set()
-    inbox = None
-    kept_inbox = []
-    inbox_changed = False
-    if INBOX_FILE.exists():
-        inbox = read_inbox()
-        for item in inbox.get("items") or []:
+    # Read unmigrated/archived inbox JSON directly without creating state.db or triggering migration.
+    inbox_files: list[tuple[Path, dict, list[object], int, bool]] = []
+    inbox_file_candidates = [
+        (INBOX_FILE, True),
+        (INBOX_FILE.with_name(f"{INBOX_FILE.name}.migrated"), False),
+    ]
+    for path, count_removals in inbox_file_candidates:
+        if not path.exists():
+            continue
+        raw_box = read_json(path, {"read_at": None, "items": []})
+        if not isinstance(raw_box, dict):
+            continue
+        kept_items: list[object] = []
+        removed = 0
+        for item in raw_box.get("items") or []:
             action = item.get("action") if isinstance(item, dict) else None
             if isinstance(action, dict) and action.get("code") and action.get("url") and not action.get("kind"):
                 known_values.update(str(action[key]) for key in ("code", "url") if action.get(key))
-                counts["inbox"] += 1
+                removed += 1
             else:
-                kept_inbox.append(item)
+                kept_items.append(item)
+        if count_removals:
+            counts["inbox"] += removed
+        inbox_files.append((path, raw_box, kept_items, removed, False))
 
     local_log = DATA / "downloader-serve.log"
     log_paths = list(RUNS_DIR.glob("*.log")) if RUNS_DIR.exists() else []
@@ -3543,8 +3597,10 @@ def clean_approval_history() -> dict[str, int]:
         known_values.update(values)
         cards.append((path, card, values))
 
-    # Also scrub already-migrated SQLite run cards without creating state.db or triggering migration.
+    # Also scrub already-migrated SQLite run cards and inbox items without creating state.db or triggering migration.
     db_cards: list[tuple[str, dict, set[str]]] = []
+    db_inbox_kept: list[tuple[int, dict]] = []
+    db_inbox_removed_seqs: list[int] = []
     coord = current_coordinator()
     db_root = (
         coord.data_dir()
@@ -3557,11 +3613,13 @@ def clean_approval_history() -> dict[str, int]:
         existing_db = state_db.StateDB.for_path(existing_db_path)
         try:
             with existing_db.read() as conn:
-                has_runs = (
-                    conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone()
-                    is not None
-                )
-            if has_runs:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('runs', 'inbox_items')"
+                    ).fetchall()
+                }
+            if "runs" in tables:
                 for run_id, card in existing_db.list_all_runs_with_ids():
                     notice, action = card.get("notice"), card.get("action")
                     legacy_job = {"action_needed": action} if isinstance(action, dict) else {}
@@ -3569,17 +3627,42 @@ def clean_approval_history() -> dict[str, int]:
                     values = approval_fragments(legacy_job, legacy_approval)
                     known_values.update(values)
                     db_cards.append((run_id, card, values))
+            if "inbox_items" in tables:
+                _, db_rows = existing_db.list_inbox_rows_with_seq()
+                for seq, item in db_rows:
+                    action = item.get("action") if isinstance(item, dict) else None
+                    if isinstance(action, dict) and action.get("code") and action.get("url") and not action.get("kind"):
+                        known_values.update(str(action[key]) for key in ("code", "url") if action.get(key))
+                        db_inbox_removed_seqs.append(seq)
+                        counts["inbox"] += 1
+                    else:
+                        db_inbox_kept.append((seq, item))
         except OSError:
             existing_db = None
 
-    for item in kept_inbox:
-        if not isinstance(item, dict):
-            continue
+    updated_inbox_files: list[tuple[Path, dict, list[object], int, bool]] = []
+    for path, raw_box, kept_items, removed, _ in inbox_files:
+        file_changed = False
+        for item in kept_items:
+            if not isinstance(item, dict):
+                continue
+            for key in ("title", "message"):
+                if item.get(key):
+                    cleaned = without_approval(str(item[key]), known_values)
+                    file_changed |= cleaned != item[key]
+                    item[key] = cleaned
+        updated_inbox_files.append((path, raw_box, kept_items, removed, file_changed))
+
+    db_inbox_dependent_updates: list[tuple[int, dict]] = []
+    for seq, item in db_inbox_kept:
+        item_changed = False
         for key in ("title", "message"):
             if item.get(key):
                 cleaned = without_approval(str(item[key]), known_values)
-                inbox_changed |= cleaned != item[key]
+                item_changed |= cleaned != item[key]
                 item[key] = cleaned
+        if item_changed:
+            db_inbox_dependent_updates.append((seq, item))
 
     changed_cards: set[str] = set()
     for path, card, own_values in cards:
@@ -3629,8 +3712,11 @@ def clean_approval_history() -> dict[str, int]:
         if counts["sent"]:
             write_atomic(SENT_FILE, json.dumps(kept))
 
-    if inbox is not None and inbox_changed:
-        write_atomic(INBOX_FILE, json.dumps(inbox))
+    for path, raw_box, _kept_items, _removed, file_changed in updated_inbox_files:
+        if file_changed:
+            write_atomic(path, json.dumps(raw_box))
+    if existing_db is not None and db_inbox_dependent_updates:
+        existing_db.update_inbox_items_by_seq(db_inbox_dependent_updates)
 
     changed_logs = set()
     for path in log_paths:
@@ -3658,9 +3744,12 @@ def clean_approval_history() -> dict[str, int]:
             changed_cards.add(run_id)
         if source_updates:
             existing_db.upsert_runs(source_updates)
-    if inbox is not None and counts["inbox"]:
-        inbox["items"] = kept_inbox
-        write_atomic(INBOX_FILE, json.dumps(inbox))
+    for path, raw_box, kept_items, removed, _file_changed in updated_inbox_files:
+        if removed:
+            raw_box["items"] = kept_items
+            write_atomic(path, json.dumps(raw_box))
+    if existing_db is not None and db_inbox_removed_seqs:
+        existing_db.delete_inbox_items_by_seq(db_inbox_removed_seqs)
     counts["cards"] = len(changed_cards)
     return counts
 
