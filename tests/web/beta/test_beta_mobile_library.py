@@ -106,6 +106,8 @@ def test_large_library_defers_distant_posters_and_restores_position(
     expect(first).to_be_in_viewport()
     first.evaluate("img => img.decode()")
     expect(page.locator(".lib-pos-text")).to_have_text("Title 1 of 359")
+    links = page.locator(".lib-open")
+    expect(links).to_have_count(48)
     assert server.url + "/services/ATVP.png?poster=359" not in requested
 
     search = page.get_by_role("searchbox")
@@ -115,6 +117,18 @@ def test_large_library_defers_distant_posters_and_restores_position(
     search.clear()
     expect(page.locator(".lib-pos-text")).to_have_text("Title 1 of 359")
 
+    # Returning halfway through a batch must restore its depth without mounting the full catalogue.
+    links.nth(47).evaluate("el => el.scrollIntoView({block: 'center'})")
+    expect(links).to_have_count(96)
+    links.nth(59).evaluate("el => el.scrollIntoView({block: 'center'})")
+    scroll = page.locator(".scroll")
+    halfway = scroll.evaluate("el => el.scrollTop")
+    page.get_by_role("navigation").get_by_role("link", name="Home").click()
+    expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
+    page.go_back()
+    expect(scroll).to_have_js_property("scrollTop", halfway)
+    expect(links).to_have_count(96)
+
     last = page.locator('.lib-open img[src$="poster=359"]')
     page.wait_for_function("""() => {
         const sc = document.querySelector('.scroll');
@@ -123,7 +137,6 @@ def test_large_library_defers_distant_posters_and_restores_position(
     }""")
     expect(last).to_be_in_viewport()
     assert server.url + "/services/ATVP.png?poster=359" in requested
-    scroll = page.locator(".scroll")
     top = scroll.evaluate("el => el.scrollTop")
     assert top > 0
     page.get_by_role("navigation").get_by_role("link", name="Home").click()
