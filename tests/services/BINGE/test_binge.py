@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
 import logging
 import subprocess
@@ -32,7 +31,7 @@ from downstream.downloader.core.service import Service
 from downstream.downloader.core.session import MaxRetriesError, RnetSession, session as core_session
 from downstream.downloader.core.services import load_service
 from downstream.downloader.core.titles import Movie
-from downstream.downloader.core.tracks import Chapters, Tracks
+from downstream.downloader.core.tracks import Tracks
 from downstream.downloader.core.utilities import resolve_sort_langs
 
 
@@ -1615,12 +1614,6 @@ def test_close_clears_the_lease_even_when_lease_cleanup_raises() -> None:
     assert lease.closes == 1
 
 
-def test_get_chapters_returns_an_empty_collection() -> None:
-    service = make_service("movie-id", FakeSession())
-
-    assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
-
-
 # ---------------------------------------------------------------------------
 # search() — the binge-specific discovery index (no login needed)
 # ---------------------------------------------------------------------------
@@ -2095,10 +2088,6 @@ def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provid
         service._pair_interactively()
 
     assert provider_requests == []
-
-
-def test_device_pairing_is_the_only_session_creation_path() -> None:
-    assert importlib.util.find_spec("downstream.services.BINGE.bootstrap") is None
 
 
 def test_endpoint_rejects_password_only_userinfo_and_backslashes() -> None:

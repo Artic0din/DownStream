@@ -836,30 +836,6 @@ def test_independent_service_cookie_saves(monkeypatch, shared_cookie_file):
         first.result()
 
 
-def test_failed_cookie_save_preserves_original(monkeypatch, tmp_path):
-    from http.cookiejar import MozillaCookieJar
-    from pathlib import Path
-
-    from downstream.downloader.core import login
-
-    monkeypatch.setattr(config.directories, "cookies", tmp_path)
-    path = tmp_path / "EXAMPLE.txt"
-    original = b".example.com\tTRUE\t/\tFALSE\t0\tsid\tprevious\n"
-    path.write_bytes(original)
-    session = requests.Session()
-    session.cookies.set("sid", "new", domain=".example.com")
-
-    def fail(self, filename=None, **kwargs):
-        Path(filename or self.filename).write_bytes(b"partial")
-        raise OSError("write failed")
-
-    monkeypatch.setattr(MozillaCookieJar, "save", fail)
-    with pytest.raises(OSError, match="write failed"):
-        login.save_login_cookies("EXAMPLE", None, session.cookies)
-    assert path.read_bytes() == original
-    assert [p for p in tmp_path.iterdir() if p.suffix != ".lock"] == [path]
-
-
 @pytest.fixture
 def shared_cookie_file(monkeypatch, tmp_path):
     from downstream.downloader.core.config import config

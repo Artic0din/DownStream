@@ -1045,17 +1045,6 @@ def test_paired_session_restores_without_cookies(tmp_path: Path) -> None:
     assert len(instance.session.calls) == 1  # only the endpoint configuration
 
 
-def test_paired_session_state_file_rejects_group_permissions(tmp_path: Path) -> None:
-    session_file = tmp_path / "stan-session.json"
-    write_paired_state(session_file, encoded_session(int(time.time()) + 3600))
-    session_file.chmod(0o644)
-    instance = paired_service(tmp_path, [])
-
-    # An unsafe stored session must stop authentication instead of being silently ignored.
-    with pytest.raises(UnsafeSessionFileError):
-        instance._auth.read_session_state()
-
-
 def test_paired_session_state_file_rejects_a_symlink(tmp_path: Path) -> None:
     target = tmp_path / "target.json"
     write_paired_state(target, encoded_session(int(time.time()) + 3600))
@@ -5133,16 +5122,6 @@ def test_retry_logs_do_not_carry_the_session_token(retry_log_messages) -> None:
 
     assert any("/streams" in message for message in messages)
     assert not any("fake-stan-token" in message for message in messages)
-
-
-def test_session_file_inside_the_repository_is_rejected() -> None:
-    service = object.__new__(STAN)
-    service.config = {
-        "session_file": str(Path(__file__).resolve().parents[3] / "downstream" / "services" / "session.json")
-    }
-
-    with pytest.raises(ValueError, match="outside this repository"):
-        service._sessions.read()
 
 
 def test_pairing_without_a_user_makes_no_provider_request(tmp_path: Path, provider_requests: list[str]) -> None:

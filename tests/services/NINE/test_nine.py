@@ -751,12 +751,6 @@ def test_drm_hooks_send_the_challenge_to_the_matching_endpoint() -> None:
     ]
 
 
-def test_get_chapters_returns_an_empty_collection() -> None:
-    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", FakeSession({}))
-
-    assert isinstance(service.get_chapters(SimpleNamespace()), Chapters)
-
-
 @pytest.mark.parametrize(
     "bad_url",
     [

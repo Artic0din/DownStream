@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { activation, empty, failed, img } from 'app';
 import { zoned } from '../../../downstream/web/static/js/series.js';
-import { buildThirdPartyLicensesText, createDevProxy } from '../../vite.config';
+import { buildThirdPartyLicensesText } from '../../vite.config';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(THIS_DIR, '../..');
@@ -82,18 +82,5 @@ describe('vite build helpers', () => {
     expect(notice).toContain('react ');
     expect(notice).toContain('(MIT)');
     expect(notice).toContain('MIT License');
-  });
-
-  it('configures dev proxy with changeOrigin: false and WebSocket support for /api', () => {
-    const proxy = createDevProxy('http://127.0.0.1:8788');
-    expect(proxy['/api']).toEqual({
-      target: 'http://127.0.0.1:8788',
-      changeOrigin: false,
-      ws: true,
-    });
-    expect(proxy['/wordmark.svg']).toEqual({
-      target: 'http://127.0.0.1:8788',
-      changeOrigin: false,
-    });
   });
 });

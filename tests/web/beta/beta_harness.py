@@ -22,7 +22,6 @@ from playwright.sync_api import (
     Locator,
     Page,
     Route,
-    TimeoutError as PlaywrightTimeoutError,
 )
 
 from downstream.downloader.core.api.errors import EngineError
@@ -87,8 +86,6 @@ PASTED_TITLE = "harbor-lights"  # what a series save changes Harbor Lights' page
 MOVED_DOWNLOADS = "/library/downloads"  # what a Settings save changes it to: Save may be off until something changed
 HEADERS = {"X-DownStream": "1"}  # what every write from the page sends
 API_KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")  # a new API key: secrets.token_urlsafe(32)
-# what a pending test raises on a UI not built yet: an expect or a wait_until not met, or an action on a missing control
-NOT_BUILT_YET = (AssertionError, PlaywrightTimeoutError)
 JOB_PROMPT = "Enter the 6-digit code sent to your phone"
 SIGN_IN_PROMPT = "Enter the one-time code sent to your email"
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
