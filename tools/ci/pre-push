@@ -5,6 +5,10 @@ import re
 import subprocess
 import sys
 
+# Keep in sync with tools/ci/constants.py CI_PYTHON and CircleCI's --python.
+# Set inside the sanitized environment; never copy UV_PYTHON from the pushing shell.
+CI_PYTHON = "3.13"
+
 
 def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
@@ -60,6 +64,9 @@ def main():
             "NVM_DIR",
         )
         env = {key: os.environ[key] for key in allowed if key in os.environ}
+        env["UV_PYTHON"] = CI_PYTHON
+        env["UV_PYTHON_PREFERENCE"] = "managed"
+        env["UV_PYTHON_DOWNLOADS"] = "automatic"
         args = [arg for base in sorted(bases) for arg in ("--base", base)]
         if new_branch:
             args.append("--new-branch")

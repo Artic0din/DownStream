@@ -1,11 +1,15 @@
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from tools.ci.constants import CI_PYTHON
+
 HOOK = Path(__file__).resolve().parents[2] / "tools/ci/pre-push"
+ROOT = HOOK.parents[2]
 
 
 def prepare_repo(tmp_path, check_script=""):
@@ -127,6 +131,49 @@ def test_rejects_failed_or_stale_checks(tmp_path, script):
     assert git("push", "origin", "main", check=False).returncode != 0
     assert (tmp_path / "runs").read_text() == "checked\n"
     assert git("ls-remote", "origin").stdout == ""
+
+
+def test_ci_python_pin_matches_circleci_and_the_hook():
+    assigned = re.search(r'^CI_PYTHON = "([^"]+)"$', HOOK.read_text(), re.M)
+    assert assigned is not None
+    assert assigned.group(1) == CI_PYTHON
+    circle = (ROOT / ".circleci/config.yml").read_text()
+    pins = re.findall(r"(?m)^(?!\s*#).*uv sync --locked --python (\S+)", circle)
+    assert pins == [CI_PYTHON]
+
+
+def test_hook_selects_ci_python_without_leaking_the_host_interpreter(tmp_path, monkeypatch):
+    monkeypatch.setenv("UV_PYTHON", "3.14")
+    monkeypatch.setenv("UV_PYTHON_PREFERENCE", "only-system")
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+    monkeypatch.setenv("UV_NO_MANAGED_PYTHON", "1")
+    monkeypatch.setenv("TEST_PRIVATE_VALUE", "canary")
+    expected = f"{CI_PYTHON}\n{CI_PYTHON}\n"
+    git = prepare_repo(
+        tmp_path,
+        f"""import os
+import subprocess
+assert os.environ["UV_PYTHON"] == {CI_PYTHON!r}
+assert os.environ["UV_PYTHON_PREFERENCE"] == "managed"
+assert os.environ["UV_PYTHON_DOWNLOADS"] == "automatic"
+assert "UV_NO_MANAGED_PYTHON" not in os.environ
+assert "TEST_PRIVATE_VALUE" not in os.environ
+version = subprocess.check_output(
+    [
+        "uv",
+        "run",
+        "--no-project",
+        "python",
+        "-c",
+        "import os, sys\\nprint('%s.%s' % sys.version_info[:2])\\nprint(os.environ['UV_PYTHON'])\\n",
+    ],
+    text=True,
+)
+assert version == {expected!r}, version
+""",
+    )
+    git("push", "origin", "main")
+    assert (tmp_path / "runs").read_text() == "checked\n"
 
 
 def test_suite_does_not_inherit_the_pushing_repository_or_credentials(tmp_path, monkeypatch):
