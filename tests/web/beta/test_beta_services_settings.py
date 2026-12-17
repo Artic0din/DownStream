@@ -1704,7 +1704,7 @@ def test_job_options_blocks_editing_when_option_metadata_fails(downstream, tmp_p
         re.compile(r"/api/runs/live$"),
         lambda route: route.fulfill(body=f"data: {json.dumps([live_card])}\n\n", content_type="text/event-stream"),
     )
-    page.route(re.compile(r"/api/runs$"), lambda route: route.fulfill(json=[live_card]))
+    page.route(re.compile(r"/api/runs(\?.*)?$"), lambda route: route.fulfill(json=[live_card]))
     page.route(re.compile(r"/api/leftovers$"), lambda route: route.fulfill(json={"items": [], "days": 7}))
     page.route(re.compile(r"/api/log$"), lambda route: route.fulfill(json={"running": False, "updated": None}))
     saved_job_opts = []

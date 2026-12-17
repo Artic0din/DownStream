@@ -3,9 +3,12 @@ import { afterPaint, esc, ic, glyph, empty, failed, field, skeleton, api, busy, 
 import { createTerminalController } from '../../../../frontend/src/api/terminal.ts';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 const PAGE_SIZE = 20, MAX_LOG_LINES = 2000, MAX_TAIL_CHARS = 32768;
-const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, details: '', err: {} };
+const S = { runs: null, rawList: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, details: '', err: {} };
 const LOG = { lines: [], tail: '', err: false, el: null, tailEl: null, tailText: '' };
-let root = null, params = {}, optsSeq = 0, terminal = null;
+let root = null, params = {}, optsSeq = 0, moreSeq = 0, terminal = null;
+const loadedRuns = () => S.rawList || [...(S.runs?.queued || []), ...(S.runs?.items || []), ...(S.runs?.selected ? [S.runs.selected] : [])];
+const findRun = id => (id ? loadedRuns().find(r => r.id === id) || null : null);
+const hasData = () => !!(S.runs || S.rawList);
 const videoTag = v => v ? [v.quality && `${v.quality}p`, { AVC: 'H.264', HEVC: 'H.265' }[v.vcodec] || v.vcodec].filter(Boolean).join(' ') : '';
 /* ---------- Words and figures ---------- */
 const gb = (bytes, digits = 1) => (bytes / 1e9).toFixed(digits);
@@ -103,9 +106,18 @@ function queue(waiting) {
     aria-label="Remove ${esc(name(c))} from the queue">${ic('x', 'b')}</button></div>`).join('');
   const batches = [...new Set(held.map(c => c.batch))];
   const jobs = batches.map(batch => {
-    const cs = held.filter(c => c.batch === batch), all = S.runs.filter(c => c.batch === batch), why = PAUSED_BY[cs[0].pause?.code]?.(cs[0]), rec = recovery(cs[0]);
+    const cs = held.filter(c => c.batch === batch), why = PAUSED_BY[cs[0].pause?.code]?.(cs[0]), rec = recovery(cs[0]);
+    let doneCount = 0, totalCount = cs.length;
+    if (S.rawList) {
+      const all = S.rawList.filter(c => c.batch === batch);
+      doneCount = all.filter(c => c.outcome === 'downloaded').length;
+      totalCount = all.length;
+    } else if (S.runs?.batch_progress?.[batch]) {
+      doneCount = S.runs.batch_progress[batch].done;
+      totalCount = S.runs.batch_progress[batch].total;
+    }
     return `<div class="job small" data-key="p:${esc(batch)}">${thumb(cs[0])}<div><div class="t">${esc(cs[0].series)}</div>
-      <div class="s">${epLine(cs.map(c => c.sxxeyy).filter(Boolean).join(', '), `${all.filter(c => c.outcome === 'downloaded').length} of ${all.length} done`)}</div>
+      <div class="s">${epLine(cs.map(c => c.sxxeyy).filter(Boolean).join(', '), `${doneCount} of ${totalCount} done`)}</div>
       ${why ? `<div class="status warn">${glyph('warn', 'pause')}${esc(why)}</div>` : ''}${rec ? `<div class="job-acts">${rec}</div>` : ''}${note(`r:${batch}`)}${note(`js:${batch}`)}</div>
       <div class="tb-acts"><button class="btn sm" type="button" data-resume="${esc(batch)}" aria-label="Resume ${esc(cs[0].series)}">${ic('play', 'fill')}Resume</button>
       <button class="icon-btn" type="button" data-job-stop="${esc(batch)}" aria-label="Stop ${esc(cs[0].series)} job">${ic('stop', 'fill')}</button></div></div>`;
@@ -121,7 +133,12 @@ const logBox = h => `<pre class="log" role="log" aria-label="${esc(name(h))} log
 const detailsButton = h => `<button class="btn sm" type="button" data-details="${esc(h.id)}" aria-expanded="${S.details === h.id}" aria-controls="log-${esc(h.id)}">${
   S.details === h.id ? 'Hide Details' : 'View Details'}</button>`;
 const batchKey = h => JSON.stringify([h.batch, h.instance, h.service]);
-const failedItems = h => failures.get(batchKey(h)) || [];
+const failedItems = h => {
+  if (S.rawList) return failures.get(batchKey(h)) || [];
+  const ids = (h.batch && S.runs?.batch_failures?.[h.batch]) || [];
+  const inst = h.instance || '';
+  return ids.filter(id => !S.live.some(c => (c.instance || '') === inst && c.episodeId === id));
+};
 function retryOptions(h) {
   if (!again(h)) return '';
   const ids = failedItems(h);
@@ -179,26 +196,41 @@ const loading = `<div class="dl" aria-hidden="true"><div><div class="sec"><h2>No
   '<div class="job"><div class="thumb"></div><div><i class="sk"></i><i class="sk"></i></div></div>'.repeat(2)}</div></div>
   <div><div class="sec"><h2>History</h2></div>${skeleton(4)}</div></div>`;
 function list(open) {
-  if (!S.runs) return head() + loading + more();
-  const asking = S.live.filter(c => c.prompt), waiting = S.runs.filter(c => c.waiting);
+  if (!hasData()) return head() + loading + more();
+  const asking = S.live.filter(c => c.prompt);
+  const waiting = S.rawList ? S.rawList.filter(c => c.waiting) : (S.runs.queued || []);
   const approvals = S.approvals.map(a => [a, S.live.find(c => c.id === a.run && !c.prompt)]).filter(([, c]) => c);
   const now = S.live.filter(c => !c.prompt && !approvals.some(([, a]) => a === c));
-  const history = S.runs.filter(c => !c.waiting && c.outcome !== 'running');
-  if (!S.live.length && !waiting.length && !history.length && !S.leftovers.length) {
+  const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
+  let counts, page, shownPage, rest, hasAnyHistory;
+  if (S.rawList) {
+    const history = S.rawList.filter(c => !c.waiting && c.outcome !== 'running');
+    hasAnyHistory = history.length > 0;
+    counts = Object.fromEntries(FILTERS.map(([k, , fn]) => [k, k === 'all' ? history.length : history.filter(fn).length]));
+    const filtered = history.filter(fdef[2]), openIdx = open ? filtered.findIndex(h => h.id === open) : -1;
+    page = filtered.slice(0, Math.max(S.limit, openIdx + 1));
+    shownPage = page;
+    rest = filtered.length - page.length;
+  } else {
+    counts = S.runs.counts || { all: 0 };
+    page = S.runs.items || [];
+    hasAnyHistory = (counts.all || 0) > 0 || page.length > 0;
+    const sel = open && S.runs.selected?.id === open && !page.some(h => h.id === open) ? S.runs.selected : null;
+    shownPage = sel ? [sel, ...page] : page;
+    rest = Math.max(0, (S.runs.total || 0) - page.length);
+  }
+  if (!S.live.length && !waiting.length && !hasAnyHistory && !S.leftovers.length) {
     return head() + empty('down', 'No Downloads', 'New episodes download here after they air.') + more();
   }
   const cards = approvals.map(([a, c]) => approvalCard(a, c)).join('') + asking.map(askCard).join('');
   const idle = !cards && !now.length && !waiting.length;
-  const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
-  const filtered = history.filter(fdef[2]), openIdx = open ? filtered.findIndex(h => h.id === open) : -1;
-  const shownCount = Math.max(S.limit, openIdx + 1), page = filtered.slice(0, shownCount), rest = filtered.length - page.length;
-  const filterBar = `<div class="hfilters" role="group" aria-label="Filter history" data-key="hflt">${FILTERS.map(([k, lbl, fn]) => {
-    const n = k === 'all' ? history.length : history.filter(fn).length;
+  const filterBar = `<div class="hfilters" role="group" aria-label="Filter history" data-key="hflt">${FILTERS.map(([k, lbl]) => {
+    const n = counts[k] || 0;
     return n || k === 'all' ? `<button class="btn sm ${S.filter === k ? 'on' : ''}" type="button" data-hfilter="${k}" aria-pressed="${S.filter === k}">${lbl}${
       k === 'all' ? '' : ` <span class="num">${n}</span>`}</button>` : '';
   }).join('')}</div>`;
-  const histSec = history.length ? `<section aria-labelledby="hist" data-key="hist"><div class="sec"><h2 id="hist">History</h2>
-    <button class="btn sm" type="button" data-clear-hist>Clear History</button></div>${filterBar}<div class="group">${page.length ? historyRows(page, open)
+  const histSec = hasAnyHistory ? `<section aria-labelledby="hist" data-key="hist"><div class="sec"><h2 id="hist">History</h2>
+    <button class="btn sm" type="button" data-clear-hist>Clear History</button></div>${filterBar}<div class="group">${shownPage.length ? historyRows(shownPage, open)
     : '<div class="cell"><span class="quiet">No matching downloads</span></div>'}${rest > 0 ? `<button class="cell go" type="button" data-more><span>Show more (${rest})</span>
     <span class="trail">${ic('chev', 'chev')}</span></button>` : ''}</div></section>` : '';
   const right = [S.leftovers.length && waitingRegion(`<div class="group">${leftoverRows()}</div>`), histSec].filter(Boolean);
@@ -207,7 +239,7 @@ function list(open) {
     <div data-key="rightcol">${right.join('')}</div></div>`;
 }
 function logScreen(h) {
-  if (!h) return `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Log</h1></div>${S.runs
+  if (!h) return `${back}<div class="titlebar"><h1 class="large" id="view-h" tabindex="-1">Log</h1></div>${hasData()
     ? empty('down', 'No Log', 'This run is no longer in the history.') : skeleton(1)}`;
   const [icon, cls, text] = out(h);
   return `${back}<div class="titlebar"><div><h1 class="large" id="view-h" tabindex="-1">${esc(h.series)}</h1><div class="status ${cls}">
@@ -215,13 +247,13 @@ function logScreen(h) {
     ${again(h) ? retryButton(h) : ''}</div>${note(`h:${h.id}`)}<div class="group">${logActs(h, false)}${logBox(h)}</div>`;
 }
 const waitingScreen = () => back + waitingRegion(S.leftovers.length ? `<div class="group">${leftoverRows()}</div>`
-  : S.runs ? empty('tray', 'Nothing Waiting', 'Episodes that finish downloading but don’t import show up here.') : skeleton(2), true);
+  : hasData() ? empty('tray', 'Nothing Waiting', 'Episodes that finish downloading but don’t import show up here.') : skeleton(2), true);
 const narrow = () => root?.closest('.app').clientWidth < 800;  // no root: the screen was left before an answer came
 function view() {
   const pushed = params.view === 'waiting' ? 'Ready to Import' : params.run && narrow() ? 'Log' : '';
-  if (!S.runs && S.err.load) return pushed ? back + failed(pushed, 'Can’t Load Downloads', S.err.load) : failed('Downloads', 'Can’t Load Downloads', S.err.load) + more();
+  if (!hasData() && S.err.load) return pushed ? back + failed(pushed, 'Can’t Load Downloads', S.err.load) : failed('Downloads', 'Can’t Load Downloads', S.err.load) + more();
   if (params.view === 'waiting') return waitingScreen();
-  const h = params.run && S.runs?.find(c => c.id === params.run);
+  const h = params.run && findRun(params.run);
   return pushed ? logScreen(h) : list(h?.id);
 }
 
@@ -256,11 +288,14 @@ function children(a, b) {
 function draw() {
   if (!root) return;
   seriesByTvdb = new Map(library?.series.map(s => [s.tvdbId, s]));
-  activeEpKeys = new Set([...S.live, ...(S.runs || []).filter(c => c.waiting)].map(episode));
+  const queuedNow = S.rawList ? S.rawList.filter(c => c.waiting) : (S.runs?.queued || []);
+  activeEpKeys = new Set([...S.live, ...queuedNow].map(episode));
   failures = new Map();
-  for (const [key, items] of Map.groupBy((S.runs || []).filter(c => c.batch), batchKey)) {
-    const first = [...Map.groupBy(items, c => c.episodeId).values()].map(group => group[0]);
-    failures.set(key, first.filter(c => c.outcome === 'failed' && free(c)).map(c => c.episodeId));
+  if (S.rawList) {
+    for (const [key, items] of Map.groupBy(S.rawList.filter(c => c.batch), batchKey)) {
+      const first = [...Map.groupBy(items, c => c.episodeId).values()].map(group => group[0]);
+      failures.set(key, first.filter(c => c.outcome === 'failed' && free(c)).map(c => c.episodeId));
+    }
   }
   const fresh = document.createElement('template'), had = root.contains(document.activeElement);
   fresh.innerHTML = view();
@@ -361,7 +396,7 @@ function openLog(run) {
       syncTail();
     },
     onClose: e => {  // nothing came: no log was kept, so the lines its card accounts for
-      const h = S.runs?.find(c => c.id === run);
+      const h = findRun(run);
       if (LOG.lines.length || LOG.tail || !h) return;
       if (e.wasClean) {
         appendLines([`▸ ${name(h)} on ${svc(h.service)}`]);
@@ -385,20 +420,47 @@ function closeLog() {
 
 /* ---------- The server ---------- */
 let asking = null, rerun = null;
+function runsUrl(limit, offset = 0) {
+  const q = new URLSearchParams({ paginated: '1', limit: String(limit), offset: String(offset), outcome: S.filter });
+  if (params.run) q.set('run_id', params.run);
+  return `/api/runs?${q}`;
+}
 function refresh() {
   if (asking) return rerun ??= asking.then(() => { rerun = null; return root && refresh(); });
   const mine = asking = read(() => asking === mine).finally(() => { if (asking === mine) asking = null; });
   return mine;
 }
 async function read(latest) {
+  const seq = ++moreSeq;
   try {
-    const [runs, busyNow, waiting] = await Promise.all([api('/api/runs'), api('/api/busy'), api('/api/leftovers'),
+    const [runsResp, busyNow, waiting] = await Promise.all([api(runsUrl(Math.min(S.limit, 200), 0)), api('/api/busy'), api('/api/leftovers'),
       checkSync()]);
-    if (!latest()) return;
-    Object.assign(S, { runs, approvals: busyNow.approvals.filter(a => a.run), leftovers: waiting.items, questions: busyNow.audio_questions });
+    if (!latest() || seq !== moreSeq) return;
+    const runsState = Array.isArray(runsResp) ? { runs: null, rawList: runsResp } : { runs: runsResp, rawList: null };
+    Object.assign(S, { ...runsState, approvals: busyNow.approvals.filter(a => a.run), leftovers: waiting.items, questions: busyNow.audio_questions });
     delete S.err.load;
   } catch (e) {
-    if (!latest()) return;
+    if (!latest() || seq !== moreSeq) return;
+    S.err.load = e.message;
+  }
+  draw();
+}
+async function loadMore() {
+  if (!S.runs) return;
+  const visit = root, seq = ++moreSeq, offset = S.runs.items.length, filter = S.filter;
+  try {
+    const next = await api(runsUrl(PAGE_SIZE, offset));
+    if (root !== visit || seq !== moreSeq || S.filter !== filter || !S.runs || Array.isArray(next)) return;
+    const seen = new Set(S.runs.items.map(r => r.id));
+    const merged = [...S.runs.items, ...(next.items || []).filter(r => !seen.has(r.id))];
+    S.runs = {
+      ...next,
+      items: merged,
+      batch_failures: { ...(S.runs.batch_failures || {}), ...(next.batch_failures || {}) },
+    };
+    S.limit = Math.max(S.limit, merged.length);
+  } catch (e) {
+    if (root !== visit || seq !== moreSeq) return;
     S.err.load = e.message;
   }
   draw();
@@ -478,14 +540,19 @@ function onClick(e) {
     return link.focus({ preventScroll: true });
   }
   if (!b) return;
-  const c = S.runs?.find(r => r.id === (d.unqueue || d.retry || d.retryLater || d.requeue)), i = S.leftovers.find(f => f.folder === d.delete);
+  const c = findRun(d.unqueue || d.retry || d.retryLater || d.requeue), i = S.leftovers.find(f => f.folder === d.delete);
   if (d.hfilter) {
     S.filter = d.hfilter; S.limit = PAGE_SIZE;
     const fdef = FILTERS.find(([k]) => k === S.filter) || FILTERS[0];
-    if (params.run && !fdef[2](S.runs?.find(r => r.id === params.run) || {})) { history.replaceState(history.state, '', '#/downloads'); params = {}; }
-    return draw();
+    if (params.run && !fdef[2](findRun(params.run) || {})) { history.replaceState(history.state, '', '#/downloads'); params = {}; }
+    if (S.rawList) return draw();
+    draw();
+    return void refresh();
   }
-  if ('more' in d) { S.limit += PAGE_SIZE; return draw(); }
+  if ('more' in d) {
+    if (S.rawList) { S.limit += PAGE_SIZE; return draw(); }
+    return void loadMore();
+  }
   if (d.details) { S.details = S.details === d.details ? '' : d.details; return draw(); }
   if ('clearHist' in d) {
     const what = S.filter === 'failed' ? 'failed' : 'all';
@@ -500,7 +567,7 @@ function onClick(e) {
     () => api(`/api/jobs/${encodeURIComponent(d.jobDel)}`, undefined, 'DELETE')));
   if (d.errorRef) showReference(d.errorRef);
   if (d.retryOptions || d.retryBatch) {
-    const h = S.runs.find(item => item.id === (d.retryOptions || d.retryBatch));
+    const h = findRun(d.retryOptions || d.retryBatch);
     if (h && again(h)) openJobOpts(h.batch, h.service, { episodeIds: d.retryBatch ? failedItems(h) : [h.episodeId],
       ...(h.batch ? { batch: h.batch } : {}), ...(h.instance ? { sonarr: h.instance } : {}) });
   }
@@ -541,7 +608,8 @@ export function render(main, p) {
   main.addEventListener('click', onClick);
   main.addEventListener('submit', onSubmit);
   if (!library) state().then(draw, () => {});
-  if (S.runs) afterPaint().then(() => main === root && refresh());
+  if (params.run && !findRun(params.run)) { S.runs = null; S.rawList = null; }
+  if (hasData()) afterPaint().then(() => main === root && refresh());
   else refresh();
   let wasSyncing = isSyncing();
   const stopSync = onSync(st => {
@@ -562,6 +630,7 @@ export function render(main, p) {
   return () => {
     root = null;
     optsSeq++;
+    moreSeq++;
     asking = rerun = null;
     S.err = {};
     stopSync();

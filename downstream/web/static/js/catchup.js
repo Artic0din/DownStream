@@ -87,7 +87,8 @@ export function render(root) {
     if (checking || !sent.size || !root.isConnected) return;
     checking = setTimeout(() => {
       if (!root.isConnected) { checking = 0; return; }
-      api('/api/runs').then(cards => {
+      const batches = [...new Set(sent.values())].filter(Boolean);
+      api(batches.length ? `/api/runs?batch=${batches.map(encodeURIComponent).join(',')}` : '/api/runs').then(cards => {
         if (!root.isConnected) return;
         const of = ([id, job]) => cards.filter(c => c.batch === job && c.episodeId === id && !c.instance);  // a try before may have left its card
         const over = [...sent].filter(s => of(s).length && !of(s).some(c => c.outcome === 'running'));

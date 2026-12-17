@@ -31,7 +31,7 @@ import tempfile
 import threading
 import uuid
 import weakref
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -54,6 +54,7 @@ TMDB_SUGGEST_STORE = "tmdb_suggest"
 MOVIES_STORE = "movies"
 INBOX_STORE = "inbox"
 JOBS_STORE = "jobs"
+RUN_OUTCOME_FILTERS = frozenset({"all", "downloaded", "failed", "stopped", "kept", "unavailable"})
 _CACHE_KEY_CHUNK = 500
 _MAX_SQLITE_INT = (1 << 63) - 1
 _MIN_SQLITE_INT = -(1 << 63)
@@ -1704,6 +1705,204 @@ class StateDB:
                         matched.append((str(run_id), parsed))
         matched.sort(key=lambda item: item[0], reverse=True)
         return [card for _, card in matched]
+
+    def query_runs_paginated(
+        self,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        outcome: str = "all",
+        run_id: str | None = None,
+        active_runs: Collection[str] = (),
+        queued_cards: Sequence[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """Query paginated, filtered run history plus counts, paused progress, and batch failures in one snapshot."""
+        if outcome not in RUN_OUTCOME_FILTERS:
+            raise ValueError(f"Unsupported outcome filter: {outcome!r}")
+        active_set = frozenset(str(r) for r in active_runs if r)
+        active_list = sorted(active_set)
+
+        def _normalize(rid: str, ended_val: str | None, parsed: dict[str, Any]) -> dict[str, Any]:
+            if ended_val:
+                return parsed
+            return {**parsed, "outcome": "running" if rid in active_set else "interrupted"}
+
+        with self.read() as conn:
+            if active_list:
+                active_ph = ",".join("?" for _ in active_list)
+                v_expr = (
+                    f"CASE WHEN (ended IS NOT NULL AND ended != '') THEN COALESCE(outcome, '') "
+                    f"WHEN id IN ({active_ph}) THEN 'running' ELSE 'interrupted' END"
+                )
+                v_params: tuple[Any, ...] = tuple(active_list)
+            else:
+                v_expr = (
+                    "CASE WHEN (ended IS NOT NULL AND ended != '') THEN COALESCE(outcome, '') ELSE 'interrupted' END"
+                )
+                v_params = ()
+
+            count_row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN v = 'downloaded' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN v = 'failed' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN v IN ('stopped', 'cancelled', 'interrupted') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN v IN ('kept', 'import') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN v = 'unavailable' THEN 1 ELSE 0 END), 0)
+                FROM (SELECT {v_expr} AS v FROM runs)
+                WHERE v != 'running'
+                """,
+                v_params,
+            ).fetchone()
+            counts = {
+                "all": int(count_row[0]) if count_row else 0,
+                "downloaded": int(count_row[1]) if count_row else 0,
+                "failed": int(count_row[2]) if count_row else 0,
+                "stopped": int(count_row[3]) if count_row else 0,
+                "kept": int(count_row[4]) if count_row else 0,
+                "unavailable": int(count_row[5]) if count_row else 0,
+            }
+            total = counts[outcome]
+
+            where_sql = {
+                "all": f"({v_expr}) != 'running'",
+                "downloaded": f"({v_expr}) = 'downloaded'",
+                "failed": f"({v_expr}) = 'failed'",
+                "stopped": f"({v_expr}) IN ('stopped', 'cancelled', 'interrupted')",
+                "kept": f"({v_expr}) IN ('kept', 'import')",
+                "unavailable": f"({v_expr}) = 'unavailable'",
+            }[outcome]
+            page_rows = conn.execute(
+                f"SELECT id, ended, payload_json FROM runs WHERE {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*v_params, int(limit), int(offset)),
+            ).fetchall()
+            items: list[dict[str, Any]] = []
+            for rid, ended_val, raw in page_rows:
+                parsed = self._decode_run_payload(str(rid), raw)
+                if parsed is not None:
+                    items.append(_normalize(str(rid), ended_val, parsed))
+
+            selected: dict[str, Any] | None = None
+            if (
+                run_id
+                and not any(c.get("id") == run_id for c in items)
+                and not any(c.get("id") == run_id for c in queued_cards)
+            ):
+                sel_row = conn.execute("SELECT id, ended, payload_json FROM runs WHERE id = ?", (run_id,)).fetchone()
+                if sel_row is not None:
+                    parsed = self._decode_run_payload(str(sel_row[0]), sel_row[2])
+                    if parsed is not None:
+                        selected = _normalize(str(sel_row[0]), sel_row[1], parsed)
+
+            # Paused job progress ("X of Y done") across queued + all history rows for each paused batch.
+            queued_by_batch: dict[str, int] = {}
+            paused_batches: list[str] = []
+            for card in queued_cards:
+                batch_val = card.get("batch")
+                if not batch_val:
+                    continue
+                b = str(batch_val)
+                queued_by_batch[b] = queued_by_batch.get(b, 0) + 1
+                if card.get("paused") and b not in paused_batches:
+                    paused_batches.append(b)
+
+            batch_progress: dict[str, dict[str, int]] = {}
+            if paused_batches:
+                db_counts: dict[str, tuple[int, int]] = {}
+                for start in range(0, len(paused_batches), _CACHE_KEY_CHUNK):
+                    chunk = paused_batches[start : start + _CACHE_KEY_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""
+                        SELECT
+                            batch,
+                            COUNT(*),
+                            COALESCE(SUM(CASE WHEN ({v_expr}) = 'downloaded' THEN 1 ELSE 0 END), 0)
+                        FROM runs
+                        WHERE batch IN ({placeholders})
+                        GROUP BY batch
+                        """,
+                        (*v_params, *chunk),
+                    ).fetchall()
+                    for b_val, b_total, b_done in rows:
+                        db_counts[str(b_val)] = (int(b_done), int(b_total))
+                for b in paused_batches:
+                    done_count, db_total = db_counts.get(b, (0, 0))
+                    batch_progress[b] = {"done": done_count, "total": db_total + queued_by_batch.get(b, 0)}
+
+            # Batch failures (newest run per episode in each batch visible on the page) for "Retry N Failed With Options".
+            page_batches = list(
+                dict.fromkeys(
+                    str(c["batch"]) for c in (*items, *([selected] if selected is not None else [])) if c.get("batch")
+                )
+            )
+            batch_failures: dict[str, list[int]] = {}
+            if page_batches:
+                active_ep_keys: set[tuple[str, Any, str]] = {
+                    (str(c.get("instance") or ""), c.get("tvdbId"), str(c.get("sxxeyy") or "")) for c in queued_cards
+                }
+                if active_list:
+                    for start in range(0, len(active_list), _CACHE_KEY_CHUNK):
+                        chunk = active_list[start : start + _CACHE_KEY_CHUNK]
+                        placeholders = ",".join("?" for _ in chunk)
+                        for inst, tvdb_id, sxxeyy in conn.execute(
+                            f"SELECT instance, tvdb_id, sxxeyy FROM runs WHERE id IN ({placeholders})",
+                            chunk,
+                        ).fetchall():
+                            active_ep_keys.add((str(inst or ""), tvdb_id, str(sxxeyy or "")))
+                queued_batch_eps = {
+                    (str(c["batch"]), int(c["episodeId"]))
+                    for c in queued_cards
+                    if c.get("batch") and type(c.get("episodeId")) is int
+                }
+                batch_rows: list[tuple[str, str, str | None, str | None, int, Any, str, str]] = []
+                for start in range(0, len(page_batches), _CACHE_KEY_CHUNK):
+                    chunk = page_batches[start : start + _CACHE_KEY_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        f"""
+                        SELECT batch, id, ended, outcome, episode_id, tvdb_id, sxxeyy, instance
+                        FROM runs
+                        WHERE batch IN ({placeholders}) AND episode_id IS NOT NULL
+                        ORDER BY id DESC
+                        """,
+                        chunk,
+                    ).fetchall():
+                        batch_rows.append(
+                            (
+                                str(row[0]),
+                                str(row[1]),
+                                row[2],
+                                row[3],
+                                int(row[4]),
+                                row[5],
+                                str(row[6] or ""),
+                                str(row[7] or ""),
+                            )
+                        )
+                batch_rows.sort(key=lambda r: r[1], reverse=True)
+                seen_ep: set[tuple[str, int]] = set()
+                for b_val, rid, ended_val, row_out, ep_id, tvdb_id, sxxeyy, inst in batch_rows:
+                    ep_pair = (b_val, ep_id)
+                    if ep_pair in seen_ep:
+                        continue
+                    seen_ep.add(ep_pair)
+                    if ep_pair in queued_batch_eps:
+                        continue
+                    v_out = (row_out or "") if ended_val else ("running" if rid in active_set else "interrupted")
+                    if v_out == "failed" and (inst, tvdb_id, sxxeyy) not in active_ep_keys:
+                        batch_failures.setdefault(b_val, []).append(ep_id)
+
+        return {
+            "items": items,
+            "selected": selected,
+            "counts": counts,
+            "batch_progress": batch_progress,
+            "batch_failures": batch_failures,
+            "total": total,
+            "has_more": (int(offset) + len(items)) < total,
+        }
 
     def list_claimed_run_jobs(self) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
