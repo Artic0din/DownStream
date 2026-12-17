@@ -11547,7 +11547,8 @@ def _read_service_list_entry(
     try:
         _ensure_service_lists_migrated(db, store, legacy_path)
         entry = db.get_cache_entry(store, str(tvdb))
-    except OSError:
+    except OSError as error:
+        print(f"Could not read {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
         return None
     return entry if isinstance(entry, dict) else None
 
@@ -11560,7 +11561,8 @@ def _read_service_lists(
     try:
         _ensure_service_lists_migrated(db, store, legacy_path)
         entries = db.get_cache_entries(store, tvdb_keys)
-    except OSError:
+    except OSError as error:
+        print(f"Could not read {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
         return {}
     return {k: v for k, v in entries.items() if isinstance(v, dict)}
 
@@ -12426,7 +12428,7 @@ async def probe(request):
     # page found by the Sonarr list it sends. Set Up's Check names it by savedTvdbId alone: a tvdbId also keeps the
     # listing and searches the other services
     def _opt_tvdb(raw: object, label: str) -> int | None:
-        if isinstance(raw, bool):
+        if isinstance(raw, (bool, float)):
             raise web.HTTPBadRequest(text=f"Invalid {label}")
         if raw in (None, "", 0):
             return None

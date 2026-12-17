@@ -24478,7 +24478,13 @@ def test_service_lists_sqlite_migration_lock_order_isolation_and_route_validatio
         orig_read_cfg(),
     )
     assert cfg_calls_under_lock and not any(cfg_calls_under_lock)
-    # Untouched sibling row 99 survived single-row updates to 42 and 55.
+    # Verify keep_elsewhere, _update_multi_service_list_source, and untouched sibling row 99 all persisted cleanly.
+    row42 = web._read_service_list_entry(42)
+    assert row42["elsewhere"] == {"2": {"service": "STAN", "count": 4}}
+    assert row42["elsewhere_started"] == 100
+    row55 = web._read_service_list_entry(55)
+    assert row55["sources"]["IV"]["count"] == 1
+    assert row55["available"] == {"301": {"service": "S01E01", "source": "IV"}}
     assert web._read_service_list_entry(99)["available"] == {"202": {"service": "S01E01"}}
 
     # Migrated entry lacking "checked" succeeds on qualities_patch without KeyError.
@@ -24597,6 +24603,9 @@ def test_service_lists_sqlite_migration_lock_order_isolation_and_route_validatio
             r_zero = await client.get("/api/probe/0", headers=h)
             r_big = await client.get(f"/api/probe/{(1 << 63) + 1}", headers=h)
             r_post_bool = await client.post("/api/probe", json={"show": show, "tvdbId": True}, headers=h)
+            r_post_float_zero = await client.post(
+                "/api/probe", json={"show": show, "seriesId": 10, "tvdbId": 0.0}, headers=h
+            )
             r_post_bad = await client.post("/api/probe", json={"show": show, "tvdbId": "abc"}, headers=h)
             r_post_big = await client.post("/api/probe", json={"show": show, "tvdbId": (1 << 63) + 1}, headers=h)
             r_post_padded = await client.post(
@@ -24610,12 +24619,13 @@ def test_service_lists_sqlite_migration_lock_order_isolation_and_route_validatio
                 r_zero.status,
                 r_big.status,
                 r_post_bool.status,
+                r_post_float_zero.status,
                 r_post_bad.status,
                 r_post_big.status,
                 r_post_padded.status,
             )
 
-    st_ok, body_ok, st_zero, st_big, st_bool, st_bad, st_pbig, st_pad = asyncio.run(check_routes())
+    st_ok, body_ok, st_zero, st_big, st_bool, st_fzero, st_bad, st_pbig, st_pad = asyncio.run(check_routes())
     assert st_ok == 200 and body_ok["available"] == {"101": {"service": "S01E01"}}
-    assert (st_zero, st_big, st_bool, st_bad, st_pbig) == (400, 400, 400, 400, 400)
+    assert (st_zero, st_big, st_bool, st_fzero, st_bad, st_pbig) == (400, 400, 400, 400, 400, 400)
     assert st_pad == 200 and " 042 " not in web._read_service_lists()
