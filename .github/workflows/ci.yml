@@ -22,7 +22,6 @@ jobs:
     timeout-minutes: 25
     outputs:
       image: ${{ steps.affected.outputs.image }}
-      tests: ${{ steps.affected.outputs.tests }}
     env:
       UV_NO_SYNC: "1"
     steps:
@@ -71,8 +70,8 @@ jobs:
           /tmp/gitleaks detect --source . --log-opts="HEAD" --redact --no-banner
 
   test-unit:
-    needs: [lint-and-security]
-    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || ((github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.lint-and-security.outputs.tests == 'true')
+    # Runs alongside lint on PRs; main pushes skip it because the PR already ran it.
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
