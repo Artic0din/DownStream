@@ -560,14 +560,14 @@ class StateDB:
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
         """Execute an exclusive write transaction under non-reentrant ``_write_lock`` + ``BEGIN IMMEDIATE``."""
-        quarantined: Path | None = None
-        handlers: tuple[Callable[[Path], None], ...] = ()
-        with self._write_lock:
-            quarantined, handlers = self._ensure_ready_locked()
-            conn = self._pool.get()
-            with self._transaction(conn, "BEGIN IMMEDIATE", "write") as tx_conn:
-                yield tx_conn
-        if quarantined is not None:
+        while True:
+            with self._write_lock:
+                quarantined, handlers = self._ensure_ready_locked()
+                if quarantined is None:
+                    conn = self._pool.get()
+                    with self._transaction(conn, "BEGIN IMMEDIATE", "write") as tx_conn:
+                        yield tx_conn
+                    return
             for handler in handlers:
                 handler(quarantined)
 

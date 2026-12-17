@@ -249,6 +249,31 @@ def test_corrupt_page_detected_by_quick_check_row_is_quarantined(tmp_path: Path)
         db.close()
 
 
+def test_write_runs_corruption_handlers_before_transaction_even_if_write_fails(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db_path.write_bytes(b"corrupt header bytes" * 100)
+
+    order: list[str] = []
+    db = StateDB(db_path)
+
+    def on_corrupt(_quarantined: Path) -> None:
+        order.append("handler")
+        with db.write() as conn:
+            conn.execute("CREATE TABLE recovered_flag (val INTEGER NOT NULL)")
+            conn.execute("INSERT INTO recovered_flag VALUES (1)")
+
+    db.register_corruption_handler(on_corrupt)
+    try:
+        with pytest.raises(RuntimeError, match="caller boom"):
+            with db.write() as conn:
+                order.append("caller_write")
+                assert conn.execute("SELECT val FROM recovered_flag").fetchone() == (1,)
+                raise RuntimeError("caller boom")
+        assert order == ["handler", "caller_write"]
+    finally:
+        db.close()
+
+
 def test_store_revisions_and_cache_token_are_consistent_across_threads(tmp_path: Path):
     db_path = tmp_path / "state.db"
     db = StateDB.for_path(db_path)
