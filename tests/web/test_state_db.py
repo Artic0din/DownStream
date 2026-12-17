@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import logging
 import os
 import sqlite3
@@ -698,3 +699,140 @@ def test_close_state_db_respects_active_lifecycle_and_closes_evicted_db(tmp_path
         assert db2.path == (d2 / "state.db").resolve()
     finally:
         coord.close_state_db()
+
+
+def test_schema_upgrades_from_v1_to_v2_and_creates_cache_entries(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    raw = sqlite3.connect(db_path)
+    raw.executescript(
+        """
+        CREATE TABLE schema_migrations (
+            store TEXT PRIMARY KEY NOT NULL,
+            source_path TEXT NOT NULL,
+            migrated_at TEXT NOT NULL,
+            row_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE store_revisions (
+            store TEXT PRIMARY KEY NOT NULL,
+            rev INTEGER NOT NULL DEFAULT 0
+        );
+        PRAGMA user_version = 1;
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    db = StateDB(db_path)
+    try:
+        db.ensure_ready()
+        with db.read() as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert "cache_entries" in tables
+        db.set_cache_entry("availability_cache", "349422", {"checked": "2026-06-01T00:00:00Z", "services": []})
+        assert db.get_cache_entry("availability_cache", "349422") == {
+            "checked": "2026-06-01T00:00:00Z",
+            "services": [],
+        }
+    finally:
+        db.close()
+
+
+def test_cache_entries_crud_chunked_reads_and_revisions(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        items = {str(i): {"v": i} for i in range(620)}
+        assert db.set_cache_entries("demo_cache", items) == 620
+        with db.read() as conn:
+            assert db.read_revision(conn, "demo_cache") == 1
+        # Chunked IN query above 500 keys returns all matches accurately.
+        fetched = db.get_cache_entries("demo_cache", [str(i) for i in range(620)])
+        assert len(fetched) == 620
+        assert fetched["0"] == {"v": 0}
+        assert fetched["619"] == {"v": 619}
+        assert db.get_cache_entries("demo_cache", []) == {}
+        assert db.delete_cache_entry("demo_cache", "0") is True
+        assert db.delete_cache_entry("demo_cache", "0") is False
+        assert db.get_cache_entry("demo_cache", "0") is None
+        assert db.clear_cache_store("demo_cache") == 619
+        assert db.get_cache_entries("demo_cache") == {}
+    finally:
+        db.close()
+
+
+def test_migrate_json_dict_cache_imports_valid_and_leaves_malformed_intact(tmp_path: Path):
+    legacy = tmp_path / "availability_cache.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "349422": {"checked": "2026-06-01T00:00:00Z", "services": [{"service": "STAN"}]},
+                "202": {"checked": "2026-06-02T00:00:00Z", "services": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    db = StateDB(tmp_path / "state.db")
+    try:
+        migrated = db.migrate_json_dict_cache(
+            state_db.AVAILABILITY_STORE,
+            legacy,
+            updated_at_fn=lambda v: str(v.get("checked") or "") if isinstance(v, dict) else "",
+            value_filter=lambda v: isinstance(v, dict),
+        )
+        assert migrated is True
+        assert not legacy.exists()
+        assert (tmp_path / "availability_cache.json.migrated").is_file()
+        assert db.get_cache_entry(state_db.AVAILABILITY_STORE, "349422")["services"] == [{"service": "STAN"}]
+        assert db.get_cache_entry(state_db.AVAILABILITY_STORE, "202")["checked"] == "2026-06-02T00:00:00Z"
+
+        # Malformed JSON file is left untouched and NOT marked migrated.
+        bad = tmp_path / "bad_cache.json"
+        bad_text = '{"999": {"checked": "broken"'
+        bad.write_text(bad_text, encoding="utf-8")
+        with pytest.raises(StateDBError):
+            db.migrate_json_dict_cache("bad_store", bad)
+        assert not db.is_migrated("bad_store")
+        assert bad.read_text(encoding="utf-8") == bad_text
+        assert not (tmp_path / "bad_cache.json.migrated").exists()
+    finally:
+        db.close()
+
+
+def test_availability_membership_observations_are_monotonic_and_scoped_per_db(tmp_path: Path):
+    db1 = StateDB(tmp_path / "a" / "state.db")
+    db2 = StateDB(tmp_path / "b" / "state.db")
+    try:
+        db1.record_availability_membership("availability_cache", "349422", 200, ["STAN", "ATVP"])
+        db1.record_availability_membership("availability_cache", "349422", 100, ["BINGE"])
+        assert db1.get_availability_membership("availability_cache", "349422") == (200, ["ATVP", "STAN"])
+        db1.record_availability_membership("availability_cache", "349422", 300, ["STAN"])
+        assert db1.get_availability_membership("availability_cache", "349422") == (300, ["STAN"])
+        assert db2.get_availability_membership("availability_cache", "349422") is None
+        db1.close()
+        assert db1.get_availability_membership("availability_cache", "349422") is None
+    finally:
+        db1.close()
+        db2.close()
+
+
+def test_migrate_json_dict_cache_handles_non_utf8_and_write_on_commit_skips_rollback(tmp_path: Path):
+    bad = tmp_path / "binary_cache.json"
+    bad_bytes = b"\xff\xfe\x00\x01not-utf8"
+    bad.write_bytes(bad_bytes)
+    db = StateDB(tmp_path / "state.db")
+    try:
+        with pytest.raises(state_db.LegacyStoreFormatError):
+            db.migrate_json_dict_cache("bin_store", bad)
+        assert not db.is_migrated("bin_store")
+        assert bad.read_bytes() == bad_bytes
+
+        committed: list[str] = []
+        with pytest.raises(RuntimeError, match="abort"):
+            with db.write(on_commit=lambda: committed.append("ran")):
+                raise RuntimeError("abort")
+        assert committed == []
+        with db.write(on_commit=lambda: committed.append("ran")):
+            pass
+        assert committed == ["ran"]
+    finally:
+        db.close()

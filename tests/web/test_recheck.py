@@ -232,9 +232,11 @@ async def test_authenticated_tv_rechecks_include_extra_libraries_and_reuse_cache
             last = (await (await client.get(path)).json())["tv"]["last"]
             assert (last["total"], last["checked"], last["skipped"], last["failed"]) == (2, checked, skipped, 0), last
 
-    cache = json.loads((tmp_path / "availability_cache.json").read_text())
+    cache = ui._read_availability_entries(coord)
     assert set(cache) == {"202", "349422"}
     assert [(row["service"], row["status"]) for row in cache["349422"]["services"]] == [("STAN", "found")]
+    assert not (tmp_path / "availability_cache.json").exists()
+    assert ui._read_availability_entries(default / "availability_cache.json") == {}
     assert not (default / "availability_cache.json").exists()
     assert (tmp_path / "config.yaml").read_bytes() == before
 

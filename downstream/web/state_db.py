@@ -21,6 +21,7 @@ path across threads and ``JobCoordinator`` instances:
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -29,7 +30,7 @@ import stat
 import tempfile
 import threading
 import weakref
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -40,9 +41,11 @@ from downstream.web.files import FSYNC_UNSUPPORTED_ERRNOS, PRIVATE, fsync_direct
 
 log = logging.getLogger("downstream.web.state_db")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 WAL_AUTOCHECKPOINT_PAGES = 1000
+AVAILABILITY_STORE = "availability_cache"
+_CACHE_KEY_CHUNK = 500
 
 # Network filesystems where SQLite WAL shared-memory locking is unsafe.
 NETWORK_FS_TYPES = frozenset(
@@ -98,6 +101,10 @@ class StateDBError(OSError):
         super().__init__(message)
         self.sqlite_errorcode = sqlite_errorcode
         self.sqlite_errorname = sqlite_errorname
+
+
+class LegacyStoreFormatError(StateDBError):
+    """Raised when a legacy JSON file cannot be decoded or has an unexpected shape."""
 
 
 def _base_errorcode(exc: BaseException) -> int | None:
@@ -345,6 +352,9 @@ class StateDB:
         self.quarantined_path: Path | None = None
         self._migrators: list[tuple[str, Callable[[StateDB], Any]]] = []
         self._corruption_handlers: list[Callable[[Path], None]] = []
+        self._migrated_stores_lock = threading.Lock()
+        self._migrated_stores: set[str] = set()
+        self._availability_membership_seen: dict[tuple[str, str], tuple[int, list[str]]] = {}
         # Pass only decoupled objects so _finalizer never holds a strong reference back to self.
         self._finalizer = weakref.finalize(self, _checkpoint_and_close_pool, self._pool, self._write_lock, self._cfg)
 
@@ -449,9 +459,12 @@ class StateDB:
                 os.replace(src, dst)
                 _chmod_private(dst)
         fsync_directory(self.path.parent, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
-        self._generation += 1
+        with self._migrated_stores_lock:
+            self._generation += 1
+            self._migrated_stores.clear()
         self.recovered_from_corruption = True
         self.quarantined_path = quarantine_base
+        self._availability_membership_seen.clear()
         log.error(
             "Quarantined corrupt SQLite state database %s to %s and recreated a clean database",
             self.path,
@@ -483,6 +496,19 @@ class StateDB:
                     )
                     """
                 )
+            if current_ver < 2:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS cache_entries (
+                        store TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (store, key)
+                    )
+                    """
+                )
+            if current_ver < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except BaseException:
@@ -504,6 +530,7 @@ class StateDB:
                 )
             self._negotiate_journal_mode_locked(conn)
             self._init_schema_locked(conn)
+            _tighten_sidecars(self.path)
             self._initialized = True
             return None, ()
         except (StateDBError, sqlite3.Error) as exc:
@@ -517,6 +544,7 @@ class StateDB:
                 conn = self._pool.get()
                 self._negotiate_journal_mode_locked(conn)
                 self._init_schema_locked(conn)
+                _tighten_sidecars(self.path)
                 self._initialized = True
             except sqlite3.Error as recreate_exc:
                 raise _wrap_sqlite_error(
@@ -567,8 +595,12 @@ class StateDB:
             yield tx_conn
 
     @contextmanager
-    def write(self) -> Iterator[sqlite3.Connection]:
-        """Execute an exclusive write transaction under non-reentrant ``_write_lock`` + ``BEGIN IMMEDIATE``."""
+    def write(self, *, on_commit: Callable[[], None] | None = None) -> Iterator[sqlite3.Connection]:
+        """Execute an exclusive write transaction under non-reentrant ``_write_lock`` + ``BEGIN IMMEDIATE``.
+
+        If ``on_commit`` is supplied, it runs while still holding ``_write_lock`` immediately after
+        ``COMMIT`` succeeds (and never runs if the transaction rolls back).
+        """
         while True:
             with self._write_lock:
                 quarantined, handlers = self._ensure_ready_locked()
@@ -576,6 +608,8 @@ class StateDB:
                     conn = self._pool.get()
                     with self._transaction(conn, "BEGIN IMMEDIATE", "write") as tx_conn:
                         yield tx_conn
+                    if on_commit is not None:
+                        on_commit()
                     return
             for handler in handlers:
                 handler(quarantined)
@@ -605,6 +639,221 @@ class StateDB:
 
     def is_migrated(self, store: str) -> bool:
         return self._migration_row_count(store) is not None
+
+    def ensure_store_migrated(self, store: str, migrator: Callable[[StateDB], Any]) -> None:
+        """Run ``migrator`` once per open lifecycle until ``store`` is recorded in ``schema_migrations``."""
+        with self._migrated_stores_lock:
+            if store in self._migrated_stores:
+                return
+            gen = self._generation
+        migrator(self)
+        if self.is_migrated(store):
+            with self._migrated_stores_lock:
+                if self._generation == gen:
+                    self._migrated_stores.add(store)
+
+    def get_cache_entry_in(self, conn: sqlite3.Connection, store: str, key: str) -> Any | None:
+        row = conn.execute(
+            "SELECT payload_json FROM cache_entries WHERE store = ? AND key = ?",
+            (store, str(key)),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row[0])
+        except (ValueError, RecursionError):
+            log.warning("Ignoring corrupt JSON payload in cache_entries(%r, %r)", store, key)
+            return None
+
+    def get_cache_entries_in(
+        self,
+        conn: sqlite3.Connection,
+        store: str,
+        keys: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        results: dict[str, Any] = {}
+        if keys is None:
+            rows = conn.execute("SELECT key, payload_json FROM cache_entries WHERE store = ?", (store,)).fetchall()
+            for row_key, raw in rows:
+                try:
+                    results[str(row_key)] = json.loads(raw)
+                except (ValueError, RecursionError):
+                    log.warning("Ignoring corrupt JSON payload in cache_entries(%r, %r)", store, row_key)
+            return results
+        unique_keys = list(dict.fromkeys(str(k) for k in keys))
+        if not unique_keys:
+            return results
+        for start in range(0, len(unique_keys), _CACHE_KEY_CHUNK):
+            chunk = unique_keys[start : start + _CACHE_KEY_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT key, payload_json FROM cache_entries WHERE store = ? AND key IN ({placeholders})",
+                (store, *chunk),
+            ).fetchall()
+            for row_key, raw in rows:
+                try:
+                    results[str(row_key)] = json.loads(raw)
+                except (ValueError, RecursionError):
+                    log.warning("Ignoring corrupt JSON payload in cache_entries(%r, %r)", store, row_key)
+        return results
+
+    def upsert_cache_entries_in(
+        self,
+        conn: sqlite3.Connection,
+        store: str,
+        items: Mapping[str, Any],
+        *,
+        updated_at: str | None = None,
+        updated_at_fn: Callable[[Any], str] | None = None,
+    ) -> int:
+        if not items:
+            return 0
+        default_ts = updated_at or datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                store,
+                str(key),
+                json.dumps(value, separators=(",", ":")),
+                (updated_at_fn(value) if updated_at_fn is not None else "") or default_ts,
+            )
+            for key, value in items.items()
+        ]
+        conn.executemany(
+            """
+            INSERT INTO cache_entries(store, key, payload_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(store, key) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+            """,
+            rows,
+        )
+        self.bump_revision(conn, store)
+        return len(rows)
+
+    def get_cache_entry(self, store: str, key: str) -> Any | None:
+        with self.read() as conn:
+            return self.get_cache_entry_in(conn, store, key)
+
+    def get_cache_entries(self, store: str, keys: Sequence[str] | None = None) -> dict[str, Any]:
+        with self.read() as conn:
+            return self.get_cache_entries_in(conn, store, keys)
+
+    def set_cache_entry(self, store: str, key: str, value: Any, *, updated_at: str | None = None) -> None:
+        with self.write() as conn:
+            self.upsert_cache_entries_in(conn, store, {str(key): value}, updated_at=updated_at)
+
+    def set_cache_entries(
+        self,
+        store: str,
+        items: Mapping[str, Any],
+        *,
+        updated_at: str | None = None,
+        updated_at_fn: Callable[[Any], str] | None = None,
+    ) -> int:
+        if not items:
+            return 0
+        with self.write() as conn:
+            return self.upsert_cache_entries_in(
+                conn,
+                store,
+                items,
+                updated_at=updated_at,
+                updated_at_fn=updated_at_fn,
+            )
+
+    def delete_cache_entry(self, store: str, key: str) -> bool:
+        with self.write() as conn:
+            cur = conn.execute("DELETE FROM cache_entries WHERE store = ? AND key = ?", (store, str(key)))
+            if cur.rowcount:
+                self.bump_revision(conn, store)
+                return True
+            return False
+
+    def clear_cache_store(self, store: str) -> int:
+        with self.write() as conn:
+            cur = conn.execute("DELETE FROM cache_entries WHERE store = ?", (store,))
+            if cur.rowcount:
+                self.bump_revision(conn, store)
+            return int(cur.rowcount)
+
+    def migrate_json_dict_cache(
+        self,
+        store: str,
+        source_path: Path,
+        *,
+        updated_at_fn: Callable[[Any], str] | None = None,
+        value_filter: Callable[[Any], bool] | None = None,
+    ) -> bool:
+        """One-time idempotent migration from a flat JSON object file into ``cache_entries``."""
+
+        def _load_rows(path: Path) -> list[tuple[str, str, str, str]]:
+            try:
+                raw = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                raise
+            except UnicodeDecodeError as exc:
+                raise LegacyStoreFormatError(f"Invalid UTF-8 in {path}") from exc
+            except OSError as exc:
+                raise StateDBError(f"Cannot read legacy cache {path}: {exc}") from exc
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
+                raise LegacyStoreFormatError(f"Invalid JSON in {path}") from exc
+            if not isinstance(parsed, dict):
+                raise LegacyStoreFormatError(f"Invalid JSON in {path}: expected object")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            rows: list[tuple[str, str, str, str]] = []
+            for key, value in parsed.items():
+                if value_filter is not None and not value_filter(value):
+                    continue
+                ts = (updated_at_fn(value) if updated_at_fn is not None else "") or now_iso
+                rows.append((store, str(key), json.dumps(value, separators=(",", ":")), ts))
+            return rows
+
+        def _insert_rows(conn: sqlite3.Connection, rows: Sequence[tuple[str, str, str, str]]) -> int:
+            if not rows:
+                return 0
+            cur = conn.executemany(
+                "INSERT INTO cache_entries(store, key, payload_json, updated_at) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            return int(cur.rowcount)
+
+        return self.migrate_store(store, source_path, _load_rows, _insert_rows)
+
+    def record_availability_membership_locked(
+        self,
+        store: str,
+        tvdb_key: str,
+        started_ns: int,
+        current_tags: Sequence[str],
+    ) -> None:
+        """Record observed service membership; caller must hold ``self._write_lock``."""
+        tags = sorted({str(t).strip() for t in current_tags if isinstance(t, str) and t.strip()})
+        key = (store, str(tvdb_key))
+        prev = self._availability_membership_seen.get(key)
+        if prev is None or started_ns >= prev[0]:
+            self._availability_membership_seen[key] = (started_ns, tags)
+
+    def get_availability_membership_locked(self, store: str, tvdb_key: str) -> tuple[int, list[str]] | None:
+        """Read observed service membership; caller must hold ``self._write_lock``."""
+        found = self._availability_membership_seen.get((store, str(tvdb_key)))
+        return (found[0], list(found[1])) if found is not None else None
+
+    def record_availability_membership(
+        self,
+        store: str,
+        tvdb_key: str,
+        started_ns: int,
+        current_tags: Sequence[str],
+    ) -> None:
+        with self._write_lock:
+            self.record_availability_membership_locked(store, tvdb_key, started_ns, current_tags)
+
+    def get_availability_membership(self, store: str, tvdb_key: str) -> tuple[int, list[str]] | None:
+        with self._write_lock:
+            return self.get_availability_membership_locked(store, tvdb_key)
 
     def migrate_store(
         self,
@@ -761,7 +1010,10 @@ class StateDB:
                 if conn is not None:
                     _close_connections((conn,))
         self._initialized = False
-        self._generation += 1
+        self._availability_membership_seen.clear()
+        with self._migrated_stores_lock:
+            self._generation += 1
+            self._migrated_stores.clear()
 
     def close(self) -> None:
         """Close every tracked connection and run a best-effort WAL TRUNCATE checkpoint under ``_write_lock``."""
