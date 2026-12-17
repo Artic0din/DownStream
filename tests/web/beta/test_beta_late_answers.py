@@ -16,12 +16,13 @@ from beta_harness import FAILED_RUN, PASSWORD, configured, on_screen, seed_downl
 
 APP = Path(downstream.web.__file__).parent / "static" / "js" / "app.js"
 # a param's value where the route takes more than a plain word: Harbor Lights, managed in configured(); the failed run
-# seed_downloads() leaves; the first built-in ladder
+# seed_downloads() leaves; the first built-in ladder; a built-in profile preset
 PARAMS = {
     "tvdb": "900001",
     "tmdb": "700001",
     "run": FAILED_RUN,
     "ladder": "0",
+    "preset": "1080p%20Quality%20HDR",
     "query": "signin=DSNP&return=%23%2Fseries",
 }
 ELSEWHERE = [

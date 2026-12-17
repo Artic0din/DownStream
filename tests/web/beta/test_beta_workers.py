@@ -93,7 +93,8 @@ def test_workers_crud_test_routing_and_rollback(downstream, tmp_path, screen: Pa
         dlg.get_by_label("Max Concurrent").fill("2")
         dlg.get_by_role("button", name="Test").click()
         # The mock worker predates the shared-storage marker check, so the sheet says it was not checked.
-        expect(dlg.get_by_text("Connected · 2 services · shared storage not checked")).to_be_visible()
+        expect(page.locator("#live")).to_contain_text("Connected · 2 services · shared storage not checked")
+        expect(on_screen(dlg, "Connected · 2 services · shared storage not checked")).to_be_visible()
         dlg.get_by_role("button", name="Save").click()
         closed(page)
 
@@ -126,7 +127,8 @@ def test_workers_crud_test_routing_and_rollback(downstream, tmp_path, screen: Pa
         expect(edit_dlg.get_by_label("API Key")).to_have_value("")
         before_tests = worker_state["tested"]
         edit_dlg.get_by_role("button", name="Test").click()
-        expect(edit_dlg.get_by_text("Connected · 2 services")).to_be_visible()
+        expect(page.locator("#live")).to_contain_text("Connected · 2 services")
+        expect(on_screen(edit_dlg, "Connected · 2 services")).to_be_visible()
         assert worker_state["tested"] > before_tests
 
         edit_dlg.get_by_label("Name").fill("us-worker")
