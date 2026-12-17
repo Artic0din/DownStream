@@ -1,10 +1,11 @@
 import { afterPaint, esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, time, when, img,
-  epLine, goRow, badge, needing, checkSync, onSync, syncErr, isSyncing, redraw } from 'app';
+  epLine, goRow, badge, needing, checkSync, onSync, syncErr, isSyncing, redraw, session } from 'app';
+import { createTerminalController } from '../../../../frontend/src/api/terminal.ts';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 const PAGE_SIZE = 20, MAX_LOG_LINES = 2000, MAX_TAIL_CHARS = 32768;
 const S = { runs: null, approvals: [], leftovers: [], questions: 0, live: [], filter: 'all', limit: PAGE_SIZE, pausedAll: false, details: '', err: {} };
-const LOG = { run: '', ws: null, lines: [], tail: '', err: false, el: null, tailEl: null, tailText: '' };
-let root = null, params = {}, optsSeq = 0;
+const LOG = { lines: [], tail: '', err: false, el: null, tailEl: null, tailText: '' };
+let root = null, params = {}, optsSeq = 0, terminal = null;
 const videoTag = v => v ? [v.quality && `${v.quality}p`, { AVC: 'H.264', HEVC: 'H.265' }[v.vcodec] || v.vcodec].filter(Boolean).join(' ') : '';
 /* ---------- Words and figures ---------- */
 const gb = (bytes, digits = 1) => (bytes / 1e9).toFixed(digits);
@@ -317,54 +318,69 @@ function appendLines(added) {
   LOG.el.insertBefore(frag, LOG.tailEl);
 }
 
+function resetLogBuffer(remount = false) {
+  LOG.lines = [];
+  LOG.tail = '';
+  LOG.err = false;
+  LOG.tailText = '';
+  if (remount && LOG.el?.isConnected) {
+    mountLog(LOG.el);
+  } else {
+    if (LOG.el?.isConnected) LOG.el.textContent = '';
+    LOG.el = null;
+    LOG.tailEl = null;
+  }
+}
+
 function showLog() {
   const el = !document.hidden && root?.querySelector('pre[data-own]:not([hidden])');
   if (!el) return closeLog();
-  if (LOG.run !== params.run) openLog(params.run);
+  if (terminal?.getRun() !== params.run) openLog(params.run);
   if (LOG.el !== el) mountLog(el);
 }
 
 function openLog(run) {
   closeLog();
-  const ws = LOG.ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/terminal?run=${encodeURIComponent(run)}`);
-  const text = new TextDecoder();
-  LOG.run = run;
-  ws.binaryType = 'arraybuffer';
-  ws.onmessage = e => {
-    if (LOG.ws !== ws || !root) return;
-    LOG.tail += text.decode(e.data, { stream: true });
-    const cut = LOG.tail.lastIndexOf('\n') + 1;  // whole lines are final; the last one can still be written over
-    if (cut) {
-      const added = plain(LOG.tail.slice(0, cut - 1));
-      LOG.tail = LOG.tail.slice(cut);
-      appendLines(added);
-    }
-    const r = LOG.tail.lastIndexOf('\r');
-    if (r > 0) {
-      const prev = LOG.tail.slice(0, r);
-      if (prev.includes('\r') || prev.length > 256) LOG.tail = `${plain(prev)[0]}\r${LOG.tail.slice(r + 1)}`;
-    }
-    if (LOG.tail.length > MAX_TAIL_CHARS) LOG.tail = LOG.tail.slice(-MAX_TAIL_CHARS);
-    syncTail();
-  };
-  ws.onclose = e => {  // nothing came: no log was kept, so the lines its card accounts for
-    const h = S.runs?.find(c => c.id === run);
-    if (LOG.ws !== ws || LOG.lines.length || LOG.tail || !h) return;
-    if (e.wasClean) {
-      appendLines([`▸ ${name(h)} on ${svc(h.service)}`]);
-      LOG.tail = (out(h)[2](h) || '').slice(0, MAX_TAIL_CHARS);
-    } else {
-      LOG.err = true;
-      LOG.tail = 'The log didn’t load. Try again.';
-    }
-    if (root) syncTail();
-  };
+  if (!terminal) return;
+  terminal.open(run, {
+    onChunk: chunk => {
+      if (!root) return;
+      LOG.tail += chunk;
+      const cut = LOG.tail.lastIndexOf('\n') + 1;  // whole lines are final; the last one can still be written over
+      if (cut) {
+        const added = plain(LOG.tail.slice(0, cut - 1));
+        LOG.tail = LOG.tail.slice(cut);
+        appendLines(added);
+      }
+      const r = LOG.tail.lastIndexOf('\r');
+      if (r > 0) {
+        const prev = LOG.tail.slice(0, r);
+        if (prev.includes('\r') || prev.length > 256) LOG.tail = `${plain(prev)[0]}\r${LOG.tail.slice(r + 1)}`;
+      }
+      if (LOG.tail.length > MAX_TAIL_CHARS) LOG.tail = LOG.tail.slice(-MAX_TAIL_CHARS);
+      syncTail();
+    },
+    onClose: e => {  // nothing came: no log was kept, so the lines its card accounts for
+      const h = S.runs?.find(c => c.id === run);
+      if (LOG.lines.length || LOG.tail || !h) return;
+      if (e.wasClean) {
+        appendLines([`▸ ${name(h)} on ${svc(h.service)}`]);
+        LOG.tail = (out(h)[2](h) || '').slice(0, MAX_TAIL_CHARS);
+      } else {
+        LOG.err = true;
+        LOG.tail = 'The log didn’t load. Try again.';
+      }
+      if (root) syncTail();
+    },
+    onReset: () => {
+      resetLogBuffer(true);
+    },
+  });
 }
 
 function closeLog() {
-  LOG.ws?.close();
-  if (LOG.el?.isConnected) LOG.el.textContent = '';
-  Object.assign(LOG, { run: '', ws: null, lines: [], tail: '', err: false, el: null, tailEl: null, tailText: '' });
+  terminal?.close();
+  resetLogBuffer(false);
 }
 
 /* ---------- The server ---------- */
@@ -519,6 +535,8 @@ export function render(main, p) {
   S.filter = 'all';
   S.limit = PAGE_SIZE;
   S.details = '';
+  terminal?.dispose();
+  terminal = createTerminalController({ session });
   let entering = true;
   main.addEventListener('click', onClick);
   main.addEventListener('submit', onSubmit);
@@ -539,17 +557,19 @@ export function render(main, p) {
   entering = false;
   draw();
   const tick = setInterval(() => S.live.length && refresh(), 5000);
-  const onVis = () => showLog();
+  const onVis = () => { if (!document.hidden) showLog(); };
   document.addEventListener('visibilitychange', onVis);
   return () => {
     root = null;
     optsSeq++;
     asking = rerun = null;
     S.err = {};
-    document.removeEventListener('visibilitychange', onVis);
     stopSync();
     stopLive();
     clearInterval(tick);
+    document.removeEventListener('visibilitychange', onVis);
     closeLog();
+    terminal?.dispose();
+    terminal = null;
   };
 }
