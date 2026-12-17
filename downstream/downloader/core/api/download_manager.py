@@ -129,6 +129,92 @@ OWNER_ONLY_FIELDS = frozenset({"approval", "authentication"})
 TERMINAL_STATUSES = (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
 
 
+def _consume_task_result(task: asyncio.Task[Any]) -> None:
+    """Mark a finished task's exception retrieved without adopting its loop."""
+    if not task.done() or task.cancelled():
+        return
+    task.exception()
+
+
+def _cancel_task(task: asyncio.Task[Any]) -> None:
+    """Request cancellation on the loop that owns ``task``."""
+    if task.done():
+        return
+    owner = task.get_loop()
+    try:
+        current = asyncio.get_running_loop()
+    except RuntimeError:
+        current = None
+    if owner is not current and not owner.is_closed() and owner.is_running():
+        owner.call_soon_threadsafe(task.cancel)
+        return
+    task.cancel()
+
+
+async def _wait_for_task(task: asyncio.Task[Any]) -> None:
+    """Wait for ``task`` even when it belongs to another event loop.
+
+    Python 3.14's ``asyncio.gather`` raises ``ValueError`` for a future created on a
+    different loop. The shared manager is constructed on whatever loop is running and
+    may be shut down later on another one.
+    """
+    current = asyncio.get_running_loop()
+    owner = task.get_loop()
+    if owner is current:
+        await asyncio.gather(task, return_exceptions=True)
+        return
+    if task.done():
+        _consume_task_result(task)
+        return
+    if owner.is_closed() or not owner.is_running():
+        return
+    finished = threading.Event()
+
+    def _on_done(_done: asyncio.Task[Any]) -> None:
+        finished.set()
+
+    try:
+        owner.call_soon_threadsafe(task.add_done_callback, _on_done)
+    except RuntimeError:
+        if task.done():
+            _consume_task_result(task)
+        return
+    await asyncio.to_thread(finished.wait)
+    _consume_task_result(task)
+
+
+async def _wait_for_tasks(tasks: list[asyncio.Task[Any]]) -> None:
+    current = asyncio.get_running_loop()
+    local = [task for task in tasks if task.get_loop() is current]
+    for task in tasks:
+        if task.get_loop() is not current:
+            await _wait_for_task(task)
+    if local:
+        await asyncio.gather(*local, return_exceptions=True)
+
+
+def _signal_event(event: asyncio.Event) -> None:
+    """Set ``event``. Waiters on a closed loop cannot be woken; the flag still sticks."""
+    try:
+        event.set()
+    except RuntimeError:
+        return
+
+
+def _stranded(task: asyncio.Task[Any]) -> bool:
+    """True when ``task`` cannot finish: its loop is closed or no longer running."""
+    if task.done():
+        return False
+    owner = task.get_loop()
+    try:
+        current: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        current = None
+    if owner is current:
+        return False
+    return owner.is_closed() or not owner.is_running()
+
+
 @dataclass
 class DownloadJob(JobProgress):
     """Represents a download job with all its parameters and status; its progress fields come from the worker."""
@@ -548,6 +634,14 @@ DEFAULT_MAX_QUEUED_JOBS = 500
 DEFAULT_MAX_RETAINED_JOBS = 1000
 
 
+@dataclass
+class _HistoryWrite:
+    """One history record passed to a worker thread. A second writer sees ``finished`` and skips it."""
+
+    job: DownloadJob
+    finished: threading.Event = field(default_factory=threading.Event)
+
+
 class DownloadQueueManager:
     """Manages download job queue with configurable concurrency limits."""
 
@@ -574,7 +668,12 @@ class DownloadQueueManager:
         self._worker_tasks: list[asyncio.Task[None]] = []
         self._cleanup_task: asyncio.Task[None] | None = None
         self._sweep_task: asyncio.Task[None] | None = None
+        self._sweep_started = threading.Event()
+        self._sweep_finished = threading.Event()
         self._pending_history: deque[DownloadJob] = deque()
+        self._history_lock = threading.Lock()
+        self._history_write_lock = threading.Lock()
+        self._history_inflight: _HistoryWrite | None = None
         self._max_pending_history = max(DEFAULT_MAX_RETAINED_JOBS, self.max_retained_jobs)
         self._history_task: asyncio.Task[None] | None = None
         self._workers_started = False
@@ -584,9 +683,11 @@ class DownloadQueueManager:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            sweep_job_dirs()
+            self._run_startup_sweep()
         else:
-            self._sweep_task = loop.create_task(asyncio.to_thread(sweep_job_dirs), name="sweep-job-dirs")
+            # The task's loop may close before shutdown. Completion is the thread event below,
+            # so a later loop can wait for the sweep without gathering this task.
+            self._sweep_task = loop.create_task(asyncio.to_thread(self._run_startup_sweep), name="sweep-job-dirs")
 
         log.info(
             f"Initialized download queue manager: max_concurrent={max_concurrent_downloads}, retention_hours={job_retention_hours}"
@@ -616,24 +717,73 @@ class DownloadQueueManager:
             removed += 1
         return removed
 
+    def _run_startup_sweep(self) -> None:
+        """Remove unlocked job dirs. Safe to run once the scheduling loop is gone."""
+        self._sweep_started.set()
+        try:
+            sweep_job_dirs()
+        finally:
+            self._sweep_finished.set()
+
+    def _history_backlog(self) -> int:
+        with self._history_lock:
+            return len(self._pending_history)
+
+    def _pop_history_job(self) -> DownloadJob | None:
+        with self._history_lock:
+            if not self._pending_history:
+                return None
+            return self._pending_history.popleft()
+
+    def _write_history(self, write: _HistoryWrite) -> None:
+        """Record ``write`` once. Shutdown and the drain thread can both call this."""
+        with self._history_write_lock:
+            if write.finished.is_set():
+                return
+            try:
+                record_job_history(write.job)
+            finally:
+                write.finished.set()
+
     async def _drain_history_writes(self) -> None:
         try:
-            while self._pending_history:
-                job = self._pending_history.popleft()
-                await asyncio.to_thread(record_job_history, job)
+            while True:
+                job = self._pop_history_job()
+                if job is None:
+                    break
+                write = _HistoryWrite(job)
+                self._history_inflight = write
+                await asyncio.to_thread(self._write_history, write)
         finally:
             self._history_task = None
-            if self._pending_history:
+            with self._history_lock:
+                pending = bool(self._pending_history)
+            if pending:
                 self._ensure_history_drain()
 
+    def _history_task_can_run(self) -> bool:
+        task = self._history_task
+        if task is None or task.done():
+            return False
+        owner = task.get_loop()
+        try:
+            current: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if owner is current:
+            return True
+        return not owner.is_closed() and owner.is_running()
+
     def _ensure_history_drain(self) -> None:
-        if self._history_task is not None and not self._history_task.done():
+        if self._history_task_can_run():
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            while self._pending_history:
-                record_job_history(self._pending_history.popleft())
+            job = self._pop_history_job()
+            while job is not None:
+                record_job_history(job)
+                job = self._pop_history_job()
             return
         self._history_task = loop.create_task(self._drain_history_writes(), name="job-history-drain")
 
@@ -644,8 +794,52 @@ class DownloadQueueManager:
         except RuntimeError:
             record_job_history(job)
             return
-        self._pending_history.append(job)
+        with self._history_lock:
+            self._pending_history.append(job)
         self._ensure_history_drain()
+
+    async def _finish_startup_sweep(self) -> None:
+        """Wait until the startup sweep has removed unlocked job dirs."""
+        task = self._sweep_task
+        if task is not None:
+            await _wait_for_task(task)
+            if self._sweep_task is task:
+                self._sweep_task = None
+        if self._sweep_finished.is_set():
+            return
+        if self._sweep_started.is_set():
+            await asyncio.to_thread(self._sweep_finished.wait)
+            return
+        # The scheduling loop cancelled the task before the thread ran.
+        await asyncio.to_thread(self._run_startup_sweep)
+
+    async def _finish_history(self) -> None:
+        """Persist queued history, including records whose drain loop has already closed."""
+        current = asyncio.get_running_loop()
+        while self._history_task is not None:
+            task = self._history_task
+            owner = task.get_loop()
+            live_here = owner is current
+            live_elsewhere = not task.done() and not owner.is_closed() and owner.is_running()
+            if live_here or live_elsewhere:
+                await _wait_for_task(task)
+                if self._history_task is task:
+                    self._history_task = None
+                continue
+            _consume_task_result(task)
+            if self._history_task is task:
+                self._history_task = None
+            break
+        inflight = self._history_inflight
+        if inflight is not None and not inflight.finished.is_set():
+            await asyncio.to_thread(self._write_history, inflight)
+        while True:
+            job = self._pop_history_job()
+            if job is None:
+                break
+            write = _HistoryWrite(job)
+            self._history_inflight = write
+            await asyncio.to_thread(self._write_history, write)
 
     def create_job(self, service: str, title_id: str, owner_key: str | None = None, **parameters: Any) -> DownloadJob:
         """Make a new download job and add it to the queue."""
@@ -666,7 +860,7 @@ class DownloadQueueManager:
                     f"Download queue is full ({self.max_queued_jobs} queued jobs); wait for some to finish",
                     retryable=True,
                 )
-            if len(self._pending_history) >= self._max_pending_history:
+            if self._history_backlog() >= self._max_pending_history:
                 raise APIError(
                     APIErrorCode.RATE_LIMITED,
                     "Job history persistence is backed up; wait before submitting more downloads",
@@ -770,7 +964,7 @@ class DownloadQueueManager:
 
             task = self._active_downloads.get(job_id)
             if task:
-                task.cancel()
+                _cancel_task(task)
                 log.info(f"Cancelled download task for job {sanitize_log(job_id)}")
 
             worker = self._workers.get(job_id)
@@ -870,8 +1064,8 @@ class DownloadQueueManager:
     async def shutdown(self) -> None:
         """Cancel every queued and downloading job, so each job event stream ends on its terminal event."""
         log.info("Shutting down download queue manager")
-        self._shutdown_event.set()
-        self._queue_event.set()
+        _signal_event(self._shutdown_event)
+        _signal_event(self._queue_event)
 
         for job_id in list(self._jobs):
             self.cancel_job(job_id)
@@ -881,10 +1075,22 @@ class DownloadQueueManager:
 
         # Wait for active download tasks and their worker finalization (history + terminal event) to finish
         while self._active_downloads or self._active_finalizers:
-            if self._active_downloads:
-                await asyncio.gather(*list(self._active_downloads.values()), return_exceptions=True)
+            live_downloads = [
+                task for task in self._active_downloads.values() if not task.done() and not _stranded(task)
+            ]
+            if live_downloads:
+                await _wait_for_tasks(live_downloads)
+                continue
+            # A download left on a closed loop never sets its finalizer. Waiting would hang.
+            if any(_stranded(task) for task in self._active_downloads.values()):
+                self._active_downloads.clear()
+                self._active_finalizers.clear()
+                break
             if self._active_finalizers:
                 await asyncio.gather(*(done.wait() for done in list(self._active_finalizers.values())))
+                continue
+            self._active_downloads.clear()
+            break
 
         # Cancel and await tracked worker and cleanup tasks so none remain dangling on loop close
         bg_tasks: list[asyncio.Task[None]] = list(self._worker_tasks)
@@ -892,20 +1098,15 @@ class DownloadQueueManager:
             bg_tasks.append(self._cleanup_task)
         for task in bg_tasks:
             if not task.done():
-                task.cancel()
+                _cancel_task(task)
         if bg_tasks:
-            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            await _wait_for_tasks(bg_tasks)
         self._worker_tasks.clear()
         self._cleanup_task = None
         self._workers_started = False
 
-        if self._sweep_task is not None:
-            await asyncio.gather(self._sweep_task, return_exceptions=True)
-            self._sweep_task = None
-
-        while self._history_task is not None:
-            task = self._history_task
-            await asyncio.gather(task, return_exceptions=True)
+        await self._finish_startup_sweep()
+        await self._finish_history()
 
         for queues in list(self._subscribers.values()):
             for queue in queues:

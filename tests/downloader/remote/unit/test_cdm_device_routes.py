@@ -7,9 +7,9 @@ from unittest.mock import Mock
 import pytest
 from aiohttp.test_utils import make_mocked_request
 
+import downstream.downloader.core.config as config_module
 from downstream.downloader.core.api import catalogue_handlers, cdm_devices
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
-from downstream.downloader.core.config import config
 
 
 @pytest.fixture
@@ -22,10 +22,13 @@ def device_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             path = folder / f"{name}.{extension}"
             path.write_bytes(b"synthetic device")
             path.chmod(0o600)
-    monkeypatch.setattr(config.directories, "wvds", wvds)
-    monkeypatch.setattr(config.directories, "prds", prds)
+    # Route modules read the process config at call time. Patch that object, not a
+    # binding captured when this module was imported.
+    live = config_module.config
+    monkeypatch.setattr(live.directories, "wvds", wvds)
+    monkeypatch.setattr(live.directories, "prds", prds)
     monkeypatch.setattr(
-        config,
+        live,
         "serve",
         {
             "users": {
@@ -50,7 +53,7 @@ async def test_inventory_lists_only_devices_in_each_kind_scope(device_paths: Pat
 
 @pytest.mark.asyncio
 async def test_inventory_skips_an_allowed_symlink_out_of_the_device_folder(device_paths: Path) -> None:
-    allowed = config.directories.wvds / "shared.wvd"
+    allowed = config_module.config.directories.wvds / "shared.wvd"
     outside = device_paths.parent / "outside.wvd"
     outside.write_bytes(b"synthetic device")
     allowed.unlink()
@@ -67,7 +70,7 @@ async def test_inventory_keeps_its_scope_when_config_reloads(
     device_paths: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def run_after_reload(function, *args):
-        monkeypatch.setattr(config, "serve", {"users": {}})
+        monkeypatch.setattr(config_module.config, "serve", {"users": {}})
         return function(*args)
 
     monkeypatch.setattr(cdm_devices.asyncio, "to_thread", run_after_reload)
@@ -190,10 +193,10 @@ async def test_wvds_prd_fallback_is_listed_tested_and_reprovisioned(
     (prds / "dup.prd").write_bytes(b"prds dup")
     (wvds / "dup.prd").write_bytes(b"wvds dup")
 
-    monkeypatch.setattr(config.directories, "wvds", wvds)
-    monkeypatch.setattr(config.directories, "prds", prds)
-    monkeypatch.setattr(config, "remote_cdm", [], raising=False)
-    monkeypatch.setattr(config, "serve", {"users": {}})
+    monkeypatch.setattr(config_module.config.directories, "wvds", wvds)
+    monkeypatch.setattr(config_module.config.directories, "prds", prds)
+    monkeypatch.setattr(config_module.config, "remote_cdm", [], raising=False)
+    monkeypatch.setattr(config_module.config, "serve", {"users": {}})
 
     # Canonical discovery parity with loader.find_device
     loaded = find_device("fallback_tv")
@@ -236,3 +239,27 @@ async def test_wvds_prd_fallback_is_listed_tested_and_reprovisioned(
     # Backup (.bak) stays out of device discovery
     listed_after = await engine.cdm.list_devices()
     assert [row["name"] for row in listed_after] == ["dup", "fallback_tv"]
+
+
+@pytest.mark.asyncio
+async def test_denied_key_follows_a_config_installed_after_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Routes read the process config at call time, including one installed after import."""
+    wvds, prds = tmp_path / "wvds", tmp_path / "prds"
+    wvds.mkdir()
+    prds.mkdir()
+    device = wvds / "shared.wvd"
+    device.write_bytes(b"synthetic device")
+    device.chmod(0o600)
+    fresh = config_module.Config()
+    fresh.directories.wvds = wvds
+    fresh.directories.prds = prds
+    fresh.serve = {"users": {"denied": {}}}
+    monkeypatch.setattr(config_module, "config", fresh)
+
+    request = make_mocked_request("GET", "/api/cdm/devices", headers={"X-Secret-Key": "denied"})
+    with pytest.raises(APIError) as error:
+        await catalogue_handlers.list_cdm_devices(request)
+
+    assert error.value.error_code == APIErrorCode.FORBIDDEN
