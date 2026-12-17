@@ -143,15 +143,26 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
     return map;
   }, [seriesCards]);
 
-  const effectiveSentIds = useMemo(() => {
-    const next = new Set<number>();
-    for (const id of sentIds) {
-      if (!cardMap.has(id)) {
-        next.add(id);
-      }
+  // Permanently clear sent episode IDs once their live cards arrive so runs
+  // that later finish, fail, or are cancelled do not revert to "Queued".
+  let hasObservedSent = false;
+  for (const id of sentIds) {
+    if (cardMap.has(id)) {
+      hasObservedSent = true;
+      break;
     }
-    return next;
-  }, [sentIds, cardMap]);
+  }
+  if (hasObservedSent) {
+    setSentIds((prev) => {
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (!cardMap.has(id)) {
+          next.add(id);
+        }
+      }
+      return next;
+    });
+  }
 
   const epUrl = episodesPath(state, series);
   const fetchEpisodes = useCallback(() => {
@@ -259,7 +270,7 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
       const av = qt.listing.episodes.get(e.id);
       const services = av?.services ?? [];
       const upgrade = av?.upgrade ?? null;
-      const baseTrail = getEpisodeTrailNode(e, cardMap, effectiveSentIds);
+      const baseTrail = getEpisodeTrailNode(e, cardMap, sentIds);
       const trailNode =
         baseTrail ?? (upgrade?.running ? <span className="status">Downloading</span> : null);
       const kind: EpKind = trailNode
@@ -282,7 +293,7 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
       });
     }
     return map;
-  }, [episodes, qt.listing, cardMap, effectiveSentIds]);
+  }, [episodes, qt.listing, cardMap, sentIds]);
 
   const infosRef = useRef(infos);
   const epMapRef = useRef(epMap);

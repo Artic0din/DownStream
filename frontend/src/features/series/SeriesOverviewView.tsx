@@ -171,19 +171,26 @@ export function SeriesOverviewView({
     return map;
   }, [seriesCards]);
 
-  const effectiveSentIds = useMemo(() => {
-    const next = new Set<number>();
-    for (const id of sentIds) {
-      if (!cardMap.has(id)) {
-        next.add(id);
-      }
+  // Permanently clear sent episode IDs once their live cards arrive so runs
+  // that later finish, fail, or are cancelled do not revert to "Queued".
+  let hasObservedSent = false;
+  for (const id of sentIds) {
+    if (cardMap.has(id)) {
+      hasObservedSent = true;
+      break;
     }
-    return next;
-  }, [sentIds, cardMap]);
-
-  useEffect(() => {
-    sentIdsRef.current = effectiveSentIds;
-  }, [effectiveSentIds]);
+  }
+  if (hasObservedSent) {
+    setSentIds((prev) => {
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (!cardMap.has(id)) {
+          next.add(id);
+        }
+      }
+      return next;
+    });
+  }
 
   const epMap = useMemo(
     () => new Map<number, SeriesEpisode>((episodes ?? []).map((e) => [e.id, e])),
@@ -393,8 +400,8 @@ export function SeriesOverviewView({
   }, [series, episodes, state]);
 
   const idleMissing = useMemo(
-    () => missingEpisodes.filter((e) => !getEpisodeTrailNode(e, cardMap, effectiveSentIds)),
-    [missingEpisodes, cardMap, effectiveSentIds],
+    () => missingEpisodes.filter((e) => !getEpisodeTrailNode(e, cardMap, sentIds)),
+    [missingEpisodes, cardMap, sentIds],
   );
 
   const runDownload = async (
@@ -674,7 +681,7 @@ export function SeriesOverviewView({
         i.episodeId != null &&
         Boolean(qt.listing.episodes.get(i.episodeId)?.upgrade) &&
         !i.running &&
-        !effectiveSentIds.has(i.episodeId) &&
+        !sentIds.has(i.episodeId) &&
         !cardMap.has(i.episodeId),
     ).length;
     if (count > 0) {
@@ -891,7 +898,7 @@ export function SeriesOverviewView({
                         e.monitored &&
                         !e.hasFile &&
                         due(state, series.tvdbId, e) &&
-                        !getEpisodeTrailNode(e, cardMap, effectiveSentIds),
+                        !getEpisodeTrailNode(e, cardMap, sentIds),
                     )
                     .map((e) => e.id);
                   const isOpen = openSeasons.has(n);
@@ -986,7 +993,7 @@ export function SeriesOverviewView({
                             const epAvail = qt.listing.episodes.get(ep.id);
                             const services = epAvail?.services ?? [];
                             const up = epAvail?.upgrade ?? null;
-                            const epTrail = getEpisodeTrailNode(ep, cardMap, effectiveSentIds);
+                            const epTrail = getEpisodeTrailNode(ep, cardMap, sentIds);
                             const isBusy = Boolean(epTrail);
                             const verb = up ? 'Upgrade' : 'Redownload';
                             const epRel = ep.airDateUtc
@@ -1243,7 +1250,7 @@ export function SeriesOverviewView({
                 <div className="eps">
                   {missingEpisodes.map((ep) => {
                     const av = qt.listing.episodes.get(ep.id)?.services ?? [];
-                    const epTrail = getEpisodeTrailNode(ep, cardMap, effectiveSentIds);
+                    const epTrail = getEpisodeTrailNode(ep, cardMap, sentIds);
                     const dlBusy = busyAction === `miss-${String(ep.id)}`;
                     return (
                       <div key={ep.id}>
