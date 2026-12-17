@@ -85,7 +85,7 @@ WEB_MODULES = {
     "push": "push_endpoint_guard",
     "recheck": "recheck availability movies",
     "servicecheck": "service_check",
-    "state_db": "state_db web sync jobs startup_recovery movies availability recheck workers recovery_scenarios web_perf",
+    "state_db": "state_db web sync jobs startup_recovery movies availability recheck workers recovery_scenarios web_perf multi_service_sync tracks",
 }
 
 

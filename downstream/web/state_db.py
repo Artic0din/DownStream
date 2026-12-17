@@ -46,6 +46,7 @@ DEFAULT_BUSY_TIMEOUT_MS = 10_000
 WAL_AUTOCHECKPOINT_PAGES = 1000
 AVAILABILITY_STORE = "availability_cache"
 RUNS_STORE = "runs"
+SERVICE_LISTS_STORE = "service_lists"
 _CACHE_KEY_CHUNK = 500
 _MAX_SQLITE_INT = (1 << 63) - 1
 _MIN_SQLITE_INT = -(1 << 63)
@@ -1440,8 +1441,12 @@ class StateDB:
 
         def _archive_safely(src: Path) -> None:
             if archive_source is not None:
-                with contextlib.suppress(FileNotFoundError):
+                try:
                     archive_source(src)
+                except FileNotFoundError:
+                    return
+                except OSError as exc:
+                    log.warning("Migrated %r into %s but could not archive %s: %s", store, self.path, src, exc)
                 return
             was_private = False
             if os.name != "nt":
@@ -1450,6 +1455,9 @@ class StateDB:
             try:
                 os.replace(src, archived)
             except FileNotFoundError:
+                return
+            except OSError as exc:
+                log.warning("Migrated %r into %s but could not archive %s: %s", store, self.path, src, exc)
                 return
             if was_private:
                 _chmod_private(archived)

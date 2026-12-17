@@ -1206,3 +1206,33 @@ def test_runs_state_db_binds_custom_runs_dir_in_migrator(tmp_path: Path):
         assert db.get_run("r-custom") == {"id": "r-custom", "outcome": "downloaded"}
     finally:
         db.close()
+
+
+def test_migrate_store_tolerates_post_commit_archive_error_and_retries_next_call(tmp_path: Path, monkeypatch):
+    src = tmp_path / "service_lists.json"
+    src.write_text(json.dumps({"42": {"checked": "2026-11-10T00:00:00+00:00", "service": "IV"}}), encoding="utf-8")
+    db = StateDB(tmp_path / "state.db")
+    try:
+        orig_replace = state_db.os.replace
+
+        def fail_archive(old, new):
+            if Path(old) == src:
+                raise OSError("archive EIO")
+            return orig_replace(old, new)
+
+        monkeypatch.setattr(state_db.os, "replace", fail_archive)
+        assert db.migrate_json_dict_cache(state_db.SERVICE_LISTS_STORE, src) is True
+        assert db.is_migrated(state_db.SERVICE_LISTS_STORE) is True
+        assert db.get_cache_entry(state_db.SERVICE_LISTS_STORE, "42") == {
+            "checked": "2026-11-10T00:00:00+00:00",
+            "service": "IV",
+        }
+        assert src.is_file()
+
+        # Subsequent call finishes archiving without hiding the migrated SQLite entry.
+        monkeypatch.setattr(state_db.os, "replace", orig_replace)
+        assert db.migrate_json_dict_cache(state_db.SERVICE_LISTS_STORE, src) is False
+        assert not src.exists()
+        assert (tmp_path / "service_lists.json.migrated").is_file()
+    finally:
+        db.close()

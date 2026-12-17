@@ -61,11 +61,23 @@ def _register_default_migrators(db: state_db.StateDB, *, runs_dir: Path | None =
         except state_db.LegacyStoreFormatError as exc:
             log.warning("Skipping malformed legacy availability_cache.json: %s", exc)
 
+    def _migrate_service_lists(target: state_db.StateDB) -> None:
+        try:
+            target.migrate_json_dict_cache(
+                state_db.SERVICE_LISTS_STORE,
+                target.path.parent / "service_lists.json",
+                updated_at_fn=lambda v: str(v.get("checked") or "") if isinstance(v, Mapping) else "",
+                value_filter=lambda v: isinstance(v, dict),
+            )
+        except state_db.LegacyStoreFormatError as exc:
+            log.warning("Skipping malformed legacy service_lists.json: %s", exc)
+
     db.register_migrator(state_db.AVAILABILITY_STORE, _migrate_availability)
     db.register_migrator(
         state_db.RUNS_STORE,
         lambda target: target.migrate_runs_dir(runs_dir if runs_dir is not None else target.path.parent / "runs"),
     )
+    db.register_migrator(state_db.SERVICE_LISTS_STORE, _migrate_service_lists)
 
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
