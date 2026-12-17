@@ -138,12 +138,14 @@ def test_ci_python_pin_matches_circleci_and_the_hook():
     assert assigned is not None
     assert assigned.group(1) == CI_PYTHON
     circle = (ROOT / ".circleci/config.yml").read_text()
-    assert f"uv sync --locked --python {CI_PYTHON} " in circle
+    pins = re.findall(r"(?m)^(?!\s*#).*uv sync --locked --python (\S+)", circle)
+    assert pins == [CI_PYTHON]
 
 
 def test_hook_selects_ci_python_without_leaking_the_host_interpreter(tmp_path, monkeypatch):
     monkeypatch.setenv("UV_PYTHON", "3.14")
     monkeypatch.setenv("UV_PYTHON_PREFERENCE", "only-system")
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
     monkeypatch.setenv("UV_NO_MANAGED_PYTHON", "1")
     monkeypatch.setenv("TEST_PRIVATE_VALUE", "canary")
     expected = f"{CI_PYTHON}\n{CI_PYTHON}\n"
@@ -152,7 +154,8 @@ def test_hook_selects_ci_python_without_leaking_the_host_interpreter(tmp_path, m
         f"""import os
 import subprocess
 assert os.environ["UV_PYTHON"] == {CI_PYTHON!r}
-assert "UV_PYTHON_PREFERENCE" not in os.environ
+assert os.environ["UV_PYTHON_PREFERENCE"] == "managed"
+assert os.environ["UV_PYTHON_DOWNLOADS"] == "automatic"
 assert "UV_NO_MANAGED_PYTHON" not in os.environ
 assert "TEST_PRIVATE_VALUE" not in os.environ
 version = subprocess.check_output(

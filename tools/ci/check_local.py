@@ -178,8 +178,9 @@ def command_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     env["TZ"] = "Australia/Melbourne"
     env["UV_PYTHON"] = CI_PYTHON
-    # A system-only host preference selects the OS interpreter or rejects this pin.
-    env.pop("UV_PYTHON_PREFERENCE", None)
+    # These override ~/.config/uv. Removing them leaves only-system or downloads=never in force.
+    env["UV_PYTHON_PREFERENCE"] = "managed"
+    env["UV_PYTHON_DOWNLOADS"] = "automatic"
     env.pop("UV_NO_MANAGED_PYTHON", None)
     return env
 
