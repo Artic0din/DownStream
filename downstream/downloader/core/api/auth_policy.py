@@ -17,13 +17,13 @@ from typing import Any
 
 from aiohttp import web
 
+from downstream.downloader.core import config as config_module
 from downstream.downloader.core import login
 from downstream.downloader.core.api import api_proxy, http
 from downstream.downloader.core.api.compression import safe_inflate
 from downstream.downloader.core.api.errors import APIError
 from downstream.downloader.core.api.http import DASHBOARD_PREFIX
 from downstream.downloader.core.api.key_policy import KeyPolicy
-from downstream.downloader.core.config import config
 from downstream.downloader.core.remote_protocol import HEALTH_ROUTE, APIErrorCode
 from downstream.downloader.core.services import CandidateServiceMetadata, Services
 
@@ -82,13 +82,13 @@ _dashboard_auth_failures: weakref.WeakKeyDictionary[Any, dict[str, _AuthFailureB
 
 def dashboard_key(serve: dict[str, Any] | None = None) -> str | None:
     """The developer dashboard key from serve.dashboard.key (of *serve*, else the live config), or None when off."""
-    dashboard = ((config.serve if serve is None else serve) or {}).get("dashboard")
+    dashboard = ((config_module.config.serve if serve is None else serve) or {}).get("dashboard")
     key = dashboard.get("key") if isinstance(dashboard, dict) else None
     return str(key) if key else None
 
 
 def _trusted_proxy_networks(serve: dict[str, Any] | None = None) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    raw = ((config.serve if serve is None else serve) or {}).get("trusted_proxies")
+    raw = ((config_module.config.serve if serve is None else serve) or {}).get("trusted_proxies")
     if isinstance(raw, str):
         entries = [part.strip() for part in raw.split(",") if part.strip()]
     elif isinstance(raw, (list, tuple, set)):
@@ -263,7 +263,7 @@ def validate_server_accounts(
     candidate_services: CandidateServiceMetadata | None = None,
 ) -> dict[str, Any]:
     """Check ``serve.server_accounts`` at startup or reload; raise ValueError on a bad shape or unknown profile."""
-    cfg = config if app_config is None else app_config
+    cfg = config_module.config if app_config is None else app_config
     accounts = (cfg.serve or {}).get("server_accounts") or {}
     if not isinstance(accounts, dict):
         raise ValueError("serve.server_accounts must be a mapping of service tag to accounts")
@@ -278,7 +278,7 @@ def validate_server_accounts(
     else:
         use_candidate = (
             app_config is not None
-            and getattr(cfg, "directories", None) is not config.directories
+            and getattr(cfg, "directories", None) is not config_module.config.directories
             and has_candidate_dirs
         )
     for tag, spec in accounts.items():
@@ -313,7 +313,7 @@ def validate_server_accounts(
 
 def server_account_spec(service: str, serve: dict[str, Any] | None = None) -> Any:
     """The ``serve.server_accounts`` entry for ``service`` (``True`` or a profile->regions map), else None."""
-    accounts = ((config.serve if serve is None else serve) or {}).get("server_accounts") or {}
+    accounts = ((config_module.config.serve if serve is None else serve) or {}).get("server_accounts") or {}
     tag = Services.get_tag(service).upper()
     spec = next((v for k, v in accounts.items() if Services.get_tag(str(k)).upper() == tag), None)
     return spec if spec is True or (isinstance(spec, dict) and spec) else None
@@ -328,7 +328,7 @@ def server_account_cookies(service: str, profile: str | None) -> Any:
     """Cookies for a server account: the profile's own file only, so a bare ``cookies/{service}.txt`` cannot shadow it."""
     if profile is None:
         return login.get_cookie_jar(service, None)
-    path = config.directories.cookies / service / f"{profile}.txt"
+    path = config_module.config.directories.cookies / service / f"{profile}.txt"
     return login.load_cookie_file(path) if path.exists() else None
 
 
@@ -373,7 +373,7 @@ def server_account_pool(service: str, region: str | None) -> list[str | None] | 
     spec = server_account_spec(service)
     if not spec:
         return None
-    creds = config.credentials.get(service)
+    creds = config_module.config.credentials.get(service)
     if spec is True:
         return sorted(creds) if isinstance(creds, dict) else [None]
     region = (region or "").lower()

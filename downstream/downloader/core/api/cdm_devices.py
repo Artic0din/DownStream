@@ -35,12 +35,12 @@ from pyplayready.system.bcert import BCertCertType, Certificate
 from pyplayready.system.pssh import PSSH as PlayReadyPSSH
 from pywidevine.pssh import PSSH as WidevinePSSH
 
+from downstream.downloader.core import config as config_module
 from downstream.downloader.core.api.auth_policy import require_admin
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.api.key_policy import KeyPolicy
 from downstream.downloader.core.cdm import inventory as cdm_inventory
 from downstream.downloader.core.cdm.loader import load_local_cdm
-from downstream.downloader.core.config import config
 
 log = logging.getLogger(__name__)
 
@@ -86,8 +86,8 @@ PLAYREADY_REVOKED_MARKERS = ("device certificate revoked", "0x8004c065")
 
 def device_path(kind: str, name: str, *, wvds: Path | None = None, prds: Path | None = None) -> Path:
     """The device file a kind and name resolve to (``PRDs/*.prd`` then ``WVDs/*.prd``, ``WVDs/*.wvd``), or NOT_FOUND."""
-    eff_wvds = wvds if wvds is not None else config.directories.wvds
-    eff_prds = prds if prds is not None else config.directories.prds
+    eff_wvds = wvds if wvds is not None else config_module.config.directories.wvds
+    eff_prds = prds if prds is not None else config_module.config.directories.prds
     try:
         return cdm_inventory.resolve_device_path(kind, name, eff_wvds, eff_prds)
     except cdm_inventory.InvalidDeviceNameError as exc:
@@ -143,8 +143,8 @@ def describe_playready(path: Path) -> dict[str, Any]:
 def list_devices(widevine_scope: frozenset[str] | None, playready_scope: frozenset[str] | None) -> dict[str, Any]:
     """Describe the Widevine and PlayReady device files visible to this caller (including ``WVDs/*.prd``)."""
     devices = cdm_inventory.list_devices(
-        config.directories.wvds,
-        config.directories.prds,
+        config_module.config.directories.wvds,
+        config_module.config.directories.prds,
         widevine_scope=widevine_scope,
         playready_scope=playready_scope,
         describe_wv=describe_widevine,
@@ -324,10 +324,10 @@ def _policy_device_dirs(policy: KeyPolicy, wvds: Path | None, prds: Path | None)
     """Allow directory overrides only for internal in-process callers; external keys always use Engine dirs."""
     if policy.is_internal:
         return (
-            wvds if wvds is not None else config.directories.wvds,
-            prds if prds is not None else config.directories.prds,
+            wvds if wvds is not None else config_module.config.directories.wvds,
+            prds if prds is not None else config_module.config.directories.prds,
         )
-    return config.directories.wvds, config.directories.prds
+    return config_module.config.directories.wvds, config_module.config.directories.prds
 
 
 async def scan_cdm_inventory_for(

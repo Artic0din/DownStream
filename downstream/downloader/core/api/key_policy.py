@@ -8,12 +8,13 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from downstream.downloader.core import config as config_module
 from downstream.downloader.core.api import licence_cap
 from downstream.downloader.core.api.errors import APIError, APIErrorCode
 from downstream.downloader.core.api.sanitize import sanitize_log
 from downstream.downloader.core.cdm.choice import drm_system, is_quality_key, quality_key
 from downstream.downloader.core.cdm.loader import device_system
-from downstream.downloader.core.config import config, normalize_service_locale
+from downstream.downloader.core.config import normalize_service_locale
 from downstream.downloader.core.launch import load_service_config
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.utils.collections import ci_get, merge_dict
@@ -24,7 +25,7 @@ Grant = Literal["server_cdm", "server_vault", "server_accounts", "server_proxy"]
 
 
 def _serve(serve: dict[str, Any] | None) -> dict[str, Any]:
-    return (config.serve if serve is None else serve) or {}
+    return (config_module.config.serve if serve is None else serve) or {}
 
 
 def users_table(serve: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -82,7 +83,7 @@ class KeyCdmConfig:
         self.cdm = cdm
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(config, name)
+        return getattr(config_module.config, name)
 
 
 _internal_policy_cache: tuple[int, KeyPolicy] | None = None
@@ -261,9 +262,9 @@ class KeyPolicy:
         """
         own = self._own_cdm
         if not own and not self.quality:
-            return config
+            return config_module.config
         tags = {str(tag).lower() for tag in own}
-        cdm = {**{t: e for t, e in (config.cdm or {}).items() if str(t).lower() not in tags}, **own}
+        cdm = {**{t: e for t, e in (config_module.config.cdm or {}).items() if str(t).lower() not in tags}, **own}
         return KeyCdmConfig({tag: self._at_quality(entry) for tag, entry in cdm.items()})
 
     def _at_quality(self, entry: Any) -> Any:
@@ -354,7 +355,7 @@ class KeyPolicy:
         return (
             rate_limit_error(where, entry.get("rate_limit"))
             or licence_cap.setting_error(where, entry.get("server_cdm_max_height"))
-            or _identity_error(where, entry, app_config or config)
+            or _identity_error(where, entry, app_config or config_module.config)
         )
 
 

@@ -7,6 +7,8 @@ cleanup/serialize); they do not exercise the actual subprocess download path.
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,7 +16,9 @@ from typing import Any
 
 import pytest
 
+from downstream.downloader.core.api import download_manager, job_channel
 from downstream.downloader.core.api.download_manager import DownloadJob, DownloadQueueManager, JobStatus
+from downstream.downloader.core.api.job_channel import JOB_DIR_PREFIX
 
 pytestmark = pytest.mark.unit
 
@@ -257,6 +261,122 @@ def test_manager_startup_removes_only_unlocked_job_temp_directories(
 
     DownloadQueueManager()
     assert not live.exists()
+
+
+def test_shutdown_on_a_later_loop_finishes_a_cancelled_startup_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.14 raises ValueError if shutdown gathers the sweep task from the loop that created it."""
+    monkeypatch.setattr(job_channel, "job_temp_root", lambda: tmp_path)
+    stale = tmp_path / f"{JOB_DIR_PREFIX}stale"
+    stale.mkdir()
+    (stale / "progress.json").write_text("approval", encoding="utf-8")
+
+    async def open_manager() -> tuple[DownloadQueueManager, str]:
+        manager = DownloadQueueManager()
+        job = manager.create_job("EXAMPLE", "cross-loop")
+        job.status = JobStatus.COMPLETED
+        job.completed_time = datetime.now()
+        manager._schedule_history_write(job)
+        return manager, job.job_id
+
+    manager, job_id = asyncio.run(open_manager())
+    asyncio.run(manager.shutdown())
+
+    assert not stale.exists()
+    history = tmp_path / "api_history.jsonl"
+    assert job_id in history.read_text(encoding="utf-8")
+
+
+def test_shutdown_on_a_later_loop_after_workers_started() -> None:
+    """Worker tasks created on the first loop are finished, so the next shutdown must not gather them."""
+
+    async def open_manager() -> DownloadQueueManager:
+        manager = DownloadQueueManager(max_concurrent_downloads=1, job_retention_hours=24)
+        await manager.start_workers()
+        return manager
+
+    manager = asyncio.run(open_manager())
+    asyncio.run(manager.shutdown())
+    assert manager._workers_started is False
+
+
+def test_shutdown_on_a_later_loop_waits_for_sweep_and_history_still_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown on a second loop waits for sweep and history work still running on the first."""
+    release = threading.Event()
+    sweep_entered = threading.Event()
+    history_entered = threading.Event()
+    real_sweep = job_channel.sweep_job_dirs
+    real_history = download_manager.record_job_history
+
+    def gated_sweep() -> None:
+        sweep_entered.set()
+        assert release.wait(timeout=5)
+        real_sweep()
+
+    def gated_history(job: DownloadJob) -> None:
+        history_entered.set()
+        assert release.wait(timeout=5)
+        real_history(job)
+
+    monkeypatch.setattr(job_channel, "job_temp_root", lambda: tmp_path)
+    monkeypatch.setattr(download_manager, "sweep_job_dirs", gated_sweep)
+    monkeypatch.setattr(download_manager, "record_job_history", gated_history)
+    stale = tmp_path / f"{JOB_DIR_PREFIX}stale"
+    stale.mkdir()
+    (stale / "progress.json").write_text("approval", encoding="utf-8")
+
+    async def open_manager() -> tuple[DownloadQueueManager, str]:
+        manager = DownloadQueueManager()
+        job = manager.create_job("EXAMPLE", "still-running")
+        job.status = JobStatus.COMPLETED
+        job.completed_time = datetime.now()
+        manager._schedule_history_write(job)
+        return manager, job.job_id
+
+    loop = asyncio.new_event_loop()
+    closer: threading.Thread | None = None
+    errors: list[BaseException | None] = []
+    job_id = ""
+    try:
+        manager, job_id = loop.run_until_complete(open_manager())
+        deadline = time.monotonic() + 2
+        while not (sweep_entered.is_set() and history_entered.is_set()):
+            assert time.monotonic() < deadline, "startup work never reached its gate"
+            loop.run_until_complete(asyncio.sleep(0.01))
+
+        def close_manager() -> None:
+            try:
+                asyncio.run(manager.shutdown())
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                errors.append(None)
+
+        closer = threading.Thread(target=close_manager)
+        closer.start()
+        time.sleep(0.2)
+        assert closer.is_alive(), errors
+        assert stale.exists()
+        release.set()
+        closer.join(timeout=5)
+    finally:
+        release.set()
+        if closer is not None:
+            closer.join(timeout=5)
+        if not loop.is_closed() and (closer is None or not closer.is_alive()):
+            pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+            if pending:
+                loop.run_until_complete(asyncio.wait(pending, timeout=2))
+        if not loop.is_closed():
+            loop.close()
+
+    assert closer is not None and not closer.is_alive()
+    assert errors == [None]
+    assert not stale.exists()
+    assert job_id in (tmp_path / "api_history.jsonl").read_text(encoding="utf-8")
 
 
 def test_job_temp_root_is_owner_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
