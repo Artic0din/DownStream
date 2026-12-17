@@ -29,6 +29,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import uuid
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -41,7 +42,7 @@ from downstream.web.files import FSYNC_UNSUPPORTED_ERRNOS, PRIVATE, fsync_direct
 
 log = logging.getLogger("downstream.web.state_db")
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 WAL_AUTOCHECKPOINT_PAGES = 1000
 AVAILABILITY_STORE = "availability_cache"
@@ -51,6 +52,7 @@ TMDB_NETWORKS_STORE = "tmdb_networks"
 TMDB_PROVIDERS_STORE = "tmdb_providers"
 TMDB_SUGGEST_STORE = "tmdb_suggest"
 MOVIES_STORE = "movies"
+INBOX_STORE = "inbox"
 _CACHE_KEY_CHUNK = 500
 _MAX_SQLITE_INT = (1 << 63) - 1
 _MIN_SQLITE_INT = -(1 << 63)
@@ -167,6 +169,31 @@ def _run_row_from_card(run_id: str, card: Mapping[str, Any], *, rev: int = 1) ->
         str(card.get("job_id") or ""),
         1 if isinstance(unconfirmed, Mapping) and bool(unconfirmed) else 0,
         json.dumps(dict(card), separators=(",", ":")),
+    )
+
+
+def _inbox_row_from_item(item: Mapping[str, Any], seen_ids: set[str]) -> tuple[Any, ...]:
+    raw_id = item.get("id")
+    item_id = str(raw_id) if isinstance(raw_id, str) and raw_id else ""
+    if not item_id or item_id in seen_ids:
+        item_id = f"inbox-{uuid.uuid4().hex[:12]}"
+        while item_id in seen_ids:
+            item_id = f"inbox-{uuid.uuid4().hex[:12]}"
+    seen_ids.add(item_id)
+    dedupe_raw = item.get("key")
+    dedupe_key = str(dedupe_raw) if dedupe_raw else None
+    action = item.get("action") if isinstance(item.get("action"), Mapping) else None
+    action_kind_raw = action.get("kind") if action else None
+    action_kind = str(action_kind_raw) if action_kind_raw else None
+    action_done = 1 if (action and bool(action.get("done"))) else 0
+    return (
+        item_id,
+        str(item.get("at") or ""),
+        str(item.get("level") or ""),
+        dedupe_key,
+        action_kind,
+        action_done,
+        json.dumps(dict(item), separators=(",", ":")),
     )
 
 
@@ -668,6 +695,39 @@ class StateDB:
                     )
                     """
                 )
+            if current_ver < 5:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS inbox_meta (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        read_at TEXT
+                    )
+                    """
+                )
+                conn.execute("INSERT OR IGNORE INTO inbox_meta(id, read_at) VALUES (1, NULL)")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS inbox_items (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        id TEXT NOT NULL UNIQUE,
+                        at TEXT NOT NULL,
+                        level TEXT NOT NULL,
+                        dedupe_key TEXT,
+                        action_kind TEXT,
+                        action_done INTEGER NOT NULL DEFAULT 0,
+                        payload_json TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_at_seq ON inbox_items(at DESC, seq DESC)")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_inbox_dedupe_key ON inbox_items(dedupe_key) "
+                    "WHERE dedupe_key IS NOT NULL"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_inbox_audio_pending ON inbox_items(action_kind, action_done) "
+                    "WHERE action_kind = 'confirm-audio' AND action_done = 0"
+                )
             if current_ver < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -1127,6 +1187,263 @@ class StateDB:
             return int(cur.rowcount)
 
         return self.migrate_store(MOVIES_STORE, source_path, _load_rows, _insert_rows)
+
+    @staticmethod
+    def _decode_inbox_payload(raw: str, *, strict: bool = False) -> dict[str, Any] | None:
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            if strict:
+                raise StateDBError(f"Corrupt JSON payload in inbox_items: {exc}") from exc
+            log.warning("Ignoring corrupt JSON payload in inbox_items")
+            return None
+        if not isinstance(parsed, dict):
+            if strict:
+                raise StateDBError(f"Expected JSON object in inbox_items, got {type(parsed).__name__}")
+            log.warning("Ignoring non-object payload in inbox_items")
+            return None
+        return parsed
+
+    def read_inbox_in(self, conn: sqlite3.Connection, *, strict: bool = False) -> dict[str, Any]:
+        meta = conn.execute("SELECT read_at FROM inbox_meta WHERE id = 1").fetchone()
+        read_at = meta[0] if meta is not None else None
+        rows = conn.execute("SELECT payload_json FROM inbox_items ORDER BY seq DESC").fetchall()
+        items: list[dict[str, Any]] = []
+        for (raw,) in rows:
+            decoded = self._decode_inbox_payload(raw, strict=strict)
+            if decoded is not None:
+                items.append(decoded)
+        return {"read_at": read_at, "items": items}
+
+    def read_inbox(self, *, strict: bool = False) -> dict[str, Any]:
+        with self.read() as conn:
+            return self.read_inbox_in(conn, strict=strict)
+
+    def list_inbox_rows_with_seq(self) -> tuple[str | None, list[tuple[int, dict[str, Any]]]]:
+        with self.read() as conn:
+            meta = conn.execute("SELECT read_at FROM inbox_meta WHERE id = 1").fetchone()
+            read_at = meta[0] if meta is not None else None
+            rows = conn.execute("SELECT seq, payload_json FROM inbox_items ORDER BY seq DESC").fetchall()
+            out: list[tuple[int, dict[str, Any]]] = []
+            for seq, raw in rows:
+                decoded = self._decode_inbox_payload(raw, strict=False)
+                if decoded is not None:
+                    out.append((int(seq), decoded))
+            return read_at, out
+
+    def inbox_counts(self) -> tuple[int, int]:
+        """Return ``(pending_audio_questions, unread_count)`` in one indexed read transaction."""
+        with self.read() as conn:
+            questions_row = conn.execute(
+                "SELECT COUNT(*) FROM inbox_items WHERE action_kind = 'confirm-audio' AND action_done = 0"
+            ).fetchone()
+            unread_row = conn.execute(
+                "SELECT COUNT(*) FROM inbox_items "
+                "WHERE at > COALESCE((SELECT read_at FROM inbox_meta WHERE id = 1), '')"
+            ).fetchone()
+            return (
+                int(questions_row[0]) if questions_row else 0,
+                int(unread_row[0]) if unread_row else 0,
+            )
+
+    def inbox_audio_question_count(self) -> int:
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM inbox_items WHERE action_kind = 'confirm-audio' AND action_done = 0"
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def inbox_unread_count(self) -> int:
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM inbox_items "
+                "WHERE at > COALESCE((SELECT read_at FROM inbox_meta WHERE id = 1), '')"
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def replace_inbox_in(
+        self,
+        conn: sqlite3.Connection,
+        read_at: str | None,
+        items: Sequence[Mapping[str, Any]],
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO inbox_meta(id, read_at) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET read_at = excluded.read_at
+            """,
+            (str(read_at) if read_at else None,),
+        )
+        conn.execute("DELETE FROM inbox_items")
+        seen_ids: set[str] = set()
+        rows = [_inbox_row_from_item(item, seen_ids) for item in reversed(items) if isinstance(item, Mapping)]
+        if rows:
+            conn.executemany(
+                """
+                INSERT INTO inbox_items(id, at, level, dedupe_key, action_kind, action_done, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        self.bump_revision(conn, INBOX_STORE)
+
+    def _prune_inbox_in(self, conn: sqlite3.Connection, *, too_old: str, keep: int) -> None:
+        conn.execute("DELETE FROM inbox_items WHERE at < ?", (too_old,))
+        conn.execute(
+            "DELETE FROM inbox_items WHERE seq NOT IN (SELECT seq FROM inbox_items ORDER BY seq DESC LIMIT ?)",
+            (int(keep),),
+        )
+
+    def inbox_add_item(self, item: Mapping[str, Any], *, too_old: str, keep: int) -> None:
+        with self.write() as conn:
+            dedupe_raw = item.get("key")
+            if dedupe_raw:
+                conn.execute("DELETE FROM inbox_items WHERE dedupe_key = ?", (str(dedupe_raw),))
+            existing_id = str(item.get("id") or "")
+            seen_ids: set[str] = set()
+            if existing_id:
+                if conn.execute("SELECT 1 FROM inbox_items WHERE id = ?", (existing_id,)).fetchone() is not None:
+                    seen_ids.add(existing_id)
+            row = _inbox_row_from_item(item, seen_ids)
+            conn.execute(
+                """
+                INSERT INTO inbox_items(id, at, level, dedupe_key, action_kind, action_done, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                row,
+            )
+            self._prune_inbox_in(conn, too_old=too_old, keep=keep)
+            self.bump_revision(conn, INBOX_STORE)
+
+    def inbox_resolve_key(self, key: str, *, too_old: str, keep: int) -> int:
+        with self.write() as conn:
+            updated = 0
+            if key:
+                rows = conn.execute("SELECT seq, payload_json FROM inbox_items WHERE action_done = 0").fetchall()
+                updates: list[tuple[str, int]] = []
+                for seq, raw in rows:
+                    item = self._decode_inbox_payload(raw, strict=True)
+                    if item is None:
+                        continue
+                    action = item.get("action")
+                    if isinstance(action, dict) and key in (action.get("code"), action.get("id")):
+                        action["done"] = True
+                        updates.append((json.dumps(item, separators=(",", ":")), int(seq)))
+                if updates:
+                    conn.executemany(
+                        "UPDATE inbox_items SET action_done = 1, payload_json = ? WHERE seq = ?",
+                        updates,
+                    )
+                    updated = len(updates)
+            self._prune_inbox_in(conn, too_old=too_old, keep=keep)
+            self.bump_revision(conn, INBOX_STORE)
+            return updated
+
+    def update_inbox_items_by_seq(self, updates: Sequence[tuple[int, Mapping[str, Any]]]) -> int:
+        if not updates:
+            return 0
+        with self.write() as conn:
+            rows = []
+            for seq, item in updates:
+                action = item.get("action") if isinstance(item.get("action"), Mapping) else None
+                action_kind_raw = action.get("kind") if action else None
+                action_kind = str(action_kind_raw) if action_kind_raw else None
+                action_done = 1 if (action and bool(action.get("done"))) else 0
+                rows.append(
+                    (
+                        str(item.get("at") or ""),
+                        str(item.get("level") or ""),
+                        str(item["key"]) if item.get("key") else None,
+                        action_kind,
+                        action_done,
+                        json.dumps(dict(item), separators=(",", ":")),
+                        int(seq),
+                    )
+                )
+            conn.executemany(
+                """
+                UPDATE inbox_items
+                SET at = ?, level = ?, dedupe_key = ?, action_kind = ?, action_done = ?, payload_json = ?
+                WHERE seq = ?
+                """,
+                rows,
+            )
+            self.bump_revision(conn, INBOX_STORE)
+            return len(rows)
+
+    def delete_inbox_items_by_seq(self, seqs: Sequence[int]) -> int:
+        unique_seqs = list(dict.fromkeys(int(s) for s in seqs))
+        if not unique_seqs:
+            return 0
+        with self.write() as conn:
+            deleted = 0
+            for start in range(0, len(unique_seqs), _CACHE_KEY_CHUNK):
+                chunk = unique_seqs[start : start + _CACHE_KEY_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(f"DELETE FROM inbox_items WHERE seq IN ({placeholders})", chunk)
+                deleted += int(cur.rowcount)
+            if deleted:
+                self.bump_revision(conn, INBOX_STORE)
+            return deleted
+
+    def migrate_inbox_file(self, source_path: Path) -> bool:
+        """One-time idempotent migration from ``inbox.json`` into ``inbox_meta`` and ``inbox_items``."""
+        loaded_read_at: list[str | None] = [None]
+
+        def _load_rows(src: Path) -> list[tuple[Any, ...]]:
+            try:
+                raw_text = src.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                raise
+            except UnicodeDecodeError as exc:
+                raise LegacyStoreFormatError(f"Non-UTF-8 bytes in {src}: {exc}") from exc
+            except OSError as exc:
+                raise StateDBError(f"Cannot read legacy {src}: {exc}") from exc
+            try:
+                parsed = json.loads(raw_text)
+            except (ValueError, RecursionError) as exc:
+                raise LegacyStoreFormatError(f"Invalid JSON in {src}: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise LegacyStoreFormatError(f"Expected JSON object in {src}, got {type(parsed).__name__}")
+            read_at_raw = parsed.get("read_at")
+            loaded_read_at[0] = str(read_at_raw) if read_at_raw else None
+            raw_items = parsed.get("items")
+            if raw_items is None:
+                items: list[Any] = []
+            elif isinstance(raw_items, list):
+                items = raw_items
+            else:
+                raise LegacyStoreFormatError(f"Expected list for 'items' in {src}, got {type(raw_items).__name__}")
+            seen_ids: set[str] = set()
+            rows: list[tuple[Any, ...]] = []
+            for item in reversed(items):
+                if not isinstance(item, Mapping):
+                    raise LegacyStoreFormatError(
+                        f"Expected JSON object for inbox item in {src}, got {type(item).__name__}"
+                    )
+                rows.append(_inbox_row_from_item(item, seen_ids))
+            return rows
+
+        def _insert_rows(conn: sqlite3.Connection, rows: Sequence[tuple[Any, ...]]) -> int:
+            conn.execute(
+                """
+                INSERT INTO inbox_meta(id, read_at) VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET read_at = excluded.read_at
+                """,
+                (loaded_read_at[0],),
+            )
+            if not rows:
+                return 0
+            cur = conn.executemany(
+                """
+                INSERT INTO inbox_items(id, at, level, dedupe_key, action_kind, action_done, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            return int(cur.rowcount)
+
+        return self.migrate_store(INBOX_STORE, source_path, _load_rows, _insert_rows)
 
     def record_availability_membership_locked(
         self,

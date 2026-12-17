@@ -16748,6 +16748,8 @@ async def stats(_):
 def audio_questions(coordinator: JobCoordinator | None = None) -> int:
     """The audio questions (sync.py ask_audio) not answered yet: the page's Downloads badge counts them."""
     with sonarr_sync.on_coordinator(coordinator):
+        if sonarr_sync.read_inbox is sonarr_sync._READ_INBOX_IMPL:
+            return sonarr_sync.inbox_audio_question_count()
         items = sonarr_sync.read_inbox()["items"]
     return _audio_question_count(items)
 
@@ -16773,6 +16775,10 @@ async def counts(request):
     running_count = _coordinator_running_count(coord)
 
     def inbox_counts():
+        if sonarr_sync.read_inbox is sonarr_sync._READ_INBOX_IMPL:
+            if audio_questions is _AUDIO_QUESTIONS_IMPL:
+                return sonarr_sync.inbox_counts()
+            return audio_questions(), sonarr_sync.inbox_unread_count()
         box = sonarr_sync.read_inbox()
         items = box["items"]
         questions = _audio_question_count(items) if audio_questions is _AUDIO_QUESTIONS_IMPL else audio_questions()
@@ -17461,9 +17467,16 @@ def v1_download(card: dict) -> dict:
 
 async def v1_status(request):
     coord = _coordinator(request)
+
+    def _unread() -> int:
+        if sonarr_sync.read_inbox is sonarr_sync._READ_INBOX_IMPL:
+            return sonarr_sync.inbox_unread_count()
+        box = sonarr_sync.read_inbox()
+        read_at = box.get("read_at") or ""
+        return sum(1 for i in box["items"] if i["at"] > read_at)
+
     with sonarr_sync.on_coordinator(coord):
-        box = await asyncio.to_thread(sonarr_sync.read_inbox)
-    read_at = box.get("read_at") or ""
+        unread = await asyncio.to_thread(_unread)
     last_ran = coord.last_sync
     waiting_map = coord.waiting
     return web.json_response(
@@ -17481,7 +17494,7 @@ async def v1_status(request):
                 "running": len(coord.active_runs),
                 "queued": len(waiting_map),
             },
-            "unread": sum(1 for i in box["items"] if i["at"] > read_at),
+            "unread": unread,
         }
     )
 

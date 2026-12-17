@@ -6798,11 +6798,7 @@ def test_the_preferred_audio_is_added_to_the_file_it_has(tmp_path, monkeypatch):
     merges = len(calls)
     assert sync.add_track(205, "fr") is True  # not said to come from RTLP: asked in the bell, nothing downloaded yet
     assert len(calls) == merges and json.loads(sync.UPGRADES_FILE.read_text())["205"]["asked"]
-    waiting = [
-        i
-        for i in json.loads(sync.INBOX_FILE.read_text())["items"]
-        if (i.get("action") or {}).get("kind") == "confirm-audio"
-    ]
+    waiting = [i for i in sync.read_inbox()["items"] if (i.get("action") or {}).get("kind") == "confirm-audio"]
     assert waiting and waiting[0]["action"]["episode"] == 205
     folder = tmp_path / "downloader-111-S02E05"
     shutil.rmtree(
@@ -6857,14 +6853,14 @@ def test_the_audio_question_names_the_language_and_the_service(tmp_path, monkeyp
     )
 
     def asked(want, service):
-        sync.INBOX_FILE.unlink(missing_ok=True)
+        sync.change_inbox(lambda box: box["items"].clear())
         sync.ask_audio(
             ep,
             {"service": service},
             want,
             {"path": "/tv/Show - S02E05.mkv", "sceneName": "Show.S02E05.WEB-DL-OTHER"},
         )
-        [item] = json.loads(sync.INBOX_FILE.read_text())["items"]
+        [item] = sync.read_inbox()["items"]
         assert item["action"] == {
             "kind": "confirm-audio",
             "id": "audio:205",
@@ -10697,7 +10693,10 @@ def test_a_saved_file_that_cannot_be_read_is_never_written_over(tmp_path, monkey
     broken[0] = False
     path.unlink()
     write()
-    assert path.exists()  # a missing file is still an empty one, started with the new item
+    if which == "inbox":
+        assert sync.read_inbox()["items"]  # missing legacy inbox starts cleanly in state.db
+    else:
+        assert path.exists()  # a missing file is still an empty one, started with the new item
 
 
 def test_a_sign_in_refused_on_the_fallback_service_is_retried_there_with_its_own_number(tmp_path, monkeypatch):
@@ -11075,14 +11074,11 @@ def test_a_run_finishes_even_when_the_inbox_cannot_be_written(tmp_path, monkeypa
     monkeypatch.setattr(sync, "notification_urls", lambda settings: [])
     run = sync.EpisodeRun(episode(111, 2, 5), {"service": "DSNP"}, "auto")
     sync.ask_for_input(run, "Enter the code sent to your e-mail")
-    original_write = sync.write_atomic
 
-    def full_disk(path, data):
-        if path == sync.INBOX_FILE:
-            raise OSError("disk full")
-        return original_write(path, data)
+    def full_disk(*_args, **_kwargs):
+        raise sync.state_db.StateDBError("disk full")
 
-    monkeypatch.setattr(sync, "write_atomic", full_disk)
+    monkeypatch.setattr(sync, "inbox_resolve", full_disk)
     run.finish("failed")  # the bell is behind, the run's own record is not
     assert run.card["outcome"] == "failed" and "prompt" not in run.card
 
