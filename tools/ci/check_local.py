@@ -22,8 +22,6 @@ BUILD = {
 BACKEND_SHARED_UI = {
     "downstream/web/web.py",
     "frontend/index.html",
-    "downstream/web/static/js/app.js",
-    "downstream/web/static/css/app.css",
     "hatch_build.py",
 }
 FEATURE_ROUTE_FILTERS: dict[str, str | None] = {

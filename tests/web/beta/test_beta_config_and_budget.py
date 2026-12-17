@@ -90,8 +90,8 @@ def test_signed_in_first_load_loads_required_and_defers_lazy_assets(downstream, 
     assert "/wordmark.svg" in decoded, f"wordmark missing from first load: {decoded}"
     assert vite_asset("app.js") in decoded, f"entry script missing from first load: {decoded}"
     assert vite_asset("app.css") in decoded, f"entry stylesheet missing from first load: {decoded}"
-    assert vite_asset("series.css") in decoded, f"first screen stylesheet missing from first load: {decoded}"
-    for deferred in ("detail.css", "downloads.css", "services.css", "settings.css", "setup.js"):
+    assert vite_asset("series.js") in decoded, f"first screen chunk missing from first load: {decoded}"
+    for deferred in ("downloads.js", "services.js", "settings.js", "quality.js", "downloader.js"):
         asset = vite_asset(deferred)
         assert asset not in decoded, f"deferred asset {deferred} ({asset}) loaded on initial signed-in visit"
     print(f"First-load assets (informational): {sum(decoded.values())} B decoded, {sum(compressed.values())} B gzip")

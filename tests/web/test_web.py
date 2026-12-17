@@ -1456,7 +1456,8 @@ def test_the_logo_the_sign_in_screen_draws_is_served_before_login(tmp_path, monk
     importlib.reload(downstream.web.sync)
     web = importlib.reload(downstream.web.web)
     web.reset_password("a-password")
-    masks = re.findall(r"mask: url\((/[^)]+)\)", (STATIC / "css" / "app.css").read_text())
+    base_css = Path(__file__).resolve().parents[2] / "frontend" / "src" / "styles" / "base.css"
+    masks = re.findall(r"mask: url\((/[^)]+)\)", base_css.read_text(encoding="utf-8"))
     assert masks == ["/wordmark.svg"]
 
     async def go():

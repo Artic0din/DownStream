@@ -98,14 +98,18 @@ def start_offline_server(tmp_path: Path):
 
 
 def visit_route(page: Page, route: str) -> None:
-    page.evaluate(
+    same_path = page.evaluate(
         """(target) => {
+            const cur = location.hash.split('?')[0];
+            const nxt = target.split('?')[0];
             window.__benchPrev = document.querySelector('main');
             location.hash = target;
+            return cur === nxt;
         }""",
         route,
     )
-    page.wait_for_function("() => document.querySelector('main') !== window.__benchPrev || location.hash === ''")
+    if not same_path:
+        page.wait_for_function("() => document.querySelector('main') !== window.__benchPrev || location.hash === ''")
     wait_settled(page)
     pwd = page.locator("dialog[open] [name=password]")
     if pwd.count():
