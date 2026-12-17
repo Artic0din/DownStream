@@ -1,36 +1,40 @@
-import errno
+import contextlib
 import json
+import logging
 import math
 import os
 import re
+import sqlite3
+import stat
 import uuid
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, Lock
-from time import monotonic, time_ns
+from time import monotonic
 from types import MappingProxyType
 from typing import Literal, NamedTuple, TypeVar, cast, get_args
 from urllib.parse import quote, unquote, urlsplit
 
+from downstream.web import state_db
 from downstream.web.files import (
+    FSYNC_UNSUPPORTED_ERRNOS,
     PRIVATE,
     PRIVATE_QUERY_KEY,
     check_full_path,
-    exclusive_file_lock,
-    file_stamp,
-    fsync_fd as _fsync_directory_fd,
+    fsync_directory,
     mask_credentials,
     no_credentials,
     write_atomic,
 )
 
+log = logging.getLogger("downstream.web.jobs")
 
 SCHEMA_VERSION = 1
 LEGACY_QUEUE_FILENAME = "queue.json"
+JOBS_MIGRATED_MARKER = ".jobs-migrated"
 BATCH_ID_PATTERN = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 ALLOWED_PARTS = ("2", "3", "4")
@@ -842,62 +846,220 @@ def _encode_store_document(
     return header[:-1] + b',"jobs":[' + records + b"]}", encoded
 
 
-_Stamp = tuple[int, int, int, int, int]
+class _JobsCacheToken(NamedTuple):
+    path: Path
+    generation: int
+    revision: int | None
 
 
-def _store_stamp(target: Path) -> _Stamp | None:
-    try:
-        # POSIX ctime changes even when an editor restores the previous size and mtime.
-        return (*file_stamp(target), target.stat().st_ctime_ns if os.name == "posix" else 0)
-    except FileNotFoundError:
-        return None
+class _RowRecord(NamedTuple):
+    seq: int
+    job: DownstreamJob
+    payload_json: str
 
 
-def _publish_store(target: Path, data: bytes, before: bytes | None) -> _Stamp | None:
-    if before is None:
-        _sync_ancestors(target.parent)
-    with ExitStack() as cleanup:
-        directory_fd: int | None = None
-        if os.name != "nt":
-            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-            directory_fd = os.open(target.parent, flags)
-            cleanup.callback(os.close, directory_fd)
-        cleanup.enter_context(_rollback_on_publish_error(target, data, before, directory_fd))
-        # Effective options can contain proxy credentials.
-        write_atomic(target, data, mode=PRIVATE)
-        if directory_fd is not None:
-            _fsync_directory_fd(directory_fd)
-        stamp = _store_stamp(target)
-        _require(_read_bytes(target) == data, "Saved job records differ")
-        return stamp
+class _StoreSnapshot(NamedTuple):
+    token: _JobsCacheToken
+    exists: bool
+    document: StoreDocument
+    rows: dict[str, _RowRecord]
 
 
-def _sync_ancestors(directory: Path) -> None:
-    if os.name == "nt":
-        return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    dev = directory.stat().st_dev
-    with ExitStack() as opened:
-        fds: list[int] = []
-        current = directory
-        while current.parent != current:
-            current = current.parent
-            try:
-                fd = os.open(current, flags)
-            except PermissionError:
+def _encode_job_payload(job: DownstreamJob) -> str:
+    raw = json.dumps(job.to_dict(), allow_nan=False, separators=(",", ":"))
+    restored = DownstreamJob.from_dict(json.loads(raw, object_pairs_hook=_unique_object))
+    _require(restored == job, "Encoded job records differ from the originals")
+    return raw
+
+
+def _decode_staged_baselines(
+    baselines_json: str,
+    staged_ids: frozenset[str],
+) -> Mapping[str, tuple[NormalizedJobRequest, JobState]]:
+    raw_baselines = _object(json.loads(baselines_json, object_pairs_hook=_unique_object))
+    _require(raw_baselines.keys() <= staged_ids, "Invalid staged baseline IDs")
+    baselines: dict[str, tuple[NormalizedJobRequest, JobState]] = {}
+    for job_id, baseline in raw_baselines.items():
+        fields = _object(baseline)
+        baselines[job_id] = (
+            NormalizedJobRequest.from_dict(fields["request"]),
+            _choice(fields["state"], JOB_STATES),
+        )
+    return MappingProxyType(baselines)
+
+
+def _encode_meta(
+    document: StoreDocument,
+    *,
+    prev_rows: Mapping[str, _RowRecord] | None = None,
+) -> tuple[int, int, str, str, str, int]:
+    job_ids = {job.id for job in document.jobs}
+    _require(len(job_ids) == len(document.jobs), "Duplicate ID")
+    check_children = prev_rows is None
+    if not check_children and prev_rows is not None:
+        for job in document.jobs:
+            prev = prev_rows.get(job.id)
+            if prev is None:
+                check_children = True
                 break
-            opened.callback(os.close, fd)
-            if os.fstat(fd).st_dev != dev:
+            if prev.job is not job and tuple(c.id for c in job.children) != tuple(c.id for c in prev.job.children):
+                check_children = True
                 break
-            fds.append(fd)
-        for fd in reversed(fds):
-            _fsync_directory_fd(fd)
+    if check_children:
+        child_ids = [child.id for job in document.jobs for child in job.children]
+        _require(len(set(child_ids)) == len(child_ids), "Duplicate ID")
+    _require(document.staged_job_ids <= job_ids, "Invalid staged job IDs")
+    _require(document.staged_baselines.keys() <= document.staged_job_ids, "Invalid staged baseline IDs")
+    _require(
+        len(set(document.paused_job_ids)) == len(document.paused_job_ids) and set(document.paused_job_ids) <= job_ids,
+        "Invalid paused job IDs",
+    )
+    _require(
+        not (document.legacy_migrated and (document.staged_job_ids or document.staged_baselines)),
+        "Invalid migrated store",
+    )
+    paused_json = json.dumps(list(document.paused_job_ids), allow_nan=False, separators=(",", ":"))
+    staged_json = json.dumps(sorted(document.staged_job_ids), allow_nan=False, separators=(",", ":"))
+    baselines_dict = {
+        job_id: {"request": request.to_dict(), "state": state}
+        for job_id, (request, state) in document.staged_baselines.items()
+    }
+    baselines_json = json.dumps(baselines_dict, allow_nan=False, separators=(",", ":"))
+    if baselines_dict:
+        restored = _decode_staged_baselines(baselines_json, document.staged_job_ids)
+        _require(restored == document.staged_baselines, "Invalid job store metadata")
+    return (
+        SCHEMA_VERSION,
+        1 if document.paused_all else 0,
+        paused_json,
+        staged_json,
+        baselines_json,
+        1 if document.legacy_migrated else 0,
+    )
 
 
-@contextmanager
-def _acquire_lock(target: Path) -> Iterator[None]:
-    with exclusive_file_lock(target.parent / f".{target.name}.lock", mode=PRIVATE):
-        yield
+def _decode_meta_and_rows(
+    meta_row: tuple[object, ...],
+    job_rows: Sequence[tuple[object, ...]],
+    prev_rows: Mapping[str, _RowRecord] | None = None,
+) -> tuple[StoreDocument, dict[str, _RowRecord]]:
+    schema_ver, paused_all, paused_json, staged_json, baselines_json, legacy_migrated, _rev = meta_row
+    _require(not isinstance(schema_ver, bool) and int(schema_ver) == SCHEMA_VERSION, "Unknown job store schema")
+    _require(paused_all in (0, 1) and legacy_migrated in (0, 1), "Invalid job store flag")
+    records: list[DownstreamJob] = []
+    new_rows: dict[str, _RowRecord] = {}
+    for row_id, seq, payload_json in job_rows:
+        job_id = _expect(row_id, str)
+        seq_int = _expect(seq, int)
+        payload = _expect(payload_json, str)
+        prev = prev_rows.get(job_id) if prev_rows is not None else None
+        if prev is not None and prev.payload_json == payload:
+            job = prev.job
+        else:
+            job = DownstreamJob.from_dict(json.loads(payload, object_pairs_hook=_unique_object))
+            _require(job.id == job_id, "Mismatched job ID in SQLite row")
+        records.append(job)
+        new_rows[job_id] = _RowRecord(seq_int, job, payload)
+    meta_doc: dict[str, object] = {
+        "schema_version": int(schema_ver),
+        "paused_all": bool(paused_all),
+        "paused_job_ids": json.loads(_expect(paused_json, str), object_pairs_hook=_unique_object),
+        "staged_job_ids": json.loads(_expect(staged_json, str), object_pairs_hook=_unique_object),
+        "staged_baselines": json.loads(_expect(baselines_json, str), object_pairs_hook=_unique_object),
+        "legacy_migrated": bool(legacy_migrated),
+    }
+    return _store_from_records(meta_doc, tuple(records)), new_rows
+
+
+def _plan_row_changes(
+    updated_jobs: tuple[DownstreamJob, ...],
+    prev_rows: Mapping[str, _RowRecord],
+    *,
+    force: bool = False,
+) -> tuple[
+    list[str],
+    list[tuple[str, int, str, str, str, str]],
+    list[tuple[int, str, str, str, str, str]],
+    dict[str, _RowRecord],
+]:
+    insert_rows: list[tuple[str, int, str, str, str, str]] = []
+    update_rows: list[tuple[int, str, str, str, str, str]] = []
+    # Single-pass optimistic fast path: kept jobs stay in strictly increasing seq order, new jobs append at the end.
+    last_kept_seq = 0
+    seen_new = False
+    max_seq = 0
+    kept_count = 0
+    fast_order = True
+    changed_in_fast: list[tuple[int, DownstreamJob]] = []
+    added_in_fast: list[DownstreamJob] = []
+    for job in updated_jobs:
+        prev = prev_rows.get(job.id)
+        if prev is not None:
+            if seen_new or prev.seq <= last_kept_seq:
+                fast_order = False
+                break
+            last_kept_seq = prev.seq
+            if prev.seq > max_seq:
+                max_seq = prev.seq
+            kept_count += 1
+            if force or prev.job is not job:
+                changed_in_fast.append((prev.seq, job))
+        else:
+            seen_new = True
+            added_in_fast.append(job)
+
+    if fast_order:
+        if kept_count == len(prev_rows):
+            delete_ids: list[str] = []
+            new_rows = dict(prev_rows)
+        else:
+            updated_ids = {job.id for job in updated_jobs}
+            delete_ids = [job_id for job_id in prev_rows if job_id not in updated_ids]
+            new_rows = {job_id: rec for job_id, rec in prev_rows.items() if job_id in updated_ids}
+            if prev_rows:
+                max_seq = max(rec.seq for rec in prev_rows.values())
+        for seq, job in changed_in_fast:
+            payload = _encode_job_payload(job)
+            new_rows[job.id] = _RowRecord(seq, job, payload)
+            update_rows.append(
+                (seq, job.state, job.created_at.isoformat(), job.updated_at.isoformat(), payload, job.id)
+            )
+        next_seq = max_seq + 1
+        for job in added_in_fast:
+            seq = next_seq
+            next_seq += 1
+            payload = _encode_job_payload(job)
+            new_rows[job.id] = _RowRecord(seq, job, payload)
+            insert_rows.append(
+                (job.id, seq, job.state, job.created_at.isoformat(), job.updated_at.isoformat(), payload)
+            )
+        return delete_ids, insert_rows, update_rows, new_rows
+
+    new_rows = {}
+    for seq, job in enumerate(updated_jobs, start=1):
+        prev = prev_rows.get(job.id)
+        if prev is not None:
+            if prev.job is job and not force:
+                payload = prev.payload_json
+                changed = prev.seq != seq
+            else:
+                payload = _encode_job_payload(job)
+                changed = True
+            new_rows[job.id] = _RowRecord(seq, job, payload)
+            if changed:
+                update_rows.append(
+                    (seq, job.state, job.created_at.isoformat(), job.updated_at.isoformat(), payload, job.id)
+                )
+        else:
+            payload = _encode_job_payload(job)
+            new_rows[job.id] = _RowRecord(seq, job, payload)
+            insert_rows.append(
+                (job.id, seq, job.state, job.created_at.isoformat(), job.updated_at.isoformat(), payload)
+            )
+
+    updated_ids = {job.id for job in updated_jobs}
+    delete_ids = [job_id for job_id in prev_rows if job_id not in updated_ids]
+    return delete_ids, insert_rows, update_rows, new_rows
 
 
 def _read_bytes(target: Path) -> bytes | None:
@@ -912,6 +1074,249 @@ def _read_bytes(target: Path) -> bytes | None:
 
 def _backup_path(target: Path) -> Path:
     return target.with_name(f"{target.name}.bak")
+
+
+def _jobs_migrated_marker(data_dir: Path) -> Path:
+    return data_dir / JOBS_MIGRATED_MARKER
+
+
+def _ensure_jobs_migrated_marker(data_dir: Path) -> None:
+    marker = _jobs_migrated_marker(data_dir)
+    try:
+        st = marker.stat()
+        if os.name == "nt" or (stat.S_IMODE(st.st_mode) & 0o077) == 0:
+            return
+        os.chmod(marker, PRIVATE)
+        return
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    try:
+        write_atomic(marker, b"1\n", mode=PRIVATE)
+        fsync_directory(data_dir, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+    except OSError as exc:
+        log.warning("Could not write jobs migration marker %s: %s", marker, exc)
+
+
+def _archive_legacy_file(src: Path, *, private: bool = False) -> None:
+    dst = src.with_name(f"{src.name}.migrated")
+    try:
+        os.replace(src, dst)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        log.warning("Could not archive legacy file %s to %s: %s", src, dst, exc)
+        return
+    if private and os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(dst, PRIVATE)
+    with contextlib.suppress(OSError):
+        fsync_directory(dst.parent, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+
+
+def _seed_anti_resurrection_guard(db: state_db.StateDB, data_dir: Path, *, reason: str) -> bool:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    seeded = False
+    with db.write() as conn:
+        if conn.execute("SELECT 1 FROM jobs_meta WHERE id = 1").fetchone() is not None:
+            return False
+        conn.execute(
+            """
+            INSERT INTO jobs_meta(
+                id, schema_version, paused_all, paused_job_ids_json,
+                staged_job_ids_json, staged_baselines_json, legacy_migrated, revision
+            ) VALUES (1, ?, 1, '[]', '[]', '{}', 1, 1)
+            """,
+            (SCHEMA_VERSION,),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO schema_migrations(store, source_path, migrated_at, row_count)
+            VALUES (?, ?, ?, 0)
+            """,
+            (state_db.JOBS_STORE, str(data_dir / "jobs.json"), now_iso),
+        )
+        db.bump_revision(conn, state_db.JOBS_STORE)
+        seeded = True
+    if seeded:
+        _ensure_jobs_migrated_marker(data_dir)
+        log.error(
+            "Seeded paused_all=1 and legacy_migrated=1 in %s because %s; "
+            "legacy queue.json will NOT be re-imported to prevent resurrecting completed or cancelled jobs. "
+            "Inspect Activity and resume downloads when ready.",
+            db.path,
+            reason,
+        )
+    return seeded
+
+
+def _on_state_db_quarantined(quarantined_path: Path) -> None:
+    base_name = quarantined_path.name.split(".corrupt-", 1)[0]
+    db_path = quarantined_path.with_name(base_name)
+    data_dir = db_path.parent
+    jobs_file = data_dir / "jobs.json"
+    jobs_bak = _backup_path(jobs_file)
+    marker = _jobs_migrated_marker(data_dir)
+    archived = jobs_file.with_name(f"{jobs_file.name}.migrated")
+    if not marker.exists() and not archived.exists() and (jobs_file.exists() or jobs_bak.exists()):
+        log.warning(
+            "State database %s was quarantined to %s; unmigrated %s will be imported on next access",
+            db_path,
+            quarantined_path,
+            jobs_file,
+        )
+        return
+    db = state_db.StateDB.for_path(db_path)
+    _seed_anti_resurrection_guard(
+        db,
+        data_dir,
+        reason=f"state.db was quarantined to {quarantined_path.name}",
+    )
+
+
+def register_jobs_corruption_handler(db: state_db.StateDB) -> None:
+    """Ensure ``db`` seeds the anti-resurrection guard immediately after corruption quarantine."""
+    db.register_corruption_handler(_on_state_db_quarantined)
+
+
+def migrate_jobs_file(db: state_db.StateDB, target: Path) -> bool:
+    """One-time idempotent import of legacy ``jobs.json`` (or ``jobs.json.bak``) into SQLite.
+
+    Also enforces the anti-resurrection guard when ``state.db`` is missing or recreated while
+    ``.jobs-migrated`` or ``jobs.json.migrated`` exists.
+    """
+    try:
+        resolved = target.resolve()
+        _require(
+            LEGACY_QUEUE_FILENAME not in (target.name, resolved.name),
+            "The legacy queue cannot be a job store",
+        )
+        data_dir = resolved.parent
+        backup = _backup_path(resolved)
+        archived = resolved.with_name(f"{resolved.name}.migrated")
+        default_archived = data_dir / "jobs.json.migrated"
+        marker = _jobs_migrated_marker(data_dir)
+        legacy_queue = data_dir / LEGACY_QUEUE_FILENAME
+        archived_queue = legacy_queue.with_name(f"{legacy_queue.name}.migrated")
+
+        register_jobs_corruption_handler(db)
+
+        has_legacy = resolved.exists() or backup.exists()
+        has_marker = marker.exists() or archived.exists() or default_archived.exists()
+        if not db.path.exists() and not has_legacy and not has_marker:
+            return False
+
+        with db.read() as conn:
+            meta_row = conn.execute("SELECT legacy_migrated FROM jobs_meta WHERE id = 1").fetchone()
+            mig_row = conn.execute(
+                "SELECT row_count FROM schema_migrations WHERE store = ?",
+                (state_db.JOBS_STORE,),
+            ).fetchone()
+
+        if meta_row is not None:
+            if bool(meta_row[0]):
+                _ensure_jobs_migrated_marker(data_dir)
+            if has_legacy:
+                if mig_row is not None and not archived.exists():
+                    _archive_legacy_file(resolved, private=True)
+                    _archive_legacy_file(backup, private=True)
+                    if bool(meta_row[0]) and legacy_queue.exists() and not archived_queue.exists():
+                        _archive_legacy_file(legacy_queue)
+                else:
+                    log.warning(
+                        "Legacy job file %s reappeared after jobs store was already migrated to %s; ignoring legacy file",
+                        resolved,
+                        db.path,
+                    )
+            return False
+
+        if has_marker or (db.recovered_from_corruption and not has_legacy):
+            reason = (
+                f"state.db was quarantined to {db.quarantined_path.name}"
+                if db.recovered_from_corruption and db.quarantined_path is not None
+                else f"state.db was missing or reinitialized while migration marker existed in {data_dir}"
+            )
+            if has_legacy:
+                log.warning(
+                    "Ignoring leftover legacy job file %s because %s",
+                    resolved,
+                    reason,
+                )
+            return _seed_anti_resurrection_guard(db, data_dir, reason=reason)
+
+        if has_legacy:
+            raw = _read_bytes(resolved)
+            if raw is None:
+                return False
+            document = _parse_store_document(raw)
+            meta_cols = _encode_meta(document)
+            job_rows = [
+                (
+                    job.id,
+                    seq,
+                    job.state,
+                    job.created_at.isoformat(),
+                    job.updated_at.isoformat(),
+                    _encode_job_payload(job),
+                )
+                for seq, job in enumerate(document.jobs, start=1)
+            ]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            committed = False
+            with db.write() as conn:
+                if conn.execute("SELECT 1 FROM jobs_meta WHERE id = 1").fetchone() is not None:
+                    return False
+                conn.execute(
+                    """
+                    INSERT INTO jobs_meta(
+                        id, schema_version, paused_all, paused_job_ids_json,
+                        staged_job_ids_json, staged_baselines_json, legacy_migrated, revision
+                    ) VALUES (1, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    meta_cols,
+                )
+                if job_rows:
+                    cur = conn.executemany(
+                        """
+                        INSERT INTO jobs(id, seq, state, created_at, updated_at, payload_json)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        job_rows,
+                    )
+                    if int(cur.rowcount) != len(job_rows):
+                        raise state_db.StateDBError(
+                            f"Jobs migration inserted {cur.rowcount} rows, expected {len(job_rows)}"
+                        )
+                actual_count = int(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
+                if actual_count != len(document.jobs):
+                    raise state_db.StateDBError(
+                        f"Jobs migration verified {actual_count} rows, expected {len(document.jobs)}"
+                    )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO schema_migrations(store, source_path, migrated_at, row_count)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (state_db.JOBS_STORE, str(resolved), now_iso, len(document.jobs)),
+                )
+                db.bump_revision(conn, state_db.JOBS_STORE)
+                committed = True
+
+            if committed:
+                if document.legacy_migrated:
+                    _ensure_jobs_migrated_marker(data_dir)
+                _archive_legacy_file(resolved, private=True)
+                _archive_legacy_file(backup, private=True)
+                if document.legacy_migrated and legacy_queue.exists():
+                    _archive_legacy_file(legacy_queue)
+            return committed
+
+        return False
+    except JobStoreError:
+        raise
+    except (state_db.StateDBError, OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
+        raise JobStoreError(f"Cannot load job store {target}") from error
 
 
 def derive_job_state(children: Sequence[JobChild], *, paused: bool = False) -> JobState:
@@ -1295,92 +1700,6 @@ def activity_retry_duplicate(job: DownstreamJob, request: NormalizedJobRequest) 
     )
 
 
-def _preserve_document(target: Path, backup: Path, before: bytes, directory_fd: int | None) -> None:
-    if target.exists():
-        backup.unlink(missing_ok=True)
-        try:
-            os.link(target, backup)
-        except OSError as error:
-            if error.errno not in {
-                errno.EXDEV,
-                errno.ENOTSUP,
-                errno.EOPNOTSUPP,
-                errno.EPERM,
-                errno.EMLINK,
-            }:
-                raise
-            write_atomic(backup, before, mode=PRIVATE)
-    if directory_fd is not None:
-        _fsync_directory_fd(directory_fd)
-
-
-@contextmanager
-def _rollback_on_publish_error(
-    target: Path,
-    data: bytes,
-    before: bytes | None,
-    directory_fd: int | None,
-) -> Iterator[None]:
-    backup = _backup_path(target)
-    if before is not None:
-        _preserve_document(target, backup, before, directory_fd)
-    try:
-        yield
-    except (OSError, ValueError, KeyboardInterrupt):
-        try:
-            current = _read_bytes(target)
-        except OSError:
-            current = None
-        if current is not None and current == before:
-            if target.exists():
-                backup.unlink(missing_ok=True)
-            raise
-        if current is not None and current != data:
-            try:
-                _parse_store_document(current)
-            except (ValueError, KeyError, RecursionError, OverflowError):
-                pass
-            else:
-                raise JobStoreError("A newer job store replaced the saved data")
-        try:
-            _restore_document(target, before, backup)
-        finally:
-            if directory_fd is not None:
-                try:
-                    _fsync_directory_fd(directory_fd)
-                except OSError:
-                    pass
-        raise
-    else:
-        try:
-            backup.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def _restore_document(target: Path, before: bytes | None, backup: Path) -> None:
-    if before is None:
-        target.unlink(missing_ok=True)
-        return
-    try:
-        write_atomic(target, before, mode=PRIVATE)
-    except OSError:
-        try:
-            with target.open("r+b") as restored:
-                restored.write(before)
-                restored.truncate(len(before))
-                restored.flush()
-                os.fsync(restored.fileno())
-        except OSError:
-            try:
-                os.replace(backup, target)
-            except OSError:
-                if target.exists() and target.read_bytes() != before:
-                    target.unlink()
-                return
-    backup.unlink(missing_ok=True)
-
-
 def _prune_terminal_jobs(
     document: StoreDocument,
     *,
@@ -1390,6 +1709,8 @@ def _prune_terminal_jobs(
     protect_ids: Collection[str] = (),
 ) -> StoreDocument:
     if max_terminal_jobs is None and max_age is None:
+        return document
+    if max_age is None and max_terminal_jobs is not None and len(document.jobs) <= max_terminal_jobs:
         return document
     protected = set(protect_ids) | document.staged_job_ids | set(document.paused_job_ids)
     prunable: list[tuple[int, DownstreamJob]] = []
@@ -1446,8 +1767,8 @@ class JobStore:
         self._max_terminal_jobs = max_terminal_jobs
         self._target_path()
         self._snapshot_lock = Lock()
-        self._encoded_jobs: dict[str, tuple[DownstreamJob, bytes]] = {}
-        self._snapshot: tuple[_Stamp | None, bytes, StoreDocument] | None = None
+        self._snapshot: _StoreSnapshot | None = None
+        self._cached_db: tuple[Path, state_db.StateDB] | None = None
 
     def _resolve_max_terminal_jobs(self, override: int | None = None) -> int | None:
         limit = (
@@ -1461,43 +1782,6 @@ class JobStore:
         )
         return limit
 
-    def _parse_document(self, raw: bytes, *, stat_key: _Stamp | None = None) -> StoreDocument:
-        with self._snapshot_lock:
-            snapshot = self._snapshot
-            if snapshot is not None and snapshot[1] == raw:
-                if stat_key is not None and snapshot[0] != stat_key:
-                    self._snapshot = stat_key, raw, snapshot[2]
-                return snapshot[2]
-        document = _parse_store_document(raw)
-        with self._snapshot_lock:
-            self._snapshot = stat_key, raw, document
-        return document
-
-    def _read_document(self, target: Path) -> tuple[bool, StoreDocument]:
-        """Read ``target``, hitting the stat-validated snapshot without reading bytes when idle."""
-        stat_key = _store_stamp(target)
-        if stat_key is not None:
-            with self._snapshot_lock:
-                snapshot = self._snapshot
-                if snapshot is not None and snapshot[0] == stat_key:
-                    precise = stat_key[0] % 1_000_000 and stat_key[4] % 1_000_000
-                    if precise or time_ns() - stat_key[0] >= 2_000_000_000:
-                        return True, snapshot[2]
-        raw = _read_bytes(target)
-        if raw is None:
-            with self._snapshot_lock:
-                self._snapshot = None
-            return False, StoreDocument((), frozenset())
-        after_stat = _store_stamp(target)
-        if stat_key is None or stat_key != after_stat:
-            return True, _parse_store_document(raw)
-        return True, self._parse_document(raw, stat_key=stat_key)
-
-    def snapshot_text(self) -> str | None:
-        with self._snapshot_lock:
-            snapshot = self._snapshot
-        return snapshot[1].decode("utf-8") if snapshot is not None else None
-
     def _target_path(self) -> Path:
         resolved = self.path.resolve()
         _require(
@@ -1506,12 +1790,170 @@ class JobStore:
         )
         return resolved
 
+    def _db_path(self, target: Path | None = None) -> Path:
+        resolved = target if target is not None else self._target_path()
+        return resolved.parent / "state.db"
+
+    def _db(self, target: Path | None = None) -> state_db.StateDB:
+        db_path = self._db_path(target)
+        with self._snapshot_lock:
+            cached = self._cached_db
+            if cached is not None and cached[0] == db_path:
+                return cached[1]
+        db = state_db.StateDB.for_path(db_path)
+        register_jobs_corruption_handler(db)
+        with self._snapshot_lock:
+            self._cached_db = (db_path, db)
+        return db
+
+    def _ensure_migrated(self, target: Path, db: state_db.StateDB) -> None:
+        with self._snapshot_lock:
+            snap = self._snapshot
+        if snap is not None and snap.exists and snap.token.path == db.path and snap.token.generation == db.generation:
+            return
+        migrate_jobs_file(db, target)
+
+    def _read_document_in(
+        self,
+        conn: sqlite3.Connection,
+        db: state_db.StateDB,
+        *,
+        update_cache: bool = True,
+    ) -> tuple[bool, StoreDocument, dict[str, _RowRecord], int | None]:
+        """Read ``jobs_meta`` + ``jobs`` inside an active transaction, hitting cache when revision matches."""
+        meta_row = conn.execute(
+            """
+            SELECT
+                schema_version,
+                paused_all,
+                paused_job_ids_json,
+                staged_job_ids_json,
+                staged_baselines_json,
+                legacy_migrated,
+                revision
+            FROM jobs_meta
+            WHERE id = 1
+            """
+        ).fetchone()
+        revision = int(meta_row[6]) if meta_row is not None else None
+        token = _JobsCacheToken(db.path, db.generation, revision)
+        with self._snapshot_lock:
+            snap = self._snapshot
+        if snap is not None and snap.token == token:
+            return snap.exists, snap.document, snap.rows, revision
+        if meta_row is None:
+            empty = StoreDocument((), frozenset())
+            if update_cache:
+                with self._snapshot_lock:
+                    self._snapshot = _StoreSnapshot(token, False, empty, {})
+            return False, empty, {}, None
+        job_rows = conn.execute("SELECT id, seq, payload_json FROM jobs ORDER BY seq ASC").fetchall()
+        prev_rows = snap.rows if snap is not None and snap.token.path == db.path else None
+        document, new_rows = _decode_meta_and_rows(meta_row, job_rows, prev_rows)
+        if update_cache:
+            with self._snapshot_lock:
+                self._snapshot = _StoreSnapshot(token, True, document, new_rows)
+        return True, document, new_rows, revision
+
+    def _read_document(self, target: Path, db: state_db.StateDB) -> tuple[bool, StoreDocument]:
+        """Read the store inside one explicit ``db.read()`` transaction without creating ``state.db`` if empty."""
+        data_dir = target.parent
+        has_marker = (
+            _jobs_migrated_marker(data_dir).exists()
+            or target.with_name(f"{target.name}.migrated").exists()
+            or (data_dir / "jobs.json.migrated").exists()
+        )
+        if not db.path.exists() and not target.exists() and not _backup_path(target).exists() and not has_marker:
+            with self._snapshot_lock:
+                self._snapshot = None
+            return False, StoreDocument((), frozenset())
+        with db.read() as conn:
+            exists, document, _, _ = self._read_document_in(conn, db)
+            return exists, document
+
+    def exists(self) -> bool:
+        """Return whether durable job store state exists (distinguishing uninitialized from empty-after-write)."""
+        try:
+            target = self._target_path()
+            db = self._db(target)
+            with self._snapshot_lock:
+                snap = self._snapshot
+            if (
+                snap is not None
+                and snap.exists
+                and snap.token.path == db.path
+                and snap.token.generation == db.generation
+            ):
+                with db.read() as conn:
+                    if conn.execute("SELECT 1 FROM jobs_meta WHERE id = 1").fetchone() is not None:
+                        return True
+                    with self._snapshot_lock:
+                        self._snapshot = None
+                    return False
+            data_dir = target.parent
+            if target.exists() or _backup_path(target).exists():
+                return True
+            has_marker = (
+                _jobs_migrated_marker(data_dir).exists()
+                or target.with_name(f"{target.name}.migrated").exists()
+                or (data_dir / "jobs.json.migrated").exists()
+            )
+            if not db.path.exists() and not has_marker:
+                return False
+            self._ensure_migrated(target, db)
+            with db.read() as conn:
+                return conn.execute("SELECT 1 FROM jobs_meta WHERE id = 1").fetchone() is not None
+        except (state_db.StateDBError, OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
+            raise JobStoreError(f"Cannot inspect job store {self.path}") from error
+
+    def revision_token(self) -> str | None:
+        """Return an opaque revision token for the current SQLite jobs snapshot, or ``None`` if uninitialized."""
+        with self._snapshot_lock:
+            snap = self._snapshot
+        if snap is not None and snap.exists and snap.token.revision is not None:
+            return f"{snap.token.generation}:{snap.token.revision}"
+        try:
+            target = self._target_path()
+            db = self._db(target)
+            if not db.path.exists():
+                return None
+            with db.read() as conn:
+                row = conn.execute("SELECT revision FROM jobs_meta WHERE id = 1").fetchone()
+                if row is None:
+                    return None
+                return f"{db.generation}:{int(row[0])}"
+        except (state_db.StateDBError, OSError, ValueError) as error:
+            raise JobStoreError(f"Cannot read job store revision {self.path}") from error
+
+    def export_jobs_json(self, dest_path: Path) -> Path:
+        """Export the current SQLite job store to a legacy ``jobs.json`` file (``0o600``) for rollback."""
+        try:
+            dest_resolved = dest_path.resolve()
+            _require(
+                LEGACY_QUEUE_FILENAME not in (dest_path.name, dest_resolved.name),
+                "Cannot export job store over the legacy queue file",
+            )
+            document = self._load_document()
+            data, _ = _encode_store_document(document, {})
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(dest_path, data, mode=PRIVATE)
+            fsync_directory(dest_path.parent, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+            return dest_path
+        except JobStoreError:
+            raise
+        except (state_db.StateDBError, OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
+            raise JobStoreError(f"Cannot export job store to {dest_path}") from error
+
     def _load_document(self) -> StoreDocument:
         try:
             target = self._target_path()
-            _, document = self._read_document(target)
+            db = self._db(target)
+            self._ensure_migrated(target, db)
+            _, document = self._read_document(target, db)
             return document
-        except (OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
+        except JobStoreError:
+            raise
+        except (state_db.StateDBError, OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
             raise JobStoreError(f"Cannot load job store {self.path}") from error
 
     def load(self) -> tuple[DownstreamJob, ...]:
@@ -1567,6 +2009,91 @@ class JobStore:
         self._update(merge, prune=False)
         return removed
 
+    def _update_locked(
+        self,
+        conn: sqlite3.Connection,
+        db: state_db.StateDB,
+        merge: Callable[[StoreDocument], StoreDocument],
+        *,
+        initialize: bool = False,
+        force: bool = False,
+        before_write: Callable[[], None] | None = None,
+        prune: bool = True,
+        max_terminal_jobs: int | None = None,
+        protect_ids: Collection[str] = (),
+        preloaded: tuple[bool, StoreDocument, dict[str, _RowRecord], int | None] | None = None,
+    ) -> tuple[bool, StoreDocument, _StoreSnapshot | None]:
+        """Apply ``merge`` inside an open ``db.write()`` transaction without re-entering locks."""
+        exists, existing, prev_rows, prev_revision = (
+            preloaded if preloaded is not None else self._read_document_in(conn, db)
+        )
+        updated = merge(existing)
+        changed = updated is not existing and updated != existing
+        if prune and max_terminal_jobs is not None and changed:
+            updated = _prune_terminal_jobs(
+                updated,
+                max_terminal_jobs=max_terminal_jobs,
+                protect_ids=protect_ids,
+            )
+            changed = updated is not existing and updated != existing
+        if not force and not changed and (exists or not initialize):
+            return False, existing, None
+        meta_cols = _encode_meta(updated, prev_rows=None if (force or initialize) else prev_rows)
+        delete_ids, insert_rows, update_rows, new_rows = _plan_row_changes(
+            updated.jobs,
+            prev_rows,
+            force=force or initialize,
+        )
+        if before_write is not None:
+            before_write()
+        if delete_ids:
+            for start in range(0, len(delete_ids), 500):
+                chunk = delete_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", chunk)
+        if update_rows:
+            conn.executemany(
+                """
+                UPDATE jobs
+                SET seq = ?, state = ?, created_at = ?, updated_at = ?, payload_json = ?
+                WHERE id = ?
+                """,
+                update_rows,
+            )
+        if insert_rows:
+            conn.executemany(
+                """
+                INSERT INTO jobs(id, seq, state, created_at, updated_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                insert_rows,
+            )
+        next_revision = (prev_revision or 0) + 1
+        conn.execute(
+            """
+            INSERT INTO jobs_meta(
+                id, schema_version, paused_all, paused_job_ids_json,
+                staged_job_ids_json, staged_baselines_json, legacy_migrated, revision
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                schema_version = excluded.schema_version,
+                paused_all = excluded.paused_all,
+                paused_job_ids_json = excluded.paused_job_ids_json,
+                staged_job_ids_json = excluded.staged_job_ids_json,
+                staged_baselines_json = excluded.staged_baselines_json,
+                legacy_migrated = excluded.legacy_migrated,
+                revision = excluded.revision
+            """,
+            (*meta_cols, next_revision),
+        )
+        snapshot = _StoreSnapshot(
+            token=_JobsCacheToken(db.path, db.generation, next_revision),
+            exists=True,
+            document=updated,
+            rows=new_rows,
+        )
+        return True, updated, snapshot
+
     def _update(
         self,
         merge: Callable[[StoreDocument], StoreDocument],
@@ -1578,38 +2105,39 @@ class JobStore:
         protect_ids: Collection[str] = (),
     ) -> tuple[DownstreamJob, ...]:
         try:
-            for _ in range(STORE_UPDATE_ATTEMPTS):
-                target = self._target_path()
-                with _acquire_lock(target):
-                    if self._target_path() != target:
-                        continue
-                    before = _read_bytes(target)
-                    existing = StoreDocument((), frozenset()) if before is None else self._parse_document(before)
-                    updated = merge(existing)
-                    limit = self._resolve_max_terminal_jobs() if prune else None
-                    if prune and limit is not None and updated != existing:
-                        updated = _prune_terminal_jobs(
-                            updated,
-                            max_terminal_jobs=limit,
-                            protect_ids=protect_ids,
-                        )
-                    if not force and updated == existing and (before is not None or not initialize):
-                        return existing.jobs
-                    data, encoded = _encode_store_document(updated, {} if initialize or force else self._encoded_jobs)
-                    if self._target_path() != target or _read_bytes(target) != before:
-                        continue
-                    if before_write is not None:
-                        before_write()
-                    post_stat = _publish_store(target, data, before)
+            target = self._target_path()
+            limit = self._resolve_max_terminal_jobs() if prune else None
+            db = self._db(target)
+            self._ensure_migrated(target, db)
+            pending_snapshot: _StoreSnapshot | None = None
+            wrote_legacy_migrated = False
+
+            def commit_cache() -> None:
+                if pending_snapshot is not None:
                     with self._snapshot_lock:
-                        self._snapshot = post_stat, data, updated
-                        self._encoded_jobs = encoded
-                    return updated.jobs
-        except (AttemptConflict, LegacyQueueConversionError):
+                        self._snapshot = pending_snapshot
+
+            with db.write(on_commit=commit_cache) as conn:
+                wrote, updated, pending_snapshot = self._update_locked(
+                    conn,
+                    db,
+                    merge,
+                    initialize=initialize,
+                    force=force,
+                    before_write=before_write,
+                    prune=prune,
+                    max_terminal_jobs=limit,
+                    protect_ids=protect_ids,
+                )
+                wrote_legacy_migrated = wrote and updated.legacy_migrated
+
+            if wrote_legacy_migrated:
+                _ensure_jobs_migrated_marker(target.parent)
+            return updated.jobs
+        except (AttemptConflict, LegacyQueueConversionError, JobStoreError):
             raise
-        except (OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
+        except (state_db.StateDBError, OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
             raise JobStoreError(f"Cannot save job store {self.path}") from error
-        raise JobStoreError(f"Job store changed during {STORE_UPDATE_ATTEMPTS} save attempts: {self.path}")
 
     def admit(
         self,
@@ -1680,8 +2208,17 @@ class JobStore:
         return result
 
     def check_admission(self, request: NormalizedJobRequest) -> AlreadyQueued | Refused | None:
-        with _acquire_lock(self._target_path()):
-            return _existing_admission([job for job in self.load() if job.state in ACTIVE_JOB_STATES], request)
+        try:
+            target = self._target_path()
+            db = self._db(target)
+            self._ensure_migrated(target, db)
+            with db.write() as conn:
+                _, document, _, _ = self._read_document_in(conn, db)
+                return _existing_admission([job for job in document.jobs if job.state in ACTIVE_JOB_STATES], request)
+        except JobStoreError:
+            raise
+        except (state_db.StateDBError, OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
+            raise JobStoreError(f"Cannot check job store admission {self.path}") from error
 
     def reconcile_admission(
         self,
@@ -1691,8 +2228,12 @@ class JobStore:
         not_before: datetime | None = None,
     ) -> AdmissionResult:
         try:
-            with _acquire_lock(self._target_path()):
-                active = [job for job in self.load() if job.state in ACTIVE_JOB_STATES]
+            target = self._target_path()
+            db = self._db(target)
+            self._ensure_migrated(target, db)
+            with db.write() as conn:
+                _, document, _, _ = self._read_document_in(conn, db)
+                active = [job for job in document.jobs if job.state in ACTIVE_JOB_STATES]
                 exact = next(
                     (job for job in active if job.id == job_id and job.request == request),
                     None,
@@ -1713,33 +2254,64 @@ class JobStore:
         try:
             target = self._target_path()
             _require(target != source_path.resolve(), "Invalid migration target")
-            exists, document = self._read_document(target)
+            db = self._db(target)
+            self._ensure_migrated(target, db)
+            exists, document = self._read_document(target, db)
             if exists and document.legacy_migrated:
                 return document.jobs
             if not exists and not source_path.exists():
                 return ()
-            with _acquire_lock(target):
-                raw = _read_bytes(target)
-                if raw is not None and (document := self._parse_document(raw)).legacy_migrated:
-                    return document.jobs
-                if not source_path.exists():
-                    if raw is None:
+            limit = self._resolve_max_terminal_jobs()
+            raw_source: bytes | None
+            try:
+                raw_source = source_path.read_bytes()
+            except FileNotFoundError:
+                raw_source = None
+            converted = convert_legacy_queue(raw_source, converted_at=converted_at) if raw_source is not None else None
+            pending_snapshot: _StoreSnapshot | None = None
+            wrote_legacy_migrated = False
+
+            def commit_cache() -> None:
+                if pending_snapshot is not None:
+                    with self._snapshot_lock:
+                        self._snapshot = pending_snapshot
+
+            with db.write(on_commit=commit_cache) as conn:
+                preloaded = self._read_document_in(conn, db)
+                cur_exists, cur_doc, _, _ = preloaded
+                if cur_exists and cur_doc.legacy_migrated:
+                    return cur_doc.jobs
+                if converted is None:
+                    if not cur_exists:
                         return ()
-                    return self._update(
+                    wrote, updated, pending_snapshot = self._update_locked(
+                        conn,
+                        db,
                         lambda existing: existing._replace(
                             staged_job_ids=frozenset(),
                             staged_baselines=MappingProxyType({}),
                             legacy_migrated=True,
-                        )
+                        ),
+                        max_terminal_jobs=limit,
+                        preloaded=preloaded,
                     )
-                converted = convert_legacy_queue(source_path.read_bytes(), converted_at=converted_at)
-                return self._update(
-                    lambda existing: _merge_legacy(existing, converted, live=True),
-                    initialize=True,
-                )
-        except LegacyQueueConversionError:
+                else:
+                    wrote, updated, pending_snapshot = self._update_locked(
+                        conn,
+                        db,
+                        lambda existing: _merge_legacy(existing, converted, live=True),
+                        initialize=True,
+                        max_terminal_jobs=limit,
+                        preloaded=preloaded,
+                    )
+                wrote_legacy_migrated = wrote and updated.legacy_migrated
+
+            if wrote_legacy_migrated:
+                _ensure_jobs_migrated_marker(target.parent)
+            return updated.jobs
+        except (LegacyQueueConversionError, JobStoreError):
             raise
-        except (OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
+        except (state_db.StateDBError, OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
             raise JobStoreError(f"Cannot migrate legacy queue into {self.path}") from error
 
     def _change_job(

@@ -108,6 +108,18 @@ def _register_default_migrators(db: state_db.StateDB, *, runs_dir: Path | None =
 
     db.register_migrator(state_db.INBOX_STORE, _migrate_inbox)
 
+    def _migrate_jobs(target: state_db.StateDB) -> None:
+        try:
+            jobs.migrate_jobs_file(target, target.path.parent / "jobs.json")
+        except jobs.JobStoreError as exc:
+            log.error(
+                "Legacy jobs.json is malformed (%s); leaving it intact and failing job store operations closed until repaired",
+                exc,
+            )
+
+    db.register_migrator(state_db.JOBS_STORE, _migrate_jobs)
+    jobs.register_jobs_corruption_handler(db)
+
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
 DEFAULT_ASKED_AT_ONCE = 20
@@ -992,12 +1004,9 @@ class JobCoordinator:
                         override = self.job_options[job.id]
                         if job.request.runtime_options().get("options") != override:
                             store.set_job_options(job.id, override)
-        if (cached_text := store.snapshot_text()) is not None:
-            return cached_text
-        try:
-            return store.path.read_text()
-        except FileNotFoundError:
-            return last or ""
+        if (token := store.revision_token()) is not None:
+            return token
+        return last or ""
 
     def reconcile_startup(
         self,
@@ -1042,13 +1051,44 @@ class JobCoordinator:
         self._active_reservations[batch] = reservation
         return reservation
 
-    def reserve_start(self, batch: str, limit: int | None = None) -> bool:
+    def _reserve_start_locked(self, batch: str, limit: int | None = None) -> bool:
+        """Reserve ``batch`` without acquiring locks (caller must hold ``capacity_lock``)."""
         cap = self.capacity_limit if limit is None else limit
+        if batch in self.reserved_starts or len(self.running_jobs) + len(self.reserved_starts) >= cap:
+            return False
+        self.reserved_starts.add(batch)
+        return True
+
+    def _release_reserved_start_locked(self, batch: str) -> None:
+        """Release a batch-ID reservation without acquiring locks (caller must hold ``capacity_lock``)."""
+        if batch in self._active_reservations:
+            return
+        self.reserved_starts.discard(batch)
+
+    def _reserve_slots_locked(
+        self,
+        batches: Collection[str],
+        *,
+        limit: int | None = None,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Literal["ok", "capacity", "timeout"]:
+        """Atomically reserve capacity slots without acquiring locks (caller must hold ``capacity_lock``)."""
+        cap = self.capacity_limit if limit is None else limit
+        slot_set = set(batches)
+        occupied = len(self.running_jobs) + len(self.reserved_starts)
+        if occupied + len(slot_set) > cap or bool(slot_set & self.reserved_starts):
+            return "capacity"
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            deadline is not None and time.monotonic() >= deadline
+        ):
+            return "timeout"
+        self.reserved_starts.update(slot_set)
+        return "ok"
+
+    def reserve_start(self, batch: str, limit: int | None = None) -> bool:
         with self.capacity_lock:
-            if batch in self.reserved_starts or len(self.running_jobs) + len(self.reserved_starts) >= cap:
-                return False
-            self.reserved_starts.add(batch)
-            return True
+            return self._reserve_start_locked(batch, limit)
 
     def reserve_start_handle(self, batch: str, limit: int | None = None) -> StartReservation | None:
         """Reserve ``batch`` under ``capacity_lock`` and return a scoped StartReservation handle."""
@@ -1065,9 +1105,7 @@ class JobCoordinator:
     def release_reserved_start(self, batch: str) -> None:
         """Release a legacy batch-ID start reservation without clearing a handle-owned reservation."""
         with self.capacity_lock:
-            if batch in self._active_reservations:
-                return
-            self.reserved_starts.discard(batch)
+            self._release_reserved_start_locked(batch)
 
     def reserve_slots(
         self,
@@ -1078,18 +1116,13 @@ class JobCoordinator:
         cancel_event: threading.Event | None = None,
     ) -> Literal["ok", "capacity", "timeout"]:
         """Atomically reserve capacity slots for one or more batches."""
-        cap = self.capacity_limit if limit is None else limit
-        slot_set = set(batches)
         with self.capacity_lock:
-            occupied = len(self.running_jobs) + len(self.reserved_starts)
-            if occupied + len(slot_set) > cap or bool(slot_set & self.reserved_starts):
-                return "capacity"
-            if (cancel_event is not None and cancel_event.is_set()) or (
-                deadline is not None and time.monotonic() >= deadline
-            ):
-                return "timeout"
-            self.reserved_starts.update(slot_set)
-            return "ok"
+            return self._reserve_slots_locked(
+                batches,
+                limit=limit,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
 
     def has_worker_or_reservation(
         self,
@@ -1156,16 +1189,17 @@ class JobCoordinator:
             if refusal is not None:
                 raise refusal
 
-        return active_store.admit(
-            request,
-            job_id=candidate,
-            now=now,
-            deadline=deadline,
-            cancel_event=cancel_event,
-            reserve_slot=lambda: self.reserve_start(candidate, limit),
-            release_slot=lambda: self.release_reserved_start(candidate),
-            before_write=refuse_new_job if refusal is not None else None,
-        )
+        with self.capacity_lock:
+            return active_store.admit(
+                request,
+                job_id=candidate,
+                now=now,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                reserve_slot=lambda: self._reserve_start_locked(candidate, limit),
+                release_slot=lambda: self._release_reserved_start_locked(candidate),
+                before_write=refuse_new_job if refusal is not None else None,
+            )
 
     def fail_unstarted(
         self,
@@ -1401,7 +1435,7 @@ class JobCoordinator:
         try:
             self.ensure_migrated(store)
         except jobs.LegacyQueueConversionError:
-            if store.path.exists():
+            if store.exists():
                 raise
             return ()
         return store.pause_all() if paused else store.resume_all()
