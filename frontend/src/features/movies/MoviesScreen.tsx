@@ -353,6 +353,9 @@ function MoviesShelfView() {
     [records, criteria],
   );
 
+  const renderedRecords = visibleRecords.slice(0, controller.renderLimit);
+  const lastKey = renderedRecords.length < visibleRecords.length ? renderedRecords.at(-1)?.key : null;
+
   const activeChips = useMemo(
     () =>
       buildActiveFilterChips(criteria, {
@@ -537,7 +540,7 @@ function MoviesShelfView() {
           />
         ) : controller.view === 'grid' ? (
           <div className="lib-grid">
-            {visibleRecords.map((rec) => {
+            {renderedRecords.map((rec) => {
               const selected = controller.selectedIds.has(rec.key);
               const href = `#/movies/${rec.key}`;
               const to = `/movies/${rec.key}`;
@@ -545,6 +548,7 @@ function MoviesShelfView() {
               return (
                 <article
                   key={rec.key}
+                  ref={rec.key === lastKey ? controller.observeLastItem : undefined}
                   data-item-key={rec.key}
                   className={selected ? 'lib-tile selected' : 'lib-tile'}
                   onContextMenu={(event) => {
@@ -576,7 +580,7 @@ function MoviesShelfView() {
                       aria-hidden="true"
                     >
                       {rec.movie.poster ? (
-                        <SafeImage src={rec.movie.poster} alt="" />
+                        <SafeImage src={rec.movie.poster} alt="" decoding="async" loading="lazy" />
                       ) : (
                         <span className="lib-poster-initials">
                           {rec.title
@@ -643,7 +647,7 @@ function MoviesShelfView() {
               <span>Services</span>
               <span>Actions</span>
             </div>
-            {visibleRecords.map((rec) => {
+            {renderedRecords.map((rec) => {
               const selected = controller.selectedIds.has(rec.key);
               const href = `#/movies/${rec.key}`;
               const to = `/movies/${rec.key}`;
@@ -651,6 +655,7 @@ function MoviesShelfView() {
               return (
                 <div
                   key={rec.key}
+                  ref={rec.key === lastKey ? controller.observeLastItem : undefined}
                   data-item-key={rec.key}
                   className={selected ? 'lib-row selected' : 'lib-row'}
                   onContextMenu={(event) => {
@@ -682,7 +687,7 @@ function MoviesShelfView() {
                       aria-hidden="true"
                     >
                       {rec.movie.poster ? (
-                        <SafeImage src={rec.movie.poster} alt="" />
+                        <SafeImage src={rec.movie.poster} alt="" decoding="async" loading="lazy" />
                       ) : (
                         <span>{rec.title.slice(0, 2).toUpperCase()}</span>
                       )}

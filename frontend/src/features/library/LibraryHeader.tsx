@@ -1,5 +1,5 @@
 import { useRouter } from '@tanstack/react-router';
-import type { RefObject } from 'react';
+import { useEffect, type RefObject } from 'react';
 import type { LibraryKind } from './libraryState';
 
 export interface LibraryHeaderProps {
@@ -10,6 +10,12 @@ export interface LibraryHeaderProps {
 
 export function LibraryHeader({ activeTab, hasRadarr, headingRef }: LibraryHeaderProps) {
   const router = useRouter();
+
+  useEffect(() => {
+    if (hasRadarr) {
+      void router.preloadRoute({ to: activeTab === 'series' ? '/movies' : '/series' });
+    }
+  }, [activeTab, hasRadarr, router]);
 
   const navigateTab = (tab: LibraryKind) => {
     if (tab === activeTab) {

@@ -54,7 +54,7 @@ SCREENS = {
     "catchup": "catchup_stats parity_and_layout",
     "stats": "catchup_stats",
     "detail": "series bulk_episodes parity_and_layout keyboard_motion stream_profiles",
-    "movies": "movies stream_profiles",
+    "movies": "movies stream_profiles mobile_library",
     "drag": "sheet_drag",
     "forms": "services_settings downloader_backups audio_languages quality_upgrades core_paths series",
     "inbox": "navigation",
@@ -63,13 +63,13 @@ SCREENS = {
     "profiles": "stream_profiles",
     "profile-preview": "stream_profiles movies bulk_episodes schedule catchup_stats parity_and_layout",
     "upgrades": "quality_upgrades series_upgrades stream_profiles",
-    "series": "series series_holds series_upgrades bulk_episodes poster_press",
+    "series": "series series_holds series_upgrades bulk_episodes poster_press mobile_library",
     "services": "services_settings",
     "settings": "services_settings workers keyboard_motion recheck stream_profiles",
     "setup": "core_paths",
     "tracks": "downloads",
 }
-SHARED = "shared navigation core_paths screen_styles parity_and_layout sidebar display_preferences keyboard_motion"
+SHARED = "shared navigation core_paths screen_styles parity_and_layout sidebar display_preferences keyboard_motion mobile_library"
 
 
 def git(*args: str) -> str:

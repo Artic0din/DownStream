@@ -56,8 +56,8 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
     if (hasState && refreshedSetupKeyRef.current === viewKey) {
       return;
     }
-    const qs = runtime.queryClient.getQueryState(queryKeys.state);
-    if (qs?.fetchStatus !== 'fetching' && !hadInflightStateOnMountRef.current) {
+    // By effect time useAppState has started its own refresh. Only bypass an older request.
+    if (!hadInflightStateOnMountRef.current) {
       return;
     }
     refreshedSetupKeyRef.current = viewKey;

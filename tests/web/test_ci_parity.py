@@ -20,6 +20,7 @@ SHARED = {
         "sidebar",
         "display_preferences",
         "keyboard_motion",
+        "mobile_library",
     )
 }
 GUARDS = {BETA + "test_beta_config_and_budget.py", BETA + "test_beta_csp_and_xss.py"}
@@ -33,10 +34,17 @@ GUARDS = {BETA + "test_beta_config_and_budget.py", BETA + "test_beta_csp_and_xss
         ("downstream/services/TEN/__init__.py", set()),
         (
             "frontend/src/features/movies/MoviesScreen.tsx",
-            {BETA + "test_beta_movies.py", BETA + "test_beta_stream_profiles.py", *GUARDS},
+            {
+                BETA + "test_beta_movies.py",
+                BETA + "test_beta_stream_profiles.py",
+                BETA + "test_beta_mobile_library.py",
+                *GUARDS,
+            },
         ),
         ("frontend/src/features/inbox/InboxPage.tsx", {BETA + "test_beta_navigation.py", *GUARDS}),
         ("frontend/src/App.tsx", SHARED | GUARDS),
+        ("frontend/src/features/library/useLibraryController.ts", SHARED | GUARDS),
+        ("frontend/src/styles/library.css", SHARED | GUARDS),
         ("downstream/web/web.py", SHARED),
         (BETA + "test_beta_movies.py", {BETA + "test_beta_movies.py"}),
         (BETA + "beta_harness.py", SHARED | {BETA + "test_beta_harness.py"}),
@@ -47,6 +55,12 @@ def test_browser_test_selection(changed, expected):
     selected = check_local.select_tests({changed})
     assert selected == expected
     assert all((ROOT / path).is_file() for path in selected)
+
+
+def test_series_screen_selects_mobile_library():
+    assert BETA + "test_beta_mobile_library.py" in check_local.select_tests(
+        {"frontend/src/features/series/SeriesScreen.tsx"}
+    )
 
 
 def test_changed_files_cover_the_whole_branch_and_both_sides_of_renames(tmp_path, monkeypatch):
