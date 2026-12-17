@@ -101,7 +101,7 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
     with page.expect_response(re.compile(r"/api/runs/live$")):
         page.goto(f"{server.url}/#/")
     expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
-    expect(page.get_by_text("Downloading · 42%")).to_be_visible()
+    expect(on_screen(page, "Downloading · 42%")).to_be_visible()
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     page.wait_for_function("() => navigator.serviceWorker.getRegistrations().then(r => r.length > 0)")
@@ -368,11 +368,12 @@ def test_cached_detail_refreshes_the_sonarr_link_after_an_external_edit(downstre
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
 
+    held = []
+    # Hold the next state read before the address changes, so a poll cannot paint the new link first.
+    page.route("**/api/state", lambda route: held.append(route), times=1)
     config = server.config()
     config["settings"]["sonarr_public_url"] = "https://new.example.com"
     server.web.write_config(config)
-    held = []
-    page.route("**/api/state", lambda route: held.append(route), times=1)
     with page.expect_request("**/api/state"):
         page.evaluate("location.hash = '#/series/900001'")
     link = page.get_by_role("link", name="Open in Sonarr")

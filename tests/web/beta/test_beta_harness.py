@@ -1,6 +1,7 @@
 """The harness itself: the app runs offline against the fakes, and messages are looked up on screen."""
 
 import re
+import sys
 from pathlib import Path
 
 from beta_harness import HEADERS, configured, jobs_for, wait_until
@@ -28,6 +29,14 @@ def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
     ) as failed:  # not the page's own
         page.evaluate("() => { new Image().src = 'http://example.test/'; }")
     assert failed.value.failure == "net::ERR_FAILED"  # refused by the harness, not looked up on the network
+
+
+def test_a_held_sweep_is_the_sync_the_server_runs(downstream, tmp_path):
+    """The hourly sync waits for the next grid, so a badge test still passes when the hold was never
+    registered, until a run starts on the hour. This checks the factory the server was given."""
+    server = downstream(configured(tmp_path), sweep=False)
+    factory = server.web.COORDINATOR.loops._specs["run_automatic_syncs"]
+    assert factory is sys.modules[downstream.__module__]._hold_automatic_sync
 
 
 def test_a_message_is_looked_up_on_screen():
