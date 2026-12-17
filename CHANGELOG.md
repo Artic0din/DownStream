@@ -112,6 +112,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- **CI runs on CircleCI.** The checks, nightly suites and image publishing moved from GitHub Actions to
+  `.circleci/config.yml`, with the same jobs and the same rules for when each one runs.
 - Series and movies now show service logos. Episode rows separate on-disk details from service resolutions and
   offer Upgrade for matches in the Upgrades tab. (#338)
 - **Downloads puts what needs you first, and a failed run offers its fix.** On a phone, waiting imports, questions and the

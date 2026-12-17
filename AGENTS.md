@@ -20,7 +20,7 @@ Push from a clean checkout with every outgoing branch and tag pointing to `HEAD`
 
 The hook lints the files changed since the previous remote tip: Ruff, Bandit, mypy for the downloader, the frontend typecheck and ESLint. For a new branch, it compares with the common ancestor of the main or integration branch. Tests run in CI, not before a push.
 
-Each PR runs every Python unit test and the browser tests for the screens it changes. Run `python3 tools/ci/check_local.py --list` to preview those browser tests; `--base <commit>` sets the comparison point. Pushes to main publish the image without re-running tests. GitHub runs the full unit, process and Chromium suites nightly and on release tags. Keep pre-publish security and image checks enabled.
+Each PR runs every Python unit test and the browser tests for the screens it changes. Run `python3 tools/ci/check_local.py --list` to preview those browser tests; `--base <commit>` sets the comparison point. Pushes to main publish the image without re-running tests. CircleCI (`.circleci/config.yml`) runs the full unit, process and Chromium suites nightly and on release tags. Keep pre-publish security and image checks enabled.
 
 ## Agent skills
 

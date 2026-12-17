@@ -1,4 +1,4 @@
-"""Lint changed files before a push, or pick and run the browser tests a PR changes. GitHub runs every suite nightly."""
+"""Lint changed files before a push, or pick and run the browser tests a PR changes. CI runs every suite nightly."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ BUILD = {
     "Dockerfile",
     ".dockerignore",
     "docker-compose.yml",
-    ".github/workflows/ci.yml",
+    ".circleci/config.yml",
 }
 BACKEND_SHARED_UI = {
     "downstream/web/web.py",
