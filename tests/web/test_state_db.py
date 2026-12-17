@@ -621,3 +621,80 @@ def test_state_db_cleanup_ctx_releases_refcount_when_migrate_raises(tmp_path: Pa
 
     asyncio.run(run())
     assert db._active_users == 0
+
+
+def test_backup_to_rejects_live_database_path(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db = StateDB(db_path)
+    try:
+        with pytest.raises(StateDBError, match="must not overwrite"):
+            db.backup_to(db_path)
+    finally:
+        db.close()
+
+
+def test_proc_mounts_decodes_octal_escapes(tmp_path: Path, monkeypatch):
+    mounts = tmp_path / "mounts"
+    mounts.write_text(
+        r"nas:/export /mnt/a\011b\134c nfs4 rw 0 0" + "\n",
+        encoding="utf-8",
+    )
+    orig_path = state_db.Path
+
+    class _FakePath(type(Path())):
+        def __new__(cls, *args, **kwargs):
+            if args == ("/proc/mounts",):
+                return mounts
+            return orig_path(*args, **kwargs)
+
+    monkeypatch.setattr(state_db, "Path", _FakePath)
+    assert state_db._detect_filesystem_type(orig_path("/mnt/a\tb\\c/state.db")) == "nfs4"
+
+
+def test_migrate_store_inaccessible_source_raises_instead_of_marking_empty(tmp_path: Path):
+    if os.name == "nt" or os.geteuid() == 0:
+        pytest.skip("POSIX non-root chmod test")
+    locked_dir = tmp_path / "locked"
+    locked_dir.mkdir()
+    src = locked_dir / "legacy.json"
+    src.write_text('{"k": "v"}', encoding="utf-8")
+    os.chmod(locked_dir, 0o000)
+    db = StateDB(tmp_path / "state.db")
+    try:
+        with pytest.raises(StateDBError):
+            db.migrate_store("demo_inaccessible", src, lambda _p: [], lambda _c, _r: 0)
+        assert not db.is_migrated("demo_inaccessible")
+    finally:
+        os.chmod(locked_dir, 0o700)
+        db.close()
+
+
+def test_close_state_db_respects_active_lifecycle_and_closes_evicted_db(tmp_path: Path):
+    d1 = tmp_path / "d1"
+    d2 = tmp_path / "d2"
+    d1.mkdir()
+    d2.mkdir()
+    current = [d1]
+    coord = JobCoordinator(data_dir=lambda: current[0])
+    db1 = coord.state_db()
+    db1.ensure_ready()
+    db1.acquire_lifecycle()
+    try:
+        # While lifecycle refcount > 0, close_state_db() must NOT kill active connections.
+        coord.close_state_db()
+        assert db1.open_connection_count() >= 1
+    finally:
+        db1.release_lifecycle()
+    assert db1.open_connection_count() == 0
+
+    # Re-open db1 with no active lifecycle, then swap data_dir -> db1 closes automatically.
+    db1_again = coord.state_db()
+    db1_again.ensure_ready()
+    assert db1_again.open_connection_count() == 1
+    current[0] = d2
+    db2 = coord.state_db()
+    try:
+        assert db1_again.open_connection_count() == 0
+        assert db2.path == (d2 / "state.db").resolve()
+    finally:
+        coord.close_state_db()

@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import sqlite3
 import stat
 import tempfile
@@ -165,7 +166,7 @@ def _detect_filesystem_type(path: Path) -> str | None:
             parts = raw_line.split()
             if len(parts) < 3:
                 continue
-            mount_point = parts[1].replace("\\040", " ")
+            mount_point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])
             fstype = parts[2].lower()
             if target == mount_point or target.startswith(mount_point.rstrip("/") + "/"):
                 # Linux /proc/mounts lists mounts chronologically; >= picks the active overmount.
@@ -392,6 +393,14 @@ class StateDB:
         """Decrement lifecycle refcount; checkpoint and close atomically when the last user exits."""
         with self._write_lock:
             self._active_users = max(0, self._active_users - 1)
+            if self._active_users > 0:
+                return False
+            self._close_locked()
+            return True
+
+    def close_if_unused(self) -> bool:
+        """Close under ``_write_lock`` only when no active aiohttp lifecycle holds a reference."""
+        with self._write_lock:
             if self._active_users > 0:
                 return False
             self._close_locked()
@@ -633,9 +642,18 @@ class StateDB:
                 _chmod_private(archived)
             fsync_directory(archived.parent, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
 
+        def _source_exists(path: Path) -> bool:
+            try:
+                os.stat(path)
+                return True
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise StateDBError(f"Cannot inspect legacy file {path}: {exc}") from exc
+
         migrated_count = self._migration_row_count(store)
         if migrated_count is not None:
-            if source_path.exists():
+            if _source_exists(source_path):
                 if migrated_count == 0 or archived.exists():
                     log.warning(
                         "Legacy file %s reappeared after store %r was already migrated to %s; ignoring legacy file",
@@ -645,11 +663,11 @@ class StateDB:
                     )
                 else:
                     with self._write_lock:
-                        if source_path.exists() and not archived.exists():
+                        if _source_exists(source_path) and not archived.exists():
                             _archive_safely(source_path)
             return False
 
-        if not source_path.exists():
+        if not _source_exists(source_path):
             now_iso = datetime.now(timezone.utc).isoformat()
             with self.write() as conn:
                 if conn.execute("SELECT 1 FROM schema_migrations WHERE store = ?", (store,)).fetchone():
@@ -697,6 +715,8 @@ class StateDB:
     def backup_to(self, dest_path: Path) -> Path:
         """Create a consistent, owner-only (``0o600``) online SQLite snapshot at ``dest_path``."""
         self.ensure_ready()
+        if dest_path.resolve(strict=False) == self.path:
+            raise StateDBError(f"Backup destination {dest_path} must not overwrite the live state database")
         try:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", suffix=".tmp", dir=dest_path.parent)

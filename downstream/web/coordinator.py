@@ -372,21 +372,26 @@ class JobCoordinator:
     def state_db(self) -> state_db.StateDB:
         """Return the ``StateDB`` for the current ``data_dir()``, tracking dynamic path changes."""
         target = self.state_db_path().resolve(strict=False)
+        previous: state_db.StateDB | None = None
         with self._state_db_lock:
             cached = self._cached_state_db
             if cached is not None and cached[0] == target:
                 return cached[1]
+            if cached is not None:
+                previous = cached[1]
             db = state_db.StateDB.for_path(target)
             self._cached_state_db = (target, db)
-            return db
+        if previous is not None:
+            previous.close_if_unused()
+        return db
 
     def close_state_db(self) -> None:
-        """Close the currently cached ``StateDB`` (if any)."""
+        """Release the cached ``StateDB`` if no active aiohttp lifecycle still uses it."""
         with self._state_db_lock:
             cached = self._cached_state_db
             self._cached_state_db = None
         if cached is not None:
-            cached[1].close()
+            cached[1].close_if_unused()
 
     def state_db_cleanup_ctx(self):
         """Reference-counted aiohttp ``cleanup_ctx`` opening ``state_db`` early and closing it last."""
@@ -399,6 +404,10 @@ class JobCoordinator:
                 yield
             finally:
                 await asyncio.to_thread(db.release_lifecycle)
+                with self._state_db_lock:
+                    current = self._cached_state_db[1] if self._cached_state_db is not None else None
+                if current is not None and current is not db:
+                    await asyncio.to_thread(current.close_if_unused)
 
         return _context
 
