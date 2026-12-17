@@ -2022,13 +2022,15 @@ class JobStore:
             preloaded if preloaded is not None else self._read_document_in(conn, db)
         )
         updated = merge(existing)
-        if prune and max_terminal_jobs is not None and updated != existing:
+        changed = updated is not existing and updated != existing
+        if prune and max_terminal_jobs is not None and changed:
             updated = _prune_terminal_jobs(
                 updated,
                 max_terminal_jobs=max_terminal_jobs,
                 protect_ids=protect_ids,
             )
-        if not force and updated == existing and (exists or not initialize):
+            changed = updated is not existing and updated != existing
+        if not force and not changed and (exists or not initialize):
             return False, existing, None
         meta_cols = _encode_meta(updated, prev_rows=None if (force or initialize) else prev_rows)
         delete_ids, insert_rows, update_rows, new_rows = _plan_row_changes(
@@ -2078,7 +2080,6 @@ class JobStore:
             """,
             (*meta_cols, next_revision),
         )
-        db.bump_revision(conn, state_db.JOBS_STORE)
         snapshot = _StoreSnapshot(
             token=_JobsCacheToken(db.path, db.generation, next_revision),
             exists=True,
