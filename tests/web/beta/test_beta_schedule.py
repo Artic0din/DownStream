@@ -165,7 +165,7 @@ def test_digital_releases_share_days_with_episodes_and_follow_the_week(downstrea
     expect(
         day(screen, later.strftime("%A")).get_by_role("link", name=re.compile(r"Next Film Digital release"))
     ).to_be_visible()
-    expect(screen.get_by_text("No releases scheduled")).to_have_count(0)
+    expect(on_screen(screen, "No releases scheduled")).to_have_count(0)
     expect(film).to_have_count(0)
     screen.get_by_role("button", name="Today", exact=True).click()
     expect(film).to_be_visible()
@@ -233,15 +233,15 @@ def test_a_week_with_nothing_airing_and_nothing_late(downstream, tmp_path, scree
     change(screen, "calendar", lambda body: [])
     schedule(downstream, tmp_path, screen)
     expect(screen.locator(".sched-issues-toggle")).to_contain_text("All clear")
-    expect(screen.get_by_text("No releases scheduled")).to_be_visible()
+    expect(on_screen(screen, "No releases scheduled")).to_be_visible()
     screen.locator(".sched-issues-toggle").click()
-    expect(screen.get_by_text("No outages or late episodes.")).to_be_visible()
+    expect(on_screen(screen, "No outages or late episodes.")).to_be_visible()
     screen.get_by_role("button", name="Week", exact=True).click()
-    expect(screen.get_by_text("No releases scheduled")).to_be_visible()
+    expect(on_screen(screen, "No releases scheduled")).to_be_visible()
     initial_span = screen.locator("[data-span]").inner_text()
     screen.get_by_role("button", name="Next week").click()
     expect(screen.locator("[data-span]")).not_to_have_text(initial_span)
-    expect(screen.get_by_text("No releases scheduled")).to_be_visible()
+    expect(on_screen(screen, "No releases scheduled")).to_be_visible()
     assert_accessible(screen)
 
 
