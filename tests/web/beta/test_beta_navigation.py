@@ -317,7 +317,7 @@ def test_the_downloads_waiting_on_a_question_or_an_approval_count(downstream, tm
 
 def test_the_counts_show_on_a_screen_opened_straight(downstream, tmp_path, screen):
     """Opened on a screen that reads no state of its own: the navigation asks for the counts it draws from."""
-    server = downstream(configured(tmp_path))
+    server = downstream(configured(tmp_path), sweep=False)  # a swept S01E04 must not add a second question
     server.log_in(screen)
     state = screen.request.get(f"{server.url}/api/state").json()
     state["authentication"]["ATVP"] = {
