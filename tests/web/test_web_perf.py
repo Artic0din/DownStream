@@ -1362,7 +1362,7 @@ def test_web_handlers_offload_blocking_disk_io_and_open_paths_fast_path(tmp_path
     monkeypatch.setattr(web, "backups_info", spy_backups_info)
     monkeypatch.setattr(web, "update_info", spy_update_info)
     monkeypatch.setattr(web, "sonarr_series", lambda: [])
-    monkeypatch.setattr(web, "sonarrs_of_series", lambda _ids: ({}, []))
+    monkeypatch.setattr(web, "sonarrs_of_series", lambda _ids, **kwargs: ({}, []))
     monkeypatch.setattr(web, "instances_of_series", lambda: {})
     monkeypatch.setattr(web, "broadcast_next", lambda *a, **kw: {})
     monkeypatch.setattr(web, "authentication_services", lambda *a, **kw: [])

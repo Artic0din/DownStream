@@ -1569,7 +1569,7 @@ def _release_date(value: object) -> str | None:
         return None
 
 
-def listing(url: str, key: str, coord) -> list[dict]:
+def listing(url: str, key: str, coord, *, library: list[dict] | None = None) -> list[dict]:
     """Every movie Radarr has, with its art, its preferences, its last search and where it stands, by title."""
     with sonarr_sync.on_coordinator(coord) as coord:
         config = coord.config_store.read_raw()
@@ -1577,7 +1577,8 @@ def listing(url: str, key: str, coord) -> list[dict]:
         state, busy, downloads = read_state(coord), active_movies(coord), coord.downloads_dir()
         job_failures = failed_downloads(coord)
         out = []
-        library = radarr.radarr_movies(url, key)
+        if library is None:
+            library = radarr.radarr_movies(url, key)
         try:
             with os.scandir(downloads) as scan:
                 folders = {e.name for e in scan if e.name.startswith("radarr-")}
